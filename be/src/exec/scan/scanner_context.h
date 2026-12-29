@@ -113,9 +113,6 @@ public:
     bool is_first_schedule = true;
     // Written by the worker, then read after completion under the context's transfer lock.
     bool resource_wait = false;
-    // Adaptive ThreadPool only. Owned by the context under its transfer lock, from admission
-    // until the operator takes the result. Zero on the TaskExecutor path.
-    int64_t charged_bytes = 0;
     // Use weak_ptr to avoid circular references and potential memory leaks with SplitRunner.
     // ScannerContext only needs to observe the lifetime of SplitRunner without owning it.
     // When SplitRunner is destroyed, split_runner.lock() will return nullptr, ensuring safe access.
@@ -293,8 +290,8 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // A context with no outstanding work admits one scanner to wake the operator. Adaptive
-    // workers recheck the shared byte budget at pickup. The caller must hold _transfer_lock.
+    // A context with no outstanding work admits one scanner to wake the operator.
+    // The caller must hold _transfer_lock.
     bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from
@@ -391,17 +388,12 @@ protected:
 
     std::atomic<int64_t> _block_memory_usage = 0;
 
-    // Includes charges of tasks which may never publish after cancellation. Protected by
-    // _transfer_lock, except during destruction when the last worker has already left.
-    int64_t _charged_scan_bytes = 0;
-    void _resize_scan_charge(ScanTask& task, int64_t bytes);
-
     // adaptive scan concurrency related
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // Adaptive ThreadPool workers use the shared byte budget. Cache the serial flag at
-    // init because workers cannot consult the parent operator after it closes.
+    // Cache the serial flag at init. Adaptive ThreadPool workers bypass the configured
+    // maximum and cannot consult the parent operator after it closes.
     bool _should_run_serial = false;
     bool _exceeds_column_reader_limit(int32_t scanners) const;
 
@@ -426,7 +418,7 @@ protected:
     void _adjust_scan_mem_limit(int64_t old_scanner_mem_bytes, int64_t new_scanner_mem_bytes);
 
     // Calculate available scanner count for adaptive scheduling
-    int _available_pickup_scanner_count();
+    int _available_pickup_scanner_count(bool is_task_executor);
 
     // TODO: Add implementation of runtime_info_feed_back
     // adaptive scan concurrency related end

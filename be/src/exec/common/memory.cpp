@@ -71,40 +71,6 @@ int MemLimiter::available_scanner_count(int ins_idx) const {
     return cast_set<int>(per_count);
 }
 
-bool MemLimiter::can_charge(const MemShareArbitrator& query, int64_t bytes) const {
-    return bytes <= mem_limit.load() - charged_bytes.load() &&
-           bytes <= query.mem_limit - query.charged_bytes.load();
-}
-
-bool MemLimiter::try_charge(MemShareArbitrator& query, int64_t bytes) {
-    const auto acquire = [bytes](std::atomic<int64_t>& used, int64_t limit) {
-        auto current = used.load();
-        while (bytes <= limit - current) {
-            if (used.compare_exchange_weak(current, current + bytes)) {
-                return true;
-            }
-        }
-        return false;
-    };
-    if (!acquire(charged_bytes, mem_limit.load())) {
-        return false;
-    }
-    // Node shares refresh independently. For example, A can still hold its old 80% share
-    // while B has just grown to 50%. Check the common query budget as well.
-    if (!acquire(query.charged_bytes, query.mem_limit)) {
-        charged_bytes -= bytes;
-        return false;
-    }
-    return true;
-}
-
-void MemLimiter::adjust_charge(MemShareArbitrator& query, int64_t delta) {
-    // A larger-than-estimated result must still be delivered. Its excess holds back new work
-    // until the operator consumes enough output to fit another reservation.
-    charged_bytes += delta;
-    query.charged_bytes += delta;
-}
-
 void MemLimiter::reestimated_block_mem_bytes(int64_t value) {
     if (value == 0) return;
     value = std::min(value, operator_mem_limit);

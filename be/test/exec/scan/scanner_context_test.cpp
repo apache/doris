@@ -884,80 +884,183 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_parks_empty_task_until_in_flig
     }
 }
 
-TEST_F(ScannerContextTest, thread_pool_adaptive_shares_idle_instance_bytes) {
+TEST_F(ScannerContextTest, thread_pool_admission_refreshes_adaptive_limit) {
     const int parallel_tasks = 2;
     auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
                                                              parallel_tasks, TQueryCacheParam {});
-    auto local = OlapScanLocalState::create_unique(state.get(), scan_operator.get());
-    const auto id = state->get_query_ctx()->query_id();
-    auto query = MemShareArbitrator::create_shared(id, 4 * DEFAULT_SCANNER_MEM_BYTES, 1.0);
-    auto node = MemLimiter::create_shared(id, parallel_tasks, false, query->mem_limit);
-    query->register_scan_node();
-    node->update_open_tasks_count(1);
-    node->update_mem_limit(query->mem_limit);
-    node->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
-    node->reestimated_block_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
+    auto olap_scan_local_state =
+            OlapScanLocalState::create_unique(state.get(), scan_operator.get());
 
-    // The count-based allocation would give instance 1 only two of the four blocks.
-    EXPECT_EQ(node->available_scanner_count(1), 2);
+    OlapScanner::Params scanner_params;
+    scanner_params.state = state.get();
+    scanner_params.profile = profile.get();
+    scanner_params.limit = -1;
+    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    std::shared_ptr<Scanner> scanner =
+            OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
+
     std::list<std::shared_ptr<ScannerDelegate>> scanners;
-    OlapScanner::Params params;
-    params.state = state.get();
-    params.profile = profile.get();
-    params.limit = -1;
-    params.key_ranges = std::vector<OlapScanRange*>();
-    std::shared_ptr<Scanner> scanner = OlapScanner::create_shared(local.get(), std::move(params));
     for (int i = 0; i < 5; ++i) {
         scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
     }
-    auto ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc, false,
-                                             scanners, -1, scan_dependency, &shared_limit, query,
-                                             node, 1, true, 1);
-    MockSimplifiedScanScheduler scheduler(cgroup_cpu_ctl);
-    ctx->_scanner_scheduler = &scheduler;
-    std::unique_lock lock(ctx->transfer_lock());
-    // Keep the fixed limit at one. Adaptive admission must use all four block estimates
-    // without relying on init() to raise the per-instance scanner count.
-    ASSERT_EQ(ctx->_max_scan_concurrency, 1);
-    std::vector<std::shared_ptr<ScanTask>> admitted;
-    while (auto task = ctx->try_get_next_scan_task(lock)) {
-        admitted.push_back(std::move(task));
+
+    TUniqueId query_id = state->get_query_ctx()->query_id();
+    const int64_t query_mem_limit = 1024LL * 1024 * 1024;
+    auto arbitrator = MemShareArbitrator::create_shared(query_id, query_mem_limit, 0.3);
+    auto limiter = MemLimiter::create_shared(query_id, parallel_tasks, false,
+                                             static_cast<int64_t>(query_mem_limit * 0.3));
+    // 200MB budget with 100MB estimated blocks: max_count = 2, so instance 1 gets exactly one
+    // adaptive slot. ins_idx = 1 keeps _available_pickup_scanner_count() away from the
+    // arbitrator-driven limit adjustment, which would overwrite this deterministic setup.
+    limiter->update_open_tasks_count(1);
+    limiter->update_mem_limit(200LL * 1024 * 1024);
+    limiter->reestimated_block_mem_bytes(100LL * 1024 * 1024);
+
+    auto scanner_context = ScannerContext::create_shared(
+            state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
+            scan_dependency, &shared_limit, arbitrator, limiter, 1, true, parallel_tasks);
+    std::unique_ptr<MockSimplifiedScanScheduler> scheduler =
+            std::make_unique<MockSimplifiedScanScheduler>(cgroup_cpu_ctl);
+    EXPECT_CALL(*scheduler, get_active_threads()).WillRepeatedly(testing::Return(0));
+    EXPECT_CALL(*scheduler, get_queue_size()).WillRepeatedly(testing::Return(0));
+    scanner_context->_scanner_scheduler = scheduler.get();
+    scanner_context->_min_scan_concurrency_of_scan_scheduler = 20;
+
+    std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
+    ASSERT_TRUE(scanner_context->_enable_adaptive_scanners);
+    ASSERT_LT(1, scanner_context->_max_scan_concurrency);
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, 0);
+
+    // Admission refreshes the adaptive limit. Nothing is progressing yet, so the first scanner is
+    // admitted regardless, but expected_scanners must no longer stay at its initial zero.
+    auto first_task = scanner_context->try_get_next_scan_task(transfer_lock);
+    ASSERT_NE(first_task, nullptr);
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, 1);
+
+    // One task is in flight and the refreshed adaptive limit is one: admission must refuse the
+    // next scanner even though _max_scan_concurrency would still allow it.
+    EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
+    EXPECT_EQ(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
+}
+
+TEST_F(ScannerContextTest, thread_pool_admission_keeps_zero_adaptive_allocation) {
+    const int parallel_tasks = 2;
+    auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
+                                                             parallel_tasks, TQueryCacheParam {});
+    auto olap_scan_local_state =
+            OlapScanLocalState::create_unique(state.get(), scan_operator.get());
+
+    OlapScanner::Params scanner_params;
+    scanner_params.state = state.get();
+    scanner_params.profile = profile.get();
+    scanner_params.limit = -1;
+    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    std::shared_ptr<Scanner> scanner =
+            OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
+
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    for (int i = 0; i < 5; ++i) {
+        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
     }
-    ASSERT_EQ(admitted.size(), 4);
-    EXPECT_FALSE(ctx->can_admit_scan_task(lock));
-    EXPECT_EQ(query->charged_bytes.load(), query->mem_limit);
-    EXPECT_EQ(node->charged_bytes.load(), query->mem_limit);
 
-    // A smaller node share prevents growth, even after another task releases its estimate.
-    node->update_mem_limit(DEFAULT_SCANNER_MEM_BYTES);
-    lock.unlock();
-    auto& first = admitted.front();
-    first->cached_block = Block::create_unique(output_tuple_desc->slots(), 0);
-    first->cached_block->get_by_position(0).column->assert_mutable()->insert_default();
-    first->set_state(ScanTask::State::COMPLETED);
-    const auto actual = cast_set<int64_t>(first->cached_block->allocated_bytes());
-    ASSERT_GT(actual, 0);
-    ASSERT_LT(actual, DEFAULT_SCANNER_MEM_BYTES);
-    ctx->inc_block_usage(actual);
-    ctx->push_completed_scan_task(first);
-    EXPECT_EQ(query->charged_bytes.load(), 3 * DEFAULT_SCANNER_MEM_BYTES + actual);
+    TUniqueId query_id = state->get_query_ctx()->query_id();
+    const int64_t query_mem_limit = 1024LL * 1024 * 1024;
+    auto arbitrator = MemShareArbitrator::create_shared(query_id, query_mem_limit, 0.3);
+    auto limiter = MemLimiter::create_shared(query_id, parallel_tasks, false,
+                                             static_cast<int64_t>(query_mem_limit * 0.3));
+    // 100MB budget with 100MB estimated blocks: max_count = 1 for two instances, so instance 1
+    // is legitimately allocated zero scanners by the node-wide budget.
+    limiter->update_open_tasks_count(1);
+    limiter->update_mem_limit(100LL * 1024 * 1024);
+    limiter->reestimated_block_mem_bytes(100LL * 1024 * 1024);
 
-    Block block;
-    bool eos = false;
-    EXPECT_CALL(scheduler, schedule_scan_task(testing::_, testing::_, testing::_))
-            .WillOnce(testing::Return(Status::OK()));
-    ASSERT_TRUE(ctx->get_block_from_queue(state.get(), &block, &eos, 0).ok());
-    EXPECT_EQ(block.rows(), 1);
-    EXPECT_EQ(query->charged_bytes.load(), 3 * DEFAULT_SCANNER_MEM_BYTES);
-    lock.lock();
-    EXPECT_FALSE(ctx->can_admit_scan_task(lock));
-    node->update_mem_limit(query->mem_limit);
-    EXPECT_TRUE(ctx->can_admit_scan_task(lock));
-    lock.unlock();
-    // Outstanding tasks may never publish when the query is torn down.
-    ctx.reset();
-    EXPECT_EQ(node->charged_bytes.load(), 0);
-    EXPECT_EQ(query->charged_bytes.load(), 0);
+    auto scanner_context = ScannerContext::create_shared(
+            state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
+            scan_dependency, &shared_limit, arbitrator, limiter, 1, true, parallel_tasks);
+    std::unique_ptr<MockSimplifiedScanScheduler> scheduler =
+            std::make_unique<MockSimplifiedScanScheduler>(cgroup_cpu_ctl);
+    EXPECT_CALL(*scheduler, get_active_threads()).WillRepeatedly(testing::Return(0));
+    EXPECT_CALL(*scheduler, get_queue_size()).WillRepeatedly(testing::Return(0));
+    scanner_context->_scanner_scheduler = scheduler.get();
+    scanner_context->_min_scan_concurrency_of_scan_scheduler = 20;
+
+    std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
+    ASSERT_LT(1, scanner_context->_max_scan_concurrency);
+
+    // Nothing is progressing, so one scanner is admitted even though the refreshed allocation
+    // is zero.
+    auto first_task = scanner_context->try_get_next_scan_task(transfer_lock);
+    ASSERT_NE(first_task, nullptr);
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, 0);
+    EXPECT_EQ(scanner_context->_in_flight_tasks_num, 1);
+
+    // Zero is the real ceiling: with one task in flight nothing else may be admitted, matching
+    // the single progress task the TaskExecutor margin keeps. It must not fall back to
+    // _max_scan_concurrency.
+    EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
+    EXPECT_EQ(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
+}
+
+TEST_F(ScannerContextTest, thread_pool_admission_follows_memory_ceiling) {
+    const int parallel_tasks = 4;
+    auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
+                                                             parallel_tasks, TQueryCacheParam {});
+    auto olap_scan_local_state =
+            OlapScanLocalState::create_unique(state.get(), scan_operator.get());
+
+    OlapScanner::Params scanner_params;
+    scanner_params.state = state.get();
+    scanner_params.profile = profile.get();
+    scanner_params.limit = -1;
+    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    std::shared_ptr<Scanner> scanner =
+            OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
+
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    for (int i = 0; i < 6; ++i) {
+        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+    }
+
+    TUniqueId query_id = state->get_query_ctx()->query_id();
+    const int64_t query_mem_limit = 1024LL * 1024 * 1024;
+    auto arbitrator = MemShareArbitrator::create_shared(query_id, query_mem_limit, 0.3);
+    auto limiter = MemLimiter::create_shared(query_id, parallel_tasks, false,
+                                             static_cast<int64_t>(query_mem_limit * 0.3));
+    // Four instances share a 16 MiB budget. Instance 1 gets four 1 MiB reads even if
+    // other instances have no work. It does not refresh the operator's budget itself.
+    limiter->update_open_tasks_count(1);
+    limiter->update_mem_limit(16LL * 1024 * 1024);
+    limiter->reestimated_block_mem_bytes(1024LL * 1024);
+
+    auto scanner_context = ScannerContext::create_shared(
+            state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
+            scan_dependency, &shared_limit, arbitrator, limiter, 1, true, 1);
+    MockSimplifiedScanScheduler scheduler(cgroup_cpu_ctl);
+    EXPECT_CALL(scheduler, get_active_threads()).Times(0);
+    EXPECT_CALL(scheduler, get_queue_size()).Times(0);
+    scanner_context->_scanner_scheduler = &scheduler;
+
+    std::unique_lock transfer_lock(scanner_context->transfer_lock());
+    ASSERT_EQ(scanner_context->_max_scan_concurrency, 1);
+    for (int i = 0; i < parallel_tasks; ++i) {
+        ASSERT_NE(scanner_context->try_get_next_scan_task(transfer_lock), nullptr) << i;
+    }
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, parallel_tasks);
+    EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
+
+    // A smaller budget lowers the ceiling at the next refresh: 8MB / 1MB = 8 scanners, two per
+    // instance. With two of the four still in flight, nothing more is admitted.
+    limiter->update_mem_limit(8LL * 1024 * 1024);
+    scanner_context->_adaptive_processor->adjust_scanners_last_timestamp = 0;
+    scanner_context->_in_flight_tasks_num = 2;
+    EXPECT_EQ(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, 2);
+
+    // The ceiling grows back with the budget.
+    limiter->update_mem_limit(16LL * 1024 * 1024);
+    scanner_context->_adaptive_processor->adjust_scanners_last_timestamp = 0;
+    EXPECT_NE(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
+    EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, parallel_tasks);
 }
 
 TEST_F(ScannerContextTest, adaptive_admission_preserves_serial_and_column_reader_limits) {
@@ -1001,86 +1104,6 @@ TEST_F(ScannerContextTest, adaptive_admission_preserves_serial_and_column_reader
     check(false, 0, 3);
     check(true, 0, 1);
     check(false, 2 * columns, 2);
-}
-
-TEST_F(ScannerContextTest, adaptive_scan_query_budget_is_shared_across_nodes) {
-    const auto id = state->get_query_ctx()->query_id();
-    auto query = MemShareArbitrator::create_shared(id, 100, 1.0);
-    auto a = MemLimiter::create_shared(id, 1, false, 100);
-    auto b = MemLimiter::create_shared(id, 1, false, 100);
-    // Both nodes still see their previous shares at the time of the preflight check.
-    a->update_mem_limit(80);
-    b->update_mem_limit(70);
-    ASSERT_TRUE(a->can_charge(*query, 70));
-    ASSERT_TRUE(b->can_charge(*query, 70));
-    CountDownLatch start(1);
-    bool acquired = false;
-    std::thread contender([&] {
-        start.wait();
-        acquired = a->try_charge(*query, 70);
-    });
-    start.count_down();
-    const bool other_acquired = b->try_charge(*query, 70);
-    contender.join();
-    EXPECT_NE(acquired, other_acquired);
-    EXPECT_EQ(query->charged_bytes.load(), 70);
-    auto& winner = acquired ? a : b;
-    auto& loser = acquired ? b : a;
-    EXPECT_EQ(loser->charged_bytes.load(), 0);
-    // A result larger than its reservation is delivered and blocks further reservations.
-    winner->adjust_charge(*query, 40);
-    EXPECT_FALSE(loser->try_charge(*query, 1));
-    winner->adjust_charge(*query, -110);
-    EXPECT_TRUE(loser->try_charge(*query, 70));
-    loser->adjust_charge(*query, -70);
-    EXPECT_EQ(query->charged_bytes.load(), 0);
-}
-
-TEST_F(ScannerContextTest, adaptive_scan_progress_and_stop_release_bytes) {
-    auto op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 2,
-                                                  TQueryCacheParam {});
-    auto local = OlapScanLocalState::create_unique(state.get(), op.get());
-    const auto id = state->get_query_ctx()->query_id();
-    auto query = MemShareArbitrator::create_shared(id, DEFAULT_SCANNER_MEM_BYTES, 1.0);
-    auto node = MemLimiter::create_shared(id, 2, false, query->mem_limit);
-    query->register_scan_node();
-    node->update_open_tasks_count(1);
-    node->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
-    node->reestimated_block_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
-    node->update_mem_limit(0);
-    std::atomic<int> running {0};
-    std::atomic<int> peak {0};
-    CountDownLatch overlap(0);
-    std::list<std::shared_ptr<ScannerDelegate>> scanners;
-    for (int i = 0; i < 3; ++i) {
-        std::shared_ptr<Scanner> scanner = std::make_shared<ChainMockScanner>(
-                state.get(), local.get(), profile.get(), 1, &running, &peak, &overlap);
-        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
-    }
-    auto ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc, false,
-                                             scanners, -1, scan_dependency, &shared_limit, query,
-                                             node, 1, true, 3);
-    std::unique_lock lock(ctx->transfer_lock());
-    auto first = ctx->try_get_next_scan_task(lock);
-    ASSERT_NE(first, nullptr);
-    EXPECT_EQ(query->charged_bytes.load(), DEFAULT_SCANNER_MEM_BYTES);
-    EXPECT_EQ(ctx->try_get_next_scan_task(lock), nullptr);
-    lock.unlock();
-
-    first->resource_wait = true;
-    first->cached_block = Block::create_unique(output_tuple_desc->slots(), 0);
-    first->set_state(ScanTask::State::COMPLETED);
-    ctx->push_completed_scan_task(first);
-    EXPECT_EQ(query->charged_bytes.load(), DEFAULT_SCANNER_MEM_BYTES);
-    // A parked waiter still holds the full budget, even if the next estimate is smaller.
-    node->reestimated_block_mem_bytes(2);
-    node->update_mem_limit(query->mem_limit);
-    lock.lock();
-    EXPECT_FALSE(ctx->can_admit_scan_task(lock));
-    lock.unlock();
-    ctx->stop_scanners(state.get());
-    EXPECT_EQ(query->charged_bytes.load(), 0);
-    EXPECT_EQ(node->charged_bytes.load(), 0);
 }
 
 TEST_F(ScannerContextTest, adaptive_margin_takes_memory_ceiling) {
@@ -1391,6 +1414,7 @@ TEST_F(ScannerContextTest, thread_pool_submit_failure_policy) {
     node->update_open_tasks_count(1);
     node->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
     node->reestimated_block_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
+    node->update_mem_limit(query->mem_limit);
     auto adaptive = ScannerContext::create_shared(
             state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
             scan_dependency, &shared_limit, query, node, 0, true, parallel_tasks);
@@ -1405,13 +1429,12 @@ TEST_F(ScannerContextTest, thread_pool_submit_failure_policy) {
     adaptive_lock.unlock();
     task->set_status(Status::InternalError("scanner failed"));
     adaptive->push_completed_scan_task(task);
-    EXPECT_EQ(query->charged_bytes.load(), 0);
     adaptive_lock.lock();
     EXPECT_FALSE(adaptive->can_admit_scan_task(adaptive_lock));
     adaptive_lock.unlock();
 
     // Even after a worker publishes its result, consumption can still retry a rejected
-    // successor. Fixed-count scans have no byte charge to identify that wakeup.
+    // successor even when no other task is in flight.
     auto fixed = ScannerContext::create_shared(
             state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
             scan_dependency, &shared_limit, nullptr, nullptr, 0, false, parallel_tasks);
@@ -1596,8 +1619,6 @@ void ScannerContextTest::check_thread_pool_chain(bool adaptive) {
     EXPECT_TRUE(scanner_context->_pending_tasks.empty());
     EXPECT_FALSE(scanner_context->is_context_queued(transfer_lock));
     EXPECT_TRUE(scanner_context->_process_status.ok());
-    EXPECT_EQ(query->charged_bytes.load(), 0);
-    EXPECT_EQ(node->charged_bytes.load(), 0);
     // Both workers had to run concurrently to satisfy the overlap latch.
     EXPECT_EQ(peak_running.load(), parallel_tasks);
 }

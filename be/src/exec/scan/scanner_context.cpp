@@ -141,13 +141,17 @@ void ScannerContext::_adjust_scan_mem_limit(int64_t old_value, int64_t new_value
             debug_string(), new_scan_mem_limit, old_value, new_value);
 }
 
-int ScannerContext::_available_pickup_scanner_count() {
+int ScannerContext::_available_pickup_scanner_count(bool is_task_executor) {
     if (!_enable_adaptive_scanners) {
         return _max_scan_concurrency;
     }
 
     int max_scanners = _scanner_mem_limiter->available_scanner_count(_ins_idx);
-    max_scanners = std::min(max_scanners, _max_scan_concurrency);
+    // TaskExecutor keeps the configured cap. ThreadPool uses the instance's full
+    // memory-based allocation, subject to the serial and column reader checks at admission.
+    if (is_task_executor) {
+        max_scanners = std::min(max_scanners, _max_scan_concurrency);
+    }
     if (_ins_idx == 0) {
         // Adjust memory limit via memory share arbitrator
         _adjust_scan_mem_limit(_scanner_mem_limiter->get_arb_scanner_mem_bytes(),
@@ -229,8 +233,8 @@ Status ScannerContext::init() {
         int64_t c = _scanner_mem_limiter->update_open_tasks_count(1);
         // TODO(gabriel): set estimated block size
         _scanner_mem_limiter->reestimated_block_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
+        _scanner_mem_limiter->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
         if (c == 0) {
-            _scanner_mem_limiter->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
             // First scanner context to open, adjust scan memory limit
             _adjust_scan_mem_limit(DEFAULT_SCANNER_MEM_BYTES,
                                    _scanner_mem_limiter->get_arb_scanner_mem_bytes());
@@ -278,11 +282,6 @@ ScannerContext::~ScannerContext() {
     }
     block.reset();
     DorisMetrics::instance()->scanner_ctx_cnt->increment(-1);
-
-    // Shutdown can discard a task before it publishes or before the operator drains it.
-    if (_charged_scan_bytes != 0) {
-        _scanner_mem_limiter->adjust_charge(*_mem_share_arb, -_charged_scan_bytes);
-    }
 
     // Cleanup memory limiter if last context closing
     if (_enable_adaptive_scanners) {
@@ -345,16 +344,6 @@ void ScannerContext::clear_free_blocks() {
     clear_blocks(_free_blocks);
 }
 
-void ScannerContext::_resize_scan_charge(ScanTask& task, int64_t bytes) {
-    const int64_t delta = bytes - task.charged_bytes;
-    if (delta == 0) {
-        return;
-    }
-    _scanner_mem_limiter->adjust_charge(*_mem_share_arb, delta);
-    _charged_scan_bytes += delta;
-    task.charged_bytes = bytes;
-}
-
 void ScannerContext::push_completed_scan_task(std::shared_ptr<ScanTask> scan_task) {
     if (scan_task->status_ok()) {
         if (scan_task->cached_block && scan_task->cached_block->rows() > 0) {
@@ -370,19 +359,6 @@ void ScannerContext::push_completed_scan_task(std::shared_ptr<ScanTask> scan_tas
     std::lock_guard<std::mutex> l(_transfer_lock);
     if (!scan_task->status_ok()) {
         _process_status = scan_task->get_status();
-    }
-    if (scan_task->charged_bytes > 0) {
-        // A failed attempt or a late result after stop has no consumer. For an empty retry
-        // retain its estimate until pickup so a slow operator cannot queue every waiter.
-        if (done() || !scan_task->status_ok()) {
-            _resize_scan_charge(*scan_task, 0);
-        } else if (scan_task->cached_block) {
-            auto bytes = cast_set<int64_t>(scan_task->cached_block->allocated_bytes());
-            if (scan_task->resource_wait) {
-                bytes = std::max(bytes, scan_task->charged_bytes);
-            }
-            _resize_scan_charge(*scan_task, bytes);
-        }
     }
     _completed_tasks.push_back(scan_task);
     _in_flight_tasks_num--;
@@ -409,9 +385,6 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         // The behavior is undefined if the list is empty.
         scan_task = _completed_tasks.front();
         _completed_tasks.pop_front();
-        if (scan_task->charged_bytes > 0) {
-            _resize_scan_charge(*scan_task, 0);
-        }
     }
 
     if (scan_task != nullptr) {
@@ -506,11 +479,6 @@ void ScannerContext::stop_scanners(RuntimeState* state) {
     for (const std::weak_ptr<ScannerDelegate>& scanner : _all_scanners) {
         if (std::shared_ptr<ScannerDelegate> sc = scanner.lock()) {
             sc->_scanner->try_stop();
-        }
-    }
-    for (auto& task : _completed_tasks) {
-        if (task->charged_bytes > 0) {
-            _resize_scan_charge(*task, 0);
         }
     }
     _completed_tasks.clear();
@@ -663,8 +631,7 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
     }
 
     const int32_t occupied = cast_set<int32_t>(_completed_tasks.size()) + _in_flight_tasks_num;
-    // With no worker and no result the operator has no other wakeup. Charge even this first
-    // task so that it blocks speculative reads if its estimate exceeds the budget.
+    // A zero allocation still needs one worker to publish a result and wake the operator.
     if (occupied == 0) {
         return true;
     }
@@ -672,11 +639,8 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
         return false;
     }
     if (_enable_adaptive_scanners) {
-        if (_should_run_serial || _exceeds_column_reader_limit(occupied + 1)) {
-            return false;
-        }
-        return _scanner_mem_limiter->can_charge(*_mem_share_arb,
-                                                _scanner_mem_limiter->reservation_size());
+        return occupied < _adaptive_processor->expected_scanners && !_should_run_serial &&
+               !_exceeds_column_reader_limit(occupied + 1);
     }
 
     return occupied < _max_scan_concurrency;
@@ -684,9 +648,9 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
 
 std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
         const std::unique_lock<std::mutex>& transfer_lock) {
-    if (_enable_adaptive_scanners && _ins_idx == 0) {
-        _adjust_scan_mem_limit(_scanner_mem_limiter->get_arb_scanner_mem_bytes(),
-                               _scanner_mem_limiter->get_estimated_block_mem_bytes());
+    if (_enable_adaptive_scanners) {
+        // The queued callback only observed the cached allocation. Refresh it at pickup.
+        static_cast<void>(_available_pickup_scanner_count(/*is_task_executor=*/false));
     }
     if (!can_admit_scan_task(transfer_lock)) {
         VLOG_DEBUG << fmt::format(
@@ -694,20 +658,6 @@ std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
                 print_id(_query_id), ctx_id, _pending_tasks.size(), _completed_tasks.size(),
                 _in_flight_tasks_num, done());
         return nullptr;
-    }
-
-    if (_enable_adaptive_scanners) {
-        auto& task = *_pending_tasks.back();
-        const int64_t estimate = _scanner_mem_limiter->reservation_size();
-        if (!has_outstanding_scan_tasks(transfer_lock)) {
-            _resize_scan_charge(task, estimate);
-        } else {
-            if (!_scanner_mem_limiter->try_charge(*_mem_share_arb, estimate)) {
-                return nullptr;
-            }
-            task.charged_bytes = estimate;
-            _charged_scan_bytes += estimate;
-        }
     }
 
     // Pop and mark in-flight while holding the same lock used by completion and consumption.
@@ -746,7 +696,7 @@ void ScannerContext::reestimated_block_mem_bytes(int64_t num) {
 int32_t ScannerContext::_get_margin(std::unique_lock<std::mutex>& transfer_lock,
                                     std::unique_lock<std::shared_mutex>& scheduler_lock) {
     // Get effective max concurrency considering adaptive scheduling
-    int32_t effective_max_concurrency = _available_pickup_scanner_count();
+    int32_t effective_max_concurrency = _available_pickup_scanner_count(/*is_task_executor=*/true);
     DCHECK_LE(effective_max_concurrency, _max_scan_concurrency);
 
     // margin_1 is used to ensure each scan operator could have at least _min_scan_concurrency scan tasks.
@@ -901,8 +851,9 @@ std::shared_ptr<ScanTask> ScannerContext::_pull_next_scan_task(
         std::shared_ptr<ScanTask> current_scan_task, int32_t current_concurrency) {
     int32_t effective_max_concurrency = _max_scan_concurrency;
     if (_enable_adaptive_scanners) {
-        // _get_margin() just refreshed the TaskExecutor allocation. Treating zero as a
-        // missing value would let an instance keep every scanner it held.
+        // _get_margin() has just refreshed expected_scanners, so zero is a real allocation here, as
+        // in can_admit_scan_task(), not a missing one. Reading it as _max_scan_concurrency let an
+        // instance whose allocation fell to zero keep every scanner it held.
         effective_max_concurrency = _adaptive_processor->expected_scanners;
     }
 
