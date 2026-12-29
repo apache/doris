@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * The neutral definition of a connector view: its stored SQL text, the SQL dialect that text is
@@ -35,13 +36,20 @@ public final class ConnectorViewDefinition {
     private final String sql;
     private final String dialect;
     private final List<ConnectorColumn> columns;
+    private final Optional<String> defaultDatabase;
 
     public ConnectorViewDefinition(String sql, String dialect, List<ConnectorColumn> columns) {
+        this(sql, dialect, columns, null);
+    }
+
+    public ConnectorViewDefinition(String sql, String dialect, List<ConnectorColumn> columns,
+            String defaultDatabase) {
         this.sql = Objects.requireNonNull(sql, "sql");
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.columns = columns == null
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(new ArrayList<>(columns));
+        this.defaultDatabase = Optional.ofNullable(defaultDatabase);
     }
 
     /** The stored view SQL text. */
@@ -59,6 +67,14 @@ public final class ConnectorViewDefinition {
         return columns;
     }
 
+    /**
+     * Saved remote database in the owning catalog. An absent value keeps the owning database,
+     * while a present empty value means the stored namespace has no usable default database.
+     */
+    public Optional<String> getDefaultDatabase() {
+        return defaultDatabase;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -70,12 +86,13 @@ public final class ConnectorViewDefinition {
         ConnectorViewDefinition that = (ConnectorViewDefinition) o;
         return sql.equals(that.sql)
                 && dialect.equals(that.dialect)
-                && columns.equals(that.columns);
+                && columns.equals(that.columns)
+                && defaultDatabase.equals(that.defaultDatabase);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(sql, dialect, columns);
+        return Objects.hash(sql, dialect, columns, defaultDatabase);
     }
 
     @Override

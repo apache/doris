@@ -17,6 +17,7 @@
 
 package org.apache.doris.ha;
 
+import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -26,6 +27,7 @@ import com.google.gson.annotations.SerializedName;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.List;
 
 public class MasterInfo implements Writable {
 
@@ -35,6 +37,12 @@ public class MasterInfo implements Writable {
     private int httpPort;
     @SerializedName("rpcPort")
     private int rpcPort;
+
+    // Optional Image fields. Ordinary Master address updates never own the token state.
+    @SerializedName("tokens")
+    private List<TokenEntry> tokens;
+    @SerializedName("activeSigningTokenId")
+    private String activeSigningTokenId;
 
     public MasterInfo() {
         this.host = "";
@@ -70,6 +78,19 @@ public class MasterInfo implements Writable {
 
     public void setRpcPort(int rpcPort) {
         this.rpcPort = rpcPort;
+    }
+
+    public void setTokens(List<TokenEntry> tokens, String activeSigningTokenId) {
+        this.tokens = List.copyOf(tokens);
+        this.activeSigningTokenId = activeSigningTokenId;
+    }
+
+    public List<TokenEntry> getTokens() {
+        return tokens;
+    }
+
+    public String getActiveSigningTokenId() {
+        return activeSigningTokenId;
     }
 
     @Override

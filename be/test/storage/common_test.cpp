@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "gtest/gtest_pred_impl.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 
 namespace doris {

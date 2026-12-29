@@ -29,7 +29,9 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.persist.RecoverInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.GlobalVariable;
@@ -275,6 +277,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         return idToRecycleTime.get(id);
     }
 
+    /**
+     * The table of a recycle bin entry. It keeps the id of the dropped table and is the instance which
+     * {@code RECOVER TABLE} registers again, so its lock is the lock of the recovered table as well.
+     */
+    public Table getRecycledTable(long tableId) {
+        RecycleTableInfo tableInfo = idToTable.get(tableId);
+        return tableInfo == null ? null : tableInfo.getTable();
+    }
+
     public void setRecycleTimeByIdForReplay(long id, Long recycleTime) {
         idToRecycleTime.put(id, recycleTime);
     }
@@ -322,6 +333,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
 
             // 2. erase each expired database one at a time
             for (Long dbId : expiredIds) {
+                List<Function> dbFunctions = Collections.emptyList();
                 writeLock();
                 try {
                     RecycleDatabaseInfo dbInfo = idToDatabase.remove(dbId);
@@ -329,6 +341,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                         continue;
                     }
                     Database db = dbInfo.getDb();
+                    dbFunctions = db.getFunctions();
                     idToRecycleTime.remove(dbId);
 
                     dbNameToIds.computeIfPresent(db.getFullName(), (k, v) -> {
@@ -342,6 +355,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 } finally {
                     writeUnlock();
                 }
+                FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
             }
 
             // 3. erase exceed number
@@ -375,6 +389,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             readUnlock();
         }
         for (Long dbId : dbIdToErase) {
+            List<Function> dbFunctions = Collections.emptyList();
             writeLock();
             try {
                 RecycleDatabaseInfo dbInfo = idToDatabase.get(dbId);
@@ -384,6 +399,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 if (!eraseAllTables(dbInfo)) {
                     continue;
                 }
+                dbFunctions = dbInfo.getDb().getFunctions();
                 idToDatabase.remove(dbId);
                 idToRecycleTime.remove(dbId);
 
@@ -397,6 +413,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             } finally {
                 writeUnlock();
             }
+            FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
         }
     }
 
@@ -917,6 +934,12 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 throw new DdlException("Can not recover materialized view '" + tableName + "' or table id '"
                         + tableId + "' in " + db.getFullName());
             }
+            // CCR binlog and changelog are mutually exclusive, and the database may have enabled binlog since the
+            // table was dropped.
+            if (table.isManagedTable() && ((OlapTable) table).hasChangelog() && db.getBinlogConfig().isEnableForCCR()) {
+                throw new DdlException("Can not recover table " + tableName + " with changelog in database "
+                        + db.getFullName() + " because the database enables binlog");
+            }
 
             innerRecoverTable(db, table, tableName, newTableName, null, false);
             LOG.info("recover db[{}] with table[{}]: {}", dbId, table.getId(), table.getName());
@@ -973,6 +996,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 }
             }
 
+            // Advance SQL revisions and clear stale sorted-partition ranges BEFORE exposing the
+            // recovered table so concurrent planners immediately observe post-recovery revisions
+            // and keep any fresh ranges populated after table.writeUnlock().
+            FullTableName recoveredFullName = new FullTableName(
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), table.getName());
+            Env.getCurrentEnv().invalidateSqlMetadataVersionsAboutTable(table.getId(), recoveredFullName);
+            if (table.getType() == TableType.OLAP) {
+                Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutTable(table.getId(), recoveredFullName);
+            }
             db.registerTable(table);
             if (isReplay) {
                 iterator.remove();
@@ -1080,7 +1112,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuildForPartitionChange(
                     new BaseTableInfo(table, dbId),
                     Collections.singletonMap(partitionName, recoverPartition.getId()),
-                    "Base table partition was recovered without row binlog");
+                    "Base table partition was recovered without changelog");
             // recover partition
             table.addPartition(recoverPartition);
 
@@ -1100,7 +1132,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             idToPartition.remove(partitionId);
             idToRecycleTime.remove(partitionId);
 
-            if (!Env.getCurrentEnv().invalidCacheForCloud()) {
+            if (Config.isNotCloudMode()) {
                 long version = table.getNextVersion();
                 table.updateVisibleVersionAndTime(version, System.currentTimeMillis());
             }
@@ -1123,15 +1155,16 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         } finally {
             writeUnlock();
         }
+        Env.getCurrentEnv().onTableRecovered(table);
     }
 
     // The caller should keep table write lock
     public void replayRecoverPartition(OlapTable table, long partitionId,
                                                     String newPartitionName) throws DdlException {
+        boolean recovered = false;
         writeLock();
         try {
             Iterator<Map.Entry<Long, RecyclePartitionInfo>> iterator = idToPartition.entrySet().iterator();
-            Env currentEnv = Env.getCurrentEnv();
             while (iterator.hasNext()) {
                 Map.Entry<Long, RecyclePartitionInfo> entry = iterator.next();
                 RecyclePartitionInfo recyclePartitionInfo = entry.getValue();
@@ -1169,7 +1202,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 iterator.remove();
                 idToRecycleTime.remove(partitionId);
 
-                if (!currentEnv.invalidCacheForCloud()) {
+                if (Config.isNotCloudMode()) {
                     long version = table.getNextVersion();
                     table.updateVisibleVersionAndTime(version, System.currentTimeMillis());
                 }
@@ -1185,11 +1218,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                             return partitionMap.isEmpty() ? null : partitionMap;
                         });
 
+                recovered = true;
                 LOG.info("replay recover partition[{}]", partitionId);
                 break;
             }
         } finally {
             writeUnlock();
+        }
+        if (recovered) {
+            Env.getCurrentEnv().onTableRecovered(table);
         }
     }
 
@@ -1197,10 +1234,12 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
     public void eraseDatabaseInstantly(long dbId) throws DdlException {
         // 1. erase db
         RecycleDatabaseInfo dbInfo;
+        List<Function> dbFunctions = Collections.emptyList();
         writeLock();
         try {
             dbInfo = idToDatabase.get(dbId);
             if (dbInfo != null) {
+                dbFunctions = dbInfo.getDb().getFunctions();
                 Env.getCurrentEnv().eraseDatabase(dbId, true);
                 idToDatabase.remove(dbId);
                 idToRecycleTime.remove(dbId);
@@ -1216,6 +1255,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         } finally {
             writeUnlock();
         }
+        FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
 
         // 2. collect tables with same dbId
         List<Long> tableIdToErase = new ArrayList<>();
@@ -1377,7 +1417,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                     int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                     for (Tablet tablet : index.getTablets()) {
                         TabletMeta tabletMeta = new TabletMeta(
-                                dbId, tableId, partitionId, indexId, schemaHash, medium, index.isRowBinlog());
+                                dbId, tableId, partitionId, indexId, schemaHash, medium, index.isChangelog());
                         long tabletId = tablet.getId();
                         invertedIndex.addTablet(tabletId, tabletMeta);
                         for (Replica replica : tablet.getReplicas()) {
@@ -1430,7 +1470,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                 for (Tablet tablet : index.getTablets()) {
                     TabletMeta tabletMeta = new TabletMeta(
-                            dbId, tableId, partitionId, indexId, schemaHash, medium, index.isRowBinlog());
+                            dbId, tableId, partitionId, indexId, schemaHash, medium, index.isChangelog());
                     long tabletId = tablet.getId();
                     invertedIndex.addTablet(tabletId, tabletMeta);
                     for (Replica replica : tablet.getReplicas()) {

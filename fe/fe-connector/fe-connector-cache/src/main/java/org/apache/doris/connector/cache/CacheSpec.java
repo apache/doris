@@ -47,7 +47,10 @@ import java.util.regex.Pattern;
  * <p>Semantics:
  * <ul>
  *   <li>enable=false disables cache</li>
- *   <li>ttlSecond=0 disables cache, ttlSecond=-1 means no expiration</li>
+ *   <li>ttlSecond=0 disables cache; ttlSecond=-1 means no expiration and no automatic refresh, so a value changes
+ *   only when it is invalidated; a positive ttlSecond expires a value that long after its last access, and a
+ *   definition that declares automatic refresh also reloads a value that is read again after FE's refresh
+ *   interval; a ttlSecond below -1 disables cache as 0 does (see {@link #ttlDisablesCache})</li>
  *   <li>capacity=0 disables cache; a positive capacity remains the count safety limit</li>
  *   <li>max-weight is an optional estimated retained-byte admission limit</li>
  * </ul>
@@ -86,23 +89,6 @@ public final class CacheSpec {
             throw new IllegalArgumentException("maxWeight must be positive: " + maxWeight);
         }
         return new CacheSpec(enable, ttlSecond, capacity, OptionalLong.of(maxWeight));
-    }
-
-    /**
-     * Build an ENABLED spec from a connector-resolved TTL under the "{@code <= 0} disables" contract.
-     *
-     * <p>A connector that resolves its own single {@code ttl-second} knob (iceberg's shared
-     * {@code meta.cache.iceberg.table.ttl-second}, paimon's snapshot cache) treats any non-positive TTL as
-     * "disable caching, always read live". That is NOT the raw {@link CacheSpec} contract, which reads
-     * {@code ttlSecond == -1} as {@link #CACHE_NO_TTL} ("no expiration", still ENABLED) and only
-     * {@code ttlSecond == 0} as {@link #CACHE_TTL_DISABLE_CACHE} ("disabled"). This factory folds any
-     * non-positive TTL to the disable sentinel so a negative operator value disables the cache rather than
-     * silently becoming a never-expiring one. It is exactly the
-     * {@code ttlSecond > 0 ? of(true, ttlSecond, capacity) : of(true, CACHE_TTL_DISABLE_CACHE, capacity)}
-     * expression each per-catalog cache used to inline.
-     */
-    public static CacheSpec ofConnectorTtl(long ttlSecond, long capacity) {
-        return of(true, ttlSecond > 0 ? ttlSecond : CACHE_TTL_DISABLE_CACHE, capacity);
     }
 
     public static PropertySpec.Builder propertySpecBuilder() {
@@ -220,13 +206,26 @@ public final class CacheSpec {
         checkWeightProperties(properties, Collections.emptyMap(), engine, knownEntries);
     }
 
-    /** DDL validation: reject unknown entries only when explicitly submitted by this statement. */
+    /**
+     * DDL validation: the keys this statement submits for {@code engine} must be well formed (see
+     * {@link #checkSubmittedEngineProperties}), its submitted weights must not exceed the FE-global limit, and an
+     * unknown weight entry is rejected only when this statement submits it.
+     */
     public static void checkWeightProperties(Map<String, String> properties,
             Map<String, String> submittedProperties, String engine, String... knownEntries) {
+        checkWeightProperties(properties, submittedProperties, MetaCacheGovernance.globalMaxWeight(), engine,
+                knownEntries);
+    }
+
+    /** As {@link #checkWeightProperties(Map, Map, String, String...)}, against the given FE-global limit. */
+    public static void checkWeightProperties(Map<String, String> properties, Map<String, String> submittedProperties,
+            OptionalLong globalMaxWeight, String engine, String... knownEntries) {
+        checkSubmittedEngineProperties(submittedProperties, engine);
         OptionalLong catalogMax = checkCatalogWeightProperty(properties);
         if (properties == null) {
             return;
         }
+        checkSubmittedWeightsAgainstGlobal(properties, submittedProperties, globalMaxWeight, engine);
         String prefix = metaCacheKeyPrefix(engine);
         Set<String> weightKeys = new HashSet<>();
         for (String entry : knownEntries) {
@@ -244,10 +243,7 @@ public final class CacheSpec {
                 // Like other connector properties, validate consumed values but tolerate unknown keys.
                 continue;
             }
-            long parsed = parseWeight(property.getValue(), key, false, 0L);
-            if (parsed <= 0L) {
-                throw new IllegalArgumentException(key + " must be positive");
-            }
+            long parsed = parsePositiveWeight(property.getValue(), key);
             if (catalogMax.isPresent() && parsed > catalogMax.getAsLong()) {
                 throw new IllegalArgumentException(key + " can not exceed "
                         + MetaCacheBudgetManager.CATALOG_MAX_WEIGHT_PROPERTY);
@@ -255,8 +251,81 @@ public final class CacheSpec {
         }
     }
 
+    /**
+     * DDL validation of the {@code meta.cache.<engine>.<entry>.<option>} keys this statement submits: the option must
+     * be enable, ttl-second, capacity or max-weight, and the value one of its type. Entry names are not checked, so a
+     * key of an entry that a newer connector reads stays accepted, and keys an earlier statement persisted are not
+     * inspected, so a stored key never blocks an unrelated ALTER.
+     */
+    public static void checkSubmittedEngineProperties(Map<String, String> submittedProperties, String engine) {
+        String prefix = metaCacheKeyPrefix(engine);
+        for (Map.Entry<String, String> property : submittedProperties.entrySet()) {
+            String key = property.getKey();
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            int optionStart = key.lastIndexOf('.');
+            if (optionStart <= prefix.length()) {
+                throw unknownProperty(key);
+            }
+            String value = property.getValue();
+            switch (key.substring(optionStart)) {
+                case KEY_ENABLE:
+                    checkBooleanProperty(value, key);
+                    break;
+                case KEY_TTL_SECOND:
+                    checkLongProperty(value, CACHE_NO_TTL, key);
+                    break;
+                case KEY_CAPACITY:
+                    checkLongProperty(value, 0L, key);
+                    break;
+                case KEY_MAX_WEIGHT:
+                    parsePositiveWeight(value, key);
+                    break;
+                default:
+                    throw unknownProperty(key);
+            }
+        }
+    }
+
+    /**
+     * DDL validation against the FE-global limit, the one of the FE running the statement: a submitted catalog
+     * weight, and a submitted {@code engine} entry weight of a catalog without a catalog weight, must not exceed it.
+     * Admission clamps every cache to the limit anyway; this keeps SHOW CREATE CATALOG from promising more. Only
+     * submitted keys are checked, so a limit lowered after a restart never blocks an unrelated ALTER.
+     */
+    public static void checkSubmittedWeightsAgainstGlobal(Map<String, String> effectiveProperties,
+            Map<String, String> submittedProperties, OptionalLong globalMaxWeight, String engine) {
+        if (!globalMaxWeight.isPresent()) {
+            return;
+        }
+        boolean catalogLimited = effectiveProperties.containsKey(MetaCacheBudgetManager.CATALOG_MAX_WEIGHT_PROPERTY);
+        String prefix = metaCacheKeyPrefix(engine);
+        for (Map.Entry<String, String> property : submittedProperties.entrySet()) {
+            String key = property.getKey();
+            boolean limitedByGlobal = key.equals(MetaCacheBudgetManager.CATALOG_MAX_WEIGHT_PROPERTY)
+                    || !catalogLimited && key.startsWith(prefix) && key.endsWith(KEY_MAX_WEIGHT);
+            if (!limitedByGlobal) {
+                continue;
+            }
+            long weight = parsePositiveWeight(property.getValue(), key);
+            if (weight > globalMaxWeight.getAsLong()) {
+                throw new IllegalArgumentException(key + " (" + weight + " bytes) can not exceed the FE global max"
+                        + " weight external_meta_cache_max_weight (" + globalMaxWeight.getAsLong() + " bytes)");
+            }
+        }
+    }
+
     public static boolean isCacheEnabled(boolean enable, long ttlSecond, long capacity) {
-        return enable && ttlSecond != 0 && capacity != 0;
+        return enable && !ttlDisablesCache(ttlSecond) && capacity != 0;
+    }
+
+    /**
+     * Whether a ttlSecond means "read live": {@link #CACHE_TTL_DISABLE_CACHE}, or a value below
+     * {@link #CACHE_NO_TTL}. DDL rejects the latter, but a catalog created before that check can still carry one.
+     */
+    public static boolean ttlDisablesCache(long ttlSecond) {
+        return ttlSecond == CACHE_TTL_DISABLE_CACHE || ttlSecond < CACHE_NO_TTL;
     }
 
     /** Parse bytes with an optional binary unit, or a heap percentage when explicitly allowed. */
@@ -344,7 +413,7 @@ public final class CacheSpec {
 
     /**
      * Convert ttlSecond to the optional expiry used by the cache runtime.
-     * ttlSecond=-1 means no expiration; ttlSecond=0 disables cache.
+     * ttlSecond=-1 means no expiration (and no automatic refresh); ttlSecond=0 disables cache.
      */
     public static OptionalLong toExpireAfterAccess(long ttlSecond) {
         if (ttlSecond == CACHE_NO_TTL) {
@@ -398,6 +467,18 @@ public final class CacheSpec {
             throw invalidWeight(key, rawValue);
         }
         return value.longValue();
+    }
+
+    private static long parsePositiveWeight(String value, String key) {
+        long parsed = parseWeight(value, key, false, 0L);
+        if (parsed <= 0L) {
+            throw new IllegalArgumentException(key + " must be positive");
+        }
+        return parsed;
+    }
+
+    private static IllegalArgumentException unknownProperty(String key) {
+        return new IllegalArgumentException("Unknown external meta cache property: " + key);
     }
 
     private static IllegalArgumentException invalidWeight(String key, String value) {

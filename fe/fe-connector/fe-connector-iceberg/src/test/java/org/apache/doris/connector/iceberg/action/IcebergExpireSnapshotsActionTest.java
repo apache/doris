@@ -29,7 +29,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
@@ -39,6 +41,7 @@ import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -114,7 +117,7 @@ public class IcebergExpireSnapshotsActionTest {
     }
 
     @Test
-    public void countsExpiredManifestsAsManifestFiles() {
+    public void countsExpiredManifestsAsManifestFiles() throws IOException {
         // Iceberg names a manifest <commit UUID>-m<N>.avro (SnapshotProducer.newManifestOutputFile), so a "-m-"
         // file name check never matched one and counted every expired manifest as a deleted data file. Removing
         // f1 and then appending f2 leaves the first snapshot's manifest unreferenced by the last snapshot, so
@@ -127,6 +130,7 @@ public class IcebergExpireSnapshotsActionTest {
         ActionTestTables.appendSnapshot(catalog, "t", "f2.parquet", 2L);
 
         Table table = catalog.loadTable(id);
+        table.io().newOutputFile("s3://b/db1/f1.parquet").createOrOverwrite().close();
         Set<String> retained = new HashSet<>();
         for (ManifestFile manifest : table.currentSnapshot().allManifests(table.io())) {
             retained.add(manifest.path());
@@ -151,7 +155,7 @@ public class IcebergExpireSnapshotsActionTest {
     }
 
     @Test
-    public void countsMetadataOfSnapshotsCommittedAfterTheTableWasLoaded() {
+    public void countsMetadataOfSnapshotsCommittedAfterTheTableWasLoaded() throws IOException {
         // The expiration refreshes the table when it commits (RemoveSnapshots.internalApply), so it also expires
         // snapshots that another writer committed after the action loaded the table and built its file kind map.
         // Their manifests and manifest lists are not in the map and must still count as such, not as deleted
@@ -168,6 +172,7 @@ public class IcebergExpireSnapshotsActionTest {
         ActionTestTables.appendSnapshot(catalog, "t", "f2.parquet", 2L);
 
         Table current = catalog.loadTable(id);
+        current.io().newOutputFile("s3://b/db1/f1.parquet").createOrOverwrite().close();
         Set<String> retained = new HashSet<>();
         for (ManifestFile manifest : current.currentSnapshot().allManifests(current.io())) {
             retained.add(manifest.path());
@@ -230,7 +235,7 @@ public class IcebergExpireSnapshotsActionTest {
     }
 
     @Test
-    public void countsAnAvroDataFileNamedLikeAManifestAsADataFile() {
+    public void countsAnAvroDataFileNamedLikeAManifestAsADataFile() throws IOException {
         // The file kind map holds no data files, so every expired data file is classified by its name. An Avro
         // data file whose name ends in -m<N>.avro is still a data file.
         InMemoryCatalog catalog = ActionTestTables.freshCatalog();
@@ -247,6 +252,7 @@ public class IcebergExpireSnapshotsActionTest {
         ActionTestTables.appendSnapshot(catalog, "t", "f2.parquet", 2L);
 
         Table table = catalog.loadTable(id);
+        table.io().newOutputFile(avroDataFile.location()).createOrOverwrite().close();
         Set<String> retained = new HashSet<>();
         for (ManifestFile manifest : table.currentSnapshot().allManifests(table.io())) {
             retained.add(manifest.path());
@@ -328,6 +334,52 @@ public class IcebergExpireSnapshotsActionTest {
         Assertions.assertEquals(IcebergExpireSnapshotsAction.FileKind.EQUALITY_DELETES,
                 kindByPath.get("s3://b/db1/eq-del.parquet"),
                 "the equality-delete file must stay classified as EQUALITY_DELETES");
+    }
+
+    @Test
+    public void countsPositionDeletesCommittedAfterTheTableWasLoaded() throws IOException {
+        assertLateDeleteClassification(true);
+    }
+
+    @Test
+    public void countsEqualityDeletesCommittedAfterTheTableWasLoaded() throws IOException {
+        assertLateDeleteClassification(false);
+    }
+
+    private static void assertLateDeleteClassification(boolean positionDelete) throws IOException {
+        InMemoryCatalog catalog = ActionTestTables.freshCatalog();
+        TableIdentifier id = ActionTestTables.id("late_delete");
+        ActionTestTables.createTable(catalog, "late_delete");
+        ActionTestTables.appendSnapshot(catalog, "late_delete", "base.parquet", 1L);
+        Table loadedBeforeDelete = catalog.loadTable(id);
+
+        FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned());
+        if (positionDelete) {
+            builder.ofPositionDeletes().withReferencedDataFile("s3://b/db1/base.parquet");
+        } else {
+            builder.ofEqualityDeletes(1);
+        }
+        DeleteFile delete = builder.withPath("s3://b/db1/late-delete.parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(64L)
+                .withRecordCount(1L)
+                .build();
+
+        Table writer = catalog.loadTable(id);
+        writer.io().newOutputFile(delete.location()).createOrOverwrite().close();
+        writer.newRowDelta().addDeletes(delete).commit();
+        writer.newRowDelta().removeDeletes(delete).commit();
+        ActionTestTables.appendSnapshot(catalog, "late_delete", "current.parquet", 1L);
+
+        IcebergExpireSnapshotsAction action =
+                action(ImmutableMap.of("older_than", "4102444800000", "retain_last", "1"));
+        action.validate();
+        List<String> row = action.execute(loadedBeforeDelete, ActionTestTables.session("UTC")).getRows().get(0);
+
+        Assertions.assertEquals(1, Iterables.size(catalog.loadTable(id).snapshots()),
+                "the delete-file history must actually expire");
+        Assertions.assertEquals(ImmutableList.of("0", positionDelete ? "1" : "0", positionDelete ? "0" : "1",
+                "2", "3", "0"), row);
     }
 
     @Test

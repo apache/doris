@@ -19,8 +19,12 @@ package org.apache.doris.datasource.mvcc;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
+import org.apache.doris.blockrule.SqlBlockRule;
+import org.apache.doris.blockrule.SqlBlockRuleMgr;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ListPartitionItem;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
@@ -28,7 +32,9 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
@@ -40,30 +46,40 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.mvcc.ConnectorTableFreshness;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
 import org.apache.doris.mtmv.MTMVMaxTimestampSnapshot;
+import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.mtmv.MTMVTimestampSnapshot;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.rewrite.PruneFileScanPartition;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.qe.ConnectContext;
@@ -79,12 +95,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -146,6 +168,111 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void repeatedFileScanPruningPreservesPartitionPredicateEvidence() {
+        Fixture f = Fixture.partitioned();
+        MvccSnapshot pin = f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Map<String, PartitionItem> pinnedPartitions = f.table.getNameToPartitionItems(Optional.of(pin));
+        withContextSnapshot(f.table, pin, () -> {
+            SlotReference slot = new SlotReference("dt", DateV2Type.INSTANCE);
+            DateV2Literal predicateDate = new DateV2Literal(2024, 1, 1);
+            LogicalFileScan scan = new LogicalFileScan(new RelationId(12), f.table,
+                    Collections.singletonList("db"), Collections.emptyList(), Optional.empty(),
+                    Optional.empty(), Optional.empty(), Optional.of(Collections.singletonList(slot)));
+            Map<String, PartitionItem> retained = Collections.singletonMap(
+                    "dt=2024-01-01", pinnedPartitions.get("dt=2024-01-01"));
+            scan = scan.withSelectedPartitions(new SelectedPartitions(
+                    scan.getSelectedPartitions().totalPartitionNum, retained, false, true));
+            LogicalFilter<?> filter = new LogicalFilter<>(
+                    Collections.singleton(new EqualTo(slot, predicateDate)), scan);
+            CascadesContext context = CascadesContext.initContext(
+                    ConnectContext.get().getStatementContext(), filter, PhysicalProperties.ANY);
+
+            Plan rewritten = new PruneFileScanPartition().build().transform(filter, context).get(0);
+            LogicalFileScan result = (LogicalFileScan) rewritten.child(0);
+
+            Assertions.assertEquals(Collections.singleton("dt=2024-01-01"),
+                    result.getSelectedPartitions().selectedPartitions.keySet());
+            Assertions.assertTrue(result.hasPartitionPredicate());
+            Assertions.assertEquals(2, result.getSelectedPartitions().totalPartitionNum);
+        });
+    }
+
+    @Test
+    public void repeatedFileScanPruningRestrictsIndexToRetainedSelection() {
+        Fixture f = Fixture.with(Arrays.asList(
+                cpi("dt=2024-01-01", TS_2024_01_01),
+                cpi("dt=2024-01-02", TS_2024_01_01 + 1),
+                cpi("dt=2024-02-02", TS_2024_02_02)));
+        MvccSnapshot pin = f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Map<String, PartitionItem> pinnedPartitions = f.table.getNameToPartitionItems(Optional.of(pin));
+        withContextSnapshot(f.table, pin, () -> {
+            ConnectContext.get().getSessionVariable().enableBinarySearchFilteringPartitions = true;
+            SlotReference slot = new SlotReference("dt", DateV2Type.INSTANCE);
+            LogicalFileScan scan = new LogicalFileScan(new RelationId(13), f.table,
+                    Collections.singletonList("db"), Collections.emptyList(), Optional.empty(),
+                    Optional.empty(), Optional.empty(), Optional.of(Collections.singletonList(slot)));
+            Map<String, PartitionItem> retained = new HashMap<>();
+            retained.put("dt=2024-01-01", pinnedPartitions.get("dt=2024-01-01"));
+            retained.put("dt=2024-02-02", pinnedPartitions.get("dt=2024-02-02"));
+            scan = scan.withSelectedPartitions(new SelectedPartitions(
+                    scan.getSelectedPartitions().totalPartitionNum, retained, false, true));
+            Expression predicate = new Or(
+                    new EqualTo(slot, new DateV2Literal(2024, 1, 2)),
+                    new EqualTo(slot, new DateV2Literal(2024, 2, 2)));
+            LogicalFilter<?> filter = new LogicalFilter<>(Collections.singleton(predicate), scan);
+            CascadesContext context = CascadesContext.initContext(
+                    ConnectContext.get().getStatementContext(), filter, PhysicalProperties.ANY);
+
+            Plan rewritten = new PruneFileScanPartition().build().transform(filter, context).get(0);
+            LogicalFileScan result = (LogicalFileScan) rewritten.child(0);
+
+            Assertions.assertEquals(Collections.singleton("dt=2024-02-02"),
+                    result.getSelectedPartitions().selectedPartitions.keySet());
+            Assertions.assertEquals(3, result.getSelectedPartitions().totalPartitionNum);
+
+            LogicalFileScan secondCopy = result.withPartitionPruned(false);
+            Expression secondPredicate = new Or(
+                    new EqualTo(slot, new DateV2Literal(2024, 1, 1)),
+                    new EqualTo(slot, new DateV2Literal(2024, 1, 2)));
+            LogicalFilter<?> secondFilter = new LogicalFilter<>(
+                    Collections.singleton(secondPredicate), secondCopy);
+            CascadesContext secondContext = CascadesContext.initContext(
+                    ConnectContext.get().getStatementContext(), secondFilter, PhysicalProperties.ANY);
+            Plan secondRewritten =
+                    new PruneFileScanPartition().build().transform(secondFilter, secondContext).get(0);
+            LogicalFileScan secondResult = (LogicalFileScan) secondRewritten.child(0);
+
+            Assertions.assertTrue(secondResult.getSelectedPartitions().selectedPartitions.isEmpty());
+            Assertions.assertEquals(3, secondResult.getSelectedPartitions().totalPartitionNum);
+        });
+    }
+
+    @Test
+    public void repeatedFileScanPruningPreservesUniverseForEmptySelection() {
+        Fixture f = Fixture.partitioned();
+        MvccSnapshot pin = f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        withContextSnapshot(f.table, pin, () -> {
+            SlotReference slot = new SlotReference("dt", DateV2Type.INSTANCE);
+            LogicalFileScan scan = new LogicalFileScan(new RelationId(14), f.table,
+                    Collections.singletonList("db"), Collections.emptyList(), Optional.empty(),
+                    Optional.empty(), Optional.empty(), Optional.of(Collections.singletonList(slot)));
+            scan = scan.withSelectedPartitions(new SelectedPartitions(
+                    scan.getSelectedPartitions().totalPartitionNum, Collections.emptyMap(), false, true));
+            LogicalFilter<?> filter = new LogicalFilter<>(
+                    Collections.singleton(new EqualTo(slot, new DateV2Literal(2024, 1, 1))), scan);
+            CascadesContext context = CascadesContext.initContext(
+                    ConnectContext.get().getStatementContext(), filter, PhysicalProperties.ANY);
+
+            Plan rewritten = new PruneFileScanPartition().build().transform(filter, context).get(0);
+            LogicalFileScan result = (LogicalFileScan) rewritten.child(0);
+
+            Assertions.assertTrue(result.getSelectedPartitions().selectedPartitions.isEmpty());
+            Assertions.assertEquals(2, result.getSelectedPartitions().totalPartitionNum);
+            Assertions.assertTrue(result.hasPartitionPredicate());
+        });
+    }
+
+    @Test
     public void sourceColumnPruningUsesTheRetainedPartitionView() {
         Fixture f = Fixture.partitioned();
         Optional<MvccSnapshot> listPin = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
@@ -157,6 +284,167 @@ public class PluginDrivenMvccExternalTableTest {
         Fixture range = Fixture.rangeView(rangeView(rangePart("p1", "2024-01-01", "2024-01-02", FRESH_555)));
         Optional<MvccSnapshot> rangePin = Optional.of(range.table.loadSnapshot(Optional.empty(), Optional.empty()));
         Assertions.assertTrue(range.table.supportInternalPartitionPruned(rangePin));
+    }
+
+    @Test
+    public void sqlCacheVersionUsesTheSuppliedScalarPinWithoutMaterializingPartitions() {
+        Fixture f = Fixture.partitioned();
+        ConnectorMvccSnapshot scalar = ConnectorMvccSnapshot.builder().snapshotId(7L).build();
+        PluginDrivenMvccSnapshot pin = new PluginDrivenMvccSnapshot(scalar,
+                Collections.emptyMap(), Collections.emptyMap());
+        ConnectorSqlCacheVersion version = new ConnectorSqlCacheVersion("uuid:7:schema1:metadata1", 1000L);
+        Mockito.when(f.metadata.getSqlCacheVersion(f.session, f.pinnedHandle)).thenReturn(Optional.of(version));
+        Assertions.assertSame(version, f.table.getSqlCacheVersion(Optional.of(pin)).orElseThrow());
+        Mockito.verify(f.metadata).applySnapshot(f.session, f.handle, scalar);
+        Mockito.verify(f.metadata, Mockito.never()).beginQuerySnapshot(Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).getMvccPartitionView(Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void sqlCacheLookupResolvesLatestScalarVersionWithoutPartitionView() {
+        Fixture f = Fixture.partitioned();
+        ConnectorSqlCacheVersion version = new ConnectorSqlCacheVersion("uuid:latest:schema1:metadata1", 1000L);
+        Mockito.when(f.metadata.getSqlCacheVersion(f.session, f.pinnedHandle)).thenReturn(Optional.of(version));
+        Assertions.assertSame(version, f.table.getSqlCacheVersion(Optional.empty()).orElseThrow());
+        Mockito.verify(f.metadata).beginQuerySnapshot(f.session, f.handle);
+        Mockito.verify(f.metadata, Mockito.never()).getMvccPartitionView(Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    private static ConnectContext nativeContext(Fixture f, SqlBlockRuleMgr rules) {
+        ConnectContext ctx = new ConnectContext();
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSqlBlockRuleMgr()).thenReturn(rules);
+        InternalCatalog internal = Mockito.mock(InternalCatalog.class);
+        Mockito.when(internal.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(env.getInternalCatalog()).thenReturn(internal);
+        ctx.setEnv(env);
+        ctx.setStatementContext(new StatementContext(ctx, null));
+        ctx.setThreadLocalInfo();
+        Mockito.when(f.metadata.supportsNativePartitionPlanning(f.session, f.pinnedHandle)).thenReturn(true);
+        return ctx;
+    }
+
+    @Test
+    public void ordinaryNativePlanningDoesNotEnumeratePartitions() {
+        Fixture f = Fixture.partitioned();
+        nativeContext(f, new SqlBlockRuleMgr());
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Assertions.assertTrue(pin.hasDeferredPartitions());
+        Assertions.assertEquals(PINNED_SNAPSHOT_ID, pin.getConnectorSnapshot().getSnapshotId());
+        Assertions.assertSame(f.latestCacheValue, pin.getPinnedSchema());
+        Assertions.assertEquals(1, f.table.getPartitionColumns(Optional.of(pin)).size());
+        Assertions.assertSame(LogicalFileScan.SelectedPartitions.NATIVE,
+                f.table.initSelectedPartitions(Optional.of(pin)));
+        Mockito.verify(f.metadata, Mockito.never()).getMvccPartitionView(Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void nativeSelectionKeepsTheFilterAndSkipsInternalPruning() {
+        Fixture f = Fixture.partitioned();
+        ConnectContext ctx = nativeContext(f, new SqlBlockRuleMgr());
+        MvccSnapshot pin = f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        ctx.getStatementContext().setSnapshot(new MvccTableInfo(f.table), pin);
+        SlotReference slot = new SlotReference("dt", DateV2Type.INSTANCE);
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(11), f.table,
+                Collections.singletonList("db"), Collections.emptyList(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(Collections.singletonList(slot)));
+        LogicalFilter<?> filter = new LogicalFilter<>(
+                Collections.singleton(new EqualTo(slot, new DateV2Literal(2024, 1, 1))), scan);
+        Assertions.assertSame(LogicalFileScan.SelectedPartitions.NATIVE, scan.getSelectedPartitions());
+        // The rewrite framework checks this pattern before invoking transform.
+        Assertions.assertFalse(new PruneFileScanPartition().build().getPattern().matchPlanTree(filter));
+        Assertions.assertEquals(Collections.singleton(new EqualTo(slot, new DateV2Literal(2024, 1, 1))),
+                filter.getConjuncts());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void deferredViewLoadsOnceOnThePinnedHandleAcrossThreads() throws Exception {
+        Fixture f = Fixture.partitioned();
+        nativeContext(f, new SqlBlockRuleMgr());
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        // A later latest generation must not change what the deferred loader enumerates.
+        Mockito.when(f.metadata.beginQuerySnapshot(f.session, f.handle)).thenReturn(Optional.of(
+                ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID + 1).build()));
+        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any()))
+                .thenReturn(Collections.singletonList(cpi("dt=2025-01-01", 1L)));
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<Map<String, PartitionItem>>> results = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                results.add(pool.submit(pin::getNameToPartitionItem));
+            }
+            Map<String, PartitionItem> first = results.get(0).get();
+            Assertions.assertEquals(2, first.size());
+            for (Future<Map<String, PartitionItem>> result : results) {
+                Assertions.assertSame(first, result.get());
+            }
+            Assertions.assertEquals(PINNED_SNAPSHOT_ID, pin.getConnectorSnapshot().getSnapshotId());
+            Mockito.verify(f.metadata, Mockito.times(1)).listPartitions(
+                    Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any());
+            Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                    Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void deferredViewFailureDoesNotPublishPartialData() {
+        Fixture f = Fixture.partitioned();
+        nativeContext(f, new SqlBlockRuleMgr());
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenThrow(new IllegalStateException("manifest unavailable"))
+                .thenReturn(Collections.singletonList(cpi("dt=2024-01-01", TS_2024_01_01)));
+        Assertions.assertThrows(IllegalStateException.class, pin::getNameToPartitionItem);
+        Assertions.assertEquals(1, pin.getNameToPartitionItem().size());
+    }
+
+    @Test
+    public void candidateMvKeepsTheExistingPartitionViewAndPruning() {
+        Fixture f = Fixture.partitioned();
+        ConnectContext ctx = nativeContext(f, new SqlBlockRuleMgr());
+        ctx.getStatementContext().getCandidateMTMVs().add(Mockito.mock(MTMV.class));
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Assertions.assertFalse(pin.hasDeferredPartitions());
+        Assertions.assertEquals(2, pin.getNameToPartitionItem().size());
+        Assertions.assertFalse(f.table.initSelectedPartitions(Optional.of(pin)).isNativePlanning());
+    }
+
+    @Test
+    public void partitionRuleKeepsExactPartitionMetadata() {
+        Fixture f = Fixture.partitioned();
+        SqlBlockRuleMgr rules = new SqlBlockRuleMgr();
+        rules.getNameToSqlBlockRuleMap().put("part_limit", new SqlBlockRule(
+                "part_limit", "NULL", "NULL", 1L, 0L, 0L, false, true, true));
+        nativeContext(f, rules);
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Assertions.assertFalse(pin.hasDeferredPartitions());
+        Assertions.assertEquals(2, f.table.initSelectedPartitions(Optional.of(pin)).totalPartitionNum);
+    }
+
+    @Test
+    public void explicitTimeTravelDefersOnlyItsOwnPinnedListing() {
+        Fixture f = Fixture.timeTravel();
+        nativeContext(f, new SqlBlockRuleMgr());
+        Mockito.when(f.metadata.listsPartitionsAtSnapshot(f.session, f.pinnedHandle)).thenReturn(true);
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.of(TableSnapshot.versionOf("7")), Optional.empty());
+        Assertions.assertTrue(pin.hasDeferredPartitions());
+        Assertions.assertEquals(Fixture.TT_SCHEMA_ID, pin.getSchemaId());
+        Assertions.assertEquals(Type.STRING, f.table.getPartitionColumns(Optional.of(pin)).get(0).getType());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+        Assertions.assertEquals(2, pin.getNameToPartitionItem().size());
+        Mockito.verify(f.metadata).listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any());
     }
 
     @AfterEach
@@ -458,17 +746,24 @@ public class PluginDrivenMvccExternalTableTest {
 
     @Test
     public void testSchemaCacheDisabledByConnectorTtl() {
-        // ttl-second <= 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
-        // bypassed and the schema read fresh; an absent/positive override keeps the cached path.
+        // ttl-second = 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
+        // bypassed and the schema read fresh; an absent/positive override, or -1 (no expiration), keeps the cached
+        // path.
         Connector noCache = Mockito.mock(Connector.class);
         Mockito.when(noCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(0));
         Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(noCache),
                 "ttl-second=0 (no-cache catalog) must disable the schema cache");
 
-        Connector negative = Mockito.mock(Connector.class);
-        Mockito.when(negative.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
-        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(negative),
-                "a negative ttl-second also disables the schema cache");
+        // DDL rejects a TTL below -1, but a catalog created before that check can still carry one.
+        Connector invalid = Mockito.mock(Connector.class);
+        Mockito.when(invalid.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-2));
+        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(invalid),
+                "a TTL below -1 reads the schema live, like 0");
+
+        Connector noExpiry = Mockito.mock(Connector.class);
+        Mockito.when(noExpiry.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
+        Assertions.assertFalse(PluginDrivenMvccExternalTable.schemaCacheDisabled(noExpiry),
+                "ttl-second=-1 means no expiration, so the schema stays cached");
 
         Connector withCache = Mockito.mock(Connector.class);
         Mockito.when(withCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.empty());
@@ -615,6 +910,75 @@ public class PluginDrivenMvccExternalTableTest {
     // ==================== loadSnapshot: B5a latest materialize ====================
 
     @Test
+    public void testViewSnapshotDoesNotUseTableMetadata() {
+        Fixture f = Fixture.partitioned();
+        PluginDrivenMvccExternalTable view = Mockito.spy(f.table);
+        Mockito.doReturn(true).when(view).isView();
+        // A catalog may support the view endpoint but reject table loads for this name. Query binding
+        // must not depend on whether the unrelated table request returns 404 or another error.
+        Mockito.when(f.metadata.getTableHandle(f.session, "REMOTE_DB", "REMOTE_TBL"))
+                .thenThrow(new IllegalStateException("table endpoint is unavailable for this view"));
+        PluginDrivenMvccSnapshot fence = new PluginDrivenMvccSnapshot(
+                ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID).build(),
+                Collections.emptyMap(), Collections.emptyMap());
+
+        List<MvccSnapshot> snapshots = Arrays.asList(
+                view.loadSnapshot(Optional.empty(), Optional.empty()),
+                view.loadSnapshot(Optional.empty(), Optional.empty(), Optional.empty()),
+                view.loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(fence)));
+
+        for (MvccSnapshot snapshot : snapshots) {
+            PluginDrivenMvccSnapshot pin = Assertions.assertInstanceOf(PluginDrivenMvccSnapshot.class, snapshot);
+            Assertions.assertEquals(-1L, pin.getConnectorSnapshot().getSnapshotId());
+            Assertions.assertNull(pin.getPinnedSchema());
+            Assertions.assertTrue(pin.getNameToPartitionItem().isEmpty());
+            Assertions.assertTrue(pin.getNameToLastModifiedMillis().isEmpty());
+            Assertions.assertSame(f.latestCacheValue, view.getSchemaCacheValue(Optional.of(pin)).get());
+        }
+        Mockito.verifyNoInteractions(f.metadata);
+    }
+
+    @Test
+    public void testViewSnapshotRejectsScanParamsWithoutTableMetadata() {
+        Fixture f = Fixture.partitioned();
+        PluginDrivenMvccExternalTable view = Mockito.spy(f.table);
+        Mockito.doReturn(true).when(view).isView();
+        PluginDrivenMvccSnapshot fence = new PluginDrivenMvccSnapshot(
+                ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID).build(),
+                Collections.emptyMap(), Collections.emptyMap());
+        Map<String, String> incrementalParams = new HashMap<>();
+        incrementalParams.put("startSnapshotId", "1");
+        incrementalParams.put("endSnapshotId", "5");
+        List<TableScanParams> selectors = Arrays.asList(
+                new TableScanParams(TableScanParams.BRANCH,
+                        Collections.emptyMap(), Collections.singletonList("b1")),
+                new TableScanParams(TableScanParams.BRANCH,
+                        Collections.singletonMap(TableScanParams.PARAMS_NAME, "b1"), Collections.emptyList()),
+                new TableScanParams(TableScanParams.TAG,
+                        Collections.emptyMap(), Collections.singletonList("t1")),
+                new TableScanParams(TableScanParams.TAG,
+                        Collections.singletonMap(TableScanParams.PARAMS_NAME, "t1"), Collections.emptyList()),
+                new TableScanParams(TableScanParams.INCREMENTAL_READ, incrementalParams, Collections.emptyList()),
+                new TableScanParams(TableScanParams.OPTIONS,
+                        Collections.singletonMap("scan.snapshot-id", "7"), Collections.emptyList()));
+
+        for (TableScanParams selector : selectors) {
+            List<UnsupportedOperationException> errors = Arrays.asList(
+                    Assertions.assertThrows(UnsupportedOperationException.class,
+                            () -> view.loadSnapshot(Optional.empty(), Optional.of(selector))),
+                    Assertions.assertThrows(UnsupportedOperationException.class,
+                            () -> view.loadSnapshot(Optional.empty(), Optional.of(selector), Optional.empty())),
+                    Assertions.assertThrows(UnsupportedOperationException.class,
+                            () -> view.loadSnapshot(Optional.empty(), Optional.of(selector), Optional.of(fence))));
+            for (UnsupportedOperationException error : errors) {
+                Assertions.assertEquals("view not supported with scan params: @" + selector.getParamType(),
+                        error.getMessage());
+            }
+        }
+        Mockito.verifyNoInteractions(f.metadata);
+    }
+
+    @Test
     public void testLoadSnapshotEmptyMaterializes() {
         Fixture f = Fixture.partitioned();
         MvccSnapshot snap = f.table.loadSnapshot(Optional.empty(), Optional.empty());
@@ -668,6 +1032,123 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void testDeferredPruningPinRetainsLatestSchemaThroughMtmvWarmup() {
+        Fixture fixture = Fixture.timeTravelConnectorPartitionPruning();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder()
+                .snapshotId(PINNED_SNAPSHOT_ID).schemaId(Fixture.TT_SCHEMA_ID).retainSchema(true).build();
+        Mockito.when(fixture.metadata.beginQuerySnapshot(fixture.session, fixture.handle))
+                .thenReturn(Optional.of(snapshot));
+
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+
+        Assertions.assertTrue(deferred.isPartitionViewDeferred());
+        Assertions.assertEquals("v1", deferred.getPinnedSchema().getSchema().get(0).getName());
+        Assertions.assertSame(deferred.getPinnedSchema(),
+                fixture.table.getSchemaCacheValue(Optional.of(deferred)).orElseThrow());
+        Mockito.verify(fixture.metadata, Mockito.never()).listPartitions(
+                Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(fixture.metadata).getTableSchema(fixture.session, fixture.pinnedHandle, snapshot);
+
+        PluginDrivenMvccSnapshot materialized = (PluginDrivenMvccSnapshot)
+                fixture.table.materializePartitionViewForMtmv(deferred);
+
+        Assertions.assertTrue(materialized.isPartitionViewMaterialized());
+        Assertions.assertSame(deferred.getPinnedSchema(), materialized.getPinnedSchema());
+        Assertions.assertSame(materialized.getPinnedSchema(),
+                fixture.table.getSchemaCacheValue(Optional.of(materialized)).orElseThrow());
+        ListPartitionItem item = (ListPartitionItem) materialized.getNameToPartitionItem().get("dt=2024-01-01");
+        Assertions.assertEquals(PrimitiveType.STRING,
+                item.getItems().get(0).getKeys().get(0).getType().getPrimitiveType());
+        Mockito.verify(fixture.metadata).listPartitions(
+                fixture.session, fixture.pinnedHandle, Optional.empty());
+    }
+
+    @Test
+    public void testDeferredPruningPinRetainsSchemaWhenMtmvHandleDisappears() {
+        Fixture fixture = Fixture.timeTravelConnectorPartitionPruning();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder()
+                .snapshotId(PINNED_SNAPSHOT_ID).schemaId(Fixture.TT_SCHEMA_ID).retainSchema(true).build();
+        Mockito.when(fixture.metadata.beginQuerySnapshot(fixture.session, fixture.handle))
+                .thenReturn(Optional.of(snapshot));
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(fixture.metadata.getTableHandle(fixture.session, "REMOTE_DB", "REMOTE_TBL"))
+                .thenReturn(Optional.empty());
+
+        PluginDrivenMvccSnapshot unavailable = (PluginDrivenMvccSnapshot)
+                fixture.table.materializePartitionViewForMtmv(deferred);
+
+        Assertions.assertTrue(unavailable.isPartitionViewUnavailable());
+        Assertions.assertSame(deferred.getPinnedSchema(), unavailable.getPinnedSchema());
+        Assertions.assertFalse(fixture.table.getNameToPartitionItemsForScan(Optional.of(unavailable)).isPresent());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> fixture.table.getAndCopyPartitionItems(Optional.of(unavailable)));
+    }
+
+    @Test
+    public void testDeferredPruningPinDoesNotRetainSchemaWithoutOptIn() {
+        Fixture fixture = Fixture.timeTravelConnectorPartitionPruning();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder()
+                .snapshotId(PINNED_SNAPSHOT_ID).schemaId(Fixture.TT_SCHEMA_ID).build();
+        Mockito.when(fixture.metadata.beginQuerySnapshot(fixture.session, fixture.handle))
+                .thenReturn(Optional.of(snapshot));
+
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+
+        Assertions.assertTrue(deferred.isPartitionViewDeferred());
+        Assertions.assertNull(deferred.getPinnedSchema());
+        Assertions.assertSame(fixture.latestCacheValue,
+                fixture.table.getSchemaCacheValue(Optional.of(deferred)).orElseThrow());
+        Mockito.verify(fixture.metadata, Mockito.never()).applySnapshot(
+                Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(fixture.metadata, Mockito.never()).getTableSchema(
+                Mockito.any(), Mockito.any(), Mockito.any(ConnectorMvccSnapshot.class));
+    }
+
+    @Test
+    public void testDeferredPruningPinWithUnknownSchemaIdKeepsLatestSchema() {
+        Fixture fixture = Fixture.timeTravelConnectorPartitionPruning();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder()
+                .snapshotId(PINNED_SNAPSHOT_ID).retainSchema(true).build();
+        Mockito.when(fixture.metadata.beginQuerySnapshot(fixture.session, fixture.handle))
+                .thenReturn(Optional.of(snapshot));
+
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+
+        Assertions.assertTrue(deferred.isPartitionViewDeferred());
+        Assertions.assertNull(deferred.getPinnedSchema());
+        Assertions.assertSame(fixture.latestCacheValue,
+                fixture.table.getSchemaCacheValue(Optional.of(deferred)).orElseThrow());
+        Mockito.verify(fixture.metadata, Mockito.never()).getTableSchema(
+                Mockito.any(), Mockito.any(), Mockito.any(ConnectorMvccSnapshot.class));
+    }
+
+    @Test
+    public void testDeferredPruningPinRejectsDuplicateRetainedSchemaColumns() {
+        Fixture fixture = Fixture.timeTravelConnectorPartitionPruning();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder()
+                .snapshotId(PINNED_SNAPSHOT_ID).schemaId(Fixture.TT_SCHEMA_ID).retainSchema(true).build();
+        ConnectorTableSchema schema = new ConnectorTableSchema("REMOTE_TBL", Arrays.asList(
+                new ConnectorColumn("id", ConnectorType.of("INT"), "", true, null),
+                new ConnectorColumn("ID", ConnectorType.of("INT"), "", true, null)),
+                "", Collections.emptyMap());
+        Mockito.when(fixture.metadata.beginQuerySnapshot(fixture.session, fixture.handle))
+                .thenReturn(Optional.of(snapshot));
+        Mockito.when(fixture.metadata.getTableSchema(fixture.session, fixture.pinnedHandle, snapshot))
+                .thenReturn(schema);
+
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> fixture.table.loadSnapshot(Optional.empty(), Optional.empty()));
+
+        Assertions.assertEquals("Duplicate column name found: ID", error.getMessage());
+        Mockito.verify(fixture.metadata, Mockito.never()).listPartitions(
+                Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
     public void testLatestRangeUsesPinnedPartitionTypeAndArity() {
         Fixture f = pinnedPartitionFixture();
         Mockito.when(f.metadata.getMvccPartitionView(f.session, f.pinnedHandle))
@@ -678,6 +1159,27 @@ public class PluginDrivenMvccExternalTableTest {
         Assertions.assertEquals(1, item.getItems().lowerEndpoint().getKeys().size());
         Assertions.assertEquals(Type.INT, item.getItems().lowerEndpoint().getKeys().get(0).getType());
         Assertions.assertEquals("10", item.getItems().lowerEndpoint().getKeys().get(0).getStringValue());
+    }
+
+    @Test
+    public void testPartitionViewReuseStillChecksConnectorAndPinsSnapshot() {
+        Fixture f = pinnedPartitionFixture();
+        List<ConnectorPartitionInfo> parts = Collections.singletonList(cpi("key=10", TS_2024_01_01));
+        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(parts);
+        PluginDrivenMvccSnapshot first = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        PluginDrivenMvccSnapshot second = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Assertions.assertNotSame(first, second);
+        Assertions.assertSame(first.getNameToPartitionItem(), second.getNameToPartitionItem());
+        Mockito.verify(f.metadata, Mockito.times(2)).beginQuerySnapshot(f.session, f.handle);
+        Mockito.verify(f.metadata, Mockito.times(2))
+                .listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any());
+        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenThrow(new IllegalStateException("listing denied"));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> f.table.loadSnapshot(Optional.empty(), Optional.empty()));
     }
 
     @Test
@@ -753,6 +1255,480 @@ public class PluginDrivenMvccExternalTableTest {
                 "", Collections.singletonMap(ConnectorTableSchema.PARTITION_COLUMNS_KEY, "key"));
         Mockito.when(f.metadata.getTableSchema(f.session, f.pinnedHandle, snapshot)).thenReturn(schema);
         return f;
+    }
+
+    @Test
+    public void testConnectorPartitionPruningLatestSnapshotDefersPartitionEnumeration() {
+        Fixture f = Fixture.connectorPartitionPruning();
+
+        Assertions.assertTrue(f.table.supportsLatestSnapshotPreload(),
+                "the lightweight connector snapshot must be preloaded before internal table locks are taken");
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        Assertions.assertEquals(PINNED_SNAPSHOT_ID, pin.getConnectorSnapshot().getSnapshotId());
+        Assertions.assertTrue(pin.isPartitionViewDeferred());
+        Assertions.assertTrue(pin.getNameToPartitionItem().isEmpty(),
+                "a connector-filtered table must not enumerate every partition while binding the latest snapshot");
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testQueryTimeMvConsumersReuseThePreLockPartitionView() throws AnalysisException {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        Map<String, PartitionItem> preloadedView = Collections.singletonMap(
+                "dt=2024-01-01", Mockito.mock(PartitionItem.class));
+
+        ExternalTablePreloadInfo preloadInfo = new ExternalTablePreloadInfo(f.table);
+        preloadInfo.markLatestRelation();
+        preloadInfo.markUnfilteredLatestRelation();
+        preloadInfo.setScanPartitionView(Optional.of(preloadedView));
+        StatementContext statementContext = Mockito.mock(StatementContext.class);
+        Mockito.when(statementContext.getExternalTablePreloadInfo(1L)).thenReturn(Optional.of(preloadInfo));
+        Mockito.when(statementContext.getSnapshot(f.table)).thenReturn(Optional.of(lightweight));
+        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
+        Mockito.doCallRealMethod().when(connectContext).setThreadLocalInfo();
+        Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
+
+        ConnectContext previousContext = ConnectContext.get();
+        connectContext.setThreadLocalInfo();
+        try {
+            // These are the two query-time async-MV consumers: candidate validation copies the full map, and
+            // union compensation later looks individual partitions up by name.
+            Map<String, PartitionItem> validationView =
+                    f.table.getAndCopyPartitionItems(Optional.of(lightweight));
+            Map<String, PartitionItem> compensationView =
+                    f.table.getNameToPartitionItems(Optional.of(lightweight));
+
+            Assertions.assertEquals(preloadedView, validationView);
+            Assertions.assertSame(preloadedView, compensationView);
+        } finally {
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testQueryTimeMvValidationRejectsUnavailablePreLockPartitionView() {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        ExternalTablePreloadInfo preloadInfo = new ExternalTablePreloadInfo(f.table);
+        preloadInfo.markLatestRelation();
+        preloadInfo.setMtmvPartitionView(Optional.empty());
+        StatementContext statementContext = Mockito.mock(StatementContext.class);
+        Mockito.when(statementContext.getExternalTablePreloadInfo(1L)).thenReturn(Optional.of(preloadInfo));
+        Mockito.when(statementContext.getSnapshot(f.table)).thenReturn(Optional.of(lightweight));
+        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
+        Mockito.doCallRealMethod().when(connectContext).setThreadLocalInfo();
+        Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
+
+        ConnectContext previousContext = ConnectContext.get();
+        connectContext.setThreadLocalInfo();
+        try {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> f.table.getAndCopyPartitionItems(Optional.of(lightweight)));
+
+            Assertions.assertEquals("Partition view is unavailable for table tbl", error.getDetailMessage());
+            Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                    Mockito.any(), Mockito.any(), Mockito.any());
+        } finally {
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testFilteredQueryMvMappingUsesFullPreLockViewWithoutWarmingScanView() throws AnalysisException {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        Map<String, PartitionItem> fullMappingView = Collections.singletonMap(
+                "dt=2024-01-01", Mockito.mock(PartitionItem.class));
+
+        ExternalTablePreloadInfo preloadInfo = new ExternalTablePreloadInfo(f.table);
+        preloadInfo.markLatestRelation();
+        preloadInfo.setMtmvPartitionView(Optional.of(fullMappingView));
+        StatementContext statementContext = Mockito.mock(StatementContext.class);
+        Mockito.when(statementContext.getExternalTablePreloadInfo(1L)).thenReturn(Optional.of(preloadInfo));
+        Mockito.when(statementContext.getSnapshot(f.table)).thenReturn(Optional.of(lightweight));
+        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
+        Mockito.doCallRealMethod().when(connectContext).setThreadLocalInfo();
+        Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
+
+        ConnectContext previousContext = ConnectContext.get();
+        connectContext.setThreadLocalInfo();
+        try {
+            Map<String, PartitionItem> mappingView =
+                    f.table.getAndCopyPartitionItems(Optional.of(lightweight));
+
+            Assertions.assertEquals(fullMappingView, mappingView);
+            Assertions.assertFalse(preloadInfo.hasScanPartitionView(),
+                    "the filtered scan must still materialize its predicate-pruned view independently");
+            Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                    Mockito.any(), Mockito.any(), Mockito.any());
+        } finally {
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testQueryTimeMvValidationPreservesAuthoritativeEmptyFullView() throws AnalysisException {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        ExternalTablePreloadInfo preloadInfo = new ExternalTablePreloadInfo(f.table);
+        preloadInfo.markLatestRelation();
+        preloadInfo.setMtmvPartitionView(Optional.of(Collections.emptyMap()));
+        StatementContext statementContext = Mockito.mock(StatementContext.class);
+        Mockito.when(statementContext.getExternalTablePreloadInfo(1L)).thenReturn(Optional.of(preloadInfo));
+        Mockito.when(statementContext.getSnapshot(f.table)).thenReturn(Optional.of(lightweight));
+        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
+        Mockito.doCallRealMethod().when(connectContext).setThreadLocalInfo();
+        Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
+
+        ConnectContext previousContext = ConnectContext.get();
+        connectContext.setThreadLocalInfo();
+        try {
+            Map<String, PartitionItem> mappingView =
+                    f.table.getAndCopyPartitionItems(Optional.of(lightweight));
+
+            Assertions.assertTrue(mappingView.isEmpty(),
+                    "an authoritative empty view must not be mistaken for an unavailable one");
+            Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                    Mockito.any(), Mockito.any(), Mockito.any());
+        } finally {
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testMtmvCreationMaterializesPartitionViewWithoutAnExistingCandidate() throws AnalysisException {
+        Fixture fixture = Fixture.connectorPartitionPruning(Type.DATEV2, Collections.singletonList(
+                cpiWithPartitionValueMap("dt=2024-01-01", TS_2024_01_01)));
+        Mockito.when(((PluginDrivenExternalCatalog) fixture.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_METADATA_PRELOAD));
+        MvccSnapshot lightweight = fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+        MTMVPartitionInfo partitionInfo = Mockito.mock(MTMVPartitionInfo.class);
+        Mockito.when(partitionInfo.getPctTables()).thenReturn(Collections.singleton(fixture.table));
+        withContextSnapshot(fixture.table, lightweight, () -> {
+            StatementContext statement = ConnectContext.get().getStatementContext();
+            statement.registerExternalTableForPreload(fixture.table, Optional.empty(), Optional.empty());
+            Assertions.assertTrue(statement.getExternalTablePreloadInfo(fixture.table.getId()).isPresent());
+            Assertions.assertTrue(statement.getCandidateMTMVs().isEmpty());
+
+            Deencapsulation.invoke(CreateMTMVInfo.class, "preloadCreationPartitionViews",
+                    ConnectContext.get(), partitionInfo);
+            MvccSnapshot materialized = statement.getSnapshot(fixture.table).get();
+            Assertions.assertTrue(((PluginDrivenMvccSnapshot) materialized).isPartitionViewMaterialized());
+            Assertions.assertSame(((PluginDrivenMvccSnapshot) lightweight).getConnectorSnapshot(),
+                    ((PluginDrivenMvccSnapshot) materialized).getConnectorSnapshot());
+
+            try {
+                Assertions.assertEquals(Collections.singleton("dt=2024-01-01"),
+                        fixture.table.getAndCopyPartitionItems(Optional.of(materialized)).keySet());
+            } catch (AnalysisException exception) {
+                throw new AssertionError(exception);
+            }
+            Mockito.verify(fixture.metadata, Mockito.times(1)).listPartitions(
+                    Mockito.eq(fixture.session), Mockito.eq(fixture.pinnedHandle), Mockito.eq(Optional.empty()));
+        });
+    }
+
+    @Test
+    public void testConnectorPartitionPruningMaterializesFullViewForExplicitConsumer() {
+        Fixture f = Fixture.connectorPartitionPruning();
+        f.table.loadSnapshot(Optional.empty(), Optional.empty());
+
+        Map<String, PartitionItem> partitions = f.table.getNameToPartitionItems(Optional.empty());
+
+        Assertions.assertEquals(2, partitions.size());
+        Mockito.verify(f.metadata).listPartitions(
+                Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.eq(Optional.empty()));
+    }
+
+    @Test
+    public void testConnectorPartitionPruningMaterializesMtmvSnapshotBeforeLock() {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        PluginDrivenMvccSnapshot materialized = (PluginDrivenMvccSnapshot)
+                f.table.materializePartitionViewForMtmv(lightweight);
+
+        Assertions.assertEquals(2, materialized.getNameToPartitionItem().size());
+        Assertions.assertEquals(materialized.getNameToPartitionItem(),
+                f.table.getNameToPartitionItems(Optional.of(materialized)));
+        Assertions.assertSame(materialized.getNameToPartitionItem(),
+                f.table.getNameToPartitionItemsForScan(Optional.of(materialized)).get(),
+                "a valid materialized scan view must reuse the pin without another listing");
+        // The full view must be enumerated from the SNAPSHOT-PINNED handle: the MTMV alignment then sees the
+        // generation this statement pinned, not whatever the latest handle happens to list.
+        Mockito.verify(f.metadata).applySnapshot(Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+        Mockito.verify(f.metadata).listPartitions(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.eq(Optional.empty()));
+    }
+
+    @Test
+    public void testMaterializedEmptyMtmvSnapshotIsNotRehydrated() {
+        Fixture f = Fixture.connectorPartitionPruning(Type.DATEV2, Collections.emptyList());
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        PluginDrivenMvccSnapshot materialized = (PluginDrivenMvccSnapshot)
+                f.table.materializePartitionViewForMtmv(lightweight);
+
+        org.junit.jupiter.api.Assertions.assertTrue(materialized.getNameToPartitionItem().isEmpty(),
+                "a real zero-partition table must keep its authoritative empty view");
+        org.junit.jupiter.api.Assertions.assertTrue(materialized.isPartitionViewMaterialized());
+        org.junit.jupiter.api.Assertions.assertTrue(
+                f.table.getNameToPartitionItems(Optional.of(materialized)).isEmpty(),
+                "the materialized-empty pin must not be mistaken for the lightweight deferred pin");
+        Optional<Map<String, PartitionItem>> scanView =
+                f.table.getNameToPartitionItemsForScan(Optional.of(materialized));
+        Assertions.assertTrue(scanView.isPresent(), "a real empty view is available, not invalid");
+        Assertions.assertSame(materialized.getNameToPartitionItem(), scanView.get());
+        Assertions.assertFalse(f.table.applyPartitionFilterForScan(Optional.of(materialized),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01")).isPresent());
+        Mockito.verify(f.metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata).applySnapshot(Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.times(1)).listPartitions(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.eq(Optional.empty()));
+    }
+
+    @Test
+    public void testMtmvWarmupDegradesOnUnrepresentableTypedPartition() {
+        // A scheduled SELF_MANAGE MTMV refresh warms the partitioned Hive base before it takes its base-table
+        // locks. An HMS/API-created DATE partition `dt=not-a-date` cannot be represented in the DATE column, so
+        // the LIST path's per-partition contract must hold here: skip that partition, leave the item map short
+        // of the listed names, and let isPartitionInvalid() degrade the base table to UNPARTITIONED so the
+        // whole-MV refresh continues as a scan-all. Failing loud (the eager MTMV-alignment build) would abort
+        // the task instead.
+        Fixture f = Fixture.connectorPartitionPruning(Type.DATEV2, Arrays.asList(
+                cpiWithPartitionValueMap("dt=2024-01-01", TS_2024_01_01),
+                cpiWithPartitionValueMap("dt=not-a-date", TS_2024_02_02)));
+        PluginDrivenMvccSnapshot lightweight = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+
+        PluginDrivenMvccSnapshot materialized = (PluginDrivenMvccSnapshot)
+                f.table.materializePartitionViewForMtmv(lightweight);
+
+        Assertions.assertTrue(materialized.isPartitionViewMaterialized());
+        Assertions.assertEquals(1, materialized.getNameToPartitionItem().size(),
+                "the unrepresentable partition is skipped, not thrown");
+        Assertions.assertTrue(materialized.isPartitionInvalid(),
+                "the short item map must mark the pin invalid so the base degrades to UNPARTITIONED");
+        Assertions.assertEquals(PartitionType.UNPARTITIONED,
+                f.table.getPartitionType(Optional.of(materialized)));
+        Assertions.assertTrue(f.table.getPartitionColumns(Optional.of(materialized)).isEmpty());
+        Assertions.assertSame(lightweight.getConnectorSnapshot(), materialized.getConnectorSnapshot());
+        Assertions.assertFalse(f.table.getNameToPartitionItemsForScan(Optional.of(materialized)).isPresent(),
+                "an invalid materialized pin must not expose its partial item map to scan finalization");
+        Assertions.assertTrue(f.table.initSelectedPartitions(Optional.of(materialized)).isNotPruned());
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> f.table.getNameToPartitionItems(Optional.of(materialized)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> f.table.getAndCopyPartitionItems(Optional.of(materialized)));
+        Assertions.assertFalse(f.table.applyPartitionFilterForScan(Optional.of(materialized),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01")).isPresent());
+        Mockito.verify(f.metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        // Enumerated from the SNAPSHOT-PINNED handle, exactly as the data scan reads it.
+        Mockito.verify(f.metadata).applySnapshot(Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+        Mockito.verify(f.metadata).listPartitions(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.eq(Optional.empty()));
+    }
+
+    @Test
+    public void testConnectorPartitionPruningPinsSnapshotBeforeFilteredMaterialization() {
+        Fixture f = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        Mockito.when(f.metadata.applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.empty());
+
+        Optional<PluginDrivenExternalTable.ConnectorFilteredPartitionView> view =
+                f.table.applyPartitionFilterForScan(Optional.of(pin),
+                        new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01"));
+
+        // A declined filter falls back to the unfiltered view, and the predicate must have been applied to the
+        // SNAPSHOT-PINNED handle: pruning against the freshly resolved base handle could describe a generation
+        // the data scan will never read (e.g. list nothing after a partition was dropped).
+        Assertions.assertFalse(view.isPresent(), "a declined filter falls back to the unfiltered view");
+        Mockito.verify(f.metadata).applySnapshot(Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+        Mockito.verify(f.metadata).applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
+    }
+
+    @Test
+    public void testMaterializedMtmvPinDeclinesLiveConnectorFilter() {
+        Fixture fixture = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+        PluginDrivenMvccSnapshot materialized = (PluginDrivenMvccSnapshot)
+                fixture.table.materializePartitionViewForMtmv(deferred);
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01");
+
+        Assertions.assertFalse(fixture.table.applyPartitionFilterForScan(Optional.of(materialized), predicate)
+                .isPresent());
+        Assertions.assertSame(materialized.getNameToPartitionItem(),
+                fixture.table.getNameToPartitionItemsForScan(Optional.of(materialized)).orElseThrow());
+        Mockito.verify(fixture.metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(fixture.metadata, Mockito.times(1)).listPartitions(
+                fixture.session, fixture.pinnedHandle, Optional.empty());
+    }
+
+    @Test
+    public void testDeferredPruningPinStillAllowsConnectorFilter() {
+        Fixture fixture = Fixture.connectorPartitionPruning();
+        PluginDrivenMvccSnapshot deferred = (PluginDrivenMvccSnapshot)
+                fixture.table.loadSnapshot(Optional.empty(), Optional.empty());
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01");
+        FilterApplicationResult<ConnectorTableHandle> result =
+                new FilterApplicationResult<>(fixture.pinnedHandle, predicate, false);
+        Mockito.when(fixture.metadata.applyFilter(
+                Mockito.eq(fixture.session), Mockito.eq(fixture.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.of(result));
+
+        PluginDrivenExternalTable.ConnectorFilteredPartitionView view =
+                fixture.table.applyPartitionFilterForScan(Optional.of(deferred), predicate).orElseThrow();
+
+        Assertions.assertSame(result, view.getFilterResult());
+        Assertions.assertEquals(2, view.getItems().size());
+        Mockito.verify(fixture.metadata).applyFilter(
+                Mockito.eq(fixture.session), Mockito.eq(fixture.pinnedHandle), Mockito.any());
+        Mockito.verify(fixture.metadata).listPartitions(
+                fixture.session, fixture.pinnedHandle, Optional.of(predicate));
+    }
+
+    @Test
+    public void testScanPartitionViewDegradesWhenATypedValueIsUnrepresentable() {
+        // A value that cannot be represented in its partition column type must NOT abort the query: the scan
+        // view becomes UNAVAILABLE so the caller reads every partition (pruning is only an optimization).
+        Fixture f = Fixture.connectorPartitionPruning(Type.DATEV2, Arrays.asList(
+                cpiWithPartitionValueMap("dt=2024-01-01", TS_2024_01_01),
+                cpiWithPartitionValueMap("dt=not-a-date", TS_2024_02_02)));
+
+        Optional<Map<String, PartitionItem>> view = f.table.getNameToPartitionItemsForScan(Optional.empty());
+
+        Assertions.assertFalse(view.isPresent(), "an unrepresentable entry disables pruning instead of failing");
+    }
+
+    @Test
+    public void testScanPartitionViewKeepsExplicitlyNonNullSentinelValue() {
+        // A connector-supplied sentinel string marked NOT NULL is a real value, so the view stays available.
+        // (The same string flagged NULL would instead become a typed NullLiteral.)
+        Fixture f = Fixture.connectorPartitionPruning(Type.STRING, Collections.singletonList(
+                cpiNull("dt=__HIVE_DEFAULT_PARTITION__", TS_2024_01_01, false)));
+
+        Optional<Map<String, PartitionItem>> view = f.table.getNameToPartitionItemsForScan(Optional.empty());
+
+        Assertions.assertTrue(view.isPresent(), "an explicitly non-NULL sentinel is a representable value");
+        Assertions.assertEquals(1, view.get().size());
+    }
+
+    // Another engine re-created the table with the partition keys (q, p) instead of (p, q). The connector has already
+    // reloaded its table and lists the partitions with the new keys; FE's schema cache is reloaded later.
+
+    @Test
+    public void testScanPartitionViewBindsReorderedKeysByName() {
+        // MUTATION: binding the values by position -> p=20 and q=10, so WHERE p = 10 prunes the partition -> red.
+        String nullPartition = "q=" + ConnectorPartitionValues.NULL_PARTITION_NAME + "/p=30";
+        Fixture f = Fixture.connectorPartitionPruning(Type.INT, Arrays.asList(
+                cpiKeyed("q=20/p=10", Arrays.asList(false, false), Collections.emptyList()),
+                cpiKeyed(nullPartition, Arrays.asList(true, false), Collections.emptyList())));
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("INT"), 10);
+        Mockito.when(f.metadata.applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.of(new FilterApplicationResult<>(f.pinnedHandle, predicate, false)));
+
+        for (Map<String, PartitionItem> view : Arrays.asList(
+                f.table.getNameToPartitionItemsForScan(Optional.of(pin)).orElseThrow(),
+                f.table.applyPartitionFilterForScan(Optional.of(pin), predicate).orElseThrow().getItems())) {
+            Assertions.assertEquals(Arrays.asList("10", "20"), keyValues(view, "q=20/p=10"));
+            Assertions.assertEquals(Arrays.asList("30", null), keyValues(view, nullPartition));
+        }
+    }
+
+    @Test
+    public void testEagerPartitionViewFollowsTheOrderOfTheColumns() {
+        // Both listings hold the same values and the columns the same types. MUTATION: ordering the values after the
+        // view cache was asked -> the view built for the old columns is served to the new ones -> red.
+        Fixture f = Fixture.with(Collections.singletonList(
+                cpiKeyed("q=20/p=10", Collections.emptyList(), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+
+        cachePartitionColumns(f, new Column("q", Type.INT), new Column("p", Type.INT));
+        Assertions.assertEquals(Arrays.asList("20", "10"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+    }
+
+    @Test
+    public void testReorderedValuesKeepTheirOwnTypes() {
+        // MUTATION: leaving the types in the listed order -> "x" is parsed as an INT and the partition is lost -> red.
+        Fixture f = Fixture.with(Collections.singletonList(cpiKeyed("q=x/p=10", Collections.emptyList(),
+                Arrays.asList(ConnectorType.of("STRING"), ConnectorType.of("INT")))), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.STRING));
+
+        Assertions.assertEquals(Arrays.asList("10", "x"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=x/p=10"));
+    }
+
+    @Test
+    public void testListedOrderIsKeptWhenTheValueMapHasAnotherOrder() {
+        // The keys of a map that does not list the values in their order tell no positions, and the values are in the
+        // order of the columns already. MUTATION: trusting the order of the map -> p=20, q=10 -> red.
+        Map<String, String> otherOrder = new LinkedHashMap<>();
+        otherOrder.put("q", "20");
+        otherOrder.put("p", "10");
+        Fixture f = Fixture.with(Collections.singletonList(new ConnectorPartitionInfo("p=10/q=20", otherOrder,
+                Collections.emptyMap(), Arrays.asList("10", "20"), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "p=10/q=20"));
+    }
+
+    @Test
+    public void testConnectorPartitionPruningUsesOnDemandMtmvFreshness() throws AnalysisException {
+        Fixture f = Fixture.connectorPartitionPruning();
+        flagPinLastModified(f);
+        Mockito.when(f.metadata.getPartitionFreshnessMillis(Mockito.any(), Mockito.any(),
+                Mockito.eq("dt=2024-01-01"))).thenReturn(OptionalLong.of(TS_2024_01_01));
+
+        MTMVTimestampSnapshot snapshot = (MTMVTimestampSnapshot) f.table.getPartitionSnapshot(
+                "dt=2024-01-01", null, Optional.empty());
+
+        Assertions.assertEquals(TS_2024_01_01, snapshot.getSnapshotVersion());
     }
 
     @Test
@@ -1022,6 +1998,50 @@ public class PluginDrivenMvccExternalTableTest {
                 e.getMessage());
     }
 
+    @Test
+    public void testBranchWithSnapshotIsQualifiedOnlyForAConnectorThatDeclaresIt() {
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        // Without SUPPORTS_BRANCH_TIME_TRAVEL the connector would read its main chain: rejected as before.
+        Fixture plain = Fixture.timeTravel();
+        RuntimeException rejected = Assertions.assertThrows(RuntimeException.class,
+                () -> plain.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev)));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.",
+                rejected.getMessage());
+        Mockito.verify(plain.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev));
+        // MUTATION: dropping the branch (the bare snapshot spec) reads version 2 of the main chain -> red.
+        Assertions.assertEquals(ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev"), f.captureSpec());
+
+        Fixture timed = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) timed.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        timed.table.loadSnapshot(Optional.of(TableSnapshot.timeOf("2026-09-19 13:06:10")),
+                Optional.of(new TableScanParams(TableScanParams.BRANCH,
+                        Collections.singletonMap(TableScanParams.PARAMS_NAME, "dev"), Collections.emptyList())));
+        Assertions.assertEquals(ConnectorTimeTravelSpec.timestamp("2026-09-19 13:06:10", false).withinBranch("dev"),
+                timed.captureSpec());
+    }
+
+    @Test
+    public void testOnlyABranchCombinesWithASnapshotEvenForAConnectorThatDeclaresIt() {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("1")),
+                        Optional.of(new TableScanParams(TableScanParams.TAG,
+                                Collections.singletonMap(TableScanParams.PARAMS_NAME, "t1"),
+                                Collections.emptyList()))));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.", e.getMessage());
+        Mockito.verify(f.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     // ==================== loadSnapshot: not-found translation ====================
 
     @Test
@@ -1067,6 +2087,31 @@ public class PluginDrivenMvccExternalTableTest {
                 "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00");
     }
 
+    @Test
+    public void testNotFoundTranslationNamesTheBranchASnapshotWasResolvedIn() {
+        // A spec qualified with an @branch was resolved on the branch's own chain, whose versions and times are
+        // not the main chain's, so the message names the branch.
+        // MUTATION: leaving the branch out of the message makes this red.
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        assertNotFoundInBranch(TableSnapshot.versionOf("9"), dev, "can't find snapshot by id: 9 in branch dev");
+        assertNotFoundInBranch(TableSnapshot.versionOf("no_such_ref"), dev,
+                "can't find snapshot by tag: no_such_ref in branch dev");
+        assertNotFoundInBranch(TableSnapshot.timeOf("2024-01-01 00:00:00"), dev,
+                "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00 in branch dev");
+    }
+
+    private void assertNotFoundInBranch(TableSnapshot ts, TableScanParams branch, String expectedMsg) {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        Mockito.when(f.metadata.resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any()))
+                .thenReturn(Optional.empty());
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(ts), Optional.of(branch)));
+        Assertions.assertEquals(expectedMsg, e.getMessage());
+    }
+
     private void assertNotFound(TableSnapshot ts, Optional<TableScanParams> sp, String expectedMsg) {
         Fixture f = Fixture.timeTravel();
         // Connector resolves the spec to "not found".
@@ -1084,7 +2129,7 @@ public class PluginDrivenMvccExternalTableTest {
 
     @Test
     public void testSuccessfulTimeTravelPinsSnapshotAndAtSnapshotSchemaNoPartitions() {
-        Fixture f = Fixture.timeTravel();
+        Fixture f = Fixture.timeTravelConnectorPartitionPruning();
         PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
                 Optional.of(TableSnapshot.versionOf("7")), Optional.empty());
 
@@ -1099,6 +2144,18 @@ public class PluginDrivenMvccExternalTableTest {
                 "a connector that cannot list AT the pin must not have its partitions listed");
         Assertions.assertTrue(pin.getNameToLastModifiedMillis().isEmpty(),
                 "a connector that cannot list AT the pin must not have its partitions listed");
+        Assertions.assertTrue(pin.isPartitionViewUnavailable(),
+                "a snapshot-blind historical pin must be distinguished from a deferred latest view");
+        Assertions.assertEquals(PartitionType.UNPARTITIONED, f.table.getPartitionType(Optional.of(pin)));
+        Assertions.assertTrue(f.table.initSelectedPartitions(Optional.of(pin)).isNotPruned());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> f.table.getAndCopyPartitionItems(Optional.of(pin)));
+        Assertions.assertFalse(f.table.getNameToPartitionItemsForScan(Optional.of(pin)).isPresent(),
+                "an unavailable historical partition view must force scan-all without re-listing latest");
+        Assertions.assertTrue(f.table.getNameToPartitionItems(Optional.of(pin)).isEmpty(),
+                "an unavailable historical partition view must not be re-enumerated by map consumers");
+        Assertions.assertSame(pin, f.table.materializePartitionViewForMtmv(pin),
+                "MTMV materialization must preserve an unavailable historical view");
         Mockito.verify(f.metadata, Mockito.never())
                 .listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
 
@@ -1116,6 +2173,31 @@ public class PluginDrivenMvccExternalTableTest {
                         .collect(Collectors.toList()));
     }
 
+    @Test
+    public void testSnapshotBlindHistoricalFilterDeclinesBeforeEmptyLatestListing() {
+        assertSnapshotBlindHistoricalFilterDeclined(Collections.emptyList());
+    }
+
+    @Test
+    public void testSnapshotBlindHistoricalFilterDeclinesBeforeNonEmptyLatestListing() {
+        assertSnapshotBlindHistoricalFilterDeclined(
+                Collections.singletonList(cpi("dt=2024-02-02", TS_2024_02_02)));
+    }
+
+    private void assertSnapshotBlindHistoricalFilterDeclined(List<ConnectorPartitionInfo> latestPartitions) {
+        Fixture f = Fixture.timeTravelConnectorPartitionPruning(latestPartitions);
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.of(TableSnapshot.versionOf("7")), Optional.empty());
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01");
+        Mockito.when(f.metadata.applyFilter(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.of(new FilterApplicationResult<>(f.pinnedHandle, predicate, false)));
+
+        Assertions.assertFalse(f.table.applyPartitionFilterForScan(Optional.of(pin), predicate).isPresent(),
+                "a snapshot-blind historical pin must decline connector-filtered materialization");
+        Mockito.verify(f.metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     /**
      * The other half of the same decision: a connector whose listing IS snapshot-exact gets its real
      * partition set into the pin, listed on the SNAPSHOT-APPLIED handle. Without this the pin would carry
@@ -1124,7 +2206,7 @@ public class PluginDrivenMvccExternalTableTest {
      */
     @Test
     public void testTimeTravelPinsTheRealPartitionSetOfASnapshotAwareConnector() {
-        Fixture f = Fixture.timeTravel();
+        Fixture f = Fixture.timeTravelConnectorPartitionPruning();
         Mockito.when(f.metadata.listsPartitionsAtSnapshot(Mockito.any(), Mockito.eq(f.pinnedHandle)))
                 .thenReturn(true);
         // What the table held AT the pin: one partition, where it has two today. Listing the unpinned
@@ -1141,8 +2223,18 @@ public class PluginDrivenMvccExternalTableTest {
                 "the pin must carry the partition set listed at the snapshot");
         Assertions.assertEquals(Collections.singleton("dt=2024-01-01"),
                 pin.getNameToLastModifiedMillis().keySet());
+        Assertions.assertTrue(pin.isPartitionViewMaterialized());
+        Assertions.assertEquals(Collections.singleton("dt=2024-01-01"),
+                f.table.getNameToPartitionItemsForScan(Optional.of(pin)).orElseThrow().keySet(),
+                "scan pruning must reuse the snapshot-consistent materialized view");
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("STRING"), "2024-01-01");
+        Assertions.assertFalse(f.table.applyPartitionFilterForScan(Optional.of(pin), predicate).isPresent(),
+                "a materialized historical pin must be pruned from its captured partition view");
+        Mockito.verify(f.metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
         Mockito.verify(f.metadata).listPartitions(
-                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any());
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.eq(Optional.empty()));
+        Mockito.verify(f.metadata, Mockito.never()).listPartitions(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.eq(Optional.of(predicate)));
         Mockito.verify(f.metadata, Mockito.never()).listPartitions(
                 Mockito.eq(f.session), Mockito.eq(f.handle), Mockito.any());
         // The pinned schema is unaffected by which listing was used.
@@ -1597,12 +2689,40 @@ public class PluginDrivenMvccExternalTableTest {
         Mockito.verify(f.metadata).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
     }
 
+    @Test
+    public void testVersionedPartitionViewSkipsListingOnHitAndKeepsOldPin() throws AnalysisException {
+        Fixture f = Fixture.partitioned();
+        Mockito.when(f.metadata.getPartitionViewVersion(f.session, f.pinnedHandle))
+                .thenReturn(Optional.of("snapshot-1/schema-1/spec-1"));
+        Optional<MvccSnapshot> first = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Optional<MvccSnapshot> again = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Assertions.assertSame(f.table.getNameToPartitionItems(first), f.table.getNameToPartitionItems(again));
+        Mockito.verify(f.metadata, Mockito.times(1)).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+
+        Mockito.when(f.metadata.getPartitionViewVersion(f.session, f.pinnedHandle))
+                .thenReturn(Optional.of("snapshot-2/schema-1/spec-1"));
+        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Collections.singletonList(cpi("dt=2024-02-01", 20L)));
+        Optional<MvccSnapshot> next = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Assertions.assertEquals(Collections.singleton("dt=2024-02-01"),
+                f.table.getNameToPartitionItems(next).keySet());
+        Assertions.assertFalse(f.table.getNameToPartitionItems(first).containsKey("dt=2024-02-01"));
+        Mockito.verify(f.metadata, Mockito.times(2)).listPartitions(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     // ==================== fixtures / helpers ====================
 
     private static ConnectorPartitionInfo cpi(String name, long lastModifiedMillis) {
         return new ConnectorPartitionInfo(name, Collections.emptyMap(), Collections.emptyMap(),
                 ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, lastModifiedMillis,
                 ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), Collections.emptyList());
+    }
+
+    private static ConnectorPartitionInfo cpiWithPartitionValueMap(String name, long lastModifiedMillis) {
+        List<String> values = orderedValuesOf(name);
+        return new ConnectorPartitionInfo(name, Collections.singletonMap("dt", values.get(0)), Collections.emptyMap(),
+                ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, lastModifiedMillis,
+                ConnectorPartitionInfo.UNKNOWN, values, Collections.emptyList());
     }
 
     /**
@@ -1627,6 +2747,33 @@ public class PluginDrivenMvccExternalTableTest {
         return new ConnectorPartitionInfo(name, Collections.emptyMap(), Collections.emptyMap(),
                 ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, lastModifiedMillis,
                 ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), flags);
+    }
+
+    /** Like {@link #cpi} but with the values also keyed by the names of the partition keys, in the listed order. */
+    private static ConnectorPartitionInfo cpiKeyed(String name, List<Boolean> nullFlags,
+            List<ConnectorType> valueTypes) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String segment : name.split("/")) {
+            values.put(segment.substring(0, segment.indexOf('=')), segment.substring(segment.indexOf('=') + 1));
+        }
+        return new ConnectorPartitionInfo(name, values, Collections.emptyMap(),
+                ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, TS_2024_01_01,
+                ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), nullFlags, valueTypes);
+    }
+
+    /** Makes {@code columns} the partition columns in FE's schema cache; the connector's names are the local ones. */
+    private static void cachePartitionColumns(Fixture f, Column... columns) {
+        f.latestCacheValue.getPartitionColumns().clear();
+        f.latestCacheValue.getPartitionColumns().addAll(Arrays.asList(columns));
+        Mockito.when(f.metadata.fromRemoteColumnName(Mockito.eq(f.session), Mockito.eq("REMOTE_DB"),
+                Mockito.eq("REMOTE_TBL"), Mockito.anyString())).thenAnswer(inv -> inv.getArgument(3, String.class));
+    }
+
+    /** The values of a partition in the order of the partition columns, {@code null} for SQL NULL. */
+    private static List<String> keyValues(Map<String, PartitionItem> items, String partitionName) {
+        return ((ListPartitionItem) items.get(partitionName)).getItems().get(0).getKeys().stream()
+                .map(key -> key.isNullLiteral() ? null : key.getStringValue())
+                .collect(Collectors.toList());
     }
 
     /**
@@ -1704,6 +2851,16 @@ public class PluginDrivenMvccExternalTableTest {
                     cpi("dt=2024-02-02", TS_2024_02_02)));
         }
 
+        static Fixture connectorPartitionPruning() {
+            return connectorPartitionPruning(Type.DATEV2, Arrays.asList(
+                    cpiWithPartitionValueMap("dt=2024-01-01", TS_2024_01_01),
+                    cpiWithPartitionValueMap("dt=2024-02-02", TS_2024_02_02)));
+        }
+
+        static Fixture connectorPartitionPruning(Type partitionColType, List<ConnectorPartitionInfo> partitions) {
+            return build(partitions, false, partitionColType, true);
+        }
+
         static Fixture with(List<ConnectorPartitionInfo> partitions) {
             return build(partitions, false);
         }
@@ -1717,6 +2874,16 @@ public class PluginDrivenMvccExternalTableTest {
             return build(Arrays.asList(
                     cpi("dt=2024-01-01", TS_2024_01_01),
                     cpi("dt=2024-02-02", TS_2024_02_02)), true);
+        }
+
+        static Fixture timeTravelConnectorPartitionPruning() {
+            return timeTravelConnectorPartitionPruning(Arrays.asList(
+                    cpi("dt=2024-01-01", TS_2024_01_01),
+                    cpi("dt=2024-02-02", TS_2024_02_02)));
+        }
+
+        static Fixture timeTravelConnectorPartitionPruning(List<ConnectorPartitionInfo> partitions) {
+            return build(partitions, true, Type.DATEV2, true);
         }
 
         /**
@@ -1753,11 +2920,16 @@ public class PluginDrivenMvccExternalTableTest {
         }
 
         private static Fixture build(List<ConnectorPartitionInfo> partitions, boolean timeTravel) {
-            return build(partitions, timeTravel, Type.DATEV2);
+            return build(partitions, timeTravel, Type.DATEV2, false);
         }
 
         private static Fixture build(List<ConnectorPartitionInfo> partitions, boolean timeTravel,
                 Type partitionColType) {
+            return build(partitions, timeTravel, partitionColType, false);
+        }
+
+        private static Fixture build(List<ConnectorPartitionInfo> partitions, boolean timeTravel,
+                Type partitionColType, boolean connectorPartitionPruning) {
             ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
             ConnectorSession session = Mockito.mock(ConnectorSession.class);
             Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
@@ -1834,6 +3006,15 @@ public class PluginDrivenMvccExternalTableTest {
 
             PluginDrivenMvccExternalTable table =
                     new PluginDrivenMvccExternalTable(1L, "tbl", "REMOTE_TBL", catalog, db) {
+                        private final Map<PluginDrivenPartitionView.Key, PluginDrivenPartitionView> views =
+                                new ConcurrentHashMap<>();
+
+                        @Override
+                        PluginDrivenPartitionView cachedPartitionView(PluginDrivenPartitionView.Key key,
+                                Function<PluginDrivenPartitionView.Key, PluginDrivenPartitionView> loader) {
+                            return views.computeIfAbsent(key, loader);
+                        }
+
                         @Override
                         protected synchronized void makeSureInitialized() {
                             // no-op: skip Env-backed catalog/db init
@@ -1844,6 +3025,11 @@ public class PluginDrivenMvccExternalTableTest {
                             // Bypass the live Env-backed schema cache; route the LATEST seam to the
                             // canned value so the real getSchemaCacheValue() override is exercised.
                             return Optional.of(latestCacheValue);
+                        }
+
+                        @Override
+                        public boolean supportsConnectorPartitionPruning() {
+                            return connectorPartitionPruning;
                         }
                     };
             return new Fixture(table, metadata, handle, pinnedHandle, session, latestCacheValue,

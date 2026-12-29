@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// End-to-end test for `ADMIN COMPACT TABLE ... WHERE type = 'BASE'|'CUMULATIVE'|'FULL'`
+// End-to-end test for ADMIN COMPACT TABLE with PROPERTIES
 // under the cloud (storage-compute split) engine.
 //
 // Mirrors test_admin_compact_table.groovy but accounts for cloud specifics:
@@ -99,7 +99,7 @@ suite("test_cloud_admin_compact_table", "p0") {
             "expected >= 5 data rowsets before cumulative, got ${rowsetsBeforeCumu}")
 
     // ---------- case 1: cumulative ----------
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'cumulative'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'cumulative')"
     def afterCumu = waitCompaction("cumulative", rowsetsBeforeCumu)
     assertNotEquals(EPOCH_TIME, afterCumu["last cumulative success time"])
     assertTrue(countDataRowsets(afterCumu) < rowsetsBeforeCumu,
@@ -114,7 +114,7 @@ suite("test_cloud_admin_compact_table", "p0") {
     assertTrue(rowsetsBeforeFull >= 2,
             "expected >= 2 data rowsets before full, got ${rowsetsBeforeFull}")
 
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'full'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'full')"
     def afterFull = waitCompaction("full", rowsetsBeforeFull)
     assertNotEquals(EPOCH_TIME, afterFull["last full success time"])
     assertEquals("[OK]", afterFull["last full status"])
@@ -122,7 +122,7 @@ suite("test_cloud_admin_compact_table", "p0") {
             "cloud full did not reduce rowset count: ${afterFull.rowsets}")
 
     // ---------- case 3: base ----------
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'base'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'base')"
     def afterBase = null
     for (int i = 0; i < 30; i++) {
         afterBase = showTabletCompaction()
@@ -146,13 +146,7 @@ suite("test_cloud_admin_compact_table", "p0") {
 
     // ---------- negative: unknown type ----------
     test {
-        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'UNKNOWN'"
+        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
-    }
-
-    // ---------- negative: no WHERE clause ----------
-    test {
-        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName})"
-        exception "type"
     }
 }

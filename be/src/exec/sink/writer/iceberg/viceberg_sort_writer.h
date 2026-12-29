@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -51,7 +52,7 @@ class RuntimeProfile;
  *
  * Key behaviors:
  * 1. In-memory sorting: Accumulates data in a FullSorter. When accumulated data reaches
- *    _target_file_size_bytes, sorts and flushes to a file, then opens a new writer.
+ *    _target_file_size_bytes, sorts and flushes to a file. The next run starts a new file.
  * 2. Spill to disk: When triggered by the memory management system via trigger_spill(),
  *    sorts and writes data to a SpillStream on disk.
  * 3. Multi-way merge: When closing, merges all spilled streams using a VSortedRunMerger
@@ -92,16 +93,19 @@ public:
     Status close(const Status& status) override;
 
     inline const std::string& file_name() const override {
-        return _iceberg_partition_writer->file_name();
+        return _iceberg_partition_writer ? _iceberg_partition_writer->file_name() : _last_file_name;
     }
 
     inline int file_name_index() const override {
-        return _iceberg_partition_writer->file_name_index();
+        return _iceberg_partition_writer ? _iceberg_partition_writer->file_name_index()
+                                         : _last_file_index;
     }
 
-    inline size_t written_len() const override { return _iceberg_partition_writer->written_len(); }
+    inline size_t written_len() const override {
+        return _iceberg_partition_writer ? _iceberg_partition_writer->written_len() : 0;
+    }
 
-    size_t data_size() const;
+    virtual size_t data_size() const;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) const;
 
@@ -112,9 +116,11 @@ public:
                                                         size_t incoming_bytes) const;
 
     // Called by the memory management system to trigger spilling data to disk
-    Status trigger_spill();
+    virtual Status trigger_spill();
 
 private:
+    friend class IcebergTableSinkOperatorTest;
+
     void _include_spill_merge_reservation(RuntimeState* state, bool eos,
                                           SorterReserveMemory* reservation) const;
 
@@ -122,14 +128,15 @@ private:
     // the optimal batch row count for spill operations
     void _update_spill_block_batch_row_count(const Block& block);
 
-    // Sort in-memory data and flush to a Parquet/ORC file, then open a new writer
+    // Sort in-memory data and flush it to one Parquet/ORC file.
     Status _flush_to_file();
 
     // Read sorted data from the sorter and write to the underlying partition writer
     Status _write_sorted_data();
+    Status _write_sorted_block(Block& block);
+    Status _ensure_file_open();
 
-    // Close the current partition writer and create a new one with an incremented file index
-    Status _close_current_writer_and_open_next();
+    Status _close_file(const Status& status);
 
     // Get the batch size for spill operations, clamped to int32_t max
     int32_t _get_spill_batch_size() const;
@@ -161,6 +168,8 @@ private:
     // Create the final merger that merges all remaining spill streams
     Status _create_final_merger();
 
+    size_t _final_merge_batch_row_count() const;
+
     // Release all spill stream resources (both pending and currently merging)
     void _cleanup_spill_streams();
 
@@ -172,6 +181,9 @@ private:
     VExprContextSPtrs _ordering_expr_ctxs;
     // The underlying partition writer that handles actual Parquet/ORC file I/O
     std::shared_ptr<VIcebergPartitionWriter> _iceberg_partition_writer;
+    // Between files, retain only the identity needed to name the next nonempty output.
+    std::string _last_file_name;
+    int _last_file_index = 0;
     // Lambda for creating new writers when file splitting occurs
     CreateWriterLambda _create_writer_lambda;
 
@@ -179,12 +191,12 @@ private:
     std::unique_ptr<FullSorter> _sorter;
     std::unique_ptr<VSortedRunMerger> _merger;
 
-    // Serialize all accesses to _sorter because async writes and revoke spills run on
-    // different thread pools but touch the same FullSorter instance.
+    // Serialize all accesses to _sorter because pipeline-task writes and revoke spills run on
+    // different threads but touch the same FullSorter instance.
     mutable std::mutex _sorter_mutex;
 
     // Set to true once close() has finished tearing down the sorter / underlying writer.
-    // Late-arriving revoke spills (which run on a different thread than the async writer)
+    // Late-arriving revoke spills (which run on a different thread than the pipeline task)
     // must become no-ops after close, otherwise they would write to a fresh spill stream
     // whose data never gets merged out (close has already produced the final output and
     // cleaned up spill files).

@@ -103,7 +103,8 @@ public:
     }
 
     // Builds the index, stages the two sub-files, registers them as one blob
-    // logical index and seals the container.
+    // logical index and seals the container. It leaves bkd_leaf_crc out, as every
+    // file written before that sub-file existed does.
     Status build(const std::vector<Point>& points, uint32_t points_per_leaf) {
         path_ = writer::resolve_temp_dir() + "/snii_bkd_container_" + std::to_string(::getpid()) +
                 ".idx";
@@ -124,7 +125,8 @@ public:
         // staged to a file rather than held in RAM; bkd_index is the small hot one.
         RETURN_IF_ERROR(StagedBlobFile::create("bkd_data", &data_));
         ByteSink index_sink;
-        RETURN_IF_ERROR(builder->finish(data_.get(), &index_sink, &stats_));
+        ByteSink leaf_crc_sink;
+        RETURN_IF_ERROR(builder->finish(data_.get(), &index_sink, &leaf_crc_sink, &stats_));
         RETURN_IF_ERROR(data_->finalize());
         index_bytes_ = index_sink.take();
 
@@ -229,7 +231,9 @@ TEST(BkdContainerRoundtripTest, NativeBkdSurvivesASealedContainer) {
         EXPECT_GT(sections.index_offset, 0U);
 
         std::unique_ptr<BkdReader> reader;
-        ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+        ASSERT_TRUE(
+                BkdReader::open(file.get(), sections, static_cast<uint32_t>(points.size()), &reader)
+                        .ok());
         EXPECT_EQ(reader->point_count(), points.size());
         EXPECT_EQ(reader->doc_count(), container.stats().doc_count);
         EXPECT_EQ(reader->leaf_count(), container.stats().leaf_count);
@@ -246,9 +250,7 @@ TEST(BkdContainerRoundtripTest, NativeBkdSurvivesASealedContainer) {
     }
 }
 
-// The empty index through the same path: bkd_data is a ZERO-LENGTH blob file,
-// which the container must carry and the reader must accept as "empty" rather
-// than as damage (design 5.3).
+// The container preserves a zero-length bkd_data file for an empty index.
 TEST(BkdContainerRoundtripTest, EmptyIndexIsAZeroLengthBlobFile) {
     BkdContainer container;
     ASSERT_TRUE(container.build({}, /*points_per_leaf=*/16).ok());
@@ -260,7 +262,7 @@ TEST(BkdContainerRoundtripTest, EmptyIndexIsAZeroLengthBlobFile) {
     EXPECT_EQ(sections.data_length, 0U);
 
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(file.get(), sections, /*doc_id_end=*/0, &reader).ok());
     EXPECT_TRUE(reader->empty());
     EXPECT_EQ(reader->point_count(), 0U);
 
@@ -281,7 +283,8 @@ TEST(BkdContainerRoundtripTest, LookupManyWorksOverTheContainer) {
     BkdSections sections;
     ASSERT_TRUE(container.open(&file, &sections).ok());
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(file.get(), sections, static_cast<uint32_t>(points.size()), &reader)
+                        .ok());
 
     // Ascending and deduplicated, as lookup_many requires.
     const std::vector<int64_t> wanted = {-30, -7, 0, 3, 12, 29, 500};

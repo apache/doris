@@ -146,11 +146,16 @@ static inline bool may_conflict_by_type(TabletCompactionJobPB::CompactionType a,
     return is_rowset_compaction_family(a) && is_rowset_compaction_family(b);
 }
 
+static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
+                                             const std::string& instance_id, int64_t table_id,
+                                             int64_t tablet_id, int64_t lock_id,
+                                             int64_t lock_initiator, std::string use_version);
+
 void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
                           std::unique_ptr<Transaction>& txn, const StartTabletJobRequest* request,
                           StartTabletJobResponse* response, std::string& instance_id,
-                          bool& need_commit, bool is_versioned_read,
-                          ResourceManager* resource_mgr) {
+                          bool& need_commit, bool is_versioned_read, ResourceManager* resource_mgr,
+                          const std::string& use_version) {
     auto& compaction = request->job().compaction(0);
     if (!compaction.has_id() || compaction.id().empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
@@ -274,12 +279,12 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
         }), compactions.end());
         // clang-format on
         // Check conflict job
-        if (std::ranges::any_of(compactions, [](const auto& c) {
-                return c.type() == TabletCompactionJobPB::STOP_TOKEN;
-            })) {
-            auto it = std::ranges::find_if(compactions, [](const auto& c) {
-                return c.type() == TabletCompactionJobPB::STOP_TOKEN;
-            });
+        auto is_stop_token = [](const auto& c) {
+            return c.type() == TabletCompactionJobPB::STOP_TOKEN;
+        };
+        if (compaction.type() != TabletCompactionJobPB::STOP_TOKEN &&
+            std::ranges::any_of(compactions, is_stop_token)) {
+            auto it = std::ranges::find_if(compactions, is_stop_token);
             msg = fmt::format(
                     "compactions are not allowed on tablet_id={} currently, blocked by schema "
                     "change job delete_bitmap_initiator={}",
@@ -293,6 +298,25 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
             // compaction operations and canceling other types of compaction.
             compactions.Clear();
         } else if (compaction.type() == TabletCompactionJobPB::STOP_TOKEN) {
+            // A STOP_TOKEN outlives the schema change run that registered it when its BE dies
+            // before unregistering it: nothing renews or removes the token until its lease
+            // expires (lease_compaction_interval_seconds * 4). FE guarantees at most one schema
+            // change job per tablet and every run uses a fresh delete_bitmap_lock_initiator, so
+            // an incoming STOP_TOKEN always belongs to the live run. Replace the stale token and
+            // release the schema change delete bitmap lock its dead owner still holds; otherwise
+            // the re-sent ALTER task is rejected here and FE cancels the whole job.
+            for (const auto& c : compactions) {
+                if (!is_stop_token(c) || !c.has_delete_bitmap_lock_initiator() ||
+                    c.delete_bitmap_lock_initiator() == compaction.delete_bitmap_lock_initiator()) {
+                    continue;
+                }
+                INSTANCE_LOG(INFO)
+                        << "replace stale STOP_TOKEN, tablet_id=" << tablet_id
+                        << " new_job_id=" << compaction.id() << " stale_job=" << proto_to_json(c);
+                remove_delete_bitmap_update_lock(txn, instance_id, table_id, tablet_id,
+                                                 SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
+                                                 c.delete_bitmap_lock_initiator(), use_version);
+            }
             // fail all existing compactions
             compactions.Clear();
         } else if ((!compaction.has_check_input_versions_range() &&
@@ -537,9 +561,8 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
     if (instance_id.empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
-        SS << "cannot find instance_id with cloud_unique_id="
-           << (cloud_unique_id.empty() ? "(empty)" : cloud_unique_id);
-        msg = ss.str();
+        msg = cloud_unique_id.empty() ? "cloud_unique_id is empty"
+                                      : "cannot find instance_id from cloud_unique_id";
         return;
     }
     RPC_RATE_LIMIT(start_tablet_job)
@@ -604,8 +627,10 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
     };
 
     if (!request->job().compaction().empty()) {
+        std::string use_version =
+                delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
         start_compaction_job(code, msg, ss, txn, request, response, instance_id, need_commit,
-                             is_versioned_read, resource_mgr_.get());
+                             is_versioned_read, resource_mgr_.get(), use_version);
         return;
     }
 
@@ -997,7 +1022,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                             FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                             std::string& instance_id, std::string& job_key, bool& need_commit,
                             std::string& use_version, bool is_versioned_read,
-                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr) {
+                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr,
+                            int64_t& compaction_recycle_rowset_kv_put_count) {
     //==========================================================================
     //                                check
     //==========================================================================
@@ -1124,7 +1150,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
     auto stats = response->mutable_stats();
 
     CloneChainReader meta_reader(instance_id, resource_mgr);
-    if (compaction.has_row_binlog_ttl_seconds()) {
+    if (compaction.has_changelog_ttl_seconds()) {
         doris::TabletMetaCloudPB tablet_meta;
         TxnErrorCode err;
         if (is_versioned_read) {
@@ -1136,21 +1162,21 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                     &value);
             if (err == TxnErrorCode::TXN_OK && !tablet_meta.ParseFromString(value)) {
                 code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-                msg = "failed to parse tablet metadata for ROW binlog TTL";
+                msg = "failed to parse tablet metadata for changelog TTL";
                 return;
             }
         }
         if (err != TxnErrorCode::TXN_OK) {
             code = cast_as<ErrCategory::READ>(err);
-            msg = "failed to read tablet metadata for ROW binlog TTL";
+            msg = "failed to read tablet metadata for changelog TTL";
             return;
         }
         const auto& config = tablet_meta.binlog_config();
         const int64_t ttl = config.ttl_seconds();
-        if (!config.enable() || config.binlog_format() != doris::BinlogFormatPB::ROW || ttl <= 0 ||
-            ttl != compaction.row_binlog_ttl_seconds()) {
+        if (!config.enable() || config.binlog_format() != doris::BinlogFormatPB::CHANGELOG ||
+            ttl <= 0 || ttl != compaction.changelog_ttl_seconds()) {
             code = MetaServiceCode::INVALID_ARGUMENT;
-            msg = "ROW binlog TTL changed during compaction; retry with current configuration";
+            msg = "changelog TTL changed during compaction; retry with current configuration";
             return;
         }
     }
@@ -1323,6 +1349,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         } else {
             auto recycle_val = recycle_rowset.SerializeAsString();
             txn->put(recycle_key, recycle_val);
+            ++compaction_recycle_rowset_kv_put_count;
             INSTANCE_LOG(INFO) << "put recycle rowset, tablet_id=" << tablet_id
                                << " key=" << hex(recycle_key);
         }
@@ -2193,11 +2220,13 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                 delete_bitmap_lock_white_list->get_delete_bitmap_lock_version(instance_id);
         LOG(INFO) << "finish_tablet_job instance_id=" << instance_id
                   << " use_version=" << use_version;
+        int64_t compaction_recycle_rowset_kv_put_count = 0;
         if (!request->job().compaction().empty()) {
             // Process compaction commit
             process_compaction_job(code, msg, ss, txn, request, response, recorded_job, instance_id,
                                    job_key, need_commit, use_version, is_versioned_read,
-                                   is_versioned_write, txn_kv, resource_mgr);
+                                   is_versioned_write, txn_kv, resource_mgr,
+                                   compaction_recycle_rowset_kv_put_count);
         } else if (request->job().has_schema_change()) {
             // Process schema change commit
             process_schema_change_job(code, msg, ss, txn, request, response, recorded_job,
@@ -2235,6 +2264,10 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             msg = ss.str();
             return;
         }
+        if (compaction_recycle_rowset_kv_put_count > 0) {
+            g_bvar_compaction_recycle_rowset_kv_put_total.put(
+                    {instance_id}, compaction_recycle_rowset_kv_put_count);
+        }
         break;
     }
 }
@@ -2248,9 +2281,8 @@ void MetaServiceImpl::finish_tablet_job(::google::protobuf::RpcController* contr
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
     if (instance_id.empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
-        SS << "cannot find instance_id with cloud_unique_id="
-           << (cloud_unique_id.empty() ? "(empty)" : cloud_unique_id);
-        msg = ss.str();
+        msg = cloud_unique_id.empty() ? "cloud_unique_id is empty"
+                                      : "cannot find instance_id from cloud_unique_id";
         LOG(INFO) << msg;
         return;
     }

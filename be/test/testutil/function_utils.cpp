@@ -24,6 +24,7 @@
 
 #include "core/data_type/data_type.h"
 #include "exprs/function_context.h"
+#include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
 
@@ -33,11 +34,14 @@ FunctionUtils::FunctionUtils(const DataTypePtr& return_type,
     globals.__set_now_string("2019-08-06 01:38:57");
     globals.__set_timestamp_ms(1565026737805);
     globals.__set_time_zone("Asia/Shanghai");
+    globals.__set_lc_time_names("en_US");
     globals.__set_nano_seconds(805000000);
 
     _state = std::make_unique<MockRuntimeState>(globals);
     _fn_ctx = FunctionContext::create_context(_state.get(), return_type, arg_types);
     _fn_ctx->set_enable_strict_mode(enable_strict_cast);
 }
+
+FunctionUtils::~FunctionUtils() = default;
 
 } // namespace doris

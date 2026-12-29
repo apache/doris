@@ -26,48 +26,9 @@ suite("test_sc_fail_release_delete_bitmap_lock", "nonConcurrent") {
 
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
-    def set_be_param = { paramName, paramValue ->
-        // for eache be node, set paramName=paramValue
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
     def customFeConfig = [schema_change_max_retry_time: 0]
     def tableName = "tbl_basic"
 
@@ -106,7 +67,7 @@ suite("test_sc_fail_release_delete_bitmap_lock", "nonConcurrent") {
         );
         """
         setFeConfigTemporary(customFeConfig) {
-            get_be_param("delete_bitmap_lock_expiration_seconds")
+            originalParams["delete_bitmap_lock_expiration_seconds"] = get_be_param("delete_bitmap_lock_expiration_seconds")
             set_be_param("delete_bitmap_lock_expiration_seconds", "60")
             sql """ INSERT INTO ${tableName} (id, name, score) VALUES (1, "AAA", 15);"""
             sql """ INSERT INTO ${tableName} (id, name, score) VALUES (2, "BBB", 25);"""
@@ -129,7 +90,7 @@ suite("test_sc_fail_release_delete_bitmap_lock", "nonConcurrent") {
             assertTrue(time_cost < 10000, "wait time should less than 10s")
         }
     } finally {
-        reset_be_param("delete_bitmap_lock_expiration_seconds")
+        set_original_be_param("delete_bitmap_lock_expiration_seconds", originalParams["delete_bitmap_lock_expiration_seconds"])
         GetDebugPoint().clearDebugPointsForAllBEs()
     }
 

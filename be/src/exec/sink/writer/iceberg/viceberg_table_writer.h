@@ -20,10 +20,18 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gtest/gtest_prod.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
 #include "common/atomic_shared_ptr.h"
+#include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
-#include "exec/sink/writer/async_result_writer.h"
+#include "core/column/column_vector.h"
+#include "core/string_ref.h"
+#include "exec/sink/writer/iceberg/iceberg_output_location.h"
 #include "exec/sink/writer/iceberg/partition_data.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exprs/vexpr_fwd.h"
@@ -38,6 +46,7 @@ class FileSystem;
 }
 
 class ObjectPool;
+class RowDescriptor;
 class RuntimeState;
 
 class IColumn;
@@ -45,29 +54,28 @@ class IPartitionWriterBase;
 class VIcebergSortWriter;
 struct ColumnWithTypeAndName;
 
-class VIcebergTableWriter final : public AsyncResultWriter {
+class VIcebergTableWriter {
 public:
-    VIcebergTableWriter(const TDataSink& t_sink, const VExprContextSPtrs& output_exprs,
-                        std::shared_ptr<Dependency> dep, std::shared_ptr<Dependency> fin_dep);
+    VIcebergTableWriter(const TDataSink& t_sink, const VExprContextSPtrs& output_exprs);
 
-    ~VIcebergTableWriter() = default;
+    virtual ~VIcebergTableWriter() = default;
 
     Status init_properties(ObjectPool* pool, const RowDescriptor& row_desc) {
         _row_desc = &row_desc;
         return Status::OK();
     }
 
-    Status open(RuntimeState* state, RuntimeProfile* profile) override;
+    virtual Status open(RuntimeState* state, RuntimeProfile* profile);
 
-    Status write(RuntimeState* state, Block& block) override;
+    virtual Status write(RuntimeState* state, Block& block);
 
     Status write_prepared_block(Block& block);
 
-    Status close(Status) override;
+    virtual Status close(Status);
 
     void defer_file_cleanup_until_outer_close() { _defer_file_cleanup_until_outer_close = true; }
 
-    void finish_deferred_file_cleanup(Status outer_status);
+    virtual void finish_deferred_file_cleanup(Status outer_status);
 
     bool is_rewrite_compaction() const { return _write_type == TIcebergWriteType::REWRITE; }
 
@@ -79,10 +87,14 @@ public:
 private:
     FRIEND_TEST(VIcebergTableWriterTest, RejectMissingPartitionSource);
     FRIEND_TEST(VIcebergTableWriterTest, ResolvesNestedPartitionSource);
+    FRIEND_TEST(VIcebergTableWriterTest, RejectsRequiredNullBeforeWriterCreation);
+    FRIEND_TEST(VIcebergTableWriterTest, RejectsNestedRequiredNullBeforeWriterCreation);
     // The lifecycle fixture inspects snapshots to verify that cross-thread writer ownership stays stable.
     friend class VIcebergTableWriterLifecycleTest;
+    friend class IcebergTableSinkOperatorTest;
 
-    // The spill thread needs a stable view of every partition sorter, while the async writer owns the map.
+    // Memory revocation needs a stable view of every partition sorter, while the pipeline task owns
+    // the map.
     doris::atomic_shared_ptr<ActiveWriterSnapshot> _active_writers;
     class IcebergPartitionColumn {
     public:
@@ -119,6 +131,67 @@ private:
         std::unique_ptr<PartitionColumnTransform> _partition_column_transform;
     };
 
+    // The node-based writer map owns these groups. Rehashing the map and growing a
+    // permutation both preserve the address of the group for the entire dispatch.
+    struct PartitionRows {
+        explicit PartitionRows(size_t first) : positions {first} {}
+        PartitionRows(const PartitionRows&) = delete;
+        PartitionRows& operator=(const PartitionRows&) = delete;
+
+        IColumn::Permutation positions;
+    };
+
+    // Only the index is bounded. Once full, existing entries remain usable and
+    // uncached keys still go through the canonical writer lookup.
+    class PartitionRouteIndex {
+    public:
+        explicit PartitionRouteIndex(const Block& block);
+
+        struct Lookup {
+            PartitionRows* match;
+            uint8_t* vacant;
+            uint64_t tag;
+        };
+
+        Lookup find(size_t row);
+        void insert(const Lookup& result, PartitionRows& group);
+
+    private:
+        struct Field {
+            const IColumn* values;
+            const UInt8* nulls;
+            enum class Floating { NONE, FLOAT32, FLOAT64 } floating;
+
+            std::optional<StringRef> at(size_t row) const;
+        };
+
+        Field _describe(size_t i) const;
+
+        Field _field(size_t i) const;
+        uint64_t _int_key(size_t row) const;
+        uint64_t _hash(size_t row) const;
+        bool _equal(size_t a, size_t b) const;
+
+        static constexpr unsigned ROOT_BITS = 8;
+        struct Entry {
+            uint64_t tag;
+            PartitionRows* group;
+        };
+        // Match the default writer limit without tying correctness to the runtime setting.
+        static constexpr size_t CAPACITY = 128;
+        static_assert(CAPACITY <= UINT8_MAX);
+        // Zero denotes an empty link. Store one-based indices only after filling the entry.
+        std::array<uint8_t, 1 << ROOT_BITS> _roots {};
+        std::array<Entry, CAPACITY> _entries;
+        std::array<std::array<uint8_t, 2>, CAPACITY> _children;
+        size_t _used = 0;
+        // Inline descriptors are a convenience, not a limit on key width.
+        std::array<Field, 16> _fields;
+        const Block& _block;
+        const ColumnInt32* _ints = nullptr;
+        const UInt8* _nulls = nullptr;
+    };
+
     std::vector<IcebergPartitionColumn> _to_iceberg_partition_columns();
     ColumnWithTypeAndName _nested_partition_source(
             const Block& block, const IcebergPartitionColumn& partition_column) const;
@@ -126,7 +199,8 @@ private:
     std::string _partition_to_writer_key(const doris::iceberg::StructLike& data);
     std::string _partition_to_path(const doris::iceberg::StructLike& data);
     std::string _escape(const std::string& path);
-    std::vector<std::string> _partition_values(const doris::iceberg::StructLike& data);
+    std::vector<std::optional<std::string>> _partition_values(
+            const doris::iceberg::StructLike& data);
 
     // Initialize static partition values from Thrift config
     void _init_static_partition_values();
@@ -155,9 +229,13 @@ private:
     void _cleanup_closed_files();
     void _transfer_closed_files_to_report_cleanup();
 
+    const VExprContextSPtrs& _vec_output_expr_ctxs;
     // Currently it is a copy, maybe it is better to use move semantics to eliminate it.
     TDataSink _t_sink;
     RuntimeState* _state = nullptr;
+    RuntimeProfile* _operator_profile = nullptr;
+    // The table's data location, set by open(); partition writers write under its subdirectories.
+    std::optional<IcebergOutputLocation> _output_location;
 
     // Target file size in bytes for controlling when to split files
     int64_t _target_file_size_bytes = 0;
@@ -186,7 +264,7 @@ private:
     // Pre-computed static partition path prefix (for full static mode, this is the complete path)
     std::string _static_partition_path;
     // Pre-computed static partition value list (for full static mode only)
-    std::vector<std::string> _static_partition_value_list;
+    std::vector<std::optional<std::string>> _static_partition_value_list;
 
     std::unordered_map<std::string, std::shared_ptr<IPartitionWriterBase>> _partitions_to_writers;
     // Rolled writers are no longer active, so retain their physical paths until statement outcome is known.

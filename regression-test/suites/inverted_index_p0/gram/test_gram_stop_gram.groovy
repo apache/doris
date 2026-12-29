@@ -37,35 +37,10 @@ import java.util.regex.Pattern
 // must be much smaller -- that difference is the dropped postings, and it also pins that
 // the floor holds.
 suite("test_gram_stop_gram", "p0") {
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '"analyzer"="${name}"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound)
-    }
-
-    // The tables go first: a policy still referenced by a table left behind by an earlier run
-    // cannot be dropped.
-    sql "DROP TABLE IF EXISTS test_gram_stop_gram_one"
-    sql "DROP TABLE IF EXISTS test_gram_stop_gram_five"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_stop_ana"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_stop_tok"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_stop_tok PROPERTIES (
-        "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_stop_ana
-        PROPERTIES ("tokenizer"="gram_stop_tok")"""
-    waitAnalyzerInstalled("gram_stop_ana")
+    // A previous run may still have an identical definition installed on a BE.
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def tokenizer = "gram_stop_tok_${runId}"
+    def analyzer = "gram_stop_ana_${runId}"
 
     def rows = 4000
     def values = []
@@ -98,37 +73,36 @@ suite("test_gram_stop_gram", "p0") {
             `id` bigint NULL,
             `msg` text NULL,
             INDEX idx_msg (`msg`) USING INVERTED
-                PROPERTIES('analyzer'='gram_stop_ana', 'support_phrase'='false')
+                PROPERTIES('analyzer'='${analyzer}', 'support_phrase'='false')
         ) ENGINE=OLAP DUPLICATE KEY(`id`)
         DISTRIBUTED BY HASH(`id`) BUCKETS 1
         PROPERTIES('replication_num'='1', 'inverted_index_storage_format'='SNII',
                    'disable_auto_compaction'='true')"""
     }
 
-    // information_schema reports a fresh table's sizes with a delay, and 0 there means "not
-    // yet" rather than "empty". A non-zero reading is not enough either: the figure is
-    // aggregated across tablets as their reports arrive, so an early sample can be a fraction
-    // of the real size -- which once made the comparison below read the dropped index as the
-    // larger of the two. Wait for the same value twice in a row before believing it.
-    def indexBytes = { String table ->
-        def deadline = System.currentTimeMillis() + 180_000
-        long previous = -1L
-        while (System.currentTimeMillis() < deadline) {
-            def r = sql """SELECT INDEX_LENGTH FROM information_schema.tables
-                           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}'"""
-            def bytes = r.isEmpty() ? 0L : (r[0][0] as long)
-            if (bytes > 0 && bytes == previous) {
-                return bytes
-            }
-            previous = bytes
-            sleep(5000)
-        }
-        throw new IllegalStateException("index size of ${table} never settled")
+    // Index bytes of the rows that queries see, all of which must be indexed. The size in
+    // information_schema.tables is refreshed only once a minute, so it can miss the last loads.
+    def dbName = context.config.getDbNameByFile(context.file)
+    def indexBytes = { String table, int segments ->
+        def usage = """index_disk_usage("database" = "${dbName}", "table" = "${table}")"""
+        def indexed = sql """SELECT SUM(segment_count), SUM(row_count) FROM ${usage}
+                             WHERE index_name = 'idx_msg' AND structure = 'TERM'"""
+        assertEquals("[[${segments}, ${rows}]]".toString(), indexed.toString(),
+                "segments and rows that the index of ${table} covers")
+        def bytes = (sql("SELECT SUM(total_bytes) FROM ${usage}")[0][0] ?: 0) as long
+        assertTrue(bytes > 0, "index_disk_usage reports no index bytes for ${table}")
+        return bytes
     }
 
     def oneSegment = "test_gram_stop_gram_one"
     def fiveSegments = "test_gram_stop_gram_five"
     try {
+        sql """CREATE INVERTED INDEX TOKENIZER ${tokenizer} PROPERTIES (
+            "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
+        sql """CREATE INVERTED INDEX ANALYZER ${analyzer}
+            PROPERTIES ("tokenizer"="${tokenizer}")"""
+        waitAnalyzerReady(analyzer)
+
         sql "SET enable_sql_cache=false"
         sql "SET enable_condition_cache=false"
         // The inverted-index result cache is keyed by the raw query bytes, so a second pass
@@ -166,8 +140,8 @@ suite("test_gram_stop_gram", "p0") {
         // the five-segment one. Had nothing been dropped it would be about 0.9 -- the only
         // difference left would be four fewer per-segment dictionaries -- so a factor of two
         // separates the two outcomes with margin on both sides.
-        def droppedBytes = indexBytes(oneSegment)
-        def keptBytes = indexBytes(fiveSegments)
+        def droppedBytes = indexBytes(oneSegment, 1)
+        def keptBytes = indexBytes(fiveSegments, 5)
         logger.info("index bytes: one segment ${droppedBytes}, five segments ${keptBytes}")
         assertTrue(droppedBytes * 2 < keptBytes,
                 "the single-segment index (${droppedBytes} bytes) should be far smaller than " +
@@ -211,7 +185,7 @@ suite("test_gram_stop_gram", "p0") {
     } finally {
         sql "DROP TABLE IF EXISTS ${oneSegment}"
         sql "DROP TABLE IF EXISTS ${fiveSegments}"
-        sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_stop_ana"
-        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_stop_tok"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${analyzer}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${tokenizer}"
     }
 }

@@ -25,21 +25,23 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheRemovalReason;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
 import org.apache.doris.connector.cache.ScopePath;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 
 import com.github.benmanes.caffeine.cache.RemovalListener;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
@@ -166,8 +168,7 @@ public class FeMetaCacheEntry<K, V> {
                     removalListener.onRemoval(key, value, toCaffeineRemovalCause(reason)));
         }
         if (autoRefresh && Config.external_cache_refresh_time_minutes > 0) {
-            builder.refreshAfterWrite(
-                    Duration.ofMinutes(Config.external_cache_refresh_time_minutes), refreshExecutor);
+            builder.refreshAfterWrite(ExternalMetaCacheMgr.refreshInterval(), refreshExecutor);
         }
         data = owner.create(builder.build());
     }
@@ -239,7 +240,8 @@ public class FeMetaCacheEntry<K, V> {
                         && (!effectiveEnabled || data.getIfPresent(key) == value);
                 if (current && required.test(key, value) && isCurrent(stripe, token)) {
                     try {
-                        action.accept(key, value);
+                        // A warm-value index repair must share the publication barrier with bulk invalidation.
+                        data.compareAndSet(key, value, value, () -> action.accept(key, value));
                     } catch (RuntimeException | Error throwable) {
                         data.invalidateKey(key);
                         throw throwable;
@@ -250,6 +252,55 @@ public class FeMetaCacheEntry<K, V> {
         } finally {
             synchronized (stripe) {
                 endAction(stripe, token);
+            }
+        }
+    }
+
+    public Optional<Observation> observe(K key, Object expectedValue) {
+        StripeState<K> stripe = stripeState(key);
+        synchronized (stripe) {
+            return data.observe(key, expectedValue)
+                    .map(value -> new Observation(value, stripe, () -> bumpAction(stripe, key)));
+        }
+    }
+
+    /** Orders conditional removal with both cache publication and auxiliary identity actions. */
+    public static final class Observation {
+        private final MetaCache.Observation value;
+        private final Object stripe;
+        private final Runnable invalidateActions;
+
+        private Observation(MetaCache.Observation value, Object stripe, Runnable invalidateActions) {
+            this.value = value;
+            this.stripe = stripe;
+            this.invalidateActions = invalidateActions;
+        }
+
+        public boolean runIfCurrent(BooleanSupplier action) {
+            synchronized (stripe) {
+                return value.runIfCurrent(action);
+            }
+        }
+
+        public boolean invalidateIfCurrent(BooleanSupplier action) {
+            return invalidateIfCurrent(action, () -> {
+            });
+        }
+
+        /** Retires the observed value before fencing dependent publication, under the same stripe and guard. */
+        public boolean invalidateIfCurrent(BooleanSupplier action, Runnable afterInvalidation) {
+            synchronized (stripe) {
+                return value.invalidateIfCurrent(() -> {
+                    boolean invalidate = true;
+                    try {
+                        invalidate = action.getAsBoolean();
+                        return invalidate;
+                    } finally {
+                        if (invalidate) {
+                            invalidateActions.run();
+                        }
+                    }
+                }, afterInvalidation);
             }
         }
     }
@@ -360,6 +411,12 @@ public class FeMetaCacheEntry<K, V> {
     }
 
     public void invalidateAll() {
+        invalidateAllAndRun(() -> {
+        });
+    }
+
+    public void invalidateAllAndRun(Runnable commitAction) {
+        Runnable action = Objects.requireNonNull(commitAction, "commitAction can not be null");
         for (int i = 0; i < stripeCount; i++) {
             StripeState<K> stripe = stripeStates.get(i);
             if (stripe != null) {
@@ -370,7 +427,7 @@ public class FeMetaCacheEntry<K, V> {
                 }
             }
         }
-        owner.invalidateCatalog();
+        owner.invalidateCatalogAndRun(action);
     }
 
     public void forEach(BiConsumer<K, V> consumer) {

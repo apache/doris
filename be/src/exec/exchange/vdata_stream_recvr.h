@@ -18,7 +18,6 @@
 #pragma once
 
 #include <gen_cpp/Types_types.h>
-#include <gen_cpp/data.pb.h>
 #include <glog/logging.h>
 #include <google/protobuf/stubs/callback.h>
 
@@ -113,7 +112,7 @@ public:
     // in this function is not safe.
     MOCK_FUNCTION bool exceeds_limit(size_t block_byte_size);
     bool queue_exceeds_limit(size_t byte_size) const;
-    bool is_closed() const { return _is_closed; }
+    bool is_closed() const { return _is_closed.load(std::memory_order_acquire); }
 
     std::shared_ptr<Dependency> get_local_channel_dependency(int sender_id);
 
@@ -141,7 +140,7 @@ private:
     // True if this reciver merges incoming rows from different senders. Per-sender
     // row batch queues are maintained in this case.
     bool _is_merging;
-    bool _is_closed;
+    std::atomic<bool> _is_closed;
 
     std::unique_ptr<MemTracker> _mem_tracker;
     // Managed by object pool
@@ -258,12 +257,12 @@ protected:
         int64_t deserialize_time() const { return _deserialize_time; }
         int64_t decompress_time() const { return _decompress_time; }
         size_t decompress_bytes() const { return _decompress_bytes; }
-        BlockItem() = default;
-        BlockItem(BlockUPtr&& block, size_t block_byte_size)
-                : _block(std::move(block)), _block_byte_size(block_byte_size) {}
-
-        BlockItem(std::unique_ptr<PBlock>&& pblock, size_t block_byte_size)
-                : _block(nullptr), _pblock(std::move(pblock)), _block_byte_size(block_byte_size) {}
+        BlockItem();
+        BlockItem(BlockUPtr&& block, size_t block_byte_size);
+        BlockItem(std::unique_ptr<PBlock>&& pblock, size_t block_byte_size);
+        BlockItem(BlockItem&&) noexcept;
+        BlockItem& operator=(BlockItem&&) noexcept;
+        ~BlockItem();
 
         void set_done(google::protobuf::Closure* done) {
             // The done callback is only set when the queue memory limit is exceeded.

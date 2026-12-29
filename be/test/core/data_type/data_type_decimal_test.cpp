@@ -18,6 +18,7 @@
 #include "core/data_type/data_type_decimal.h"
 
 #include <fast_float/float_common.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>

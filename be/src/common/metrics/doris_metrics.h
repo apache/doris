@@ -119,10 +119,16 @@ public:
 
     IntCounter* base_compaction_task_running_total = nullptr;
     IntCounter* base_compaction_task_pending_total = nullptr;
-    IntCounter* binlog_compaction_task_running_total = nullptr;
-    IntCounter* binlog_compaction_task_pending_total = nullptr;
+    IntCounter* changelog_compaction_task_running_total = nullptr;
+    IntCounter* changelog_compaction_task_pending_total = nullptr;
     IntCounter* cumulative_compaction_task_running_total = nullptr;
     IntCounter* cumulative_compaction_task_pending_total = nullptr;
+
+    // The compactions that drop expired changelog rowsets, counted as each of them finishes.
+    IntCounter* changelog_ttl_cleanup_success_total = nullptr;
+    IntCounter* changelog_ttl_cleanup_failed_total = nullptr;
+    // The size of the expired changelog rowsets the successful ones dropped.
+    IntCounter* changelog_ttl_reclaimed_bytes_total = nullptr;
 
     IntCounter* publish_task_request_total = nullptr;
     IntCounter* publish_task_failed_total = nullptr;
@@ -172,7 +178,7 @@ public:
     IntGauge* tablet_size_based_max_compaction_score = nullptr;
     IntGauge* tablet_time_series_max_compaction_score = nullptr;
     IntGauge* tablet_base_max_compaction_score = nullptr;
-    IntGauge* tablet_binlog_max_compaction_score = nullptr;
+    IntGauge* tablet_changelog_max_compaction_score = nullptr;
 
     IntGauge* all_rowsets_num = nullptr;
     IntGauge* all_segments_num = nullptr;
@@ -181,6 +187,9 @@ public:
     IntGauge* compaction_used_permits = nullptr;
     // permits required by the compaction task which is waiting for permits
     IntGauge* compaction_waitting_permits = nullptr;
+
+    // when a compaction that drops expired changelog rowsets last succeeded, in seconds since the epoch
+    IntGauge* changelog_ttl_last_success_timestamp_seconds = nullptr;
 
     HistogramMetric* tablet_version_num_distribution = nullptr;
 
@@ -214,11 +223,9 @@ public:
     UIntGauge* broker_count = nullptr;
     UIntGauge* data_stream_receiver_count = nullptr;
     UIntGauge* fragment_endpoint_count = nullptr;
-    UIntGauge* active_scan_context_count = nullptr;
     UIntGauge* fragment_instance_count = nullptr;
     UIntGauge* load_channel_count = nullptr;
     UIntGauge* result_buffer_block_count = nullptr;
-    UIntGauge* result_block_queue_count = nullptr;
     UIntGauge* routine_load_task_count = nullptr;
     UIntGauge* small_file_cache_count = nullptr;
     UIntGauge* stream_load_pipe_count = nullptr;

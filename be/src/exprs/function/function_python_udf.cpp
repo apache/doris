@@ -31,6 +31,7 @@
 #include "core/block/block.h"
 #include "format/arrow/arrow_block_convertor.h"
 #include "runtime/exec_env.h"
+#include "runtime/runtime_state.h"
 #include "runtime/user_function_cache.h"
 #include "udf/python/python_server.h"
 #include "udf/python/python_udf_client.h"
@@ -53,6 +54,9 @@ Status PythonFunctionCall::open(FunctionContext* context,
     PythonVersion version;
     PythonUDFMeta func_meta;
     func_meta.id = _fn.id;
+    func_meta.pool_size = _fn.__isset.pool_size ? _fn.pool_size : 3;
+    func_meta.auto_suspend = _fn.__isset.auto_suspend ? _fn.auto_suspend
+                                                      : PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
     func_meta.name = _fn.name.function_name;
     func_meta.symbol = _fn.scalar_fn.symbol;
     if (!_fn.function_code.empty()) {
@@ -71,6 +75,8 @@ Status PythonFunctionCall::open(FunctionContext* context,
     func_meta.input_types = _argument_types;
     func_meta.return_type = _return_type;
     func_meta.client_type = PythonClientType::UDF;
+    func_meta.datetime_naive = PythonUDFMeta::uses_naive_datetime(_fn);
+    func_meta.timezone = context->state()->timezone();
 
     if (_fn.__isset.runtime_version && !_fn.runtime_version.empty()) {
         RETURN_IF_ERROR(
@@ -85,13 +91,16 @@ Status PythonFunctionCall::open(FunctionContext* context,
     LOG(INFO) << fmt::format("runtime_version: {}, func_meta: {}", version.to_string(),
                              func_meta.to_string());
 
+    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
     if (func_meta.type == PythonUDFLoadType::MODULE) {
         RETURN_IF_ERROR(UserFunctionCache::instance()->get_pypath(
-                func_meta.id, func_meta.location, func_meta.checksum, &func_meta.location));
+                func_meta.id, func_meta.location, func_meta.checksum, &func_meta.location,
+                &package_cache_entry));
     }
 
     PythonUDFClientPtr client = nullptr;
-    RETURN_IF_ERROR(PythonServerManager::instance().get_client(func_meta, version, &client));
+    RETURN_IF_ERROR(PythonServerManager::instance().get_client(func_meta, version, &client, nullptr,
+                                                               std::move(package_cache_entry)));
 
     if (!client) {
         return Status::InternalError("Python UDF client is null");
@@ -138,14 +147,9 @@ Status PythonFunctionCall::execute_impl(FunctionContext* context, Block& block,
 
     std::shared_ptr<arrow::RecordBatch> input_batch;
     std::shared_ptr<arrow::RecordBatch> output_batch;
-    cctz::time_zone timezone_obj;
-    // Python schemas use the Doris default zone, so the writer must use the same zone; otherwise
-    // DATETIMEV2 metadata and encoded values describe different instants.
-    if (!TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, timezone_obj)) {
-        return Status::InternalError("Failed to resolve the default Python UDF timezone");
-    }
-    PythonArrowBlockConvertor converter(input_block, TimezoneUtils::default_time_zone,
-                                        timezone_obj);
+    const auto& timezone_obj = context->state()->timezone_obj();
+    PythonArrowBlockConvertor converter(input_block, context->state()->timezone(), timezone_obj,
+                                        PythonUDFMeta::uses_naive_datetime(_fn));
     RETURN_IF_ERROR(converter.init());
     if (arguments.empty()) {
         RETURN_IF_ERROR(

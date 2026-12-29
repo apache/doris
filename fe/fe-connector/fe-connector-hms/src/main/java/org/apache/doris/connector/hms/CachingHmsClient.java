@@ -23,6 +23,7 @@ import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ScopePath;
+import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -132,28 +134,37 @@ public class CachingHmsClient implements HmsClient {
         this.delegate = Objects.requireNonNull(delegate, "delegate can not be null");
         Map<String, String> props = applyLegacyTtlCompatibility(
                 properties == null ? Collections.emptyMap() : properties);
+        // Every entry refreshes in the background with the catalog's pooled client (auth and plugin class loader
+        // are applied per call), so a hot entry follows remote changes within FE's refresh interval.
         this.tableCache = newEntry(owner, "hive-table", props, ENTRY_TABLE, DEFAULT_TABLE_CAPACITY,
-                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateTable);
+                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateTable,
+                key -> delegate.getTable(key.dbName, key.tableName));
         this.partitionNamesCache = newEntry(owner, "hive-partition-names", props, ENTRY_PARTITION_NAMES,
                 DEFAULT_PARTITION_NAMES_CAPACITY,
                 key -> ScopePath.partitionCollection(key.dbName, key.tableName),
-                HmsCacheSizeEstimator::estimatePartitionNames);
+                HmsCacheSizeEstimator::estimatePartitionNames,
+                key -> delegate.listPartitionNames(key.dbName, key.tableName, key.maxParts));
+        // Scans fill misses in batches; a hit refreshes one partition at a time (getIfPresentAndRefresh).
         this.partitionsCache = newEntry(owner, "hive-partition", props, ENTRY_PARTITION,
                 DEFAULT_PARTITION_CAPACITY,
                 key -> ScopePath.partition(key.dbName, key.tableName, key.values),
-                HmsCacheSizeEstimator::estimatePartition);
+                HmsCacheSizeEstimator::estimatePartition,
+                key -> delegate.getPartition(key.dbName, key.tableName, key.values));
         this.columnStatsCache = newEntry(owner, "hive-column-stats", props, ENTRY_COLUMN_STATS,
                 DEFAULT_COLUMN_STATS_CAPACITY,
-                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateColumnStats);
+                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateColumnStats,
+                key -> delegate.getTableColumnStatistics(key.dbName, key.tableName, key.columns));
     }
 
     private static <K, V> MetaCache<K, V> newEntry(CatalogMetaCache owner, String name,
             Map<String, String> props, String entry, long defaultCapacity, Function<K, ScopePath> scopeResolver,
-            MetaCacheSizeEstimator<K, V> sizeEstimator) {
+            MetaCacheSizeEstimator<K, V> sizeEstimator, Function<K, V> catalogLoader) {
         CacheSpec spec = CacheSpec.fromProperties(props, ENGINE, entry,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, defaultCapacity));
         return owner.create(MetaCacheDefinition.<K, V>builder(name, spec, scopeResolver)
                 .sizeEstimator(sizeEstimator)
+                .loader(catalogLoader)
+                .autoRefresh()
                 .build());
     }
 
@@ -188,8 +199,7 @@ public class CachingHmsClient implements HmsClient {
 
     @Override
     public HmsTableInfo getTable(String dbName, String tableName) {
-        return tableCache.get(new TableKey(dbName, tableName),
-                key -> delegate.getTable(key.dbName, key.tableName));
+        return tableCache.get(new TableKey(dbName, tableName));
     }
 
     @Override
@@ -211,8 +221,23 @@ public class CachingHmsClient implements HmsClient {
 
     @Override
     public List<String> listPartitionNames(String dbName, String tableName, int maxParts) {
-        return partitionNamesCache.get(new PartitionNamesKey(dbName, tableName, maxParts),
-                key -> delegate.listPartitionNames(key.dbName, key.tableName, key.maxParts));
+        return partitionNamesCache.get(new PartitionNamesKey(dbName, tableName, maxParts));
+    }
+
+    @Override
+    public List<String> listPartitionNames(String dbName, String tableName, int maxParts,
+            ConnectorScanContext scanContext) {
+        scanContext.checkCancelled();
+        List<String> names = partitionNamesCache.getForLoadScope(
+                new PartitionNamesKey(dbName, tableName, maxParts), scanContext, key -> {
+                    scanContext.checkCancelled();
+                    List<String> loaded = delegate.listPartitionNames(
+                            key.dbName, key.tableName, key.maxParts, scanContext);
+                    scanContext.checkCancelled();
+                    return loaded;
+                });
+        scanContext.checkCancelled();
+        return names;
     }
 
     @Override
@@ -222,6 +247,13 @@ public class CachingHmsClient implements HmsClient {
         // serve the stale list this method exists to avoid, and writing would let a non-cache path repopulate the
         // cache off-band. The query-pruning path stays on the cached listPartitionNames (use_meta_cache contract).
         return delegate.listPartitionNames(dbName, tableName, maxParts);
+    }
+
+    @Override
+    public List<HmsPartitionInfo> listPartitionsByFilter(String dbName, String tableName, String filter) {
+        // A filter result has no bounded cache key and must reflect the predicate sent by the current query.
+        // Do not read or populate the full partition-name cache here.
+        return delegate.listPartitionsByFilter(dbName, tableName, filter);
     }
 
     @Override
@@ -247,8 +279,40 @@ public class CachingHmsClient implements HmsClient {
         return getPartitionsWithStats(dbName, tableName, partNames, true);
     }
 
+    @Override
+    public Optional<HmsPartitionBatchResult> getCachedPartitionsWithStats(
+            String dbName, String tableName, List<String> partNames) {
+        long start = System.nanoTime();
+        HmsPartitionRequest request = new HmsPartitionRequest(dbName, tableName, partNames);
+        List<HmsPartitionInfo> cached = new ArrayList<>(partNames.size());
+        for (HmsPartitionIdentity.ParsedPartitionName partition : request.getPartitions()) {
+            HmsPartitionInfo value = partitionsCache.getIfPresentAndRefresh(
+                    new PartitionKey(dbName, tableName, partition.getValues()));
+            if (value == null) {
+                return Optional.empty();
+            }
+            cached.add(value);
+        }
+        return Optional.of(new HmsPartitionBatchResult(cached, HmsPartitionBatchStats.builder()
+                .requestedItems(partNames.size()).logicalElapsedNanos(System.nanoTime() - start).build()));
+    }
+
+    @Override
+    public HmsPartitionBatchResult getExistingPartitionsWithStats(String dbName, String tableName,
+            List<String> partNames, ConnectorScanContext scanContext) {
+        scanContext.checkCancelled();
+        HmsPartitionBatchResult result = getPartitionsWithStats(dbName, tableName, partNames, true, scanContext);
+        scanContext.checkCancelled();
+        return result;
+    }
+
     private HmsPartitionBatchResult getPartitionsWithStats(
             String dbName, String tableName, List<String> partNames, boolean allowMissing) {
+        return getPartitionsWithStats(dbName, tableName, partNames, allowMissing, null);
+    }
+
+    private HmsPartitionBatchResult getPartitionsWithStats(String dbName, String tableName,
+            List<String> partNames, boolean allowMissing, ConnectorScanContext scanContext) {
         long logicalStartNanos = System.nanoTime();
         if (partNames.isEmpty()) {
             HmsPartitionBatchStats stats = HmsPartitionBatchStats.builder()
@@ -266,7 +330,7 @@ public class CachingHmsClient implements HmsClient {
         for (HmsPartitionIdentity.ParsedPartitionName partition : request.getPartitions()) {
             List<String> values = partition.getValues();
             requestedValues.add(values);
-            HmsPartitionInfo hit = partitionsCache.getIfPresent(new PartitionKey(dbName, tableName, values));
+            HmsPartitionInfo hit = partitionsCache.getIfPresentAndRefresh(new PartitionKey(dbName, tableName, values));
             if (hit != null) {
                 resultByIdentity.put(values, hit);
             } else {
@@ -276,8 +340,20 @@ public class CachingHmsClient implements HmsClient {
         PartitionStatsAccumulator physicalStats = new PartitionStatsAccumulator();
         if (!misses.isEmpty()) {
             try {
-                loadMissingPartitions(dbName, tableName, allowMissing, misses,
-                        resultByIdentity, physicalStats);
+                if (scanContext == null) {
+                    loadMissingPartitions(dbName, tableName, allowMissing, misses,
+                            resultByIdentity, physicalStats);
+                } else {
+                    // Share completed cache entries, but never attach a healthy caller to a cancellable load.
+                    // The owner and publication fence stay local to this logical scan request.
+                    PartitionLoadBatch ownedBatch = new PartitionLoadBatch(allowMissing);
+                    try {
+                        loadOwnedPartitions(dbName, tableName, allowMissing, misses,
+                                resultByIdentity, physicalStats, ownedBatch, scanContext);
+                    } finally {
+                        ownedBatch.releaseOwner();
+                    }
+                }
             } catch (HmsClientException e) {
                 HmsPartitionBatchStats failedStats = e.getPartitionBatchStats();
                 if (failedStats != null) {
@@ -326,7 +402,7 @@ public class CachingHmsClient implements HmsClient {
                 afterPartitionLoadRegistrationForTest();
                 if (!owned.isEmpty()) {
                     loadOwnedPartitions(dbName, tableName, allowMissing, registrationsToPartitions(owned),
-                            resultByIdentity, physicalStats, ownedBatch);
+                            resultByIdentity, physicalStats, ownedBatch, null);
                 }
                 ownedBatch.complete(null);
             } catch (RuntimeException | Error failure) {
@@ -399,7 +475,8 @@ public class CachingHmsClient implements HmsClient {
     private void loadOwnedPartitions(String dbName, String tableName, boolean allowMissing,
             List<HmsPartitionIdentity.ParsedPartitionName> owned,
             Map<List<String>, HmsPartitionInfo> resultByIdentity,
-            PartitionStatsAccumulator physicalStats, PartitionLoadBatch ownedBatch) {
+            PartitionStatsAccumulator physicalStats, PartitionLoadBatch ownedBatch,
+            ConnectorScanContext scanContext) {
         List<String> names = new ArrayList<>(owned.size());
         for (HmsPartitionIdentity.ParsedPartitionName partition : owned) {
             names.add(partition.getName());
@@ -407,9 +484,15 @@ public class CachingHmsClient implements HmsClient {
         MetaCache.BulkLoad<PartitionKey, HmsPartitionInfo> load =
                 partitionsCache.beginBulkLoad(ScopePath.table(dbName, tableName));
         ownedBatch.setLoad(load);
-        HmsPartitionBatchResult loadedResult = allowMissing
-                ? delegate.getExistingPartitionsWithStats(dbName, tableName, names)
-                : delegate.getPartitionsWithStats(dbName, tableName, names);
+        HmsPartitionBatchResult loadedResult;
+        if (scanContext != null) {
+            loadedResult = delegate.getExistingPartitionsWithStats(dbName, tableName, names, scanContext);
+            scanContext.checkCancelled();
+        } else {
+            loadedResult = allowMissing
+                    ? delegate.getExistingPartitionsWithStats(dbName, tableName, names)
+                    : delegate.getPartitionsWithStats(dbName, tableName, names);
+        }
         physicalStats.add(loadedResult.getStats());
         List<HmsPartitionInfo> loaded = loadedResult.getPartitions();
         for (HmsPartitionInfo info : loaded) {
@@ -520,8 +603,7 @@ public class CachingHmsClient implements HmsClient {
     @Override
     public List<HmsColumnStatistics> getTableColumnStatistics(String dbName, String tableName,
             List<String> columns) {
-        return columnStatsCache.get(new ColumnStatsKey(dbName, tableName, columns),
-                key -> delegate.getTableColumnStatistics(key.dbName, key.tableName, key.columns));
+        return columnStatsCache.get(new ColumnStatsKey(dbName, tableName, columns));
     }
 
     // ========== Pass-through: everything else is delegated verbatim ==========
@@ -602,27 +684,6 @@ public class CachingHmsClient implements HmsClient {
     @Override
     public boolean partitionExists(String dbName, String tableName, List<String> partitionValues) {
         return delegate.partitionExists(dbName, tableName, partitionValues);
-    }
-
-    @Override
-    public long openTxn(String user) {
-        return delegate.openTxn(user);
-    }
-
-    @Override
-    public void commitTxn(long txnId) {
-        delegate.commitTxn(txnId);
-    }
-
-    @Override
-    public Map<String, String> getValidWriteIds(String fullTableName, long currentTransactionId) {
-        return delegate.getValidWriteIds(fullTableName, currentTransactionId);
-    }
-
-    @Override
-    public void acquireSharedLock(String queryId, long txnId, String user, String dbName,
-            String tableName, List<String> partitionNames, long timeoutMs) {
-        delegate.acquireSharedLock(queryId, txnId, user, dbName, tableName, partitionNames, timeoutMs);
     }
 
     @Override

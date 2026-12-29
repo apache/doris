@@ -27,6 +27,10 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTask;
+import org.apache.doris.task.AgentTaskExecutor;
+import org.apache.doris.task.CleanUDFCacheTask;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.utframe.TestWithFeService;
@@ -35,6 +39,9 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -55,8 +62,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 public class CatalogRecycleBinTest extends TestWithFeService {
-    private static final long ROW_BINLOG_INDEX_ID = 10001L;
-    private static final long ROW_BINLOG_TABLET_ID = 10002L;
+    private static final long CHANGELOG_INDEX_ID = 10001L;
+    private static final long CHANGELOG_TABLET_ID = 10002L;
 
     private Env env;
 
@@ -845,43 +852,43 @@ public class CatalogRecycleBinTest extends TestWithFeService {
         Assertions.assertTrue(table.get() instanceof OlapTable);
 
         OlapTable olapTable = (OlapTable) table.get();
-        addRowBinlogIndex(olapTable);
+        addChangelogIndex(olapTable);
         recycleBin.recycleTable(CatalogTestUtil.testDbId1, olapTable, false, false, 0);
 
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         invertedIndex.clear();
         TabletMeta tabletMeta = invertedIndex.getTabletMeta(CatalogTestUtil.testTabletId1);
         Assertions.assertNull(tabletMeta);
-        Assertions.assertNull(invertedIndex.getTabletMeta(ROW_BINLOG_TABLET_ID));
+        Assertions.assertNull(invertedIndex.getTabletMeta(CHANGELOG_TABLET_ID));
 
         recycleBin.addTabletToInvertedIndex();
 
         // verify tablets are added to inverted index
         tabletMeta = invertedIndex.getTabletMeta(CatalogTestUtil.testTabletId1);
         Assertions.assertNotNull(tabletMeta);
-        assertRowBinlogTabletMetaFlags(invertedIndex);
+        assertChangelogTabletMetaFlags(invertedIndex);
     }
 
     @Test
-    public void testRecreateTabletInvertIndexPreservesRowBinlogFlag() {
+    public void testRecreateTabletInvertIndexPreservesChangelogFlag() {
         try (FakeEnv ignored = new FakeEnv()) {
             FakeEnv.setEnv(env);
             Database db = Env.getCurrentInternalCatalog().getDbNullable(CatalogTestUtil.testDbId1);
             Assertions.assertNotNull(db);
             OlapTable olapTable = (OlapTable) db.getTableNullable(CatalogTestUtil.testTableId1);
             Assertions.assertNotNull(olapTable);
-            addRowBinlogIndex(olapTable);
+            addChangelogIndex(olapTable);
 
             TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
             invertedIndex.clear();
             Env.getCurrentInternalCatalog().recreateTabletInvertIndex();
 
-            assertRowBinlogTabletMetaFlags(invertedIndex);
+            assertChangelogTabletMetaFlags(invertedIndex);
         }
     }
 
     @Test
-    public void testAddRecycledPartitionTabletPreservesRowBinlogFlag() {
+    public void testAddRecycledPartitionTabletPreservesChangelogFlag() {
         try (FakeEnv ignored = new FakeEnv()) {
             FakeEnv.setEnv(env);
             CatalogRecycleBin recycleBin = Env.getCurrentRecycleBin();
@@ -889,7 +896,7 @@ public class CatalogRecycleBinTest extends TestWithFeService {
             Assertions.assertNotNull(db);
             OlapTable olapTable = (OlapTable) db.getTableNullable(CatalogTestUtil.testTableId1);
             Assertions.assertNotNull(olapTable);
-            addRowBinlogIndex(olapTable);
+            addChangelogIndex(olapTable);
             Partition partition = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
 
             Assertions.assertTrue(recycleBin.recyclePartition(
@@ -908,25 +915,25 @@ public class CatalogRecycleBinTest extends TestWithFeService {
             invertedIndex.clear();
             recycleBin.addTabletToInvertedIndex();
 
-            assertRowBinlogTabletMetaFlags(invertedIndex);
+            assertChangelogTabletMetaFlags(invertedIndex);
         }
     }
 
-    private void addRowBinlogIndex(OlapTable olapTable) {
+    private void addChangelogIndex(OlapTable olapTable) {
         Partition partition = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
         Tablet baseTablet = partition.getBaseIndex().getTablet(CatalogTestUtil.testTabletId1);
-        LocalTablet rowBinlogTablet = new LocalTablet(ROW_BINLOG_TABLET_ID);
-        baseTablet.setRowBinlogTabletId(ROW_BINLOG_TABLET_ID);
-        rowBinlogTablet.setRowBinlogBaseTabletId(baseTablet.getId());
+        LocalTablet changelogTablet = new LocalTablet(CHANGELOG_TABLET_ID);
+        baseTablet.setChangelogTabletId(CHANGELOG_TABLET_ID);
+        changelogTablet.setChangelogBaseTabletId(baseTablet.getId());
 
-        MaterializedIndex rowBinlogIndex = new MaterializedIndex(ROW_BINLOG_INDEX_ID, IndexState.NORMAL);
-        rowBinlogIndex.setIsRowBinlog(true);
-        rowBinlogIndex.addTablet(rowBinlogTablet, null, true);
-        partition.createRollupIndex(rowBinlogIndex);
+        MaterializedIndex changelogIndex = new MaterializedIndex(CHANGELOG_INDEX_ID, IndexState.NORMAL);
+        changelogIndex.setIsChangelog(true);
+        changelogIndex.addTablet(changelogTablet, null, true);
+        partition.createRollupIndex(changelogIndex);
 
         MaterializedIndexMeta baseIndexMeta = olapTable.getBaseIndexMeta();
-        MaterializedIndexMeta rowBinlogMeta = new MaterializedIndexMeta(
-                ROW_BINLOG_INDEX_ID,
+        MaterializedIndexMeta changelogIndexMeta = new MaterializedIndexMeta(
+                CHANGELOG_INDEX_ID,
                 baseIndexMeta.getSchema(),
                 baseIndexMeta.getSchemaVersion(),
                 baseIndexMeta.getSchemaHash(),
@@ -934,16 +941,16 @@ public class CatalogRecycleBinTest extends TestWithFeService {
                 baseIndexMeta.getStorageType(),
                 baseIndexMeta.getKeysType(),
                 null);
-        olapTable.setRowBinlogMeta(rowBinlogMeta, "test_row_binlog_index");
+        olapTable.setChangelogIndexMeta(changelogIndexMeta, "test_changelog_index");
     }
 
-    private void assertRowBinlogTabletMetaFlags(TabletInvertedIndex invertedIndex) {
+    private void assertChangelogTabletMetaFlags(TabletInvertedIndex invertedIndex) {
         TabletMeta baseTabletMeta = invertedIndex.getTabletMeta(CatalogTestUtil.testTabletId1);
-        TabletMeta rowBinlogTabletMeta = invertedIndex.getTabletMeta(ROW_BINLOG_TABLET_ID);
+        TabletMeta changelogTabletMeta = invertedIndex.getTabletMeta(CHANGELOG_TABLET_ID);
         Assertions.assertNotNull(baseTabletMeta);
-        Assertions.assertNotNull(rowBinlogTabletMeta);
-        Assertions.assertFalse(baseTabletMeta.isRowBinlog());
-        Assertions.assertTrue(rowBinlogTabletMeta.isRowBinlog());
+        Assertions.assertNotNull(changelogTabletMeta);
+        Assertions.assertFalse(baseTabletMeta.isChangelog());
+        Assertions.assertTrue(changelogTabletMeta.isChangelog());
     }
 
     public void recycleAllTables(Database db, CatalogRecycleBin recycleBin) {
@@ -1137,6 +1144,66 @@ public class CatalogRecycleBinTest extends TestWithFeService {
             Assertions.assertTrue(recycleCompleted.get(), "recyclePartition should succeed during erase");
             Assertions.assertTrue(recycleBin.isRecyclePartition(CatalogTestUtil.testDbId1,
                     CatalogTestUtil.testTableId1, 9000));
+        }
+    }
+
+    @Test
+    public void testEraseDatabaseSubmitsCleanUdfCacheTasks() throws Exception {
+        CatalogRecycleBin recycleBin = Env.getCurrentRecycleBin();
+        int backendCount = Env.getCurrentSystemInfo().getAllBackendsByAllCluster().size();
+        Assertions.assertTrue(backendCount > 0);
+
+        Database instantDb = new Database(CatalogTestUtil.testDbId1, CatalogTestUtil.testDb1);
+        ScalarFunction instantFn = new ScalarFunction(
+                new FunctionName(CatalogTestUtil.testDb1, "py_resident_instant"),
+                Lists.newArrayList(Type.INT), Type.INT, false, "evaluate",
+                BinaryType.PYTHON_UDF, true, true, NullableMode.ALWAYS_NULLABLE);
+        instantFn.setAutoSuspend(-1L);
+        instantDb.addFunction(instantFn, false);
+        Assertions.assertTrue(instantFn.getId() > 0);
+
+        long expiredDbId = CatalogTestUtil.testDbId1 + 100;
+        String expiredDbName = "test_py_udf_expired_db";
+        Database expiredDb = new Database(expiredDbId, expiredDbName);
+        ScalarFunction expiredFn = new ScalarFunction(
+                new FunctionName(expiredDbName, "py_resident_expired"),
+                Lists.newArrayList(Type.INT), Type.INT, false, "evaluate",
+                BinaryType.PYTHON_UDF, true, true, NullableMode.ALWAYS_NULLABLE);
+        expiredFn.setAutoSuspend(-1L);
+        expiredDb.addFunction(expiredFn, false);
+        Assertions.assertTrue(expiredFn.getId() > 0);
+
+        try (MockedStatic<AgentTaskExecutor> mockedExecutor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            recycleBin.recycleDatabase(instantDb, Sets.newHashSet(), Sets.newHashSet(), false, false, 0);
+            mockedExecutor.verifyNoInteractions();
+
+            recycleBin.eraseDatabaseInstantly(instantDb.getId());
+            ArgumentCaptor<AgentBatchTask> instantCaptor = ArgumentCaptor.forClass(AgentBatchTask.class);
+            mockedExecutor.verify(() -> AgentTaskExecutor.submit(instantCaptor.capture()), Mockito.times(1));
+            List<AgentTask> instantTasks = instantCaptor.getValue().getAllTasks();
+            Assertions.assertEquals(backendCount, instantTasks.size());
+            for (AgentTask task : instantTasks) {
+                Assertions.assertTrue(task instanceof CleanUDFCacheTask);
+                CleanUDFCacheTask cleanTask = (CleanUDFCacheTask) task;
+                Assertions.assertEquals(instantFn.getId(), cleanTask.toThrift().getFunctionId());
+                Assertions.assertEquals(instantFn.signatureString(), cleanTask.toThrift().getFunctionSignature());
+            }
+
+            mockedExecutor.clearInvocations();
+            recycleBin.recycleDatabase(expiredDb, Sets.newHashSet(), Sets.newHashSet(), false, true, 0);
+            mockedExecutor.verifyNoInteractions();
+
+            recycleBin.runAfterCatalogReady();
+            ArgumentCaptor<AgentBatchTask> expiredCaptor = ArgumentCaptor.forClass(AgentBatchTask.class);
+            mockedExecutor.verify(() -> AgentTaskExecutor.submit(expiredCaptor.capture()), Mockito.times(1));
+            List<AgentTask> expiredTasks = expiredCaptor.getValue().getAllTasks();
+            Assertions.assertEquals(backendCount, expiredTasks.size());
+            for (AgentTask task : expiredTasks) {
+                Assertions.assertTrue(task instanceof CleanUDFCacheTask);
+                CleanUDFCacheTask cleanTask = (CleanUDFCacheTask) task;
+                Assertions.assertEquals(expiredFn.getId(), cleanTask.toThrift().getFunctionId());
+                Assertions.assertEquals(expiredFn.signatureString(), cleanTask.toThrift().getFunctionSignature());
+            }
         }
     }
 }

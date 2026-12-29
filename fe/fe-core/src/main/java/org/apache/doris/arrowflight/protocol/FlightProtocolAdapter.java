@@ -25,6 +25,8 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TokenMasker;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState;
@@ -34,6 +36,7 @@ import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TResultSinkType;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -41,6 +44,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -51,8 +55,10 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * The Arrow Flight SQL side of a session: the bearer token it is known by, the cache of results
@@ -89,9 +95,14 @@ import java.util.concurrent.locks.ReentrantLock;
 public class FlightProtocolAdapter implements ProtocolAdapter {
     private static final Logger LOG = LogManager.getLogger(FlightProtocolAdapter.class);
 
+    private static final long MAX_PREPARED_PARAMETER_BYTES = 16L * 1024 * 1024;
+
     private final String peerIdentity;
     private final FlightSqlChannel channel = new FlightSqlChannel();
-    private final Map<String, String> preparedQuerys = new HashMap<>();
+    // Commands use their session lock; the map monitor also lets teardown drop bindings without waiting.
+    private final Map<String, PreparedQuery> preparedQueries = new HashMap<>();
+    private long preparedParameterBytes;
+    private PreparedUpload activePreparedUpload;
     private String runningQuery;
     private final List<FlightSqlEndpointsLocation> endpointsLocations = Lists.newArrayList();
     // How many of endpointsLocations were registered before the statement being executed
@@ -195,7 +206,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
     /**
      * The short circuit produces no Arrow result at either end. PointQueryExecutor is not a
-     * Coordinator, and Coordinator/NereidsCoordinator are the only places that register a
+     * Coordinator, and Coordinator is the only place that register a
      * FlightSqlEndpointsLocation, so GetFlightInfo found none and failed the query with
      * "no FlightSqlEndpointsLocations"; the backend side cannot be pointed at either, since the
      * lookup rpc serializes with VMysqlResultWriter into PTabletKeyLookupResponse.row_batch and
@@ -372,16 +383,101 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         return channel;
     }
 
-    public void addPreparedQuery(String preparedStatementId, String preparedQuery) {
-        preparedQuerys.put(preparedStatementId, preparedQuery);
+    public void addPreparedQuery(String preparedStatementId, PreparedQuery preparedQuery) {
+        synchronized (preparedQueries) {
+            if (closed) {
+                throw CallStatus.UNAUTHENTICATED.withDescription("The Flight SQL session was closed")
+                        .toRuntimeException();
+            }
+            preparedQueries.put(preparedStatementId, preparedQuery);
+        }
     }
 
-    public String getPreparedQuery(String preparedStatementId) {
-        return preparedQuerys.get(preparedStatementId);
+    public PreparedQuery getPreparedQuery(String preparedStatementId) {
+        synchronized (preparedQueries) {
+            return preparedQueries.get(preparedStatementId);
+        }
     }
 
     public void removePreparedQuery(String preparedStatementId) {
-        preparedQuerys.remove(preparedStatementId);
+        synchronized (preparedQueries) {
+            PreparedQuery removed = preparedQueries.remove(preparedStatementId);
+            if (removed != null) {
+                preparedParameterBytes -= removed.parameterBytes;
+                if (activePreparedUpload != null && activePreparedUpload.prepared == removed) {
+                    activePreparedUpload.cancel(CallStatus.CANCELLED.withDescription("Prepared statement was closed"));
+                }
+            }
+        }
+    }
+
+    public PreparedUpload openPreparedUpload(String id, PreparedQuery prepared) {
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, prepared.bindingVersion);
+            // Limit in-flight buffers before reading any batch. The retained-value budget applies after upload.
+            if (activePreparedUpload != null) {
+                throw CallStatus.RESOURCE_EXHAUSTED.withDescription("A parameter upload is already in progress")
+                        .toRuntimeException();
+            }
+            PreparedUpload upload = new PreparedUpload(prepared, beginPreparedBinding(id, prepared));
+            activePreparedUpload = upload;
+            return upload;
+        }
+    }
+
+    @VisibleForTesting
+    public long beginPreparedBinding(String id, PreparedQuery prepared) {
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, prepared.bindingVersion);
+            // A failed rebind must leave the handle unbound, even if the client disconnects mid-upload.
+            preparedParameterBytes -= prepared.parameterBytes;
+            prepared.parameterBytes = 0;
+            prepared.parameters = null;
+            prepared.boundMetadata = null;
+            return ++prepared.bindingVersion;
+        }
+    }
+
+    public void requireCurrentBinding(String id, PreparedQuery prepared, long version) {
+        synchronized (preparedQueries) {
+            if (closed || preparedQueries.get(id) != prepared || prepared.bindingVersion != version) {
+                throw CallStatus.CANCELLED.withDescription("Prepared statement binding was superseded or closed")
+                        .toRuntimeException();
+            }
+        }
+    }
+
+    @VisibleForTesting
+    public void completePreparedBinding(String id, PreparedQuery prepared, long version,
+            List<Literal> parameters, QueryMetadata metadata) {
+        completePreparedBinding(id, prepared, version, parameters, metadata, null);
+    }
+
+    public void completePreparedBinding(String id, PreparedQuery prepared, long version,
+            List<Literal> parameters, QueryMetadata metadata, UploadDeadline deadline) {
+        long bytes = parameters.size() * 128L;
+        for (Literal parameter : parameters) {
+            if (parameter.getValue() instanceof String) {
+                bytes += 2L * ((String) parameter.getValue()).length();
+            }
+        }
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, version);
+            // A per-upload limit alone does not bound the values retained across handles in a session.
+            long retainedBytes = preparedParameterBytes - prepared.parameterBytes + bytes;
+            if (retainedBytes > MAX_PREPARED_PARAMETER_BYTES) {
+                throw CallStatus.RESOURCE_EXHAUSTED.withDescription(
+                        "Prepared query parameters exceed the 16 MiB session limit").toRuntimeException();
+            }
+            // Analysis can consume the remaining budget. Never publish a timed-out row.
+            if (deadline != null) {
+                deadline.remainingNanos();
+            }
+            prepared.parameters = ImmutableList.copyOf(parameters);
+            prepared.parameterBytes = bytes;
+            preparedParameterBytes = retainedBytes;
+            prepared.boundMetadata = metadata;
+        }
     }
 
     public void setRunningQuery(String runningQuery) {
@@ -445,19 +541,23 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      * Like {@link #closeDeferredExecutors()}, for a request that failed after deferring its query:
      * no DoGet will ever pull the result, so the query is cancelled on the backends first -- a query
      * still producing would otherwise run on until the BE's result buffer timer
-     * (execution_timeout + 5s) -- and the executor is then finalized.
+     * (execution_timeout + 5s) -- and the executor is then finalized. Returns the ids of the queries it
+     * cancelled, which the request's cancellation routes then need not cancel again.
      */
-    public void cancelDeferredExecutors(Status cancelReason) {
+    public List<TUniqueId> cancelDeferredExecutors(Status cancelReason) {
         List<StmtExecutor> taken = takeDeferredExecutors();
+        List<TUniqueId> cancelled = new ArrayList<>();
         for (StmtExecutor deferredExecutor : taken) {
             try {
                 deferredExecutor.cancel(cancelReason);
+                cancelled.add(deferredExecutor.getDeferredQueryId());
             } catch (Throwable t) {
                 LOG.warn("failed to cancel deferred arrow flight query {}",
                         DebugUtil.printId(deferredExecutor.getDeferredQueryId()), t);
             }
         }
         finalizeDeferredExecutors(taken);
+        return cancelled;
     }
 
     private List<StmtExecutor> takeDeferredExecutors() {
@@ -485,6 +585,13 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             closed = true;
             taken = new ArrayList<>(deferredExecutors);
             deferredExecutors.clear();
+        }
+        synchronized (preparedQueries) {
+            preparedQueries.clear();
+            preparedParameterBytes = 0;
+            if (activePreparedUpload != null) {
+                activePreparedUpload.cancel(CallStatus.CANCELLED.withDescription("The Flight SQL session was closed"));
+            }
         }
         finalizeDeferredExecutors(taken);
     }
@@ -556,6 +663,185 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
+    /** One monotonic budget for both command waits, the stream read and publishing a binding. */
+    public final class UploadDeadline {
+        private final long endNanos;
+        private final BooleanSupplier cancelled;
+
+        public UploadDeadline(long timeoutNanos, BooleanSupplier cancelled) {
+            this.endNanos = System.nanoTime() + timeoutNanos;
+            this.cancelled = cancelled;
+        }
+
+        public long remainingNanos() {
+            if (closed || cancelled.getAsBoolean()) {
+                throw CallStatus.CANCELLED.withDescription("Prepared parameter upload cancelled").toRuntimeException();
+            }
+            long remaining = endNanos - System.nanoTime();
+            if (remaining <= 0) {
+                throw CallStatus.TIMED_OUT.withDescription("Prepared parameter upload timed out").toRuntimeException();
+            }
+            return remaining;
+        }
+
+        public <T> T call(ConnectContext ctx, SessionCommand<T, RuntimeException> command) {
+            // CloseSession does not acquire the command lock. Observe cancellation even if a long
+            // query still owns it, without interrupting that query or a planner running on this worker.
+            try {
+                while (!commandLock.tryLock(Math.min(remainingNanos(), TimeUnit.MILLISECONDS.toNanos(100)),
+                        TimeUnit.NANOSECONDS)) {
+                    // Recheck the remaining budget and cancellation on each wait.
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw CallStatus.CANCELLED.withCause(e).toRuntimeException();
+            }
+            return callLocked(ctx, () -> {
+                remainingNanos();
+                return command.call();
+            });
+        }
+    }
+
+    /** Release session admission before the terminal DoPut callback lets the client retry. */
+    public final class PreparedUpload implements AutoCloseable {
+        private final PreparedQuery prepared;
+        private final long version;
+        private Thread reader;
+        private CallStatus failure;
+
+        private PreparedUpload(PreparedQuery prepared, long version) {
+            this.prepared = prepared;
+            this.version = version;
+        }
+
+        public int parameterCount() {
+            return prepared.getParameterSchema().getFields().size();
+        }
+
+        public PreparedQuery prepared() {
+            return prepared;
+        }
+
+        public long version() {
+            return version;
+        }
+
+        public synchronized void startReading() {
+            if (failure != null) {
+                throw failure.toRuntimeException();
+            }
+            reader = Thread.currentThread();
+        }
+
+        public synchronized void finishReading() {
+            reader = null;
+            if (failure != null) {
+                // Consume our wakeup before returning this worker to Arrow's executor.
+                Thread.interrupted();
+                throw failure.toRuntimeException();
+            }
+        }
+
+        public synchronized void timeOut() {
+            if (reader != null) {
+                cancel(CallStatus.TIMED_OUT.withDescription("Prepared parameter upload timed out"));
+            }
+        }
+
+        private synchronized void cancel(CallStatus reason) {
+            if (failure == null) {
+                failure = reason;
+                if (reader != null) {
+                    // Arrow's server-side next() waits on an interruptible queue. The RPC worker
+                    // closes the stream with its acknowledgement after that read unwinds.
+                    reader.interrupt();
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (preparedQueries) {
+                if (activePreparedUpload == this) {
+                    activePreparedUpload = null;
+                }
+            }
+        }
+    }
+
+    /** Different SQL types can share one Arrow encoding, for example STRING and IPv4. */
+    public record ParameterMetadata(Schema schema, List<DataType> types) {
+        public static final ParameterMetadata EMPTY = new ParameterMetadata(new Schema(List.of()), List.of());
+
+        public ParameterMetadata {
+            types = List.copyOf(types);
+        }
+    }
+
+    /** A null result means only execution can tell the output schema. Input metadata is still available. */
+    public record QueryMetadata(Schema result, ParameterMetadata inputs) {
+    }
+
+    /**
+     * A prepared statement of the session: its SQL, the namespace it was prepared in, and the result
+     * schema advertised by Prepare. Parameterized queries also track the schema analyzed with
+     * the latest binding, since the type of a result such as SELECT ? is determined by its input.
+     */
+    public static final class PreparedQuery {
+        private final String sql;
+        private final QueryMetadata metadata;
+        private String catalog;
+        private String database;
+        private List<Literal> parameters;
+        private QueryMetadata boundMetadata;
+        private long bindingVersion;
+        private long parameterBytes;
+
+        public PreparedQuery(String sql, QueryMetadata metadata, String catalog, String database) {
+            this.sql = sql;
+            this.metadata = metadata;
+            this.catalog = catalog;
+            this.database = database;
+        }
+
+        public String getSql() {
+            return sql;
+        }
+
+        public QueryMetadata getMetadata() {
+            return metadata;
+        }
+
+        public Schema getSchema() {
+            return metadata.result();
+        }
+
+        public Schema getParameterSchema() {
+            return metadata.inputs().schema();
+        }
+
+        public List<Literal> getParameters() {
+            return parameters;
+        }
+
+        public QueryMetadata getBoundMetadata() {
+            return boundMetadata;
+        }
+
+        // Unqualified names in the SQL resolve against the session's namespace, so the schema holds
+        // only where it was told.
+        public boolean isPreparedIn(String catalog, String database) {
+            return Objects.equals(this.catalog, catalog) && Objects.equals(this.database, database);
+        }
+
+        // A USE or SWITCH of the statement itself moves its namespace with it.
+        public void rebind(String catalog, String database) {
+            this.catalog = catalog;
+            this.database = database;
+        }
+    }
+
     /** The body of a command run by {@link #runCommand}. */
     @FunctionalInterface
     public interface SessionAction<E extends Exception> {
@@ -591,6 +877,10 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     /** {@link #runCommand} for a command that returns a value. */
     public <T, E extends Exception> T callCommand(ConnectContext ctx, SessionCommand<T, E> command) throws E {
         acquireCommandLock(ctx);
+        return callLocked(ctx, command);
+    }
+
+    private <T, E extends Exception> T callLocked(ConnectContext ctx, SessionCommand<T, E> command) throws E {
         ConnectContext previous = ConnectContext.get();
         try {
             if (closed) {

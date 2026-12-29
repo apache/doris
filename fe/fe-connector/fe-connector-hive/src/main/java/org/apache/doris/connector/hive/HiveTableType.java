@@ -17,25 +17,37 @@
 
 package org.apache.doris.connector.hive;
 
-/**
- * The detected format type of a Hive-registered table.
- *
- * <p>Tables registered in HMS may actually be backed by different engines.
- * This enum distinguishes them. In Phase 1, the Hive connector only
- * handles {@link #HIVE} tables; other types will be handled by their
- * respective connector plugins in the future.</p>
- */
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.Function;
+
+/** HMS table formats. Only the foreign formats need a sibling plugin and a property mapping. */
 public enum HiveTableType {
-
-    /** Standard Hive table (ORC, Parquet, Text, etc.) */
     HIVE,
-
-    /** Hudi table registered in HMS (detected by input format or flink.connector=hudi) */
-    HUDI,
-
-    /** Iceberg table registered in HMS (detected by table_type=ICEBERG parameter) */
-    ICEBERG,
-
-    /** Cannot determine the table format */
+    ICEBERG(IcebergSiblingProperties::synthesize),
+    HUDI(HudiSiblingProperties::synthesize),
+    PAIMON(PaimonSiblingProperties::synthesize),
     UNKNOWN;
+
+    private final Function<Map<String, String>, Map<String, String>> propertyMapping;
+
+    HiveTableType() {
+        this(null);
+    }
+
+    HiveTableType(Function<Map<String, String>, Map<String, String>> propertyMapping) {
+        this.propertyMapping = propertyMapping;
+    }
+
+    boolean usesSibling() {
+        return propertyMapping != null;
+    }
+
+    String connectorType() {
+        return name().toLowerCase(Locale.ROOT);
+    }
+
+    Map<String, String> siblingProperties(Map<String, String> properties) {
+        return propertyMapping.apply(properties);
+    }
 }

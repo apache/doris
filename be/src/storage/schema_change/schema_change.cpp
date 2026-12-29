@@ -61,7 +61,6 @@
 #include "storage/delete/delete_handler.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
-#include "storage/iterator/olap_data_convertor.h"
 #include "storage/iterators.h"
 #include "storage/merger.h"
 #include "storage/olap_common.h"
@@ -170,48 +169,34 @@ public:
             int key_number = cast_set<int>(_tablet->num_key_columns());
 
             std::vector<AggregateFunctionPtr> agg_functions;
-            std::vector<AggregateDataPtr> agg_places;
+            // States must be destroyed before the functions they reference.
+            std::vector<std::unique_ptr<AggregateFunctionGuard>> agg_states;
+            agg_functions.reserve(columns - key_number);
+            agg_states.reserve(columns - key_number);
 
             for (int i = key_number; i < columns; i++) {
-                try {
-                    AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
-                            AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
-                    if (!function) {
-                        return Status::InternalError(
-                                "could not find aggregate function on column {}, aggregation={}",
-                                tablet_schema->column(i).name(),
-                                tablet_schema->column(i).aggregation());
-                    }
-                    const auto* column = finalized_block.get_by_position(i).column.get();
-                    const IColumn* function_columns[] = {column};
-                    function->check_input_columns_type(function_columns);
-                    function->check_result_column_type(*column);
-                    agg_functions.push_back(function);
-                    // create aggregate data
-                    auto* place = new char[function->size_of_data()];
-                    function->create(place);
-                    agg_places.push_back(place);
-                } catch (...) {
-                    for (int j = 0; j < i - key_number; ++j) {
-                        agg_functions[j]->destroy(agg_places[j]);
-                        delete[] agg_places[j];
-                    }
-                    throw;
+                AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
+                        AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
+                if (!function) {
+                    return Status::InternalError(
+                            "could not find aggregate function on column {}, aggregation={}",
+                            tablet_schema->column(i).name(),
+                            tablet_schema->column(i).aggregation());
                 }
+                const auto* column = finalized_block.get_by_position(i).column.get();
+                const IColumn* function_columns[] = {column};
+                function->check_input_columns_type(function_columns);
+                function->check_result_column_type(*column);
+                agg_functions.push_back(std::move(function));
+                agg_states.push_back(
+                        std::make_unique<AggregateFunctionGuard>(agg_functions.back().get()));
             }
-
-            DEFER({
-                for (int i = 0; i < columns - key_number; i++) {
-                    agg_functions[i]->destroy(agg_places[i]);
-                    delete[] agg_places[i];
-                }
-            });
 
             for (int i = 0; i < rows; i++) {
                 auto row_ref = row_refs[i];
                 for (int j = key_number; j < columns; j++) {
                     const auto* column_ptr = row_ref.get_column(j).get();
-                    agg_functions[j - key_number]->add(agg_places[j - key_number],
+                    agg_functions[j - key_number]->add(agg_states[j - key_number]->data(),
                                                        const_cast<const IColumn**>(&column_ptr),
                                                        row_ref.position, _arena);
                 }
@@ -228,9 +213,9 @@ public:
                         auto& column_ptr = finalized_block.get_by_position(j).column;
                         auto column = column_ptr->assert_mutable();
                         agg_functions[j - key_number]->insert_result_into(
-                                agg_places[j - key_number], *column);
+                                agg_states[j - key_number]->data(), *column);
                         column_ptr = std::move(column);
-                        agg_functions[j - key_number]->reset(agg_places[j - key_number]);
+                        agg_functions[j - key_number]->reset(agg_states[j - key_number]->data());
                     }
 
                     if (i == rows - 1 || finalized_block.rows() == ALTER_TABLE_BATCH_SIZE) {
@@ -745,6 +730,9 @@ Status VBaseSchemaChangeWithSorting::_inner_process(RowsetReaderSharedPtr rowset
 
     RETURN_IF_ERROR(create_rowset());
 
+    DBUG_EXECUTE_IF("VBaseSchemaChangeWithSorting._inner_process.before_external_sorting",
+                    { return Status::InternalError("debug point: fail before external sorting"); });
+
     if (_src_rowsets.empty()) {
         RETURN_IF_ERROR(rowset_writer->flush());
     } else {
@@ -938,9 +926,9 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
 
     // check if tablet's state is not_ready, if it is ready, it means the tablet already finished
     // check whether the tablet's max continuous version == request.version
-    if (_new_tablet->tablet_state() != TABLET_NOTREADY) {
+    if (_new_tablet->tablet_state() != TabletState::TABLET_NOTREADY) {
         res = _validate_alter_result(request);
-        LOG(INFO) << "tablet's state=" << _new_tablet->tablet_state()
+        LOG(INFO) << "tablet's state=" << static_cast<int>(_new_tablet->tablet_state())
                   << " the convert job already finished, check its version"
                   << " res=" << res;
         return res;
@@ -948,7 +936,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
     _new_tablet->set_alter_failed(false);
     Defer defer([this] {
         // if tablet state is not TABLET_RUNNING when return, indicates that alter has failed.
-        if (_new_tablet->tablet_state() != TABLET_RUNNING) {
+        if (_new_tablet->tablet_state() != TabletState::TABLET_RUNNING) {
             _new_tablet->set_alter_failed(true);
         }
     });
@@ -989,8 +977,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                                               _base_tablet_schema->columns().begin() + num_cols);
     ReadSchemaSPtr read_schema = std::make_shared<ReadSchema>(std::move(read_columns));
     RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_tablet_schema,
-                                                         /*merge_by_sequence_mapping=*/false,
-                                                         /*map_row_binlog_columns=*/false));
+                                                         /*merge_by_sequence_mapping=*/false));
     std::vector<uint32_t> cluster_key_idxes;
 
     DBUG_EXECUTE_IF("SchemaChangeJob::_do_process_alter_tablet.block", DBUG_BLOCK);

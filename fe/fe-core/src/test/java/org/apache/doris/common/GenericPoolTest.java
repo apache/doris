@@ -40,12 +40,6 @@ import org.apache.doris.thrift.TPythonPackageInfo;
 import org.apache.doris.thrift.TQueryIngestBinlogRequest;
 import org.apache.doris.thrift.TQueryIngestBinlogResult;
 import org.apache.doris.thrift.TRoutineLoadTask;
-import org.apache.doris.thrift.TScanBatchResult;
-import org.apache.doris.thrift.TScanCloseParams;
-import org.apache.doris.thrift.TScanCloseResult;
-import org.apache.doris.thrift.TScanNextBatchParams;
-import org.apache.doris.thrift.TScanOpenParams;
-import org.apache.doris.thrift.TScanOpenResult;
 import org.apache.doris.thrift.TSnapshotRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStreamLoadRecordResult;
@@ -167,21 +161,6 @@ public class GenericPoolTest {
         @Override
         public TStatus submitRoutineLoadTask(List<TRoutineLoadTask> tasks) throws TException {
             // TODO Auto-generated method stub
-            return null;
-        }
-
-        @Override
-        public TScanOpenResult openScanner(TScanOpenParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanBatchResult getNext(TScanNextBatchParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanCloseResult closeScanner(TScanCloseParams params) throws TException {
             return null;
         }
 
@@ -383,6 +362,63 @@ public class GenericPoolTest {
         }
 
         backendService.returnObject(address, client2);
+    }
+
+    @Test
+    public void testReopenOrClearReopensUnderThriftTls() {
+        // The built-in TLS transport (TlsThriftSocket) opens a fresh authenticated socket on every open(),
+        // so a stale pooled client is reopened in place under TLS exactly as it is in plaintext.
+        boolean oldEnableTls = Config.enable_tls;
+        String oldExcludedProtocols = Config.tls_excluded_protocols;
+        try {
+            ClearTrackingGenericPool pool = new ClearTrackingGenericPool();
+            TNetworkAddress address = new TNetworkAddress(ip, port);
+            Config.enable_tls = true;
+            Config.tls_excluded_protocols = "";
+
+            Assertions.assertTrue(pool.reopenOrClear(address, null, 60000));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+
+            pool.reset();
+            Assertions.assertTrue(pool.reopenOrClear(address, null));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+        } finally {
+            Config.enable_tls = oldEnableTls;
+            Config.tls_excluded_protocols = oldExcludedProtocols;
+        }
+    }
+
+    private static class ClearTrackingGenericPool extends GenericPool<BackendService.Client> {
+        private TNetworkAddress clearedAddress;
+        private boolean reopenCalled;
+
+        ClearTrackingGenericPool() {
+            super("BackendService", new GenericKeyedObjectPoolConfig(), 0);
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object, int timeoutMs) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public void clearPool(TNetworkAddress addr) {
+            clearedAddress = addr;
+        }
+
+        void reset() {
+            clearedAddress = null;
+            reopenCalled = false;
+        }
     }
 
     @Test

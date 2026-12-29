@@ -48,7 +48,7 @@ suite("test_topn_lazy_mat_phase2_no_write_file_cache", "docker") {
         def beHost = backends[0][1]
         def beHttpPort = backends[0][4]
         def clearFileCache = {
-            def result = Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
+            def result = Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
             logger.info("clear file cache result: ${result}")
         }
 

@@ -37,8 +37,10 @@
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "storage/index/inverted/analysis/gram/gram_density.h"
 #include "storage/index/inverted/analysis/gram/gram_extractor.h"
+#include "storage/index/inverted/analysis/tokenizer/ngram/gram_tokenizer.h"
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -154,14 +156,8 @@ size_t term_count(SniiIndexColumnWriter* writer) {
 // written once it is.
 TEST(GramDensityCalibrationTest, RowsAreHeldBackUntilTheRateIsSolvedAndThenAllIndexed) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    const int64_t saved_budget = config::gram_index_density_sample_bytes;
-    config::enable_gram_index_adaptive_density = true;
-    config::gram_index_density_sample_bytes = 4096;
-    Defer restore([&] {
-        config::enable_gram_index_adaptive_density = saved;
-        config::gram_index_density_sample_bytes = saved_budget;
-    });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
+    test::set_config(config::gram_index_density_sample_bytes, 4096);
 
     // The term buffer may be drained only once, so the two halves of the property need a
     // writer each: one stopped while still calibrating, one carried past the budget.
@@ -171,7 +167,7 @@ TEST(GramDensityCalibrationTest, RowsAreHeldBackUntilTheRateIsSolvedAndThenAllIn
         ASSERT_TRUE(writer.init().ok());
         const std::vector<std::string> first = rows(4);
         const std::vector<doris::Slice> s = slices_of(first);
-        ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+        ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
         EXPECT_EQ(term_count(&writer), 0U)
                 << "a row cut before the rate is known could not be cut at the rate the "
                    "segment will record";
@@ -181,7 +177,7 @@ TEST(GramDensityCalibrationTest, RowsAreHeldBackUntilTheRateIsSolvedAndThenAllIn
         ASSERT_TRUE(writer.init().ok());
         const std::vector<std::string> data = rows(200);
         const std::vector<doris::Slice> s = slices_of(data);
-        ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+        ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
         EXPECT_GT(term_count(&writer), 0U) << "the held-back rows must be indexed, not dropped";
     }
 }
@@ -191,14 +187,8 @@ TEST(GramDensityCalibrationTest, RowsAreHeldBackUntilTheRateIsSolvedAndThenAllIn
 // row of the segment unreachable.
 TEST(GramDensityCalibrationTest, TheRecordedSchemeCarriesTheSolvedRate) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    const int64_t saved_budget = config::gram_index_density_sample_bytes;
-    config::enable_gram_index_adaptive_density = true;
-    config::gram_index_density_sample_bytes = 4096;
-    Defer restore([&] {
-        config::enable_gram_index_adaptive_density = saved;
-        config::gram_index_density_sample_bytes = saved_budget;
-    });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
+    test::set_config(config::gram_index_density_sample_bytes, 4096);
 
     TabletIndex meta = make_index_meta();
     SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -209,29 +199,33 @@ TEST(GramDensityCalibrationTest, TheRecordedSchemeCarriesTheSolvedRate) {
 
     const std::vector<std::string> data = rows(200);
     const std::vector<doris::Slice> s = slices_of(data);
-    ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+    ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
 
     EXPECT_NE(writer.gram_scheme_for_test()->density_permille, 500)
             << "this corpus does not need a rate of 0.5 to find 12-byte literals; a scheme "
                "still holding the configured one means the solve never reached it";
     EXPECT_GE(writer.gram_scheme_for_test()->density_permille, gram::kMinSolvedDensityPermille);
     EXPECT_LE(writer.gram_scheme_for_test()->density_permille, gram::kMaxSolvedDensityPermille);
+    // The rate is on the one stream the writer cuts every row with.
+    const auto* tokenizer = dynamic_cast<const doris::segment_v2::inverted_index::GramTokenizer*>(
+            writer.stream_for_test());
+    ASSERT_NE(tokenizer, nullptr);
+    EXPECT_EQ(tokenizer->scheme().density_permille,
+              writer.gram_scheme_for_test()->density_permille);
 }
 
 // With the feature off nothing is held back and the configured rate stands, so an index built
 // before this existed is reproduced exactly.
 TEST(GramDensityCalibrationTest, TheConfiguredRateStandsWhenTheSolveIsOff) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    config::enable_gram_index_adaptive_density = false;
-    Defer restore([&] { config::enable_gram_index_adaptive_density = saved; });
+    test::set_config(config::enable_gram_index_adaptive_density, false);
 
     TabletIndex meta = make_index_meta();
     SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
     ASSERT_TRUE(writer.init().ok());
     const std::vector<std::string> data = rows(4);
     const std::vector<doris::Slice> s = slices_of(data);
-    ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+    ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
 
     EXPECT_GT(term_count(&writer), 0U) << "nothing is held back when there is nothing to solve";
     EXPECT_EQ(writer.gram_scheme_for_test()->density_permille, 500);
@@ -241,9 +235,7 @@ TEST(GramDensityCalibrationTest, TheConfiguredRateStandsWhenTheSolveIsOff) {
 // rows are cut as they arrive and no sample is charged.
 TEST(GramDensityCalibrationTest, DenseSchemesAreNotCalibrated) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    config::enable_gram_index_adaptive_density = true;
-    Defer restore([&] { config::enable_gram_index_adaptive_density = saved; });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
 
     TabletIndex meta = make_index_meta("dens_cal_dense_analyzer");
     SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -252,7 +244,7 @@ TEST(GramDensityCalibrationTest, DenseSchemesAreNotCalibrated) {
     EXPECT_FALSE(writer.density_calibrating_for_test());
     const std::vector<std::string> data = rows(4);
     const std::vector<doris::Slice> s = slices_of(data);
-    ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+    ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
     EXPECT_GT(term_count(&writer), 0U) << "dense rows are cut as they arrive";
     EXPECT_EQ(writer.density_sample_bytes_for_test(), 0);
 }
@@ -263,14 +255,8 @@ TEST(GramDensityCalibrationTest, DenseSchemesAreNotCalibrated) {
 // shorter than a gram can never hold a whole one.
 TEST(GramDensityCalibrationTest, DefaultsCollectEvidenceAndALongMaxGramRaisesThePromise) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    const int64_t saved_budget = config::gram_index_density_sample_bytes;
-    config::enable_gram_index_adaptive_density = true;
-    config::gram_index_density_sample_bytes = 4096;
-    Defer restore([&] {
-        config::enable_gram_index_adaptive_density = saved;
-        config::gram_index_density_sample_bytes = saved_budget;
-    });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
+    test::set_config(config::gram_index_density_sample_bytes, 4096);
     {
         TabletIndex meta = make_index_meta("dens_cal_bare_analyzer");
         SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -293,7 +279,7 @@ TEST(GramDensityCalibrationTest, DefaultsCollectEvidenceAndALongMaxGramRaisesThe
         ASSERT_GE(gram::boundary_hash16(b, b), 32768U);
         const std::vector<std::string> flat(200, std::string(40, static_cast<char>(b)));
         const std::vector<doris::Slice> s = slices_of(flat);
-        ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+        ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
         EXPECT_FALSE(writer.density_calibrating_for_test());
         EXPECT_EQ(writer.gram_scheme_for_test()->density_permille, gram::kMaxSolvedDensityPermille)
                 << "the solve ran on the defaults and reached the ceiling this corpus demands";
@@ -312,14 +298,8 @@ TEST(GramDensityCalibrationTest, DefaultsCollectEvidenceAndALongMaxGramRaisesThe
 // them reaches the sample cap instead of growing the sample without bound.
 TEST(GramDensityCalibrationTest, EmptyRowsStillReachTheSampleCap) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    const int64_t saved_budget = config::gram_index_density_sample_bytes;
-    config::enable_gram_index_adaptive_density = true;
-    config::gram_index_density_sample_bytes = 4096;
-    Defer restore([&] {
-        config::enable_gram_index_adaptive_density = saved;
-        config::gram_index_density_sample_bytes = saved_budget;
-    });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
+    test::set_config(config::gram_index_density_sample_bytes, 4096);
 
     TabletIndex meta = make_index_meta();
     SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -327,7 +307,7 @@ TEST(GramDensityCalibrationTest, EmptyRowsStillReachTheSampleCap) {
     ASSERT_TRUE(writer.density_calibrating_for_test());
     const std::vector<std::string> empty(400, "");
     const std::vector<doris::Slice> s = slices_of(empty);
-    ASSERT_TRUE(writer.add_values("c", s.data(), s.size()).ok());
+    ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(s.data()), s.size()).ok());
     EXPECT_FALSE(writer.density_calibrating_for_test())
             << "400 empty rows retain more than 4096 bytes of vector state";
     EXPECT_EQ(writer.gram_scheme_for_test()->density_permille, 500)
@@ -338,9 +318,7 @@ TEST(GramDensityCalibrationTest, EmptyRowsStillReachTheSampleCap) {
 // first NUL, and its padding is neither evidence nor retained.
 TEST(GramDensityCalibrationTest, CharPaddingIsNeitherEvidenceNorRetained) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    config::enable_gram_index_adaptive_density = true;
-    Defer restore([&] { config::enable_gram_index_adaptive_density = saved; });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
 
     TabletIndex meta = make_index_meta();
     SniiIndexColumnWriter writer(nullptr, &meta, FieldType::OLAP_FIELD_TYPE_CHAR);
@@ -349,7 +327,7 @@ TEST(GramDensityCalibrationTest, CharPaddingIsNeitherEvidenceNorRetained) {
     const auto logical = static_cast<int64_t>(padded.size());
     padded.resize(64, '\0');
     const doris::Slice slice(padded.data(), padded.size());
-    ASSERT_TRUE(writer.add_values("c", &slice, 1).ok());
+    ASSERT_TRUE(writer.add_values(reinterpret_cast<const uint8_t*>(&slice), 1).ok());
     EXPECT_EQ(writer.density_sample_bytes_for_test(),
               logical + static_cast<int64_t>(sizeof(std::pair<uint32_t, std::string>)));
 }
@@ -358,14 +336,8 @@ TEST(GramDensityCalibrationTest, CharPaddingIsNeitherEvidenceNorRetained) {
 // lower-case twins solve to through the otherwise identical plain scheme.
 TEST(GramDensityCalibrationTest, FoldingSchemesFoldTheEvidence) {
     ScopedGramPolicies policies;
-    const bool saved = config::enable_gram_index_adaptive_density;
-    const int64_t saved_budget = config::gram_index_density_sample_bytes;
-    config::enable_gram_index_adaptive_density = true;
-    config::gram_index_density_sample_bytes = 4096;
-    Defer restore([&] {
-        config::enable_gram_index_adaptive_density = saved;
-        config::gram_index_density_sample_bytes = saved_budget;
-    });
+    test::set_config(config::enable_gram_index_adaptive_density, true);
+    test::set_config(config::gram_index_density_sample_bytes, 4096);
 
     std::vector<std::string> lower = rows(200);
     for (std::string& row : lower) {
@@ -387,13 +359,13 @@ TEST(GramDensityCalibrationTest, FoldingSchemesFoldTheEvidence) {
     SniiIndexColumnWriter folding(nullptr, &folding_meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
     ASSERT_TRUE(folding.init().ok());
     const std::vector<doris::Slice> u = slices_of(upper);
-    ASSERT_TRUE(folding.add_values("c", u.data(), u.size()).ok());
+    ASSERT_TRUE(folding.add_values(reinterpret_cast<const uint8_t*>(u.data()), u.size()).ok());
 
     TabletIndex plain_meta = make_index_meta();
     SniiIndexColumnWriter plain(nullptr, &plain_meta, FieldType::OLAP_FIELD_TYPE_VARCHAR);
     ASSERT_TRUE(plain.init().ok());
     const std::vector<doris::Slice> l = slices_of(lower);
-    ASSERT_TRUE(plain.add_values("c", l.data(), l.size()).ok());
+    ASSERT_TRUE(plain.add_values(reinterpret_cast<const uint8_t*>(l.data()), l.size()).ok());
 
     ASSERT_FALSE(folding.density_calibrating_for_test());
     ASSERT_FALSE(plain.density_calibrating_for_test());
@@ -404,9 +376,9 @@ TEST(GramDensityCalibrationTest, FoldingSchemesFoldTheEvidence) {
 // The coverage share and its neighbours are validated where they are set: a negative or
 // impossible value is refused instead of reaching the writer's checked cast on every load.
 TEST(GramDensityCalibrationTest, ConfigValidatorsRejectImpossibleValues) {
-    const auto coverage = std::to_string(config::gram_index_density_coverage_permille);
-    const auto literal = std::to_string(config::gram_index_min_literal_bytes);
-    const auto sample = std::to_string(config::gram_index_density_sample_bytes);
+    test::expect_config_change(config::gram_index_density_coverage_permille);
+    test::expect_config_change(config::gram_index_min_literal_bytes);
+    test::expect_config_change(config::gram_index_density_sample_bytes);
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "-1").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "0").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "1001").ok());
@@ -415,9 +387,6 @@ TEST(GramDensityCalibrationTest, ConfigValidatorsRejectImpossibleValues) {
     EXPECT_TRUE(config::set_config("gram_index_min_literal_bytes", "12").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_sample_bytes", "-1").ok());
     EXPECT_TRUE(config::set_config("gram_index_density_sample_bytes", "4194304").ok());
-    EXPECT_TRUE(config::set_config("gram_index_density_coverage_permille", coverage).ok());
-    EXPECT_TRUE(config::set_config("gram_index_min_literal_bytes", literal).ok());
-    EXPECT_TRUE(config::set_config("gram_index_density_sample_bytes", sample).ok());
 }
 
 } // namespace doris::segment_v2

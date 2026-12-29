@@ -102,7 +102,7 @@ suite("test_segcompaction_unique_keys_mow") {
 
         def tablets = sql_return_maparray """ show tablets from ${tableName}; """
         for (def tablet in tablets) {
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablet status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
         }

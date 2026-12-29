@@ -18,16 +18,20 @@
 package org.apache.doris.httpv2.restv2;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.util.JsonUtil;
 import org.apache.doris.connector.spi.rest.ConnectorRestPassthrough;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
+import org.apache.doris.httpv2.exception.BadRequestException;
 import org.apache.doris.httpv2.rest.RestBaseController;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.google.common.net.UrlEscapers;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.logging.log4j.LogManager;
@@ -39,7 +43,6 @@ import org.springframework.web.bind.annotation.RestController;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.util.Map;
-import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
 @RestController
@@ -51,19 +54,32 @@ public class ESCatalogAction extends RestBaseController {
     private static final String TABLE = "table";
 
     private Object handleRequest(HttpServletRequest request, HttpServletResponse response,
-            BiFunction<ConnectorRestPassthrough, String, String> action) {
-        if (Config.enable_all_http_auth) {
-            executeCheckPassword(request, response);
-        }
+            String operation) {
+        executeCheckPassword(request, response);
+        // Raw ES DSL can reference other indices (e.g. terms lookup), bypassing table-level SQL grants.
+        checkGlobalAuth(ConnectContext.get(), PrivPredicate.ADMIN);
 
         if (needRedirect(request.getScheme())) {
             return redirectToHttps(request);
         }
 
+        // Read the raw DSL before getParameter() can consume a form-typed POST body.
+        String body = null;
+        if ("_search".equals(operation)) {
+            try {
+                body = getRequestBody(request);
+            } catch (IOException e) {
+                return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+            }
+        }
         Map<String, Object> resultMap = Maps.newHashMap();
         Env env = Env.getCurrentEnv();
         String catalogName = request.getParameter(CATALOG);
         String tableName = request.getParameter(TABLE);
+        if (Strings.isNullOrEmpty(catalogName)) {
+            throw new BadRequestException("catalog is required");
+        }
+        String indexPath = encodeIndexName(tableName);
         CatalogIf catalog = env.getCatalogMgr().getCatalog(catalogName);
         if (!(catalog instanceof PluginDrivenExternalCatalog)
                 || !"es".equals(((PluginDrivenExternalCatalog) catalog).getType())) {
@@ -77,7 +93,7 @@ public class ESCatalogAction extends RestBaseController {
         if (rest == null) {
             return ResponseEntityBuilder.badRequest("unknown ES Catalog: " + catalogName);
         }
-        String result = action.apply(rest, tableName);
+        String result = rest.executeRestRequest(indexPath + "/" + operation, body);
         ObjectNode jsonResult = JsonUtil.parseObject(result);
 
         resultMap.put("catalog", catalogName);
@@ -89,20 +105,35 @@ public class ESCatalogAction extends RestBaseController {
 
     @RequestMapping(path = "/get_mapping", method = RequestMethod.GET)
     public Object getMapping(HttpServletRequest request, HttpServletResponse response) {
-        return handleRequest(request, response,
-                (rest, tableName) -> rest.executeRestRequest(tableName + "/_mapping", null));
+        return handleRequest(request, response, "_mapping");
     }
 
     @RequestMapping(path = "/search", method = RequestMethod.POST)
     public Object search(HttpServletRequest request, HttpServletResponse response) {
-        String body;
-        try {
-            body = getRequestBody(request);
-        } catch (IOException e) {
-            return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+        return handleRequest(request, response, "_search");
+    }
+
+    private String encodeIndexName(String indexName) {
+        String error = "table must name a single Elasticsearch index or alias";
+        // Keep selector/REST prefixes unsupported, including aliases created before ES 5.1.
+        // Use a replacement alias without an '_', '+', or '-' prefix on both routes.
+        if (Strings.isNullOrEmpty(indexName) || ".".equals(indexName) || "..".equals(indexName)
+                || "_+-".indexOf(indexName.charAt(0)) >= 0) {
+            throw new BadRequestException(error);
         }
-        return handleRequest(request, response,
-                (rest, tableName) -> rest.executeRestRequest(tableName + "/_search", body));
+        // Reject URL delimiters and ES expressions that can select additional indices.
+        // ':' also selects remote clusters in search. Reject legacy ES 6.8 names such as
+        // 'orders:archive' on both routes; use a colon-free local alias for those indices.
+        String forbidden = "\\/*?\"<>| ,#:";
+        for (int i = 0; i < indexName.length(); i++) {
+            char ch = indexName.charAt(i);
+            if (forbidden.indexOf(ch) >= 0 || Character.isISOControl(ch)) {
+                throw new BadRequestException(error);
+            }
+        }
+        // Escape the servlet-decoded name as literal data: '%2f' must become '%252f'.
+        // Elasticsearch 6.8 decodes '+' as a space even in path parameters.
+        return UrlEscapers.urlPathSegmentEscaper().escape(indexName).replace("+", "%2B");
     }
 
     private String getRequestBody(HttpServletRequest request) throws IOException {

@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <new>
@@ -63,8 +64,22 @@
 #include "information_schema/schema_scanner.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_helper.h"
 #include "testutil/desc_tbl_builder.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
+
+TEST(TEST_VEXPR, NodeTypesForLocallyConstructedExpressions) {
+    using namespace doris;
+    auto type = std::make_shared<DataTypeInt32>();
+    VSlotRef slot(1, 0, 1, type, "id");
+    EXPECT_EQ(slot.node_type(), TExprNodeType::SLOT_REF);
+    EXPECT_EQ(slot.op(), TExprOpcode::INVALID_OPCODE);
+
+    VLiteral literal(type, Field::create_field<TYPE_INT>(42));
+    EXPECT_EQ(literal.node_type(), TExprNodeType::LITERAL);
+    EXPECT_EQ(literal.op(), TExprOpcode::INVALID_OPCODE);
+}
 
 TEST(TEST_VEXPR, DecimalV2TypeIsCanonicalAtConstruction) {
     using namespace doris;
@@ -606,7 +621,7 @@ TEST(TEST_VEXPR, LITERALTEST) {
         int scale = 6;
         std::string tz_str = "+08:00";
         cctz::time_zone tz;
-        TimezoneUtils::find_cctz_time_zone(tz_str, tz);
+        ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(tz_str, tz));
         DateV2Value<DateTimeV2ValueType> datetime_v2;
         datetime_v2.unchecked_set_time(year, month, day, hour, minute, second, microsecond);
         TimestampTzValue tz_value;
@@ -670,7 +685,7 @@ TEST(TEST_VEXPR, LITERALTEST) {
                 create_texpr_node_from((*result_column)[0], TYPE_DATEV2, 0, 0), true);
         EXPECT_EQ("2021-04-07", node->value());
     }
-    config::allow_zero_date = true;
+    test::set_config(config::allow_zero_date, true);
     {
         DateV2Value<DateV2ValueType> data_time_value;
         const char* date = "00000000";
@@ -868,7 +883,6 @@ TEST(TEST_VEXPR, LITERALTEST) {
             EXPECT_EQ("1.23456789", node->value());
         }
     }
-    config::allow_zero_date = false;
 }
 
 namespace doris {
@@ -973,4 +987,30 @@ TEST(VExprExecuteColumnTest, CorrectColumnPasses) {
     auto st = expr.execute_column(nullptr, nullptr, nullptr, 1, result);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(result->size(), 1U);
+}
+
+TEST(VExprExecuteColumnTest, FilterCombinesPreviousMaskAndNullPolicy) {
+    using namespace doris;
+    FakeVExpr expr;
+    using Mask = std::array<uint8_t, 4>;
+    auto check = [&](const ColumnPtr& col, bool accept_null, Mask expected, bool all) {
+        auto type = std::make_shared<DataTypeUInt8>();
+        expr.set_data_type(col->is_nullable() ? make_nullable(type) : type);
+        expr.set_column(col);
+        Mask filter {1, 0, 1, 1};
+        bool can_filter_all = false;
+        auto status = expr.execute_filter(nullptr, nullptr, filter.data(), filter.size(),
+                                          accept_null, &can_filter_all);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(filter, expected);
+        EXPECT_EQ(can_filter_all, all);
+    };
+    auto mixed = ColumnHelper::create_nullable_column<DataTypeUInt8>({1, 1, 0, 0}, {1, 0, 1, 0});
+    check(mixed, false, {0, 0, 0, 0}, true);
+    check(mixed, true, {1, 0, 1, 0}, false);
+    ColumnPtr nulls =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeUInt8>({1}, {1}), 4);
+    check(nulls, false, {0, 0, 0, 0}, true);
+    check(nulls, true, {1, 0, 1, 1}, false);
+    check(ColumnHelper::create_column<DataTypeUInt8>({1, 1, 0, 1}), false, {1, 0, 0, 1}, false);
 }

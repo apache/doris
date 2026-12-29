@@ -17,6 +17,9 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.hms.HmsTypeMapping;
+import org.apache.doris.connector.hms.ThriftHmsClient;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
@@ -26,6 +29,8 @@ import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.ddl.TagChange;
 
 import com.google.common.base.Splitter;
+import org.apache.hadoop.hive.metastore.TableType;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -44,6 +49,10 @@ import org.apache.iceberg.catalog.ViewCatalog;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
+import org.apache.iceberg.hadoop.ConfigProperties;
+import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.hive.HiveCatalog;
+import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.View;
@@ -52,13 +61,16 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -94,6 +106,13 @@ public interface IcebergCatalogOps {
     /** Lists the view names in {@code dbName}; empty when the catalog is not a (view-enabled) ViewCatalog. */
     List<String> listViewNames(String dbName);
 
+    /** Lists relations without requiring callers to subtract and then re-add view names. */
+    default List<String> listRelationNames(String dbName) {
+        LinkedHashSet<String> names = new LinkedHashSet<>(listTableNames(dbName));
+        names.addAll(listViewNames(dbName));
+        return new ArrayList<>(names);
+    }
+
     /** Returns {@code true} iff {@code dbName.tableName} exists. */
     boolean tableExists(String dbName, String tableName);
 
@@ -107,6 +126,43 @@ public interface IcebergCatalogOps {
      * seam does not).
      */
     View loadView(String dbName, String viewName);
+
+    default boolean supportsHmsRelations() {
+        return false;
+    }
+
+    default Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    /**
+     * HMS only: the names of a database's Iceberg views and traditional Hive views, from one enumeration of its
+     * {@code VIRTUAL_VIEW} entries, classified by their markers alone.
+     */
+    default List<String> hmsViewNames(String dbName) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    /** HMS only: the names of a database's Iceberg tables and of its {@link #hmsViewNames views}. */
+    default List<String> hmsRelationNames(String dbName) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    /**
+     * HMS only: whether Iceberg takes the metastore lock when it commits a view through this catalog, which it does
+     * unless the catalog's Hadoop configuration sets {@code iceberg.engine.hive.lock-enabled=false}.
+     */
+    default boolean hmsLockEnabled() {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    default List<String> viewNamespace(String dbName) {
+        return List.of(dbName);
+    }
+
+    default String viewBackendCatalog() {
+        return null;
+    }
 
     /** Drops the view {@code dbName.viewName}. Requires a (view-enabled) {@link ViewCatalog}; else fails loud. */
     void dropView(String dbName, String viewName);
@@ -168,12 +224,12 @@ public interface IcebergCatalogOps {
 
     /**
      * Modifies a primitive {@code column} (type/comment/nullable) of {@code dbName.tableName}, optional move.
-     * {@code commentSpecified} carries the #65329 "omit-preserves-metadata" semantics: an omitted COMMENT keeps
-     * the column's current doc rather than clearing it (parity with {@link #modifyNestedColumn} and legacy
-     * {@code IcebergMetadataOps.modifyColumn}).
+     * {@code nullableSpecified} / {@code commentSpecified} carry the #65329 "omit-preserves-metadata" semantics:
+     * an omitted NULL keeps the column's current requiredness and an omitted COMMENT keeps its current doc
+     * (parity with {@link #modifyNestedColumn} and legacy {@code IcebergMetadataOps.modifyColumn}).
      */
-    void modifyColumn(String dbName, String tableName, IcebergColumnChange column, boolean commentSpecified,
-            ConnectorColumnPosition position);
+    void modifyColumn(String dbName, String tableName, IcebergColumnChange column, boolean nullableSpecified,
+            boolean commentSpecified, ConnectorColumnPosition position);
 
     /** Reorders the columns of {@code dbName.tableName} to match {@code newOrder} (full ordered name list). */
     void reorderColumns(String dbName, String tableName, List<String> newOrder);
@@ -186,7 +242,8 @@ public interface IcebergCatalogOps {
     default void addNestedColumn(String dbName, String tableName, ConnectorColumnPath path,
             IcebergColumnChange column, ConnectorColumnPosition position) {
         withTable(dbName, tableName, table -> {
-            IcebergNestedColumnEvolution.addColumn(table, path, column, position);
+            IcebergNestedColumnEvolution.addColumn(IcebergSpatialSchemaValidator.forDdl(table,
+                    IcebergSpatialSchemaValidator.containsSpatial(column.getType())), path, column, position);
             return null;
         });
     }
@@ -212,7 +269,8 @@ public interface IcebergCatalogOps {
             IcebergColumnChange column, boolean nullableSpecified, boolean commentSpecified,
             ConnectorColumnPosition position) {
         withTable(dbName, tableName, table -> {
-            IcebergNestedColumnEvolution.modifyColumn(table, path, column,
+            IcebergNestedColumnEvolution.modifyColumn(IcebergSpatialSchemaValidator.forDdl(table,
+                    IcebergSpatialSchemaValidator.containsSpatial(column.getType())), path, column,
                     nullableSpecified, commentSpecified, position);
             return null;
         });
@@ -264,6 +322,8 @@ public interface IcebergCatalogOps {
 
         // The iceberg namespace-metadata key carrying the database location (legacy NAMESPACE_LOCATION_PROP).
         private static final String NAMESPACE_LOCATION_PROP = "location";
+        // Iceberg's HiveCatalog fetches view objects from the metastore in batches of this size.
+        private static final int HMS_VIEW_BATCH_SIZE = 100;
 
         private final Catalog catalog;
         // Explicit view catalog for the session-aware (iceberg.rest.session=user) path: a per-request
@@ -318,7 +378,17 @@ public interface IcebergCatalogOps {
                 LOG.warn("Iceberg catalog does not support namespaces");
                 return Collections.emptyList();
             }
-            return listNestedNamespaces(rootNamespace());
+            Namespace root = rootNamespace();
+            try {
+                return listNestedNamespaces(root);
+            } catch (NoSuchNamespaceException e) {
+                // Hadoop creates the warehouse lazily with the first namespace. Its absent implicit
+                // root is an empty catalog, unlike a missing named or REST root; I/O errors still fail.
+                if (catalog instanceof HadoopCatalog && root.isEmpty()) {
+                    return Collections.emptyList();
+                }
+                throw e;
+            }
         }
 
         /**
@@ -365,12 +435,7 @@ public interface IcebergCatalogOps {
                     .collect(Collectors.toList());
             // iceberg's listTables also returns views, so subtract the view names when the catalog is a
             // (view-enabled) ViewCatalog — mirrors legacy IcebergMetadataOps.listTableNames.
-            if (!isViewCatalogEnabled()) {
-                return tableNames;
-            }
-            List<String> views = resolveViewCatalog().listViews(ns).stream()
-                    .map(TableIdentifier::name)
-                    .collect(Collectors.toList());
+            List<String> views = listViewNames(dbName);
             if (views.isEmpty()) {
                 return tableNames;
             }
@@ -387,9 +452,18 @@ public interface IcebergCatalogOps {
             if (!isViewCatalogEnabled()) {
                 return Collections.emptyList();
             }
-            return resolveViewCatalog().listViews(toNamespace(dbName)).stream()
+            return probeViews(() -> resolveViewCatalog().listViews(toNamespace(dbName)).stream()
                     .map(TableIdentifier::name)
-                    .collect(Collectors.toList());
+                    .collect(Collectors.toList()), Collections.emptyList());
+        }
+
+        @Override
+        public List<String> listRelationNames(String dbName) {
+            LinkedHashSet<String> names = catalog.listTables(toNamespace(dbName)).stream()
+                    .map(TableIdentifier::name)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            names.addAll(listViewNames(dbName));
+            return new ArrayList<>(names);
         }
 
         @Override
@@ -404,7 +478,7 @@ public interface IcebergCatalogOps {
             if (!isViewCatalogEnabled()) {
                 return false;
             }
-            return resolveViewCatalog().viewExists(toTableIdentifier(dbName, viewName));
+            return probeViews(() -> resolveViewCatalog().viewExists(toTableIdentifier(dbName, viewName)), false);
         }
 
         @Override
@@ -486,7 +560,8 @@ public interface IcebergCatalogOps {
         @Override
         public void setTableProperties(String dbName, String tableName, Map<String, String> properties) {
             withTable(dbName, tableName, table -> {
-                UpdateProperties updateProperties = table.updateProperties();
+                UpdateProperties updateProperties = IcebergSpatialSchemaValidator.forDdl(table,
+                        IcebergSpatialSchemaValidator.containsFormatProperty(properties)).updateProperties();
                 properties.forEach(updateProperties::set);
                 updateProperties.commit();
                 return null;
@@ -515,9 +590,11 @@ public interface IcebergCatalogOps {
                 if (column.getType().isVariantType()) {
                     IcebergWriterHelper.validateVariantColumn(table, column.getName());
                 }
+                IcebergWriterHelper.validateNotRowLineageColumn(table, column.getName(), "add");
                 IcebergNestedColumnEvolution.validateNoCaseInsensitiveSiblingCollision(
                         table.schema().asStruct(), "", column.getName(), null, "add");
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        IcebergSpatialSchemaValidator.containsSpatial(column.getType())).updateSchema();
                 updateSchema.addColumn(column.getName(), column.getType(), column.getComment(),
                         column.getDefaultValue());
                 applyPosition(updateSchema, position, column.getName());
@@ -533,9 +610,12 @@ public interface IcebergCatalogOps {
                     if (column.getType().isVariantType()) {
                         IcebergWriterHelper.validateVariantColumn(table, column.getName());
                     }
+                    IcebergWriterHelper.validateNotRowLineageColumn(table, column.getName(), "add");
                 }
                 IcebergNestedColumnEvolution.validateNoCaseInsensitiveTopLevelCollisions(table.schema(), columns);
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        columns.stream().anyMatch(column ->
+                                IcebergSpatialSchemaValidator.containsSpatial(column.getType()))).updateSchema();
                 for (IcebergColumnChange column : columns) {
                     updateSchema.addColumn(column.getName(), column.getType(), column.getComment(),
                             column.getDefaultValue());
@@ -556,6 +636,7 @@ public interface IcebergCatalogOps {
         @Override
         public void renameColumn(String dbName, String tableName, String oldName, String newName) {
             withTable(dbName, tableName, table -> {
+                IcebergWriterHelper.validateNotRowLineageColumn(table, newName, "rename to");
                 IcebergNestedColumnEvolution.renameTopLevelColumn(table, oldName, newName);
                 return null;
             });
@@ -563,7 +644,7 @@ public interface IcebergCatalogOps {
 
         @Override
         public void modifyColumn(String dbName, String tableName, IcebergColumnChange column,
-                boolean commentSpecified, ConnectorColumnPosition position) {
+                boolean nullableSpecified, boolean commentSpecified, ConnectorColumnPosition position) {
             withTable(dbName, tableName, table -> {
                 Schema schema = table.schema();
                 Types.NestedField current = IcebergNestedColumnEvolution.findTopLevelField(
@@ -580,7 +661,8 @@ public interface IcebergCatalogOps {
                     throw new DorisConnectorException(
                             "Can not change nullable column " + column.getName() + " to not null");
                 }
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        IcebergSpatialSchemaValidator.containsSpatial(column.getType())).updateSchema();
                 Type newType = column.getType();
                 // #65329 omit-preserves: an omitted COMMENT keeps the field's current doc rather than clearing it
                 // (mirror of IcebergNestedColumnEvolution.modifyColumn / legacy IcebergMetadataOps).
@@ -617,7 +699,8 @@ public interface IcebergCatalogOps {
                         updateSchema.updateColumnDoc(currentName, targetComment);
                     }
                 }
-                if (column.isNullable()) {
+                // #65329: only an explicit NULL widens the column; an omitted NULL keeps it required.
+                if (nullableSpecified && column.isNullable()) {
                     updateSchema.makeColumnOptional(currentName);
                 }
                 IcebergNestedColumnEvolution.applyTopLevelPosition(
@@ -867,6 +950,19 @@ public interface IcebergCatalogOps {
             return (SupportsNamespaces) catalog;
         }
 
+        private <T> T probeViews(Supplier<T> probe, T noViews) {
+            try {
+                return probe.get();
+            } catch (UnsupportedOperationException e) {
+                // JdbcCatalog implements ViewCatalog even for V0, which cannot store views. The SDK
+                // rejects these probes before SQL; do not require a V1 migration merely to read tables.
+                if (resolveViewCatalog() instanceof JdbcCatalog) {
+                    return noViews;
+                }
+                throw e;
+            }
+        }
+
         /** View filtering is on iff a view catalog is resolvable and (for REST) views are enabled. */
         private boolean isViewCatalogEnabled() {
             if (resolveViewCatalog() == null) {
@@ -904,6 +1000,86 @@ public interface IcebergCatalogOps {
                     Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
             externalCatalogName.ifPresent(levels::add);
             return Namespace.of(levels.toArray(new String[0]));
+        }
+
+        @Override
+        public boolean supportsHmsRelations() {
+            return catalog instanceof HiveCatalog;
+        }
+
+        @Override
+        public boolean hmsLockEnabled() {
+            // The configuration HiveCatalog hands to each view's operations, which read the switch from it with the
+            // same default (HiveViewOperations.hiveLockEnabled).
+            return ((HiveCatalog) catalog).getConf().getBoolean(ConfigProperties.LOCK_HIVE_ENABLED, true);
+        }
+
+        @Override
+        public Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+            try {
+                return Optional.of(ThriftHmsClient.toTableInfo(IcebergHmsClientPool.clients((HiveCatalog) catalog)
+                        .run(client -> client.getTable(dbName, name), true), HmsTypeMapping.Options.DEFAULT));
+            } catch (NoSuchObjectException e) {
+                return Optional.empty();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DorisConnectorException("Interrupted reading HMS relation " + dbName + "." + name, e);
+            } catch (shade.doris.hive.org.apache.thrift.TException e) {
+                throw new DorisConnectorException("Failed to read HMS relation " + dbName + "." + name, e);
+            }
+        }
+
+        /**
+         * Lists the views once, where Iceberg's own {@code listViews} and a separate Hive-view pass would each fetch
+         * every entry: objects are fetched in batches of {@link #HMS_VIEW_BATCH_SIZE}, as Iceberg does, and only
+         * their markers are read. Iceberg views follow {@code HiveCatalog.listViews}; a malformed one is listed and
+         * fails when it is opened, not the listing.
+         */
+        @Override
+        public List<String> hmsViewNames(String dbName) {
+            boolean icebergViews = isViewCatalogEnabled();
+            try {
+                return IcebergHmsClientPool.clients((HiveCatalog) catalog).run(client -> {
+                    List<String> names = client.getTables(dbName, ".*", TableType.VIRTUAL_VIEW);
+                    List<String> views = new ArrayList<>();
+                    for (int start = 0; start < names.size(); start += HMS_VIEW_BATCH_SIZE) {
+                        List<String> batch = names.subList(start, Math.min(start + HMS_VIEW_BATCH_SIZE, names.size()));
+                        for (org.apache.hadoop.hive.metastore.api.Table table
+                                : client.getTableObjectsByName(dbName, batch)) {
+                            if (HmsTableInfo.isMarkedHiveView(table.getTableType(), table.getParameters())
+                                    || (icebergViews && HmsTableInfo.isMarkedIcebergView(
+                                            table.getTableType(), table.getParameters()))) {
+                                views.add(table.getTableName());
+                            }
+                        }
+                    }
+                    return views;
+                }, true);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DorisConnectorException("Interrupted listing HMS views in " + dbName, e);
+            } catch (shade.doris.hive.org.apache.thrift.TException e) {
+                throw new DorisConnectorException("Failed to list HMS views in " + dbName, e);
+            }
+        }
+
+        @Override
+        public List<String> hmsRelationNames(String dbName) {
+            LinkedHashSet<String> names = catalog.listTables(toNamespace(dbName)).stream()
+                    .map(TableIdentifier::name)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            names.addAll(hmsViewNames(dbName));
+            return new ArrayList<>(names);
+        }
+
+        @Override
+        public List<String> viewNamespace(String dbName) {
+            return Arrays.asList(toNamespace(dbName).levels());
+        }
+
+        @Override
+        public String viewBackendCatalog() {
+            return catalog.name();
         }
 
         private TableIdentifier toTableIdentifier(String dbName, String tableName) {

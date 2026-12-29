@@ -144,6 +144,16 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "  map_arr_col map<string, array<int>>\n"
                 + ") properties ('replication_num'='1')");
 
+        createTable("create table array_map_meta_tbl(\n"
+                + "  id int,\n"
+                + "  a array<struct<v: int>>\n"
+                + ") properties ('replication_num'='1')");
+
+        createTable("create table array_map_map_producer_tbl(\n"
+                + "  id int,\n"
+                + "  m map<string, struct<v: int>>\n"
+                + ") properties ('replication_num'='1')");
+
         createTable("create table map_array_value_tbl(\n"
                 + "  id int,\n"
                 + "  s struct<\n"
@@ -202,8 +212,82 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "  S struct<City: string, Zip: int>\n"
                 + ") properties ('replication_num'='1')");
 
+        createTable("create table mor_tbl(k varchar(20), k2 int, v string, seq bigint) "
+                + "unique key(k, k2) distributed by hash(k) buckets 1 "
+                + "properties ('replication_num'='1', 'enable_unique_key_merge_on_write'='false', "
+                + "'sequence_mapping.seq'='v')");
+        createTable("create table agg_tbl(k varchar(20), k2 int, v varchar(20) max, n int sum, "
+                + "s struct<a: string, b: int> replace, arr array<string> replace, txt string replace, "
+                + "kept string replace_if_not_null, marker int replace) "
+                + "aggregate key(k, k2) distributed by hash(k) buckets 1 "
+                + "properties ('replication_num'='1')");
+        createTable("create table mow_tbl(k varchar(20), v string, seq bigint) "
+                + "unique key(k) distributed by hash(k) buckets 1 "
+                + "properties ('replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
+                + "'function_column.sequence_col'='seq')");
+
         connectContext.getSessionVariable().setDisableNereidsRules(RuleType.PRUNE_EMPTY_PARTITION.name());
         connectContext.getSessionVariable().enableNereidsTimeout = false;
+    }
+
+    @Test
+    public void testMergeOnReadAccessPaths() throws Exception {
+        String plan = getSQLPlanOrErrorMsg("explain select length(k), k2 is null, length(v), seq is null "
+                + "from mor_tbl order by 1, 2, 3, 4");
+        Assertions.assertTrue(plan.contains("v.OFFSET"), plan);
+        Assertions.assertFalse(plan.contains("k.OFFSET"), plan);
+        Assertions.assertFalse(plan.contains("k2.NULL"), plan);
+        Assertions.assertFalse(plan.contains("seq.NULL"), plan);
+        assertNoAccessPaths(rewriteAndFindScanSlot("select 1 from mor_tbl where k2 is null", "k2", false));
+    }
+
+    @Test
+    public void testAggregateKeyAccessPaths() {
+        assertNoAccessPaths(rewriteAndFindScanSlot("select length(k) from agg_tbl", "k", false));
+        assertNoAccessPaths(rewriteAndFindScanSlot("select k2 is null from agg_tbl", "k2", false));
+    }
+
+    @Test
+    public void testAggregateValueAccessPaths() {
+        assertNoAccessPaths(rewriteAndFindScanSlot("select length(v) from agg_tbl", "v", false));
+        assertNoAccessPaths(rewriteAndFindScanSlot("select n is null from agg_tbl", "n", false));
+    }
+
+    @Test
+    public void testReplaceValueAccessPaths() throws Exception {
+        String plan = getSQLPlanOrErrorMsg("explain select cardinality(arr), length(txt), length(kept), "
+                + "marker is null from agg_tbl");
+        Assertions.assertTrue(plan.contains("arr.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("txt.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("kept.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("marker.NULL"), plan);
+        assertColumn("select length(element_at(s, 'a')) from agg_tbl", "struct<a:text>",
+                ImmutableList.of(metaPath("s", "a", "OFFSET")), ImmutableList.of());
+    }
+
+    @Test
+    public void testMappedSequenceAccessPaths() {
+        assertNoAccessPaths(rewriteAndFindScanSlot("select seq is null, v from mor_tbl", "seq", false));
+        assertNoAccessPaths(rewriteAndFindScanSlot("select seq is null from mow_tbl", "seq", false));
+    }
+
+    @Test
+    public void testHiddenSequenceAccessPaths() {
+        boolean showHidden = connectContext.getSessionVariable().showHiddenColumns();
+        try {
+            connectContext.getSessionVariable().setShowHiddenColumns(true);
+            assertNoAccessPaths(rewriteAndFindScanSlot(
+                    "select __DORIS_SEQUENCE_COL__ is null from mow_tbl", "__DORIS_SEQUENCE_COL__", false));
+        } finally {
+            connectContext.getSessionVariable().setShowHiddenColumns(showHidden);
+        }
+    }
+
+    @Test
+    public void testNonMergeKeyAccessPaths() {
+        assertStringColumn("select length(k) from mow_tbl", "k", true, ImmutableList.of(metaPath("k", "OFFSET")));
+        SlotReference key = rewriteAndFindScanSlot("select id is null from str_tbl", "id", false);
+        Assertions.assertEquals(ImmutableList.of(metaPath("id", "NULL")), key.getAllAccessPaths().get());
     }
 
     @Test
@@ -248,6 +332,96 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 "select cardinality(element_at(a, 1)) from nested_array_tbl",
                 ImmutableList.of(metaPath("a", "*", "OFFSET")),
                 ImmutableList.of(path("a", "*")));
+    }
+
+    @Test
+    public void testCardinalityArrayMapCollectsContainerOffsetPath() throws Exception {
+        // ARRAY_MAP keeps the container shape of its inputs, so cardinality(array_map(...)) must
+        // collect the input array's OFFSET metadata. Passing the OFFSET requirement into the lambda
+        // body instead yields `a.*.OFFSET`, an OFFSET at the struct element level that the BE
+        // rejects; the element data the lambda reads must stay collected as well.
+        assertColumn("select cardinality(array_map(x -> x, a)) from array_map_meta_tbl",
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*"), metaPath("a", "OFFSET")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testCardinalityArrayMapOnNestedArrayCollectsContainerOffsetPath() throws Exception {
+        assertColumn("select cardinality(array_map(x -> x, element_at(s, 'arr'))) "
+                        + "from nested_container_tbl",
+                "struct<arr:array<struct<str_field:text,int_field:int>>>",
+                ImmutableList.of(
+                        path("s", "arr", "*"),
+                        metaPath("s", "arr", "OFFSET")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testCardinalityArrayMapOnMapValueCollectsValueOffsetPath() throws Exception {
+        assertAllAccessPathsContain(
+                "select cardinality(array_map(x -> x, element_at(element_at(s, 'm'), 'k'))) "
+                        + "from map_array_value_tbl",
+                ImmutableList.of(
+                        path("s", "m", "KEYS"),
+                        path("s", "m", "VALUES", "*"),
+                        metaPath("s", "m", "VALUES", "OFFSET")),
+                ImmutableList.of(
+                        metaPath("s", "m", "VALUES", "*", "OFFSET")));
+    }
+
+    @Test
+    public void testIsNullArrayMapCollectsContainerNullPath() throws Exception {
+        assertAllAccessPathsContain(
+                "select array_map(x -> x, a) is null from array_map_meta_tbl",
+                ImmutableList.of(metaPath("a", "NULL")),
+                ImmutableList.of(metaPath("a", "*", "NULL")));
+    }
+
+    @Test
+    public void testCardinalityArrayMapKeepsElementFieldTheLambdaReads() throws Exception {
+        assertColumn("select cardinality(array_map(x -> x.v + 1, a)) from array_map_meta_tbl",
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v"), metaPath("a", "OFFSET")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testArrayMapResultElementMetadataKeepsLambdaPayloadOnly() throws Exception {
+        // cardinality() of a selected ARRAY_MAP element addresses an element of the ARRAY_MAP
+        // result, whose shape is produced by the lambda, not the input array container. That
+        // metadata cannot be routed to the input array's element: doing so emitted the invalid
+        // `a.*.OFFSET` on a struct element, so only the element data the lambda reads is kept.
+        assertColumn("select cardinality(element_at(array_map(x -> array(x.v), a), 1)) "
+                        + "from array_map_meta_tbl",
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+
+        assertColumn("select element_at(array_map(x -> array(x.v), a), 1) is null "
+                        + "from array_map_meta_tbl",
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testArrayMapOnMapProducerUsesMapContainerMetadata() throws Exception {
+        // map_values / map_keys produce an array whose container is the map itself: its length is
+        // the map's entry count. The OFFSET requirement must be collected on the map column, as
+        // cardinality(map_values(m)) does, instead of the VALUES / KEYS sub-column, which has no
+        // offsets of its own when the value is a struct (`m.VALUES.OFFSET` fails in the BE).
+        assertColumn("select cardinality(array_map(x -> x.v + 1, map_values(m))) "
+                        + "from array_map_map_producer_tbl",
+                "map<text,struct<v:int>>",
+                ImmutableList.of(path("m", "VALUES", "v"), metaPath("m", "OFFSET")),
+                ImmutableList.of());
+
+        assertColumn("select cardinality(array_map(x -> 1, map_keys(m))) "
+                        + "from array_map_map_producer_tbl",
+                "map<text,struct<v:int>>",
+                ImmutableList.of(path("m", "KEYS"), metaPath("m", "OFFSET")),
+                ImmutableList.of());
     }
 
     @Test
@@ -1827,6 +2001,18 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         StructField outOfBounds = AccessPathExpressionCollector.resolveStructField(
                 type, new org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral(99));
         Assertions.assertNull(outOfBounds);
+
+        // These ordinals have low bits equal to one. Resolve the original value before pruning.
+        for (String value : List.of("4294967297", "-18446744073709551615")) {
+            Assertions.assertNull(AccessPathExpressionCollector.resolveStructField(type,
+                    new org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral(
+                            new java.math.BigInteger(value))));
+        }
+        // The path must use the schema name, even when the query uses different letter case.
+        StructField caseInsensitive = AccessPathExpressionCollector.resolveStructField(type,
+                new org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral("NOT_NULL_F"));
+        Assertions.assertNotNull(caseInsensitive);
+        Assertions.assertEquals("not_null_f", caseInsensitive.getName());
 
         // Non-literal returns null
         StructField nonLiteral = AccessPathExpressionCollector.resolveStructField(

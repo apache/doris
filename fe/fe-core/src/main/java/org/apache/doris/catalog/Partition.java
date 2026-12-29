@@ -261,7 +261,7 @@ public class Partition extends MetaObject {
         return getMaterializedIndices(extState, false);
     }
 
-    public List<MaterializedIndex> getMaterializedIndices(IndexExtState extState, boolean includeRowBinlog) {
+    public List<MaterializedIndex> getMaterializedIndices(IndexExtState extState, boolean includeChangelog) {
         List<MaterializedIndex> indices = Lists.newArrayList();
         switch (extState) {
             case ALL:
@@ -279,8 +279,8 @@ public class Partition extends MetaObject {
             default:
                 break;
         }
-        if (!includeRowBinlog) {
-            indices.removeIf(MaterializedIndex::isRowBinlog);
+        if (!includeChangelog) {
+            indices.removeIf(MaterializedIndex::isChangelog);
         }
         return indices;
     }
@@ -323,7 +323,11 @@ public class Partition extends MetaObject {
                     // (e.g. replica becomes bad, lastFailedVersion is set, version/state changes).
                     updateMetaChecksum(digest, (byte) 5, replica.getVersion());
                     updateMetaChecksum(digest, (byte) 6, replica.getLastFailedVersion());
-                    updateMetaChecksum(digest, (byte) 7, replica.getPathHash());
+                    // pathHash is not serialized in the payload sent to the remote cluster, and
+                    // followers keep -1 because only the master learns it from tablet reports, so
+                    // hash the follower's -1 on every FE. Hashing it (rather than dropping tag 7)
+                    // keeps the checksum equal to older followers' during a rolling upgrade.
+                    updateMetaChecksum(digest, (byte) 7, -1L);
                     Replica.ReplicaState state = replica.getState();
                     updateMetaChecksum(digest, (byte) 8, state == null ? -1L : state.ordinal());
                     updateMetaChecksum(digest, (byte) 9, replica.isBad() ? 1L : 0L);
@@ -385,12 +389,12 @@ public class Partition extends MetaObject {
         return remoteDataSize;
     }
 
-    public long getBinlogDataSize() {
-        long binlogDataSize = 0;
+    public long getChangelogDataSize() {
+        long changelogDataSize = 0;
         for (MaterializedIndex mIndex : getMaterializedIndices(IndexExtState.VISIBLE, true)) {
-            binlogDataSize += mIndex.getBinlogSize();
+            changelogDataSize += mIndex.getChangelogSize();
         }
-        return binlogDataSize;
+        return changelogDataSize;
     }
 
     public long getReplicaCount() {

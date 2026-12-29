@@ -15,25 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// P1-6, design 12.3: the golden byte digests of the on-disk format.
-//
-// Every other test in this directory asserts BEHAVIOUR, and behaviour survives a
-// format change: rename a field, reorder two varints, switch a leaf from kRle to
-// kRaw, and every round trip still passes because the same code writes and reads.
-// What that cannot catch is FORMAT DRIFT -- a change that silently makes this
-// binary unable to read what the previous one wrote.
-//
-// So a fixed input is pinned to a fixed SHA256 of each sub-file. The digests
-// below are DERIVED, not designed: they are whatever the builder emitted for the
-// documented inputs. A change to them is not a test failure to paper over -- it
-// is the statement "v1 files written before this change no longer decode", and
-// the only legitimate ways to make it are (a) the emitted bytes are genuinely
-// unchanged and the digest was mis-transcribed, or (b) kFormatVersion is bumped
-// and a compatibility policy is written down (design 3).
-//
-// The digests are stable because the build is: the sort key (value, doc_id) is
-// total over the fixed-width record, so the same point multiset always produces
-// the same bytes (asserted independently in bkd_property_test.cpp).
+// Pins each BKD sub-file's bytes to a digest for fixed inputs. A digest change requires explicit format compatibility review.
 
 #include <gtest/gtest.h>
 
@@ -143,20 +125,18 @@ Slice to_slice(const Bytes& bytes) {
 }
 
 std::string sha256_hex(const std::vector<uint8_t>& bytes) {
-    // SHA256_Update over a zero-length buffer returns immediately, but a null
-    // pointer never reaches it either way: an empty sub-file (the legal empty
-    // index, design 5.3) hashes as the empty string, which is a value worth
-    // pinning rather than skipping.
+    // Hash a zero-length bkd_data file as the empty string.
     static constexpr uint8_t kNothing = 0;
     SHA256Digest digest;
     digest.reset(bytes.empty() ? &kNothing : bytes.data(), bytes.size());
     return std::string(digest.digest());
 }
 
-// The two sub-files of one build, kept as raw bytes so a digest can be taken
+// The sub-files of one build, kept as raw bytes so a digest can be taken
 // over exactly what would land in the container.
 struct Built {
     std::vector<uint8_t> index_bytes;
+    std::vector<uint8_t> leaf_crc_bytes;
     std::vector<uint8_t> data_bytes;
     BkdStats stats;
 };
@@ -176,11 +156,16 @@ Status build(const std::vector<Point>& points, FieldType field_type, uint32_t po
     }
     MemoryFileWriter data;
     ByteSink index;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &out->stats));
+    ByteSink leaf_crcs;
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &out->stats));
     out->index_bytes = index.take();
+    out->leaf_crc_bytes = leaf_crcs.take();
     out->data_bytes = data.bytes();
     return Status::OK();
 }
+
+// Every golden case's doc ids lie below this.
+constexpr uint32_t kGoldenDocIdEnd = 200;
 
 // Lays the two sub-files out inside a container image at non-zero offsets and
 // opens a reader over it. The reader borrows the file, so both come back.
@@ -203,7 +188,7 @@ Status open_over(const std::vector<uint8_t>& index_bytes, const std::vector<uint
     image.insert(image.end(), 2, 0xC3);
 
     out->file = std::make_unique<MemoryFileReader>(std::move(image));
-    return BkdReader::open(out->file.get(), sections, &out->reader);
+    return BkdReader::open(out->file.get(), sections, kGoldenDocIdEnd, &out->reader);
 }
 
 // ---------------------------------------------------------------------------
@@ -279,38 +264,41 @@ struct GoldenCase {
     // exactly as they would be written into the container.
     const char* index_sha256;
     const char* data_sha256;
+    // SHA256 of the framed bkd_leaf_crc section.
+    const char* leaf_crc_sha256;
 };
 
 std::vector<Point> no_points() {
     return {};
 }
 
-// The counts are the case's INTENT and are derivable by hand (leaf_count is
-// ceil(point_count / points_per_leaf) -- the leaf count is never rounded up to a
-// power of two, design 6.4). The sizes and digests are OBSERVATIONS of what the
-// builder emits; they are transcribed from a run and must only ever change
-// deliberately.
+// Point and leaf counts follow the input; sizes and digests pin emitted bytes.
 const GoldenCase kGoldenCases[] = {
-        // The empty index is header only (design 5.3): 18 framed bytes and a
-        // zero-length bkd_data, whose digest is SHA256 of the empty string.
+        // An empty index has a framed header and an empty bkd_data digest.
         {"empty", &no_points, FieldType::OLAP_FIELD_TYPE_BIGINT, 16, 0, 0, 0, 18, 0,
          "d114909a532f1ff5da6ac94e98c1897be39a3b7dfa317bb82223cdd5b0fc2690",
-         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         "e01afa539bd558802ae1bf0cd038aa04b2ef418df6c1a4607b34e4d87c1c8f9a"},
         {"ramp_bigint", &ramp_points, FieldType::OLAP_FIELD_TYPE_BIGINT, 16, 200, 200, 13, 159, 552,
          "d06c2e8130edf38d9b85787ed55f5a7ecaa392b4bd17b83406fbdc7c8772d3d3",
-         "c9bbd4cfcc24458057aabe91b26c2780be7bcf405665f44176a1c55504117fb8"},
+         "c9bbd4cfcc24458057aabe91b26c2780be7bcf405665f44176a1c55504117fb8",
+         "67b0d421be7e805cc16bf201ccaf81f1c5fc676b557fbb75b75f8fc0a8b55e0e"},
         {"all_equal_bigint", &all_equal_points, FieldType::OLAP_FIELD_TYPE_BIGINT, 16, 64, 64, 4,
          66, 74, "77833a0edd9cff206b4f045083ad4bb37e21d5e3502b6f82766ea7a3e253421c",
-         "b5ef4be9617892b6113eef5d6a86e8fa558c5f8a9a46a196a8ba8baf9d5a6d32"},
+         "b5ef4be9617892b6113eef5d6a86e8fa558c5f8a9a46a196a8ba8baf9d5a6d32",
+         "42006138d08aff979db5e88bb85b8e33e7b2db0fd89080400c7224eea9e3af9c"},
         {"runs_bigint", &run_points, FieldType::OLAP_FIELD_TYPE_BIGINT, 16, 128, 128, 8, 108, 214,
          "609e17d358223817890f2dd34dbdfbbd833976351e98109ef957c6a3980710ea",
-         "70d3c346cdee46058f9af529af58d8ee756adffaaa65503488ceda2f3804e4fa"},
+         "70d3c346cdee46058f9af529af58d8ee756adffaaa65503488ceda2f3804e4fa",
+         "46d42072df7ad974ca433c777387a0d6b5dd062f49ea6a949ceb7202545ed8e6"},
         {"array_bigint", &array_points, FieldType::OLAP_FIELD_TYPE_BIGINT, 7, 90, 30, 13, 157, 336,
          "374ccbf7a34a4a3e7a366bb4a3c830c774319c38f726d16dd222c93cad984edf",
-         "6c9f5e6ea8dcf8a9edcc292a07594e007814c8883d4087e7b0938fc95ac68bc0"},
+         "6c9f5e6ea8dcf8a9edcc292a07594e007814c8883d4087e7b0938fc95ac68bc0",
+         "5c5ced549b29911bb1fd22b6fd62f1a479313da0cd11ebcd780d06e6dcbfc8bd"},
         {"signed_int", &signed_int_points, FieldType::OLAP_FIELD_TYPE_INT, 10, 100, 100, 10, 82,
          279, "a948eb25f9860f15975911b6f9f510ab4b18c61a2ba16c18a0978911a989080a",
-         "4147cc9860a4e150ace2339510282aeeabec603c44a4b0aff01997455900b6a5"},
+         "4147cc9860a4e150ace2339510282aeeabec603c44a4b0aff01997455900b6a5",
+         "ef3cbc649a07d1cb09ffc6d344efe742d11aad54a9fb40b6856b5ff3bcaff71c"},
 };
 
 // ---------------------------------------------------------------------------
@@ -341,6 +329,8 @@ TEST(BkdGoldenFormatTest, SubFileBytesMatchTheirPinnedDigests) {
                 << "bkd_data bytes changed for case '" << golden.name
                 << "'. If the format really changed, bump kFormatVersion (design 3) "
                    "and update this digest deliberately.";
+        EXPECT_EQ(sha256_hex(built.leaf_crc_bytes), std::string(golden.leaf_crc_sha256))
+                << "bkd_leaf_crc bytes changed for case '" << golden.name << "'";
     }
 }
 
@@ -420,10 +410,7 @@ std::vector<uint8_t> reframe(const std::vector<uint8_t>& payload) {
     return sink.take();
 }
 
-// The payload is fixed32 magic followed by the format_version varint32
-// (design 5.1), so version 1 is the single byte right after the magic. Asserted,
-// not assumed: if the layout ever moves, this test must fail loudly instead of
-// patching an unrelated field.
+// The version varint follows the fixed32 magic in the payload.
 constexpr size_t kFormatVersionOffset = 4;
 
 TEST(BkdGoldenFormatTest, AFutureFormatVersionIsNotSupportedRatherThanCorrupted) {
@@ -442,9 +429,7 @@ TEST(BkdGoldenFormatTest, AFutureFormatVersionIsNotSupportedRatherThanCorrupted)
         EXPECT_EQ(opened.reader->point_count(), 200U);
     }
 
-    // A version this binary does not know is NOT damage: the caller has to
-    // report "index unavailable" and fall back to a scan, which is a different
-    // decision from "this segment is corrupt" (design 3 / 8).
+    // An unknown version reports index unavailable so the caller can scan.
     for (const uint8_t version : {uint8_t {2}, uint8_t {3}, uint8_t {127}}) {
         SCOPED_TRACE("format_version=" + std::to_string(version));
         std::vector<uint8_t> future = payload;

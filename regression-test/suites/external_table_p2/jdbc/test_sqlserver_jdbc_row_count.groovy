@@ -19,10 +19,8 @@ suite("test_sqlserver_jdbc_row_count", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     logger.info("enabled " + enabled)
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mssql-jdbc-11.2.3.jre8.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mssql-jdbc-11.2.3.jre8.jar"
         String catalog_name = "test_sqlserver_jdbc_row_count";
         String sqlserver_port = context.config.otherConfigs.get("sqlserver_2022_port");
         sql """drop catalog if exists ${catalog_name} """

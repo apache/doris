@@ -244,6 +244,11 @@ public:
         return LRUCachePolicy::reset_initial_capacity(adjust_weighted);
     }
 
+    void prune_all(bool force) override {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
+        LRUCachePolicy::prune_all(force);
+    }
+
     void prune_stale() override {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
         LRUCachePolicy::prune_stale();
@@ -257,8 +262,8 @@ public:
     // not in the cache at all.
     bool lookup_any_version(const CacheKey& key, QueryCacheHandle* handle);
 
-    void insert(const CacheKey& key, int64_t version, CacheResult& result,
-                const std::vector<int>& solt_orders, int64_t cache_size, int64_t delta_count = 0);
+    Status insert(const CacheKey& key, int64_t version, CacheResult& result,
+                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0);
 };
 
 // The per-fragment-instance decision of how the query cache participates in the
@@ -344,10 +349,10 @@ public:
 
     QueryCache* cache() const { return _cache; }
 
-    // Row-binlog scans read a different data stream and must not serve or fill
+    // Changelog scans read a different data stream and must not serve or fill
     // the query cache. Called while building the operator tree (single
     // threaded, before any local state init), so no locking is needed.
-    void disable_for_binlog_scan() { _binlog_scan = true; }
+    void disable_for_changelog_scan() { _changelog_scan = true; }
 
     // Idempotent: the first call for a given instance (identified by the cache
     // key derived from its scan ranges) makes the decision, later calls return
@@ -393,7 +398,7 @@ private:
 
     TQueryCacheParam _param;
     QueryCache* _cache = nullptr;
-    bool _binlog_scan = false;
+    bool _changelog_scan = false;
 
     std::mutex _lock;
     std::map<std::string, std::shared_ptr<QueryCacheInstanceDecision>> _decisions;

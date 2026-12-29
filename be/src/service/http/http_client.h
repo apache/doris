@@ -44,6 +44,8 @@ struct HttpTransferMetrics {
 // Helper class to access HTTP resource
 class HttpClient {
 public:
+    enum class AuthTokenMode { CLUSTER, NONE };
+
     HttpClient();
     ~HttpClient();
 
@@ -56,8 +58,12 @@ public:
 
     // this function must call before other function,
     // you can call this multiple times to reuse this object
-    Status init(const std::string& url, bool set_fail_on_error = true);
+    Status init(const std::string& url, bool set_fail_on_error = true,
+                AuthTokenMode auth_token_mode = AuthTokenMode::CLUSTER);
 
+    // Initialize a request to a trusted Doris-internal endpoint. TLS modules may apply
+    // internal-only client policy, such as hostname-verification exceptions, on this path.
+    Status init_internal(const std::string& url, bool set_fail_on_error = true);
     // Release request-owned options and callbacks while retaining reusable connections.
     void reset();
 
@@ -95,7 +101,9 @@ public:
         curl_easy_setopt(_curl, CURLOPT_COPYPOSTFIELDS, post_body.c_str());
     }
 
-    // Currently, only fake SSL configurations are supported
+    // Override the trusted CA bundle after init(), which resets curl options.
+    Status set_ca_cert_file(const std::string& path);
+
     void use_untrusted_ssl() {
         curl_easy_setopt(_curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(_curl, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -223,6 +231,8 @@ public:
     }
 
 private:
+    Status _init(const std::string& url, bool set_fail_on_error, bool internal,
+                 AuthTokenMode auth_token_mode);
     static std::string _get_ca_certificate_path(const std::string& configured_paths);
     Status _set_ca_certificate_from_config();
     const char* _to_errmsg(CURLcode code) const;

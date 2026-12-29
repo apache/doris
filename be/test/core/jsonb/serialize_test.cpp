@@ -88,6 +88,7 @@
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/test_util.h"
+#include "util/jsonb_writer.h"
 
 namespace doris {
 
@@ -663,6 +664,41 @@ TEST(BlockSerializeCowTest, JsonbToBlockMutatesDestinationOwnerColumn) {
               20);
 }
 
+TEST(BlockSerializeTest, AppendPresentColumnsLeavesMissingUidUnfilled) {
+    auto type = make_nullable(std::make_shared<DataTypeInt32>());
+    DataTypeSerDeSPtrs serdes {type->get_serde(), type->get_serde()};
+    MutableColumns columns;
+    columns.emplace_back(type->create_column());
+    columns.emplace_back(type->create_column());
+    std::unordered_map<uint32_t, uint32_t> positions {{7, 0}, {9, 1}};
+
+    // The first row predates column 7. The next row contains a stored NULL in column 7.
+    JsonbWriter old_row;
+    old_row.writeStartObject();
+    old_row.writeKey(9);
+    old_row.writeInt32(0);
+    old_row.writeEndObject();
+
+    JsonbWriter new_row;
+    new_row.writeStartObject();
+    new_row.writeKey(7);
+    new_row.writeNull();
+    new_row.writeKey(9);
+    new_row.writeInt32(41);
+    new_row.writeEndObject();
+
+    for (const auto* row : {old_row.getOutput(), new_row.getOutput()}) {
+        auto result = JsonbSerializeUtil::append_present_columns(
+                serdes, row->getBuffer(), row->getSize(), positions, columns, {});
+        ASSERT_TRUE(result.has_value()) << result.error().to_string();
+    }
+    ASSERT_EQ(1, columns[0]->size());
+    EXPECT_TRUE(columns[0]->is_null_at(0));
+    ASSERT_EQ(2, columns[1]->size());
+    EXPECT_EQ(0, (*columns[1])[0].get<TYPE_INT>());
+    EXPECT_EQ(41, (*columns[1])[1].get<TYPE_INT>());
+}
+
 TEST(BlockSerializeTest, Array) {
     TabletSchema schema;
     TabletColumn c1;
@@ -716,7 +752,7 @@ TEST(BlockSerializeTest, Array) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -797,7 +833,7 @@ TEST(BlockSerializeTest, Map) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -888,7 +924,7 @@ TEST(BlockSerializeTest, Struct) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;

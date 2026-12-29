@@ -20,6 +20,7 @@
 #include <cctz/time_zone.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -28,6 +29,7 @@
 #include <string>
 #include <type_traits>
 
+#include "common/compiler_util.h"
 #include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -37,12 +39,15 @@
 #include "core/column/column_string.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
 #include "core/pod_array_fwd.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_collect_reserve_helper.h"
 #include "util/var_int.h"
 
 namespace doris {
@@ -194,7 +199,9 @@ struct AggregateFunctionCollectListData {
     using ElementType = typename PrimitiveTypeTraits<T>::CppType;
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     using SelfType = AggregateFunctionCollectListData<T, HasLimit>;
-    PaddedPODArray<ElementType> data;
+    // A 32-byte element plus both paddings needs 96 bytes; start at a power of two so its
+    // growth buckets do not exceed the old 4 KiB bucket for medium-sized groups.
+    PaddedPODArray<ElementType, (sizeof(ElementType) > 16 ? 128 : 64)> data;
     Int64 max_size = -1;
 
     AggregateFunctionCollectListData(const DataTypes& argument_types) {}
@@ -208,19 +215,25 @@ struct AggregateFunctionCollectListData {
     }
 
     void merge(const SelfType& rhs) {
+        size_t rows = rhs.size();
         if constexpr (HasLimit) {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-            for (auto& rhs_elem : rhs.data) {
-                if (size() >= max_size) {
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
                     return;
                 }
-                data.push_back(rhs_elem);
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
             }
-        } else {
-            data.insert(rhs.data.begin(), rhs.data.end());
         }
+        if (rows == 0) {
+            return;
+        }
+        // Bulk insert rounds the row count up before accounting for padding. Reserve the
+        // actual final size first so merging two small live states does not skip a bucket.
+        data.reserve(data.size() + rows);
+        data.insert_assume_reserved(rhs.data.begin(), rhs.data.begin() + rows);
     }
 
     void write(BufferWritable& buf) const {
@@ -263,21 +276,49 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
         data = ColVecType::create();
     }
 
-    size_t size() const { return data->size(); }
+    size_t size() const {
+        return assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*data).size();
+    }
 
-    void add(const IColumn& column, size_t row_num) { data->insert_from(column, row_num); }
+    void reserve_offsets_for_first_append(size_t rows) {
+        // Empty strings need offsets but no chars. Reserving offsets before insert_range_from
+        // also prevents ColumnString::insert_range_from -> offsets.assign from rounding the row
+        // count up before accounting for padding when offsets is empty.
+        auto& offsets = assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data).get_offsets();
+        if (rows != 0 && offsets.empty()) {
+            offsets.reserve(rows);
+        }
+    }
+
+    NO_INLINE void reserve_offsets_for_first_row(ColVecType& col) { col.get_offsets().reserve(1); }
+
+    void add(const IColumn& column, size_t row_num) {
+        auto& col = assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data);
+        if (UNLIKELY(col.get_offsets().capacity() == 0)) {
+            reserve_offsets_for_first_row(col);
+        }
+        col.insert_from(column, row_num);
+    }
 
     void merge(const AggregateFunctionCollectListData& rhs) {
+        size_t rows = rhs.size();
         if constexpr (HasLimit) {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-
-            data->insert_range_from(*rhs.data, 0,
-                                    std::min(static_cast<size_t>(max_size - size()), rhs.size()));
-        } else {
-            data->insert_range_from(*rhs.data, 0, rhs.size());
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
+                    return;
+                }
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
+            }
         }
+        if (rows == 0) {
+            return;
+        }
+        reserve_offsets_for_first_append(rows);
+        assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data).insert_range_from(*rhs.data, 0,
+                                                                                       rows);
     }
 
     void write(BufferWritable& buf) const {
@@ -336,19 +377,26 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
 
     size_t size() const { return column_data->size(); }
 
-    void add(const IColumn& column, size_t row_num) { column_data->insert_from(column, row_num); }
+    void add(const IColumn& column, size_t row_num) {
+        reserve_generic_collect_column_for_first_append<T, false>(*column_data, 1);
+        column_data->insert_from(column, row_num);
+    }
 
     void merge(const AggregateFunctionCollectListData& rhs) {
+        size_t rows = rhs.size();
         if constexpr (HasLimit) {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-
-            column_data->insert_range_from(
-                    *rhs.column_data, 0,
-                    std::min(static_cast<size_t>(max_size - size()), rhs.size()));
-        } else {
-            column_data->insert_range_from(*rhs.column_data, 0, rhs.size());
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
+                    return;
+                }
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
+            }
+        }
+        if (rows != 0) {
+            column_data->insert_range_from(*rhs.column_data, 0, rows);
         }
     }
 
@@ -479,11 +527,58 @@ public:
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
+        if constexpr (requires { this->data(place).column_data; }) {
+            if (contains_file_type(this->argument_types[0])) {
+                // JSON exposes only FILE's six public fields. A partial collect_list state
+                // must also carry private Blob IDs, including FILE values nested in arrays.
+                const auto& data = this->data(place);
+                const auto& type = this->argument_types[0];
+                // A 33-row BIGINT child can use streamvbyte, so its size estimate is only
+                // an allocation bound. Frame the actual bytes, as array_agg does.
+                const auto max_serialized_bytes =
+                        cast_set<size_t>(type->get_uncompressed_serialized_bytes(
+                                *data.column_data, IAggregateFunction::version));
+                buf.resize(sizeof(UInt64) + max_serialized_bytes);
+                auto* serialized_data = buf.data() + sizeof(UInt64);
+                const char* end = nullptr;
+                try {
+                    end = type->serialize(*data.column_data, serialized_data,
+                                          IAggregateFunction::version);
+                } catch (...) {
+                    buf.resize(0);
+                    throw;
+                }
+                DORIS_CHECK_LE(end, serialized_data + max_serialized_bytes);
+                const auto serialized_bytes = static_cast<UInt64>(end - serialized_data);
+                memcpy(buf.data(), &serialized_bytes, sizeof(serialized_bytes));
+                const auto frame_bytes =
+                        sizeof(serialized_bytes) + cast_set<size_t>(serialized_bytes);
+                buf.resize(frame_bytes);
+                buf.add_offset(frame_bytes);
+                write_var_int(data.max_size, buf);
+                return;
+            }
+        }
         this->data(place).write(buf);
     }
 
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
                      Arena&) const override {
+        if constexpr (requires { this->data(place).column_data; }) {
+            if (contains_file_type(this->argument_types[0])) {
+                auto& data = this->data(place);
+                const auto& type = this->argument_types[0];
+                UInt64 serialized_bytes = 0;
+                buf.read_binary(serialized_bytes);
+                data.column_data = type->create_column();
+                const auto* end = type->deserialize(buf.data(), &data.column_data,
+                                                    IAggregateFunction::version);
+                DORIS_CHECK_EQ(end, buf.data() + serialized_bytes);
+                buf.add_offset(serialized_bytes);
+                read_var_int(data.max_size, buf);
+                return;
+            }
+        }
         this->data(place).read(buf);
     }
 

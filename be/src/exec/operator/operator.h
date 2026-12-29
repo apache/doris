@@ -41,6 +41,7 @@
 #include "exec/operator/spill_counters.h"
 #include "exec/operator/spill_utils.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
@@ -887,8 +888,9 @@ public:
     virtual const ParsedPartitionBoundaries* parsed_partition_boundaries() const { return nullptr; }
     [[nodiscard]] std::string get_name() const override { return _op_name; }
     [[nodiscard]] virtual bool need_more_input_data(RuntimeState* state) const { return true; }
+    [[nodiscard]] bool has_blockable_expressions() const { return _blockable; }
     bool is_blockable(RuntimeState* state) const override {
-        return state->get_sink_local_state()->is_blockable() || _blockable;
+        return state->get_local_state(operator_id())->is_blockable() || has_blockable_expressions();
     }
 
     Status prepare(RuntimeState* state) override;
@@ -1117,8 +1119,9 @@ template <typename Writer, typename Parent>
 class AsyncWriterSink : public PipelineXSinkLocalState<BasicSharedState> {
 public:
     using Base = PipelineXSinkLocalState<BasicSharedState>;
-    AsyncWriterSink(DataSinkOperatorXBase* parent, RuntimeState* state)
-            : Base(parent, state), _async_writer_dependency(nullptr) {
+    AsyncWriterSink(DataSinkOperatorXBase* parent, RuntimeState* state) : Base(parent, state) {
+        _async_writer_dependency = Dependency::create_shared(
+                parent->operator_id(), parent->node_id(), "AsyncWriterDependency", true);
         _finish_dependency =
                 std::make_shared<Dependency>(parent->operator_id(), parent->node_id(),
                                              parent->get_name() + "_FINISH_DEPENDENCY", true);

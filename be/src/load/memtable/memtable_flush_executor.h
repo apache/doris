@@ -28,7 +28,7 @@
 #include "common/status.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
-#include "storage/binlog.h"
+#include "storage/changelog.h"
 #include "util/threadpool.h"
 
 namespace doris {
@@ -74,7 +74,7 @@ struct SharedMemtable {
     bool has_allocated_lsns = false;
 
     std::atomic<int> finished_sub_task_count {0};
-    // data + binlog
+    // data + changelog
     std::atomic<int> total_sub_task_count {2};
 
     int add_finished_sub_task() { return finished_sub_task_count.fetch_add(1); }
@@ -101,8 +101,7 @@ class FlushToken : public std::enable_shared_from_this<FlushToken> {
 public:
     FlushToken(ThreadPool* thread_pool, std::shared_ptr<WorkloadGroup> wg_sptr,
                std::shared_ptr<AtomicStatus> load_cancel_status = nullptr)
-            : _flush_status(Status::OK()),
-              _load_cancel_status(std::move(load_cancel_status)),
+            : _load_cancel_status(std::move(load_cancel_status)),
               _thread_pool(thread_pool),
               _wg_wptr(wg_sptr) {}
 
@@ -158,8 +157,7 @@ private:
 
     // Records the current flush status of the tablet.
     // Note: Once its value is set to Failed, it cannot return to SUCCESS.
-    std::shared_mutex _flush_status_lock;
-    Status _flush_status;
+    AtomicStatus _flush_status;
     const std::shared_ptr<AtomicStatus> _load_cancel_status;
 
     FlushStatistic _stats;

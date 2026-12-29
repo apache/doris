@@ -17,8 +17,12 @@
 
 package org.apache.doris.connector.metastore.iceberg.glue;
 
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -29,6 +33,31 @@ import java.util.Map;
  * (AK/SK-together → endpoint-required → endpoint-https → at-least-one-credential). No warehouse rule.
  */
 public class IcebergGlueMetaStorePropertiesTest {
+
+    @Test
+    public void accessKeyAliasesAreMaskedWithoutChangingConnectionValues() {
+        for (String key : new String[] {"glue.access_key", "aws.glue.access-key",
+                "client.credentials-provider.glue.access_key"}) {
+            Map<String, String> raw = Map.of(key, "fixture-glue-access-key");
+            IcebergGlueMetaStoreProperties properties = IcebergGlueMetaStoreProperties.of(raw);
+            Assertions.assertEquals("fixture-glue-access-key", properties.getGlueAccessKey());
+            Assertions.assertFalse(ConnectorPropertiesUtils.toMaskedString(properties)
+                    .contains("fixture-glue-access-key"));
+            Assertions.assertTrue(ConnectorPropertiesUtils.getSensitiveKeys(IcebergGlueMetaStoreProperties.class)
+                    .contains(key));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "glue.session_token"})
+    public void sessionTokenAliasesAreBoundAndMasked(String key) {
+        IcebergGlueMetaStoreProperties properties = IcebergGlueMetaStoreProperties.of(Map.of(key, "glue-test-token"));
+        Assertions.assertEquals("glue-test-token", properties.getGlueSessionToken());
+        Assertions.assertFalse(ConnectorPropertiesUtils.toMaskedString(properties).contains("glue-test-token"));
+        Assertions.assertTrue(ConnectorPropertiesUtils.getSensitiveKeys(IcebergGlueMetaStoreProperties.class)
+                .contains(key));
+    }
 
     private static Map<String, String> raw(String... kv) {
         Map<String, String> m = new HashMap<>();

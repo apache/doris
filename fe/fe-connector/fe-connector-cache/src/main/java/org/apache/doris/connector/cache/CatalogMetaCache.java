@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.cache;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -40,6 +42,7 @@ public final class CatalogMetaCache implements AutoCloseable {
     private final String engine;
     private final OptionalLong catalogMaxWeight;
     private final boolean managed;
+    private final ConnectorCacheOwner connectorOwner;
     private final Set<String> names = ConcurrentHashMap.newKeySet();
     private final Map<String, MetaCache<?, ?>> entries = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -75,7 +78,15 @@ public final class CatalogMetaCache implements AutoCloseable {
         CatalogMetaCache cache = new CatalogMetaCache(new ScopedMetaCacheRegistry(), manager,
                 catalogId, engine, manager.parseCatalogMaxWeight(catalogProperties), true);
         MetaCacheGovernance.register(cache);
-        return cache;
+        try {
+            if (cache.connectorOwner != null) {
+                cache.connectorOwner.register(cache);
+            }
+            return cache;
+        } catch (RuntimeException | Error e) {
+            cache.close();
+            throw e;
+        }
     }
 
     CatalogMetaCache(ScopedMetaCacheRegistry registry, MetaCacheBudgetManager budgetManager,
@@ -86,6 +97,7 @@ public final class CatalogMetaCache implements AutoCloseable {
         this.engine = Objects.requireNonNull(engine, "engine can not be null");
         this.catalogMaxWeight = Objects.requireNonNull(catalogMaxWeight, "catalogMaxWeight can not be null");
         this.managed = managed;
+        this.connectorOwner = managed ? ConnectorCacheOwner.current() : null;
     }
 
     public <K, V> MetaCache<K, V> create(MetaCacheDefinition<K, V> definition) {
@@ -108,12 +120,22 @@ public final class CatalogMetaCache implements AutoCloseable {
                         nonNullDefinition.name(), nonNullDefinition.budgetGroup(), catalogMaxWeight,
                         nonNullDefinition.cacheSpec().getMaxWeight());
             }
+            Duration refreshAfterWrite = nonNullDefinition.refreshAfterWrite();
+            Executor refreshExecutor = nonNullDefinition.refreshExecutor();
+            if (nonNullDefinition.autoRefresh()) {
+                MetaCacheGovernance.AutoRefresh autoRefresh = MetaCacheGovernance.autoRefresh();
+                refreshAfterWrite = autoRefresh.interval();
+                refreshExecutor = autoRefresh.executor();
+            }
+            Duration expireAfterWrite = nonNullDefinition.expireAtRefreshInterval()
+                    ? MetaCacheGovernance.autoRefresh().interval() : null;
             MetaCache<K, V> created = new MetaCache<>(nonNullDefinition,
                     registry.createCacheWithMetaRemovalListener(nonNullDefinition.name(),
                             nonNullDefinition.cacheSpec(), nonNullDefinition.removalListener(),
-                            nonNullDefinition.discardListener(),
-                            nonNullDefinition.refreshAfterWrite(), nonNullDefinition.refreshExecutor(),
-                            entryBudget == null ? null : nonNullDefinition.sizeEstimator(), entryBudget));
+                            nonNullDefinition.discardListener(), refreshAfterWrite, refreshExecutor,
+                            entryBudget == null ? null : nonNullDefinition.sizeEstimator(), entryBudget,
+                            nonNullDefinition.retentionPredicate(), nonNullDefinition.accessTtlSeconds(),
+                            nonNullDefinition.loader(), expireAfterWrite));
             entries.put(nonNullDefinition.name(), created);
             return created;
         } catch (RuntimeException | Error throwable) {
@@ -149,6 +171,11 @@ public final class CatalogMetaCache implements AutoCloseable {
 
     public void invalidateCatalog() {
         registry.invalidate(ScopePath.catalog());
+    }
+
+    /** Runs a short auxiliary-index update at the same publication boundary as catalog invalidation. */
+    public void invalidateCatalogAndRun(Runnable commitAction) {
+        registry.invalidateAndRunUnderPublicationGate(ScopePath.catalog(), commitAction);
     }
 
     public void invalidateDatabase(String database) {
@@ -214,6 +241,9 @@ public final class CatalogMetaCache implements AutoCloseable {
                 entries.clear();
                 if (managed) {
                     MetaCacheGovernance.unregister(this);
+                }
+                if (connectorOwner != null) {
+                    connectorOwner.unregister(this);
                 }
             }
         }

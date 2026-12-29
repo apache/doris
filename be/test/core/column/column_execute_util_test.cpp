@@ -161,4 +161,36 @@ TEST(ColumnExecuteUtilTest, ColumnView_string) {
     EXPECT_EQ(view.value_at(2).to_string(), "ccc");
 }
 
+TEST(ColumnExecuteUtilTest, ColumnView_only_null) {
+    auto plain = ColumnHelper::create_column<DataTypeInt32>({1, 2, 3});
+    auto mixed = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {1, 0, 1});
+    auto all_null = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {1, 2, 255});
+    auto no_null = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {0, 0, 0});
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(plain).only_null());
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(mixed).only_null());
+    EXPECT_TRUE(ColumnView<TYPE_INT>::create(all_null).only_null());
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(no_null).only_null());
+}
+
+TEST(ColumnExecuteUtilTest, ColumnView_only_null_const) {
+    ColumnPtr plain = ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({1}), 5);
+    ColumnPtr null_value =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeInt32>({1}, {1}), 5);
+    ColumnPtr non_null_value =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeInt32>({1}, {0}), 5);
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(plain).only_null());
+    EXPECT_TRUE(ColumnView<TYPE_INT>::create(null_value).only_null());
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(non_null_value).only_null());
+}
+
+TEST(ColumnExecuteUtilTest, ColumnView_only_null_empty) {
+    auto plain = ColumnHelper::create_column<DataTypeInt32>({});
+    auto nullable = ColumnHelper::create_nullable_column<DataTypeInt32>({}, {});
+    ColumnPtr const_null =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeInt32>({0}, {1}), 0);
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(plain).only_null());
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(nullable).only_null());
+    EXPECT_FALSE(ColumnView<TYPE_INT>::create(const_null).only_null());
+}
+
 } // namespace doris

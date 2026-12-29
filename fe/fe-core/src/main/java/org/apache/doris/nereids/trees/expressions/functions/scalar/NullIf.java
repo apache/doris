@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NeedSessionVarGuard;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
@@ -26,7 +27,6 @@ import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.base.Preconditions;
@@ -62,12 +62,22 @@ public class NullIf extends ScalarFunction
     }
 
     @Override
-    public FunctionSignature customSignature() {
-        DataType firstType = child(0).getDataType();
-        DataType secondType = child(1).getDataType();
-        if (isTimeStampNsAndDateLikePair(firstType, secondType)) {
-            return FunctionSignature.ret(firstType).args(firstType, secondType);
+    public void checkLegalityBeforeTypeCoercion() {
+        // NULLIF calls BE equality directly, so it does not pass through ComparisonPredicate.
+        for (Expression argument : getArguments()) {
+            if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+                throw new AnalysisException(getName() + " does not support spatial comparison");
+            }
         }
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        checkLegalityBeforeTypeCoercion();
+    }
+
+    @Override
+    public FunctionSignature customSignature() {
         Optional<DataType> commonType;
         try {
             commonType = TypeCoercionUtils.findWiderTypeForTwoByVariable(
@@ -76,17 +86,12 @@ public class NullIf extends ScalarFunction
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
             return null;
         }
-        if (commonType.isPresent()) {
+        if (commonType.isPresent() && commonType.get().allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY)) {
             return FunctionSignature.ret(commonType.get()).varArgs(commonType.get());
         } else {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
             return null;
         }
-    }
-
-    private static boolean isTimeStampNsAndDateLikePair(DataType firstType, DataType secondType) {
-        return firstType instanceof TimeStampNsType && secondType.isDateLikeType()
-                || secondType instanceof TimeStampNsType && firstType.isDateLikeType();
     }
 
     @Override

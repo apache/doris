@@ -44,6 +44,8 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/task/engine_publish_version_task.h"
+#include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 using ::testing::_;
@@ -124,7 +126,8 @@ public:
         return json_rowset_meta.substr(0, json_rowset_meta.size() - 1);
     }
 
-    RowsetSharedPtr create_binlog_rowset(int64_t rowset_id, const Version& version) {
+    RowsetSharedPtr create_changelog_rowset(int64_t rowset_id, const Version& version,
+                                            bool with_system_columns = true) {
         auto json_rowset_meta = read_rowset_meta_json(rowset_meta_path);
         RowsetMetaSharedPtr rowset_meta(new RowsetMeta());
         rowset_meta->init_from_json(json_rowset_meta);
@@ -136,20 +139,34 @@ public:
         rowset_meta->set_txn_id(transaction_id);
         rowset_meta->set_rowset_state(RowsetStatePB::COMMITTED);
         rowset_meta->set_version(version);
-        rowset_meta->mark_row_binlog();
+        rowset_meta->mark_changelog();
 
+        TabletSchemaPB schema_pb;
+        _schema->to_schema_pb(&schema_pb);
+        schema_pb.set_keys_type(DUP_KEYS);
+        if (with_system_columns) {
+            int uid = 100;
+            for (const auto& name : {CHANGELOG_TSO_COL, CHANGELOG_LSN_COL, CHANGELOG_OP_COL}) {
+                auto* column = schema_pb.add_column();
+                column->set_unique_id(uid++);
+                column->set_name(name);
+                column->set_type("BIGINT");
+                column->set_is_key(false);
+                column->set_is_nullable(name == CHANGELOG_TSO_COL);
+                column->set_length(8);
+                column->set_index_length(8);
+            }
+        }
+        auto changelog_schema = std::make_shared<TabletSchema>();
+        changelog_schema->init_from_pb(schema_pb);
+        rowset_meta->set_tablet_schema(changelog_schema);
         RowsetSharedPtr rowset;
-        EXPECT_EQ(Status::OK(),
-                  RowsetFactory::create_rowset(_schema, rowset_meta_path, rowset_meta, &rowset));
+        EXPECT_EQ(Status::OK(), RowsetFactory::create_rowset(changelog_schema, rowset_meta_path,
+                                                             rowset_meta, &rowset));
         return rowset;
     }
 
     virtual void SetUp() {
-        config::max_runnings_transactions_per_txn_map = 500;
-
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
         // won't open engine, options.path is needless
@@ -239,6 +256,14 @@ private:
     RowsetSharedPtr _rowset_ingested;
 };
 
+// The engine SetUp() builds reads the shard sizes.
+DORIS_TEST_SUITE_CONFIG(TxnManagerTest) {
+    config::max_runnings_transactions_per_txn_map = 500;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
+
 TEST_F(TxnManagerTest, PrepareNewTxn) {
     Status status = k_engine->txn_manager()->prepare_txn(partition_id, transaction_id, tablet_id,
                                                          _tablet_uid, load_id);
@@ -248,7 +273,7 @@ TEST_F(TxnManagerTest, PrepareNewTxn) {
 TEST_F(TxnManagerTest, PrepareTxnRejectsOldShutdownTablet) {
     auto tablet = k_engine->tablet_manager()->get_tablet(tablet_id);
     ASSERT_NE(tablet, nullptr);
-    ASSERT_TRUE(tablet->set_tablet_state(TABLET_SHUTDOWN).ok());
+    ASSERT_TRUE(tablet->set_tablet_state(TabletState::TABLET_SHUTDOWN).ok());
 
     auto status = tablet->prepare_txn(partition_id, transaction_id, load_id, false);
     EXPECT_FALSE(status.ok()) << status;
@@ -461,31 +486,39 @@ TEST_F(TxnManagerTest, PublishTsoEnabledRowsetRequiresCommitTSO) {
     EXPECT_EQ(_rowset->rowset_meta_state(), RowsetStatePB::VISIBLE);
 }
 
-TEST_F(TxnManagerTest, TxnWithRowBinlog) {
-    auto binlog_rowset = create_binlog_rowset(30000, _rowset->version());
-    RowBinlogTxnInfo attach_row_binlog;
-    attach_row_binlog.rowset = binlog_rowset;
-    attach_row_binlog.tablet = k_engine->tablet_manager()->get_tablet(tablet_id, _tablet_uid);
+TEST_F(TxnManagerTest, TxnWithChangelog) {
+    auto changelog_rowset = create_changelog_rowset(30000, _rowset->version());
+    ChangelogTxnInfo attach_changelog;
+    attach_changelog.rowset = changelog_rowset;
+    attach_changelog.tablet = k_engine->tablet_manager()->get_tablet(tablet_id, _tablet_uid);
     auto guard = k_engine->pending_local_rowsets().add(
-            {_rowset->rowset_id(), binlog_rowset->rowset_id()});
+            {_rowset->rowset_id(), changelog_rowset->rowset_id()});
 
     auto st = k_engine->txn_manager()->commit_txn(
             _meta.get(), partition_id, transaction_id, tablet_id, _tablet_uid, load_id, _rowset,
-            std::move(guard), false, nullptr, attach_row_binlog);
+            std::move(guard), false, nullptr, attach_changelog);
     ASSERT_TRUE(st.ok()) << st;
 
-    RowsetMetaSharedPtr committed_binlog_meta(new RowsetMeta());
-    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, binlog_rowset->rowset_id(),
-                                            committed_binlog_meta);
+    RowsetMetaSharedPtr committed_changelog_meta(new RowsetMeta());
+    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, changelog_rowset->rowset_id(),
+                                            committed_changelog_meta);
     ASSERT_TRUE(st.ok()) << st;
-    EXPECT_EQ(committed_binlog_meta->rowset_state(), RowsetStatePB::COMMITTED);
-    EXPECT_TRUE(committed_binlog_meta->is_row_binlog());
+    EXPECT_EQ(committed_changelog_meta->rowset_state(), RowsetStatePB::COMMITTED);
+    EXPECT_TRUE(committed_changelog_meta->is_changelog());
 
+    auto mappings = std::make_shared<const PChangelogWriteColumnMappings>(
+            testutil::create_changelog_mapping(*_schema, *changelog_rowset->tablet_schema(),
+                                               false));
     Version new_version(10, 10);
     TabletPublishStatistics stats;
     std::shared_ptr<TabletTxnInfo> tablet_txn_info = nullptr;
     st = k_engine->txn_manager()->publish_txn(_meta.get(), partition_id, transaction_id, tablet_id,
                                               _tablet_uid, new_version, &stats, tablet_txn_info);
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(changelog_rowset->rowset_meta_state(), RowsetStatePB::COMMITTED);
+    st = k_engine->txn_manager()->publish_txn(_meta.get(), partition_id, transaction_id, tablet_id,
+                                              _tablet_uid, new_version, &stats, tablet_txn_info,
+                                              12345, mappings);
     ASSERT_TRUE(st.ok()) << st;
 
     RowsetMetaSharedPtr rowset_meta(new RowsetMeta());
@@ -495,13 +528,39 @@ TEST_F(TxnManagerTest, TxnWithRowBinlog) {
     EXPECT_EQ(rowset_meta->start_version(), 10);
     EXPECT_EQ(rowset_meta->end_version(), 10);
 
-    RowsetMetaSharedPtr binlog_rowset_meta(new RowsetMeta());
-    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, binlog_rowset->rowset_id(),
-                                            binlog_rowset_meta);
+    RowsetMetaSharedPtr changelog_rowset_meta(new RowsetMeta());
+    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, changelog_rowset->rowset_id(),
+                                            changelog_rowset_meta);
     ASSERT_TRUE(st.ok()) << st;
-    EXPECT_EQ(binlog_rowset_meta->version(), new_version);
-    EXPECT_EQ(binlog_rowset_meta->rowset_state(), RowsetStatePB::VISIBLE);
-    EXPECT_TRUE(binlog_rowset_meta->is_row_binlog());
+    EXPECT_EQ(changelog_rowset_meta->version(), new_version);
+    EXPECT_EQ(changelog_rowset_meta->rowset_state(), RowsetStatePB::VISIBLE);
+    EXPECT_TRUE(changelog_rowset_meta->is_changelog());
+}
+
+// A load committed by a build that named the changelog hidden columns differently can still be
+// published after the upgrade. Its changelog rowset has no TSO/LSN/OP column, so the publish-phase
+// rewrite, which reads the LSN of conflicting rows from that rowset, must fail with an error
+// instead of indexing past the schema.
+TEST_F(TxnManagerTest, PublishRejectsChangelogRowsetWithoutHiddenColumns) {
+    auto changelog_rowset = create_changelog_rowset(30001, _rowset->version(), false);
+    ASSERT_LT(changelog_rowset->tablet_schema()->changelog_lsn_col_idx(), 0);
+    auto tablet = k_engine->tablet_manager()->get_tablet(tablet_id);
+    ASSERT_TRUE(tablet != nullptr);
+    // Keeping historical values makes the publish rewrite conflicting rows.
+    tablet->tablet_meta()->set_binlog_config(BinlogConfig(true, 3600, 1024, 10,
+                                                          BinlogFormatPB::CHANGELOG,
+                                                          /*need_historical_value=*/true));
+
+    TabletTxnInfo txn_info(load_id, _rowset);
+    txn_info.attach_changelog.rowset = changelog_rowset;
+    txn_info.attach_changelog.tablet = tablet;
+    auto mapping =
+            testutil::create_changelog_mapping(*_schema, *changelog_rowset->tablet_schema(), false);
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
+    auto st =
+            changelog::resolve_layout(_schema, changelog_rowset->tablet_schema(), mapping, &layout);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("misses its hidden columns"), std::string::npos) << st;
 }
 
 // 1. publish version failed if not found related txn and rowset
@@ -546,25 +605,25 @@ TEST_F(TxnManagerTest, DeleteCommittedTxn) {
     EXPECT_FALSE(k_engine->pending_local_rowsets().contains(_rowset->rowset_id()));
 }
 
-TEST_F(TxnManagerTest, DeleteCommittedTxnWithBinlogRowset) {
-    auto binlog_rowset = create_binlog_rowset(30002, _rowset->version());
-    RowBinlogTxnInfo attach_row_binlog;
-    attach_row_binlog.rowset = binlog_rowset;
-    attach_row_binlog.tablet = k_engine->tablet_manager()->get_tablet(tablet_id, _tablet_uid);
+TEST_F(TxnManagerTest, DeleteCommittedTxnWithChangelogRowset) {
+    auto changelog_rowset = create_changelog_rowset(30002, _rowset->version());
+    ChangelogTxnInfo attach_changelog;
+    attach_changelog.rowset = changelog_rowset;
+    attach_changelog.tablet = k_engine->tablet_manager()->get_tablet(tablet_id, _tablet_uid);
     auto guard = k_engine->pending_local_rowsets().add(
-            {_rowset->rowset_id(), binlog_rowset->rowset_id()});
+            {_rowset->rowset_id(), changelog_rowset->rowset_id()});
 
     auto st = k_engine->txn_manager()->commit_txn(
             _meta.get(), partition_id, transaction_id, tablet_id, _tablet_uid, load_id, _rowset,
-            std::move(guard), false, nullptr, attach_row_binlog);
+            std::move(guard), false, nullptr, attach_changelog);
     ASSERT_TRUE(st.ok()) << st;
 
-    RowsetMetaSharedPtr committed_binlog_meta(new RowsetMeta());
-    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, binlog_rowset->rowset_id(),
-                                            committed_binlog_meta);
+    RowsetMetaSharedPtr committed_changelog_meta(new RowsetMeta());
+    st = RowsetMetaManager::get_rowset_meta(_meta.get(), _tablet_uid, changelog_rowset->rowset_id(),
+                                            committed_changelog_meta);
     ASSERT_TRUE(st.ok()) << st;
-    EXPECT_EQ(committed_binlog_meta->rowset_state(), RowsetStatePB::COMMITTED);
-    EXPECT_TRUE(committed_binlog_meta->is_row_binlog());
+    EXPECT_EQ(committed_changelog_meta->rowset_state(), RowsetStatePB::COMMITTED);
+    EXPECT_TRUE(committed_changelog_meta->is_changelog());
 
     st = k_engine->txn_manager()->delete_txn(_meta.get(), partition_id, transaction_id, tablet_id,
                                              _tablet_uid);
@@ -573,7 +632,7 @@ TEST_F(TxnManagerTest, DeleteCommittedTxnWithBinlogRowset) {
     EXPECT_TRUE(RowsetMetaManager::exists(_meta.get(), _tablet_uid, _rowset->rowset_id())
                         .is<ErrorCode::META_KEY_NOT_FOUND>());
 
-    EXPECT_TRUE(RowsetMetaManager::exists(_meta.get(), _tablet_uid, binlog_rowset->rowset_id())
+    EXPECT_TRUE(RowsetMetaManager::exists(_meta.get(), _tablet_uid, changelog_rowset->rowset_id())
                         .is<ErrorCode::META_KEY_NOT_FOUND>());
 }
 
@@ -660,6 +719,26 @@ TEST_F(TxnManagerTest, DeleteCommittedTxnCleanupOnError) {
     k_engine->txn_manager()->get_tablet_related_txns(tablet_id, _tablet_uid, &found_partition_id,
                                                      &found_txn_ids);
     ASSERT_TRUE(found_txn_ids.empty()) << "Transaction should not be found in tablet related txns";
+}
+
+TEST_F(TxnManagerTest, PendingPublishRetainsExplicitMapping) {
+    auto rowset = create_changelog_rowset(30003, _rowset->version());
+    PendingPublishInfoPB pending;
+    pending.set_partition_id(partition_id);
+    pending.set_transaction_id(transaction_id);
+    pending.set_commit_tso(12345);
+    *pending.mutable_changelog_column_mappings() =
+            testutil::create_changelog_mapping(*_schema, *rowset->tablet_schema(), true);
+    PendingPublishInfoPB recovered;
+    ASSERT_TRUE(recovered.ParseFromString(pending.SerializeAsString()));
+    ASSERT_TRUE(recovered.has_changelog_column_mappings());
+    const auto& mapping = recovered.changelog_column_mappings();
+    EXPECT_TRUE(mapping.has_need_historical_value());
+    EXPECT_TRUE(mapping.need_historical_value());
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
+    ASSERT_TRUE(changelog::resolve_layout(_schema, rowset->tablet_schema(), mapping, &layout).ok());
+    EXPECT_TRUE(layout->need_historical_value);
+    EXPECT_TRUE(layout->before_source_cids.empty()); // key-only historical remains explicit
 }
 
 } // namespace doris

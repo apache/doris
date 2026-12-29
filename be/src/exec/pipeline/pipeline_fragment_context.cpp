@@ -45,6 +45,7 @@
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "common/tls_protocol_config.h"
 #include "exec/exchange/local_exchange_sink_operator.h"
 #include "exec/exchange/local_exchange_source_operator.h"
 #include "exec/exchange/local_exchanger.h"
@@ -79,7 +80,6 @@
 #include "exec/operator/local_merge_sort_source_operator.h"
 #include "exec/operator/materialization_opertor.h"
 #include "exec/operator/maxcompute_table_sink_operator.h"
-#include "exec/operator/memory_scratch_sink_operator.h"
 #include "exec/operator/meta_scan_operator.h"
 #include "exec/operator/multi_cast_data_stream_sink.h"
 #include "exec/operator/multi_cast_data_stream_source.h"
@@ -1311,7 +1311,7 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
         int child_node_id = pipeline->operators().back()->node_id();
         if (state->query_options().enable_memtable_on_sink_node &&
             !_has_inverted_index_v1_or_partial_update(thrift_sink.olap_table_sink) &&
-            !_has_row_binlog(thrift_sink.olap_table_sink) && !config::is_cloud_mode()) {
+            !_has_changelog(thrift_sink.olap_table_sink) && !config::is_cloud_mode()) {
             _sink = std::make_shared<OlapTableSinkV2OperatorX>(
                     pool, next_sink_operator_id(), child_node_id + 1, row_desc, output_exprs);
         } else {
@@ -1393,15 +1393,6 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
                     "Jdbc table sink is not enabled, you can change be config "
                     "enable_java_support to true and restart be.");
         }
-        break;
-    }
-    case TDataSinkType::MEMORY_SCRATCH_SINK: {
-        if (!thrift_sink.__isset.memory_scratch_sink) {
-            return Status::InternalError("Missing data buffer sink.");
-        }
-
-        _sink = std::make_shared<MemoryScratchSinkOperatorX>(row_desc, next_sink_operator_id(),
-                                                             output_exprs);
         break;
     }
     case TDataSinkType::RESULT_FILE_SINK: {
@@ -1542,11 +1533,11 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
                         "cache node_id={}",
                         tnode.node_id, _params.fragment.query_cache_param.node_id);
             }
-            if (tnode.olap_scan_node.__isset.read_row_binlog &&
-                tnode.olap_scan_node.read_row_binlog) {
-                // Row-binlog scans read a different data stream: they must
+            if (tnode.olap_scan_node.__isset.read_changelog &&
+                tnode.olap_scan_node.read_changelog) {
+                // Changelog scans read a different data stream: they must
                 // neither serve nor fill the query cache.
-                _query_cache_runtime->disable_for_binlog_scan();
+                _query_cache_runtime->disable_for_changelog_scan();
             }
         }
         op = std::make_shared<OlapScanOperatorX>(
@@ -1765,7 +1756,6 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
             for (int i = 0; i < _num_instances; i++) {
                 auto sink_dep = std::make_shared<Dependency>(op->operator_id(), op->node_id(),
                                                              "BUCKETED_AGG_SINK_DEPENDENCY");
-                sink_dep->set_shared_state(shared_state.get());
                 shared_state->sink_deps.push_back(sink_dep);
             }
             shared_state->create_source_dependencies(_num_instances, op->operator_id(),
@@ -1845,7 +1835,6 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
             for (int i = 0; i < _num_instances; i++) {
                 auto sink_dep = std::make_shared<Dependency>(op->operator_id(), op->node_id(),
                                                              "HASH_JOIN_BUILD_DEPENDENCY");
-                sink_dep->set_shared_state(shared_state.get());
                 shared_state->sink_deps.push_back(sink_dep);
             }
             shared_state->create_source_dependencies(_num_instances, op->operator_id(),
@@ -2274,14 +2263,11 @@ bool PipelineFragmentContext::_close_fragment_instance() {
                                         print_id(_query_id), _fragment_id, st.to_string());
         }
     }
-    // Print profile content in info log is a tempoeray solution for stream load and external_connector.
-    // Since stream load does not have someting like coordinator on FE, so
-    // backend can not report profile to FE, ant its profile can not be shown
-    // in the same way with other query. So we print the profile content to info log.
 
+    // Log stream load and group commit load profiles here because these loads have no FE
+    // coordinator to collect the profiles.
     if (_runtime_state->enable_profile() &&
         (_query_ctx->get_query_source() == QuerySource::STREAM_LOAD ||
-         _query_ctx->get_query_source() == QuerySource::EXTERNAL_CONNECTOR ||
          _query_ctx->get_query_source() == QuerySource::GROUP_COMMIT_LOAD)) {
         std::stringstream ss;
         // Compute the _local_time_percent before pretty_print the runtime_profile
@@ -2367,8 +2353,8 @@ std::string PipelineFragmentContext::get_first_error_msg() {
 
 std::string PipelineFragmentContext::_to_http_path(const std::string& file_name) const {
     std::stringstream url;
-    url << "http://" << BackendOptions::get_localhost() << ":" << config::webserver_port
-        << "/api/_download_load?"
+    url << get_internal_http_scheme() << BackendOptions::get_localhost() << ":"
+        << config::webserver_port << "/api/_download_load?"
         << "token=" << _exec_env->token() << "&file=" << file_name;
     return url.str();
 }

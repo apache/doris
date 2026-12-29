@@ -245,6 +245,15 @@ size_t LRUCache::get_capacity() {
     return _capacity;
 }
 
+size_t LRUCache::max_entry_charge(const CacheKey& key) {
+    const size_t capacity = get_capacity();
+    if (_type != LRUCacheType::SIZE) {
+        return capacity;
+    }
+    const size_t handle_size = sizeof(LRUHandle) - 1 + key.size();
+    return capacity > handle_size ? capacity - handle_size : 0;
+}
+
 size_t LRUCache::get_element_count() {
     std::lock_guard l(_mutex);
     return _table.element_count();
@@ -302,6 +311,12 @@ void LRUCache::_lru_append(LRUHandle* list, LRUHandle* e) {
                     std::make_pair(_cache_value_time_extractor(e->value), e));
         }
     }
+}
+
+void LRUCache::visit_if_present(const CacheKey& key, uint32_t hash,
+                                const CacheEntryVisitor& visitor) {
+    std::lock_guard l(_mutex);
+    if (const auto* entry = _table.lookup(key, hash)) visitor(entry);
 }
 
 Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
@@ -487,6 +502,11 @@ bool LRUCache::_check_element_count_limit() {
 // and key is removed from the visits list.
 // 2. Return true. If key not in visits list, insert it into visits list.
 bool LRUCache::_lru_k_insert_visits_list(size_t total_size, visits_lru_cache_key visits_key) {
+    // An entry larger than the shard capacity can never be admitted; reject before
+    // evicting existing visit history for unrelated keys.
+    if (total_size > _capacity) {
+        return true;
+    }
     if (_usage + total_size > _capacity ||
         _check_element_count_limit()) { // this line no lock required
         auto it = _visits_lru_cache_map.find(visits_key);
@@ -795,10 +815,20 @@ size_t ShardedLRUCache::get_capacity() {
     return _capacity;
 }
 
+size_t ShardedLRUCache::max_entry_charge(const CacheKey& key) {
+    const uint32_t hash = _hash_slice(key);
+    return _shards[_shard(hash)]->max_entry_charge(key);
+}
+
 Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t charge,
                                        CachePriority priority) {
     const uint32_t hash = _hash_slice(key);
     return _shards[_shard(hash)]->insert(key, hash, value, charge, priority);
+}
+
+void ShardedLRUCache::visit_if_present(const CacheKey& key, const CacheEntryVisitor& visitor) {
+    const uint32_t hash = _hash_slice(key);
+    _shards[_shard(hash)]->visit_if_present(key, hash, visitor);
 }
 
 Cache::Handle* ShardedLRUCache::lookup(const CacheKey& key) {

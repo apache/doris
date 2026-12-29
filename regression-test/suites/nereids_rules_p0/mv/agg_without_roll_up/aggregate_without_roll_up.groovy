@@ -1688,8 +1688,8 @@ suite("aggregate_without_roll_up") {
     order_qt_query29_0_before "${query29_0}"
     async_mv_rewrite_success(db, mv29_0, query29_0, "mv29_0")
     order_qt_query29_0_after "${query29_0}"
-  //   sql """ DROP MATERIALIZED VIEW IF EXISTS mv29_0"""
-
+    // Keep mv29_0 from competing with the alias rewrite in the next case.
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv29_0"""
 
     // query and mv has the same filter but position is different, should rewrite successfully
     // mv join condition has alias

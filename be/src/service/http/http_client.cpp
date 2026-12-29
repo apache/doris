@@ -34,10 +34,12 @@
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "service/http/http_headers.h"
+#include "util/client_connection_provider.h"
 #include "util/security.h"
 #include "util/stack_util.h"
 
@@ -356,7 +358,17 @@ void HttpClient::reset() {
     _method = GET;
 }
 
-Status HttpClient::init(const std::string& url, bool set_fail_on_error) {
+Status HttpClient::init(const std::string& url, bool set_fail_on_error,
+                        AuthTokenMode auth_token_mode) {
+    return _init(url, set_fail_on_error, false, auth_token_mode);
+}
+
+Status HttpClient::init_internal(const std::string& url, bool set_fail_on_error) {
+    return _init(url, set_fail_on_error, true, AuthTokenMode::CLUSTER);
+}
+
+Status HttpClient::_init(const std::string& url, bool set_fail_on_error, bool internal,
+                         AuthTokenMode auth_token_mode) {
     reset();
     if (_curl == nullptr) {
         _curl = curl_easy_init();
@@ -425,10 +437,22 @@ Status HttpClient::init(const std::string& url, bool set_fail_on_error) {
         LOG(WARNING) << "failed to set CURLOPT_URL, errmsg=" << _to_errmsg(code);
         return Status::InternalError("fail to set CURLOPT_URL");
     }
+    RETURN_IF_ERROR(client::configure_http_client(_curl, internal));
 
+    if (auth_token_mode == AuthTokenMode::CLUSTER) {
 #ifndef BE_TEST
-    set_auth_token(ExecEnv::GetInstance()->cluster_info()->curr_auth_token);
+        set_auth_token(ExecEnv::GetInstance()->cluster_info()->get_auth_token());
 #endif
+    }
+    return Status::OK();
+}
+
+Status HttpClient::set_ca_cert_file(const std::string& path) {
+    auto code = curl_easy_setopt(_curl, CURLOPT_CAINFO, path.c_str());
+    if (code != CURLE_OK) {
+        return Status::InternalError("failed to set CA certificate file: {}", _to_errmsg(code));
+    }
+    TEST_SYNC_POINT_CALLBACK("HttpClient::set_ca_cert_file", &path);
     return Status::OK();
 }
 

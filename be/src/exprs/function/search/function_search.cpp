@@ -48,6 +48,7 @@
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_query_context.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/common/single_flight.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
@@ -62,6 +63,7 @@
 #include "storage/index/inverted/reader/collection_statistics.h"
 #include "storage/olap_common.h"
 #include "storage/segment/variant/nested_group_provider.h"
+#include "util/defer_op.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -114,42 +116,52 @@ static std::string extract_segment_prefix(
 
 namespace {
 
-// A SEARCH result is cached as two entries: its TRUE rows, and its UNKNOWN rows under the
-// signature with a "__null" suffix.
+// Keep two-valued SEARCH results separate from older SQL UNKNOWN cache entries.
 InvertedIndexQueryCache::CacheKey dsl_cache_key(const std::string& seg_prefix,
                                                 const std::string& signature) {
-    return {seg_prefix, "__search_dsl__", InvertedIndexQueryType::SEARCH_DSL_QUERY, signature};
+    return {seg_prefix, "__search_dsl_2vl__", InvertedIndexQueryType::SEARCH_DSL_QUERY, signature};
 }
 
-// Either entry can be evicted, or not yet inserted, without the other, and TRUE rows found
-// without their UNKNOWN rows are no result.
 bool lookup_dsl_result(InvertedIndexQueryCache* cache, const std::string& seg_prefix,
                        const std::string& signature, InvertedIndexResultBitmap* result) {
     InvertedIndexQueryCacheHandle rows_handle;
-    InvertedIndexQueryCacheHandle nulls_handle;
-    if (!cache->lookup(dsl_cache_key(seg_prefix, signature), &rows_handle) ||
-        !cache->lookup(dsl_cache_key(seg_prefix, signature + "__null"), &nulls_handle)) {
+    if (!cache->lookup(dsl_cache_key(seg_prefix, signature), &rows_handle)) {
         return false;
     }
     auto rows = rows_handle.get_bitmap();
-    auto nulls = nulls_handle.get_bitmap();
-    if (rows == nullptr || nulls == nullptr) {
+    if (rows == nullptr) {
         return false;
     }
-    *result = InvertedIndexResultBitmap(std::move(rows), std::move(nulls));
+    // SQL bitmap composition can mutate its input. The cache owns an independent copy.
+    *result = InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(*rows),
+                                        std::make_shared<roaring::Roaring>());
     return true;
 }
 
-// The UNKNOWN rows go in first, so a search that finds the TRUE rows finds them as well.
 void insert_dsl_result(InvertedIndexQueryCache* cache, const std::string& seg_prefix,
                        const std::string& signature, const InvertedIndexResultBitmap& result) {
-    auto nulls = result.get_null_bitmap() != nullptr ? result.get_null_bitmap()
-                                                     : std::make_shared<roaring::Roaring>();
-    InvertedIndexQueryCacheHandle nulls_handle;
-    cache->insert(dsl_cache_key(seg_prefix, signature + "__null"), std::move(nulls), &nulls_handle);
     InvertedIndexQueryCacheHandle rows_handle;
-    cache->insert(dsl_cache_key(seg_prefix, signature), result.get_data_bitmap(), &rows_handle);
+    cache->insert(dsl_cache_key(seg_prefix, signature),
+                  std::make_shared<roaring::Roaring>(*result.get_data_bitmap()), &rows_handle);
 }
+
+// Concurrent identical SEARCH runs over one segment share one execution, as concurrent identical
+// index queries do in the index readers. The leader publishes rows nobody mutates, or null when it
+// ends without a result, and each follower takes a copy, since SQL bitmap composition mutates its
+// input.
+using SearchFlight =
+        segment_v2::inverted_index::SingleFlight<std::shared_ptr<const roaring::Roaring>>;
+
+SearchFlight& search_single_flight() {
+    static SearchFlight flight;
+    return flight;
+}
+
+#ifdef BE_TEST
+FunctionSearch::SingleFlightObserver g_leader_before_compute_observer = nullptr;
+FunctionSearch::SingleFlightObserver g_follower_joined_observer = nullptr;
+void* g_single_flight_observer_opaque = nullptr;
+#endif
 
 bool is_nested_group_search_supported() {
     auto provider = segment_v2::create_nested_group_read_provider();
@@ -172,7 +184,7 @@ public:
         if (!binding.is_bound()) {
             LOG(INFO) << "search: No inverted index for field '" << field
                       << "' in this segment, query_type=" << static_cast<int>(query_type)
-                      << ", returning UNKNOWN bitmap";
+                      << ", returning non-matching bitmap";
             *out = logical::FieldProps {};
             return Status::OK();
         }
@@ -213,9 +225,6 @@ public:
         try {
             *out = inverted_index::InvertedIndexAnalyzer::normalize(value,
                                                                     binding->index_properties);
-        } catch (const CLuceneError& e) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
-                    "search: normalizing '{}' failed: {}", value, e.what());
         } catch (const Exception& e) {
             return Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
                     "search: normalizing '{}' failed: {}", value, e.what());
@@ -244,28 +253,23 @@ Status compile_node(const logical::Node& node, const SearchLeafContext& ctx,
                     FieldReaderResolver& resolver, query_v2::QueryPtr* out,
                     std::string* binding_key);
 
-// Marks the rows where the field is NULL as UNKNOWN for leaves that would misreport them: an array
-// index can list a NULL array's leftover values, and a term threshold counts its terms two-valued.
-Status mask_null_rows(const FieldReaderBinding& binding, const FieldReaderResolver& resolver,
-                      const std::string& field, bool threshold, query_v2::QueryPtr* query) {
-    const bool array = binding.column_type != nullptr &&
-                       remove_nullable(binding.column_type)->get_primitive_type() == TYPE_ARRAY;
-    if (!array && !threshold) {
-        return Status::OK();
-    }
+// Physical NULL postings can overlap a NULL ARRAY's leftover values. Exclude them
+// before Boolean composition without introducing SQL UNKNOWN or changing scores.
+Status mask_null_rows(const FieldReaderResolver& resolver, const std::string& field,
+                      query_v2::QueryPtr* query) {
     IndexIterator* iterator = resolver.get_iterator(field);
-    if (iterator == nullptr) {
-        return Status::OK();
-    }
-    auto has_null = iterator->has_null();
-    if (!has_null.has_value() || !has_null.value()) {
+    DORIS_CHECK(iterator != nullptr);
+    const bool has_null = DORIS_TRY(iterator->has_null());
+    if (!has_null) {
         return Status::OK();
     }
     InvertedIndexQueryCacheHandle handle;
     RETURN_IF_ERROR(iterator->read_null_bitmap(&handle));
     auto nulls = handle.get_bitmap();
-    if (nulls != nullptr && !nulls->isEmpty()) {
-        *query = std::make_shared<query_v2::NullMaskedQuery>(std::move(*query), std::move(nulls));
+    DORIS_CHECK(nulls != nullptr);
+    if (!nulls->isEmpty()) {
+        *query = std::make_shared<query_v2::NullMaskedQuery>(std::move(*query), std::move(nulls),
+                                                             /*nulls_are_false=*/true);
     }
     return Status::OK();
 }
@@ -277,8 +281,7 @@ bool has_required_clause(const Clauses& clauses) {
             clauses, [](const auto& clause) { return clause.first == logical::Occur::kMust; });
 }
 
-// Without scoring, optional clauses beside a required one change neither the rows nor their
-// UNKNOWN state, so they are left out.
+// Without scoring, optional clauses beside a required one do not change the match set.
 Clauses matching_clauses(const logical::Bool& boolean, bool scoring) {
     if (scoring || boolean.op != logical::BoolOp::kOccur || boolean.min_should_match != 0 ||
         !has_required_clause(boolean.clauses)) {
@@ -367,8 +370,8 @@ Status compile_node(const logical::Node& node, const SearchLeafContext& ctx,
     if (binding_key != nullptr) {
         *binding_key = field->binding;
     }
-    if (node.as<logical::Unknown>() != nullptr) {
-        *out = make_unknown_leaf_query(ctx.num_rows);
+    if (node.as<logical::Empty>() != nullptr) {
+        *out = std::make_shared<query_v2::BitSetQuery>(std::make_shared<roaring::Roaring>());
         return resolver.map_leaf_query(field->name, out);
     }
     const FieldReaderBinding* binding = resolver.find_binding(field->binding);
@@ -376,14 +379,21 @@ Status compile_node(const logical::Node& node, const SearchLeafContext& ctx,
         return Status::InternalError("search: field '{}' has no compiler for binding '{}'",
                                      field->name, field->binding);
     }
+    SearchLeafContext leaf_ctx = ctx;
+    RETURN_IF_ERROR(resolver.leaf_num_rows(field->name, &leaf_ctx.num_rows));
     const auto* set = node.as<logical::TermSet>();
     const bool threshold = set != nullptr && set->min_should_match > 0;
-    if (threshold) {
-        RETURN_IF_ERROR(compile_term_threshold(*set, ctx, *binding->leaf_compiler, out));
+    if (node.as<logical::Exists>() != nullptr) {
+        // Exists also works for BKD and uses the NestedGroup leaf's element domain.
+        auto matches = std::make_shared<roaring::Roaring>();
+        matches->addRange(0, leaf_ctx.num_rows);
+        *out = std::make_shared<query_v2::BitSetQuery>(std::move(matches));
+    } else if (threshold) {
+        RETURN_IF_ERROR(compile_term_threshold(*set, leaf_ctx, *binding->leaf_compiler, out));
     } else {
-        RETURN_IF_ERROR(binding->leaf_compiler->compile(node, ctx, out));
+        RETURN_IF_ERROR(binding->leaf_compiler->compile(node, leaf_ctx, out));
     }
-    RETURN_IF_ERROR(mask_null_rows(*binding, resolver, field->name, threshold, out));
+    RETURN_IF_ERROR(mask_null_rows(resolver, field->name, out));
     return resolver.map_leaf_query(field->name, out);
 }
 
@@ -404,6 +414,16 @@ Status FunctionSearch::evaluate_inverted_index(
         InvertedIndexResultBitmap& bitmap_result) const {
     return Status::OK();
 }
+
+#ifdef BE_TEST
+void FunctionSearch::set_single_flight_observers_for_test(
+        SingleFlightObserver leader_before_compute, SingleFlightObserver follower_joined,
+        void* opaque) {
+    g_leader_before_compute_observer = leader_before_compute;
+    g_follower_joined_observer = follower_joined;
+    g_single_flight_observer_opaque = opaque;
+}
+#endif
 
 Status FunctionSearch::evaluate_inverted_index_with_search_param(
         const TSearchParam& search_param,
@@ -453,14 +473,6 @@ Status FunctionSearch::_evaluate_search_param(
                 "NESTED query requires NestedGroup support, which is unavailable in this build");
     }
 
-    if (!is_nested_query && (iterators.empty() || data_type_with_names.empty())) {
-        LOG(INFO) << "No indexed columns or iterators available, returning empty result, dsl:"
-                  << search_param.original_dsl;
-        bitmap_result = InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(),
-                                                  std::make_shared<roaring::Roaring>());
-        return Status::OK();
-    }
-
     // Track overall query time (equivalent to inverted_index_query_timer in MATCH path).
     // Must be declared before the DSL cache lookup so that cache-hit fast paths are
     // also covered by the timer.
@@ -468,18 +480,36 @@ Status FunctionSearch::_evaluate_search_param(
     OlapReaderStatistics* outer_stats = index_query_context ? index_query_context->stats : nullptr;
     SCOPED_RAW_TIMER(outer_stats ? &outer_stats->inverted_index_query_timer : &query_timer_dummy);
 
-    // DSL result cache only stores bitmap/null bitmap. It does not store BM25 scores,
+    // DSL result cache only stores the two-valued match bitmap. It does not store BM25 scores,
     // so score() queries must execute scorers to populate CollectionSimilarity.
     const bool enable_scoring =
             index_query_context != nullptr && index_query_context->collection_similarity != nullptr;
     auto* dsl_cache =
             enable_cache && !enable_scoring ? InvertedIndexQueryCache::instance() : nullptr;
+    // A SEARCH that is a whole conjunct reads only the rows the scan still holds. Scored, it
+    // keeps every match, as the scores of the rows it returns do not depend on them.
+    const roaring::Roaring* root_candidates = !enable_scoring && index_query_context != nullptr
+                                                      ? index_query_context->search_root_candidates
+                                                      : nullptr;
+    // ParallelScannerBuilder splits a large segment into rowid ranges, and every scanner of the
+    // segment evaluates SEARCH over the whole segment before it intersects its own range: a
+    // 6.3M-row segment split at the default 2M rows ran the same SEARCH three times at once.
+    // Concurrent identical runs over one segment therefore share one execution, whether or not the
+    // result cache is on, under the result cache's key. A scoring run records the scores of its
+    // own scanner and runs alone, as does NESTED with its own evaluator. So does a run within
+    // candidate rows: its rows are partial, and the key does not hold the candidates. A segment
+    // split into 2M-row ranges hands each scanner its own range once the range is under 30% of
+    // the segment (inverted_index_candidate_pushdown_ratio); shared, the scanner of [2M, 4M)
+    // would take the rows its neighbour found in [0, 2M).
+    const bool coalesce = !enable_scoring && !is_nested_query && root_candidates == nullptr;
     std::string seg_prefix;
     std::string dsl_sig;
     bool cache_usable = false;
-    if (dsl_cache) {
+    if (dsl_cache != nullptr || coalesce) {
         seg_prefix = extract_segment_prefix(iterators);
         dsl_sig = dsl_cache_signature(search_param, index_query_context.get());
+    }
+    if (dsl_cache) {
         if (!seg_prefix.empty() && !dsl_sig.empty()) {
             cache_usable = true;
             bool dsl_hit = false;
@@ -500,6 +530,39 @@ Status FunctionSearch::_evaluate_search_param(
             }
         }
     }
+
+    std::string flight_key;
+    bool flight_leader = false;
+    std::shared_ptr<const roaring::Roaring> flight_rows;
+    if (coalesce && !seg_prefix.empty() && !dsl_sig.empty()) {
+        // A shared run must cover the whole segment. SegmentIterator hides candidate_rows from
+        // SEARCH, whose leaves combine whole-segment answers, and a run it hands root candidates
+        // does not coalesce.
+        DORIS_CHECK(index_query_context == nullptr ||
+                    index_query_context->candidate_rows == nullptr);
+        flight_key = dsl_cache_key(seg_prefix, dsl_sig).encode();
+        auto follower = search_single_flight().join_or_lead(flight_key);
+        flight_leader = !follower.has_value();
+#ifdef BE_TEST
+        const auto observer =
+                flight_leader ? g_leader_before_compute_observer : g_follower_joined_observer;
+        if (observer != nullptr) {
+            observer(g_single_flight_observer_opaque);
+        }
+#endif
+        if (!flight_leader) {
+            if (const auto& rows = follower->get(); rows != nullptr) {
+                bitmap_result = InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(*rows),
+                                                          std::make_shared<roaring::Roaring>());
+                return Status::OK();
+            }
+            // A leader that ended without rows, by an error, an exception or an empty query
+            // tree, leaves each follower to run for itself.
+        }
+    }
+    // The publish allocates nothing, so it reaches the followers on every exit path, exceptions
+    // and memory-limit failures included; a waiting follower is never left behind.
+    DEFER(if (flight_leader) { search_single_flight().publish(flight_key, flight_rows); });
 
     std::shared_ptr<IndexQueryContext> context;
     if (index_query_context) {
@@ -560,7 +623,7 @@ Status FunctionSearch::_evaluate_search_param(
         return Status::OK();
     }
 
-    VariantSearchNullBitmapAdapter null_resolver(resolver);
+    SearchNullBitmapResolver null_resolver;
     query_v2::QueryExecutionContext exec_ctx =
             build_variant_search_query_execution_context(num_rows, resolver, &null_resolver);
 
@@ -580,13 +643,17 @@ Status FunctionSearch::_evaluate_search_param(
     }
 
     std::shared_ptr<roaring::Roaring> roaring = std::make_shared<roaring::Roaring>();
-    // A three-valued root reports the rows it leaves UNKNOWN (TRUE OR NULL is TRUE, FALSE OR
-    // NULL is NULL); a lucene-style Boolean root is two-valued: every row it does not match is
-    // FALSE.
-    std::shared_ptr<roaring::Roaring> null_bitmap = std::make_shared<roaring::Roaring>();
-    const bool three_valued =
-            exec_ctx.null_resolver != nullptr && search_param.root.clause_type != "OCCUR_BOOLEAN";
-    const bool top_k_path = enable_scoring && !is_asc && top_k > 0;
+    // Keyword readers can lack BM25 length statistics. Preserve their original
+    // scores and all matches for the SQL sort when pruning cannot order them.
+    const bool can_prune_scores = std::none_of(
+            resolver.binding_cache().begin(), resolver.binding_cache().end(),
+            [](const auto& entry) {
+                const auto& binding = entry.second;
+                DORIS_CHECK(binding.inverted_reader != nullptr);
+                return binding.inverted_reader->type() == InvertedIndexReaderType::STRING_TYPE;
+            });
+    const bool top_k_path = enable_scoring && !is_asc && top_k > 0 && top_k < num_rows &&
+                            top_k <= query_v2::TopKCollector::kMaxK && can_prune_scores;
     exec_ctx.top_k = top_k_path;
     {
         int64_t exec_dummy = 0;
@@ -595,34 +662,29 @@ Status FunctionSearch::_evaluate_search_param(
             bool use_wand = index_query_context->runtime_state != nullptr &&
                             index_query_context->runtime_state->query_options()
                                     .enable_inverted_index_wand_query;
-            query_v2::collect_multi_segment_top_k(
-                    weight, exec_ctx, root_binding_key, top_k, roaring,
-                    index_query_context->collection_similarity, use_wand,
-                    index_query_context->delete_bitmap, three_valued ? null_bitmap.get() : nullptr);
+            query_v2::collect_multi_segment_top_k(weight, exec_ctx, root_binding_key, top_k,
+                                                  roaring,
+                                                  index_query_context->collection_similarity,
+                                                  use_wand, index_query_context->delete_bitmap);
         } else {
-            // The scorers listing the rows report the UNKNOWN ones as they go.
             query_v2::collect_multi_segment_doc_set(
                     weight, exec_ctx, root_binding_key, roaring,
                     index_query_context ? index_query_context->collection_similarity : nullptr,
-                    enable_scoring, three_valued ? null_bitmap.get() : nullptr);
+                    enable_scoring, nullptr, root_candidates);
         }
     }
 
     VLOG_DEBUG << "search: Query completed, matched " << roaring->cardinality() << " documents";
 
-    VLOG_TRACE << "search: Before mask - true_bitmap=" << roaring->cardinality()
-               << ", null_bitmap=" << null_bitmap->cardinality();
+    // SEARCH never returns UNKNOWN; outer SQL composes this non-nullable match set.
+    bitmap_result =
+            InvertedIndexResultBitmap(std::move(roaring), std::make_shared<roaring::Roaring>());
+    if (flight_leader) {
+        flight_rows = std::make_shared<const roaring::Roaring>(*bitmap_result.get_data_bitmap());
+    }
 
-    // Create result and mask out NULLs (SQL WHERE clause semantics: only TRUE rows)
-    bitmap_result = InvertedIndexResultBitmap(std::move(roaring), std::move(null_bitmap));
-    bitmap_result.mask_out_null();
-
-    VLOG_TRACE << "search: After mask - result_bitmap="
-               << bitmap_result.get_data_bitmap()->cardinality();
-
-    // The cached result keeps its UNKNOWN rows, so NOT, OR and AND over a cache hit stay
-    // three-valued.
-    if (dsl_cache && cache_usable) {
+    // A result read within candidates is partial and stays out of the cache.
+    if (dsl_cache && cache_usable && root_candidates == nullptr) {
         insert_dsl_result(dsl_cache, seg_prefix, dsl_sig, bitmap_result);
     }
 

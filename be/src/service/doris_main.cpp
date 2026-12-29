@@ -71,8 +71,10 @@
 #include "common/daemon.h"
 #include "common/logging.h"
 #include "common/signal_handler.h"
+#include "common/spill_storage_type.h"
 #include "common/status.h"
 #include "io/cache/block_file_cache_factory.h"
+#include "io/fs/read_io_trace.h"
 #include "load/stream_load/stream_load_recorder_manager.h"
 #include "runtime/exec_env.h"
 #include "runtime/user_function_cache.h"
@@ -80,6 +82,7 @@
 #include "service/arrow_flight/flight_sql_service.h"
 #include "service/backend_options.h"
 #include "service/backend_service.h"
+#include "service/http/http_token_manager.h"
 #include "service/http_service.h"
 #include "service/server/be_server_starter_factory.h"
 #include "storage/options.h"
@@ -440,6 +443,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "error read custom config file. \n");
         return -1;
     }
+    doris::HttpTokenManager::instance().init(doris::config::http_token);
 
     doris::init_be_version_metrics();
 
@@ -534,7 +538,10 @@ int main(int argc, char** argv) {
             ++it;
         }
     }
-    if (spill_paths.empty()) {
+    // With spill_storage_type=remote query spill goes to object storage (validated by
+    // SpillFileManager::init()), so local spill paths are optional.
+    if (!doris::spill_storage_type::is_remote(doris::config::spill_storage_type) &&
+        spill_paths.empty()) {
         LOG(ERROR) << "All spill disks are broken, exit.";
         exit(-1);
     }
@@ -824,6 +831,7 @@ int main(int argc, char** argv) {
         // If not in memleak check mode, no need to wait all objects de-constructed normally, just exit.
         // It will make sure that graceful shutdown can be done definitely.
         LOG(INFO) << "Doris main exited.";
+        doris::io::ReadIOTrace::shutdown();
         google::FlushLogFiles(google::GLOG_INFO);
         _exit(0); // Do not call exit(0), it will wait for all objects de-constructed normally
         return 0;

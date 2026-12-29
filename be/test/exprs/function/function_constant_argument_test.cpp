@@ -56,7 +56,7 @@ protected:
     // for an argument that is not evaluated in open. The result is appended to each block.
     static Status execute(const std::string& name, std::vector<Block>& blocks,
                           const DataTypePtr& return_type,
-                          const std::vector<std::shared_ptr<ColumnPtrWrapper>>& constant_cols) {
+                          const std::vector<std::shared_ptr<ConstantExprResult>>& constant_cols) {
         auto arguments = blocks[0].get_columns_with_type_and_name();
         FunctionBasePtr function =
                 SimpleFunctionFactory::instance().get_function(name, arguments, return_type);
@@ -92,7 +92,7 @@ protected:
     }
 
     static Status execute(const std::string& name, Block& block, const DataTypePtr& return_type,
-                          const std::vector<std::shared_ptr<ColumnPtrWrapper>>& constant_cols) {
+                          const std::vector<std::shared_ptr<ConstantExprResult>>& constant_cols) {
         std::vector<Block> blocks;
         blocks.push_back(std::move(block));
         Status status = execute(name, blocks, return_type, constant_cols);
@@ -100,8 +100,8 @@ protected:
         return status;
     }
 
-    static std::shared_ptr<ColumnPtrWrapper> constant(const ColumnPtr& column) {
-        return std::make_shared<ColumnPtrWrapper>(column);
+    static std::shared_ptr<ConstantExprResult> constant(const ColumnPtr& column) {
+        return std::make_shared<ConstantExprResult>(column);
     }
 
     static ColumnPtr strings(const std::vector<std::string>& values) {
@@ -175,6 +175,36 @@ TEST_F(FunctionConstantArgumentTest, regexp_replace_options) {
                      {nullptr, nullptr, nullptr, nullptr});
     ASSERT_TRUE(status.ok()) << status.to_string();
     EXPECT_EQ(empty_block.get_by_position(4).column->size(), 0);
+}
+
+TEST_F(FunctionConstantArgumentTest, regexp_replace_invalid_rewrite) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = make_nullable(string_type);
+    for (const std::string name : {"regexp_replace", "regexp_replace_one"}) {
+        // Invalid escapes, a trailing backslash and a missing capture group must
+        // fail before RE2 can discard the replacement suffix or keep the source.
+        for (const std::string rewrite : {"X\\xY", "X\\", "X\\2Y"}) {
+            for (int shape = 0; shape < 8; ++shape) {
+                SCOPED_TRACE(name + ": " + rewrite + ", shape=" + std::to_string(shape));
+                const std::vector<std::string> values = {"abc", "(b)", rewrite};
+                Block block;
+                std::vector<std::shared_ptr<ConstantExprResult>> constants(3);
+                for (size_t arg = 0; arg < values.size(); ++arg) {
+                    ColumnPtr column = strings({values[arg]});
+                    if (shape & (1 << arg)) {
+                        column = ColumnConst::create(column, 1);
+                        constants[arg] = constant(column);
+                    }
+                    block.insert({column, string_type, std::to_string(arg)});
+                }
+                Status status = execute(name, block, return_type, constants);
+                EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+                EXPECT_NE(status.to_string().find("Invalid regexp replacement string"),
+                          std::string::npos)
+                        << status;
+            }
+        }
+    }
 }
 
 TEST_F(FunctionConstantArgumentTest, regexp_replace_pattern_changes_across_blocks) {
@@ -347,7 +377,7 @@ TEST_F(FunctionConstantArgumentTest, date_trunc_null_unit) {
             block.insert({dates, date_type, "date"});
             block.insert({unit, string_type, "unit"});
         }
-        std::vector<std::shared_ptr<ColumnPtrWrapper>> constant_cols(2);
+        std::vector<std::shared_ptr<ConstantExprResult>> constant_cols(2);
         constant_cols[unit_first ? 0 : 1] = constant(unit);
         Status status = execute("date_trunc", block, return_type, constant_cols);
         ASSERT_TRUE(status.ok()) << status.to_string();

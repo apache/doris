@@ -23,10 +23,14 @@
 
 #include <atomic>
 #include <barrier>
+#include <cmath>
 #include <future>
 #include <memory>
+#include <roaring/roaring.hh>
+#include <set>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "common/exception.h"
@@ -47,11 +51,16 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/common/norm_length_sums.h"
 #include "storage/index/inverted/common/string_helper.h"
+#include "storage/index/inverted/query/spi/fake_index_source.h"
 #include "storage/index/inverted/reader/predicate_collector.h"
 #include "storage/index/inverted/snii/format/phrase_bigram.h"
 #include "storage/index/inverted/snii/query/bm25_scorer.h"
+#include "storage/index/inverted/snii/reader/snii_index_source.h"
+#include "storage/index/inverted/snii/searcher_cache_value.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
@@ -59,16 +68,27 @@
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
+#include "util/time.h"
 
 namespace doris {
 
 using collection_statistics_detail::add_term_doc_frequency;
+using collection_statistics_detail::exclude_hidden_docs;
+using collection_statistics_detail::exclude_hidden_term_docs;
+using collection_statistics_detail::sum_non_null_norm_lengths;
 using collection_statistics_detail::resolve_snii_scoring_segment;
 using collection_statistics_detail::SniiScoringSegmentStats;
+
+// Where a MATCH on the field of column 1 keeps the statistics of index 1 and of index 2.
+const std::wstring kMatchField = segment_v2::match_statistics_field(L"1", 1);
+const std::wstring kMatchField2 = segment_v2::match_statistics_field(L"1", 2);
 
 namespace collection_statistics {
 
@@ -133,18 +153,18 @@ private:
 
 class FixedAnalyzerProvider final : public segment_v2::inverted_index::AnalyzerProvider {
 public:
-    explicit FixedAnalyzerProvider(std::shared_ptr<lucene::analysis::Analyzer> analyzer)
+    explicit FixedAnalyzerProvider(segment_v2::inverted_index::TextAnalyzerPtr analyzer)
             : _analyzer(std::move(analyzer)) {}
 
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const override { return _analyzer; }
+    segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const override { return _analyzer; }
 
 private:
-    std::shared_ptr<lucene::analysis::Analyzer> _analyzer;
+    segment_v2::inverted_index::TextAnalyzerPtr _analyzer;
 };
 
 class FailingAnalyzerProvider final : public segment_v2::inverted_index::AnalyzerProvider {
 public:
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const override {
+    segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const override {
         throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
                         "forced missing dictionary failure");
     }
@@ -313,6 +333,9 @@ private:
 } // namespace collection_statistics
 
 class CollectionStatisticsTest : public ::testing::Test {
+    // Puts back the TmpFileDirs write_legacy_v3_segment replaces; first member, destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         stats_ = std::make_unique<CollectionStatistics>(
@@ -322,11 +345,18 @@ protected:
         test_dir_ = "./collection_statistics_test_" +
                     std::to_string(::testing::UnitTest::GetInstance()->random_seed());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(test_dir_).ok());
+        // Merge-on-write collection reads the null bitmap through the query cache.
+        previous_query_cache_ = ExecEnv::GetInstance()->get_inverted_index_query_cache();
+        query_cache_.reset(
+                segment_v2::InvertedIndexQueryCache::create_global_cache(1024 * 1024, 1));
+        ExecEnv::GetInstance()->set_inverted_index_query_cache(query_cache_.get());
     }
 
     void TearDown() override {
         stats_.reset();
         runtime_state_.reset();
+        ExecEnv::GetInstance()->set_inverted_index_query_cache(previous_query_cache_);
+        query_cache_.reset();
         (void)io::global_local_filesystem()->delete_directory(test_dir_);
     }
 
@@ -441,13 +471,16 @@ protected:
         return tablet_schema;
     }
 
+    // Writes `rows`, the rows of `null_rows` as NULL whatever their value.
     Status write_legacy_v3_segment(const TabletSchemaSPtr& tablet_schema,
-                                   const std::string& segment_path) {
+                                   const std::string& segment_path, size_t column_ordinal = 0,
+                                   const std::vector<std::string>& rows = {"alpha beta"},
+                                   const std::set<size_t>& null_rows = {}) {
         std::vector<StorePath> paths;
         paths.emplace_back(test_dir_, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         RETURN_IF_ERROR(tmp_file_dirs->init());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         const std::string index_path_prefix {
                 segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
@@ -461,13 +494,21 @@ protected:
         segment_v2::IndexFileWriter file_writer(fs, index_path_prefix, "legacy_v3", 0,
                                                 InvertedIndexStorageFormatPB::V3,
                                                 std::move(compound_file));
-        const auto index_metas = tablet_schema->inverted_indexs(1);
+        const auto& column = tablet_schema->column(column_ordinal);
+        const auto index_metas = tablet_schema->inverted_indexs(column.unique_id());
         DORIS_CHECK(index_metas.size() == 1);
         std::unique_ptr<segment_v2::IndexColumnWriter> column_writer;
-        RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(
-                &tablet_schema->column(0), &column_writer, &file_writer, index_metas[0]));
-        std::vector<Slice> values {Slice("alpha beta")};
-        RETURN_IF_ERROR(column_writer->add_values("content", values.data(), values.size()));
+        RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(&column, &column_writer, &file_writer,
+                                                              index_metas[0]));
+        for (size_t row = 0; row < rows.size(); ++row) {
+            if (null_rows.contains(row)) {
+                RETURN_IF_ERROR(column_writer->add_nulls(1));
+            } else {
+                const Slice value(rows[row]);
+                RETURN_IF_ERROR(
+                        column_writer->add_values(reinterpret_cast<const uint8_t*>(&value), 1));
+            }
+        }
         RETURN_IF_ERROR(column_writer->finish());
         RETURN_IF_ERROR(file_writer.begin_close());
         return file_writer.finish_close();
@@ -721,6 +762,8 @@ protected:
     std::unique_ptr<CollectionStatistics> stats_;
     std::shared_ptr<MockRuntimeState> runtime_state_;
     std::string test_dir_;
+    segment_v2::InvertedIndexQueryCache* previous_query_cache_ = nullptr;
+    std::unique_ptr<segment_v2::InvertedIndexQueryCache> query_cache_;
 };
 
 TEST_F(CollectionStatisticsTest, CollectWithEmptyRowsetSplits) {
@@ -827,7 +870,7 @@ TEST_F(CollectionStatisticsTest, CollectWithMockRowsetSplits) {
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     EXPECT_TRUE(status.ok()) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 }
 
 TEST_F(CollectionStatisticsTest, CollectWithEmptySegments) {
@@ -883,8 +926,571 @@ TEST_F(CollectionStatisticsTest, LegacyV3SegmentsUsePhysicalScoringStatistics) {
                                   create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 2, 4);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 2, 4);
+    expect_collected_term(kMatchField, L"alpha", 2);
+}
+
+TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics) {
+    auto schema = create_legacy_v3_schema();
+    TabletColumn other = schema->column(0);
+    other.set_unique_id(2);
+    other.set_name("other");
+    schema->append_column(other);
+    TabletIndex other_index = *schema->inverted_indexs(1).front();
+    other_index._index_id = 2;
+    other_index._col_unique_ids = {2};
+    schema->append_index(std::move(other_index));
+    const std::string first = test_dir_ + "/only_content.dat";
+    const std::string second = test_dir_ + "/only_other.dat";
+    ASSERT_TRUE(write_legacy_v3_segment(schema, first, 0).ok());
+    ASSERT_TRUE(write_legacy_v3_segment(schema, second, 1).ok());
+
+    auto meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(schema, meta);
+    rowset->set_num_segments(2);
+    rowset->set_segment_path(0, first);
+    rowset->set_segment_path(1, second);
+    auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+    std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+    TSearchClause content;
+    content.__set_clause_type("TERM");
+    content.__set_field_name("content");
+    content.__set_value("alpha");
+    TSearchClause other_clause = content;
+    other_clause.__set_field_name("other");
+    TSearchClause root;
+    root.__set_clause_type("OR");
+    root.__set_children({content, other_clause});
+    ASSERT_TRUE(stats_->collect(runtime_state_.get(), splits, schema, create_search_contexts(root),
+                                nullptr)
+                        .ok());
+    // Neither segment contains both indexes. Both existing fields must contribute exactly once,
+    // regardless of which missing index the unordered field iteration encounters first.
+    expect_collected_stats(L"1", 2, 2);
+    expect_collected_stats(L"2", 2, 2);
+    expect_collected_term(L"1", L"alpha", 1);
+    expect_collected_term(L"2", L"alpha", 1);
+}
+
+// A replica whose segment still holds a row that a later load overwrote must collect the same
+// statistics as a replica that compacted the row away, or the two score every row differently.
+TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
+    auto tablet_schema = create_legacy_v3_schema();
+    // Forty-five tokens: CLucene's norm holds lengths exactly only up to 40.
+    std::string overwritten;
+    for (int i = 0; i < 44; ++i) {
+        overwritten += "gamma ";
+    }
+    overwritten += "alpha";
+    const std::string uncompacted_path = test_dir_ + "/hidden_rows_uncompacted_0.dat";
+    const std::string compacted_path = test_dir_ + "/hidden_rows_compacted_0.dat";
+    ASSERT_TRUE(write_legacy_v3_segment(tablet_schema, uncompacted_path, 0,
+                                        {"alpha beta", overwritten, "beta gamma delta"})
+                        .ok());
+    ASSERT_TRUE(write_legacy_v3_segment(tablet_schema, compacted_path, 0,
+                                        {"alpha beta", "beta gamma delta"})
+                        .ok());
+
+    struct Collected {
+        uint64_t doc_count;
+        uint64_t token_count;
+        uint64_t alpha_doc_frequency;
+        uint64_t gamma_doc_frequency;
+        float avg_dl;
+        float alpha_idf;
+    };
+    // The delete bitmap's aggregation cache is keyed by tablet and rowset, and the mock rowsets
+    // share their ids, so each collection uses its own tablet id.
+    int64_t next_tablet_id = 9100;
+    auto collect = [&](const std::string& segment_path,
+                       const std::vector<uint32_t>& hidden_rows) -> Collected {
+        auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+        auto rowset =
+                std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+        rowset->set_num_segments(1);
+        rowset->set_segment_path(0, segment_path);
+        auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+        std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+
+        constexpr int64_t kVersion = 5;
+        MowHiddenRows hidden {.delete_bitmap = std::make_shared<DeleteBitmap>(next_tablet_id++),
+                              .version = kVersion};
+        for (const auto seg : rowset->segments()) {
+            for (const uint32_t row : hidden_rows) {
+                hidden.delete_bitmap->add(seg.delete_bitmap_key(kVersion), row);
+            }
+        }
+        CollectionStatistics stats;
+        const Status status =
+                stats.collect(runtime_state_.get(), splits, tablet_schema,
+                              create_match_expr_contexts("alpha gamma"), nullptr, &hidden);
+        EXPECT_TRUE(status.ok()) << status;
+        return {.doc_count = stats.get_doc_num(),
+                .token_count = stats.get_total_term_cnt_by_col(kMatchField),
+                .alpha_doc_frequency = stats.get_term_doc_freq_by_col(kMatchField, L"alpha"),
+                .gamma_doc_frequency = stats.get_term_doc_freq_by_col(kMatchField, L"gamma"),
+                .avg_dl = stats.get_or_calculate_avg_dl(kMatchField),
+                .alpha_idf = stats.get_or_calculate_idf(kMatchField, L"alpha")};
+    };
+
+    const Collected uncompacted = collect(uncompacted_path, {1});
+    const Collected compacted = collect(compacted_path, {});
+    EXPECT_EQ(uncompacted.doc_count, 2);
+    EXPECT_EQ(uncompacted.token_count, 5);
+    EXPECT_EQ(uncompacted.alpha_doc_frequency, 1);
+    EXPECT_EQ(uncompacted.gamma_doc_frequency, 1);
+    EXPECT_EQ(uncompacted.doc_count, compacted.doc_count);
+    EXPECT_EQ(uncompacted.token_count, compacted.token_count);
+    EXPECT_EQ(uncompacted.alpha_doc_frequency, compacted.alpha_doc_frequency);
+    EXPECT_EQ(uncompacted.gamma_doc_frequency, compacted.gamma_doc_frequency);
+    EXPECT_EQ(uncompacted.avg_dl, compacted.avg_dl);
+    EXPECT_EQ(uncompacted.alpha_idf, compacted.alpha_idf);
+
+    // Without the delete bitmap the overwritten row is counted.
+    auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+    rowset->set_num_segments(1);
+    rowset->set_segment_path(0, uncompacted_path);
+    auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+    std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+    ASSERT_TRUE(stats_->collect(runtime_state_.get(), splits, tablet_schema,
+                                create_match_expr_contexts("alpha gamma"), nullptr)
+                        .ok());
+    expect_collected_stats(kMatchField, 3, 50);
+    expect_collected_term(kMatchField, L"alpha", 2);
+}
+
+// A tablet whose rows were all deleted or overwritten still has segments to collect from, but no
+// document a query can match. Its statistics are empty, not missing.
+TEST_F(CollectionStatisticsTest, AllRowsHiddenCollectsEmptyStatistics) {
+    auto tablet_schema = create_legacy_v3_schema();
+    const std::string segment_path = test_dir_ + "/all_rows_hidden_0.dat";
+    ASSERT_TRUE(
+            write_legacy_v3_segment(tablet_schema, segment_path, 0, {"alpha beta", "alpha"}).ok());
+
+    auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+    rowset->set_num_segments(1);
+    rowset->set_segment_path(0, segment_path);
+    auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+    std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+
+    constexpr int64_t kVersion = 3;
+    MowHiddenRows hidden {.delete_bitmap = std::make_shared<DeleteBitmap>(9200),
+                          .version = kVersion};
+    for (const auto seg : rowset->segments()) {
+        hidden.delete_bitmap->add(seg.delete_bitmap_key(kVersion), 0);
+        hidden.delete_bitmap->add(seg.delete_bitmap_key(kVersion), 1);
+    }
+    const Status status = stats_->collect(runtime_state_.get(), splits, tablet_schema,
+                                          create_match_expr_contexts("alpha"), nullptr, &hidden);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(stats_->get_doc_num(), 0);
+    expect_collected_term(kMatchField, L"alpha", 0);
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_avg_dl(kMatchField)));
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_idf(kMatchField, L"alpha")));
+
+    // Without any collected segment the statistics are still reported missing.
+    CollectionStatistics nothing_collected;
+    EXPECT_THROW(nothing_collected.get_doc_num(), Exception);
+}
+
+// NULL rows have no tokens. A merge-on-write tablet, whose token count comes from the norms, counts
+// them as documents without tokens, as a table without a delete bitmap does.
+TEST_F(CollectionStatisticsTest, NullRowsCountAsDocumentsWithoutTokens) {
+    auto tablet_schema = create_legacy_v3_schema();
+    const std::string segment_path = test_dir_ + "/null_rows_0.dat";
+    ASSERT_TRUE(write_legacy_v3_segment(tablet_schema, segment_path, 0,
+                                        {"alpha beta", "", "alpha", "", "beta gamma delta"}, {1, 3})
+                        .ok());
+    auto collect = [&](const MowHiddenRows* hidden) {
+        auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+        auto rowset =
+                std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+        rowset->set_num_segments(1);
+        rowset->set_segment_path(0, segment_path);
+        auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+        std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+        CollectionStatistics stats;
+        const Status status = stats.collect(runtime_state_.get(), splits, tablet_schema,
+                                            create_match_expr_contexts("alpha"), nullptr, hidden);
+        EXPECT_TRUE(status.ok()) << status;
+        return std::make_pair(stats.get_doc_num(), stats.get_total_term_cnt_by_col(kMatchField));
+    };
+
+    const auto without_bitmap = collect(nullptr);
+    EXPECT_EQ(without_bitmap.first, 5);
+    EXPECT_EQ(without_bitmap.second, 6);
+    MowHiddenRows nothing_hidden {.delete_bitmap = std::make_shared<DeleteBitmap>(9300),
+                                  .version = 2};
+    EXPECT_EQ(collect(&nothing_hidden), without_bitmap);
+
+    // A hidden NULL row leaves the document count and still adds no tokens.
+    MowHiddenRows null_hidden {.delete_bitmap = std::make_shared<DeleteBitmap>(9301), .version = 2};
+    auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+    rowset->set_num_segments(1);
+    for (const auto seg : rowset->segments()) {
+        null_hidden.delete_bitmap->add(seg.delete_bitmap_key(2), 1);
+    }
+    EXPECT_EQ(collect(&null_hidden), std::make_pair(uint64_t {4}, uint64_t {6}));
+}
+
+namespace {
+
+// A cursor listing its documents in the given blocks, a pair standing for a dense range.
+class BlockListCursor final : public index_query::PostingsCursor {
+public:
+    using Block = std::variant<std::vector<uint32_t>, std::pair<uint32_t, uint32_t>>;
+
+    explicit BlockListCursor(std::vector<Block> blocks) : _blocks(std::move(blocks)) {}
+
+    uint32_t doc_freq() const override {
+        uint32_t docs = 0;
+        for (const Block& block : _blocks) {
+            if (const auto* listed = std::get_if<std::vector<uint32_t>>(&block)) {
+                docs += static_cast<uint32_t>(listed->size());
+            } else {
+                const auto& [begin, end] = std::get<std::pair<uint32_t, uint32_t>>(block);
+                docs += end - begin;
+            }
+        }
+        return docs;
+    }
+
+    Status next_block(index_query::PostingsBlock* block, bool* eof) override {
+        *block = {};
+        *eof = _next == _blocks.size();
+        if (*eof) {
+            return Status::OK();
+        }
+        const Block& next = _blocks[_next++];
+        if (const auto* docs = std::get_if<std::vector<uint32_t>>(&next)) {
+            block->docs = *docs;
+        } else {
+            const auto& [begin, end] = std::get<std::pair<uint32_t, uint32_t>>(next);
+            block->dense = true;
+            block->range_begin = begin;
+            block->range_end = end;
+        }
+        return Status::OK();
+    }
+
+    Status seek_block(uint32_t target, index_query::PostingsBlock* block, bool* eof) override {
+        ++seeks;
+        while (_next < _blocks.size() && last_doc(_blocks[_next]) < target) {
+            ++_next;
+        }
+        return next_block(block, eof);
+    }
+
+    Status shallow_seek(uint32_t /*target*/, bool* moved) override {
+        *moved = false;
+        return Status::OK();
+    }
+
+    index_query::BlockBound current_block_bound() const override { return {}; }
+
+    size_t seeks = 0;
+
+private:
+    static uint32_t last_doc(const Block& block) {
+        if (const auto* docs = std::get_if<std::vector<uint32_t>>(&block)) {
+            return docs->back();
+        }
+        return std::get<std::pair<uint32_t, uint32_t>>(block).second - 1;
+    }
+
+    std::vector<Block> _blocks;
+    size_t _next = 0;
+};
+
+} // namespace
+
+TEST(CollectionStatisticsHiddenRowsTest, CountListedDocsScansSparseAndDenseBlocks) {
+    BlockListCursor cursor({std::vector<uint32_t> {1, 4, 6}, std::pair<uint32_t, uint32_t> {10, 20},
+                            std::vector<uint32_t> {25, 30}, std::vector<uint32_t> {40, 41}});
+    const std::vector<uint32_t> docs {0, 4, 5, 12, 19, 20, 30, 31};
+    uint64_t listed = 0;
+    ASSERT_TRUE(index_query::count_listed_docs(cursor, docs, &listed).ok());
+    EXPECT_EQ(listed, 4); // 4, 12, 19 and 30.
+    // As many docs as postings: every block is decoded once, without seeking.
+    EXPECT_EQ(cursor.seeks, 0);
+}
+
+// Few docs among many postings: the cursor seeks to each doc instead of decoding every block.
+TEST(CollectionStatisticsHiddenRowsTest, CountListedDocsLeapsOverFewDocs) {
+    BlockListCursor cursor(
+            {std::vector<uint32_t> {1, 4, 6}, std::pair<uint32_t, uint32_t> {10, 5000},
+             std::vector<uint32_t> {6000, 7000}, std::vector<uint32_t> {8000, 8001}});
+    const std::vector<uint32_t> docs {4, 4999, 7500};
+    uint64_t listed = 0;
+    ASSERT_TRUE(index_query::count_listed_docs(cursor, docs, &listed).ok());
+    EXPECT_EQ(listed, 2); // 4 and 4999.
+    EXPECT_EQ(cursor.seeks, 3);
+}
+
+TEST(CollectionStatisticsHiddenRowsTest, CountListedDocsOfNothing) {
+    BlockListCursor cursor({std::vector<uint32_t> {1, 2}});
+    uint64_t listed = 7;
+    ASSERT_TRUE(index_query::count_listed_docs(cursor, {}, &listed).ok());
+    EXPECT_EQ(listed, 0);
+    BlockListCursor empty({});
+    const std::vector<uint32_t> docs {1, 2};
+    ASSERT_TRUE(index_query::count_listed_docs(empty, docs, &listed).ok());
+    EXPECT_EQ(listed, 0);
+    EXPECT_EQ(empty.seeks, 0);
+}
+
+// Scanning walks the wanted documents alongside the postings, however large their IDs, and stops
+// once every wanted document is passed.
+TEST(CollectionStatisticsHiddenRowsTest, CountListedDocsScansFarDocsWithoutWalkingEveryBlock) {
+    BlockListCursor cursor({std::vector<uint32_t> {3}, std::pair<uint32_t, uint32_t> {10, 20},
+                            std::vector<uint32_t> {9999999}, std::vector<uint32_t> {10000005}});
+    const std::vector<uint32_t> docs {3, 15, 19, 9999999};
+    uint64_t listed = 0;
+    ASSERT_TRUE(index_query::count_listed_docs(cursor, docs, &listed).ok());
+    EXPECT_EQ(listed, 4);
+    EXPECT_EQ(cursor.seeks, 0);
+
+    BlockListCursor far({std::vector<uint32_t> {1}});
+    const std::vector<uint32_t> far_docs {9999999};
+    ASSERT_TRUE(index_query::count_listed_docs(far, far_docs, &listed).ok());
+    EXPECT_EQ(listed, 0);
+}
+
+namespace {
+
+// Reads `nulls` as a segment's NULL rows, counting the reads.
+collection_statistics_detail::ReadNullDocs read_nulls(const roaring::Roaring& nulls,
+                                                      int* reads = nullptr) {
+    return [nulls, reads](std::shared_ptr<const roaring::Roaring>* out) {
+        if (reads != nullptr) {
+            ++*reads;
+        }
+        *out = std::make_shared<roaring::Roaring>(nulls);
+        return Status::OK();
+    };
+}
+
+} // namespace
+
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsSumsNormsOfReturnedRows) {
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(4);
+    source.norms = {{0, 3}, {1, 5}, {2, 2}, {3, 7}};
+    uint64_t non_null_length_sum = 0;
+    ASSERT_TRUE(sum_non_null_norm_lengths(source, {}, &non_null_length_sum).ok());
+    EXPECT_EQ(non_null_length_sum, 17);
+    const roaring::Roaring no_nulls;
+    segment_v2::NormLengthSums sums;
+    index_query::IndexScoringStats stats {
+            .doc_count = 4, .token_count = 1000, .has_positions = true, .has_norms = true};
+    const std::vector<uint32_t> hidden {1, 3};
+    ASSERT_TRUE(
+            exclude_hidden_docs(source, L"f", hidden, read_nulls(no_nulls), &sums, &stats).ok());
+    EXPECT_EQ(stats.doc_count, 2);
+    EXPECT_EQ(stats.token_count, 5);
+
+    // With nothing hidden the token count still comes from the norms, as on a replica that
+    // compacted the hidden rows away.
+    stats = {.doc_count = 4, .token_count = 1000, .has_positions = true, .has_norms = true};
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", {}, read_nulls(no_nulls), &sums, &stats).ok());
+    EXPECT_EQ(stats.doc_count, 4);
+    EXPECT_EQ(stats.token_count, 17);
+}
+
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsWithoutNormsCountsOneTokenPerRow) {
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(5);
+    index_query::IndexScoringStats stats {
+            .doc_count = 5, .token_count = 9, .has_positions = false, .has_norms = false};
+    const std::vector<uint32_t> hidden {0, 4};
+    roaring::Roaring nulls;
+    nulls.add(1);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    ASSERT_TRUE(
+            exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums, &stats)
+                    .ok());
+    EXPECT_EQ(stats.doc_count, 3);
+    EXPECT_EQ(stats.token_count, 3);
+    // Without norms neither NULL rows nor norms are read.
+    EXPECT_EQ(null_reads, 0);
+    EXPECT_TRUE(source.norm_reads.empty());
+}
+
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsRejectsRowBeyondIndex) {
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(2);
+    source.norms = {{0, 1}, {1, 1}};
+    index_query::IndexScoringStats stats {
+            .doc_count = 2, .token_count = 2, .has_positions = true, .has_norms = true};
+    const std::vector<uint32_t> hidden {2};
+    segment_v2::NormLengthSums sums;
+    Status status = exclude_hidden_docs(source, L"f", hidden, read_nulls(roaring::Roaring {}),
+                                        &sums, &stats);
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << status;
+    const std::vector<uint32_t> nulls {2};
+    uint64_t non_null_length_sum = 0;
+    status = sum_non_null_norm_lengths(source, nulls, &non_null_length_sum);
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << status;
+}
+
+// A NULL row is a document without tokens, though its norm stands for one: it stays in the
+// document count and its length is left out, hidden or not.
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsLeavesOutLengthsOfNullRows) {
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(5);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 1}};
+    const std::vector<uint32_t> null_doc_ids {2, 4};
+    uint64_t non_null_length_sum = 0;
+    ASSERT_TRUE(sum_non_null_norm_lengths(source, null_doc_ids, &non_null_length_sum).ok());
+    EXPECT_EQ(non_null_length_sum, 15);
+    roaring::Roaring nulls;
+    nulls.addMany(null_doc_ids.size(), null_doc_ids.data());
+
+    segment_v2::NormLengthSums sums;
+    index_query::IndexScoringStats stats {
+            .doc_count = 5, .token_count = 1000, .has_positions = true, .has_norms = true};
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", {}, read_nulls(nulls), &sums, &stats).ok());
+    EXPECT_EQ(stats.doc_count, 5);
+    EXPECT_EQ(stats.token_count, 15);
+
+    stats = {.doc_count = 5, .token_count = 1000, .has_positions = true, .has_norms = true};
+    const std::vector<uint32_t> hidden {1, 2};
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls), &sums, &stats).ok());
+    EXPECT_EQ(stats.doc_count, 3);
+    EXPECT_EQ(stats.token_count, 10);
+}
+
+// The sums are kept with the index: a later query with the same hidden rows reads neither the
+// norms nor the NULL rows, and one with other hidden rows reads the NULL rows once and only the
+// norms of its hidden rows.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsKeepsSumsWithTheIndex) { // GoogleTest assertions inflate the metric.
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 2}, {5, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        index_query::IndexScoringStats stats {
+                .doc_count = 6, .token_count = 1000, .has_positions = true, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums,
+                                        &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 NULL: 3 + 7 + 2 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, that of the NULL row, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 1, 1}));
+
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    const std::vector<uint32_t> other_hidden {0, 5};
+    EXPECT_EQ(collect(other_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 1, 1, 2}));
+
+    // Nothing hidden needs only the kept non-NULL sum.
+    EXPECT_EQ(collect({}), std::make_pair(uint64_t {6}, uint64_t {21}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(source.norm_reads.size(), 4);
+}
+
+// Sets of hidden rows that differ only in NULL rows, as at versions between which loads overwrote
+// only NULL rows, count the same norms: a set not seen yet reads the NULL rows but no norms.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsReusesSumAcrossNullOnlyChanges) { // GoogleTest assertions inflate the metric.
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 2}, {5, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    nulls.add(4);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        index_query::IndexScoringStats stats {
+                .doc_count = 6, .token_count = 1000, .has_positions = true, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums,
+                                        &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 and 4 NULL: 3 + 7 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, those of the NULL rows, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 2, 1}));
+
+    // NULL row 4 hidden instead of 2, then both: the hidden non-NULL row is still 1.
+    const std::vector<uint32_t> other_null_hidden {1, 4};
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    const std::vector<uint32_t> both_nulls_hidden {1, 2, 4};
+    EXPECT_EQ(collect(both_nulls_hidden), std::make_pair(uint64_t {3}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // A set seen before reads neither NULL rows nor norms.
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // Only NULL rows hidden: no hidden row counts, and no norms are read.
+    const std::vector<uint32_t> only_nulls_hidden {2, 4};
+    EXPECT_EQ(collect(only_nulls_hidden), std::make_pair(uint64_t {4}, uint64_t {19}));
+    EXPECT_EQ(null_reads, 4);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+}
+
+// Norms of selected rows are decoded a bounded batch at a time, however many rows are selected.
+TEST(CollectionStatisticsHiddenRowsTest, SumNormLengthsOfDecodesBoundedBatches) {
+    index_query::testing::FakeIndexSource source;
+    constexpr uint32_t kDocs = 10000;
+    source.set_doc_count(kDocs);
+    std::vector<uint32_t> docs;
+    uint64_t expected = 0;
+    for (uint32_t doc = 0; doc < kDocs; doc += 1) {
+        source.norms[doc] = 1 + doc % 3;
+        docs.push_back(doc);
+        expected += 1 + doc % 3;
+    }
+    uint64_t sum = 0;
+    ASSERT_TRUE(source.sum_norm_lengths_of(docs, &sum).ok());
+    EXPECT_EQ(sum, expected);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {4096, 4096, 1808}));
+
+    source.norm_reads.clear();
+    ASSERT_TRUE(source.sum_norm_lengths(&sum).ok());
+    EXPECT_EQ(sum, expected);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {4096, 4096, 1808}));
+}
+
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenTermDocsTakesHiddenHoldersOnly) {
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.add("alpha", std::vector<uint32_t> {0, 1, 3, 5});
+    const std::vector<uint32_t> hidden {1, 2, 5};
+    uint64_t doc_frequency = 4;
+    ASSERT_TRUE(exclude_hidden_term_docs(source, "alpha", hidden, &doc_frequency).ok());
+    EXPECT_EQ(doc_frequency, 2);
+
+    uint64_t absent = 0;
+    ASSERT_TRUE(exclude_hidden_term_docs(source, "omega", hidden, &absent).ok());
+    EXPECT_EQ(absent, 0);
 }
 
 TEST_F(CollectionStatisticsTest, LegacyV3SkipsMissingSegmentAfterCollectingAvailableStatistics) {
@@ -904,8 +1510,8 @@ TEST_F(CollectionStatisticsTest, LegacyV3SkipsMissingSegmentAfterCollectingAvail
                                   create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 1, 2);
-    expect_collected_term(L"1", L"alpha", 1);
+    expect_collected_stats(kMatchField, 1, 2);
+    expect_collected_term(kMatchField, L"alpha", 1);
 }
 
 TEST_F(CollectionStatisticsTest, LegacyV3SkipsEmptySegmentAfterCollectingAvailableStatistics) {
@@ -937,8 +1543,8 @@ TEST_F(CollectionStatisticsTest, LegacyV3SkipsEmptySegmentAfterCollectingAvailab
                                           create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 1, 2);
-    expect_collected_term(L"1", L"alpha", 1);
+    expect_collected_stats(kMatchField, 1, 2);
+    expect_collected_term(kMatchField, L"alpha", 1);
 }
 
 // BM25 needs norms from every segment of an analyzed index: a segment written without them makes
@@ -969,11 +1575,11 @@ TEST_F(CollectionStatisticsTest, LegacyV3RejectsSegmentWrittenWithoutNorms) {
     Status status = collect({without_norms_path});
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
     EXPECT_NE(status.to_string().find("written without norms"), std::string::npos) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 
     status = collect({with_norms_path, without_norms_path});
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 }
 
 TEST_F(CollectionStatisticsTest, LegacyV3KeywordIndexWithoutNormsCollectsScoring) {
@@ -1036,8 +1642,8 @@ TEST_F(CollectionStatisticsTest, SniiScoringUsesPhysicalStatistics) {
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 2, 3);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 2, 3);
+    expect_collected_term(kMatchField, L"alpha", 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiDocsOnlyNormalizerStillCollectsScoringStatistics) {
@@ -1057,8 +1663,8 @@ TEST_F(CollectionStatisticsTest, SniiDocsOnlyNormalizerStillCollectsScoringStati
                                   create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 2, 2);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 2, 2);
+    expect_collected_term(kMatchField, L"alpha", 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiScoringLookupUsesCallerIoContext) {
@@ -1099,6 +1705,39 @@ TEST_F(CollectionStatisticsTest, SniiScoringLookupUsesCallerIoContext) {
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_GT(collect_stats.inverted_index_range_read_count,
               open_stats.inverted_index_range_read_count);
+}
+
+// The SNII reader the statistics cache keeps only the bytes it reads, not the file reader that
+// opened it, whose directory lists every logical index of the segment: with that file reader freed,
+// the cached reader still reads its norms and terms.
+TEST_F(CollectionStatisticsTest, SniiCachedReaderOutlivesItsFileReader) {
+    snii::snii_test::ScopedEnv force_nonresident_dict("SNII_DICT_RESIDENT_MAX", "0");
+    auto tablet_schema = create_snii_schema();
+    const std::string segment_path = test_dir_ + "/snii_cached_reader_0.dat";
+    ASSERT_TRUE(write_snii_scoring_segment(segment_path).ok());
+
+    const std::string index_path_prefix {
+            segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
+    auto file_reader = std::make_shared<segment_v2::IndexFileReader>(
+            io::global_local_filesystem(), index_path_prefix, InvertedIndexStorageFormatPB::SNII);
+    ASSERT_TRUE(file_reader->init(config::inverted_index_read_buffer_size, nullptr).ok());
+    const auto index_metas = tablet_schema->inverted_indexs(1);
+    ASSERT_EQ(index_metas.size(), 1);
+    auto opened = file_reader->open_snii_index(index_metas.front(), nullptr);
+    ASSERT_TRUE(opened.has_value()) << opened.error();
+    segment_v2::SniiLogicalReaderCacheValue cache_value(std::move(opened.value()), 1, UnixMillis(),
+                                                        file_reader->snii_io_reader_shared());
+    const std::weak_ptr<segment_v2::IndexFileReader> opening_reader = file_reader;
+    file_reader.reset();
+    ASSERT_TRUE(opening_reader.expired());
+
+    ::doris::snii::reader::SniiIndexSource source(*cache_value.reader);
+    uint64_t norm_lengths = 0;
+    ASSERT_TRUE(source.sum_norm_lengths(&norm_lengths).ok());
+    EXPECT_EQ(norm_lengths, 3);
+    uint64_t alpha_docs = 0;
+    ASSERT_TRUE(source.doc_freq("alpha", &alpha_docs).ok());
+    EXPECT_EQ(alpha_docs, 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiStatsProviderUsesPhysicalTokenCount) {
@@ -1169,7 +1808,70 @@ TEST_F(CollectionStatisticsTest, SniiScoringRejectsMissingLogicalIndexForWholeCo
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField2);
+}
+
+// A VARIANT path can be absent from a segment, as in {"a": 1} next to {"host": "x"}. Unlike the
+// plain index above, whose absence means it was not built, the segment just adds no statistics.
+TEST_F(CollectionStatisticsTest, SniiScoringSkipsVariantPathMissingFromSegment) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::SNII);
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+
+    constexpr int32_t kVariantUid = 9002;
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.host");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    sub_col.set_parent_unique_id(kVariantUid);
+    sub_col.set_path_info(PathInData("v.host"));
+    tablet_schema->append_column(sub_col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2002);
+    index_pb.set_index_name("variant_subcolumn_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kVariantUid);
+    (*index_pb.mutable_properties())["parser"] = "standard";
+    (*index_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex sub_index;
+    sub_index.init_from_pb(index_pb);
+    sub_index.set_escaped_escaped_index_suffix_path(sub_col.suffix_path());
+    tablet_schema->append_index(std::move(sub_index));
+
+    constexpr int kSlotId = 43;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kVariantUid);
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    match_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("v.host", SlotId(kSlotId)));
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("alpha"));
+    VExprContextSPtrs expr_contexts {std::make_shared<VExprContext>(match_expr)};
+
+    // The segment holds another logical index only.
+    const std::string segment_path = test_dir_ + "/snii_missing_variant_path_0.dat";
+    auto write_status = write_snii_scoring_segment(segment_path);
+    ASSERT_TRUE(write_status.ok()) << write_status;
+    auto rowset_meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(tablet_schema, rowset_meta);
+    rowset->set_num_segments(1);
+    rowset->set_segment_path(0, segment_path);
+    auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+    std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+
+    auto status =
+            stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
+
+    ASSERT_TRUE(status.ok()) << status.msg();
+    expect_no_collected_tokens(segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.host"));
 }
 
 TEST_F(CollectionStatisticsTest, CollectWithMultipleRowsetSplits) {
@@ -1217,6 +1919,40 @@ protected:
 
     std::unique_ptr<TestableCollectionStatistics> stats_;
 };
+
+// Scanners of one tablet each copy the tablet's statistics, so they must score identically.
+TEST_F(CollectionStatisticsDetailedTest, CopyCollectedFromScoresLikeSource) {
+    stats_->set_total_num_docs(1000);
+    stats_->set_total_num_tokens(L"content", 5000);
+    stats_->set_term_doc_freq(L"content", L"jobs", 37);
+
+    CollectionStatistics copy;
+    copy.copy_collected_from(*stats_);
+
+    EXPECT_FLOAT_EQ(copy.get_or_calculate_idf(L"content", L"jobs"),
+                    stats_->get_or_calculate_idf(L"content", L"jobs"));
+    EXPECT_FLOAT_EQ(copy.get_or_calculate_avg_dl(L"content"),
+                    stats_->get_or_calculate_avg_dl(L"content"));
+
+    // The copy does not share the source's counters or derived caches.
+    stats_->set_term_doc_freq(L"content", L"jobs", 900);
+    CollectionStatistics recopied;
+    recopied.copy_collected_from(*stats_);
+    EXPECT_NE(recopied.get_or_calculate_idf(L"content", L"jobs"),
+              copy.get_or_calculate_idf(L"content", L"jobs"));
+}
+
+TEST(TabletCollectionStatisticsTest, CollectsOnceAndCopiesToEveryCaller) {
+    TabletCollectionStatistics tablet_statistics({}, nullptr);
+    auto tablet_schema = std::make_shared<TabletSchema>();
+
+    CollectionStatistics first;
+    CollectionStatistics second;
+    EXPECT_TRUE(
+            tablet_statistics.copy_to(nullptr, tablet_schema, {}, nullptr, nullptr, &first).ok());
+    EXPECT_TRUE(
+            tablet_statistics.copy_to(nullptr, tablet_schema, {}, nullptr, nullptr, &second).ok());
+}
 
 // SNII scoring requires only positions and norms; statistics come directly from the stats block.
 TEST(CollectionStatisticsSniiScoringTest, ResolveUsesPhysicalDocAndTokenCounts) {
@@ -1538,8 +2274,10 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndex) {
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".v.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".v.host"),
+            2001));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_subcolumn_idx");
@@ -1608,8 +2346,10 @@ TEST_F(CollectionStatisticsTest, MatchScoringUsesTextSemanticsForVariantParentIn
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(collect_infos.size(), 1U);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".v.key"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".v.key"),
+            2004));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -1694,8 +2434,10 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternIndex) 
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".meta.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".meta.host"),
+            2002));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -1771,12 +2513,77 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternGlobInd
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".meta.user.name"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".meta.user.name"),
+            2003));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_field_pattern_glob_idx");
+}
+
+TEST_F(CollectionStatisticsTest, CollectMatchUsesEncodedVariantPath) {
+    auto schema = std::make_shared<TabletSchema>();
+    constexpr int32_t kRootUid = 9004;
+    TabletColumn root;
+    root.set_unique_id(kRootUid);
+    root.set_name("v");
+    root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    TabletSchemaPB pb;
+    pb.set_variant_escape_dots_in_keys(true);
+    schema->init_from_pb(pb);
+    schema->append_column(root);
+
+    const std::vector<std::vector<std::string>> paths {{"a.b"}, {"a", "b"}, {"a%2Eb"}, {"50%"}};
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::vector<std::string> encoded;
+        for (const auto& component : paths[i]) {
+            encoded.push_back(encode_variant_path_component(component));
+        }
+        const PathInData path("v", encoded);
+        TabletColumn leaf;
+        leaf.set_unique_id(-1);
+        leaf.set_name(path.get_path());
+        leaf.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+        leaf.set_parent_unique_id(kRootUid);
+        leaf.set_path_info(path);
+        schema->append_column(leaf);
+
+        TabletIndexPB pb;
+        pb.set_index_id(2004 + i);
+        pb.set_index_name("escaped_path_index");
+        pb.set_index_type(IndexType::INVERTED);
+        pb.add_col_unique_id(kRootUid);
+        (*pb.mutable_properties())["parser"] = "standard";
+        (*pb.mutable_properties())["support_phrase"] = "true";
+        TabletIndex index;
+        index.init_from_pb(pb);
+        index.set_escaped_escaped_index_suffix_path(leaf.suffix_path(), true);
+        schema->append_index(std::move(index));
+    }
+    for (size_t i = 0; i < paths.size(); ++i) {
+        // FE sends escaped tables' slot paths in storage spelling.
+        std::vector<std::string> encoded;
+        std::string display_name = "v";
+        for (const auto& component : paths[i]) {
+            encoded.push_back(encode_variant_path_component(component));
+            display_name += "." + encoded.back();
+        }
+        const SlotId slot_id = 50 + i;
+        runtime_state_->_mock_desc_tbl->add_slot_descriptor(slot_id, kRootUid, display_name,
+                                                            encoded);
+        auto match = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+        match->_children.push_back(
+                std::make_shared<collection_statistics::MockVSlotRef>(display_name, slot_id));
+        match->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("apple"));
+        MatchPredicateCollector collector;
+        CollectInfoMap infos;
+        auto status = collector.collect(runtime_state_.get(), schema, match, &infos);
+        ASSERT_TRUE(status.ok()) << display_name << ": " << status;
+        ASSERT_EQ(infos.size(), 1);
+        EXPECT_EQ(infos.begin()->second.index_meta->index_id(), 2004 + i);
+    }
 }
 
 // E1: Match predicate whose left subtree contains no VSlotRef.
@@ -1902,8 +2709,8 @@ TEST_F(CollectionStatisticsTest, CollectDirectIndexHitFromSchema) {
             collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2100));
     ASSERT_NE(it, collect_infos.end());
     EXPECT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.owned_index_meta, nullptr); // O1: schema-direct meta is not owned
@@ -1942,10 +2749,9 @@ TEST_F(CollectionStatisticsTest, CollectNotExtractedColumnSkipsFallback) {
     EXPECT_TRUE(collect_infos.empty());
 }
 
-// L1: Index whose properties do not request an analyzer
-// (should_analyzer returns false). The matching index_meta is iterated
-// but skipped before insertion.
-TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutAnalyzer) {
+// L1: Index whose properties do not request an analyzer (should_analyzer returns false). A keyword
+// MATCH scores like SEARCH on the same field, so its whole value is collected as one term.
+TEST_F(CollectionStatisticsTest, CollectsKeywordIndexValueAsOneTerm) {
     auto tablet_schema = std::make_shared<TabletSchema>();
 
     constexpr int32_t kColUid = 1300;
@@ -1972,7 +2778,7 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutAnalyzer) {
 
     auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
     auto slot_ref = std::make_shared<collection_statistics::MockVSlotRef>("kw", SlotId(kSlotId));
-    auto literal = std::make_shared<collection_statistics::MockVLiteral>("v");
+    auto literal = std::make_shared<collection_statistics::MockVLiteral>("Hello World");
     match_expr->_children.push_back(slot_ref);
     match_expr->_children.push_back(literal);
     auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
@@ -1980,12 +2786,118 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutAnalyzer) {
     analyzer_ctx->parser_type = InvertedIndexParserType::PARSER_NONE;
     match_expr->set_analyzer_ctx(std::move(analyzer_ctx));
 
-    MatchPredicateCollector collector;
-    std::unordered_map<std::wstring, CollectInfo> collect_infos;
-    auto status =
-            collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
-    ASSERT_TRUE(status.ok()) << status.msg();
-    EXPECT_TRUE(collect_infos.empty());
+    for (auto op : {TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL, TExprOpcode::MATCH_PHRASE}) {
+        SCOPED_TRACE(op);
+        match_expr->set_opcode(op);
+        MatchPredicateCollector collector;
+        std::unordered_map<std::wstring, CollectInfo> collect_infos;
+        auto status =
+                collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+        ASSERT_TRUE(status.ok()) << status.msg();
+        ASSERT_EQ(collect_infos.size(), 1U);
+        const auto& collect_info = collect_infos.begin()->second;
+        ASSERT_NE(collect_info.index_meta, nullptr);
+        EXPECT_EQ(collect_info.index_meta->index_id(), 2300);
+        EXPECT_EQ(collect_info.unique_terms, std::vector<std::string>({"Hello World"}));
+        ASSERT_EQ(collect_info.logical_scoring_leaves.size(), 1U);
+        EXPECT_EQ(collect_info.logical_scoring_leaves[0].clauses.size(), 1U);
+    }
+}
+
+// A keyword MATCH_PHRASE reads a trailing " ~N" or " ~N+" as its slop and looks up the rest, so the
+// statistics must be collected for that term too; any other MATCH looks up the whole value.
+TEST_F(CollectionStatisticsTest, KeywordPhraseCollectsTermWithoutSlop) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+
+    constexpr int32_t kColUid = 1301;
+    TabletColumn col;
+    col.set_unique_id(kColUid);
+    col.set_name("kw");
+    col.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    tablet_schema->append_column(col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2301);
+    index_pb.set_index_name("kw_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kColUid);
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 81;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kColUid, "kw", {});
+
+    struct Case {
+        TExprOpcode::type op;
+        std::string value;
+        std::string term;
+    };
+    for (const auto& c : {Case {TExprOpcode::MATCH_PHRASE, "Hello World ~1", "Hello World"},
+                          Case {TExprOpcode::MATCH_PHRASE, "Hello World ~2+", "Hello World"},
+                          Case {TExprOpcode::MATCH_ANY, "Hello World ~1", "Hello World ~1"}}) {
+        SCOPED_TRACE(c.value);
+        auto match_expr =
+                std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVSlotRef>("kw", SlotId(kSlotId)));
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVLiteral>(c.value));
+        auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
+        analyzer_ctx->parser_type = InvertedIndexParserType::PARSER_NONE;
+        match_expr->set_analyzer_ctx(std::move(analyzer_ctx));
+        match_expr->set_opcode(c.op);
+
+        MatchPredicateCollector collector;
+        std::unordered_map<std::wstring, CollectInfo> collect_infos;
+        auto status =
+                collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+        ASSERT_TRUE(status.ok()) << status.msg();
+        ASSERT_EQ(collect_infos.size(), 1U);
+        EXPECT_EQ(collect_infos.begin()->second.unique_terms, std::vector<std::string>({c.term}));
+    }
+}
+
+// CAST(n AS STRING) MATCH '1' on an INT column runs as a scalar filter. The index selected for n is
+// a BKD index without terms, so the predicate collects nothing instead of opening it as text.
+TEST_F(CollectionStatisticsTest, MatchOnNumericColumnCollectsNothing) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+
+    constexpr int32_t kColUid = 1302;
+    TabletColumn col;
+    col.set_unique_id(kColUid);
+    col.set_name("n");
+    col.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+    tablet_schema->append_column(col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2302);
+    index_pb.set_index_name("n_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kColUid);
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 82;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kColUid, "n", {});
+
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    match_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("n", SlotId(kSlotId)));
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("1"));
+    match_expr->set_analyzer_ctx(std::make_shared<InvertedIndexAnalyzerCtx>());
+
+    for (auto op : {TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL, TExprOpcode::MATCH_PHRASE}) {
+        SCOPED_TRACE(op);
+        match_expr->set_opcode(op);
+        MatchPredicateCollector collector;
+        std::unordered_map<std::wstring, CollectInfo> collect_infos;
+        auto status =
+                collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+        ASSERT_TRUE(status.ok()) << status.msg();
+        EXPECT_TRUE(collect_infos.empty());
+    }
 }
 
 TEST_F(CollectionStatisticsTest, ExplicitNoneDoesNotSelectNormalizerIndexForScoring) {
@@ -2075,6 +2987,52 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutSimilarityScore) {
     EXPECT_TRUE(collect_infos.empty());
 }
 
+// A regexp scores a constant, so it collects no statistics even on an index whose MATCH_ANY does:
+// analyzing its pattern 'ap.*' would register the made-up term "ap".
+TEST_F(CollectionStatisticsTest, RegexpCollectsNoStatistics) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+
+    constexpr int32_t kColUid = 1360;
+    TabletColumn col;
+    col.set_unique_id(kColUid);
+    col.set_name("body");
+    col.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    tablet_schema->append_column(col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2360);
+    index_pb.set_index_name("body_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kColUid);
+    (*index_pb.mutable_properties())["parser"] = "english";
+    (*index_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 86;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kColUid, "body", {});
+
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    match_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("body", SlotId(kSlotId)));
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("ap.*"));
+
+    MatchPredicateCollector collector;
+    std::unordered_map<std::wstring, CollectInfo> collect_infos;
+    match_expr->set_opcode(TExprOpcode::MATCH_ANY);
+    auto status =
+            collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+    ASSERT_TRUE(status.ok()) << status.msg();
+    EXPECT_EQ(collect_infos.size(), 1U);
+
+    collect_infos.clear();
+    match_expr->set_opcode(TExprOpcode::MATCH_REGEXP);
+    status = collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+    ASSERT_TRUE(status.ok()) << status.msg();
+    EXPECT_TRUE(collect_infos.empty());
+}
+
 TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameFieldName) {
     auto tablet_schema = std::make_shared<TabletSchema>();
 
@@ -2118,8 +3076,8 @@ TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameField
                                     build_match("alpha alpha beta"), &collect_infos);
     ASSERT_TRUE(second.ok()) << second.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2400));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_EQ(it->second.unique_terms, std::vector<std::string>({"alpha", "beta"}));
     ASSERT_EQ(it->second.unique_term_slots.size(), 2u);
@@ -2143,8 +3101,10 @@ TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameField
 TEST_F(CollectionStatisticsTest, CollectUsesMatchRequestAnalyzerProvider) {
     auto tablet_schema = create_tablet_schema_with_inverted_index();
 
-    auto analyzer = segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
-            InvertedIndexParserType::PARSER_ENGLISH, "", INVERTED_INDEX_PARSER_FALSE, "none");
+    segment_v2::inverted_index::TextAnalyzerPtr analyzer =
+            segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
+                    InvertedIndexParserType::PARSER_ENGLISH, "", INVERTED_INDEX_PARSER_FALSE,
+                    "none");
     auto provider =
             std::make_shared<collection_statistics::FixedAnalyzerProvider>(std::move(analyzer));
     auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
@@ -2194,7 +3154,7 @@ TEST_F(CollectionStatisticsTest, CollectConvertsAnalyzerFailureToStatus) {
     EXPECT_TRUE(collect_infos.empty());
 }
 
-TEST_F(CollectionStatisticsTest, CollectPhrasePrefixExcludesScoringTail) {
+TEST_F(CollectionStatisticsTest, CollectPhrasePrefixRegistersTheTailForExpansion) {
     auto tablet_schema = create_tablet_schema_with_inverted_index();
     auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
     match_expr->set_opcode(TExprOpcode::MATCH_PHRASE_PREFIX);
@@ -2216,6 +3176,60 @@ TEST_F(CollectionStatisticsTest, CollectPhrasePrefixExcludesScoringTail) {
     ASSERT_EQ(collect_info.logical_scoring_leaves[0].clauses.size(), 2u);
     EXPECT_EQ(collect_info.logical_scoring_leaves[0].clauses[0].position, 1);
     EXPECT_EQ(collect_info.logical_scoring_leaves[0].clauses[1].position, 2);
+    // The tail is no scoring term: segments expand it, and the terms it expands to are scored.
+    ASSERT_EQ(collect_info.scoring_prefixes.size(), 1u);
+    EXPECT_EQ(collect_info.scoring_prefixes[0].prefix, "gamma");
+    EXPECT_EQ(collect_info.scoring_prefixes[0].max_expansions, 50);
+}
+
+TEST_F(CollectionStatisticsTest,
+       CollectPhrasePrefixUnderNoSessionLimitScoresTheDefaultNumberOfTerms) {
+    TQueryOptions query_options;
+    query_options.inverted_index_max_expansions = 0;
+    runtime_state_->set_query_options(query_options);
+    auto tablet_schema = create_tablet_schema_with_inverted_index();
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    match_expr->set_opcode(TExprOpcode::MATCH_PHRASE_PREFIX);
+    match_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("content", SlotId(1)));
+    match_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVLiteral>("alpha gamma"));
+
+    MatchPredicateCollector collector;
+    CollectInfoMap collect_infos;
+    auto status =
+            collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+
+    ASSERT_TRUE(status.ok()) << status.msg();
+    const auto& collect_info = collect_infos.begin()->second;
+    // A limit of 0 expands the query's prefix to every term, but the statistics are kept for the
+    // whole scan and copied to each scanner, so they keep a bounded number.
+    ASSERT_EQ(collect_info.scoring_prefixes.size(), 1u);
+    EXPECT_EQ(collect_info.scoring_prefixes[0].max_expansions, kDefaultScoringExpansions);
+}
+
+TEST_F(CollectionStatisticsTest, CollectRepeatedPhrasePrefixRegistersTheTailOnce) {
+    auto tablet_schema = create_tablet_schema_with_inverted_index();
+    MatchPredicateCollector collector;
+    CollectInfoMap collect_infos;
+    for (const char* query : {"alpha gamma", "beta gamma", "alpha gamma"}) {
+        auto match_expr =
+                std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+        match_expr->set_opcode(TExprOpcode::MATCH_PHRASE_PREFIX);
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVSlotRef>("content", SlotId(1)));
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVLiteral>(query));
+        auto status =
+                collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+        ASSERT_TRUE(status.ok()) << status.msg();
+    }
+
+    ASSERT_EQ(collect_infos.size(), 1u);
+    const auto& collect_info = collect_infos.begin()->second;
+    EXPECT_EQ(collect_info.unique_terms, std::vector<std::string>({"alpha", "beta"}));
+    ASSERT_EQ(collect_info.scoring_prefixes.size(), 1u);
+    EXPECT_EQ(collect_info.scoring_prefixes[0].prefix, "gamma");
 }
 
 TEST_F(CollectionStatisticsTest, CollectSingleTermPhrasePrefixHasEmptyScoringLeaf) {
@@ -2237,6 +3251,8 @@ TEST_F(CollectionStatisticsTest, CollectSingleTermPhrasePrefixHasEmptyScoringLea
     EXPECT_TRUE(collect_info.unique_terms.empty());
     ASSERT_EQ(collect_info.logical_scoring_leaves.size(), 1u);
     EXPECT_TRUE(collect_info.logical_scoring_leaves[0].clauses.empty());
+    // A prefix alone scores a constant and needs no statistics.
+    EXPECT_TRUE(collect_info.scoring_prefixes.empty());
 }
 
 TEST_F(CollectionStatisticsTest, SearchMatchCollectsRawExecutionTerm) {
@@ -2689,7 +3705,8 @@ TEST_F(CollectionStatisticsTest, NestedSearchScoringIsRejected) {
     EXPECT_TRUE(collect_infos.empty());
 }
 
-TEST_F(CollectionStatisticsTest, OneScoringFieldCannotSelectDifferentPhysicalIndexes) {
+// Two indexes of one column hold different terms and lengths, so each keeps its own statistics.
+TEST_F(CollectionStatisticsTest, OneColumnKeepsTheStatisticsOfEachSelectedIndex) {
     auto tablet_schema = create_tablet_schema_with_two_fulltext_indexes();
     auto build_match = [](const std::string& analyzer_name, InvertedIndexParserType parser_type) {
         auto match_expr =
@@ -2724,7 +3741,15 @@ TEST_F(CollectionStatisticsTest, OneScoringFieldCannotSelectDifferentPhysicalInd
                                     build_match("english", InvertedIndexParserType::PARSER_ENGLISH),
                                     &collect_infos);
 
-    EXPECT_EQ(second.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+    ASSERT_TRUE(second.ok()) << second.msg();
+
+    ASSERT_EQ(collect_infos.size(), 2U);
+    for (const auto& [field, collect_info] : collect_infos) {
+        EXPECT_EQ(collect_info.lucene_field, L"1");
+        ASSERT_NE(collect_info.index_meta, nullptr);
+        EXPECT_EQ(field,
+                  segment_v2::match_statistics_field(L"1", collect_info.index_meta->index_id()));
+    }
 }
 
 // Test-only subclass that exposes the protected helpers of PredicateCollector.
@@ -2770,6 +3795,105 @@ TEST_F(CollectionStatisticsTest, BuildFieldNameWithoutSuffix) {
     EXPECT_EQ(collector.build_field_name(42, ""), "42");
 }
 
+// SEARCH keys its statistics by the field itself, and '@' is legal in a VARIANT key, so the key of
+// a MATCH must not be a string that a field name can spell.
+TEST_F(CollectionStatisticsTest, MatchStatisticsFieldIsNeverAFieldName) {
+    TestablePredicateCollector collector;
+    const auto field = [&](const std::string& suffix) {
+        return segment_v2::inverted_index::StringHelper::to_wstring(
+                collector.build_field_name(9016, suffix));
+    };
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004), field("v.key@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field(""), 2004), field("@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.key"), 2005));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.ke"), 2004));
+}
+
+// A MATCH on v['key'] and a SEARCH on the VARIANT key "key@2004" read different fields through one
+// parent index, so they keep separate statistics instead of colliding on one entry.
+TEST_F(CollectionStatisticsTest, MatchAndSearchOnLookalikeVariantKeysKeepSeparateStatistics) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    constexpr int32_t kVariantUid = 9016;
+
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.key");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    sub_col.set_parent_unique_id(kVariantUid);
+    sub_col.set_path_info(PathInData("v.key"));
+    tablet_schema->append_column(sub_col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2004);
+    index_pb.set_index_name("variant_parent_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kVariantUid);
+    (*index_pb.mutable_properties())["parser"] = "english";
+    (*index_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 46;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kVariantUid, "v.key",
+                                                        {"key"});
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    auto cast_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::CAST_EXPR);
+    cast_expr->_data_type = std::make_shared<DataTypeString>();
+    cast_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("v.key", SlotId(kSlotId)));
+    match_expr->_children.push_back(cast_expr);
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("apple"));
+
+    TSearchClause clause;
+    clause.clause_type = "TERM";
+    clause.field_name = "v.key@2004";
+    clause.value = "pear";
+    clause.__isset.field_name = true;
+    clause.__isset.value = true;
+    TSearchFieldBinding binding;
+    binding.field_name = "v.key@2004";
+    binding.slot_index = 0;
+    binding.is_variant_subcolumn = true;
+    binding.__isset.is_variant_subcolumn = true;
+    binding.parent_field_name = "v";
+    binding.__isset.parent_field_name = true;
+    binding.subcolumn_path = "key@2004";
+    binding.__isset.subcolumn_path = true;
+    binding.index_properties["parser"] = "english";
+    binding.index_properties["support_phrase"] = "true";
+    binding.__isset.index_properties = true;
+
+    VExprContextSPtrs contexts = create_search_contexts(std::move(clause), {std::move(binding)});
+    contexts.insert(contexts.begin(), std::make_shared<VExprContext>(match_expr));
+
+    CollectInfoMap collect_infos;
+    auto status = stats_->extract_collect_info(runtime_state_.get(), contexts, tablet_schema,
+                                               &collect_infos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(collect_infos.size(), 2U);
+    const std::wstring match_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key");
+    const std::wstring search_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key@2004");
+    auto match_it = collect_infos.find(segment_v2::match_statistics_field(match_field, 2004));
+    ASSERT_NE(match_it, collect_infos.end());
+    EXPECT_EQ(match_it->second.lucene_field, match_field);
+    EXPECT_EQ(match_it->second.unique_terms, std::vector<std::string>({"apple"}));
+    auto search_it = collect_infos.find(search_field);
+    ASSERT_NE(search_it, collect_infos.end());
+    EXPECT_EQ(search_it->second.lucene_field, search_field);
+    EXPECT_EQ(search_it->second.unique_terms, std::vector<std::string>({"pear"}));
+}
+
 TEST_F(CollectionStatisticsTest, ScoringAnalyzerContextReportsWrongFamilyComponentAsStatus) {
     IndexPolicyMgr policy_mgr;
     auto* exec_env = ExecEnv::GetInstance();
@@ -2798,6 +3922,57 @@ TEST_F(CollectionStatisticsTest, ScoringAnalyzerContextReportsWrongFamilyCompone
 
     const std::map<std::string, std::string> valid = {{"parser", "english"}};
     EXPECT_TRUE(analyzer_context_from_properties(valid).has_value());
+}
+
+TEST(SearchPredicateCollectorTest, MatchAllDoesNotRequireFieldStatistics) {
+    TSearchClause clause;
+    clause.clause_type = "MATCH_ALL_DOCS";
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    auto status = collector.collect_from_clause(clause, nullptr, nullptr, {}, &infos);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(infos.empty());
+}
+
+TEST(SearchPredicateCollectorTest, LucenePureExclusionAllowsFieldlessMatchAll) {
+    TSearchClause all;
+    all.clause_type = "MATCH_ALL_DOCS";
+    all.__set_occur(TSearchOccur::SHOULD);
+    TSearchClause excluded;
+    excluded.clause_type = "WILDCARD";
+    excluded.__set_field_name("body");
+    excluded.__set_value("hit*");
+    excluded.__set_occur(TSearchOccur::MUST_NOT);
+    TSearchClause root;
+    root.clause_type = "OCCUR_BOOLEAN";
+    root.__set_children({all, excluded});
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    auto status = collector.collect_from_clause(root, nullptr, nullptr, {}, &infos);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(infos.empty());
+}
+
+// With a limit of 1, segment A holding {rose} and segment B holding {red, rose} expand to rose and
+// to red. The tablet scores red alone, whichever segment is counted first: rose's document
+// frequency, which only segment A counted, would otherwise be too small.
+TEST(PrefixExpansionSetTest, KeepsTheSmallestTermsWhateverTheSegmentOrder) {
+    const std::wstring red = L"red";
+    const std::wstring rose = L"rose";
+    for (const bool a_first : {true, false}) {
+        PrefixExpansionSet merged(1);
+        for (const bool is_a : {a_first, !a_first}) {
+            merged.insert(is_a ? rose : red);
+        }
+        EXPECT_EQ(merged.terms(), std::set<std::wstring> {red}) << "a_first=" << a_first;
+    }
+
+    PrefixExpansionSet three(3);
+    for (const std::wstring term : {L"d", L"b", L"e", L"a", L"c", L"b"}) {
+        three.insert(term);
+    }
+    EXPECT_EQ(three.terms(), (std::set<std::wstring> {L"a", L"b", L"c"}));
+    EXPECT_EQ(three.limit(), 3);
 }
 
 } // namespace doris

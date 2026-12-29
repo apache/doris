@@ -143,8 +143,13 @@ public:
             : _compression(compression),
               _max_processed(processed_size(merged_size, compression)),
               _max_unprocessed(unprocessed_size(unmerged_size, compression)) {
-        _processed.reserve(_max_processed);
-        _unprocessed.reserve(_max_unprocessed + 1);
+        // Deliberately do not preallocate. Aggregations keep one digest per group
+        // (percentile_approx, quantile_union), so reserving 2*compression processed and
+        // 8*compression unprocessed centroids up front costs O(groups * compression) memory
+        // before any value is stored: 800KB per group at the default compression 10000, which
+        // is 480GB of virtual address space for 600K singleton groups. The buffers grow on
+        // demand instead; _max_processed and _max_unprocessed still bound them and drive
+        // exactly the same compression thresholds as before.
     }
 
     TDigest(std::vector<Centroid>&& processed, std::vector<Centroid>&& unprocessed,
@@ -202,6 +207,43 @@ public:
     void merge(const TDigest* other) {
         std::vector<const TDigest*> others {other};
         add(others.cbegin(), others.cend());
+    }
+
+    void merge_preserving_extrema(const TDigest* other) {
+        // A low-C source can have min=0 while its first weighted centroid has mean=33.
+        // Bulk merging centroids alone would lose the true endpoint in a high-C target.
+        _min = std::min(_min, other->_min);
+        _max = std::max(_max, other->_max);
+        merge(other);
+    }
+
+    // Recompress a larger partial into a low-compression state without retaining its
+    // entire pending buffer. A bulk merge of 60000 pending centroids into C=128
+    // otherwise leaves that allocation behind even after _process() clears it.
+    void merge_bounded(const TDigest* other) {
+        // Processed centroids carry weights, but their means are not the original
+        // endpoints. Preserve the source's recorded extrema as well as pending values.
+        _min = std::min(_min, other->_min);
+        _max = std::max(_max, other->_max);
+        for (const auto& centroid : other->_processed) {
+            add(centroid.mean(), centroid.weight());
+        }
+        for (const auto& centroid : other->_unprocessed) {
+            _min = std::min(_min, centroid.mean());
+            _max = std::max(_max, centroid.mean());
+            add(centroid.mean(), centroid.weight());
+        }
+        if (have_unprocessed()) {
+            compress();
+        }
+        // This path merges digest partials, not individual raw samples. Rebuild
+        // once per partial so capacities follow the compressed sizes rather than
+        // the high-C source or prior geometric growth.
+        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
+        std::vector<Centroid>(_processed).swap(_processed);
+        std::vector<Centroid>().swap(_unprocessed);
+        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
+        std::vector<Weight>(_cumulative).swap(_cumulative);
     }
 
     const std::vector<Centroid>& processed() const { return _processed; }
@@ -468,6 +510,16 @@ public:
 
     void add(Value x) { add(x, 1); }
 
+    // Low-compression states must retain an actual sample endpoint even when
+    // processing folds that sample into a weighted tail centroid (e.g. 60000
+    // after a processed 0..59999 partial at C=128).
+    void add_preserving_extrema(Value x) {
+        if (add(x, 1)) {
+            _min = std::min(_min, x);
+            _max = std::max(_max, x);
+        }
+    }
+
     void compress() { _process(); }
 
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
@@ -630,12 +682,9 @@ private:
             return;
         }
 
-        size_t total = _unprocessed.size();
-        for (const auto& td : tdigests) {
-            total += td->_unprocessed.size();
-        }
-
-        _unprocessed.reserve(total);
+        // Insert directly instead of reserving the exact merged size: reserve() reallocates
+        // and copies the whole buffer whenever `total` exceeds the current capacity, so
+        // merging many small digests would cost O(n^2) copies. insert() grows geometrically.
         for (const auto& td : tdigests) {
             _unprocessed.insert(_unprocessed.end(), td->_unprocessed.cbegin(),
                                 td->_unprocessed.cend());

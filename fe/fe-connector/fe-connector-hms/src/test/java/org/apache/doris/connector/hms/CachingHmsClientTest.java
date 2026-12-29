@@ -18,11 +18,14 @@
 package org.apache.doris.connector.hms;
 
 import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -31,6 +34,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -78,6 +82,72 @@ public class CachingHmsClientTest {
     }
 
     // ---- getTable ----
+
+    @Test
+    public void hotEntriesRefreshThroughTheCatalogClientAndPartitionsOneAtATime() throws Exception {
+        // An entry read again after the refresh interval is reloaded in the background with the catalog's client:
+        // table, partition names and column stats through get, a partition through the scan's probe while its
+        // misses stay batched. MUTATION: no autoRefresh, or a plain getIfPresent probe -> fewer refreshes -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try {
+            RecordingHmsClient delegate = new RecordingHmsClient();
+            CachingHmsClient cache = cache(delegate, Collections.emptyMap());
+            HmsTableInfo table = cache.getTable("db", "t");
+            cache.listPartitionNames("db", "t", -1);
+            cache.getTableColumnStatistics("db", "t", Arrays.asList("c1"));
+            cache.getPartitionsWithStats("db", "t", Arrays.asList("p=1"));
+            Thread.sleep(2);
+            Assertions.assertSame(table, cache.getTable("db", "t"), "the stale value serves meanwhile");
+            cache.listPartitionNames("db", "t", -1);
+            cache.getTableColumnStatistics("db", "t", Arrays.asList("c1"));
+            HmsPartitionBatchStats hit = cache.getPartitionsWithStats(
+                    "db", "t", Arrays.asList("p=1")).getStats();
+            Assertions.assertEquals(0, hit.getTransportInvocations(), "a hit is not re-read on the query path");
+            Assertions.assertEquals(4, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            Assertions.assertEquals(2, delegate.getTableCalls);
+            Assertions.assertEquals(2, delegate.listPartitionNamesCalls);
+            Assertions.assertEquals(2, delegate.getColumnStatsCalls);
+            Assertions.assertEquals(1, delegate.getPartitionsCalls, "misses stay batched");
+            Assertions.assertEquals(1, delegate.getPartitionCalls, "a hit partition is refreshed alone");
+            Assertions.assertNotSame(table, cache.getTable("db", "t"));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    public void scanAllHitProbeRefreshesDuePartitions() throws Exception {
+        // A Hive scan probes each batch with getCachedPartitionsWithStats first and uses it when every partition is
+        // cached, so a hot table's partitions are refreshed through this probe, not through getPartitionsWithStats.
+        // MUTATION: a plain getIfPresent in the probe -> no job queued, the old location stays -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try {
+            RecordingHmsClient delegate = new RecordingHmsClient();
+            CachingHmsClient cache = cache(delegate, Collections.emptyMap());
+            cache.getPartitionsWithStats("db", "t", Arrays.asList("p=1"));
+            Thread.sleep(2);
+            HmsPartitionBatchResult hit = cache.getCachedPartitionsWithStats("db", "t", Arrays.asList("p=1"))
+                    .orElseThrow(AssertionError::new);
+            Assertions.assertEquals("loc/p=1", hit.getPartitions().get(0).getLocation(),
+                    "the cached partition serves meanwhile");
+            Assertions.assertEquals(1, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            Assertions.assertEquals(1, delegate.getPartitionCalls);
+            Assertions.assertEquals("refreshed/1", cache.getCachedPartitionsWithStats("db", "t", Arrays.asList("p=1"))
+                    .orElseThrow(AssertionError::new).getPartitions().get(0).getLocation());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
 
     @Test
     public void getTableCachesByDbAndTable() {
@@ -341,6 +411,72 @@ public class CachingHmsClientTest {
     }
 
     // ---- getPartitions ----
+
+    @Test
+    public void cachedPartitionProbeDoesNotWaitForAnInFlightLoad() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        RecordingHmsClient delegate = new RecordingHmsClient() {
+            @Override
+            public List<HmsPartitionInfo> getPartitions(String db, String table, List<String> names) {
+                entered.countDown();
+                awaitLatch(release);
+                return super.getPartitions(db, table, names);
+            }
+        };
+        CachingHmsClient cache = cache(delegate, Collections.emptyMap());
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            List<String> names = Collections.singletonList("p=1");
+            Future<List<HmsPartitionInfo>> loading = workers.submit(() -> cache.getPartitions("db", "t", names));
+            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Future<Boolean> probe = workers.submit(() -> cache.getCachedPartitionsWithStats("db", "t", names)
+                    .isPresent());
+            Assertions.assertFalse(probe.get(5, TimeUnit.SECONDS));
+            Assertions.assertFalse(loading.isDone());
+            release.countDown();
+            HmsPartitionInfo loaded = loading.get(5, TimeUnit.SECONDS).get(0);
+            Assertions.assertSame(loaded, cache.getCachedPartitionsWithStats("db", "t", names)
+                    .orElseThrow().getPartitions().get(0));
+            Assertions.assertEquals(1, delegate.getPartitionsCalls);
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            cache.close();
+        }
+    }
+
+    @Test
+    public void cachedPartitionProbeNeverLoadsAndRespectsInvalidation() {
+        RecordingHmsClient delegate = new RecordingHmsClient();
+        CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+        CachingHmsClient cache = new CachingHmsClient(owner, delegate, Collections.emptyMap());
+        Assertions.assertFalse(cache.getCachedPartitionsWithStats("db", "t", Arrays.asList("p=1", "p=2"))
+                .isPresent());
+        Assertions.assertEquals(0, delegate.getPartitionsCalls);
+        List<HmsPartitionInfo> loaded = cache.getPartitions("db", "t", Arrays.asList("p=1", "p=2"));
+        HmsPartitionBatchResult hit = cache.getCachedPartitionsWithStats("db", "t", Arrays.asList("p=2", "p=1"))
+                .orElseThrow(AssertionError::new);
+        Assertions.assertSame(loaded.get(1), hit.getPartitions().get(0));
+        Assertions.assertSame(loaded.get(0), hit.getPartitions().get(1));
+        Assertions.assertEquals(2, hit.getStats().getRequestedItems());
+        Assertions.assertEquals(0, hit.getStats().getTransportInvocations());
+        Assertions.assertFalse(cache.getCachedPartitionsWithStats("db", "t", Arrays.asList("p=1", "p=3"))
+                .isPresent());
+        Assertions.assertEquals(1, delegate.getPartitionsCalls);
+        owner.invalidateTable("db", "t");
+        Assertions.assertFalse(cache.getCachedPartitionsWithStats("db", "t", Collections.singletonList("p=1"))
+                .isPresent());
+        Assertions.assertEquals(1, delegate.getPartitionsCalls);
+    }
+
+    @Test
+    public void nonCachingClientProbeDoesNotFetchPartitions() {
+        RecordingHmsClient raw = new RecordingHmsClient();
+        Assertions.assertFalse(raw.getCachedPartitionsWithStats("db", "t", Collections.singletonList("p=1"))
+                .isPresent());
+        Assertions.assertEquals(0, raw.getPartitionsCalls);
+    }
 
     @Test
     public void getPartitionsSharesPerPartitionEntriesAcrossRequests() {
@@ -1458,6 +1594,7 @@ public class CachingHmsClientTest {
         HmsClientException tableExistsError;
         int listPartitionNamesCalls;
         int getPartitionsCalls;
+        int getPartitionCalls;
         int getColumnStatsCalls;
         int listDatabasesCalls;
         int dropTableCalls;
@@ -1602,7 +1739,8 @@ public class CachingHmsClientTest {
 
         @Override
         public HmsPartitionInfo getPartition(String dbName, String tableName, List<String> values) {
-            return null;
+            getPartitionCalls++;
+            return new HmsPartitionInfo(values, "refreshed/" + String.join("/", values), null, null, null, null);
         }
     }
 }

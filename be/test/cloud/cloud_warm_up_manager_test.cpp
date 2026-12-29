@@ -33,6 +33,7 @@
 #include "cpp/sync_point.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_meta.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -56,7 +57,6 @@ bool wait_until(const std::function<bool()>& pred, std::chrono::milliseconds tim
 class CloudWarmUpManagerTest : public testing::Test {
 public:
     void SetUp() override {
-        _origin_thread_pool_size = config::warm_up_manager_thread_pool_size;
         SyncPoint::get_instance()->clear_all_call_backs();
         SyncPoint::get_instance()->enable_processing();
     }
@@ -64,7 +64,6 @@ public:
     void TearDown() override {
         SyncPoint::get_instance()->disable_processing();
         SyncPoint::get_instance()->clear_all_call_backs();
-        config::warm_up_manager_thread_pool_size = _origin_thread_pool_size;
     }
 
     std::unique_ptr<RowsetMeta> create_rowset_meta(int64_t tablet_id) {
@@ -80,11 +79,13 @@ public:
 
 protected:
     CloudStorageEngine _engine {EngineOptions {}};
-    int32_t _origin_thread_pool_size = 0;
 };
 
-TEST_F(CloudWarmUpManagerTest, NonPositiveTimeoutQueuesBackgroundCopyAndReturns) {
+DORIS_TEST_CONFIG(CloudWarmUpManagerTest, NonPositiveTimeoutQueuesBackgroundCopyAndReturns) {
     config::warm_up_manager_thread_pool_size = 1;
+}
+
+TEST_F(CloudWarmUpManagerTest, NonPositiveTimeoutQueuesBackgroundCopyAndReturns) {
     CloudWarmUpManager manager(_engine);
 
     std::mutex blocker_mtx;

@@ -51,6 +51,10 @@ final class IcebergAuthenticatedTableOperations implements TableOperations {
         this.io = Objects.requireNonNull(io, "io");
     }
 
+    TableOperations delegate() {
+        return delegate;
+    }
+
     @Override
     public TableMetadata current() {
         return delegate.current();

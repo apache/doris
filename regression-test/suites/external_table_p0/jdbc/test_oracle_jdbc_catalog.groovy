@@ -18,11 +18,9 @@
 suite("test_oracle_jdbc_catalog", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest");
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/ojdbc8.jar"
-    String driver6_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/ojdbc6.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/ojdbc8.jar"
+        String driver6_url = "${getS3Url('https')}/regression/jdbc_driver/ojdbc6.jar"
         String catalog_name = "oracle_catalog";
         String internal_db_name = "regression_test_jdbc_catalog_p0";
         String ex_db_name = "DORIS_TEST";
@@ -212,7 +210,7 @@ suite("test_oracle_jdbc_catalog", "p0,external") {
         // test nvl
         explain {
             sql("SELECT * FROM STUDENT WHERE nvl(score, 0) < score;")
-            contains """SELECT "ID", "NAME", "AGE", "SCORE" FROM "DORIS_TEST"."STUDENT" WHERE (nvl("SCORE", 0.0) < "SCORE")"""
+            contains """SELECT "ID", "NAME", "AGE", "SCORE" FROM "DORIS_TEST"."STUDENT" WHERE ((nvl("SCORE", 0.0)) < "SCORE")"""
         }
 
         order_qt_raw  """ select * from TEST_RAW order by ID; """
@@ -427,20 +425,20 @@ suite("test_oracle_jdbc_catalog", "p0,external") {
         sql "use oracle_function_rules.DORIS_TEST"
         explain {
             sql """select id from STUDENT where abs(id) > 0 and nvl(id, 3) = id;"""
-            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE (abs("ID") > 0) AND (nvl("ID", 3) = "ID")"""
+            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE ((abs("ID")) > 0) AND ((nvl("ID", 3)) = "ID")"""
             contains """PREDICATES: ((abs(ID[#0]) > 0) AND (ifnull(ID[#0], 3) = ID[#0]))"""
         }
         sql """alter catalog oracle_function_rules set properties("function_rules" = '');"""
         explain {
             sql """select id from STUDENT where abs(id) > 0 and ifnull(id, 3) = id;"""
-            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE (nvl("ID", 3) = "ID")"""
+            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE ((nvl("ID", 3)) = "ID")"""
             contains """PREDICATES: ((abs(ID[#0]) > 0) AND (ifnull(ID[#0], 3) = ID[#0]))"""
         }
 
         sql """alter catalog oracle_function_rules set properties("function_rules" = '{"pushdown" : {"supported": ["abs"], "unsupported" : []}}')"""
         explain {
             sql """select id from STUDENT where abs(id) > 0 and ifnull(id, 3) = id;"""
-            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE (abs("ID") > 0) AND (nvl("ID", 3) = "ID")"""
+            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE ((abs("ID")) > 0) AND ((nvl("ID", 3)) = "ID")"""
             contains """PREDICATES: ((abs(ID[#0]) > 0) AND (ifnull(ID[#0], 3) = ID[#0]))"""
         }
 
@@ -448,7 +446,7 @@ suite("test_oracle_jdbc_catalog", "p0,external") {
         sql """alter catalog oracle_function_rules set properties("function_rules" = '{"pushdown" : {"supported": ["abs"]}, "rewrite" : {"abs" : "abs2"}}');"""
         explain {
             sql """select id from STUDENT where abs(id) > 0 and ifnull(id, 3) = id;"""
-            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE (abs2("ID") > 0) AND (nvl("ID", 3) = "ID")"""
+            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE ((abs2("ID")) > 0) AND ((nvl("ID", 3)) = "ID")"""
             contains """PREDICATES: ((abs(ID[#0]) > 0) AND (ifnull(ID[#0], 3) = ID[#0]))"""
         }
 
@@ -456,7 +454,7 @@ suite("test_oracle_jdbc_catalog", "p0,external") {
         sql """alter catalog oracle_function_rules set properties("function_rules" = '');"""
         explain {
             sql """select id from STUDENT where abs(id) > 0 and ifnull(id, 3) = id;"""
-            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE (nvl("ID", 3) = "ID")"""
+            contains """QUERY: SELECT "ID" FROM "DORIS_TEST"."STUDENT" WHERE ((nvl("ID", 3)) = "ID")"""
             contains """PREDICATES: ((abs(ID[#0]) > 0) AND (ifnull(ID[#0], 3) = ID[#0]))"""
         }
 

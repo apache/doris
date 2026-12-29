@@ -25,6 +25,7 @@
 #include "core/block/column_numbers.h"
 #include "core/column/column_const.h"
 #include "core/column/column_execute_util.h"
+#include "core/column/column_executor.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -49,35 +50,26 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 2; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeString>();
+        auto type = std::make_shared<DataTypeString>();
+        return arguments[0]->is_nullable() || arguments[1]->is_nullable() ? make_nullable(type)
+                                                                          : type;
     }
 
-    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                        uint32_t result, size_t input_rows_count) const override {
-        auto col_url =
-                block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
-        auto col_parameter =
-                block.get_by_position(arguments[1]).column->convert_to_full_column_if_const();
-        auto url_col = assert_cast<const ColumnString*>(col_url.get());
-        auto parameter_col = assert_cast<const ColumnString*>(col_parameter.get());
-
-        ColumnString::MutablePtr col_res = ColumnString::create();
-
-        for (int i = 0; i < input_rows_count; ++i) {
-            auto source = url_col->get_data_at(i);
-            auto param = parameter_col->get_data_at(i);
-            auto res = extract_url(source, param);
-
-            col_res->insert_data(res.data, res.size);
-        }
-
-        block.replace_by_position(result, std::move(col_res));
-        return Status::OK();
+    Status execute_impl(FunctionContext*, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t rows) const override {
+        const auto url =
+                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column);
+        const auto parameter =
+                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column);
+        return ColumnExecutor::execute_binary<TYPE_STRING>(block, result, rows, url, parameter,
+                                                           extract_url);
     }
 
 private:
-    StringRef extract_url(StringRef url, StringRef parameter) const {
+    static StringRef extract_url(StringRef url, StringRef parameter) {
         if (url.size == 0 || parameter.size == 0) {
             return StringRef("", 0);
         }
@@ -115,6 +107,13 @@ public:
                 ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column);
         const auto part_col =
                 ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column);
+        const bool part_is_const = part_col.is_const;
+        UrlParser::UrlPart const_url_part = UrlParser::INVALID;
+        if (part_is_const && input_rows_count > 0 && !part_col.is_null_at(0)) {
+            const_url_part = UrlParser::get_url_part(part_col.value_at(0));
+        }
+        // Validate after the row's null checks: NULL inputs must still produce NULL
+        // even when a constant URL part is invalid.
         if (has_key) {
             const auto key_col =
                     ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[2]).column);
@@ -123,9 +122,10 @@ public:
                     StringOP::push_null_string(i, res_chars, res_offsets, null_map_data);
                     continue;
                 }
-                const auto part = part_col.value_at(i);
-                const auto url_part = UrlParser::get_url_part(part);
+                const auto url_part = part_is_const ? const_url_part
+                                                    : UrlParser::get_url_part(part_col.value_at(i));
                 if (url_part == UrlParser::INVALID) {
+                    const auto part = part_col.value_at(i);
                     return Status::RuntimeError("Invalid URL part: {}\n{}",
                                                 std::string(part.data, part.size),
                                                 "(Valid URL parts are 'PROTOCOL', 'HOST', "
@@ -147,9 +147,10 @@ public:
                     StringOP::push_null_string(i, res_chars, res_offsets, null_map_data);
                     continue;
                 }
-                const auto part = part_col.value_at(i);
-                const auto url_part = UrlParser::get_url_part(part);
+                const auto url_part = part_is_const ? const_url_part
+                                                    : UrlParser::get_url_part(part_col.value_at(i));
                 if (url_part == UrlParser::INVALID) {
+                    const auto part = part_col.value_at(i);
                     return Status::RuntimeError("Invalid URL part: {}\n{}",
                                                 std::string(part.data, part.size),
                                                 "(Valid URL parts are 'PROTOCOL', 'HOST', "

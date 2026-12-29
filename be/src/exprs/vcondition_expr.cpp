@@ -39,9 +39,7 @@ Status VConditionExpr::prepare(RuntimeState* state, const RowDescriptor& desc,
 Status VConditionExpr::open(RuntimeState* state, VExprContext* context,
                             FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void VConditionExpr::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
@@ -513,7 +511,15 @@ Status VectorizedIfNullExpr::execute_column_impl(VExprContext* context, const Bl
         return Status::OK();
     }
 
-    if (first_column->only_null()) {
+    const auto& nullable_first_column = assert_cast<const ColumnNullable&>(*first_column);
+    const auto null_map_state = nullable_first_column.get_null_map_state();
+    if (!null_map_state.has_null) {
+        result_column = _data_type->is_nullable() ? first_column
+                                                  : nullable_first_column.get_nested_column_ptr();
+        return Status::OK();
+    }
+
+    if (null_map_state.only_null) {
         RETURN_IF_ERROR(
                 _children[1]->execute_column(context, block, selector, count, result_column));
         return Status::OK();
@@ -521,8 +527,6 @@ Status VectorizedIfNullExpr::execute_column_impl(VExprContext* context, const Bl
 
     ColumnPtr second_column;
     RETURN_IF_ERROR(_children[1]->execute_column(context, block, selector, count, second_column));
-
-    const auto& nullable_first_column = assert_cast<const ColumnNullable&>(*first_column);
 
     ColumnPtr cond_column = nullable_first_column.get_null_map_column_ptr();
 
@@ -683,6 +687,7 @@ Status VectorizedCoalesceExpr::execute_column_impl(VExprContext* context, const 
     bool cannot_random_write = result_column->is_column_string() ||
                                result_type->get_primitive_type() == PrimitiveType::TYPE_MAP ||
                                result_type->get_primitive_type() == PrimitiveType::TYPE_STRUCT ||
+                               result_type->get_primitive_type() == PrimitiveType::TYPE_FILE ||
                                result_type->get_primitive_type() == PrimitiveType::TYPE_ARRAY ||
                                result_type->get_primitive_type() == PrimitiveType::TYPE_VARIANT ||
                                result_type->get_primitive_type() == PrimitiveType::TYPE_JSONB;

@@ -42,6 +42,8 @@
 #include "util/debug_util.h"
 #include "util/mem_info.h"
 #include "util/network_util.h"
+#include "util/private_rpc_tls.h"
+#include "util/string_util.h"
 #include "util/thrift_server.h"
 #include "util/time.h"
 
@@ -56,7 +58,8 @@ namespace doris {
 namespace {
 // Store the sampled value independently: bvar's sampler also runs before cluster
 // initialization and after cluster teardown.
-bvar::Status<int64_t> row_binlog_ttl_reference("row_binlog_ttl_reference_tso", 0);
+// ATTN(changelog-rename): formerly "row_binlog_ttl_reference_tso"
+bvar::Status<int64_t> changelog_ttl_reference("changelog_ttl_reference_tso", 0);
 } // namespace
 
 HeartbeatServer::HeartbeatServer(ClusterInfo* cluster_info)
@@ -94,7 +97,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_arrow_flight_sql_port(config::arrow_flight_sql_port);
         heartbeat_result.backend_info.__set_version(get_short_version());
         heartbeat_result.backend_info.__set_be_start_time(_be_epoch);
-        heartbeat_result.backend_info.__set_be_node_role(config::be_node_role);
+        heartbeat_result.backend_info.__set_be_node_role(to_lower(config::be_node_role));
         // If be is gracefully stop, then k_doris_exist is set to true
         heartbeat_result.backend_info.__set_is_shutdown(doris::k_doris_exit);
         heartbeat_result.backend_info.__set_fragment_executing_count(
@@ -104,6 +107,12 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_be_mem(MemInfo::physical_mem());
         // Reader enum support cannot be inferred from a release version during rolling upgrades.
         heartbeat_result.backend_info.__set_supports_paimon_rust_reader(true);
+        heartbeat_result.backend_info.__set_supports_lance_approx_mode(true);
+        const bool encryption = rpc_tls::supports_native_file_encryption();
+        heartbeat_result.backend_info.__set_supports_native_file_encryption(encryption);
+        // The legacy boolean cannot prove the expanded reader contract to a newer FE.
+        heartbeat_result.backend_info.__set_native_file_encryption_version(encryption ? 2 : 0);
+        heartbeat_result.backend_info.__set_supports_native_avro_reader(true);
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {
@@ -118,6 +127,12 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
+
+    // Check a supplied cluster token before advancing the accepted Master epoch.
+    if (master_info.__isset.token && !_cluster_info->token.empty() &&
+        _cluster_info->token != master_info.token) {
+        return Status::InternalError("invalid token");
+    }
 
     // Check cluster id
     if (_cluster_info->cluster_id == -1) {
@@ -139,6 +154,10 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                     PrintFrontendInfos(ExecEnv::GetInstance()->get_frontends()),
                     master_info.cluster_id, PrintFrontendInfos(master_info.frontend_infos));
         }
+    }
+
+    if (master_info.__isset.token && _cluster_info->token.empty()) {
+        _cluster_info->token = master_info.token;
     }
 
     if (master_info.__isset.backend_ip) {
@@ -208,11 +227,15 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                       << ". port: " << _cluster_info->master_fe_addr.port
                       << ". epoch: " << _fe_epoch;
         } else {
-            return Status::InternalError(
-                    "epoch is not greater than local. ignore heartbeat. host: {}, port: {}, local "
-                    "epoch: {}, received epoch: {}",
+            auto status = Status::InternalError(
+                    "epoch is not greater than local. ignore heartbeat. current master host: {}, "
+                    "port: {}, sender master host: {}, port: {}, local epoch: {}, received epoch: "
+                    "{}",
                     _cluster_info->master_fe_addr.hostname, _cluster_info->master_fe_addr.port,
+                    master_info.network_address.hostname, master_info.network_address.port,
                     _fe_epoch, master_info.epoch);
+            LOG(WARNING) << status.msg();
+            return status;
         }
     } else {
         // when Master FE restarted, host and port remains the same, but epoch will be increased.
@@ -223,14 +246,16 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
-    if (master_info.__isset.token) {
-        if (_cluster_info->token == "") {
-            _cluster_info->token = master_info.token;
-            LOG(INFO) << "get token. token: " << _cluster_info->token;
-        } else if (_cluster_info->token != master_info.token) {
-            return Status::InternalError("invalid token. local: {}, master: {}",
-                                         _cluster_info->token, master_info.token);
-        }
+    // A delayed heartbeat from the same address must not overwrite the current Master's state.
+    // For example, after accepting epoch 10, reject epoch 9 even if the address is unchanged.
+    if (master_info.epoch < _fe_epoch) {
+        auto status = Status::InvalidArgument(
+                "Stale Master heartbeat epoch. sender master host: {}, port: {}, local epoch: {}, "
+                "received epoch: {}",
+                master_info.network_address.hostname, master_info.network_address.port, _fe_epoch,
+                master_info.epoch);
+        LOG(WARNING) << status.msg();
+        return status;
     }
 
     if (master_info.__isset.http_port) {
@@ -326,23 +351,12 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                 master_info.tablet_report_inactive_duration_ms;
     }
 
-    if (master_info.__isset.auth_token) {
-        if (_cluster_info->curr_auth_token == "") {
-            _cluster_info->curr_auth_token = master_info.auth_token;
-            LOG(INFO) << "set new auth token: " << master_info.auth_token;
-        } else if (_cluster_info->curr_auth_token != master_info.auth_token) {
-            LOG(INFO) << "last auth token: " << _cluster_info->last_auth_token
-                      << "set new auth token: " << master_info.auth_token;
-            _cluster_info->last_auth_token = _cluster_info->curr_auth_token;
-            _cluster_info->curr_auth_token = master_info.auth_token;
-        }
-    }
+    _cluster_info->update_auth_tokens(master_info);
 
     // A delayed epoch from the same master address must not authorize cleanup.
-    if (master_info.epoch == _fe_epoch && master_info.__isset.row_binlog_ttl_reference_tso) {
-        _cluster_info->advance_row_binlog_ttl_reference_tso(
-                master_info.row_binlog_ttl_reference_tso);
-        row_binlog_ttl_reference.set_value(_cluster_info->row_binlog_ttl_reference_tso());
+    if (master_info.epoch == _fe_epoch && master_info.__isset.changelog_ttl_reference_tso) {
+        _cluster_info->advance_changelog_ttl_reference_tso(master_info.changelog_ttl_reference_tso);
+        changelog_ttl_reference.set_value(_cluster_info->changelog_ttl_reference_tso());
     }
 
     if (need_report) {

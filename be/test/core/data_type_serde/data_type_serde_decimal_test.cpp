@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type_serde/data_type_decimal_serde.h"
 #include "core/types.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/slice.h"
 #include "util/string_util.h"
@@ -167,10 +168,12 @@ class RowStoreCompactJsonbConfigGuard {
 public:
     explicit RowStoreCompactJsonbConfigGuard(bool enabled)
             : _old_value(config::enable_row_store_compact_jsonb) {
-        config::enable_row_store_compact_jsonb = enabled;
+        test::set_config(config::enable_row_store_compact_jsonb, enabled);
     }
 
-    ~RowStoreCompactJsonbConfigGuard() { config::enable_row_store_compact_jsonb = _old_value; }
+    ~RowStoreCompactJsonbConfigGuard() {
+        test::set_config(config::enable_row_store_compact_jsonb, _old_value);
+    }
 
 private:
     bool _old_value;

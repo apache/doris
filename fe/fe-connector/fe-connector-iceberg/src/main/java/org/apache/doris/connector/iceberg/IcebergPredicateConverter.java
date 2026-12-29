@@ -106,6 +106,7 @@ public class IcebergPredicateConverter {
     // banner on buildLeafComparison.
     private static final List<Object> SIGNED_ZEROS = Collections.unmodifiableList(Arrays.asList(-0.0d, 0.0d));
 
+    private final Table table;
     private final Schema schema;
     private final Set<Integer> unsafeNanosFields = new LinkedHashSet<>();
     private final ZoneId sessionZone;
@@ -130,10 +131,11 @@ public class IcebergPredicateConverter {
     }
 
     public IcebergPredicateConverter(Schema schema, ZoneId sessionZone, Mode mode) {
-        this(schema, sessionZone, mode, false);
+        this(null, schema, sessionZone, mode, false);
     }
 
-    private IcebergPredicateConverter(Schema schema, ZoneId sessionZone, Mode mode, boolean requireExact) {
+    private IcebergPredicateConverter(Table table, Schema schema, ZoneId sessionZone, Mode mode, boolean requireExact) {
+        this.table = table;
         this.requireExact = requireExact;
         this.schema = schema;
         this.sessionZone = sessionZone == null ? ZoneOffset.UTC : sessionZone;
@@ -141,7 +143,7 @@ public class IcebergPredicateConverter {
     }
 
     public static IcebergPredicateConverter forTable(Table table, Schema schema, ZoneId zone, Mode mode) {
-        IcebergPredicateConverter converter = new IcebergPredicateConverter(schema, zone, mode);
+        IcebergPredicateConverter converter = new IcebergPredicateConverter(table, schema, zone, mode, false);
         converter.unsafeNanosFields.addAll(unsafeNanosFields(table, schema));
         return converter;
     }
@@ -278,7 +280,8 @@ public class IcebergPredicateConverter {
 
     private Expression buildNot(ConnectorNot not) {
         // Negating a widened operand narrows the result and can permanently prune matching files.
-        IcebergPredicateConverter exact = new IcebergPredicateConverter(schema, sessionZone, mode, true);
+        IcebergPredicateConverter exact = new IcebergPredicateConverter(
+                table, schema, sessionZone, mode, true);
         exact.unsafeNanosFields.addAll(unsafeNanosFields);
         Expression child = exact.convertSingle(not.getOperand());
         return child == null ? null : Expressions.not(child);
@@ -317,7 +320,6 @@ public class IcebergPredicateConverter {
         if (field == null) {
             return null;
         }
-        String colName = field.name();
         List<Object> values = new ArrayList<>();
         for (ConnectorExpression item : in.getInList()) {
             if (!(item instanceof ConnectorLiteral)) {
@@ -330,7 +332,7 @@ public class IcebergPredicateConverter {
             }
             values.add(value);
         }
-        return buildLeafIn(field.type(), colName, values, in.isNegated());
+        return buildLeafIn(field, values, in.isNegated());
     }
 
     // ════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -427,7 +429,18 @@ public class IcebergPredicateConverter {
      * arm (iceberg rejects a NaN literal), and NOT IN additionally keeps NaN-bearing files, because Doris
      * reads `NaN != v` as true.
      */
-    private static Expression buildLeafIn(Type type, String colName, List<Object> values, boolean negated) {
+    private Expression buildLeafIn(Types.NestedField field, List<Object> values, boolean negated) {
+        Type type = field.type();
+        String colName = field.name();
+        // Iceberg 1.12 identity projection rebuilds sets from raw Longs and binds them as micros.
+        // Equality preserves nanos. Scans see a fixed spec history, but a write can reuse its
+        // filter after a refresh introduces an identity spec, even if it is no longer current.
+        if (type.typeId() == TypeID.TIMESTAMP_NANO && !values.isEmpty()
+                && (mode != Mode.SCAN || table == null || table.specs().values().stream()
+                        .anyMatch(spec -> spec.identitySourceIds().contains(field.fieldId())))) {
+            Expression matches = nanosIn(colName, values, 0, values.size());
+            return negated ? Expressions.not(matches) : matches;
+        }
         if (!isFloating(type)) {
             return negated ? Expressions.notIn(colName, values) : Expressions.in(colName, values);
         }
@@ -461,6 +474,15 @@ public class IcebergPredicateConverter {
         Expression included = literals.isEmpty()
                 ? Expressions.alwaysFalse() : andNotNaN(colName, Expressions.in(colName, literals));
         return hasNaN ? orIsNaN(colName, included) : included;
+    }
+
+    // Keep the depth logarithmic for recursive binding, projection and evaluation of large IN lists.
+    private static Expression nanosIn(String name, List<Object> values, int start, int end) {
+        if (end - start == 1) {
+            return Expressions.equal(name, values.get(start));
+        }
+        int middle = (start + end) >>> 1;
+        return Expressions.or(nanosIn(name, values, start, middle), nanosIn(name, values, middle, end));
     }
 
     // The plain 1:1 mapping, i.e. what every mode emitted for every column before the FLOAT/DOUBLE leaves.
@@ -523,6 +545,11 @@ public class IcebergPredicateConverter {
             return null;
         }
         Types.NestedField field = schema.caseInsensitiveFindField(colName);
+        if (field != null && field.type().typeId() == TypeID.UNKNOWN) {
+            // UNKNOWN ignores any physical value, including its null-count/bounds statistics.
+            // For example, an old same-ID STRING field must not prune `unknown_col <=> NULL`.
+            return null;
+        }
         // Iceberg 1.11 widens retained four-byte DATE bounds to unscaled longs. Pruning those
         // epoch-day bounds with nanosecond predicates can discard matching files in every planner.
         return field != null && unsafeNanosFields.contains(field.fieldId()) ? null : field;
@@ -961,7 +988,7 @@ public class IcebergPredicateConverter {
         if (isUuid(type) && !values.isEmpty()) {
             return null;
         }
-        Expression valuesExpr = values.isEmpty() ? null : buildLeafIn(type, field.name(), values, false);
+        Expression valuesExpr = values.isEmpty() ? null : buildLeafIn(field, values, false);
         Expression nullExpr = hasNull ? Expressions.isNull(field.name()) : null;
         return combineOr(nullExpr, valuesExpr);
     }

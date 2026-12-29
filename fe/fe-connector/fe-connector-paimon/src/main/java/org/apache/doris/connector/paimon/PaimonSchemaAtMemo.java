@@ -24,6 +24,7 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
 import org.apache.doris.connector.cache.ScopePath;
 
+import java.util.Collections;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -70,7 +71,9 @@ final class PaimonSchemaAtMemo {
                 .<MemoKey, PaimonCatalogOps.PaimonSchemaSnapshot>builder(
                         "paimon-schema-at", spec,
                         key -> ScopePath.table(key.databaseName, key.tableName))
-                .sizeEstimator(MetaCacheSizeEstimators.reflective())
+                // A wide schema's fields would exhaust the visit budget of a whole-value walk.
+                .sizeEstimator(MetaCacheSizeEstimators.reflectivePerElement(
+                        snapshot -> Collections.singletonList(snapshot.fields())))
                 .build());
     }
 
@@ -86,6 +89,11 @@ final class PaimonSchemaAtMemo {
     PaimonCatalogOps.PaimonSchemaSnapshot getOrLoad(PaimonTableHandle handle, long schemaId,
             Supplier<PaimonCatalogOps.PaimonSchemaSnapshot> loader) {
         MemoKey key = new MemoKey(handle, schemaId);
+        // A bound handle without physical coordinates cannot safely share history with a
+        // different table generation. Never populate the unpinned namespace from it.
+        if (PaimonScanParams.preservesBoundSchema(handle.getScanOptions()) && key.generation == null) {
+            return loader.get();
+        }
         return cache.get(key, ignored -> loader.get());
     }
 
@@ -122,7 +130,7 @@ final class PaimonSchemaAtMemo {
     }
 
     /**
-     * Cache key = the handle's identity (db, table, sysTableName, branchName) plus the pinned schemaId.
+     * The key combines the handle identity, schema ID and any bound generation.
      *
      * <p>The four identity fields MIRROR {@link PaimonTableHandle#equals}/{@link PaimonTableHandle#hashCode}
      * (PaimonTableHandle:233-240). They are stored as extracted values rather than a retained
@@ -136,6 +144,7 @@ final class PaimonSchemaAtMemo {
         private final String sysTableName;
         private final String branchName;
         private final long schemaId;
+        private final String generation;
 
         MemoKey(PaimonTableHandle handle, long schemaId) {
             this.databaseName = handle.getDatabaseName();
@@ -143,6 +152,8 @@ final class PaimonSchemaAtMemo {
             this.sysTableName = handle.getSysTableName();
             this.branchName = handle.getBranchName();
             this.schemaId = schemaId;
+            this.generation = PaimonScanParams.preservesBoundSchema(handle.getScanOptions())
+                    ? PaimonSchemaPin.historyGeneration(handle.getScanOptions()) : null;
         }
 
         @Override
@@ -155,6 +166,7 @@ final class PaimonSchemaAtMemo {
             }
             MemoKey that = (MemoKey) o;
             return schemaId == that.schemaId
+                    && Objects.equals(generation, that.generation)
                     && databaseName.equals(that.databaseName)
                     && tableName.equals(that.tableName)
                     && Objects.equals(sysTableName, that.sysTableName)
@@ -163,7 +175,7 @@ final class PaimonSchemaAtMemo {
 
         @Override
         public int hashCode() {
-            return Objects.hash(databaseName, tableName, sysTableName, branchName, schemaId);
+            return Objects.hash(databaseName, tableName, sysTableName, branchName, schemaId, generation);
         }
     }
 }

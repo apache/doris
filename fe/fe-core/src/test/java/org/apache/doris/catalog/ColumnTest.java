@@ -23,13 +23,18 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Function.NullableMode;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.proto.OlapFile;
+import org.apache.doris.proto.Types;
 import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -40,6 +45,8 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 public class ColumnTest {
 
@@ -93,6 +100,47 @@ public class ColumnTest {
         Assertions.assertFalse(datetimeProtobufColumn.hasDefaultValueExpr());
     }
 
+
+    @Test
+    public void testNestedAggStateResult() throws Exception {
+        AggStateType sum = new AggStateType("sum", true, List.of(Type.INT), List.of(false), Type.BIGINT);
+        AggStateType outer = new AggStateType("any_value", true, List.of(sum), List.of(false), sum);
+        AggStateType avg = new AggStateType("avg", true, List.of(Type.INT), List.of(false), Type.DOUBLE);
+        StructType fields = new StructType(new StructField("s", sum), new StructField("a", avg));
+        Assertions.assertEquals(fields, Type.fromThrift(fields.toThrift()));
+        Assertions.assertEquals(sum.toThrift(), outer.toThrift().getTypes().get(0).getAggState().getResultType());
+
+        Column column = new Column("s", outer, false, AggregateType.GENERIC, false, null, "");
+        Types.PAggStateSignature result = ColumnToProtobuf.toPb(column, null, null)
+                .getAggStateResultType().getTypes(0).getAggState();
+        Assertions.assertEquals("sum", result.getFunctionName());
+        Assertions.assertEquals(TPrimitiveType.INT.getValue(),
+                result.getSubTypes(0).getTypes(0).getScalarType().getType());
+        Assertions.assertFalse(result.getSubTypeNullables(0));
+        Assertions.assertEquals(TPrimitiveType.BIGINT.getValue(),
+                result.getResultType().getTypes(0).getScalarType().getType());
+    }
+
+    @Test
+    public void testAggStateVariantResultMetadataRoundTrip() throws Exception {
+        VariantType variant = new VariantType(
+                new ArrayList<>(), 8, false, 10000, 0, true, 0L, 64, false, TVariantSerializeType.V2);
+        AggStateType state = new AggStateType("collect_list", false, List.of(variant), List.of(true),
+                new ArrayType(variant, true));
+        Column column = new Column("s", state, false, AggregateType.GENERIC, false, null, "");
+
+        OlapFile.ColumnPB metadata = ColumnToProtobuf.toPb(column, null, null);
+        Types.PTypeDesc result = OlapFile.ColumnPB.parseFrom(metadata.toByteArray()).getAggStateResultType();
+        Assertions.assertEquals(2, result.getTypesCount());
+        Types.PTypeNode variantNode = result.getTypes(1);
+        Assertions.assertEquals(TPrimitiveType.VARIANT.getValue(), variantNode.getScalarType().getType());
+        Assertions.assertTrue(variantNode.hasVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(8, variantNode.getVariantMaxSubcolumnsCount());
+        Assertions.assertTrue(variantNode.hasVariantEnableDocMode());
+        Assertions.assertTrue(variantNode.getVariantEnableDocMode());
+        Assertions.assertTrue(variantNode.hasVariantIsV2());
+        Assertions.assertTrue(variantNode.getVariantIsV2());
+    }
 
     @Test
     public void testSerialization() throws Exception {
@@ -203,9 +251,87 @@ public class ColumnTest {
     }
 
     @Test
+    public void testVariantSerializeTypeReachesThriftAndPb() throws DdlException {
+        Column v1Zero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V1), false, null, true, null, "");
+        Column v2Zero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V2), false, null, true, null, "");
+        Assertions.assertEquals(TVariantSerializeType.V2,
+                ColumnToThrift.toThrift(v2Zero).getVariantSerializeType());
+        Assertions.assertEquals(OlapFile.VariantSerializeTypePB.VARIANT_SERIALIZE_V2,
+                ColumnToProtobuf.toPb(v2Zero, null, null).getVariantSerializeType());
+        Assertions.assertEquals(OlapFile.VariantSerializeTypePB.VARIANT_SERIALIZE_V1,
+                ColumnToProtobuf.toPb(v1Zero, null, null).getVariantSerializeType());
+    }
+
+    @Test
+    public void testVariantSchemaChangeOfTheRowThreshold() throws DdlException {
+        // a new column without doc mode can change its row threshold
+        Column ordinary = new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V2), false, null, true, null, "");
+        ordinary.checkSchemaChangeAllowed(new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2,
+                false, 100L, 0, false, TVariantSerializeType.V2), false, null, true, null, ""));
+        // a column of an older version with a count above 0 behaves as a new one and takes a threshold too
+        Column oldOrdinary = new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V1), false, null, true, null, "");
+        oldOrdinary.checkSchemaChangeAllowed(new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2,
+                false, 100L, 0, false, TVariantSerializeType.V2), false, null, true, null, ""));
+        // without doc mode a count of 0 on a column of an older version extracts every path, so it takes none
+        Column oldCountZero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V1), false, null, true, null, "");
+        Assertions.assertThrows(DdlException.class, () -> oldCountZero.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 0, false, 10000, 2, false, 100L, 0, false,
+                        TVariantSerializeType.V2), false, null, true, null, "")));
+
+        // a doc column can change it, also one of an older version
+        Column oldDoc = new Column("v", new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 10L, 8, false,
+                TVariantSerializeType.V1), false, null, true, null, "");
+        oldDoc.checkSchemaChangeAllowed(new Column("v", new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 2L,
+                8, false, TVariantSerializeType.V1), false, null, true, null, ""));
+        // the shard count is kept in the field of the mode and cannot change
+        Assertions.assertThrows(DdlException.class, () -> oldDoc.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 10L, 4, false, TVariantSerializeType.V2),
+                false, null, true, null, "")));
+    }
+
+    @Test
     public void testSchemaChangeArrayToArray() throws DdlException {
-        Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
-        Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+        Assertions.assertThrows(DdlException.class, () -> {
+            Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
+            Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+            oldColumn.checkSchemaChangeAllowed(newColumn);
+            Assertions.fail("No exception throws.");
+        });
+    }
+
+    // A complex-column type change on an internal table rewrites no data, so the old segments would be
+    // decoded with the new nested type. Every nested primitive promotion must be rejected.
+    @Test
+    public void testSchemaChangeNestedPrimitivePromotionRejectedForInternalTable() {
+        List<Type[]> rejected = new ArrayList<>();
+        rejected.add(new Type[] {ArrayType.create(Type.INT, true), ArrayType.create(Type.BIGINT, true)});
+        rejected.add(new Type[] {ArrayType.create(Type.FLOAT, true), ArrayType.create(Type.DOUBLE, true)});
+        rejected.add(new Type[] {ArrayType.create(ArrayType.create(Type.INT, true), true),
+                ArrayType.create(ArrayType.create(Type.BIGINT, true), true)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.INT, Type.BIGINT)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.BIGINT, Type.INT)});
+        rejected.add(new Type[] {new StructType(new StructField("f", Type.INT)),
+                new StructType(new StructField("f", Type.BIGINT))});
+        for (Type[] change : rejected) {
+            Column oldColumn = new Column("a", change[0], false, null, true, "0", "");
+            Column newColumn = new Column("a", change[1], false, null, true, "0", "");
+            DdlException e = Assertions.assertThrows(DdlException.class,
+                    () -> oldColumn.checkSchemaChangeAllowed(newColumn), change[1].toSql());
+            Assertions.assertTrue(e.getMessage().contains("in nested types"), e.getMessage());
+        }
+    }
+
+    @Test
+    public void testSchemaChangeNestedVarcharGrowthAllowedForInternalTable() throws DdlException {
+        Column oldColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(10), true),
+                false, null, true, "0", "");
+        Column newColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(20), true),
+                false, null, true, "0", "");
         oldColumn.checkSchemaChangeAllowed(newColumn);
     }
 
@@ -321,5 +447,28 @@ public class ColumnTest {
         Column mvColumnComplex = new Column("mv_b", ArrayType.create(Type.INT, true), false, null, true, "0", "");
         mvColumnComplex.setDefineExpr(add);
         Assertions.assertTrue(mvColumnComplex.tryGetBaseColumnName().equalsIgnoreCase("mv_b"));
+    }
+
+    @Test
+    public void testChangelogBeforeColumnName() {
+        String beforeColName = Column.generateBeforeColName("v1");
+        Assertions.assertEquals("__DORIS_CHANGELOG_BEFORE_v1__", beforeColName);
+        Assertions.assertTrue(Column.isChangelogBeforeColumn(beforeColName));
+        Assertions.assertTrue(Column.isChangelogBeforeColumn(Column.generateBeforeColName("v_COL")));
+        Assertions.assertEquals(beforeColName,
+                Column.generateBeforeValueColumn(new Column("v1", Type.INT)).getName());
+
+        // Only the prefix decides: a name that merely contains it, or a changelog hidden column, is not one.
+        Assertions.assertFalse(Column.isChangelogBeforeColumn("x" + beforeColName));
+        Assertions.assertFalse(Column.isChangelogBeforeColumn("v1"));
+        Assertions.assertFalse(Column.isChangelogBeforeColumn(Column.CHANGELOG_TSO_COL));
+        Assertions.assertFalse(Column.isChangelogBeforeColumn(Column.CHANGELOG_LSN_COL));
+        Assertions.assertFalse(Column.isChangelogBeforeColumn(Column.CHANGELOG_OP_COL));
+
+        // A user column can not take the reserved prefix, so it never collides with a before column.
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> FeNameFormat.checkColumnName(beforeColName));
+        Assertions.assertTrue(exception.getMessage().contains(
+                "can't start with '" + Column.HIDDEN_COLUMN_PREFIX + "'"), exception.getMessage());
     }
 }

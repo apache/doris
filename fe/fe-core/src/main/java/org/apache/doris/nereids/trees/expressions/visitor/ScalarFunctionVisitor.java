@@ -93,6 +93,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayShuffle;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayUnion;
@@ -173,6 +174,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.CurrentUser;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CutIpv6;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CutToFirstSignificantSubdomain;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DamerauLevenshteinDistance;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DataSketchesHllDownsample;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Database;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Date;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateDiff;
@@ -235,6 +237,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Factorial;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Field;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FindInSet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FirstSignificantSubdomain;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FlGetBinary;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Fmod;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Format;
@@ -307,6 +310,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpv6String;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsNan;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsUuid;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsValidUtf8;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArrayIgnoreNull;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonContains;
@@ -517,12 +521,16 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StAswkt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StAzimuth;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StCircle;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StContains;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StDWithin;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDisjoint;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistance;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistanceSphere;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StEquals;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeogFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryFromWKB;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryFromWKBTyped;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryType;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryfromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomfromtext;
@@ -535,6 +543,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StM;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNDims;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumGeometries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumPoints;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StOverlaps;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StPoint;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StPolyfromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StPolygon;
@@ -855,6 +864,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitArraySortBy(ArraySortBy arraySortBy, C context) {
         return visitScalarFunction(arraySortBy, context);
+    }
+
+    default R visitArraySortedMerge(ArraySortedMerge arraySortedMerge, C context) {
+        return visitScalarFunction(arraySortedMerge, context);
     }
 
     default R visitArraySplit(ArraySplit arraySplit, C context) {
@@ -1190,8 +1203,16 @@ public interface ScalarFunctionVisitor<R, C> {
         return visitScalarFunction(cutIpv6, context);
     }
 
+    default R visitDataSketchesHllDownsample(DataSketchesHllDownsample function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
     default R visitDatabase(Database database, C context) {
         return visitScalarFunction(database, context);
+    }
+
+    default R visitIvmPlanSignatureFunc(IvmPlanSignatureFunc ivmPlanSignatureFunc, C context) {
+        return visitScalarFunction(ivmPlanSignatureFunc, context);
     }
 
     default R visitDate(Date date, C context) {
@@ -1541,6 +1562,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitFirstSignificantSubdomain(FirstSignificantSubdomain firstSignificantSubdomain, C context) {
         return visitScalarFunction(firstSignificantSubdomain, context);
+    }
+
+    default R visitFlGetBinary(FlGetBinary function, C context) {
+        return visitScalarFunction(function, context);
     }
 
     default R visitFloor(Floor floor, C context) {
@@ -2447,6 +2472,18 @@ public interface ScalarFunctionVisitor<R, C> {
         return visitScalarFunction(stDisjoint, context);
     }
 
+    default R visitStDWithin(StDWithin stDWithin, C context) {
+        return visitScalarFunction(stDWithin, context);
+    }
+
+    default R visitStEquals(StEquals stEquals, C context) {
+        return visitScalarFunction(stEquals, context);
+    }
+
+    default R visitStOverlaps(StOverlaps stOverlaps, C context) {
+        return visitScalarFunction(stOverlaps, context);
+    }
+
     default R visitStTouches(StTouches stTouches, C context) {
         return visitScalarFunction(stTouches, context);
     }
@@ -2575,12 +2612,20 @@ public interface ScalarFunctionVisitor<R, C> {
         return visitScalarFunction(stZmFlag, context);
     }
 
+    default R visitStGeometryFromWKBTyped(StGeometryFromWKBTyped function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
     default R visitStGeometryfromwkb(StGeometryFromWKB stGeometryfromwkb, C context) {
         return visitScalarFunction(stGeometryfromwkb, context);
     }
 
     default R visitStGeomfromwkb(StGeomFromWKB stGeomfromwkb, C context) {
         return visitScalarFunction(stGeomfromwkb, context);
+    }
+
+    default R visitStGeogfromwkb(StGeogFromWKB stGeogfromwkb, C context) {
+        return visitScalarFunction(stGeogfromwkb, context);
     }
 
     default R visitStAsBinary(StAsBinary stAsBinary, C context) {

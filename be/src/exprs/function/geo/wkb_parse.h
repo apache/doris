@@ -17,9 +17,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <string>
 
 #include "exprs/function/geo/geo_common.h"
 #include "exprs/function/geo/geo_tobinary_type.h"
@@ -29,6 +31,7 @@ struct WkbParseContext;
 
 namespace doris {
 
+class Status;
 enum class wkbType : int;
 
 class GeoShape;
@@ -40,6 +43,20 @@ class GeoMultiPolygon;
 class WkbParse {
 public:
     static GeoParseStatus parse_wkb(std::istream& is, std::unique_ptr<GeoShape>& shape);
+    // Build supported calculation shapes from validated typed WKB without payload copies.
+    static GeoParseStatus parse_wkb_bytes(const char* data, size_t size,
+                                          std::unique_ptr<GeoShape>& shape);
+    static GeoParseStatus validate_wkb_bytes(const char* data, size_t size, bool geographic = false,
+                                             bool reject_dimensions = false);
+    static Status validate_spatial_wkb(const char* data, size_t size, bool geographic, size_t row,
+                                       bool reject_dimensions = false);
+    static GeoParseStatus wkb_to_wkt(const char* data, size_t size, std::string* wkt);
+    // Preserve sequence/ring boundaries for admitted XY calculation shapes.
+    static GeoParseStatus calculation_coordinates(const char* data, size_t size,
+                                                  GeoCoordinateListList* sequences,
+                                                  GeoShapeType* type);
+    static GeoParseStatus point_coordinates(const char* data, size_t size, double* x, double* y);
+    static GeoParseStatus geometry_type(const char* data, size_t size, std::string* type);
 
 private:
     static void read_hex(std::istream& is, WkbParseContext& ctx);
@@ -61,6 +78,8 @@ private:
     static GeoParseStatus minMemSize(wkbType type, uint64_t size, WkbParseContext& ctx);
 
     static bool readCoordinate(WkbParseContext& ctx);
+    static GeoParseStatus initialize_context(const char* data, size_t size, WkbParseContext* ctx);
+    static GeoParseStatus read_geometry_type(WkbParseContext& ctx, uint32_t* type);
 };
 
 } // namespace doris

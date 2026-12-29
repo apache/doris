@@ -28,7 +28,6 @@
 
 // CLucene headers
 #include <CLucene.h>
-#include <CLucene/analysis/LanguageBasedAnalyzer.h>
 #include <CLucene/clucene-config.h>
 #include <CLucene/debug/error.h>
 #include <CLucene/debug/mem.h>
@@ -186,7 +185,6 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gen_cpp/Data_types.h>
 #include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>

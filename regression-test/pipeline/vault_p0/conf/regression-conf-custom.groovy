@@ -44,4 +44,13 @@ extMinioSk = "minioadmin"
 extMinioRegion = "us-east-1"
 extMinioBucket = "test-bucket"
 
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
+
+
+// Reviewed defaults for CI using the unmodified framework and rootless runtime.
+// Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
+if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
+    // Vault fixtures use the OSS provider; the other S3 lanes retain S3.
+    s3Provider = "OSS"
+}
+
+pythonUdfRuntimeVersion = "3.8.10"

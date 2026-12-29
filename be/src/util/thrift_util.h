@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/DataSinks_types.h>
-#include <gen_cpp/Types_types.h>
 #include <thrift/TApplicationException.h>
 #include <thrift/transport/TBufferTransports.h>
 
@@ -39,6 +37,8 @@ class TProtocolFactory;
 namespace doris {
 
 class TNetworkAddress;
+class TOlapTableSink;
+class TUniqueId;
 class ThriftServer;
 
 // Utility class to serialize thrift objects to a binary format.  This object
@@ -178,6 +178,6 @@ bool t_network_address_comparator(const TNetworkAddress& a, const TNetworkAddres
 std::string to_string(const TUniqueId& id);
 
 bool _has_inverted_index_v1_or_partial_update(TOlapTableSink sink);
-bool _has_row_binlog(const TOlapTableSink& sink);
+bool _has_changelog(const TOlapTableSink& sink);
 
 } // namespace doris

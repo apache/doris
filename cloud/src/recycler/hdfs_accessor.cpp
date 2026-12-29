@@ -29,7 +29,9 @@
 #include <hdfs/hdfs.h> // IWYU pragma: export
 #endif
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/config.h"
 #include "common/defer.h"
@@ -40,6 +42,8 @@
 
 namespace doris::cloud {
 namespace {
+
+constexpr char KEYTAB_AUTO_RENEWAL_ENABLED[] = "hadoop.kerberos.keytab.login.autorenewal.enabled";
 
 std::string hdfs_error() {
 #ifdef USE_HADOOP_HDFS
@@ -123,16 +127,7 @@ private:
 #endif
         }
 
-        // set other conf
-        for (const auto& kv : conf.hdfs_confs()) {
-            hdfsBuilderConfSetStr(hdfs_builder_, kv.key().c_str(), kv.value().c_str());
-#ifdef USE_HADOOP_HDFS
-            // Set krb5.conf, we should define java.security.krb5.conf in catalog properties
-            if (kv.key() == "java.security.krb5.conf") {
-                hdfsBuilderSetKerb5Conf(hdfs_builder_, kv.value().c_str());
-            }
-#endif
-        }
+        set_hdfs_confs(conf, kerberos_login);
 
         if (kerberos_login) {
             int ret = check_krb_params(conf.hdfs_kerberos_principal(), conf.hdfs_kerberos_keytab());
@@ -141,8 +136,35 @@ private:
             }
         }
 
-        hdfsBuilderConfSetStr(hdfs_builder_, "ipc.client.fallback-to-simple-auth-allowed", "true");
+        set_hdfs_conf("ipc.client.fallback-to-simple-auth-allowed", "true");
         return 0;
+    }
+
+    void set_hdfs_confs(const HdfsBuildConf& conf, bool kerberos_login) {
+        const bool enable_keytab_renewal = kerberos_login && config::kerberos_ccache_path.empty();
+        if (enable_keytab_renewal) {
+            set_hdfs_conf(KEYTAB_AUTO_RENEWAL_ENABLED, "true");
+        }
+        for (const auto& kv : conf.hdfs_confs()) {
+            // libhdfs prepends options and replays them in reverse order. Forwarding
+            // renewal=false before a separate true would leave false effective. Emit
+            // one true for keytab login and skip every incoming copy of this key.
+            if (enable_keytab_renewal && kv.key() == KEYTAB_AUTO_RENEWAL_ENABLED) {
+                continue;
+            }
+            set_hdfs_conf(kv.key().c_str(), kv.value().c_str());
+#ifdef USE_HADOOP_HDFS
+            // Set krb5.conf, we should define java.security.krb5.conf in catalog properties
+            if (kv.key() == "java.security.krb5.conf") {
+                hdfsBuilderSetKerb5Conf(hdfs_builder_, kv.value().c_str());
+            }
+#endif
+        }
+    }
+
+    void set_hdfs_conf(const char* key, const char* value) {
+        TEST_SYNC_POINT_CALLBACK("HDFSBuilder::set_hdfs_conf", key, value);
+        hdfsBuilderConfSetStr(hdfs_builder_, key, value);
     }
 
     // returns 0 for success otherwise error
@@ -161,8 +183,7 @@ private:
                          std::string_view hdfs_kerberos_keytab) {
         const auto& ticket_path = config::kerberos_ccache_path;
         if (!ticket_path.empty()) {
-            hdfsBuilderConfSetStr(hdfs_builder_, "hadoop.security.kerberos.ticket.cache.path",
-                                  ticket_path.c_str());
+            set_hdfs_conf("hadoop.security.kerberos.ticket.cache.path", ticket_path.c_str());
             return 0;
         }
 
@@ -172,9 +193,6 @@ private:
             return -1;
         }
 
-        // enable auto-renew thread
-        hdfsBuilderConfSetStr(hdfs_builder_, "hadoop.kerberos.keytab.login.autorenewal.enabled",
-                              "true");
         return 0;
     }
 
@@ -325,11 +343,39 @@ private:
     std::vector<DirEntries> level_dirs_;
 };
 
-HdfsAccessor::HdfsAccessor(const HdfsVaultInfo& info)
-        : StorageVaultAccessor(AccessorType::HDFS), info_(info), prefix_(info.prefix()) {
-    if (!prefix_.empty() && prefix_[0] != '/') {
-        prefix_.insert(prefix_.begin(), '/');
+namespace {
+
+// Either empty or starts with '/', e.g. "p1" and "/p1" are the same directory
+std::string accessor_prefix(const HdfsVaultInfo& info) {
+    std::string prefix = info.prefix();
+    if (!prefix.empty() && prefix[0] != '/') {
+        prefix.insert(prefix.begin(), '/');
     }
+    return prefix;
+}
+
+// A nameservice in fs_name resolves through hdfs_confs, e.g. hdfs://ns of two vaults are different
+// clusters when their dfs.namenode.rpc-address.ns.* differ. All confs are kept in order, a client
+// may apply the first or the last value of a repeated key. '\n' separates the parts, so
+// hdfs://ns/a + /b and hdfs://ns + /a/b differ.
+std::string accessor_location(const HdfsVaultInfo& info) {
+    std::string location = info.build_conf().fs_name() + '\n' + accessor_prefix(info);
+    for (const auto& conf : info.build_conf().hdfs_confs()) {
+        location += '\n';
+        location += conf.key();
+        location += '=';
+        location += conf.value();
+    }
+    return location;
+}
+
+} // namespace
+
+HdfsAccessor::HdfsAccessor(const HdfsVaultInfo& info)
+        : StorageVaultAccessor(AccessorType::HDFS, accessor_location(info),
+                               storage_root("", accessor_prefix(info))),
+          info_(info),
+          prefix_(accessor_prefix(info)) {
     uri_ = info.build_conf().fs_name() + prefix_;
 }
 

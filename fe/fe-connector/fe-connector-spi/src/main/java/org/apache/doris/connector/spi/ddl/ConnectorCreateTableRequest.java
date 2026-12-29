@@ -41,6 +41,7 @@ public final class ConnectorCreateTableRequest {
 
     private final String dbName;
     private final String tableName;
+    private final String engineName;
     private final List<ConnectorColumn> columns;
     private final ConnectorPartitionSpec partitionSpec;
     private final ConnectorBucketSpec bucketSpec;
@@ -52,6 +53,7 @@ public final class ConnectorCreateTableRequest {
     private ConnectorCreateTableRequest(Builder b) {
         this.dbName = Objects.requireNonNull(b.dbName, "dbName");
         this.tableName = Objects.requireNonNull(b.tableName, "tableName");
+        this.engineName = b.engineName;
         this.columns = b.columns == null
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(b.columns);
@@ -69,6 +71,11 @@ public final class ConnectorCreateTableRequest {
 
     public String getDbName() {
         return dbName;
+    }
+
+    /** Explicit ENGINE clause, null or empty for the catalog default. */
+    public String getEngineName() {
+        return engineName;
     }
 
     public String getTableName() {
@@ -126,6 +133,7 @@ public final class ConnectorCreateTableRequest {
     public static final class Builder {
         private String dbName;
         private String tableName;
+        private String engineName;
         private List<ConnectorColumn> columns;
         private ConnectorPartitionSpec partitionSpec;
         private ConnectorBucketSpec bucketSpec;
@@ -136,6 +144,11 @@ public final class ConnectorCreateTableRequest {
 
         public Builder dbName(String dbName) {
             this.dbName = dbName;
+            return this;
+        }
+
+        public Builder engineName(String engineName) {
+            this.engineName = engineName;
             return this;
         }
 

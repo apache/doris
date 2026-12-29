@@ -18,10 +18,10 @@
 #include "format/table/iceberg_delete_file_reader_helper.h"
 
 #include <fmt/format.h>
-#include <gen_cpp/parquet_types.h>
-#include <parallel_hashmap/phmap.h>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -38,15 +38,11 @@
 #include "core/data_type/data_type_string.h"
 #include "exec/common/endian.h"
 #include "exec/scan/file_scan_io_context.h"
-#include "format/orc/vorc_reader.h"
-#include "format/parquet/vparquet_column_chunk_reader.h"
-#include "format/parquet/vparquet_reader.h"
 #include "format/table/deletion_vector_reader.h"
-#include "format/table/iceberg_reader.h"
-#include "format/table/table_format_reader.h"
+#include "format_v2/native_table_reader.h"
+#include "io/file_factory.h"
 #include "io/hdfs_builder.h"
 #include "runtime/runtime_state.h"
-#include "storage/predicate/column_predicate.h"
 #include "util/debug_points.h"
 #include "util/hash_util.hpp"
 
@@ -58,25 +54,37 @@ constexpr const char* ICEBERG_FILE_PATH = "file_path";
 constexpr const char* ICEBERG_ROW_POS = "pos";
 constexpr size_t ICEBERG_DELETION_VECTOR_MIN_BYTES = 12;
 
-const std::vector<std::string> DELETE_COL_NAMES {ICEBERG_FILE_PATH, ICEBERG_ROW_POS};
-std::unordered_map<std::string, uint32_t> DELETE_COL_NAME_TO_BLOCK_IDX = {{ICEBERG_FILE_PATH, 0},
-                                                                          {ICEBERG_ROW_POS, 1}};
+// The unprojected deleted row still belongs to Iceberg's writer schema. Civil nanos must
+// survive schema admission even when the visitor reads only file_path and pos.
+class IcebergPositionDeleteTableReader final : public format::NativeTableReader {
+public:
+    IcebergPositionDeleteTableReader() : NativeTableReader(format::FileReadSemantics::iceberg()) {}
+};
 
-Status validate_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,
-                                            TFileFormatType::type* file_format) {
+Status get_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,
+                                       format::FileFormat* file_format) {
     if (file_format == nullptr) {
         return Status::InvalidArgument("position delete file format output is null");
     }
     if (!delete_file.__isset.file_format) {
         return Status::InternalError("Iceberg position delete file is missing file format");
     }
-    if (delete_file.file_format != TFileFormatType::FORMAT_PARQUET &&
-        delete_file.file_format != TFileFormatType::FORMAT_ORC) {
+    // A v3 DELETE/MERGE may rewrite old Avro position deletes into Puffin. The input format
+    // remains Avro even when the new deletion vector uses a different output format.
+    switch (delete_file.file_format) {
+    case TFileFormatType::FORMAT_PARQUET:
+        *file_format = format::FileFormat::PARQUET;
+        return Status::OK();
+    case TFileFormatType::FORMAT_ORC:
+        *file_format = format::FileFormat::ORC;
+        return Status::OK();
+    case TFileFormatType::FORMAT_AVRO:
+        *file_format = format::FileFormat::AVRO;
+        return Status::OK();
+    default:
         return Status::NotSupported("Unsupported Iceberg delete file format {}",
                                     delete_file.file_format);
     }
-    *file_format = delete_file.file_format;
-    return Status::OK();
 }
 
 Status visit_position_delete_block(const Block& block, size_t read_rows,
@@ -138,42 +146,6 @@ Status visit_position_delete_block(const Block& block, size_t read_rows,
     return Status::InternalError("Unsupported file_path column type in position delete block");
 }
 
-Status init_parquet_delete_reader(ParquetReader* reader, bool* dictionary_coded) {
-    if (reader == nullptr || dictionary_coded == nullptr) {
-        return Status::InvalidArgument("invalid parquet delete reader arguments");
-    }
-
-    ParquetInitContext ctx;
-    ctx.column_names = DELETE_COL_NAMES;
-    ctx.col_name_to_block_idx = &DELETE_COL_NAME_TO_BLOCK_IDX;
-    ctx.filter_groups = false;
-    RETURN_IF_ERROR(reader->init_reader(&ctx));
-
-    const tparquet::FileMetaData* meta_data = reader->get_meta_data();
-    *dictionary_coded = true;
-    for (const auto& row_group : meta_data->row_groups) {
-        const auto& column_chunk = row_group.columns[0];
-        if (!(column_chunk.__isset.meta_data &&
-              IcebergTableReader::_is_fully_dictionary_encoded(column_chunk.meta_data))) {
-            *dictionary_coded = false;
-            break;
-        }
-    }
-    return Status::OK();
-}
-
-Status init_orc_delete_reader(OrcReader* reader) {
-    if (reader == nullptr) {
-        return Status::InvalidArgument("orc delete reader is null");
-    }
-
-    OrcInitContext ctx;
-    ctx.column_names = DELETE_COL_NAMES;
-    ctx.col_name_to_block_idx = &DELETE_COL_NAME_TO_BLOCK_IDX;
-    RETURN_IF_ERROR(reader->init_reader(&ctx));
-    return Status::OK();
-}
-
 Status decode_deletion_vector_buffer(const char* buf, size_t buffer_size,
                                      roaring::Roaring64Map* rows_to_delete) {
     if (buf == nullptr || rows_to_delete == nullptr) {
@@ -227,21 +199,25 @@ TFileScanRangeParams build_iceberg_delete_scan_range_params(
     TFileScanRangeParams params;
     params.__set_file_type(file_type);
     params.__set_properties(hadoop_conf);
-    if (file_type == TFileType::FILE_HDFS) {
-        params.__set_hdfs_params(parse_properties(hadoop_conf));
-    }
+    // Rewrites can read older HDFS deletes while their output goes to object storage.
+    params.__set_hdfs_params(parse_properties(hadoop_conf));
     if (!broker_addresses.empty()) {
         params.__set_broker_addresses(broker_addresses);
     }
     return params;
 }
 
-TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size) {
+TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size,
+                                               TFileType::type fallback_type,
+                                               const std::string& fallback_fs_name) {
     TFileRangeDesc range;
     range.path = path;
     range.start_offset = 0;
     range.size = -1;
     range.file_size = file_size;
+    range.__set_file_type(fallback_type);
+    range.__set_fs_name(fallback_fs_name);
+    FileFactory::resolve_file_location(range.path, range.file_type, range.fs_name);
     return range;
 }
 
@@ -277,62 +253,54 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     }
 
     TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
+            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1,
+            options.scan_params->__isset.file_type ? options.scan_params->file_type
+                                                   : TFileType::FILE_LOCAL,
+            options.fs_name != nullptr ? *options.fs_name : std::string());
+
+    format::FileFormat physical_format;
+    RETURN_IF_ERROR(get_position_delete_file_format(delete_file, &physical_format));
+    auto params = *options.scan_params;
+    params.__set_format_type(delete_file.file_format);
+    // Delete files have their own schema and row numbering; data-file predicates and table
+    // wrappers must not filter delete records before the visitor resolves their target files.
+    std::vector<format::ColumnDefinition> columns(2);
+    columns[0].identifier = Field::create_field<TYPE_STRING>(ICEBERG_FILE_PATH);
+    columns[0].name = ICEBERG_FILE_PATH;
+    columns[0].type = make_nullable(std::make_shared<DataTypeString>());
+    columns[1].identifier = Field::create_field<TYPE_STRING>(ICEBERG_ROW_POS);
+    columns[1].name = ICEBERG_ROW_POS;
+    columns[1].type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto io_ctx = std::shared_ptr<io::IOContext>(options.io_ctx, [](io::IOContext*) {});
+    IcebergPositionDeleteTableReader reader;
+    RETURN_IF_ERROR(reader.init({.projected_columns = columns,
+                                 .conjuncts = {},
+                                 .format = physical_format,
+                                 .scan_params = &params,
+                                 .io_ctx = std::move(io_ctx),
+                                 .runtime_state = options.state,
+                                 .scanner_profile = options.profile}));
+    // Rewrites request 102400 rows, but native Parquet selections use 16-bit row counts.
+    // Split large delete-file row groups rather than overflowing the physical batch contract.
+    reader.set_batch_size(
+            std::min<size_t>(options.batch_size, std::numeric_limits<uint16_t>::max()));
+    format::SplitReadOptions split;
+    split.current_range = std::move(delete_range);
+    split.current_split_format = physical_format;
+    // A rewrite reads the old delete resource, whose key is independent of the data files.
+    split.file_encryption = delete_file.__isset.encryption_info
+                                    ? std::optional(delete_file.encryption_info)
+                                    : std::nullopt;
+    RETURN_IF_ERROR(reader.prepare_split(split));
+    bool eof = false;
+    while (!eof) {
+        Block block;
+        block.insert(ColumnWithTypeAndName(columns[0].type, ICEBERG_FILE_PATH));
+        block.insert(ColumnWithTypeAndName(columns[1].type, ICEBERG_ROW_POS));
+        RETURN_IF_ERROR(reader.get_block(&block, &eof));
+        RETURN_IF_ERROR(visit_position_delete_block(block, block.rows(), visitor));
     }
-
-    TFileFormatType::type file_format;
-    RETURN_IF_ERROR(validate_position_delete_file_format(delete_file, &file_format));
-
-    if (file_format == TFileFormatType::FORMAT_PARQUET) {
-        ParquetReader reader(options.profile, *options.scan_params, delete_range,
-                             options.batch_size, &options.state->timezone_obj(), options.io_ctx,
-                             options.state, options.meta_cache);
-        bool dictionary_coded = false;
-        RETURN_IF_ERROR(init_parquet_delete_reader(&reader, &dictionary_coded));
-
-        bool eof = false;
-        while (!eof) {
-            Block block;
-            if (dictionary_coded) {
-                block.insert(ColumnWithTypeAndName(
-                        ColumnNullable::create(ColumnDictI32::create(), ColumnUInt8::create()),
-                        make_nullable(std::make_shared<DataTypeString>()), ICEBERG_FILE_PATH));
-            } else {
-                block.insert(ColumnWithTypeAndName(
-                        make_nullable(std::make_shared<DataTypeString>()), ICEBERG_FILE_PATH));
-            }
-            block.insert(ColumnWithTypeAndName(make_nullable(std::make_shared<DataTypeInt64>()),
-                                               ICEBERG_ROW_POS));
-            size_t read_rows = 0;
-            RETURN_IF_ERROR(reader.get_next_block(&block, &read_rows, &eof));
-            RETURN_IF_ERROR(visit_position_delete_block(block, read_rows, visitor));
-        }
-        return Status::OK();
-    }
-
-    if (file_format == TFileFormatType::FORMAT_ORC) {
-        OrcReader reader(options.profile, options.state, *options.scan_params, delete_range,
-                         options.batch_size, options.state->timezone(), options.io_ctx,
-                         options.meta_cache);
-        RETURN_IF_ERROR(init_orc_delete_reader(&reader));
-
-        bool eof = false;
-        while (!eof) {
-            Block block;
-            block.insert(ColumnWithTypeAndName(
-                    ColumnString::create(), std::make_shared<DataTypeString>(), ICEBERG_FILE_PATH));
-            block.insert(ColumnWithTypeAndName(ColumnInt64::create(),
-                                               std::make_shared<DataTypeInt64>(), ICEBERG_ROW_POS));
-            size_t read_rows = 0;
-            RETURN_IF_ERROR(reader.get_next_block(&block, &read_rows, &eof));
-            RETURN_IF_ERROR(visit_position_delete_block(block, read_rows, visitor));
-        }
-        return Status::OK();
-    }
-
-    return Status::NotSupported("Unsupported Iceberg delete file format {}", file_format);
+    return reader.close();
 }
 
 Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
@@ -349,22 +317,22 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
     DBUG_EXECUTE_IF("IcebergDeleteFileReader.read_deletion_vector.should_stop",
                     { return Status::EndOfFile("stop read."); });
 
-    TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
-    }
-    delete_range.start_offset = delete_file.content_offset;
-    delete_range.size = delete_file.content_size_in_bytes;
-
-    // Iceberg v3 deletion-vector-v1 blobs are uncompressed and metadata provides the exact range.
-    // Parse the Puffin footer first if future blob types or compression codecs are supported.
-    DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params,
-                                   delete_range, options.io_ctx);
+    DeleteFileDesc desc;
+    desc.path = delete_file.path;
+    desc.file_size = delete_file.__isset.file_size ? delete_file.file_size : -1;
+    desc.fs_name = options.fs_name == nullptr ? "" : *options.fs_name;
+    desc.start_offset = delete_file.content_offset;
+    desc.size = delete_file.content_size_in_bytes;
+    desc.format = DeleteFileDesc::Format::ICEBERG;
+    desc.encryption_info =
+            delete_file.__isset.encryption_info ? &delete_file.encryption_info : nullptr;
+    // Puffin ranges address decrypted bytes; the shared reader translates them to authenticated AGS1 blocks.
+    DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params, desc,
+                                   options.io_ctx, options.cache);
     RETURN_IF_ERROR(dv_reader.open());
 
     std::vector<char> buf(bytes_read);
-    const auto read_status = dv_reader.read_at(delete_range.start_offset, {buf.data(), bytes_read});
+    const auto read_status = dv_reader.read_at(desc.start_offset, {buf.data(), bytes_read});
     if (options.deletion_vector_file_cache_stats != nullptr) {
         options.deletion_vector_file_cache_stats->merge_from(dv_reader.file_cache_statistics());
     }

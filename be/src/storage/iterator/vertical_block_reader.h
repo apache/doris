@@ -35,13 +35,10 @@
 #include "storage/iterators.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_reader.h"
-#include "storage/utils.h"
 
 #pragma once
 
 namespace doris {
-struct RowsetId;
-
 class RowSourcesBuffer;
 class RowsetMeta;
 struct RowBatch;
@@ -52,9 +49,7 @@ class VerticalBlockReader final : public TabletReader {
 public:
     VerticalBlockReader(RowSourcesBuffer* row_sources_buffer,
                         VerticalCompactionContextStats* context_stats = nullptr)
-            : _row_sources_buffer(row_sources_buffer), _context_stats(context_stats) {
-        _id = nextId++;
-    }
+            : _row_sources_buffer(row_sources_buffer), _context_stats(context_stats) {}
 
     ~VerticalBlockReader() override;
 
@@ -68,10 +63,6 @@ public:
         DCHECK(_vcollect_iter);
         return _vcollect_iter->merged_rows();
     }
-
-    std::vector<RowLocation> current_block_row_locations() { return _block_row_locations; }
-
-    static uint64_t nextId;
 
 private:
     friend class VerticalBlockReaderTestAccessor;
@@ -95,8 +86,7 @@ private:
 
     Status _get_segment_iterators(const ReaderParams& read_params,
                                   std::vector<RowwiseIteratorUPtr>* segment_iters,
-                                  std::vector<bool>* iterator_init_flag,
-                                  std::vector<RowsetId>* rowset_ids);
+                                  std::vector<bool>* iterator_init_flag);
 
     void _init_agg_state(const ReaderParams& read_params);
     void _append_agg_data(MutableColumns& columns);
@@ -115,7 +105,6 @@ private:
                              const uint8_t* null_map, const RowBatch& batch, size_t dst_offset);
 
 private:
-    size_t _id;
     std::shared_ptr<RowwiseIterator> _vcollect_iter;
     IteratorRowRef _next_row {{}, -1, false};
 
@@ -125,7 +114,9 @@ private:
 
     RowSourcesBuffer* _row_sources_buffer;
     VerticalCompactionContextStats* _context_stats;
-    ColumnPtr _delete_filter_column;
+    bool _filter_delete_sign = false;
+    bool _filter_row_ttl = false;
+    int64_t _row_ttl_now_us = 0;
 
     // for agg mode
     std::vector<AggregateFunctionPtr> _agg_functions;
@@ -142,8 +133,6 @@ private:
     std::vector<bool> _stored_has_variable_length_tag;
 
     phmap::flat_hash_map<const Block*, std::vector<std::pair<int, int>>> _temp_ref_map;
-
-    std::vector<RowLocation> _block_row_locations;
 
     // For sparse column compaction optimization
     // Set from reader_params.enable_sparse_optimization (calculated in Merger::vertical_merge_rowsets)

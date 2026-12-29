@@ -105,4 +105,11 @@ TEST(AssertNumRowsOperatorTest, testEQ2) {
     }
 }
 
+TEST(AssertNumRowsOperatorTest, testDefaultInitialized) {
+    AssertNumRowsOperatorX op;
+    EXPECT_EQ(0, op._desired_num_rows);
+    EXPECT_EQ(TAssertion::EQ, op._assertion);
+    EXPECT_FALSE(op._should_convert_output_to_nullable);
+}
+
 } // namespace doris

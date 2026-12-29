@@ -41,9 +41,9 @@ import java.util.Map;
  * connection-backed implementation is then the only place that has to worry about futures, timeouts
  * and error wrapping, and integration tests against a real cluster cover it.
  *
- * <p>Signatures mirror {@code org.apache.fluss.client.admin.Admin} one for one, minus the asynchrony:
- * every method blocks with a timeout and returns the value, so nothing downstream handles a
- * {@link java.util.concurrent.CompletableFuture}. Fluss's own exceptions (subclasses of
+ * <p>Calls to {@code org.apache.fluss.client.admin.Admin} return values here. The timeout bounds
+ * the wait for the returned future. The SDK may first block synchronously on metadata lookup.
+ * Fluss's own exceptions (subclasses of
  * {@code org.apache.fluss.exception.ApiException}) propagate unwrapped — callers discriminate on them,
  * notably {@code LakeTableSnapshotNotExistException} when deciding whether a union read is possible.
  *
@@ -62,6 +62,15 @@ public interface FlussAdminOps {
     TableInfo getTableInfo(TablePath tablePath);
 
     List<PartitionInfo> listPartitionInfos(TablePath tablePath);
+
+    /**
+     * The partitions the engine prunes over. Results may be reused within this statement's metadata scope,
+     * but never across statements: an earlier list could prune away a newly created partition. Scan
+     * planning, which must not plan a dropped partition, uses {@link #listPartitionInfos(TablePath)}.
+     */
+    default List<PartitionInfo> listPartitionInfosForPruning(TablePath tablePath) {
+        return listPartitionInfos(tablePath);
+    }
 
     /** Server-side partial partition pruning: only partitions matching {@code partialPartitionSpec}. */
     List<PartitionInfo> listPartitionInfos(TablePath tablePath, PartitionSpec partialPartitionSpec);
@@ -88,10 +97,7 @@ public interface FlussAdminOps {
      */
     LakeSnapshot getReadableLakeSnapshot(TablePath tablePath);
 
-    /** Offsets for {@code buckets} of a non-partitioned table, keyed by bucket id. */
-    Map<Integer, Long> listOffsets(TablePath tablePath, Collection<Integer> buckets, OffsetSpec offsetSpec);
-
-    /** Offsets for {@code buckets} of one partition, keyed by bucket id. */
-    Map<Integer, Long> listOffsets(TablePath tablePath, String partitionName,
+    /** The planned table ID guards retries against name reuse. A null partition name denotes the whole table. */
+    Map<Integer, Long> listOffsets(TablePath tablePath, long tableId, String partitionName,
             Collection<Integer> buckets, OffsetSpec offsetSpec);
 }

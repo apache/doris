@@ -60,13 +60,17 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.BaseViewSessionCatalog;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.SessionCatalog;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.ViewCatalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.hive.HiveHadoopUtil;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.SupportsStorageCredentials;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.RESTSessionCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.util.ThreadPools;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -90,6 +94,7 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -106,6 +111,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Iceberg connector implementation. Manages the lifecycle of an Iceberg SDK
@@ -147,7 +153,7 @@ public class IcebergConnector implements Connector {
     private static final AtomicBoolean ICEBERG_WORKER_POOL_PINNED = new AtomicBoolean(false);
 
     // T08 latest-snapshot cache knobs (mirror PaimonConnector). The TTL pins a STABLE snapshot across queries;
-    // <= 0 means "no-cache catalog" (always live). Defaults mirror the legacy iceberg table cache
+    // 0 means "no-cache catalog" (always live), -1 no expiry or refresh. Defaults mirror the legacy iceberg table cache
     // (Config.external_cache_expire_time_seconds_after_access = 24h, Config.max_external_table_cache_num).
     // The six meta-cache key names live here, next to the caches they configure: this class builds every
     // one of them, and the other readers (the CREATE-time validation on IcebergCatalogProperties, the
@@ -164,9 +170,6 @@ public class IcebergConnector implements Connector {
     // Entries whose meta.cache.iceberg.<entry>.max-weight this connector reads.
     static final String[] WEIGHTED_CACHE_ENTRIES = {"table", "partition", "manifest", "partition_view"};
 
-    // Doris storage property keys (mirror StorageProperties without a fe-core dependency).
-    // Catalog property key gating the plugin-side Kerberos authenticator (value matches AuthType.KERBEROS).
-    private static final String HADOOP_SECURITY_AUTHENTICATION = "hadoop.security.authentication";
     // Polaris REST catalog exposes its object-store base location under this key when the
     // "warehouse" property is a catalog name rather than an s3:// location.
     private static final String REST_DEFAULT_BASE_LOCATION = "default-base-location";
@@ -180,11 +183,8 @@ public class IcebergConnector implements Connector {
     // The bound connector-level facts (flavor, type-mapping switches, namespace level), the single
     // reader of those keys. Also handed to the metadata / scan / write providers, so all four agree.
     private final IcebergCatalogProperties catalogProps;
-    // The bound iceberg.rest.* facts, the single reader of those keys on this side. Bound for EVERY flavor:
-    // of() only binds (it never validates, that is the provider's CREATE-time job), and the two listing flags
-    // it carries are read unconditionally below -- IcebergCatalogOps gates them on restFlavor instead, so a
-    // non-REST catalog reads the same defaults it read from the raw map before.
     private final IcebergRestMetaStoreProperties restProperties;
+    private final LongSupplier credentialClock;
     private final ConnectorContext context;
     private volatile Catalog icebergCatalog;
     private boolean closed;
@@ -221,9 +221,6 @@ public class IcebergConnector implements Connector {
     // The value is pure metadata (no FileIO/credential), but under session=user it is an authorization-sensitive
     // projection (a shared hit would disclose one user's partitions), so it is disabled there (see constructor).
     private final IcebergPartitionCache partitionCache; // null under session=user
-    // PERF-03: cross-query inferred-file-format cache (the whole-table planFiles() fallback result, keyed by
-    // (table, snapshotId)). Same authorization-sensitive treatment as partitionCache: disabled under session=user.
-    private final IcebergFormatCache formatCache; // null under session=user
     // PERF-05: cross-query table-comment cache (value = the 'comment' property string). Built ONLY for a REST
     // vended-credentials catalog that is NOT session=user -- plain catalogs already reuse tableCache (PERF-01) for
     // the comment path, and session=user must stay live because the loadTable itself carries per-user
@@ -236,7 +233,7 @@ public class IcebergConnector implements Connector {
     // rebuild, not just the remote scan. Two typed fields because the two SPI hooks return structurally different
     // derived types and neither derives from the other; the shared raw PARTITIONS scan underneath is already
     // deduped by partitionCache, so two derived caches never double-scan remotely. Authorization-sensitive
-    // projection like partitionCache/formatCache: disabled (null) under iceberg.rest.session=user so a shared
+    // projection like partitionCache: disabled (null) under iceberg.rest.session=user so a shared
     // (no user dimension) hit cannot disclose one user's partition view; kept for every other flavor.
     private final ConnectorMetadataCache<ConnectorMvccPartitionView> // null under session=user
             mvccPartitionViewCache;
@@ -254,10 +251,20 @@ public class IcebergConnector implements Connector {
     private volatile boolean pluginAuthComputed;
 
     public IcebergConnector(Map<String, String> properties, ConnectorContext context) {
+        this(properties, context, System::currentTimeMillis);
+    }
+
+    IcebergConnector(Map<String, String> properties, ConnectorContext context, LongSupplier credentialClock) {
+        this.credentialClock = credentialClock;
+        // Configure the SDK before any catalog/scan/commit can initialize its static worker pool.
+        IcebergWorkerPool.initialize(context);
         this.properties = Collections.unmodifiableMap(properties);
         // Both before isUserSessionEnabled(), which the cache fields below gate on.
         this.catalogProps = IcebergCatalogProperties.of(this.properties);
-        this.restProperties = IcebergRestMetaStoreProperties.of(this.properties);
+        // CREATE and ALTER validate only the active metastore. Opaque REST options on other catalogs
+        // must not become typed settings during replay or a connector rebuild.
+        this.restProperties = IcebergRestMetaStoreProperties.of(
+                IcebergCatalogProperties.TYPE_REST.equals(catalogProps.getFlavor()) ? this.properties : Map.of());
         // Pin the thread-context classloader to the plugin loader for the duration of every
         // executeAuthenticated call (see TcclPinningConnectorContext). The injected context is fanned out to
         // the metadata / transaction / procedure ops below; wrapping it once here is what extends the
@@ -274,11 +281,18 @@ public class IcebergConnector implements Connector {
         // The latest-snapshot, format and comment caches have no meta.cache.iceberg.<entry> keys of their own; they
         // take the table entry's enable / ttl-second / capacity (the legacy IcebergExternalMetaCache served the
         // latest snapshot from its table entry), so table.enable=false or capacity=0 turns them off with the table
-        // cache, as ttl-second<=0 already did. The table's max-weight bounds only the table cache; the catalog and
+        // cache, as ttl-second=0 already did. The table's max-weight bounds only the table cache; the catalog and
         // FE-global limits still bound these caches.
         CacheSpec tableSpec = cacheSpec("table");
-        this.tableFactsCacheSpec = CacheSpec.of(
-                tableSpec.isEnable(), tableSpec.getTtlSecond(), tableSpec.getCapacity());
+        // Both credential modes load the table for every statement (see tableCache below), so a query reads its latest
+        // metadata whatever the TTL. At -1 ("keep until REFRESH") these caches read live as well: a kept snapshot
+        // would hide new data from an AUTO materialized view for good, and a kept comment or schema would not match
+        // the table that queries read.
+        boolean loadsTablePerStatement = isUserSessionEnabled()
+                || IcebergScanPlanProvider.restVendedCredentialsEnabled(this.properties);
+        long factsTtlSecond = loadsTablePerStatement && tableSpec.getTtlSecond() == CacheSpec.CACHE_NO_TTL
+                ? CacheSpec.CACHE_TTL_DISABLE_CACHE : tableSpec.getTtlSecond();
+        this.tableFactsCacheSpec = CacheSpec.of(tableSpec.isEnable(), factsTtlSecond, tableSpec.getCapacity());
         // Authorization-sensitive projection (snapshotId/schemaId). Under iceberg.rest.session=user the value is
         // per-user AUTHORIZED metadata that a "can-list-cannot-load" principal must not see. beginQuerySnapshot
         // reads this cache WITHOUT a preceding per-user loadTable, so a shared (table-keyed, no user dimension)
@@ -288,7 +302,7 @@ public class IcebergConnector implements Connector {
         // tableCache/commentCache discipline: session=user => no LIVE cross-query metadata cache.
         this.latestSnapshotCache = isUserSessionEnabled()
                 ? null
-                : new IcebergLatestSnapshotCache(metaCache, tableFactsCacheSpec);
+                : new IcebergLatestSnapshotCache(metaCache, tableFactsCacheSpec, this::loadLatestSnapshotForRefresh);
         // PERF-01 cross-query RAW-table cache. Disabled (null) when the catalog's credentials are
         // query-dependent, because a cached raw Table carries its FileIO's credentials:
         //   - iceberg.rest.session=user: per-user delegated FileIO -> sharing across users leaks credentials.
@@ -297,12 +311,11 @@ public class IcebergConnector implements Connector {
         //     expired token (403 mid-scan). Both gates are independent; either one disables this layer.
         // The query-scoped fat handle stays on in all cases (its token is fresh within the one query). Same
         // enable/TTL/capacity as the snapshot cache, plus the table entry's own max-weight.
-        this.tableCache = (isUserSessionEnabled()
-                || IcebergScanPlanProvider.restVendedCredentialsEnabled(this.properties))
+        this.tableCache = loadsTablePerStatement
                 ? null
                 : new IcebergTableCache(
                         metaCache, tableSpec,
-                        this::cachedTableCleanup, catalogResourceTracker);
+                        this::cachedTableCleanup, catalogResourceTracker, this::loadTableForRefresh);
         // PERF-02: partition-view cache. Authorization-sensitive projection: a shared (table+snapshot-keyed, no
         // user dimension) hit would disclose one user's partition list. Its readers are all downstream of a
         // per-user resolveTableForRead today (so a hit cannot precede authz), but that safety rests entirely on
@@ -313,11 +326,6 @@ public class IcebergConnector implements Connector {
                 ? null
                 : new IcebergPartitionCache(
                         metaCache, cacheSpec("partition"));
-        // PERF-03: inferred-file-format cache. Same authorization-sensitive treatment as partitionCache (disabled
-        // under session=user, kept otherwise); readers already tolerate a null cache (resolveFileFormatName).
-        this.formatCache = isUserSessionEnabled()
-                ? null
-                : new IcebergFormatCache(metaCache, tableFactsCacheSpec);
         // PERF-05: table-comment cache, built ONLY for a REST vended-credentials catalog that is NOT session=user.
         // Plain catalogs (tableCache on) already serve the comment path from tableCache; session=user is excluded
         // because a shared comment cache would bypass the per-user loadTable authorization (a metadata disclosure).
@@ -325,7 +333,7 @@ public class IcebergConnector implements Connector {
         // decision, not a credential-leak one. Same spec as the snapshot cache (a disabled one still reads live).
         this.commentCache = (IcebergScanPlanProvider.restVendedCredentialsEnabled(this.properties)
                 && !isUserSessionEnabled())
-                ? new IcebergCommentCache(metaCache, tableFactsCacheSpec)
+                ? new IcebergCommentCache(metaCache, tableFactsCacheSpec, this::loadTableCommentForRefresh)
                 : null;
         // PERF-06: derived partition-view cache A (generic ConnectorMetadataCache). Same
         // authorization-sensitive treatment as partitionCache -- disabled (null) under iceberg.rest.session=user so
@@ -347,9 +355,47 @@ public class IcebergConnector implements Connector {
     }
 
     /**
+     * The background refresh of {@link #tableCache}: loads the raw table from the shared, session-free catalog
+     * (the cache exists only when credentials do not depend on the query), as a query's miss does.
+     */
+    private Table loadTableForRefresh(TableIdentifier identifier) {
+        return callForRefresh(identifier,
+                () -> newCatalogBackedOps().loadTable(identifier.namespace().toString(), identifier.name()));
+    }
+
+    /**
+     * The background refresh of {@link #latestSnapshotCache}: the pin a query's miss would compute, from a table
+     * whose FileIO (vended credentials included) is closed again after the read.
+     */
+    private IcebergLatestSnapshotCache.CachedSnapshot loadLatestSnapshotForRefresh(TableIdentifier identifier) {
+        return callForRefresh(identifier, () -> newCatalogBackedOps().withTable(
+                identifier.namespace().toString(), identifier.name(),
+                table -> IcebergConnectorMetadata.latestSnapshotPin(table, catalogProps, context)));
+    }
+
+    /** The background refresh of {@link #commentCache}, closing the table's FileIO after the read. */
+    private String loadTableCommentForRefresh(TableIdentifier identifier) {
+        return callForRefresh(identifier, () -> newCatalogBackedOps().withTable(
+                identifier.namespace().toString(), identifier.name(), IcebergConnectorMetadata::tableComment));
+    }
+
+    /**
+     * Runs a background refresh load as a query's load runs: within the catalog's resource generation, under the
+     * connector's authenticated, plugin-pinned context.
+     */
+    private <T> T callForRefresh(TableIdentifier identifier, Callable<T> load) {
+        try {
+            return catalogResourceTracker.call(() -> context.executeAuthenticated(load));
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to refresh cached metadata of Iceberg table " + identifier, e);
+        }
+    }
+
+    /**
      * Resolves {@code meta.cache.iceberg.table.ttl-second} (default 24h); a blank/unparseable value falls back
-     * to the default rather than failing catalog creation (best-effort, mirrors PaimonConnector). A value
-     * {@code <= 0} disables caching (the no-cache catalog reads the latest snapshot live every query).
+     * to the default rather than failing catalog creation (best-effort, mirrors PaimonConnector). {@code 0}
+     * disables caching (the no-cache catalog reads the latest snapshot live every query); {@code -1} keeps
+     * entries without expiry or background refresh, so they change only on REFRESH.
      */
     static long resolveTableCacheTtlSecond(Map<String, String> properties) {
         String raw = properties.get(TABLE_CACHE_TTL_SECOND);
@@ -366,12 +412,9 @@ public class IcebergConnector implements Connector {
     }
 
     private CacheSpec cacheSpec(String entryName) {
-        CacheSpec defaults = CacheSpec.ofConnectorTtl(
-                resolveTableCacheTtlSecond(this.properties), DEFAULT_TABLE_CACHE_CAPACITY);
-        // Normalize the legacy table knob before generic parsing can reinterpret -1 as no expiration.
-        Map<String, String> cacheProperties = new HashMap<>(this.properties);
-        cacheProperties.put(TABLE_CACHE_TTL_SECOND, Long.toString(defaults.getTtlSecond()));
-        return CacheSpec.fromProperties(cacheProperties, "iceberg", entryName, defaults);
+        CacheSpec defaults = CacheSpec.of(
+                true, resolveTableCacheTtlSecond(this.properties), DEFAULT_TABLE_CACHE_CAPACITY);
+        return CacheSpec.fromProperties(this.properties, "iceberg", entryName, defaults);
     }
 
     /**
@@ -771,13 +814,14 @@ public class IcebergConnector implements Connector {
      * {@code schema.cache.ttl-second}), so a no-cache catalog ({@code ttl-second=0}) serves FRESH schema after
      * external DDL (mirrors {@code PaimonConnector.schemaCacheTtlSecondOverride}). Absent -> no override (engine
      * default TTL). Do NOT reuse {@link #resolveTableCacheTtlSecond}, which substitutes the 24h default for a
-     * blank value and would defeat the engine default. A table entry turned off by {@code enable=false} or
-     * {@code capacity=0} is a no-cache catalog too: its latest snapshot is read live, so the schema it names must
-     * not come from the name-keyed schema cache either.
+     * blank value and would defeat the engine default. Whenever the latest snapshot is read live
+     * ({@link #tableFactsCacheSpec}: also for {@code enable=false}, {@code capacity=0}, and {@code -1} in a catalog
+     * that loads the table for every statement), the schema it names must not come from the name-keyed schema cache
+     * either, or DESC would keep listing a column that a query no longer binds after an external rename.
      */
     @Override
     public OptionalLong schemaCacheTtlSecondOverride() {
-        if (!tableFactsCacheSpec.isEnable() || tableFactsCacheSpec.getCapacity() == 0) {
+        if (!tableFactsCacheSpec.isCacheEnabled()) {
             return OptionalLong.of(0L);
         }
         String raw = properties.get(TABLE_CACHE_TTL_SECOND);
@@ -811,11 +855,6 @@ public class IcebergConnector implements Connector {
         return partitionCache;
     }
 
-    /** Test-only: the cross-query inferred-file-format cache (PERF-03), or {@code null} for a session=user catalog. */
-    IcebergFormatCache formatCacheForTest() {
-        return formatCache;
-    }
-
     /** Test-only: the table-comment cache (PERF-05), or {@code null} unless vended-credentials and non-session. */
     IcebergCommentCache commentCacheForTest() {
         return commentCache;
@@ -840,7 +879,7 @@ public class IcebergConnector implements Connector {
         // threaded for parity with the legacy single per-catalog IcebergMetadataOps.
         return new IcebergScanPlanProvider(catalogProps,
                 this::newCatalogBackedOps, context, manifestCache,
-                tableCache, formatCache, catalogResourceTracker);
+                tableCache, catalogResourceTracker);
     }
 
     @Override
@@ -911,6 +950,11 @@ public class IcebergConnector implements Connector {
         // (CREATE TABLE ... ORDER BY (...)). fe-core admits the ORDER BY clause for a plugin-driven CREATE TABLE
         // ONLY under this capability (replacing the legacy engine-name "iceberg" gate); the sort-column validation
         // (existence / type / duplicates) runs connector-side in IcebergConnectorMetadata.createTable.
+        // SUPPORTS_NESTED_VARBINARY_TYPES: iceberg has a native BINARY type to store VARBINARY in.
+        // SUPPORTS_WRITE_ONLY_DEFAULTS: an iceberg write-default applies to new rows only, so it lives in the
+        // writer schema (IcebergWriteSchemaContext) and not in the read schema. fe-core resolves DEFAULT(column)
+        // against the writer schema pinned for the write target and rejects it in a plain SELECT, instead of
+        // answering NULL from the read schema.
         EnumSet<ConnectorCapability> capabilities = EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
                 ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
                 ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE,
@@ -921,13 +965,28 @@ public class IcebergConnector implements Connector {
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_SORT_ORDER,
-                ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE);
+                ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES,
+                ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE,
+                ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES,
+                ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
         // SUPPORTS_USER_SESSION: only a REST catalog configured iceberg.rest.session=user projects the querying
         // user's delegated credential onto a per-request Iceberg REST SessionCatalog (#63068 re-migration). This
         // gates FE credential injection + shared-cache bypass; every other flavor/config authenticates with a
         // single static catalog identity and must NOT declare it (least-privilege).
         if (isUserSessionEnabled()) {
             capabilities.add(ConnectorCapability.SUPPORTS_USER_SESSION);
+        }
+        // SUPPORTS_VIEW_METADATA: only iceberg.view.dialect-mode=true on a REST or HMS catalog moves view reads
+        // to the engine's dialect-aware path. Without it the engine keeps reading one getViewDefinition per view.
+        if (catalogProps.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
+        // SUPPORTS_VIEW_DIALECT_WRITE: ALTER VIEW ... ADD/MODIFY DIALECT, only for an HMS catalog in dialect mode,
+        // whose commit compares the view's metadata location (see IcebergViewDialectWriter). Decided from the catalog's
+        // properties alone, so a catalog whose Hive configuration disables Iceberg's metastore lock declares it too,
+        // and the write itself refuses that catalog (IcebergConnectorMetadata.alterViewDialect).
+        if (catalogProps.viewDialectWritesEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE);
         }
         return capabilities;
     }
@@ -971,8 +1030,9 @@ public class IcebergConnector implements Connector {
                         ? producingCatalogFileIo : restCatalogFileIO(catalog);
                 tableOwned = catalogFileIO != null
                         ? shouldCloseTableFileIO(flavor, table.io(), catalogFileIO)
-                        : table.io() instanceof SupportsStorageCredentials
-                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty();
+                        : table.io() instanceof VendedS3FileIO
+                                || (table.io() instanceof SupportsStorageCredentials
+                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty());
             }
         } catch (Exception e) {
             LOG.warn("Failed to determine Iceberg table FileIO ownership", e);
@@ -1083,20 +1143,19 @@ public class IcebergConnector implements Connector {
                         catalogOptions.get("client-pool-cache-keys")));
                 break;
             }
-            case IcebergCatalogProperties.TYPE_GLUE:
-                // Legacy IcebergGlueMetaStoreProperties builds the catalog with conf=null.
-                conf = null;
-                break;
             case IcebergCatalogProperties.TYPE_JDBC:
                 maybeRegisterJdbcDriver();
                 conf = IcebergCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
                 break;
             default:
-                // rest / hadoop: a storage Configuration from the fe-filesystem-bound storage + raw
-                // fs./dfs./hadoop. passthrough.
+                // rest / hadoop / glue: FileIO needs the bound storage configuration, including
+                // native GCS credentials for the gs:// paths NativeGcsResolvingFileIO keeps on
+                // HadoopFileIO, plus raw fs./dfs./hadoop. passthrough.
                 conf = IcebergCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
                 break;
         }
+
+        IcebergCatalogFactory.preserveHadoopGcsFileIO(catalogProps, catalogOptions, conf);
 
         // Every REST catalog (plain or iceberg.rest.session=user) is built as a session-aware RESTSessionCatalog
         // (not the all-in-one RESTCatalog) wrapped for 401 re-authentication. The default (non-delegated) catalog
@@ -1134,13 +1193,35 @@ public class IcebergConnector implements Connector {
         if (!chosenS3.isPresent() || !"OSS".equals(chosenS3.get().providerName())) {
             throw new DorisConnectorException("Iceberg dlf catalog requires OSS storage properties");
         }
+        Map<String, String> storageHadoopConfig = buildStorageHadoopConfig();
         DlfMetaStoreProperties dlf = (DlfMetaStoreProperties) MetaStoreProviders.bindForType(
-                IcebergCatalogProperties.TYPE_DLF, properties, buildStorageHadoopConfig());
-        Configuration conf = IcebergCatalogFactory.buildDlfConfiguration(dlf.toDlfCatalogConf());
+                IcebergCatalogProperties.TYPE_DLF, properties, storageHadoopConfig);
+        Map<String, String> dlfConf = dlf.toDlfCatalogConf();
+        Configuration conf;
+        AbstractHmsMetaStoreProperties proxyHms;
+        if ("DLF_ONLY".equals(dlfConf.get("dlf.catalog.proxyMode"))) {
+            conf = IcebergCatalogFactory.buildDlfConfiguration(dlfConf);
+            proxyHms = null;
+        } else {
+            // Proxy modes also open HMS clients: preserve their URI, resources and metadata identity
+            // without running FileIO under that identity or repeating the storage overlay afterwards.
+            AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
+                    IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+            Map<String, String> overrides = hms.toHiveConfOverrides(IcebergConf.metastoreClientTimeoutSecond(context));
+            dlfConf.forEach((key, value) -> {
+                if (key.startsWith("dlf.")) {
+                    overrides.put(key, value);
+                }
+            });
+            conf = IcebergCatalogFactory.buildDlfConfiguration(hms.getConfResources(), overrides);
+            proxyHms = hms;
+        }
         Map<String, String> catalogOptions =
                 IcebergCatalogFactory.buildBaseCatalogProperties(properties, hasMetaCacheWeightLimit());
         return buildCatalogAuthenticated(IcebergCatalogProperties.TYPE_DLF, () -> {
-            DLFCatalog catalog = new DLFCatalog(chosenS3.get());
+            // Authenticator construction can initialize Hadoop UGI, so it must run under the plugin TCCL.
+            HadoopAuthenticator hmsAuth = proxyHms == null ? null : buildHmsAuthenticator(proxyHms);
+            DLFCatalog catalog = new DLFCatalog(chosenS3.get(), hmsAuth);
             catalog.setConf(conf);
             catalog.initialize(catalogName, catalogOptions);
             return catalog;
@@ -1225,7 +1306,16 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog();
+        IcebergVendedCredentials credentials = restProperties.isVendedCredentialsEnabled()
+                ? new IcebergVendedCredentials(Duration.ofSeconds(restProperties.getVendedCredentialsMaxAgeSeconds()),
+                        credentialClock)
+                : null;
+        RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
+                .uri(config.get(CatalogProperties.URI))
+                .withHeaders(RESTUtil.configHeaders(config))
+                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
+                        restProperties.isFormatVersionFenceEnabled()))
+                .build(), IcebergConnector::restCatalogFileIO, credentials);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;
@@ -1454,9 +1544,13 @@ public class IcebergConnector implements Connector {
      */
     static HadoopAuthenticator buildPluginAuthenticator(Map<String, String> properties,
             Map<String, String> storageHadoopConfig) {
-        if ("kerberos".equalsIgnoreCase(properties.get(HADOOP_SECURITY_AUTHENTICATION))) {
-            return HadoopAuthenticator.getHadoopAuthenticator(
-                    IcebergCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig));
+        // Storage bindings normalize hdfs.authentication.* and XML settings into Hadoop keys.
+        // Gating on the raw legacy key would leave FileIO using the plugin's unauthenticated UGI.
+        Configuration conf = IcebergCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
+        // XML may enable Kerberos without credentials; its SIMPLE fallback must retain the engine's storage identity.
+        AuthenticationConfig authConfig = AuthenticationConfig.getKerberosConfig(conf);
+        if (authConfig instanceof KerberosAuthenticationConfig) {
+            return HadoopAuthenticator.getHadoopAuthenticator(authConfig);
         }
         return null;
     }
@@ -1468,6 +1562,10 @@ public class IcebergConnector implements Connector {
         }
         AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
                 IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+        return buildHmsAuthenticator(hms);
+    }
+
+    private static HadoopAuthenticator buildHmsAuthenticator(AbstractHmsMetaStoreProperties hms) {
         Optional<KerberosAuthSpec> spec = hms.kerberos();
         if (spec.isPresent() && spec.get().hasCredentials()) {
             Configuration conf = IcebergCatalogFactory.assembleHiveConf(

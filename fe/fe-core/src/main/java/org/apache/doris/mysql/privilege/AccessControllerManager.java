@@ -23,6 +23,7 @@ import org.apache.doris.authorization.AccessContext;
 import org.apache.doris.authorization.AccessDeniedException;
 import org.apache.doris.authorization.AccessRequirement;
 import org.apache.doris.authorization.AuthorizedResource;
+import org.apache.doris.authorization.AuthorizedSubject;
 import org.apache.doris.authorization.DataMaskSpec;
 import org.apache.doris.authorization.ResourceKind;
 import org.apache.doris.authorization.RowFilterSpec;
@@ -46,8 +47,10 @@ import org.apache.doris.extension.loader.LoadFailure;
 import org.apache.doris.extension.loader.LoadReport;
 import org.apache.doris.extension.loader.PluginHandle;
 import org.apache.doris.extension.loader.PluginRegistry;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.plugin.PropertiesUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -68,12 +71,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * AccessControllerManager is the entry point of privilege authentication.
@@ -340,7 +345,7 @@ public class AccessControllerManager {
         // the check that provoked it, because the source answering for instance scope may well be a plugin
         // that looks at the client address, and this question is about the same statement.
         return new LegacyAccessControllerPlugin(name, controller,
-                (subject, requirement, context) -> decide(AccessTranslation.userIdentityOf(subject),
+                (subject, requirement, context) -> decide(AccessTranslation.userIdentityOf(subject, context),
                         AuthorizedResource.global(), requirement, context));
     }
 
@@ -718,7 +723,7 @@ public class AccessControllerManager {
             if (entry != null && entry.catalogId == catalog.getId()) {
                 return entry.accessController;
             }
-            lazyLoadCtlAccessController((ExternalCatalog) catalog);
+            lazyLoadCtlAccessController((ExternalCatalog) catalog, ctl);
             entry = ctlToCtlAccessController.get(ctl);
             if (entry != null && entry.catalogId == catalog.getId()) {
                 return entry.accessController;
@@ -728,7 +733,7 @@ public class AccessControllerManager {
         return defaultAccessController;
     }
 
-    private void lazyLoadCtlAccessController(ExternalCatalog catalog) {
+    private void lazyLoadCtlAccessController(ExternalCatalog catalog, String catalogName) {
         if (authorizesNothing) {
             // Same reason the constructor loaded nothing: a checkpoint Env replays a CREATE CATALOG but never
             // authorizes against it, and the source it would build here starts threads nothing stops.
@@ -736,44 +741,44 @@ public class AccessControllerManager {
         }
         CatalogAccessControllerEntry staleEntry = null;
         synchronized (this) {
-            if (!isCurrentCatalog(catalog)) {
+            if (!isCurrentCatalog(catalog, catalogName)) {
                 return;
             }
-            CatalogAccessControllerEntry entry = ctlToCtlAccessController.get(catalog.getName());
+            CatalogAccessControllerEntry entry = ctlToCtlAccessController.get(catalogName);
             if (entry != null && entry.catalogId == catalog.getId()) {
                 return;
             }
-            if (entry != null && ctlToCtlAccessController.remove(catalog.getName(), entry)) {
+            if (entry != null && ctlToCtlAccessController.remove(catalogName, entry)) {
                 staleEntry = entry;
             }
         }
-        closeEntry(catalog.getName(), staleEntry);
+        closeEntry(catalogName, staleEntry);
 
         catalog.initAccessController(false);
 
         CatalogAccessControllerEntry displaced = null;
         boolean stillCurrent;
         synchronized (this) {
-            stillCurrent = isCurrentCatalog(catalog);
+            stillCurrent = isCurrentCatalog(catalog, catalogName);
             if (stillCurrent) {
-                CatalogAccessControllerEntry entry = ctlToCtlAccessController.get(catalog.getName());
+                CatalogAccessControllerEntry entry = ctlToCtlAccessController.get(catalogName);
                 if (entry == null || entry.catalogId != catalog.getId()) {
-                    displaced = ctlToCtlAccessController.put(catalog.getName(),
+                    displaced = ctlToCtlAccessController.put(catalogName,
                             new CatalogAccessControllerEntry(catalog.getId(), defaultAccessController, false));
                 }
             }
         }
-        closeEntry(catalog.getName(), displaced);
+        closeEntry(catalogName, displaced);
         if (!stillCurrent) {
             // A DROP can complete while initAccessController() is constructing the plugin. The custom
             // publication path performs the same post-publication check; this also covers the fallback path.
-            removeAccessController(catalog.getName(), catalog.getId());
+            removeAccessController(catalogName, catalog.getId());
             return;
         }
         // If DROP won immediately after the synchronized publication, its onClose() removes this id. If DROP
         // already completed before publication, this final identity check removes the orphan ourselves.
-        if (!isCurrentCatalog(catalog)) {
-            removeAccessController(catalog.getName(), catalog.getId());
+        if (!isCurrentCatalog(catalog, catalogName)) {
+            removeAccessController(catalogName, catalog.getId());
         }
     }
 
@@ -783,6 +788,8 @@ public class AccessControllerManager {
 
     public void createAccessController(ExternalCatalog catalog, String acFactoryClassName, Map<String, String> prop,
                                        boolean isDryRun) {
+        // Rename reuses the catalog object. Keep publication and rollback tied to the original name.
+        String catalogName = catalog.getName();
         String pluginIdentifier = getPluginIdentifierForAccessController(acFactoryClassName);
         AuthorizationPlugin accessController = create(pluginIdentifier, prop);
         if (isDryRun) {
@@ -794,36 +801,36 @@ public class AccessControllerManager {
             // source shares one plugin per service and keeps an unread one for a grace period, so that the
             // CREATE this validated for does not immediately rebuild what it just tore down - but a
             // validation nothing follows does stop polling once that period is up.
-            closeAccessController(catalog.getName(), accessController);
+            closeAccessController(catalogName, accessController);
             return;
         }
 
         CatalogAccessControllerEntry displaced = null;
         boolean installed = false;
         synchronized (this) {
-            if (isCurrentCatalog(catalog)) {
-                CatalogAccessControllerEntry current = ctlToCtlAccessController.get(catalog.getName());
+            if (isCurrentCatalog(catalog, catalogName)) {
+                CatalogAccessControllerEntry current = ctlToCtlAccessController.get(catalogName);
                 if (current == null || current.catalogId != catalog.getId()) {
-                    displaced = ctlToCtlAccessController.put(catalog.getName(),
+                    displaced = ctlToCtlAccessController.put(catalogName,
                             new CatalogAccessControllerEntry(catalog.getId(), accessController, true));
                     installed = true;
                 }
             }
         }
-        closeEntry(catalog.getName(), displaced);
+        closeEntry(catalogName, displaced);
         if (!installed) {
-            closeAccessController(catalog.getName(), accessController);
+            closeAccessController(catalogName, accessController);
             return;
         }
         LOG.info("create access controller {} for catalog {}:{}",
-                acFactoryClassName, catalog.getName(), catalog.getId());
-        if (!isCurrentCatalog(catalog)) {
-            removeAccessController(catalog.getName(), catalog.getId());
+                acFactoryClassName, catalogName, catalog.getId());
+        if (!isCurrentCatalog(catalog, catalogName)) {
+            removeAccessController(catalogName, catalog.getId());
         }
     }
 
-    private boolean isCurrentCatalog(ExternalCatalog catalog) {
-        CatalogIf currentCatalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalog.getName());
+    private boolean isCurrentCatalog(ExternalCatalog catalog, String catalogName) {
+        CatalogIf currentCatalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
         return currentCatalog == catalog && currentCatalog.getId() == catalog.getId();
     }
 
@@ -970,12 +977,17 @@ public class AccessControllerManager {
      */
     public boolean decide(UserIdentity subject, AuthorizedResource resource, AccessRequirement requirement,
             AccessContext context) {
+        return decide(subject, resource, requirement, context, null);
+    }
+
+    private boolean decide(UserIdentity subject, AuthorizedResource resource, AccessRequirement requirement,
+            AccessContext context, UnaryOperator<String> tableNameKey) {
         if (resource.getKind() == ResourceKind.COLUMNS) {
             throw new IllegalArgumentException("column access is decided by decideColumns(), which"
                     + " reports which column was refused instead of a yes or no");
         }
         try {
-            ask(subject, resource, requirement, context);
+            ask(subject, resource, requirement, context, tableNameKey);
             return true;
         } catch (AccessDeniedException e) {
             if (LOG.isDebugEnabled()) {
@@ -1005,19 +1017,27 @@ public class AccessControllerManager {
     public void decideColumns(UserIdentity subject, AuthorizedResource.Columns columns,
             AccessRequirement requirement, AccessContext context) throws AuthorizationException {
         try {
-            ask(subject, columns, requirement, context);
+            ask(subject, columns, requirement, context, null);
         } catch (AccessDeniedException e) {
             throw new AuthorizationException(e.getMessage());
         }
     }
 
     private void ask(UserIdentity subject, AuthorizedResource resource, AccessRequirement requirement,
-            AccessContext context) throws AccessDeniedException {
+            AccessContext context, UnaryOperator<String> tableNameKey) throws AccessDeniedException {
         AuthorizationPlugin controller = controllerOf(resource);
-        AccessContext outer = enterCheck(context);
+        AccessContext identityContext = UserIdentityAccessContext.of(subject, context);
+        AccessContext outer = enterCheck(identityContext);
         try {
-            checkInClassLoaderOf(controller, () -> controller.checkPrivilege(
-                    AccessTranslation.subjectOf(subject), resource, requirement, context));
+            checkInClassLoaderOf(controller, () -> {
+                AuthorizedSubject authorizedSubject = AccessTranslation.subjectOf(subject);
+                if (tableNameKey != null && controller.getClass() == InternalAuthorizationPlugin.class) {
+                    ((InternalAuthorizationPlugin) controller).checkPrivilege(
+                            authorizedSubject, resource, requirement, identityContext, tableNameKey);
+                } else {
+                    controller.checkPrivilege(authorizedSubject, resource, requirement, identityContext);
+                }
+            });
         } finally {
             leaveCheck(outer);
         }
@@ -1192,6 +1212,21 @@ public class AccessControllerManager {
         return decide(currentUser, AuthorizedResource.table(ctl, db, tbl), AccessTranslation.requirementOf(wanted));
     }
 
+    /** Table authorization for ordinary REPLACE TABLE in the internal catalog. */
+    public boolean checkReplaceTableAlterPriv(ConnectContext ctx, String db, String table) {
+        if (ctx.isSkipAuth()) {
+            return true;
+        }
+        // Match Database.getTableNullable's lookup key without consulting the directory under Auth's lock.
+        Locale locale = Locale.getDefault();
+        UnaryOperator<String> tableNameKey = GlobalVariable.isStoredTableNamesLowerCase()
+                || GlobalVariable.isTableNamesCaseInsensitive() ? name -> name.toLowerCase(locale)
+                : UnaryOperator.identity();
+        return decide(ctx.getCurrentUserIdentity(), AuthorizedResource.table(InternalCatalog.INTERNAL_CATALOG_NAME,
+                db, table), AccessTranslation.requirementOf(PrivPredicate.ALTER), ConnectionAccessContext.of(ctx),
+                tableNameKey);
+    }
+
     // ==== Column ====
     // If param has ctx, we can skip auth by isSkipAuth field in ctx
     public void checkColumnsPriv(ConnectContext ctx, String ctl, String qualifiedDb, String tbl, Set<String> cols,
@@ -1319,7 +1354,7 @@ public class AccessControllerManager {
         }
         AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
         AuthorizationPlugin controller = controllerOf(table);
-        AccessContext context = ConnectionAccessContext.current();
+        AccessContext context = UserIdentityAccessContext.of(currentUser, ConnectionAccessContext.current());
         AccessContext outer = enterCheck(context);
         try {
             return answered(controller, "the data masks of " + table,
@@ -1338,7 +1373,7 @@ public class AccessControllerManager {
         Objects.requireNonNull(tbl, "require tbl object");
         AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
         AuthorizationPlugin controller = controllerOf(table);
-        AccessContext context = ConnectionAccessContext.current();
+        AccessContext context = UserIdentityAccessContext.of(currentUser, ConnectionAccessContext.current());
         AccessContext outer = enterCheck(context);
         try {
             return answered(controller, "the row filters of " + table,
@@ -1346,6 +1381,95 @@ public class AccessControllerManager {
                             AccessTranslation.subjectOf(currentUser), table, context)));
         } finally {
             leaveCheck(outer);
+        }
+    }
+
+    public DataPolicyContext captureDataPolicyContext(UserIdentity user, String ctl, String db,
+            String tbl, Set<String> cols, StatementContext statement) {
+        Set<String> columns = new LinkedHashSet<>();
+        for (String column : cols) {
+            columns.add(column.toLowerCase(Locale.ROOT));
+        }
+        AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
+        return new DataPolicyContext(controllerOf(table), AccessTranslation.subjectOf(user), table,
+                columns, UserIdentityAccessContext.of(user,
+                        ConnectionAccessContext.of(statement.getConnectContext())));
+    }
+
+    public Map<String, DataMaskSpec> evalDataMaskPolicies(DataPolicyContext policy, StatementContext statement) {
+        return statement.getOrEvaluateDataMasks(policy, () -> evalDataMaskPolicies(policy));
+    }
+
+    public Map<String, DataMaskSpec> evalDataMaskPolicies(DataPolicyContext policy) {
+        AccessContext outer = enterCheck(policy.context);
+        try {
+            return ImmutableMap.copyOf(answered(policy.controller, "the data masks of " + policy.table,
+                    inClassLoaderOf(policy.controller, () -> policy.controller.getDataMasks(
+                            policy.subject, policy.table, policy.columns, policy.context))));
+        } finally {
+            leaveCheck(outer);
+        }
+    }
+
+    public List<RowFilterSpec> evalRowFilterPolicies(DataPolicyContext policy) {
+        AccessContext outer = enterCheck(policy.context);
+        try {
+            return List.copyOf(answered(policy.controller, "the row filters of " + policy.table,
+                    inClassLoaderOf(policy.controller, () -> policy.controller.getRowFilters(
+                            policy.subject, policy.table, policy.context))));
+        } finally {
+            leaveCheck(outer);
+        }
+    }
+
+    public static final class DataPolicyContext {
+        private final AuthorizationPlugin controller;
+        private final AuthorizedSubject subject;
+        private final AuthorizedResource.Table table;
+        private final Set<String> columns;
+        private final AccessContext context;
+        private final Set<String> authenticatedRoles;
+
+        private DataPolicyContext(AuthorizationPlugin controller, AuthorizedSubject subject,
+                AuthorizedResource.Table table, Set<String> columns, AccessContext context) {
+            this.controller = controller;
+            this.subject = subject;
+            this.table = table;
+            this.columns = Set.copyOf(columns);
+            UserIdentity identity = AccessTranslation.userIdentityOf(subject, context);
+            this.authenticatedRoles = identity.getAuthenticatedRoles();
+            Optional<String> clientIp = context.getClientIp();
+            Optional<String> queryId = context.getQueryId();
+            this.context = UserIdentityAccessContext.of(identity, new AccessContext() {
+                @Override
+                public Optional<String> getClientIp() {
+                    return clientIp;
+                }
+
+                @Override
+                public Optional<String> getQueryId() {
+                    return queryId;
+                }
+            });
+        }
+
+        public boolean samePolicyScope(DataPolicyContext other) {
+            return controller == other.controller && subject.equals(other.subject)
+                    && table.equals(other.table) && columns.equals(other.columns)
+                    && authenticatedRoles.equals(other.authenticatedRoles)
+                    && context.getClientIp().equals(other.context.getClientIp());
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof DataPolicyContext && samePolicyScope((DataPolicyContext) other)
+                    && context.getQueryId().equals(((DataPolicyContext) other).context.getQueryId());
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(System.identityHashCode(controller), subject, table, columns, authenticatedRoles,
+                    context.getClientIp(), context.getQueryId());
         }
     }
 

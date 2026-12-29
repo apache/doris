@@ -35,6 +35,7 @@ import java.sql.DriverPropertyInfo;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,9 +59,12 @@ class JdbcConnectionLogDiagnosticsTest {
             params.put("jdbc_driver_url", StubDriver.class.getProtectionDomain().getCodeSource()
                     .getLocation().toURI().toString());
             Object target = type.getConstructor(int.class, Map.class).newInstance(1, params);
-            Method cacheKey = type.getDeclaredMethod("createCacheKey");
-            cacheKey.setAccessible(true);
-            String key = (String) cacheKey.invoke(target);
+            String key = null;
+            if (type != JdbcConnectionTester.class) {
+                Method cacheKey = type.getDeclaredMethod("createCacheKey");
+                cacheKey.setAccessible(true);
+                key = (String) cacheKey.invoke(target);
+            }
             Connection connection = Mockito.mock(Connection.class);
             PreparedStatement statement = Mockito.mock(PreparedStatement.class);
             ResultSet result = Mockito.mock(ResultSet.class);
@@ -69,19 +73,21 @@ class JdbcConnectionLogDiagnosticsTest {
             Mockito.when(result.next()).thenReturn(true);
             ClassLoader original = Thread.currentThread().getContextClassLoader();
             if (type == JdbcConnectionTester.class) {
-                JdbcDataSource.getDataSource().putSource(key, new HikariDataSource() {
-                    @Override
-                    public Connection getConnection() {
-                        return connection;
-                    }
-                });
+                Mockito.when(connection.getAutoCommit()).thenReturn(true);
+                Mockito.when(connection.isValid(Mockito.anyInt())).thenReturn(true);
+                Mockito.when(connection.createStatement()).thenReturn(Mockito.mock(Statement.class));
+                StubDriver.connection = connection;
             }
             try (CapturedLog capture = new CapturedLog(type)) {
                 Method initialize = type.getDeclaredMethod(type == JdbcConnectionTester.class
                         ? "openInternal" : "initializeClassLoaderAndDataSource");
                 initialize.setAccessible(true);
                 initialize.invoke(target);
-                Assertions.assertNotNull(JdbcDataSource.getDataSource().getSource(key));
+                if (key != null) {
+                    Assertions.assertNotNull(JdbcDataSource.getDataSource().getSource(key));
+                } else {
+                    Mockito.verify(connection, Mockito.atLeastOnce()).close();
+                }
                 Assertions.assertEquals(1, capture.messages.size(), capture.messages.toString());
                 String text = capture.messages.get(0);
                 Assertions.assertTrue(text.contains(type.getSimpleName()), text);
@@ -92,11 +98,13 @@ class JdbcConnectionLogDiagnosticsTest {
             } finally {
                 try {
                     // Initialization can fail before the pool is added to the cache.
-                    HikariDataSource pool = JdbcDataSource.getDataSource().getSourcesMap().remove(key);
+                    HikariDataSource pool = key == null ? null
+                            : JdbcDataSource.getDataSource().getSourcesMap().remove(key);
                     if (pool != null) {
                         pool.close();
                     }
                 } finally {
+                    StubDriver.connection = null;
                     Thread.currentThread().setContextClassLoader(original);
                 }
             }
@@ -105,9 +113,14 @@ class JdbcConnectionLogDiagnosticsTest {
 
     /** Lets real Hikari configuration load a driver without opening any external connection. */
     public static class StubDriver implements Driver {
+        private static Connection connection;
+
         @Override
         public Connection connect(String url, Properties info) throws SQLException {
-            throw new SQLException("This test driver must not open a connection");
+            if (connection == null) {
+                throw new SQLException("This test driver has no configured connection");
+            }
+            return connection;
         }
 
         @Override
