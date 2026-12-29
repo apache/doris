@@ -240,6 +240,31 @@ TEST_F(AsyncCachedRemoteFileReaderTest, sync_write_path_preserves_tablet_id) {
     EXPECT_EQ(blocks.begin()->second->tablet_id(), 10086);
 }
 
+TEST_F(AsyncCachedRemoteFileReaderTest, metadata_lookup_preserves_direct_reader_ownership) {
+    create_cache("direct_reader_ownership");
+    // Seed the cache before enabling the genuine persistent direct reader.
+    auto seed = create_reader(open_remote_file());
+    const auto hash = seed->_cache_hash;
+    IOContext ctx;
+    ctx.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    std::string buffer(4096, '\0');
+    size_t count = 0;
+    ASSERT_TRUE(seed->read_at(0, Slice(buffer), &count, &ctx).ok());
+    seed.reset();
+
+    config::enable_read_cache_file_directly = true;
+    auto reader = create_reader(open_remote_file());
+    const auto paths = FileCacheFactory::instance()->get_cache_file_by_path(hash);
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_TRUE(fs::exists(paths[0]));
+
+    // The direct reader's persistent reference does not count as an active read.
+    // A metadata lookup must not clear its genuine ownership marker.
+    const auto summary = cache()->clear_file_cache_sync();
+    EXPECT_NE(summary.find("num_cells_to_delete=1"), std::string::npos);
+    EXPECT_FALSE(fs::exists(paths[0]));
+}
+
 TEST_F(AsyncCachedRemoteFileReaderTest, external_reader_normalizes_tablet_id_for_cache_writes) {
     create_cache("cached_external_reader_tablet_id");
     FileReaderOptions options;
@@ -2654,6 +2679,86 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, speculative_fd_respects_resize_and_un
     EXPECT_TRUE(opened.expired());
     ASSERT_TRUE(set_fd_limit(2).ok());
     EXPECT_EQ(fds->get_file_reader({hash, 0}), nullptr);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, metadata_lookup_does_not_unpin_speculative_open) {
+    create_cache("adaptive_metadata_lookup");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    const auto hash = reader->_cache_hash;
+    const AccessKeyAndOffset fd_key {hash, 0};
+    auto* fds = FDCache::instance();
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext ctx;
+    ctx.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &ctx).ok());
+    ASSERT_EQ(count, expected.size());
+    fds->remove_file_reader(fd_key);
+
+    // The real metadata caller retains only paths, not FileBlockSPtrs that would
+    // artificially pin the request's block during the clear.
+    const auto paths = FileCacheFactory::instance()->get_cache_file_by_path(hash);
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_TRUE(fs::exists(paths[0]));
+    reset_adaptor();
+    seed_slow_disk();
+    ctx.enable_file_cache_io_adaptor = true;
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability;
+    mock_nowait_support(true, &capability);
+    SyncPoint::CallbackGuard open_guard;
+    SyncPoint::CallbackGuard read_guard;
+    size_t opens = 0;
+    size_t attempts = 0;
+    std::weak_ptr<FileReader> opened;
+    sync->set_call_back(
+            "LocalFileSystem::open_file_impl",
+            [&](auto&&) {
+                if (++opens == 1) {
+                    // The active covered read must be pinned even after the clear
+                    // drops queued LRU references, and before its descriptor is admitted.
+                    const auto summary = cache()->clear_file_cache_sync();
+                    EXPECT_NE(summary.find("num_cells_wait_recycle=1"), std::string::npos);
+                    EXPECT_TRUE(fs::exists(paths[0]));
+                }
+            },
+            &open_guard);
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++attempts;
+                opened = fds->get_file_reader(fd_key);
+                EXPECT_FALSE(opened.expired());
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = -EAGAIN;
+                ret->second = true;
+            },
+            &read_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    const auto before = remote->read_count();
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &ctx).ok());
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(remote->read_count(), before + 1);
+    EXPECT_EQ(remote->last_offset(), 0);
+    EXPECT_EQ(remote->last_size(), expected.size());
+
+    // The clear can finish after the covered request releases its reference.
+    // The background recycler may have already queued or completed this removal.
+    cache()->clear_file_cache_sync();
+    for (int i = 0; i < 5000 && (fs::exists(paths[0]) || !opened.expired()); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(fs::exists(paths[0]));
+    EXPECT_TRUE(opened.expired());
+    EXPECT_FALSE(fds->contains_file_reader(fd_key));
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, unsupported_nowait_skips_local_open) {

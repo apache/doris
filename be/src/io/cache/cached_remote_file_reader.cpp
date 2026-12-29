@@ -176,7 +176,8 @@ void CachedRemoteFileReader::_init_doris_table_cache() {
     _cache = FileCacheFactory::instance()->get_by_path(_cache_hash);
     if (_can_read_cache_file_directly()) {
         // this is designed for and test in doris table, external table need extra tests
-        _cache_file_readers = _cache->get_blocks_by_key(_cache_hash);
+        _cache_file_readers =
+                _cache->get_blocks_by_key(_cache_hash, /*owned_by_cached_reader=*/true);
     }
 }
 

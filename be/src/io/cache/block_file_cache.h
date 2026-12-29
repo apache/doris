@@ -317,7 +317,10 @@ public:
      */
     std::string reset_capacity(size_t new_capacity);
 
-    std::map<size_t, FileBlockSPtr> get_blocks_by_key(const UInt128Wrapper& hash);
+    // Only persistent direct readers may discount their reference during eviction.
+    // Metadata lookups must never change the ownership marker.
+    std::map<size_t, FileBlockSPtr> get_blocks_by_key(const UInt128Wrapper& hash,
+                                                      bool owned_by_cached_reader = false);
 
     /// For debug and UT
     std::string dump_structure(const UInt128Wrapper& hash);

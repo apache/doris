@@ -2854,13 +2854,16 @@ void BlockFileCache::clear_need_update_lru_blocks() {
     *_need_update_lru_blocks_length_recorder << _need_update_lru_blocks.size();
 }
 
-std::map<size_t, FileBlockSPtr> BlockFileCache::get_blocks_by_key(const UInt128Wrapper& hash) {
+std::map<size_t, FileBlockSPtr> BlockFileCache::get_blocks_by_key(const UInt128Wrapper& hash,
+                                                                  bool owned_by_cached_reader) {
     std::map<size_t, FileBlockSPtr> offset_to_block;
     SCOPED_CACHE_LOCK(_mutex, this);
     if (_files.contains(hash)) {
         for (auto& [offset, cell] : _files[hash]) {
             if (cell.file_block->state() == FileBlock::State::DOWNLOADED) {
-                cell.file_block->_owned_by_cached_reader = true;
+                if (owned_by_cached_reader) {
+                    cell.file_block->_owned_by_cached_reader = true;
+                }
                 offset_to_block.emplace(offset, cell.file_block);
             }
         }
