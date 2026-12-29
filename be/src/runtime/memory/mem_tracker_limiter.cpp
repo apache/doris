@@ -20,7 +20,6 @@
 #include <fmt/format.h>
 #include <gen_cpp/types.pb.h>
 
-#include <algorithm>
 #include <functional>
 #include <mutex>
 #include <queue>
@@ -34,7 +33,6 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "service/backend_options.h"
-#include "util/defer_op.h"
 #include "util/mem_info.h"
 
 namespace doris {
@@ -42,56 +40,6 @@ namespace doris {
 static bvar::Adder<int64_t> memory_memtrackerlimiter_cnt("memory_memtrackerlimiter_cnt");
 
 std::atomic<long> mem_tracker_limiter_group_counter(0);
-
-void MemTrackerLimiter::register_cache(const std::shared_ptr<Reclaimable>& cache) {
-    std::lock_guard lock(_caches_mutex);
-    // Publish an immutable snapshot so pressure handling never needs to allocate a list.
-    auto next = _caches ? std::make_shared<CacheList>(*_caches) : std::make_shared<CacheList>();
-    std::erase_if(*next, [](const auto& weak) { return weak.expired(); });
-    next->emplace_back(cache);
-    _caches = std::move(next);
-}
-
-bool MemTrackerLimiter::_try_reclaim(int64_t bytes, ReclaimMode mode) {
-    // Releasing a cached object can itself allocate. Do not re-enter its eviction
-    // lock, and never run a destructor while holding the registry mutex.
-    static thread_local bool reclaiming = false;
-    if (reclaiming) {
-        return false;
-    }
-    reclaiming = true;
-    Defer reset {[&] { reclaiming = false; }};
-    std::shared_ptr<const CacheList> caches;
-    {
-        std::lock_guard lock(_caches_mutex);
-        if (!_caches) {
-            return false;
-        }
-        caches = _caches;
-    }
-    // Two scanners can race for the first refund. A consuming caller must win
-    // the atomic charge before it stops, or continue to the next idle cache.
-    auto retry = [&] {
-        // Group and process pressure can exist with ample room under the query cap.
-        if (mode == ReclaimMode::RELEASE_ALL) {
-            return false;
-        }
-        if (mode == ReclaimMode::CHARGE) {
-            return try_consume_without_reclaim(bytes);
-        }
-        const auto cap = limit();
-        return cap < 0 || consumption() <= cap - bytes;
-    };
-    for (const auto& weak : *caches) {
-        if (retry()) {
-            return true;
-        }
-        if (auto cache = weak.lock()) {
-            cache->release_idle();
-        }
-    }
-    return retry();
-}
 
 MemTrackerLimiter::MemTrackerLimiter(Type type, const std::string& label, int64_t byte_limit) {
     DCHECK_GE(byte_limit, -1);

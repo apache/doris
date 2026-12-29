@@ -173,7 +173,6 @@ private:
     RuntimeProfile::Counter* _get_split_timer;
     int64_t _split_source_id;
     int _num_splits;
-    SplitPayloadCharge::FooterCache _footer_cache;
 
     Status _fetch_batch(const std::atomic_bool* scanner_stop, std::deque<FileScanSplit>* pending);
 
@@ -188,13 +187,11 @@ private:
 
 public:
     RemoteSplitSourceConnector(RuntimeState* state, RuntimeProfile::Counter* get_split_timer,
-                               int64_t split_source_id, int num_splits, int max_scanners,
-                               ShardedKVCache* cache)
+                               int64_t split_source_id, int num_splits, int max_scanners)
             : _state(state),
               _get_split_timer(get_split_timer),
               _split_source_id(split_source_id),
-              _num_splits(num_splits),
-              _footer_cache(scan_footer_cache(cache)) {
+              _num_splits(num_splits) {
         _max_scanners = max_scanners;
     }
 

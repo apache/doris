@@ -2861,7 +2861,7 @@ TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
                                                     256 * 1024);
     MockRuntimeState state;
     RuntimeProfile profile("remote_payload");
-    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1, nullptr);
+    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1);
     for (int i = 0; i < 2; ++i) {
         auto& split = source->_pending.emplace_back();
         split.range.__set_file_type(TFileType::FILE_S3);
@@ -2890,7 +2890,7 @@ TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
 
 TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1, nullptr);
+    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
     FileScanSplit range;

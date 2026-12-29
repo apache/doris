@@ -55,7 +55,7 @@ public:
                   std::shared_ptr<const FileContext> file_context = nullptr,
                   int64_t format_split_id = -1, int64_t format_split_id_end = -1,
                   bool spatial_annotations_as_bytes = true, ShardedKVCache* scan_cache = nullptr,
-                  std::shared_ptr<SplitPayloadCharge> footer_charge = nullptr);
+                  std::shared_ptr<MemTrackerLimiter> footer_tracker = nullptr);
     ~ParquetReader() override;
 
     Status init(RuntimeState* state) override;
@@ -106,7 +106,7 @@ private:
     ParquetProfile _parquet_profile; // RuntimeProfile counter set
     ParquetProfileCache* _profile_cache;
     ShardedKVCache* _scan_cache;
-    std::shared_ptr<SplitPayloadCharge> _footer_charge;
+    std::shared_ptr<MemTrackerLimiter> _footer_tracker;
     ParquetPageCacheStats _reported_page_cache_stats;
     std::optional<format::GlobalRowIdContext> _global_rowid_context; // global RowId context
     size_t _batch_size = ParquetScanScheduler::DEFAULT_READ_BATCH_SIZE;

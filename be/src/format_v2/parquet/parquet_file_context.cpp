@@ -101,10 +101,8 @@ static size_t retained_key_bytes(const TFileEncryptionInfo& info, bool include_n
     return bytes;
 }
 
-Status NativeParquetMetadata::charge_encrypted_footer(
-        const TFileEncryptionInfo& info, AuthenticatedFooterCache* cache,
-        std::shared_ptr<MemTrackerLimiter> tracker,
-        const SplitPayloadCharge::FooterCache& reclaim) {
+Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo& info,
+                                                      std::shared_ptr<MemTrackerLimiter> tracker) {
     // TopN reopens the file on an RPC worker whose own tracker outlives the query.
     SCOPED_INIT_THREAD_CONTEXT();
     const auto& allocator_tracker =
@@ -125,11 +123,7 @@ Status NativeParquetMetadata::charge_encrypted_footer(
     // in the query reservation only when its allocator has not already counted them.
     _query_charge.bytes =
             estimated_cache_bytes() + retained_key_bytes(info, tracker != allocator_tracker);
-    // Waiting until insertion to reclaim the previous file can reject a serial scan.
-    if (cache) {
-        cache->register_tracker(tracker);
-    }
-    if (!SplitPayloadCharge::try_consume(tracker, _query_charge.bytes, reclaim, cache)) {
+    if (!tracker->try_consume(_query_charge.bytes)) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
                                            _query_charge.bytes);
     }
@@ -501,7 +495,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                 const TFileEncryptionInfo* encryption_info,
                                 std::shared_ptr<const FileContext> file_context,
                                 bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache,
-                                std::shared_ptr<SplitPayloadCharge> footer_charge) {
+                                std::shared_ptr<MemTrackerLimiter> footer_tracker) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -520,7 +514,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     // identical HDFS paths from different nameservices, while an unknown mutable version bypasses
     // both caches rather than reusing an overwritten file of the same size.
     auto* meta_cache = ExecEnv::GetInstance()->file_meta_cache();
-    const auto physical_cache_key = build_page_cache_file_key(*native_file, file_description);
+    auto physical_cache_key = build_page_cache_file_key(*native_file, file_description);
     // Process caches remain plaintext-only. Authenticated reuse belongs to the scan and also
     // identifies its resolved DEKs, so one query's key can never authorize another query.
     auto meta_cache_key = encryption_info == nullptr ? physical_cache_key : std::string();
@@ -565,8 +559,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
         // Keep encrypted parents out of row-group refinement: each child would otherwise
         // copy and hash the full per-file column-key map. Scan-local reuse is independent.
         loaded->has_stable_identity = has_stable_meta_cache_identity;
-        auto parse = [&](std::unique_ptr<NativeParquetMetadata>* parsed,
-                         AuthenticatedFooterCache* cache) -> Status {
+        auto parse = [&](std::unique_ptr<NativeParquetMetadata>* parsed) -> Status {
             size_t native_footer_size = 0;
             auto footer_status = parse_native_parquet_footer(
                     native_file, parsed, &native_footer_size, io_ctx, enable_mapping_timestamp_tz,
@@ -577,22 +570,22 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             }
             ++native_footer_read_calls;
             if (encryption_info) {
-                RETURN_IF_ERROR((*parsed)->charge_encrypted_footer(
-                        *encryption_info, cache, footer_charge ? footer_charge->tracker() : nullptr,
-                        footer_charge ? footer_charge->footer_cache()
-                                      : SplitPayloadCharge::FooterCache {}));
+                RETURN_IF_ERROR(
+                        (*parsed)->charge_encrypted_footer(*encryption_info, footer_tracker));
             }
             return Status::OK();
         };
         if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
-            auto cache = scan_footer_cache(scan_cache);
+            auto cache = scan_cache->get<AuthenticatedFooterCache>(
+                    "parquet-authenticated-footers",
+                    [] { return std::make_shared<AuthenticatedFooterCache>(); });
             bool cold = false;
             RETURN_IF_ERROR(cache->get_or_load(
                     file_identity, &loaded->metadata_owner,
                     [&](AuthenticatedFooterCache::Metadata* owner) -> Status {
                         cold = true;
                         std::unique_ptr<NativeParquetMetadata> parsed;
-                        RETURN_IF_ERROR(parse(&parsed, cache.get()));
+                        RETURN_IF_ERROR(parse(&parsed));
                         auto charge = authenticated_footer_charge(*parsed, file_identity,
                                                                   *encryption_info);
                         *owner = cache->put(file_identity, std::move(parsed), charge);
@@ -607,10 +600,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             ++native_footer_cache_hits;
         } else {
             std::unique_ptr<NativeParquetMetadata> parsed;
-            // A phase-two fetch has no reuse cache. Its mapping may still refer weakly
-            // to idle scan metadata that can be reclaimed before refusing admission.
-            auto reclaim = encryption_info ? scan_footer_cache(scan_cache) : nullptr;
-            RETURN_IF_ERROR(parse(&parsed, reclaim.get()));
+            RETURN_IF_ERROR(parse(&parsed));
             if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
                 meta_cache->insert(meta_cache_key, parsed.release(),
                                    &loaded->metadata_cache_handle);
@@ -633,11 +623,10 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     native_metadata = shared_file_context->metadata;
     DORIS_CHECK(native_metadata != nullptr);
 
-    auto page_cache_file_key = build_page_cache_file_key(*native_file, file_description);
     native_page_cache_enabled =
-            encryption_info == nullptr && enable_page_cache && !page_cache_file_key.empty();
+            encryption_info == nullptr && enable_page_cache && !physical_cache_key.empty();
     // Native page readers use the FileDescription-derived immutable identity directly.
-    native_page_cache_file_key = page_cache_file_key;
+    native_page_cache_file_key = std::move(physical_cache_key);
     return Status::OK();
 }
 

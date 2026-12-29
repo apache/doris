@@ -191,8 +191,7 @@ private:
     static Status _register_external_range(IdFileMap& mappings, int plan_node_id,
                                            const FileScanSplit& split, bool enable_file_meta_cache,
                                            uint32_t* file_id,
-                                           const std::shared_ptr<MemTrackerLimiter>& tracker,
-                                           ShardedKVCache* cache = nullptr);
+                                           const std::shared_ptr<MemTrackerLimiter>& tracker);
     Status _create_global_rowid_context(std::optional<format::GlobalRowIdContext>* context) const;
     Status _generate_partition_values(const TFileRangeDesc& range,
                                       std::map<std::string, Field>* partition_values) const;

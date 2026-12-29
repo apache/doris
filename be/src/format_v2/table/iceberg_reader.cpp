@@ -1584,8 +1584,7 @@ Status IcebergTableReader::_init_delete_predicates(const TTableFormatFileDesc& t
     // to keep oversized splits from leaving delete paths and indexes in the scan cache.
     constexpr int64_t MAX_CACHED_RANGE_BYTES = 8LL << 20;
     if (_range_charge && _range_charge->bytes() > MAX_CACHED_RANGE_BYTES) {
-        RETURN_IF_ERROR(SplitPayloadCharge::reserve(0, _range_charge->tracker(), &_delete_charge,
-                                                    _range_charge->footer_cache()));
+        RETURN_IF_ERROR(SplitPayloadCharge::reserve(0, _range_charge->tracker(), &_delete_charge));
     }
     // A deletion vector supersedes position deletes but not equality deletes.
     if (has_position && _deletion_vector == nullptr) {
@@ -2120,8 +2119,7 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         auto owner = std::make_shared<OwnedPredicate>();
         const auto bytes = _equality_predicate_bytes(compared.delete_block, key_exprs);
         RETURN_IF_ERROR(SplitPayloadCharge::reserve(cast_set<int64_t>(bytes),
-                                                    _delete_charge->tracker(), &owner->charge,
-                                                    _delete_charge->footer_cache()));
+                                                    _delete_charge->tracker(), &owner->charge));
         owner->predicate = make_predicate();
         delete_predicate = std::shared_ptr<EqualityDeletePredicate>(owner, owner->predicate.get());
     } else {
@@ -2213,7 +2211,7 @@ Status IcebergTableReader::_build_equality_index(EqualityDeleteFilter* result) c
     auto owner = std::make_shared<OwnedIndex>();
     const auto bytes = result->delete_block.rows() * sizeof(EqualityDeleteHashIndex::Entry);
     RETURN_IF_ERROR(SplitPayloadCharge::reserve(cast_set<int64_t>(bytes), _delete_charge->tracker(),
-                                                &owner->charge, _delete_charge->footer_cache()));
+                                                &owner->charge));
     owner->index = EqualityDeletePredicate::build_hash_index(result->delete_block);
     result->hash_index = std::shared_ptr<const EqualityDeleteHashIndex>(owner, owner->index.get());
     return Status::OK();

@@ -239,7 +239,7 @@ Status RemoteSplitSourceConnector::_fetch_batch(const std::atomic_bool* scanner_
         for (auto& range : location.scan_range.ext_scan_range.file_scan_range.ranges) {
             auto& next = pending->emplace_back();
             RETURN_IF_ERROR(SplitPayloadCharge::acquire(range, _state->query_mem_tracker(),
-                                                        &next.payload_charge, _footer_cache));
+                                                        &next.payload_charge));
             next.range = std::move(range);
         }
     }

@@ -194,9 +194,6 @@ doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker c
                         PrettyPrinter::print_bytes(size), wg_ptr->memory_debug_string());
                 _limiter_tracker->release(size);         // rollback
                 _limiter_tracker->shrink_reserved(size); // rollback
-                // The next group refresh observes the eviction. Do not subtract
-                // credits from a snapshot that may already include the release.
-                _limiter_tracker->release_idle_caches();
                 return doris::Status::Error<ErrorCode::WORKLOAD_GROUP_MEMORY_EXCEEDED>(err_msg);
             }
         } else {
@@ -215,8 +212,6 @@ doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker c
             if (wg_ptr) {
                 wg_ptr->sub_wg_refresh_interval_memory_growth(size); // rollback
             }
-            // Roll back every tentative reservation before releasing idle allocations.
-            _limiter_tracker->release_idle_caches();
             return doris::Status::Error<ErrorCode::PROCESS_MEMORY_EXCEEDED>(err_msg);
         }
     } else {

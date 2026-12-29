@@ -643,8 +643,7 @@ Status FileScannerV2::read_by_rows(const TFileRangeDesc& range, const std::list<
         // The fetch range has shed its delete files. Weigh the remaining fields on the
         // original query, even though the second-phase worker has a separate tracker.
         RETURN_IF_ERROR(SplitPayloadCharge::acquire(range, payload_charge->tracker(),
-                                                    &_current_split.payload_charge,
-                                                    payload_charge->footer_cache()));
+                                                    &_current_split.payload_charge));
     }
     auto status = _read_by_rows_wrapped(range, row_ids, result_block, init_reader_ms, get_block_ms);
     // Phase-two materialization must return every requested row or fail, even when ordinary
@@ -912,8 +911,7 @@ bool FileScannerV2::_should_enable_file_meta_cache() const {
 Status FileScannerV2::_register_external_range(IdFileMap& mappings, int plan_node_id,
                                                const FileScanSplit& split,
                                                bool enable_file_meta_cache, uint32_t* file_id,
-                                               const std::shared_ptr<MemTrackerLimiter>& tracker,
-                                               ShardedKVCache* cache) {
+                                               const std::shared_ptr<MemTrackerLimiter>& tracker) {
     const auto& range = split.source_identity_range();
     const bool encrypted = range.table_format_params.iceberg_params.__isset.encryption_info;
     // Siblings reuse the parent's mapping. Avoid reserving another full descriptor just to
@@ -928,8 +926,7 @@ Status FileScannerV2::_register_external_range(IdFileMap& mappings, int plan_nod
     if (encrypted && !split.payload_charge) {
         // Eager ranges have no RPC reservation. Their mapping still owns an independent
         // copy and must carry the query budget through the second-phase footer open.
-        RETURN_IF_ERROR(
-                SplitPayloadCharge::acquire(range, tracker, &charge, scan_footer_cache(cache)));
+        RETURN_IF_ERROR(SplitPayloadCharge::acquire(range, tracker, &charge));
     } else {
         RETURN_IF_ERROR(SplitPayloadCharge::duplicate(split.payload_charge, &charge));
     }
@@ -949,7 +946,7 @@ Status FileScannerV2::_create_global_rowid_context(
     uint32_t file_id;
     RETURN_IF_ERROR(_register_external_range(
             *id_file_map, _local_state->cast<FileScanLocalState>().parent_id(), _current_split,
-            _should_enable_file_meta_cache(), &file_id, _state->query_mem_tracker(), _kv_cache));
+            _should_enable_file_meta_cache(), &file_id, _state->query_mem_tracker()));
     *context = format::GlobalRowIdContext {
             .version = IdManager::ID_VERSION,
             .backend_id = BackendOptions::get_backend_id(),
@@ -977,8 +974,7 @@ Status FileScannerV2::_reserve_partition_values(const TFileRangeDesc& range,
         }
     }
     return bytes == 0 ? Status::OK()
-                      : SplitPayloadCharge::reserve(bytes, source->tracker(), charge,
-                                                    source->footer_cache());
+                      : SplitPayloadCharge::reserve(bytes, source->tracker(), charge);
 }
 
 Status FileScannerV2::_generate_partition_values(

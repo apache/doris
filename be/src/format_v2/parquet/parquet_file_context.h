@@ -56,8 +56,6 @@ struct ParquetLocalReadAhead {
     size_t max_per_column;
 };
 
-class AuthenticatedFooterCache;
-
 // V2-owned footer/schema tree. Production planning and decoding consume this object directly;
 // Arrow metadata is intentionally not materialized from the serialized footer.
 class NativeParquetMetadata {
@@ -69,9 +67,7 @@ public:
     NativeParquetMetadata& operator=(const NativeParquetMetadata&) = delete;
 
     Status charge_encrypted_footer(const TFileEncryptionInfo& info,
-                                   AuthenticatedFooterCache* cache = nullptr,
-                                   std::shared_ptr<MemTrackerLimiter> tracker = nullptr,
-                                   const SplitPayloadCharge::FooterCache& reclaim = {});
+                                   std::shared_ptr<MemTrackerLimiter> tracker = nullptr);
 
     Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
                        bool spatial_annotations_as_bytes = false);
@@ -196,7 +192,7 @@ struct ParquetFileContext {
                 const TFileEncryptionInfo* encryption_info = nullptr,
                 std::shared_ptr<const FileContext> file_context = nullptr,
                 bool spatial_annotations_as_bytes = false, ShardedKVCache* scan_cache = nullptr,
-                std::shared_ptr<SplitPayloadCharge> footer_charge = nullptr);
+                std::shared_ptr<MemTrackerLimiter> footer_tracker = nullptr);
     bool can_refine_physical_splits() const;
     Status load_native_offset_indexes(
             int row_group_id, const std::unordered_set<int>& leaf_column_ids,

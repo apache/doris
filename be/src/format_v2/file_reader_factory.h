@@ -23,7 +23,7 @@
 #include "format_v2/file_format.h"
 #include "format_v2/file_reader.h"
 namespace doris {
-class SplitPayloadCharge;
+class MemTrackerLimiter;
 class SlotDescriptor;
 class ShardedKVCache;
 } // namespace doris
@@ -61,7 +61,7 @@ struct FileReaderServices {
     RuntimeProfile* profile = nullptr;
     parquet::ParquetProfileCache* parquet_profile_cache = nullptr;
     ShardedKVCache* encrypted_file_cache = nullptr;
-    std::shared_ptr<SplitPayloadCharge> footer_charge = nullptr;
+    std::shared_ptr<MemTrackerLimiter> footer_tracker = nullptr;
 };
 struct FileDecodeOptions {
     bool mapping_timestamp_tz = false;

@@ -23,7 +23,6 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
-#include <utility>
 
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
@@ -43,8 +42,6 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
-#include "runtime/workload_group/workload_group.h"
-#include "runtime/workload_group/workload_group_manager.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -186,38 +183,6 @@ TEST_F(FfiPaimonWriteBackendTest,
     EXPECT_GT(_state->query_mem_tracker()->consumption(), _initial_query_memory);
     EXPECT_TRUE(retry_backend.close().ok());
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
-}
-
-DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RetryGroupAdmissionAfterIdleScanRelease) {
-    config::paimon_rust_writer_memory_limit_bytes = 16 * 1024 * 1024;
-}
-
-TEST_F(FfiPaimonWriteBackendTest, RetryGroupAdmissionAfterIdleScanRelease) {
-    constexpr int64_t mib = 1 << 20;
-    struct Cache final : MemTrackerLimiter::Reclaimable {
-        explicit Cache(MemTrackerLimiter& owner) : tracker(owner) { tracker.consume(idle); }
-        ~Cache() override { tracker.release(idle); }
-        void release_idle() override { tracker.release(std::exchange(idle, 0)); }
-        MemTrackerLimiter& tracker;
-        int64_t idle = 80 * mib;
-    };
-    const auto original = MemInfo::mem_limit();
-    Defer restore {[&] { MemInfo::set_mem_limit_for_test(original); }};
-    MemInfo::set_mem_limit_for_test(10000 * mib);
-    WorkloadGroupMgr groups;
-    WorkloadGroupInfo info {.id = 1,
-                            .memory_limit = 100 * mib,
-                            .max_memory_percent = 1,
-                            .memory_high_watermark = 85};
-    auto group = groups.get_or_create_workload_group(info);
-    ASSERT_TRUE(_query_ctx->set_workload_group(group).ok());
-    auto tracker = _state->query_mem_tracker();
-    auto cache = std::make_shared<Cache>(*tracker);
-    tracker->register_cache(cache);
-    // The tentative writer credit fits the query but puts the group over 85 MiB.
-    ASSERT_TRUE(open().ok());
-    EXPECT_EQ(cache->idle, 0);
-    EXPECT_EQ(tracker->consumption(), _initial_query_memory + 16 * mib);
 }
 
 TEST_F(FfiPaimonWriteBackendTest, WritesDpcmAndReleasesFixedBudget) {

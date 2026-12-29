@@ -1634,7 +1634,7 @@ Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader
                                               ? nullptr
                                               : _file_reader_services->parquet_profile_cache,
              .encrypted_file_cache = _encrypted_file_cache,
-             .footer_charge = _range_charge},
+             .footer_tracker = _range_charge ? _range_charge->tracker() : nullptr},
             decode,
             {.params = _scan_params,
              .slots = _file_slot_descs,

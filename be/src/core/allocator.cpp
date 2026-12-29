@@ -132,9 +132,6 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
     std::string err_msg;
     if (sys_memory_exceed(size, &err_msg)) {
         auto* thread_mem_ctx = doris::thread_context()->thread_mem_tracker_mgr.get();
-        // The system gate runs before the query limit check. Free idle data before
-        // GC, but keep the process memory sample authoritative for admission.
-        thread_mem_ctx->limiter_mem_tracker()->release_idle_caches();
         if (thread_mem_ctx->wait_gc()) {
 #ifdef BE_TEST
             TEST_SYNC_POINT("Allocator::sys_memory_check:wait_gc");

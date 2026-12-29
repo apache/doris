@@ -50,7 +50,7 @@ Status FileReaderFactory::create(FileFormat format, FileReadResource resource,
                 resource.split_end,
                 // Initial data and delete slices have no parent context. Reuse is scoped to the scan.
                 semantics.spatial == SpatialRepresentation::BINARY, services.encrypted_file_cache,
-                services.footer_charge);
+                services.footer_tracker);
         return Status::OK();
     case FileFormat::ORC:
         *reader = std::make_unique<orc::OrcReader>(properties, file, services.io_ctx,

@@ -19,13 +19,11 @@
 #include <list>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
 #include "common/status.h"
-#include "runtime/memory/mem_tracker_limiter.h"
 #include "util/defer_op.h"
 
 namespace doris::format::parquet {
@@ -33,8 +31,7 @@ class NativeParquetMetadata;
 
 // One fixed scan-cache slot bounds both metadata and index overhead. A scan with many files
 // must not leave one unbounded outer-cache entry per authenticated footer.
-class AuthenticatedFooterCache : public std::enable_shared_from_this<AuthenticatedFooterCache>,
-                                 public MemTrackerLimiter::Reclaimable {
+class AuthenticatedFooterCache {
 public:
     static constexpr size_t MAX_BYTES = 64ULL << 20;
     static constexpr size_t MAX_ENTRIES = 8;
@@ -93,26 +90,6 @@ public:
         return Status::OK();
     }
 
-    void register_tracker(const std::shared_ptr<MemTrackerLimiter>& tracker) {
-        std::call_once(_register_once, [&] {
-            if (auto self = weak_from_this().lock()) {
-                _owner = tracker;
-                tracker->register_cache(self);
-            }
-        });
-    }
-
-    template <typename Charge>
-    bool try_charge(Charge&& charge) {
-        if (charge()) {
-            return true;
-        }
-        _evict_idle();
-        return charge();
-    }
-
-    void release_idle() override;
-
     std::shared_ptr<const NativeParquetMetadata> put(
             const std::string& identity, std::shared_ptr<const NativeParquetMetadata> metadata,
             size_t bytes) {
@@ -122,9 +99,6 @@ public:
         }
         // The last owner may free a large schema and its key owners. Destroy victims only
         // after unlocking so unrelated opens do not wait for that teardown.
-        // Regular insertions may tear down victims concurrently. Only a failed
-        // admission needs to wait for all of those releases.
-        std::shared_lock reclaim(_reclamation);
         std::list<Entry> evicted;
         std::lock_guard<std::mutex> lock(_mutex);
         auto found = _entries.find(identity);
@@ -151,25 +125,6 @@ public:
     }
 
 private:
-    void _evict_idle() {
-        // Another miss may already have detached the idle entries. Wait for their
-        // destructors to return the bytes, then retry even if this caller found none.
-        std::unique_lock reclaim(_reclamation);
-        {
-            std::list<Entry> idle;
-            std::lock_guard lock(_mutex);
-            for (auto it = _lru.begin(); it != _lru.end();) {
-                if (it->metadata.use_count() == 1) {
-                    _bytes -= it->bytes;
-                    _entries.erase(it->identity);
-                    idle.splice(idle.end(), _lru, it++);
-                } else {
-                    ++it;
-                }
-            }
-        }
-    }
-
     struct Pending {
         std::mutex mutex;
         Metadata metadata;
@@ -184,9 +139,6 @@ private:
         return found->second->metadata;
     }
 
-    std::once_flag _register_once;
-    std::weak_ptr<MemTrackerLimiter> _owner;
-    std::shared_mutex _reclamation;
     std::mutex _mutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;
     std::list<Entry> _lru;
