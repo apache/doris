@@ -241,6 +241,9 @@ message ClusterPB {
     // Timestamp in seconds of the latest cluster status transition. Unlike mtime, this is not
     // changed by cluster metadata updates such as rename, endpoint, or properties changes.
     optional int64 cluster_status_mtime = 15;
+    // Older MS replicas can change cluster_status without updating either timestamp.
+    // This records which status the timestamp above belongs to.
+    optional ClusterStatus cluster_status_at_mtime = 16;
 }
 
 message NodeInfoPB {

@@ -35,6 +35,7 @@
 #include "common/util.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-service/meta_service_tablet_stats.h"
 #include "meta-store/document_message.h"
 #include "meta-store/keys.h"
 #include "meta-store/meta_reader.h"
@@ -1479,6 +1480,58 @@ TEST(MetaServiceJobVersionedReadTest, CompactionJobTest) {
     }
 }
 
+TEST(MetaServiceJobTest, CompactionFinishPreservesConcurrentLoadOwner) {
+    auto service = get_meta_service();
+    MOCK_GET_INSTANCE_ID(instance_id);
+    constexpr int64_t tablet_id = 4;
+    ASSERT_NO_FATAL_FAILURE(create_tablet(service.get(), 1, 2, 3, tablet_id, false));
+    ASSERT_NO_FATAL_FAILURE(
+            insert_rowsets(service->txn_kv().get(), 1, 2, 3, tablet_id,
+                           {create_rowset(tablet_id, 2, 2), create_rowset(tablet_id, 3, 3)}));
+    StartTabletJobResponse start;
+    start_compaction_job(service.get(), tablet_id, "job", "be", 0, 0,
+                         TabletCompactionJobPB::CUMULATIVE, start, {2, 3});
+    ASSERT_EQ(start.status().code(), MetaServiceCode::OK);
+    auto output = create_rowset(tablet_id, 2, 3);
+    CreateRowsetResponse rowset;
+    prepare_rowset(service.get(), output, rowset);
+    ASSERT_EQ(rowset.status().code(), MetaServiceCode::OK);
+    commit_rowset(service.get(), output, rowset);
+    ASSERT_EQ(rowset.status().code(), MetaServiceCode::OK);
+
+    // Publish a later load's owner after finish has read and staged its stats. Only the
+    // aggregate key overlaps. On retry the compaction must preserve the committed owner.
+    const bool old_retry = config::enable_retry_txn_conflict;
+    DORIS_CLOUD_DEFER {
+        config::enable_retry_txn_conflict = old_retry;
+    };
+    config::enable_retry_txn_conflict = true;
+    bool published = false;
+    SyncPoint::get_instance()->set_call_back(
+            "process_compaction_job::loop_input_done", [&](auto&&) {
+                if (published) return;
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+                MetaServiceCode code = MetaServiceCode::OK;
+                std::string msg;
+                update_tablet_last_active_cluster({instance_id, 1, 2, 3, tablet_id}, "writer", 123,
+                                                  txn, code, msg);
+                ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+                published = true;
+            });
+    FinishTabletJobResponse finish;
+    finish_rowset_compaction_job(service.get(), tablet_id, "job", TabletCompactionJobPB::CUMULATIVE,
+                                 output, 2, 4, finish);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(finish.status().code(), MetaServiceCode::OK) << finish.status().msg();
+    TabletStatsPB stats;
+    ASSERT_NO_FATAL_FAILURE(get_tablet_stats(service.get(), tablet_id, stats));
+    EXPECT_EQ(stats.last_active_cluster_id(), "writer");
+    EXPECT_EQ(stats.last_active_time_ms(), 123);
+    EXPECT_EQ(stats.cumulative_compaction_cnt(), 1);
+}
+
 // GoogleTest assertions inflate this linear owner-check matrix's complexity metric.
 TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
      CompactionOwnerCheckGuardsJobCreation) {
@@ -1503,7 +1556,7 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     constexpr int64_t index_id = 102;
     constexpr int64_t partition_id = 103;
     constexpr int64_t tablet_id = 104;
-    constexpr int num_tablets = 12;
+    constexpr int num_tablets = 15;
     for (int i = 0; i < num_tablets; ++i) {
         create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id + i, false);
     }
@@ -1528,16 +1581,20 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     const int64_t expired_s = now_s - config::compaction_cluster_takeover_timeout_ms / 1000 - 60;
     // owner_status_mtime_s < 0 leaves cluster_status_mtime unset, so mtime is used instead.
     auto put_instance = [&](bool with_owner, ClusterStatus owner_status,
-                            int64_t owner_status_mtime_s, int64_t owner_mtime_s) {
+                            int64_t owner_status_mtime_s, int64_t owner_mtime_s,
+                            std::optional<ClusterStatus> recorded_status = std::nullopt) {
         InstanceInfoPB instance;
         instance.set_instance_id(test_instance_id);
         if (with_owner) {
             auto* owner = instance.add_clusters();
             owner->set_cluster_id("owner-a");
             owner->set_type(ClusterPB::COMPUTE);
-            owner->set_cluster_status(owner_status);
+            if (owner_status != ClusterStatus::UNKNOWN) {
+                owner->set_cluster_status(owner_status);
+            }
             if (owner_status_mtime_s >= 0) {
                 owner->set_cluster_status_mtime(owner_status_mtime_s);
+                owner->set_cluster_status_at_mtime(recorded_status.value_or(owner_status));
             }
             owner->set_mtime(owner_mtime_s);
             owner->add_nodes()->set_cloud_unique_id("shared-node");
@@ -1556,7 +1613,7 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     int tablet_offset = 0;
     auto start = [&](std::string_view requester_cluster_id,
                      TabletCompactionJobPB::CompactionType type = TabletCompactionJobPB::CUMULATIVE,
-                     bool skip_owner_check = false) {
+                     std::optional<bool> skip_owner_check = false) {
         EXPECT_LT(tablet_offset, num_tablets);
         const int64_t target_tablet_id = tablet_id + tablet_offset++;
         StartTabletJobRequest req;
@@ -1573,8 +1630,8 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
         compaction->set_type(type);
         compaction->set_expiration(time(nullptr) + 30);
         compaction->set_lease(time(nullptr) + 20);
-        if (skip_owner_check) {
-            compaction->set_skip_owner_check(true);
+        if (skip_owner_check.has_value()) {
+            compaction->set_skip_owner_check(*skip_owner_check);
         }
         StartTabletJobResponse res;
         brpc::Controller cntl;
@@ -1596,7 +1653,21 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     // Both groups share a cloud unique ID. Only the healthy owner may compact.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::NORMAL, now_s, now_s));
     EXPECT_EQ(start("owner-a"), MetaServiceCode::OK);
+    // The reply was lost. A load by B must not invalidate the already registered job.
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    MetaServiceCode code = MetaServiceCode::OK;
+    std::string msg;
+    update_tablet_last_active_cluster(
+            {test_instance_id, table_id, index_id, partition_id, tablet_id}, "owner-b", 20, txn,
+            code, msg);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    --tablet_offset;
+    EXPECT_EQ(start("owner-a"), MetaServiceCode::OK);
+
     EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
+    // Old BEs send neither field, even for BUILD INDEX. New BEs explicitly set false.
+    EXPECT_EQ(start("", TabletCompactionJobPB::BASE, std::nullopt), MetaServiceCode::OK);
     // Neither a missing group nor an unknown group identifies the owner.
     EXPECT_EQ(start(""), MetaServiceCode::STALE_TABLET_CACHE);
     EXPECT_EQ(start("unknown-group"), MetaServiceCode::STALE_TABLET_CACHE);
@@ -1611,9 +1682,26 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, expired_s, now_s));
     EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
+    // An old MS changed NORMAL to SUSPENDED without updating the status clock.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, expired_s, expired_s,
+                                         ClusterStatus::NORMAL));
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    ASSERT_EQ(txn->get(instance_key({test_instance_id}), &value), TxnErrorCode::TXN_OK);
+    InstanceInfoPB repaired;
+    ASSERT_TRUE(repaired.ParseFromString(value));
+    ASSERT_GT(repaired.clusters_size(), 0);
+    EXPECT_EQ(repaired.clusters(0).cluster_status_at_mtime(), ClusterStatus::SUSPENDED);
+    EXPECT_GE(repaired.clusters(0).cluster_status_mtime(), now_s);
+
     // A cluster that never had its status change recorded falls back to mtime.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::MANUAL_SHUTDOWN, -1, expired_s));
     EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
+
+    // Older clusters without an explicit status are NORMAL in get_cluster_status.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::UNKNOWN, -1, expired_s));
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
 
     // A dropped owner is taken over at once.
     ASSERT_NO_FATAL_FAILURE(put_instance(false, ClusterStatus::NORMAL, now_s, now_s));
@@ -1951,6 +2039,13 @@ TEST(MetaServiceJobVersionedReadTest, SchemaChangeJobTest) {
 
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        // An older MS may replace the aggregate with ownerless compact stats. The existing
+        // load document must still identify the owner without adding a new version.
+        TabletStatsPB inherited;
+        ASSERT_EQ(versioned::document_get(txn.get(), new_load_stats_key, &inherited, nullptr),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(inherited.last_active_cluster_id(), "cluster_a");
+        EXPECT_EQ(inherited.last_active_time_ms(), last_active_time_ms);
 
         TabletStatsPB versioned_compact_stats;
         ASSERT_EQ(versioned::document_get(

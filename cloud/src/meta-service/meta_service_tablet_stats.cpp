@@ -193,9 +193,8 @@ void copy_last_active_cluster_info(const TabletStatsPB& source, TabletStatsPB& t
     }
 }
 
-// Heavy schema change records the new tablet's owner only in the aggregate stats key, so that a
-// newer versioned load stats document cannot shadow a pending lazy commit. Every owner read
-// therefore overlays the aggregate owner onto the versioned load stats.
+// Older tablets may carry an owner only in the aggregate key. Keep it authoritative when
+// present, and retain the versioned owner if an older compaction cleared the aggregate.
 static void overlay_aggregate_last_active_cluster_info(const TabletStatsPB& aggregate,
                                                        TabletStatsPB& effective) {
     if (has_valid_last_active_cluster(aggregate)) {
@@ -260,8 +259,7 @@ void internal_get_load_tablet_stats(MetaServiceCode& code, std::string& msg,
         }
         merge_tablet_stats(stats, detached_stats);
     } else {
-        // Heavy schema change updates only the aggregate owner, so always consult the exact
-        // aggregate key, even when the versioned document already has an owner.
+        // Check the aggregate even when the versioned document already has an owner.
         std::string aggregate_key =
                 stats_tablet_key({instance_id, tablet_idx.table_id(), tablet_idx.index_id(),
                                   tablet_idx.partition_id(), tablet_id});

@@ -438,7 +438,8 @@ void CloudTabletMgr::sync_tablets(const CountDownLatch& stop_latch) {
         if (!tablet) {
             continue;
         }
-        const bool needs_rowsets = tablet->last_sync_rowsets_time_s <= stale_before;
+        const int64_t last_sync_rowsets = tablet->last_sync_rowsets_time_s.load();
+        const bool needs_rowsets = last_sync_rowsets <= stale_before;
         Work work {
                 .tablet = weak_tablet,
                 // Pulling rowsets implies pulling the tablet meta: the rowsets we are about
@@ -449,9 +450,8 @@ void CloudTabletMgr::sync_tablets(const CountDownLatch& stop_latch) {
         if (!work.needs_meta && !work.needs_rowsets) {
             continue;
         }
-        due.emplace(
-                std::min(tablet->last_sync_tablet_meta_time_s, tablet->last_sync_rowsets_time_s),
-                std::move(work));
+        due.emplace(std::min(tablet->last_sync_tablet_meta_time_s, last_sync_rowsets),
+                    std::move(work));
     }
 
     int num_sync = 0;
@@ -518,21 +518,12 @@ Status CloudTabletMgr::get_topn_tablets_to_compact(
 
     using namespace std::chrono;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    auto skip = [now, compaction_type](CloudTablet* t) {
-        auto* cloud_cluster_info = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info());
-
+    auto* cloud_cluster_info = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info());
+    auto skip = [now, compaction_type, cloud_cluster_info](CloudTablet* t) {
         if (config::enable_standby_passive_compaction && cloud_cluster_info->is_in_standby()) {
             if (t->fetch_add_approximate_num_rowsets(0) < config::max_tablet_version_num * config::standby_compaction_version_ratio) {
                 return true;
             }
-        }
-
-        // Compaction read-write separation: skip tablets that should be compacted by other clusters.
-        // Placed after standby check so standby invariants (version count threshold) are preserved.
-        // A tablet whose cached owner is too old is not skipped: prepare_compact syncs it first.
-        if (!CloudClusterInfo::owner_cache_expired(t) &&
-            cloud_cluster_info->should_skip_compaction(t)) {
-            return true;
         }
 
         int32_t max_version_config = t->max_version_config();
@@ -564,6 +555,7 @@ Status CloudTabletMgr::get_topn_tablets_to_compact(
     auto weak_tablets = get_weak_tablets();
     std::vector<std::pair<std::shared_ptr<CloudTablet>, int64_t>> buf;
     buf.reserve(n + 1);
+    decltype(buf) refresh;
     for (auto& weak_tablet : weak_tablets) {
         auto t = weak_tablet.lock();
         if (t == nullptr) { continue; }
@@ -593,9 +585,19 @@ Status CloudTabletMgr::get_topn_tablets_to_compact(
         if (disable(t.get())) { ++num_disabled; continue; }
         if (skip(t.get())) { ++num_skipped; continue; }
 
-        buf.emplace_back(std::move(t), s);
-        std::sort(buf.begin(), buf.end(), [](auto& a, auto& b) { return a.second > b.second; });
-        if (buf.size() > n) { buf.pop_back(); }
+        // Foreign tablets with high scores can expire again before all are refreshed.
+        // Only use spare slots to recheck them, or they can starve local compaction.
+        const bool expired = CloudClusterInfo::owner_cache_expired(t.get());
+        const bool foreign = cloud_cluster_info->should_skip_compaction(t.get());
+        if (foreign && !expired) { ++num_skipped; continue; }
+        auto& candidates = foreign ? refresh : buf;
+        candidates.emplace_back(std::move(t), s);
+        std::ranges::sort(candidates, [](const auto& a, const auto& b) { return a.second > b.second; });
+        if (candidates.size() > n) { candidates.pop_back(); }
+    }
+    for (auto& candidate : refresh) {
+        if (buf.size() == n) { break; }
+        buf.push_back(std::move(candidate));
     }
 
     LOG_EVERY_N(INFO, 1000) << "get_topn_compaction_score, n=" << n << " type=" << compaction_type

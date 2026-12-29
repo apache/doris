@@ -563,6 +563,7 @@ Status CloudSchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParam
     });
     DBUG_EXECUTE_IF("CloudSchemaChangeJob::_convert_historical_rowsets.before.commit_job",
                     DBUG_BLOCK);
+    const auto owner_generation = _new_tablet->owner_generation();
     auto st = _cloud_storage_engine.meta_mgr().commit_tablet_job(job, &finish_resp);
     if (!st.ok()) {
         if (finish_resp.status().code() == cloud::JOB_ALREADY_SUCCESS) {
@@ -594,8 +595,8 @@ Status CloudSchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParam
         _new_tablet->reset_approximate_stats(stats.num_rowsets(), stats.num_segments(),
                                              stats.num_rows(), stats.data_size());
         if (config::enable_compaction_rw_separation) {
-            _new_tablet->set_last_active_cluster_info(stats.last_active_cluster_id(),
-                                                      stats.last_active_time_ms());
+            _new_tablet->set_last_active_cluster_info(
+                    stats.last_active_cluster_id(), stats.last_active_time_ms(), owner_generation);
         }
         RETURN_IF_ERROR(_new_tablet->set_tablet_state(TABLET_RUNNING));
     }

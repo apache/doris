@@ -124,8 +124,7 @@ suite('test_compaction_rw_separation_deleted_owner_takeover', 'docker') {
         def ms = cluster.getAllMetaservices().get(0)
         drop_cluster(ownerCluster, ownerClusterId, ms)
 
-        // Let the reader refresh its cluster status cache and observe the drop.
-        sleep(6000)
+        // A manual request must succeed without waiting for the reader's next status refresh.
         assertTrue(runFullCompaction(readBe, tabletId),
                 "Reader did not take over the tablets of a dropped owner")
 

@@ -33,6 +33,7 @@
 #include "cloud/cloud_base_compaction.h"
 #include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_cumulative_compaction.h"
+#include "cloud/cloud_full_compaction.h"
 #include "cloud/cloud_index_change_compaction.h"
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_rowset_builder.h"
@@ -848,6 +849,40 @@ TEST_F(CloudCompactionTest, load_and_compaction_use_heartbeat_compute_group) {
 
 // Meta-service checks the owner of a regular compaction, unless the tablet is near the
 // version-count limit.
+TEST_F(CloudCompactionTest, manual_full_compaction_checks_owner_at_meta_service) {
+    test::set_config(config::enable_compaction_rw_separation, true);
+    _cluster_info->set_cloud_compute_group_id("reader");
+    _cluster_info->set_cluster_status("owner", cloud::ClusterStatus::NORMAL, UnixMillis());
+    auto tablet = create_cloud_tablet_with_rowsets(
+            _engine, create_cloud_compaction_test_tablet_meta(10019), 2, {2, 3, 4});
+    tablet->set_last_active_cluster_info("owner", UnixMillis());
+    ASSERT_TRUE(_cluster_info->should_skip_compaction(tablet.get()));
+
+    // The owner has been dropped, but the status cache still lists it as healthy.
+    auto* sp = SyncPoint::get_instance();
+    Defer cleanup([sp] {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    });
+    sp->set_call_back("CloudMetaMgr::sync_tablet_rowsets",
+                      [](auto&& args) { try_any_cast_ret<Status>(args)->second = true; });
+    bool checked = false;
+    sp->set_call_back("CloudMetaMgr::prepare_tablet_job.before_rpc", [&](auto&& args) {
+        const auto* req = try_any_cast<cloud::StartTabletJobRequest*>(args[0]);
+        EXPECT_EQ(req->requester_cluster_id(), "reader");
+        ASSERT_EQ(req->job().compaction_size(), 1);
+        EXPECT_FALSE(req->job().compaction(0).skip_owner_check());
+        checked = true;
+        try_any_cast_ret<Status>(args)->second = true;
+    });
+    sp->enable_processing();
+
+    CloudFullCompaction compaction(_engine, tablet);
+    ASSERT_TRUE(compaction.prepare_compact().ok());
+    ASSERT_TRUE(compaction.request_global_lock().ok());
+    EXPECT_TRUE(checked);
+}
+
 DORIS_TEST_CONFIG(CloudCompactionTest, cumulative_start_sets_skip_owner_check) {
     config::enable_compaction_rw_separation = true;
 }
@@ -2234,6 +2269,40 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_single_large_
     // Should keep at least 1 rowset even if it exceeds the limit
     ASSERT_EQ(truncated, 0);
     ASSERT_EQ(compaction.get_input_rowsets().size(), 1);
+}
+
+TEST_F(CloudCompactionTest, expired_foreign_owner_does_not_displace_local_compaction) {
+    test::set_config(config::enable_compaction_rw_separation, true);
+    _cluster_info->set_cloud_compute_group_id("local");
+    _cluster_info->set_cluster_status("other", cloud::ClusterStatus::NORMAL, UnixMillis());
+    CloudTabletMgr mgr(_engine);
+    auto make_tablet = [&](int64_t id, const std::string& owner, int64_t score) {
+        auto tablet = std::make_shared<CloudTablet>(_engine,
+                                                    create_cloud_compaction_test_tablet_meta(id));
+        tablet->tablet_meta()->set_disable_auto_compaction(false);
+        tablet->_approximate_cumu_num_deltas = score;
+        tablet->set_last_active_cluster_info(owner, UnixMillis());
+        mgr.put_tablet_for_UT(tablet);
+        return tablet;
+    };
+    auto local = make_tablet(21001, "local", 3);
+    auto foreign = make_tablet(21002, "other", 50);
+    CompactionScoreStats stats;
+    std::vector<CloudTabletSPtr> tablets;
+    auto pick = [&](int n) {
+        return mgr.get_topn_tablets_to_compact(
+                n, CompactionType::CUMULATIVE_COMPACTION, [](CloudTablet*) { return false; },
+                &tablets, &stats);
+    };
+    ASSERT_TRUE(pick(1).ok());
+    EXPECT_EQ(stats.max_score, 50);
+    EXPECT_EQ(tablets, std::vector<CloudTabletSPtr> {local});
+    // With capacity to spare, recheck an expired owner so a change of writer is discovered.
+    ASSERT_TRUE(pick(2).ok());
+    EXPECT_EQ(tablets, (std::vector<CloudTabletSPtr> {local, foreign}));
+    foreign->last_sync_rowsets_time_s = UnixSeconds();
+    ASSERT_TRUE(pick(2).ok());
+    EXPECT_EQ(tablets, std::vector<CloudTabletSPtr> {local});
 }
 
 TEST_F(CloudCompactionTest, zombie_tablet_excluded_from_score_and_candidates) {

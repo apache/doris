@@ -611,6 +611,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     if (cluster.cluster.type() == ClusterPB::COMPUTE) {
         to_add_cluster->set_cluster_status(ClusterStatus::NORMAL);
         to_add_cluster->set_cluster_status_mtime(time);
+        to_add_cluster->set_cluster_status_at_mtime(ClusterStatus::NORMAL);
     }
     to_add_cluster->set_ctime(time);
     to_add_cluster->set_mtime(time);
@@ -905,10 +906,20 @@ std::string ResourceManager::update_cluster(
             std::chrono::duration_cast<std::chrono::seconds>(now_time.time_since_epoch()).count();
     // The takeover timeout of compaction read-write separation counts from the last status
     // change, which other cluster updates such as rename must not move.
-    if (original.cluster_status() != clusters[idx].cluster_status()) {
-        clusters[idx].set_cluster_status_mtime(time);
+    auto& updated = clusters[idx];
+    // A legacy cluster without a status is implicitly NORMAL and has no takeover timer.
+    if (updated.type() == ClusterPB::COMPUTE && updated.has_cluster_status()) {
+        if (original.cluster_status() != updated.cluster_status() ||
+            (original.has_cluster_status_at_mtime() &&
+             original.cluster_status_at_mtime() != updated.cluster_status())) {
+            updated.set_cluster_status_mtime(time);
+        } else if (!original.has_cluster_status_mtime()) {
+            // Preserve the legacy fallback before a rename advances mtime.
+            updated.set_cluster_status_mtime(original.mtime());
+        }
+        updated.set_cluster_status_at_mtime(updated.cluster_status());
     }
-    clusters[idx].set_mtime(time);
+    updated.set_mtime(time);
     auto cluster_json_for_log = [](ClusterPB cluster) {
         mask_cluster_cloud_unique_ids(cluster);
         return proto_to_json(cluster);

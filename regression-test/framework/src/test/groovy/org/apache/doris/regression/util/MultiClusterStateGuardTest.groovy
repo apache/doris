@@ -53,6 +53,8 @@ class MultiClusterStateGuardTest {
                 state.events << "add:${c.cluster_id}".toString()
                 if (c.cluster_id in state.failAdd) { throw new IOException('add failed') }
                 c.ctime = 100
+                c.cluster_status_mtime = 100
+                c.cluster_status_at_mtime = 'NORMAL'
                 c.nodes.each { it.ctime = 100 }
                 state.clusters << c
             },

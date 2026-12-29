@@ -889,9 +889,6 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
                     << " " << tablet_info;
         }
 
-        int64_t now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-        tablet->last_sync_rowsets_time_s = now;
-
         if (resp.has_has_alter_job()) {
             tablet->set_has_active_alter_job(resp.has_alter_job());
         }
@@ -1032,6 +1029,8 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
                 tablet->set_last_active_cluster_info(stats.last_active_cluster_id(),
                                                      stats.last_active_time_ms());
             }
+            // A failed bitmap sync or discarded stale reply must not refresh the owner TTL.
+            tablet->last_sync_rowsets_time_s = UnixSeconds();
         }
         return Status::OK();
     }

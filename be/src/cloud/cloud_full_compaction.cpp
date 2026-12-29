@@ -30,7 +30,6 @@
 #include "common/status.h"
 #include "core/column/column.h"
 #include "cpp/sync_point.h"
-#include "runtime/exec_env.h"
 #include "service/backend_options.h"
 #include "storage/compaction/compaction.h"
 #include "storage/rowset/beta_rowset.h"
@@ -63,16 +62,10 @@ Status CloudFullCompaction::prepare_compact() {
         return st;
     }
 
-    // always sync latest rowset for full compaction
+    // A manual full compaction must reach MS even if the separately refreshed status cache
+    // still shows a dropped owner as NORMAL. MS checks the owner when registering the job.
     st = cloud_tablet()->sync_rowsets();
     RETURN_IF_ERROR(st);
-    // The owner was refreshed by the sync above. Stop here instead of letting meta-service
-    // reject the job.
-    if (static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
-                ->should_skip_compaction(cloud_tablet())) {
-        return Status::Error<BE_NO_SUITABLE_VERSION>(
-                "tablet is owned by another active compute group");
-    }
 
     st = pick_rowsets_to_compact();
     RETURN_IF_ERROR(st);

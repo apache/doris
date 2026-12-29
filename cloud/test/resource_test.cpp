@@ -703,6 +703,7 @@ TEST(ResourceTest, AddDropCluster) {
     ASSERT_EQ(info.clusters(0).cluster_id(), "compute_id");
     ASSERT_TRUE(info.clusters(0).has_cluster_status_mtime());
     EXPECT_EQ(info.clusters(0).cluster_status_mtime(), info.clusters(0).ctime());
+    EXPECT_EQ(info.clusters(0).cluster_status_at_mtime(), ClusterStatus::NORMAL);
 
     sp->disable_processing();
     sp->clear_all_call_backs();
@@ -723,7 +724,6 @@ TEST(ResourceTest, SetClusterStatusPersistsStatusMtime) {
         cluster->set_cluster_id(cluster_id);
         cluster->set_cluster_name(cluster_id);
         cluster->set_cluster_status(ClusterStatus::NORMAL);
-        cluster->set_cluster_status_mtime(1);
         cluster->set_mtime(1);
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
@@ -746,14 +746,24 @@ TEST(ResourceTest, SetClusterStatusPersistsStatusMtime) {
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
     };
 
-    const auto before_s = static_cast<int64_t>(time(nullptr));
-    ASSERT_NO_FATAL_FAILURE(alter(AlterClusterRequest::SET_CLUSTER_STATUS, [](ClusterPB* cluster) {
-        cluster->set_cluster_status(ClusterStatus::SUSPENDED);
+    // A metadata edit must preserve the old mtime fallback on an unupgraded record.
+    ASSERT_NO_FATAL_FAILURE(alter(AlterClusterRequest::RENAME_CLUSTER, [&](ClusterPB* cluster) {
+        cluster->set_cluster_name(cluster_id + "_legacy");
     }));
     InstanceInfoPB persisted;
     get_instance_info(meta_service.get(), &persisted, instance_id);
     ASSERT_EQ(persisted.clusters_size(), 1);
+    EXPECT_EQ(persisted.clusters(0).cluster_status_mtime(), 1);
+    EXPECT_EQ(persisted.clusters(0).cluster_status_at_mtime(), ClusterStatus::NORMAL);
+
+    const auto before_s = static_cast<int64_t>(time(nullptr));
+    ASSERT_NO_FATAL_FAILURE(alter(AlterClusterRequest::SET_CLUSTER_STATUS, [](ClusterPB* cluster) {
+        cluster->set_cluster_status(ClusterStatus::SUSPENDED);
+    }));
+    get_instance_info(meta_service.get(), &persisted, instance_id);
+    ASSERT_EQ(persisted.clusters_size(), 1);
     EXPECT_EQ(persisted.clusters(0).cluster_status(), ClusterStatus::SUSPENDED);
+    EXPECT_EQ(persisted.clusters(0).cluster_status_at_mtime(), ClusterStatus::SUSPENDED);
     EXPECT_GE(persisted.clusters(0).cluster_status_mtime(), before_s);
     EXPECT_EQ(persisted.clusters(0).mtime(), persisted.clusters(0).cluster_status_mtime());
     const int64_t status_mtime = persisted.clusters(0).cluster_status_mtime();

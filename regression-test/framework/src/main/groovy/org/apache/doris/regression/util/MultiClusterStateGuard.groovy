@@ -72,12 +72,12 @@ class MultiClusterStateGuard {
         return new JsonSlurper().parseText(JsonOutput.toJson(value))
     }
 
-    // MS refreshes these timestamps when recreating a cluster or node.
+    // Recreating a cluster or node regenerates the timestamps and their status marker.
     static Object topology(Object value) {
         if (value instanceof Map) {
             def result = new TreeMap()
             value.each { key, item ->
-                if (!(key in ['ctime', 'mtime'])) {
+                if (!(key in ['ctime', 'mtime', 'cluster_status_mtime', 'cluster_status_at_mtime'])) {
                     result[key] = topology(item)
                 }
             }

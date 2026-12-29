@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -314,10 +315,21 @@ public:
         std::shared_lock lock(_cluster_info_mutex);
         return _last_active_time_ms;
     }
-    void set_last_active_cluster_info(const std::string& cluster_id, int64_t time_ms) {
+    uint64_t owner_generation() const {
+        std::shared_lock lock(_cluster_info_mutex);
+        return _owner_generation;
+    }
+    void set_last_active_cluster_info(const std::string& cluster_id, int64_t time_ms,
+                                      std::optional<uint64_t> expected_generation = std::nullopt) {
         std::unique_lock lock(_cluster_info_mutex);
+        // A sync or a local load can publish a newer owner during the schema change RPC.
+        // Load timestamps alone cannot order two updates in the same millisecond.
+        if (expected_generation && *expected_generation != _owner_generation) {
+            return;
+        }
         _last_active_cluster_id = cluster_id;
         _last_active_time_ms = time_ms;
+        ++_owner_generation;
     }
 
     // MUST hold SHARED `_meta_lock`.
@@ -376,9 +388,9 @@ public:
 
     const auto& rowset_map() const { return _rs_version_map; }
 
-    // How long since this tablet's ROWSETS were pulled from MS. Only sync_rowsets() advances
-    // it, and only when it actually issues the RPC.
-    int64_t last_sync_rowsets_time_s = 0;
+    // Publish the sync time after applying the rowsets and owner. Compaction workers can
+    // invalidate it independently of the tablet sync lock.
+    std::atomic<int64_t> last_sync_rowsets_time_s {0};
     // How long since this tablet's META was pulled from MS, which is what carries properties
     // such as the file cache TTL. Only sync_meta() advances it. Tracked separately on
     // purpose: a tablet under continuous ingest keeps the rowsets clock permanently fresh,
@@ -595,6 +607,7 @@ private:
     mutable std::shared_mutex _cluster_info_mutex;
     std::string _last_active_cluster_id;
     int64_t _last_active_time_ms {0};
+    uint64_t _owner_generation {0};
 
     // Map: version -> <rowset_meta, expiration_time>
     // Stores rowsets that have been notified by FE but not yet added to tablet meta

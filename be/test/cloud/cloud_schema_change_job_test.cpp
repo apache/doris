@@ -120,7 +120,8 @@ public:
     void SetUp() override {
         _cluster_info = std::make_shared<CloudClusterInfo>();
         _cluster_info->_is_in_standby = false;
-        ExecEnv::GetInstance()->_cluster_info = _cluster_info.get();
+        _previous_cluster_info = ExecEnv::GetInstance()->cluster_info();
+        ExecEnv::GetInstance()->set_cluster_info(_cluster_info.get());
         _engine.set_latest_fs(std::make_shared<LocalRemoteFileSystem>("/tmp"));
 
         _json_rowset_meta = R"({
@@ -147,6 +148,7 @@ public:
     }
 
     void TearDown() override {
+        ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info);
         auto* sp = SyncPoint::get_instance();
         sp->disable_processing();
         sp->clear_all_call_backs();
@@ -170,8 +172,14 @@ protected:
         return rowset;
     }
 
+    void check_schema_change_finish(bool sync_during_commit);
+    void run_schema_change(int64_t base_tablet_id, int64_t new_tablet_id,
+                           CloudTablet*& loaded_new_tablet, bool sync_during_commit);
+    static void check_filled_version_holes(CloudTablet* loaded_new_tablet);
+
     std::string _json_rowset_meta;
     CloudStorageEngine _engine;
+    ClusterInfo* _previous_cluster_info = nullptr;
     std::shared_ptr<CloudClusterInfo> _cluster_info;
 };
 
@@ -236,6 +244,14 @@ TEST_F(CloudSchemaChangeJobTest, DeleteBitmapTmpTabletDoesNotInheritStaleRowsets
 }
 
 TEST_F(CloudSchemaChangeJobTest, FillVersionHolesBeforeNewTabletRunning) {
+    ASSERT_NO_FATAL_FAILURE(check_schema_change_finish(false));
+}
+
+TEST_F(CloudSchemaChangeJobTest, DelayedFinishPreservesSyncedOwner) {
+    ASSERT_NO_FATAL_FAILURE(check_schema_change_finish(true));
+}
+
+void CloudSchemaChangeJobTest::check_schema_change_finish(bool sync_during_commit) {
     int64_t base_tablet_id = 40001;
     int64_t new_tablet_id = 40002;
 
@@ -297,6 +313,14 @@ TEST_F(CloudSchemaChangeJobTest, FillVersionHolesBeforeNewTabletRunning) {
         pairs->first = Status::OK();
     });
 
+    ASSERT_NO_FATAL_FAILURE(run_schema_change(base_tablet_id, new_tablet_id, loaded_new_tablet,
+                                              sync_during_commit));
+}
+
+void CloudSchemaChangeJobTest::run_schema_change(int64_t base_tablet_id, int64_t new_tablet_id,
+                                                 CloudTablet*& loaded_new_tablet,
+                                                 bool sync_during_commit) {
+    auto* sp = SyncPoint::get_instance();
     sp->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& outcome) {
         auto* pairs = try_any_cast_ret<Status>(outcome);
         pairs->second = true;
@@ -335,6 +359,12 @@ TEST_F(CloudSchemaChangeJobTest, FillVersionHolesBeforeNewTabletRunning) {
         stats->set_data_size(0);
         stats->set_last_active_cluster_id("cluster_b");
         stats->set_last_active_time_ms(123456);
+        if (sync_during_commit) {
+            // A successful rowset sync observed a later writer before the reply arrived.
+            // Two loads can have the same millisecond timestamp.
+            ASSERT_NE(loaded_new_tablet, nullptr);
+            loaded_new_tablet->set_last_active_cluster_info("cluster_c", 123456);
+        }
     });
 
     TAlterTabletReqV2 request;
@@ -350,8 +380,13 @@ TEST_F(CloudSchemaChangeJobTest, FillVersionHolesBeforeNewTabletRunning) {
     ASSERT_TRUE(commit_called);
     ASSERT_NE(loaded_new_tablet, nullptr);
     ASSERT_EQ(loaded_new_tablet->tablet_state(), TABLET_RUNNING);
-    EXPECT_EQ(loaded_new_tablet->last_active_cluster_id(), "cluster_b");
+    EXPECT_EQ(loaded_new_tablet->last_active_cluster_id(),
+              sync_during_commit ? "cluster_c" : "cluster_b");
     EXPECT_EQ(loaded_new_tablet->last_active_time_ms(), 123456);
+    ASSERT_NO_FATAL_FAILURE(check_filled_version_holes(loaded_new_tablet));
+}
+
+void CloudSchemaChangeJobTest::check_filled_version_holes(CloudTablet* loaded_new_tablet) {
     ASSERT_TRUE(loaded_new_tablet->rowset_map().count(Version(3, 3)));
     auto hole_rowset = loaded_new_tablet->rowset_map().at(Version(3, 3));
     ASSERT_TRUE(hole_rowset->empty());
