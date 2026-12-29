@@ -17,7 +17,14 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <cstring>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "core/string_ref.h"
 #include "exec/common/hash_table/hash_crc32_return32.h"
@@ -43,7 +50,8 @@ struct BucketedStringKey {
     operator StringRef() const { return {data, size}; }
 
     bool operator==(const BucketedStringKey& rhs) const {
-        return hash == rhs.hash && StringRef(data, size) == StringRef(rhs.data, rhs.size);
+        return size_and_hash() == rhs.size_and_hash() &&
+               (size == 0 || memequal_wide(data, rhs.data, size));
     }
 
     struct Hash {
@@ -51,6 +59,47 @@ struct BucketedStringKey {
     };
 
 private:
+    // Compare both fields in one word without reading an inactive union member.
+    uint64_t size_and_hash() const { return std::bit_cast<uint64_t>(std::array {size, hash}); }
+
+    static bool memequal_wide(const char* lhs, const char* rhs, size_t len) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (len <= 16) {
+            return memequalSSE2Wide(lhs, rhs, len);
+        }
+        const auto* a = reinterpret_cast<const uint8_t*>(lhs);
+        const auto* b = reinterpret_cast<const uint8_t*>(rhs);
+        auto diff16 = [](const uint8_t* x, const uint8_t* y) {
+            return veorq_u8(vld1q_u8(x), vld1q_u8(y));
+        };
+        auto diff32 = [&](const uint8_t* x, const uint8_t* y) {
+            return vorrq_u8(diff16(x, y), diff16(x + 16, y + 16));
+        };
+        // Leave 17..80 bytes for the final comparison. Overlap the last
+        // vectors so unaligned keys need no padding or out-of-bounds loads.
+        while (len > 80) {
+            if (vmaxvq_u8(vorrq_u8(diff32(a, b), diff32(a + 32, b + 32))) != 0) {
+                return false;
+            }
+            a += 64;
+            b += 64;
+            len -= 64;
+        }
+        if (len <= 32) {
+            return vmaxvq_u8(vorrq_u8(diff16(a, b), diff16(a + len - 16, b + len - 16))) == 0;
+        }
+        auto diff = vorrq_u8(diff32(a, b), diff32(a + len - 32, b + len - 32));
+        if (len > 64) {
+            diff = vorrq_u8(diff, diff16(a + 32, b + 32));
+        }
+        return vmaxvq_u8(diff) == 0;
+#elif defined(__SSE2__)
+        return memequalSSE2Wide(lhs, rhs, len);
+#else
+        return std::memcmp(lhs, rhs, len) == 0;
+#endif
+    }
+
     static uint32_t compute_hash(const uint8_t* chars, uint32_t length) {
         if (length == 0) return 0;
         if (length < sizeof(UInt64)) {

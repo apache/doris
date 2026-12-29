@@ -48,6 +48,29 @@ TEST(BucketedStringKeyTest, ShortKeysIgnoreAdjacentBytes) {
     EXPECT_FALSE(collision == method.keys[0]);
 }
 
+TEST(BucketedStringKeyTest, BinaryEqualityWithHashCollisions) {
+    EXPECT_EQ(BucketedStringKey(), BucketedStringKey());
+    for (uint32_t len = 0; len <= 257; ++len) {
+        std::string lhs(len + 1, '\0');
+        std::string rhs(len + 3, '\0');
+        const BucketedStringKey a(reinterpret_cast<const uint8_t*>(lhs.data() + 1), len);
+        BucketedStringKey b(reinterpret_cast<const uint8_t*>(rhs.data() + 3), len);
+        ASSERT_EQ(a, b);
+        ++b.hash;
+        EXPECT_FALSE(a == b);
+        b.hash = a.hash;
+        ++b.size;
+        EXPECT_FALSE(a == b);
+        b.size = len;
+        // Hold the hash constant to exercise full comparisons at every byte offset.
+        for (uint32_t i = 0; i < len; ++i) {
+            rhs[i + 3] = 'x';
+            ASSERT_FALSE(a == b) << "length " << len << " offset " << i;
+            rhs[i + 3] = '\0';
+        }
+    }
+}
+
 TEST(BucketedStringKeyTest, PersistGrowMergeAndOutput) {
     std::vector<std::string> values {"", "a", std::string("a\0", 2), std::string("a\0b", 3)};
     for (size_t i = 2; i <= 140; ++i) {
