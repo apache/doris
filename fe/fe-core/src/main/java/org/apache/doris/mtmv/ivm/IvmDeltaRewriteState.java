@@ -48,6 +48,7 @@ import com.google.common.math.LongMath;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -517,6 +518,17 @@ class IvmDeltaRewriteState {
 
     boolean hasCteProducers() {
         return !cteProducers.isEmpty();
+    }
+
+    Map<CTEId, LogicalCTEProducer<?>> cteProducersById() {
+        if (cteProducers.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<CTEId, LogicalCTEProducer<?>> byId = new HashMap<>(cteProducers.size());
+        for (LogicalCTEProducer<Plan> producer : cteProducers) {
+            byId.put(producer.getCteId(), producer);
+        }
+        return byId;
     }
 
     /**

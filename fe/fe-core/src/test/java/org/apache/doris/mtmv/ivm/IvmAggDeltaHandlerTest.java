@@ -26,7 +26,10 @@ import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
@@ -38,9 +41,6 @@ import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
-import org.apache.doris.catalog.Partition;
-import org.apache.doris.catalog.PartitionInfo;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
@@ -77,6 +77,8 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -1114,6 +1116,71 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         IvmDeltaRewriteState selfJoinState = IvmDeltaRewriteState.forUniqueKeys(
                 selfJoin, refreshCtx, 1L, Collections.emptyMap());
         Assertions.assertTrue(selfJoinState.hasDuplicateBaseTable());
+    }
+
+    @Test
+    void testCollectDeltaPartitionsFollowsNestedCteProducersAndGuardsMissingProducer() {
+        LogicalOlapScan factScan = buildScanForTableWithTwoPartitions(1431L, "cte_fact_pct");
+        OlapTable factTable = (OlapTable) factScan.getTable();
+        LogicalOlapScan dimScan = buildScanForTableWithTwoPartitions(1432L, "cte_dim_non_pct");
+        OlapTable dimTable = (OlapTable) dimScan.getTable();
+        long factP1 = factTable.getPartition("p1").getId();
+        long factP2 = factTable.getPartition("p2").getId();
+        long dimP1 = dimTable.getPartition("p1").getId();
+        long dimP2 = dimTable.getPartition("p2").getId();
+
+        MTMV mtmv = buildMtmvFromPlan(factScan.getOutput());
+        // Mark fact.p2 and dim.p1 consumed so only fact.p1 and dim.p2 have pending deltas.
+        OlapTableStream factStream = getRegisteredStream(factTable, mtmv.getId());
+        Map<Long, OlapTableStreamUpdate.PartitionUpdate> factUpdates = new HashMap<>();
+        factUpdates.put(factP2, new OlapTableStreamUpdate.PartitionUpdate(null,
+                OlapTableStream.PartitionStreamState.initial().atOffset(factTable.getPartition("p2").getTso())));
+        factStream.unprotectedUpdateStreamUpdate(
+                new OlapTableStreamUpdate(factUpdates), System.currentTimeMillis());
+
+        OlapTableStream dimStream = getRegisteredStream(dimTable, mtmv.getId());
+        Map<Long, OlapTableStreamUpdate.PartitionUpdate> dimUpdates = new HashMap<>();
+        dimUpdates.put(dimP1, new OlapTableStreamUpdate.PartitionUpdate(null,
+                OlapTableStream.PartitionStreamState.initial().atOffset(dimTable.getPartition("p1").getTso())));
+        dimStream.unprotectedUpdateStreamUpdate(
+                new OlapTableStreamUpdate(dimUpdates), System.currentTimeMillis());
+
+        ConnectContext connectContext = newConnectContext();
+        IvmIncrRefreshContext refreshCtx = new IvmIncrRefreshContext(mtmv, connectContext, null, false);
+        LogicalJoin<?, ?> joinInput = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(factScan.getOutput().get(0), dimScan.getOutput().get(0))),
+                factScan, dimScan, JoinReorderContext.EMPTY);
+        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(
+                joinInput, refreshCtx, 1L, Collections.emptyMap());
+
+        LogicalOlapTableStreamScan factDelta = rewriteState.createDeltaScan(factScan).orElseThrow(AssertionError::new);
+        LogicalOlapTableStreamScan dimDelta = rewriteState.createDeltaScan(dimScan).orElseThrow(AssertionError::new);
+
+        // Build nested CTE producers: producerA wraps dimDelta; producerB consumes producerA.
+        LogicalCTEProducer<Plan> producerA = rewriteState.registerCteProducer(dimDelta, null);
+        LogicalCTEConsumer consumerA = new LogicalCTEConsumer(
+                PlanConstructor.getNextRelationId(), producerA.getCteId(), "cte_a", producerA);
+        LogicalCTEProducer<Plan> producerB = rewriteState.registerCteProducer(consumerA, null);
+        LogicalCTEConsumer consumerB = new LogicalCTEConsumer(
+                PlanConstructor.getNextRelationId(), producerB.getCteId(), "cte_b", producerB);
+
+        // Delta subtree contains inline factDelta joined with consumerB (whose underlying dimDelta
+        // lives in nested producerA anchored outside the join).
+        LogicalJoin<?, ?> deltaWithCte = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(factDelta.getOutput().get(0), consumerB.getOutput().get(0))),
+                factDelta, consumerB, JoinReorderContext.EMPTY);
+
+        Optional<Map<OlapTable, Set<Long>>> collected = IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(
+                deltaWithCte, rewriteState.cteProducersById());
+        Assertions.assertTrue(collected.isPresent());
+        Assertions.assertEquals(ImmutableSet.of(factP1), collected.get().get(factTable));
+        Assertions.assertEquals(ImmutableSet.of(dimP2), collected.get().get(dimTable));
+
+        // If a consumer references a missing producer, collection must fail closed (return empty)
+        // so static MV partition pruning is skipped instead of dropping that table's delta.
+        Optional<Map<OlapTable, Set<Long>>> missingProducer = IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(
+                deltaWithCte, Collections.emptyMap());
+        Assertions.assertFalse(missingProducer.isPresent());
     }
 
     @Test

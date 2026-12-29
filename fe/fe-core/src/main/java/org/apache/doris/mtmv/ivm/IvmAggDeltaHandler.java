@@ -41,6 +41,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -60,18 +61,18 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
-import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
-import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
-import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VarcharType;
 
@@ -355,7 +356,8 @@ class IvmAggDeltaHandler {
         if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable()
                 && rewriteState.hasVerifiedMvPartitionKey() && !isDryRun) {
             if (Config.isNotCloudMode()) {
-                rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv());
+                rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv(),
+                        rewriteState.cteProducersById());
             } else if (ctx.getRewriteResult() != null) {
                 // In cloud mode, defer MV partition pruning until CloudTableStreamReadStateHook
                 // has pinned the authoritative Meta Service read snapshot on all stream scans.
@@ -795,15 +797,29 @@ class IvmAggDeltaHandler {
         if (plan == null || mtmv == null || mtmv.getPartitionIds().size() <= 1) {
             return plan;
         }
-        return rewriteApplyJoinMvScan(plan, mtmv);
+        Map<CTEId, LogicalCTEProducer<?>> cteProducersById = collectCteProducersById(plan);
+        return rewriteApplyJoinMvScan(plan, mtmv, cteProducersById);
     }
 
-    private static Plan rewriteApplyJoinMvScan(Plan plan, MTMV mtmv) {
+    private static Map<CTEId, LogicalCTEProducer<?>> collectCteProducersById(Plan plan) {
+        Map<CTEId, LogicalCTEProducer<?>> producers = new HashMap<>();
+        plan.foreach(node -> {
+            if (node instanceof LogicalCTEProducer) {
+                LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) node;
+                producers.put(producer.getCteId(), producer);
+            }
+        });
+        return producers;
+    }
+
+    private static Plan rewriteApplyJoinMvScan(Plan plan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
         if (plan instanceof LogicalJoin) {
             LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
             if (join.getJoinType() == JoinType.RIGHT_OUTER_JOIN
                     && containsMvScan(join.left(), mtmv.getId())) {
-                Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(join.right(), mtmv);
+                Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(
+                        join.right(), mtmv, cteProducersById);
                 if (!affected.isPresent()) {
                     return plan;
                 }
@@ -818,7 +834,7 @@ class IvmAggDeltaHandler {
         boolean changed = false;
         List<Plan> newChildren = new ArrayList<>(children.size());
         for (Plan child : children) {
-            Plan rewritten = rewriteApplyJoinMvScan(child, mtmv);
+            Plan rewritten = rewriteApplyJoinMvScan(child, mtmv, cteProducersById);
             if (rewritten != child) {
                 changed = true;
             }
@@ -863,14 +879,20 @@ class IvmAggDeltaHandler {
         return changed ? plan.withChildren(newChildren) : plan;
     }
 
-    private static LogicalOlapScan pruneMvScanPartitions(LogicalOlapScan rawMvScan, Plan deltaPlan, MTMV mtmv) {
-        Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(deltaPlan, mtmv);
+    private static LogicalOlapScan pruneMvScanPartitions(LogicalOlapScan rawMvScan, Plan deltaPlan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(deltaPlan, mtmv, cteProducersById);
         return affected.map(rawMvScan::withSelectedPartitionIds).orElse(rawMvScan);
     }
 
-    private static Optional<List<Long>> resolveAffectedMvPartitionIdsFromDelta(Plan deltaPlan, MTMV mtmv) {
-        Map<OlapTable, Set<Long>> deltaPartitionsByTable = collectDeltaPartitionsFromPlan(deltaPlan);
-        return MTMVPartitionUtil.resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable);
+    private static Optional<List<Long>> resolveAffectedMvPartitionIdsFromDelta(Plan deltaPlan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        Optional<Map<OlapTable, Set<Long>>> deltaPartitionsByTable =
+                collectDeltaPartitionsFromPlan(deltaPlan, cteProducersById);
+        if (!deltaPartitionsByTable.isPresent()) {
+            return Optional.empty();
+        }
+        return MTMVPartitionUtil.resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable.get());
     }
 
     /**
@@ -903,12 +925,28 @@ class IvmAggDeltaHandler {
         if (partitionSlot == null) {
             return false;
         }
-        return tracesToPctColumn(plan, partitionSlot.getExprId(), mvPartitionInfo.getPctInfos());
+        return plan.accept(new PctPartitionColumnTracer(mvPartitionInfo.getPctInfos()), partitionSlot.getExprId());
     }
 
-    private static boolean tracesToPctColumn(Plan plan, ExprId targetExprId, List<BaseColInfo> pctInfos) {
-        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
-            LogicalOlapScan scan = (LogicalOlapScan) plan;
+    private static final class PctPartitionColumnTracer extends PlanVisitor<Boolean, ExprId> {
+        private final List<BaseColInfo> pctInfos;
+
+        private PctPartitionColumnTracer(List<BaseColInfo> pctInfos) {
+            this.pctInfos = pctInfos;
+        }
+
+        @Override
+        public Boolean visit(Plan plan, ExprId targetExprId) {
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalOlapTableStreamScan(LogicalOlapTableStreamScan scan, ExprId targetExprId) {
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalOlapScan(LogicalOlapScan scan, ExprId targetExprId) {
             if (!(scan.getTable() instanceof OlapTable)) {
                 return false;
             }
@@ -916,8 +954,7 @@ class IvmAggDeltaHandler {
             if (slot == null) {
                 return false;
             }
-            OlapTable table = (OlapTable) scan.getTable();
-            BaseTableInfo tableInfo = new BaseTableInfo(table);
+            BaseTableInfo tableInfo = new BaseTableInfo((OlapTable) scan.getTable());
             String colName = slot instanceof SlotReference && ((SlotReference) slot).getOriginalColumn().isPresent()
                     ? ((SlotReference) slot).getOriginalColumn().get().getName()
                     : slot.getName();
@@ -928,48 +965,47 @@ class IvmAggDeltaHandler {
             }
             return false;
         }
-        if (plan instanceof LogicalProject) {
-            LogicalProject<?> project = (LogicalProject<?>) plan;
-            NamedExpression expr = findNamedExprByExprId(project.getProjects(), targetExprId);
-            ExprId nextId = unwrapDirectSlotExprId(expr);
-            if (nextId == null) {
-                return false;
-            }
-            return tracesToPctColumn(project.child(), nextId, pctInfos);
+
+        @Override
+        public Boolean visitLogicalProject(LogicalProject<? extends Plan> project, ExprId targetExprId) {
+            ExprId nextId = unwrapDirectSlotExprId(findNamedExprByExprId(project.getProjects(), targetExprId));
+            return nextId != null && project.child().accept(this, nextId);
         }
-        if (plan instanceof LogicalAggregate) {
-            LogicalAggregate<?> agg = (LogicalAggregate<?>) plan;
-            NamedExpression expr = findNamedExprByExprId(agg.getOutputExpressions(), targetExprId);
-            ExprId nextId = unwrapDirectSlotExprId(expr);
+
+        @Override
+        public Boolean visitLogicalAggregate(LogicalAggregate<? extends Plan> agg, ExprId targetExprId) {
+            ExprId nextId = unwrapDirectSlotExprId(findNamedExprByExprId(agg.getOutputExpressions(), targetExprId));
             if (nextId == null) {
                 return false;
             }
             boolean inGroupBy = agg.getGroupByExpressions().stream()
                     .anyMatch(g -> g instanceof Slot && ((Slot) g).getExprId().equals(nextId));
-            if (!inGroupBy) {
-                return false;
-            }
-            return tracesToPctColumn(agg.child(), nextId, pctInfos);
+            return inGroupBy && agg.child().accept(this, nextId);
         }
-        if (plan instanceof LogicalFilter
-                || plan instanceof LogicalHaving
-                || plan instanceof LogicalSubQueryAlias
-                || plan instanceof LogicalSort
-                || plan instanceof LogicalLimit) {
-            return tracesToPctColumn(plan.child(0), targetExprId, pctInfos);
+
+        @Override
+        public Boolean visitLogicalFilter(LogicalFilter<? extends Plan> filter, ExprId targetExprId) {
+            return filter.child().accept(this, targetExprId);
         }
-        if (plan instanceof LogicalJoin) {
-            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+
+        @Override
+        public Boolean visitLogicalSubQueryAlias(LogicalSubQueryAlias<? extends Plan> alias, ExprId targetExprId) {
+            return alias.child().accept(this, targetExprId);
+        }
+
+        @Override
+        public Boolean visitLogicalJoin(LogicalJoin<? extends Plan, ? extends Plan> join, ExprId targetExprId) {
             if (findSlotByExprId(join.left().getOutput(), targetExprId) != null) {
-                return tracesToPctColumn(join.left(), targetExprId, pctInfos);
+                return join.left().accept(this, targetExprId);
             }
             if (findSlotByExprId(join.right().getOutput(), targetExprId) != null) {
-                return tracesToPctColumn(join.right(), targetExprId, pctInfos);
+                return join.right().accept(this, targetExprId);
             }
             return false;
         }
-        if (plan instanceof LogicalUnion) {
-            LogicalUnion union = (LogicalUnion) plan;
+
+        @Override
+        public Boolean visitLogicalUnion(LogicalUnion union, ExprId targetExprId) {
             if (!union.getConstantExprsList().isEmpty() || union.children().isEmpty()) {
                 return false;
             }
@@ -987,13 +1023,12 @@ class IvmAggDeltaHandler {
             for (int i = 0; i < union.children().size(); i++) {
                 List<SlotReference> childOutputs = union.getRegularChildOutput(i);
                 if (idx >= childOutputs.size()
-                        || !tracesToPctColumn(union.child(i), childOutputs.get(idx).getExprId(), pctInfos)) {
+                        || !union.child(i).accept(this, childOutputs.get(idx).getExprId())) {
                     return false;
                 }
             }
             return true;
         }
-        return false;
     }
 
     private static ExprId unwrapDirectSlotExprId(NamedExpression expr) {
@@ -1025,23 +1060,52 @@ class IvmAggDeltaHandler {
     }
 
     static Map<OlapTable, Set<Long>> collectDeltaPartitionsFromPlan(Plan deltaPlan) {
+        return collectDeltaPartitionsFromPlan(deltaPlan, Collections.emptyMap()).orElse(Collections.emptyMap());
+    }
+
+    static Optional<Map<OlapTable, Set<Long>>> collectDeltaPartitionsFromPlan(
+            Plan deltaPlan, Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
         Map<OlapTable, Set<Long>> deltaPartitionsByTable = new LinkedHashMap<>();
-        deltaPlan.foreach(node -> {
-            if (!(node instanceof LogicalOlapTableStreamScan)) {
-                return;
-            }
+        Set<CTEId> visitedCtes = new HashSet<>();
+        if (!collectDeltaPartitions(deltaPlan, cteProducersById, visitedCtes, deltaPartitionsByTable)) {
+            return Optional.empty();
+        }
+        return Optional.of(deltaPartitionsByTable);
+    }
+
+    private static boolean collectDeltaPartitions(Plan node,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById,
+            Set<CTEId> visitedCtes,
+            Map<OlapTable, Set<Long>> deltaPartitionsByTable) {
+        if (node instanceof LogicalOlapTableStreamScan) {
             LogicalOlapTableStreamScan streamScan = (LogicalOlapTableStreamScan) node;
-            if (streamScan.getReadMode() != StreamReadMode.INCREMENTAL) {
-                return;
+            if (streamScan.getReadMode() == StreamReadMode.INCREMENTAL) {
+                OlapTableStreamWrapper wrapper = streamScan.getTable();
+                List<Long> unconsumed = wrapper.filterUnconsumedPartitionIds(streamScan.getSelectedPartitionIds());
+                if (!unconsumed.isEmpty()) {
+                    deltaPartitionsByTable.computeIfAbsent(wrapper.getBaseTable(), k -> new LinkedHashSet<>())
+                            .addAll(unconsumed);
+                }
             }
-            OlapTableStreamWrapper wrapper = streamScan.getTable();
-            List<Long> unconsumed = wrapper.filterUnconsumedPartitionIds(streamScan.getSelectedPartitionIds());
-            if (!unconsumed.isEmpty()) {
-                deltaPartitionsByTable.computeIfAbsent(wrapper.getBaseTable(), k -> new LinkedHashSet<>())
-                        .addAll(unconsumed);
+            return true;
+        }
+        if (node instanceof LogicalCTEConsumer) {
+            CTEId cteId = ((LogicalCTEConsumer) node).getCteId();
+            if (!visitedCtes.add(cteId)) {
+                return true;
             }
-        });
-        return deltaPartitionsByTable;
+            LogicalCTEProducer<?> producer = cteProducersById.get(cteId);
+            if (producer == null) {
+                return false;
+            }
+            return collectDeltaPartitions(producer.child(), cteProducersById, visitedCtes, deltaPartitionsByTable);
+        }
+        for (Plan child : node.children()) {
+            if (!collectDeltaPartitions(child, cteProducersById, visitedCtes, deltaPartitionsByTable)) {
+                return false;
+            }
+        }
+        return true;
     }
 
 }
