@@ -1268,6 +1268,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 continue;
             }
+            // Native BLOB planning can return ranges before reader selection. Its Parquet anchor
+            // needs the same physical child to recover the parent struct's nullability.
+            if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
+                checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit))
+                        .validateNestedProjection(dataSplit, logicalPaths, pathDepth);
+            }
             if (binaryPartitionFields.length > 0) {
                 checkBinaryPartitionFiles(paimonHandle, table, dataSplit, binaryPartitionFields,
                         physicalSource, legacyPartitionNameSchemas, fileExistence);
@@ -1312,13 +1318,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && rustReaderSelector.canRead(dataSplit);
             boolean needsSdkCast = false;
             boolean checkCasts = nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown);
-            if ((checkCasts || !nestedIds.isEmpty())
-                    && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                NativeCastChecks checks = checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit));
-                if (!nestedIds.isEmpty()) {
-                    checks.validateNestedProjection(dataSplit, logicalPaths, pathDepth);
-                }
-                needsSdkCast = checkCasts && checks.requiresSdkCast(optRawFiles.get(), readsTimestamp);
+            if (checkCasts && physicalSource.get() instanceof FileStoreTable schemaSource) {
+                needsSdkCast = checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit))
+                        .requiresSdkCast(optRawFiles.get(), readsTimestamp);
             }
             // Only the native reader can answer COUNT(column) and MIN/MAX from file footers.
             // Keep ordinary compatible scans on Rust, but preserve native aggregate pushdown.
@@ -1414,7 +1416,20 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return data == indexed.dataSplit() ? indexed
                     : new IndexedSplit(data, indexed.rowRanges(), indexed.scores());
         }
-        return split instanceof DataSplit data ? normalizePrimaryKeySplit(data) : split;
+        // FallbackDataSplit wraps itself. Handle it before descending into other branch wrappers.
+        if (split instanceof DataSplit data) {
+            return normalizePrimaryKeySplit(data);
+        }
+        if (split instanceof QueryAuthSplit auth) {
+            Split inner = normalizePrimaryKeySplit(auth.split());
+            return inner == auth.split() ? auth : new QueryAuthSplit(inner, auth.authResult());
+        }
+        if (split instanceof FallbackReadFileStoreTable.FallbackSplit fallback) {
+            Split inner = normalizePrimaryKeySplit(fallback.wrapped());
+            return inner == fallback.wrapped() ? fallback
+                    : FallbackReadFileStoreTable.toFallbackSplit(inner, fallback.isFallback());
+        }
+        return split;
     }
 
     // Both SDKs trust the raw flag when delete counts are present, even if positive.

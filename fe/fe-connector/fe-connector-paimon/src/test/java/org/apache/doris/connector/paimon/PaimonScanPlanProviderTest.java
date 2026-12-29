@@ -2090,26 +2090,60 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
-    @Test
-    public void widenedProjectionValidatesOnlyReferencedSiblings(@TempDir Path warehouse) throws Exception {
+    private static FileStoreTable evolvedSiblingTable(Path warehouse, boolean withBlob) throws Exception {
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
         LocalFileIO io = LocalFileIO.create();
         FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
-        manager.createTable(Schema.newBuilder().column("payload", DataTypes.ROW(
+        Schema.Builder schema = Schema.newBuilder().column("payload", DataTypes.ROW(
                 DataTypes.FIELD(1, "keep", DataTypes.INT()),
                 DataTypes.FIELD(2, "detail", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT())))))
-                .option("bucket", "-1").build());
+                .option("bucket", "-1");
+        if (withBlob) {
+            schema.column("bin", DataTypes.BLOB()).option("blob-field", "bin").option("file.format", "parquet")
+                    .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true");
+        }
+        manager.createTable(schema.build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
         BatchWriteBuilder builder = table.newBatchWriteBuilder();
-        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
-            write.write(GenericRow.of(GenericRow.of(7, GenericRow.of(11))));
+        try (IOManager ioManager = new IOManagerImpl(warehouse.toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = builder.newCommit()) {
+            GenericRow payload = GenericRow.of(7, GenericRow.of(11));
+            write.write(withBlob ? GenericRow.of(payload, Blob.fromData(new byte[] {1})) : GenericRow.of(payload));
             commit.commit(write.prepareCommit());
         }
         manager.commitChanges(List.of(SchemaChange.addColumn(
                 new String[] {"payload", "detail", "b"}, DataTypes.INT(), null, null)));
         manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"payload", "detail", "a"})));
+        return FileStoreTableFactory.create(io, location);
+    }
+
+    @Test
+    public void blobAnchorValidatesProjectedNestedFields(@TempDir Path warehouse) throws Exception {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
-        ops.table = FileStoreTableFactory.create(io, location);
+        ops.table = evolvedSiblingTable(warehouse, true);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "siblings", List.of(), List.of());
+        PaimonColumnHandle root = new PaimonColumnHandle("payload", 0);
+        PaimonColumnHandle blob = new PaimonColumnHandle("bin", 1);
+        ConnectorColumnHandle keep = root.withLogicalReadPaths(Map.of(List.of("payload", "keep"), true));
+        ConnectorColumnHandle detail = root.withLogicalReadPaths(Map.of(List.of("payload", "detail"), false));
+        for (boolean forceJni : List.of(false, true)) {
+            ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", String.valueOf(forceJni)));
+            ConnectorScanRequest good = ConnectorScanRequest.builder(handle, List.of(keep, blob)).build();
+            Assertions.assertEquals(!forceJni, provider.planScan(session, good).get(0).isNativeReadRange());
+            for (ConnectorColumnHandle bad : List.of(root, detail)) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(bad, blob)).build();
+                Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, request)).getMessage().contains("no common child"));
+            }
+        }
+    }
+
+    @Test
+    public void widenedProjectionValidatesOnlyReferencedSiblings(@TempDir Path warehouse) throws Exception {
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = evolvedSiblingTable(warehouse, false);
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
         PaimonTableHandle handle = new PaimonTableHandle("db", "siblings", List.of(), List.of());
         PaimonColumnHandle root = new PaimonColumnHandle("payload", 0);
@@ -4952,6 +4986,20 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertTrue(original.rawConvertible());
             Assertions.assertEquals(2, original.rowCount());
             Assertions.assertTrue(original.dataFiles().get(0).deleteRowCount().isEmpty());
+
+            IndexedSplit indexed = new IndexedSplit(original, List.of(new Range(1, 1)), new float[] {0.5f});
+            for (boolean fallback : List.of(false, true)) {
+                Split wrapped = FallbackReadFileStoreTable.toFallbackSplit(indexed, fallback);
+                Split normalized = PaimonScanPlanProvider.normalizePrimaryKeySplit(wrapped);
+                FallbackReadFileStoreTable.FallbackSplit branch = Assertions.assertInstanceOf(
+                        FallbackReadFileStoreTable.FallbackSplit.class, normalized);
+                Assertions.assertEquals(fallback, branch.isFallback());
+                IndexedSplit selected = Assertions.assertInstanceOf(IndexedSplit.class, branch.wrapped());
+                Assertions.assertFalse(selected.dataSplit().rawConvertible());
+                Assertions.assertEquals(indexed.rowRanges(), selected.rowRanges());
+                Assertions.assertArrayEquals(indexed.scores(), selected.scores());
+                Assertions.assertSame(normalized, PaimonScanPlanProvider.normalizePrimaryKeySplit(normalized));
+            }
 
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.table = table;

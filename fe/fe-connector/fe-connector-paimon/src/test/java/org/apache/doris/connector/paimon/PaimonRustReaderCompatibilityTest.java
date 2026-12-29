@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.google.common.collect.ImmutableMap;
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
@@ -46,6 +47,7 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
@@ -705,14 +707,22 @@ public class PaimonRustReaderCompatibilityTest {
                 Base64.getDecoder().decode(PaimonScanPlanProvider.encodeDataSplit(corrected))));
         DataSplit jni = InstantiationUtil.deserializeObject(
                 Base64.getDecoder().decode(PaimonScanPlanProvider.encodeSplit(corrected)), getClass().getClassLoader());
-        for (DataSplit split : Arrays.asList(rust, jni)) {
-            Assertions.assertEquals(original, split);
+        TableQueryAuthResult policy = new TableQueryAuthResult(null, null);
+        QueryAuthSplit auth = Assertions.assertInstanceOf(QueryAuthSplit.class,
+                PaimonScanPlanProvider.normalizePrimaryKeySplit(new QueryAuthSplit(raw, policy)));
+        Assertions.assertSame(policy, auth.authResult());
+        QueryAuthSplit wrapped = InstantiationUtil.deserializeObject(
+                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeSplit(auth)), getClass().getClassLoader());
+        for (Split split : List.of(rust, jni, wrapped)) {
             List<Integer> values = new ArrayList<>();
             try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead().createReader(split)) {
                 reader.forEachRemaining(row -> values.add(row.getInt(1)));
             }
             Assertions.assertEquals(List.of(22), values);
         }
+        Assertions.assertEquals(original, rust);
+        Assertions.assertEquals(original, jni);
+        Assertions.assertEquals(original, wrapped.split());
     }
 
     @ParameterizedTest(name = "{0} {1}, deletion vectors = {2}")
