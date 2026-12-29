@@ -757,6 +757,12 @@ final class IcebergPartitionUtils {
         if (!isValidRelatedTable(table)) {
             return ConnectorMvccPartitionView.unpartitioned();
         }
+        return buildRangePartitionView(table, pinnedSnapshotId, id, cache);
+    }
+
+    /** Called after checking the retained specs for this statement's table. */
+    static ConnectorMvccPartitionView buildRangePartitionView(Table table, long pinnedSnapshotId,
+            TableIdentifier id, IcebergPartitionCache cache) {
         long snapshotId;
         if (pinnedSnapshotId >= 0) {
             snapshotId = pinnedSnapshotId;

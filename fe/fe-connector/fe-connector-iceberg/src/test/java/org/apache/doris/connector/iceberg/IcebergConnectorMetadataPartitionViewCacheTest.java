@@ -378,6 +378,33 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void retainedSpecsDeterminePartitionStyleEvenWhenDefaultSpecIsUnchanged() {
+        TwoSnap f = twoSnapshotTable();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = f.table;
+        ConnectorMetadataCache<ConnectorMvccPartitionView> cache = mvccCache();
+        IcebergConnectorMetadata md = metadataWithMvccCache(ops, cache);
+        IcebergTableHandle pin = handle().withSnapshot(f.s2, null, f.schemaId);
+        IcebergStatementScopeTest.ScopeSession old = new IcebergStatementScopeTest.ScopeSession(
+                1L, "before-refresh", new TestStatementScope());
+
+        // Only the old statement sees the unused two-column spec. All cache key IDs stay the same.
+        f.table.updateSpec().addField("id").addNonDefaultSpec().commit();
+        Assertions.assertEquals(ConnectorMvccPartitionView.Style.UNPARTITIONED,
+                md.getMvccPartitionView(old, pin).orElseThrow().getStyle());
+        f.table.expireSnapshots().retainLast(1).cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        cache.invalidateTable("db1", "t1");
+
+        // Either generation can look up the view first after REFRESH.
+        Assertions.assertEquals(ConnectorMvccPartitionView.Style.UNPARTITIONED,
+                md.getMvccPartitionView(old, pin).orElseThrow().getStyle());
+        Assertions.assertEquals(ConnectorMvccPartitionView.Style.RANGE,
+                md.getMvccPartitionView(null, pin).orElseThrow().getStyle());
+        Assertions.assertEquals(ConnectorMvccPartitionView.Style.UNPARTITIONED,
+                md.getMvccPartitionView(old, pin).orElseThrow().getStyle());
+    }
+
+    @Test
     public void resolvedEmptyPartitionViewIgnoresConcurrentFirstAppend() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());

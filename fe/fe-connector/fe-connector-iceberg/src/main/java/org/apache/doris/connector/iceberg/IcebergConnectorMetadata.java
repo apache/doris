@@ -2900,24 +2900,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         try {
-            // PERF-06 cache A: memoize the BUILT derived view keyed by snapshot/schema/spec generation.
-            // The lookup sits INSIDE executeAuthenticated: every lookup resolves the live spec generation, while
-            // a miss additionally runs the remote PARTITIONS build under the FE-injected auth scope. A null cache
-            // (session=user / no-cache catalog) computes directly every call. A resolved-empty -1
-            // bypasses cache A because its numeric key is otherwise indistinguishable from an unresolved latest
-            // read, even though only the former is a query-begin MVCC boundary.
             return executeAuthenticated(() -> {
-                if (mvccPartitionViewCache == null || iceHandle.isResolvedEmptySnapshot()) {
-                    return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
+                if (iceHandle.isResolvedEmptySnapshot()) {
+                    return Optional.of(IcebergPartitionUtils.buildResolvedEmptyMvccPartitionView(
+                            iceHandle.getResolvedEmptyPartitionStyle()));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
-                // cache generation; omitting it can retain a stale derived view for the full cache TTL.
+                // Eligibility depends on all retained specs. Adding or expiring an unused spec leaves
+                // the snapshot, schema and default spec IDs unchanged. Only cache the RANGE view.
+                if (!IcebergPartitionUtils.isValidRelatedTable(table)) {
+                    return Optional.of(ConnectorMvccPartitionView.unpartitioned());
+                }
+                if (mvccPartitionViewCache == null) {
+                    return Optional.of(buildRangePartitionView(table, iceHandle));
+                }
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
                         table.spec().specId());
                 return Optional.of(mvccPartitionViewCache.get(key,
-                        () -> buildMvccPartitionView(table, iceHandle)));
+                        () -> buildRangePartitionView(table, iceHandle)));
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,
@@ -2925,26 +2926,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
-    /**
-     * Builds the derived MVCC partition view live (no cache-A layer): the same resolveTableForRead + remote
-     * PARTITIONS build the pre-cache code ran. Extracted so it can serve as cache A's per-miss loader. MUST run
-     * inside {@code context.executeAuthenticated} (the caller wraps it). A {@code NoSuchTableException} propagates
-     * (fail-loud parity) and, running through the framework loader, is never cached.
-     */
-    private ConnectorMvccPartitionView buildMvccPartitionViewUncached(
-            ConnectorSession session, IcebergTableHandle iceHandle) {
-        if (iceHandle.isResolvedEmptySnapshot()) {
-            // Data rows, partition style and freshness must describe one query-begin generation; neither a first
-            // append nor metadata-only spec evolution may be observed through the live table after this pin.
-            return IcebergPartitionUtils.buildResolvedEmptyMvccPartitionView(
-                    iceHandle.getResolvedEmptyPartitionStyle());
-        }
-        Table table = resolveTableForRead(session, iceHandle);
-        return buildMvccPartitionView(table, iceHandle);
-    }
-
-    private ConnectorMvccPartitionView buildMvccPartitionView(Table table, IcebergTableHandle iceHandle) {
-        return IcebergPartitionUtils.buildMvccPartitionView(table, iceHandle.getSnapshotId(),
+    private ConnectorMvccPartitionView buildRangePartitionView(Table table, IcebergTableHandle iceHandle) {
+        return IcebergPartitionUtils.buildRangePartitionView(table, iceHandle.getSnapshotId(),
                 TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()), partitionCache);
     }
 
