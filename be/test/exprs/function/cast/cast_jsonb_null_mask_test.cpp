@@ -16,11 +16,22 @@
 // under the License.
 
 #include "core/column/column_array.h"
+#include "core/column/column_const.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_file.h"
+#include "core/data_type/data_type_ipv4.h"
 #include "core/data_type/data_type_jsonb.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_time.h"
+#include "core/data_type/data_type_timestamp_ns.h"
+#include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/value/jsonb_value.h"
 #include "exprs/function/cast/cast_test.h"
 #include "runtime/runtime_state.h"
@@ -281,6 +292,179 @@ TEST_F(FunctionCastTest, jsonb_destination_reuses_parser_across_string_rows) {
                           result.get_nested_column().get_data_at(i).to_string());
             }
         }
+    }
+}
+
+namespace {
+
+void check_all_null_string_cast(FunctionContext* ctx,
+                                const CastWrapper::FunctionContextWrapperType& fn,
+                                const DataTypePtr& from_type, const DataTypePtr& target,
+                                const DataTypePtr& to_type) {
+    auto default_value = target->create_column();
+    default_value->insert_default();
+    auto all_null_col = ColumnHelper::create_nullable_column<DataTypeString>(
+            {"not_valid", "{bad", "99999999999999999999", ""}, {1, 1, 1, 1});
+    Block block = {{std::move(all_null_col), from_type, "from"}, {nullptr, to_type, "to"}};
+    ASSERT_TRUE(fn(ctx, block.get_by_position(0), block.get_by_position(1), block.rows(), nullptr)
+                        .ok());
+    const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    ASSERT_EQ(result.size(), 4);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(result.is_null_at(i));
+        EXPECT_EQ(result.get_nested_column().compare_at(i, 0, *default_value, 1), 0);
+    }
+}
+
+void check_mixed_valid_string_cast(FunctionContext* ctx,
+                                   const CastWrapper::FunctionContextWrapperType& fn,
+                                   const DataTypePtr& from_type, const DataTypePtr& to_type,
+                                   const std::string& valid_input) {
+    auto mixed_valid_col = ColumnHelper::create_nullable_column<DataTypeString>(
+            {"not_valid", "{bad", "99999999999999999999", valid_input}, {1, 1, 1, 0});
+    Block block = {{std::move(mixed_valid_col), from_type, "from"}, {nullptr, to_type, "to"}};
+    ASSERT_TRUE(fn(ctx, block.get_by_position(0), block.get_by_position(1), block.rows(), nullptr)
+                        .ok());
+    const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    ASSERT_EQ(result.size(), 4);
+    EXPECT_TRUE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+    EXPECT_TRUE(result.is_null_at(2));
+    EXPECT_FALSE(result.is_null_at(3));
+}
+
+void check_mixed_invalid_string_cast(FunctionContext* ctx,
+                                     const CastWrapper::FunctionContextWrapperType& fn,
+                                     const DataTypePtr& from_type, const DataTypePtr& to_type,
+                                     bool strict) {
+    auto mixed_invalid_col = ColumnHelper::create_nullable_column<DataTypeString>(
+            {"not_valid", "{bad", "99999999999999999999", "not_valid"}, {1, 1, 1, 0});
+    Block block = {{std::move(mixed_invalid_col), from_type, "from"}, {nullptr, to_type, "to"}};
+    auto st = fn(ctx, block.get_by_position(0), block.get_by_position(1), block.rows(), nullptr);
+    if (strict) {
+        EXPECT_FALSE(st.ok());
+    } else {
+        ASSERT_TRUE(st.ok()) << st;
+        const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        ASSERT_EQ(result.size(), 4);
+        EXPECT_TRUE(result.is_null_at(3));
+    }
+}
+
+void verify_all_null_string_cast_mode(RuntimeState* state, const DataTypePtr& from_type,
+                                      const DataTypePtr& target, const std::string& valid_input,
+                                      bool strict) {
+    const auto to_type = make_nullable(target);
+    SCOPED_TRACE(from_type->get_name() + " -> " + target->get_name() +
+                 (strict ? " strict" : " non-strict"));
+    auto ctx = FunctionContext::create_context(state, to_type, {from_type});
+    ctx->set_enable_strict_mode(strict);
+    auto fn = get_cast_wrapper(ctx.get(), from_type, to_type);
+    ASSERT_TRUE(fn != nullptr);
+    check_all_null_string_cast(ctx.get(), fn, from_type, target, to_type);
+    check_mixed_valid_string_cast(ctx.get(), fn, from_type, to_type, valid_input);
+    check_mixed_invalid_string_cast(ctx.get(), fn, from_type, to_type, strict);
+}
+
+void verify_all_null_string_cast_case(RuntimeState* state, const DataTypePtr& from_type,
+                                      const DataTypePtr& target, const std::string& valid_input) {
+    for (bool strict : {false, true}) {
+        verify_all_null_string_cast_mode(state, from_type, target, valid_input, strict);
+    }
+}
+
+} // namespace
+
+TEST_F(FunctionCastTest, all_null_string_fast_path_scalar_and_complex_targets) {
+    const auto str_type = std::make_shared<DataTypeString>();
+    const auto from_type = make_nullable(str_type);
+    const auto int_nullable = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto str_nullable = make_nullable(str_type);
+    struct TargetCase {
+        DataTypePtr target;
+        std::string valid_input;
+    };
+    const std::vector<TargetCase> cases = {
+            {std::make_shared<DataTypeInt32>(), "42"},
+            {std::make_shared<DataTypeFloat64>(), "3.5"},
+            {std::make_shared<DataTypeDecimal32>(9, 2), "12.34"},
+            {std::make_shared<DataTypeDateV2>(), "2024-01-15"},
+            {std::make_shared<DataTypeDateTimeV2>(6), "2024-01-15 10:20:30.123456"},
+            {std::make_shared<DataTypeTimeV2>(6), "10:20:30.123456"},
+            {std::make_shared<DataTypeTimeStampTz>(6), "2024-01-15 10:20:30+00:00"},
+            {std::make_shared<DataTypeTimeStampNs>(), "2024-01-15 10:20:30.123456789"},
+            {std::make_shared<DataTypeIPv4>(), "127.0.0.1"},
+            {std::make_shared<DataTypeUUID>(), "00000000-0000-0000-0000-000000000001"},
+            {std::make_shared<DataTypeJsonb>(), R"({"k":1})"},
+            {std::make_shared<DataTypeArray>(int_nullable), "[1,2]"},
+            {std::make_shared<DataTypeMap>(str_nullable, int_nullable), R"({"k":1})"},
+            {std::make_shared<DataTypeStruct>(DataTypes {int_nullable, str_nullable},
+                                              Strings {"f1", "f2"}),
+             R"({1,"abc"})"},
+    };
+    RuntimeState state;
+    for (const auto& tc : cases) {
+        ASSERT_NO_FATAL_FAILURE(
+                verify_all_null_string_cast_case(&state, from_type, tc.target, tc.valid_input));
+    }
+}
+
+TEST_F(FunctionCastTest, all_null_string_fast_path_excludes_file_complex_targets) {
+    const auto from_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto file_nullable = make_nullable(std::make_shared<DataTypeFile>());
+    const DataTypes unsupported_targets = {
+            std::make_shared<DataTypeArray>(file_nullable),
+            std::make_shared<DataTypeStruct>(DataTypes {file_nullable}, Strings {"f"})};
+    RuntimeState state;
+    for (const auto& target : unsupported_targets) {
+        const auto to_type = make_nullable(target);
+        for (bool strict : {false, true}) {
+            SCOPED_TRACE(target->get_name() + (strict ? " strict" : " non-strict"));
+            auto ctx = FunctionContext::create_context(&state, to_type, {from_type});
+            ctx->set_enable_strict_mode(strict);
+            auto fn = get_cast_wrapper(ctx.get(), from_type, to_type);
+            ASSERT_TRUE(fn != nullptr);
+            auto all_null_col =
+                    ColumnHelper::create_nullable_column<DataTypeString>({"not_valid", ""}, {1, 1});
+            Block block = {{std::move(all_null_col), from_type, "from"}, {nullptr, to_type, "to"}};
+            auto st = fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
+                         block.rows(), nullptr);
+            EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+        }
+    }
+}
+
+TEST_F(FunctionCastTest, all_null_string_fast_path_const_and_char_varchar_sources) {
+    const auto str_from = make_nullable(std::make_shared<DataTypeString>());
+    const auto int_target = std::make_shared<DataTypeInt32>();
+    const auto int_to = make_nullable(int_target);
+    RuntimeState state;
+
+    // All-NULL ColumnConst(ColumnNullable(STRING)) must return an all-NULL ColumnConst.
+    for (bool strict : {false, true}) {
+        auto ctx = FunctionContext::create_context(&state, int_to, {str_from});
+        ctx->set_enable_strict_mode(strict);
+        auto fn = get_cast_wrapper(ctx.get(), str_from, int_to);
+        ASSERT_TRUE(fn != nullptr);
+        auto const_null = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeString>({"not_valid"}, {1}), 4);
+        Block block = {{std::move(const_null), str_from, "from"}, {nullptr, int_to, "to"}};
+        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
+                       nullptr)
+                            .ok());
+        const auto& out = block.get_by_position(1).column;
+        EXPECT_TRUE(is_column_const(*out));
+        EXPECT_EQ(out->size(), 4);
+        EXPECT_TRUE(out->only_null());
+    }
+
+    // CHAR and VARCHAR sources share the same is_string_type() fast path and fallback behavior.
+    const DataTypes string_sources = {
+            make_nullable(std::make_shared<DataTypeString>(16, TYPE_CHAR)),
+            make_nullable(std::make_shared<DataTypeString>(16, TYPE_VARCHAR))};
+    for (const auto& from_type : string_sources) {
+        ASSERT_NO_FATAL_FAILURE(
+                verify_all_null_string_cast_case(&state, from_type, int_target, "42"));
     }
 }
 

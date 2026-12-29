@@ -18,8 +18,10 @@
 #include "format_v2/table/load_reader.h"
 
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 
+#include "common/compiler_util.h"
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_map.h"
@@ -679,11 +681,16 @@ Status LoadTableReader::_init_source_columns() {
         if (default_it != _scan_params->default_value_of_src_slot.end() &&
             !default_it->second.nodes.empty()) {
             RETURN_IF_ERROR(VExpr::create_expr_tree(default_it->second, column.default_expr));
-            VExprContextSPtr expr;
-            RETURN_IF_ERROR(VExpr::create_expr_tree(default_it->second, expr));
-            RETURN_IF_ERROR(expr->prepare(_runtime_state, _source_row));
-            RETURN_IF_ERROR(expr->open(_runtime_state));
-            _source_defaults.emplace(i, std::move(expr));
+            const bool is_null_literal =
+                    default_it->second.nodes.size() == 1 &&
+                    default_it->second.nodes[0].node_type == TExprNodeType::NULL_LITERAL;
+            if (!is_null_literal) {
+                VExprContextSPtr expr;
+                RETURN_IF_ERROR(VExpr::create_expr_tree(default_it->second, expr));
+                RETURN_IF_ERROR(expr->prepare(_runtime_state, _source_row));
+                RETURN_IF_ERROR(expr->open(_runtime_state));
+                _source_defaults.emplace(i, std::move(expr));
+            }
         }
         if (slot->is_skip_bitmap_col()) {
             _skip_bitmap_position = cast_set<int>(i);
@@ -755,6 +762,9 @@ Status LoadTableReader::_reject_row(size_t row, const std::string& reason) {
 }
 
 Status LoadTableReader::_materialize_missing_values() {
+    if (_skip_bitmap_position < 0 && _source_defaults.empty()) {
+        return Status::OK();
+    }
     const size_t rows = _source.rows();
     std::map<size_t, const std::vector<uint8_t>*> missing;
     // Translate presence metadata only through the mapper, while the physical reader is alive.
@@ -824,6 +834,64 @@ Status LoadTableReader::_materialize_missing_values() {
     return Status::OK();
 }
 
+Status LoadTableReader::_validate_destination_column(size_t dest_index, const SlotDescriptor* slot,
+                                                     const IColumn& column, size_t rows,
+                                                     const std::vector<BitmapValue>* skip,
+                                                     ColumnUInt8::MutablePtr* keep) {
+    DCHECK(keep != nullptr);
+    DCHECK(!is_column_const(column));
+    const int source_position = _direct_source_positions[dest_index];
+    const bool check_strict = _scan_params->strict_mode && source_position >= 0;
+    const bool check_not_null = !slot->is_nullable();
+    const auto* nullable_col = check_and_get_column<ColumnNullable>(column);
+    if ((!check_strict && !check_not_null) || nullable_col == nullptr ||
+        !nullable_col->has_null()) {
+        return Status::OK();
+    }
+    const auto* null_map = nullable_col->get_null_map_data().data();
+    const IColumn* src_col_ptr = nullptr;
+    const NullMap::value_type* src_null_map = nullptr;
+    if (check_strict) {
+        src_col_ptr = _source.get_by_position(source_position).column.get();
+        if (!check_not_null && (src_col_ptr == &column || src_col_ptr->only_null())) {
+            // When dest is nullable, strict mode only rejects rows where src was
+            // non-null and cast produced null. Skip when src is identical or all-null.
+            return Status::OK();
+        }
+        if (const auto* src_nullable = check_and_get_column<ColumnNullable>(*src_col_ptr)) {
+            src_null_map = src_nullable->get_null_map_data().data();
+            if (!check_not_null &&
+                (src_null_map == null_map || std::memcmp(src_null_map, null_map, rows) == 0)) {
+                return Status::OK();
+            }
+        }
+    }
+    const auto col_uid = slot->col_unique_id();
+    UInt8* keep_rows = *keep ? (*keep)->get_data().data() : nullptr;
+    for (size_t row = 0; row < rows; ++row) {
+        if ((keep_rows != nullptr && !keep_rows[row]) || !null_map[row] ||
+            (skip != nullptr && (*skip)[row].contains(col_uid))) {
+            continue;
+        }
+        const bool invalid_cast =
+                check_strict &&
+                (src_null_map != nullptr ? src_null_map[row] == 0 : !src_col_ptr->is_null_at(row));
+        if (!invalid_cast && !check_not_null) {
+            continue;
+        }
+        RETURN_IF_ERROR(
+                _reject_row(row, fmt::format("Column {} {}", slot->col_name(),
+                                             invalid_cast ? "cannot be converted in strict mode"
+                                                          : "is NULL but is not nullable")));
+        if (!*keep) {
+            *keep = ColumnUInt8::create(rows, 1);
+            keep_rows = (*keep)->get_data().data();
+        }
+        keep_rows[row] = 0;
+    }
+    return Status::OK();
+}
+
 Status LoadTableReader::_convert(Block* output) {
     if (_avro_load) {
         // Project after pre-filtering so aliases share the filtered columns and null maps.
@@ -834,7 +902,7 @@ Status LoadTableReader::_convert(Block* output) {
         }
     }
     const size_t rows = _source.rows();
-    auto keep = ColumnUInt8::create(rows, 1);
+    ColumnUInt8::MutablePtr keep;
     const std::vector<BitmapValue>* skip = nullptr;
     if (_skip_bitmap_position >= 0) {
         const auto& nullable = assert_cast<const ColumnNullable&>(
@@ -847,29 +915,16 @@ Status LoadTableReader::_convert(Block* output) {
         const auto& expr = _avro_load ? _avro_load->destinations[i] : _destination_exprs[i];
         RETURN_IF_ERROR(expr->execute(&_source, column));
         column = column->convert_to_full_column_if_const();
-        for (size_t row = 0; row < rows; ++row) {
-            if (!keep->get_data()[row] || !column->is_null_at(row) ||
-                (skip != nullptr && (*skip)[row].contains(slot->col_unique_id()))) {
-                continue;
-            }
-            const int source_position = _direct_source_positions[i];
-            const bool invalid_cast =
-                    _scan_params->strict_mode && source_position >= 0 &&
-                    !_source.get_by_position(source_position).column->is_null_at(row);
-            if (invalid_cast || !slot->is_nullable()) {
-                RETURN_IF_ERROR(_reject_row(
-                        row, fmt::format("Column {} {}", slot->col_name(),
-                                         invalid_cast ? "cannot be converted in strict mode"
-                                                      : "is NULL but is not nullable")));
-                keep->get_data()[row] = 0;
-            }
-        }
+
+        RETURN_IF_ERROR(_validate_destination_column(i, slot, *column, rows, skip, &keep));
         column = slot->is_nullable() ? make_nullable(column) : remove_nullable(column);
         output->replace_by_position(i, std::move(column));
     }
-    const auto size = output->columns();
-    output->insert({std::move(keep), std::make_shared<DataTypeUInt8>(), "load_valid"});
-    RETURN_IF_ERROR(Block::filter_block(output, size, size));
+    if (UNLIKELY(keep.get() != nullptr)) {
+        const auto size = output->columns();
+        output->insert({std::move(keep), std::make_shared<DataTypeUInt8>(), "load_valid"});
+        RETURN_IF_ERROR(Block::filter_block(output, size, size));
+    }
     return Status::OK();
 }
 
@@ -1026,6 +1081,7 @@ Status LoadTableReader::abort_split() {
 Status LoadTableReader::customize_file_scan_request(FileScanRequest* request) {
     // Decoders must reject malformed load records before source expressions run.
     request->reject_invalid_rows = true;
+    request->track_missing_fields = _skip_bitmap_position >= 0 || !_source_defaults.empty();
     return Status::OK();
 }
 
