@@ -399,6 +399,7 @@ struct FileSlotRewriteInfo {
 };
 
 struct RewriteContext {
+    const std::vector<GlobalIndex>& predicate_indices;
     RuntimeState* runtime_state = nullptr;
     std::vector<VExprSPtr> created_exprs {};
 
@@ -660,7 +661,10 @@ static Status clone_table_expr_node(const VExpr& expr, VExprSPtr* cloned_expr) {
                 split_literal->data_type(), literal_field_from_expr(expr),
                 split_literal->original_type(), split_literal->original_field());
     } else if (const auto* vcast_expr = dynamic_cast<const VCastExpr*>(&expr);
-               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR) {
+               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR &&
+               !vcast_expr->is_strict_cast()) {
+        // A forced strict cast must keep VCastExpr's per-expression override on every clone.
+        // A format::Cast takes its strictness from the session.
         *cloned_expr = Cast::create_shared(vcast_expr->data_type());
     }
     return Status::OK();
@@ -1393,6 +1397,35 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
     return cast_file_expr_to_table_type(file_slot, rewrite_info.table_type, rewrite_context);
 }
 
+// Trivial mappings can reuse the data even when field names differ. TRY_CAST(e AS STRING)
+// observes those names. Compare the types because full reads can omit child mappings.
+static bool same_struct_field_names(const DataTypePtr& table, const DataTypePtr& file) {
+    if (table == file) {
+        return true;
+    }
+    const auto lhs = remove_nullable(table);
+    const auto rhs = remove_nullable(file);
+    switch (lhs->get_primitive_type()) {
+    case TYPE_ARRAY:
+        return same_struct_field_names(assert_cast<const DataTypeArray&>(*lhs).get_nested_type(),
+                                       assert_cast<const DataTypeArray&>(*rhs).get_nested_type());
+    case TYPE_MAP: {
+        const auto& a = assert_cast<const DataTypeMap&>(*lhs);
+        const auto& b = assert_cast<const DataTypeMap&>(*rhs);
+        return same_struct_field_names(a.get_key_type(), b.get_key_type()) &&
+               same_struct_field_names(a.get_value_type(), b.get_value_type());
+    }
+    case TYPE_STRUCT: {
+        const auto& a = assert_cast<const DataTypeStruct&>(*lhs);
+        const auto& b = assert_cast<const DataTypeStruct&>(*rhs);
+        return a.get_element_names() == b.get_element_names() &&
+               std::ranges::equal(a.get_elements(), b.get_elements(), same_struct_field_names);
+    }
+    default:
+        return true;
+    }
+}
+
 static VExprSPtr rewrite_table_expr_to_file_expr(
         const VExprSPtr& expr,
         const std::map<GlobalIndex, FileSlotRewriteInfo>& global_to_file_slot,
@@ -1455,6 +1488,27 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
             }
             expr->set_children({std::move(rewritten_child)});
             return expr;
+        }
+    }
+
+    if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
+        // The reader evaluates the entire conjunct. A sibling of the lambda can also
+        // reference a nested column whose layout differs from the table.
+        const auto& indices = rewrite_context->predicate_indices;
+        for (const auto& mapping : filter_mappings) {
+            if (!mapping.file_local_id.has_value() ||
+                std::ranges::find(indices, mapping.global_index) == indices.end()) {
+                continue;
+            }
+            const bool nested =
+                    is_complex_type(remove_nullable(mapping.table_type)->get_primitive_type());
+            const bool needs_table_layout =
+                    nested && (!mapping.is_trivial ||
+                               !same_struct_field_names(mapping.table_type, mapping.file_type));
+            if (needs_table_layout) {
+                *can_localize = false;
+                return expr;
+            }
         }
     }
 
@@ -2832,7 +2886,8 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
             // whose result is stable across repeated execution may also run as a file-local copy.
-            RewriteContext rewrite_context {.runtime_state = runtime_state};
+            RewriteContext rewrite_context {.predicate_indices = table_filter.global_indices,
+                                            .runtime_state = runtime_state};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {

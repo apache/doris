@@ -576,6 +576,10 @@ protected:
                                                bool* can_filter_all);
     static bool _is_safe_to_pre_execute(const VExprContextSPtr& conjunct);
     Status _build_partition_prune_block(Block* block) const;
+    // Native and Paimon Rust output applies the table width. Readers that return raw
+    // partition strings must also preserve them during pruning.
+    virtual bool _truncates_partition_strings() const { return true; }
+    void _truncate_partition_value_for_pruning(Block* block, size_t idx) const;
     Status _open_local_filter_exprs(const FileScanRequest& file_request);
     Status _init_reader_condition_cache(const FileScanRequest& file_request);
     void _finalize_reader_condition_cache();
@@ -654,6 +658,9 @@ protected:
                         entry_it->second.constant_index(), &constant_column));
                 eval_block->insert({std::move(constant_column), mapping.table_type,
                                     mapping.table_column_name});
+                if (_projected_columns[column_idx].is_partition_key) {
+                    _truncate_partition_value_for_pruning(eval_block, column_idx);
+                }
             } else {
                 eval_block->insert({mapping.table_type->create_column_const_with_default_value(1),
                                     mapping.table_type, mapping.table_column_name});

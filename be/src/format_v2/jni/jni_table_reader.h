@@ -70,6 +70,8 @@ public:
 #endif
 
 protected:
+    bool _truncates_partition_strings() const override { return false; }
+
     // Subclasses should implement these methods to specify the Java scanner class
     virtual std::string connector_class() const = 0;
     virtual Status validate_scan_range(const TFileRangeDesc&) const { return Status::OK(); }

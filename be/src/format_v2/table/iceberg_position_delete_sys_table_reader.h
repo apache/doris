@@ -46,6 +46,8 @@ public:
     std::string debug_string() const override;
 
 private:
+    bool _truncates_partition_strings() const override { return false; }
+
     enum class DeleteFileKind {
         POSITION_DELETE,
         DELETION_VECTOR,

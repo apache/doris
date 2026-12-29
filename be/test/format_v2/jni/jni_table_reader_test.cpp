@@ -44,6 +44,7 @@
 #include "format/jni/jni_data_bridge.h"
 #include "format_v2/jni/hudi_jni_reader.h"
 #include "io/io_common.h"
+#include "runtime/runtime_state.h"
 
 namespace doris::format {
 namespace {
@@ -123,6 +124,35 @@ Status init_reader(FakeJniTableReader* reader, const std::shared_ptr<io::IOConte
             .runtime_state = nullptr,
             .scanner_profile = scanner_profile,
     });
+}
+
+TEST(JniTableReaderTest, PartitionPruningPreservesJniStringWidth) {
+    TQueryOptions options;
+    options.__set_truncate_char_or_varchar_columns(true);
+    RuntimeState state {options, TQueryGlobals()};
+    auto type = make_nullable(std::make_shared<DataTypeString>(3, TYPE_CHAR));
+    ColumnDefinition city;
+    city.name = "city";
+    city.type = type;
+    city.is_partition_key = true;
+    FakeJniTableReader reader;
+    reader._runtime_state = &state;
+    reader._projected_columns = {city};
+    reader._partition_values.emplace("city", Field::create_field<TYPE_STRING>("hangzhou"));
+    reader._jni_columns.push_back(
+            {.java_name = "city", .output_index = 0, .output_type = type, .transfer_type = type});
+
+    Block partition;
+    ASSERT_TRUE(reader._build_partition_prune_block(&partition).ok());
+    auto raw = type->create_column();
+    raw->insert(Field::create_field<TYPE_STRING>("hangzhou"));
+    Block input {{std::move(raw), type, "city"}};
+    Block output {{type->create_column(), type, "city"}};
+    size_t rows = 1;
+    ASSERT_TRUE(reader.finalize_jni_block(&input, &output, &rows).ok());
+    ASSERT_EQ(rows, 1);
+    EXPECT_EQ("hangzhou", type->to_string(*output.get_by_position(0).column, 0));
+    EXPECT_EQ("hangzhou", type->to_string(*partition.get_by_position(0).column, 0));
 }
 
 TEST(JniTableReaderTest, RequiredFieldEncodingPreservesQuotedIdentifiers) {

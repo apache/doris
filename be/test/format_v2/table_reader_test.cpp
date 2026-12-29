@@ -56,9 +56,11 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/runtime_filter_expr.h"
+#include "exprs/vcast_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "exprs/vliteral.h"
@@ -1743,6 +1745,95 @@ TEST(TableReaderTest, PrepareSplitWithoutFilesystemUsesRangeCachePolicy) {
         EXPECT_EQ(reader._current_task->data_file->bypass_shared_cache,
                   type != TFileType::FILE_LOCAL);
     }
+}
+
+TEST(TableReaderTest, PartitionPruningUsesMaterializedStringWidth) {
+    auto check_value = [](bool truncate, const Field& value, const std::string& expected) {
+        TQueryOptions options;
+        options.__set_truncate_char_or_varchar_columns(truncate);
+        RuntimeState state {options, TQueryGlobals()};
+        auto city = make_table_column(0, "city", std::make_shared<DataTypeString>(3, TYPE_VARCHAR));
+        city.is_partition_key = true;
+        set_name_identifier(&city);
+        TableReader reader;
+        reader._runtime_state = &state;
+        reader._projected_columns = {city};
+        reader._partition_values.emplace("city", value);
+
+        Block partition;
+        ASSERT_TRUE(reader._build_partition_prune_block(&partition).ok());
+        auto& mapper = reader._data_reader.column_mapper;
+        mapper = std::make_unique<TableColumnMapper>(
+                TableColumnMapperOptions {.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper->create_mapping({city}, reader._partition_values, {}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(
+                                    VSlotRef::create_shared(0, 0, -1, city.type, "city")),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper->create_scan_request({filter}, {city}, &request, &state).ok());
+        Block constant;
+        ASSERT_TRUE(reader._build_constant_filter_block(filter, &constant).ok());
+        for (const auto* block : {&partition, &constant}) {
+            ASSERT_EQ(block->columns(), 1);
+            ASSERT_EQ(block->rows(), 1);
+            const auto& column = block->get_by_position(0).column;
+            ASSERT_EQ(column->is_null_at(0), value.is_null());
+            if (!value.is_null()) {
+                EXPECT_EQ(column->get_data_at(0).to_string(), expected);
+            }
+        }
+    };
+    check_value(false, Field::create_field<TYPE_STRING>("hangzhou"), "hangzhou");
+    check_value(true, Field::create_field<TYPE_STRING>("hangzhou"), "han");
+    check_value(true, Field::create_field<TYPE_STRING>("han"), "han");
+    check_value(true, Field {}, "");
+}
+
+TEST(CloneTableExprTreeTest, PreservesForcedStrictTimestampNsCast) {
+    TQueryOptions options;
+    options.__set_enable_strict_cast(false);
+    RuntimeState state {options, TQueryGlobals()};
+    const auto source = make_nullable(std::make_shared<DataTypeDateV2>());
+    const auto target = make_nullable(std::make_shared<DataTypeTimeStampNs>());
+    auto check_cast = [&](bool force_strict, uint16_t year) {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::CAST_EXPR);
+        node.__set_opcode(TExprOpcode::CAST);
+        node.__set_type(target->to_thrift());
+        node.__set_is_nullable(true);
+        node.__set_is_strict_cast(force_strict);
+        node.__set_num_children(1);
+        auto expr = VCastExpr::create_shared(node);
+        expr->add_child(VSlotRef::create_shared(0, 0, -1, source, "d"));
+        VExprSPtr split;
+        VExprSPtr file;
+        ASSERT_TRUE(clone_table_expr_tree(expr, &split).ok());
+        ASSERT_TRUE(clone_table_expr_tree(split, &file).ok());
+        if (force_strict) {
+            // Reader diagnostics print both copies before their contexts are prepared.
+            EXPECT_NE(split->debug_string().find(target->get_name()), std::string::npos);
+            EXPECT_NE(file->debug_string().find(target->get_name()), std::string::npos);
+        }
+        auto ctx = prepared_conjunct(&state, file);
+        DateV2Value<DateV2ValueType> date;
+        date.unchecked_set_time(year, 1, 1, 0, 0, 0, 0);
+        Block block;
+        auto dates = source->create_column();
+        dates->insert(Field::create_field<TYPE_DATEV2>(date));
+        block.insert({std::move(dates), source, "d"});
+        int result = -1;
+        auto status = ctx->execute(&block, &result);
+        if (force_strict && year == 2500) {
+            ASSERT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("TIMESTAMP_NS overflow"), std::string::npos);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(block.get_by_position(result).column->is_null_at(0), year == 2500);
+        }
+    };
+    check_cast(true, 2500);
+    check_cast(true, 2020);
+    check_cast(false, 2500);
 }
 
 TEST(TableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
