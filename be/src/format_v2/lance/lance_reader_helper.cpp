@@ -18,11 +18,13 @@
 #include "format_v2/lance/lance_reader_helper.h"
 
 #include <arrow/array.h>
+#include <arrow/buffer_builder.h>
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
 #include <arrow/extension_type.h>
 #include <arrow/type.h>
 #include <arrow/util/bit_run_reader.h>
+#include <arrow/util/bitmap_ops.h>
 #include <arrow/util/decimal.h>
 #include <arrow/util/key_value_metadata.h>
 #include <fmt/format.h>
@@ -500,6 +502,105 @@ Status compact_lance_array_if_needed(const std::shared_ptr<arrow::Array>& array,
     }
 }
 
+// Keep the same logical parent rows while trimming unrelated child values. Child data
+// remains a view of the source buffers until it is normalized.
+template <typename ListArray>
+Status trim_lance_list(const ListArray& list, arrow::MemoryPool* memory_pool,
+                       std::shared_ptr<arrow::ArrayData>* trimmed) {
+    const auto begin = list.value_offset(0);
+    const auto end = list.value_offset(list.length());
+    const auto& values = list.values();
+    if (begin < 0 || end < begin || end > values->length()) {
+        return Status::InvalidArgument("invalid Lance list child range [{}, {}) for length {}",
+                                       begin, end, values->length());
+    }
+    if (list.offset() == 0 && begin == 0 && end == values->length()) {
+        return Status::OK();
+    }
+    using Offset = typename ListArray::offset_type;
+    arrow::TypedBufferBuilder<Offset> offsets(memory_pool);
+    auto status = offsets.Reserve(list.length() + 1);
+    if (!status.ok()) {
+        return Status::InternalError("reserve rebased Lance list offsets failed: {}",
+                                     status.message());
+    }
+    auto previous = begin;
+    for (int64_t row = 0; row <= list.length(); ++row) {
+        const auto offset = list.value_offset(row);
+        if (offset < previous || offset > end) {
+            return Status::InvalidArgument("invalid Lance list offset {} at row {}", offset, row);
+        }
+        offsets.UnsafeAppend(offset - begin);
+        previous = offset;
+    }
+    auto buffer = offsets.Finish();
+    if (!buffer.ok()) {
+        return Status::InternalError("finish rebased Lance list offsets failed: {}",
+                                     buffer.status().message());
+    }
+    *trimmed = list.data()->Copy();
+    (*trimmed)->buffers[1] = std::move(buffer).ValueUnsafe();
+    (*trimmed)->child_data[0] = values->data()->Slice(begin, end - begin);
+    return Status::OK();
+}
+
+Status trim_lance_decimal_parent(const arrow::Array& array, arrow::MemoryPool* memory_pool,
+                                 std::shared_ptr<arrow::ArrayData>* trimmed) {
+    switch (array.type_id()) {
+    case arrow::Type::LIST:
+    case arrow::Type::MAP:
+        RETURN_IF_ERROR(
+                trim_lance_list(static_cast<const arrow::ListArray&>(array), memory_pool, trimmed));
+        break;
+    case arrow::Type::LARGE_LIST:
+        RETURN_IF_ERROR(trim_lance_list(static_cast<const arrow::LargeListArray&>(array),
+                                        memory_pool, trimmed));
+        break;
+    case arrow::Type::STRUCT:
+    case arrow::Type::FIXED_SIZE_LIST: {
+        const int64_t width =
+                array.type_id() == arrow::Type::STRUCT
+                        ? 1
+                        : static_cast<const arrow::FixedSizeListType&>(*array.type()).list_size();
+        const auto& children = array.data()->child_data;
+        for (const auto& child : children) {
+            if (width < 0 ||
+                (width > 0 && array.offset() + array.length() > child->length / width)) {
+                return Status::InvalidArgument("invalid Lance {} child range",
+                                               array.type()->ToString());
+            }
+            const int64_t length = array.length() * width;
+            if (array.offset() != 0 || child->length != length) {
+                if (*trimmed == nullptr) {
+                    *trimmed = array.data()->Copy();
+                }
+            }
+        }
+        if (*trimmed != nullptr) {
+            for (auto& child : (*trimmed)->child_data) {
+                child = child->Slice(array.offset() * width, array.length() * width);
+            }
+        }
+        break;
+    }
+    default:
+        return Status::OK();
+    }
+    if (*trimmed != nullptr) {
+        if (array.offset() != 0 && array.null_bitmap_data() != nullptr) {
+            auto bitmap = arrow::internal::CopyBitmap(memory_pool, array.null_bitmap_data(),
+                                                      array.offset(), array.length());
+            if (!bitmap.ok()) {
+                return Status::InternalError("copy sliced Lance validity bitmap failed: {}",
+                                             bitmap.status().message());
+            }
+            (*trimmed)->buffers[0] = std::move(bitmap).ValueUnsafe();
+        }
+        (*trimmed)->offset = 0;
+    }
+    return Status::OK();
+}
+
 } // namespace
 
 Status LanceArrowArrayNormalizer::_narrow_decimal256_array(
@@ -691,6 +792,14 @@ Status LanceArrowArrayNormalizer::_normalize(const std::shared_ptr<arrow::Array>
                                         visible_rows, memory_pool, normalized);
     }
 
+    std::shared_ptr<arrow::ArrayData> trimmed;
+    if (_contains_narrow_decimal) {
+        RETURN_IF_ERROR(trim_lance_decimal_parent(*storage_array, memory_pool, &trimmed));
+        if (trimmed != nullptr) {
+            storage_array = arrow::MakeArray(trimmed);
+        }
+    }
+
     // Normalize special children before compacting the parent. Arrow cannot create a builder
     // for list/struct types whose child is still an ExtensionType (Arrow 24 returns
     // NotImplemented), while the rebuilt physical type can be compacted normally.
@@ -705,7 +814,7 @@ Status LanceArrowArrayNormalizer::_normalize(const std::shared_ptr<arrow::Array>
     std::shared_ptr<arrow::ArrayData> normalized_data;
     for (size_t child_idx = 0; child_idx < _child_normalizers.size(); ++child_idx) {
         const auto& child_normalizer = _child_normalizers[child_idx];
-        if (!child_normalizer._requires_special_handling) {
+        if (!child_normalizer._requires_special_handling && trimmed == nullptr) {
             continue;
         }
         auto child_array = arrow::MakeArray(child_data[child_idx]);
@@ -736,6 +845,10 @@ Status LanceArrowArrayNormalizer::_normalize(const std::shared_ptr<arrow::Array>
 
     // Compact only after child types are physical, so MakeBuilder never sees a nested
     // ExtensionType. This also preserves the existing zero-copy path when no slice is present.
+    if (trimmed != nullptr && storage_array->type_id() != arrow::Type::STRUCT &&
+        storage_array->null_count() != 0) {
+        return compact_lance_array(storage_array, memory_pool, normalized);
+    }
     return compact_lance_array_if_needed(storage_array, memory_pool, normalized);
 }
 

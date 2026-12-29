@@ -4102,6 +4102,40 @@ TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedLargeList) {
     expect_decimal256_in_sliced_list<arrow::LargeListBuilder>();
 }
 
+TEST(LanceTableReaderTypeTest, NarrowsOnlyRetainedDecimal256ListSpan) {
+    const auto decimal_type = arrow::decimal256(7, 3);
+    auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
+    arrow::ListBuilder builder(arrow::default_memory_pool(), values);
+    for (int64_t row = 0; row < 1024; ++row) {
+        ASSERT_TRUE(builder.Append().ok());
+        ASSERT_TRUE(values->Append(arrow::Decimal256(12345 + row)).ok());
+        ASSERT_TRUE(values->AppendNull().ok());
+    }
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    const auto sliced = (*array)->Slice(511, 1);
+    const auto& input = static_cast<const arrow::ListArray&>(*sliced);
+    ASSERT_EQ(2048, input.values()->length());
+    ASSERT_EQ(2, input.value_length(0));
+
+    // The original 2,048 values would need 32 KiB of Decimal128 data alone.
+    arrow::ProxyMemoryPool proxy(arrow::default_memory_pool());
+    arrow::CappedMemoryPool pool(&proxy, 1024);
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status = normalize_lance_arrow_array_for_test(arrow::field("values", sliced->type()),
+                                                             sliced, &normalized, &pool);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    const auto& list = static_cast<const arrow::ListArray&>(*normalized);
+    EXPECT_EQ(0, list.offset());
+    EXPECT_EQ(0, list.value_offset(0));
+    EXPECT_EQ(2, list.value_offset(1));
+    const auto& decimals = static_cast<const arrow::Decimal128Array&>(*list.values());
+    ASSERT_EQ(2, decimals.length());
+    EXPECT_EQ("12.856", decimals.FormatValue(0));
+    EXPECT_TRUE(decimals.IsNull(1));
+}
+
 TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullFixedSizeListFromLance) {
     const auto dataset_uri =
             std::filesystem::temp_directory_path() /
@@ -4235,7 +4269,8 @@ TEST(LanceTableReaderTypeTest, NormalizesOnlyVisibleDecimal256MapKeys) {
 TEST(LanceTableReaderTypeTest, RejectsDecimal256ValuesOutsideDeclaredPrecision) {
     const auto type = arrow::decimal256(7, 3);
     // The last value is 2^128 + 1, which would fit the target precision after truncation.
-    for (const auto* unscaled : {"10000000", "-10000000", "340282366920938463463374607431768211457"}) {
+    for (const auto* unscaled :
+         {"10000000", "-10000000", "340282366920938463463374607431768211457"}) {
         SCOPED_TRACE(unscaled);
         auto value = arrow::Decimal256::FromString(unscaled);
         ASSERT_TRUE(value.ok()) << value.status().ToString();
