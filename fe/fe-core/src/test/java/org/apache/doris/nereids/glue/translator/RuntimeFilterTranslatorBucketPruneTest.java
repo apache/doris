@@ -154,13 +154,8 @@ class RuntimeFilterTranslatorBucketPruneTest {
         Assertions.assertFalse(desc.isSetBucketPruningTargetIds());
     }
 
-    /**
-     * One merged legacy filter applies on every target of its group, so it may not wait when one of the
-     * filters it merges must not be waited for: the wait would come back to the target of the non-blocking
-     * filter, which is exactly the wait edge that filter removes.
-     */
     @Test
-    void testGroupedFiltersDoNotWaitWhenOneOfThemIsNonBlocking() {
+    void testGroupedFiltersOnSameScanKeepZeroWait() {
         // the blocking filter is the head of the group
         Assertions.assertEquals(0, translateGroupWithOneNonBlockingFilter(false).getWaitTimeMs());
         // and it is not, so the group is not judged by the flag the head happens to carry
@@ -179,9 +174,13 @@ class RuntimeFilterTranslatorBucketPruneTest {
         RuntimeFilter nonBlocking = harness.newFilter(nonBlockingTarget, nonBlockingTarget);
         nonBlocking.setNonBlocking(true);
 
-        return harness.translate(nonBlockingIsFirst
+        harness.translate(nonBlockingIsFirst
                 ? ImmutableList.of(nonBlocking, blocking)
                 : ImmutableList.of(blocking, nonBlocking));
+        TRuntimeFilterDesc desc = harness.runtimeFilterContext.getLegacyFilters().get(0)
+                .toThrift(new PlanNodeId(SCAN_NODE_ID));
+        Assertions.assertTrue(desc.isSetWaitTimeMs());
+        return desc;
     }
 
     @Test

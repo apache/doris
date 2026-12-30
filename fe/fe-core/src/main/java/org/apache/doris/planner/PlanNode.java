@@ -503,7 +503,7 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
 
         // Serialize any runtime filters
         for (RuntimeFilter filter : runtimeFilters) {
-            msg.addToRuntimeFilters(filter.toThrift());
+            msg.addToRuntimeFilters(filter.toThrift(id));
         }
 
         msg.compact_data = false;

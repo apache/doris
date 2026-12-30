@@ -136,9 +136,6 @@ public final class RuntimeFilter {
 
     private boolean singleEq = false;
 
-    // Per-filter wait time in ms. -1 means use query-level default. 0 means non-blocking.
-    private int waitTimeMs = -1;
-
     // Per-target monotonicity for BE-side runtime-filter partition pruning,
     // keyed by the target scan node's plan id. Generated with the Nereids
     // runtime filter and mapped to the legacy target scan id during translation.
@@ -160,16 +157,20 @@ public final class RuntimeFilter {
         // Indicates if 'node' is in the same fragment as the join that produces the filter
         public final boolean isLocalTarget;
 
+        // Zero skips the wait, -1 leaves the budget to the BE.
+        public final int waitTimeMs;
+
         public RuntimeFilterTarget(PlanNode targetNode, Expr targetExpr,
-                                   boolean isBoundByKeyColumns, boolean isLocalTarget) {
+                boolean isBoundByKeyColumns, boolean isLocalTarget, int waitTimeMs) {
             this.node = targetNode;
             this.expr = targetExpr;
             this.isBoundByKeyColumns = isBoundByKeyColumns;
             this.isLocalTarget = isLocalTarget;
+            this.waitTimeMs = waitTimeMs;
         }
 
         public RuntimeFilterTarget(PlanNode targetNode, Expr targetExpr) {
-            this(targetNode, targetExpr, false, false);
+            this(targetNode, targetExpr, false, false, -1);
         }
 
         @Override
@@ -284,6 +285,11 @@ public final class RuntimeFilter {
      * Serializes a runtime filter to Thrift.
      */
     public TRuntimeFilterDesc toThrift() {
+        return toThrift(null);
+    }
+
+    /** Each consumer receives its own descriptor even when the producer is shared. */
+    public TRuntimeFilterDesc toThrift(PlanNodeId nodeId) {
         TRuntimeFilterDesc tFilter = new TRuntimeFilterDesc();
         tFilter.setFilterId(id.asInt());
         tFilter.setSrcExpr(ExprToThriftVisitor.treeToThrift(srcExpr));
@@ -294,7 +300,14 @@ public final class RuntimeFilter {
 
         boolean hasSerialTargets = false;
         boolean forceLocalMerge = false;
+        boolean forBuilder = nodeId == null || nodeId.equals(builderNode.getId());
+        int waitTimeMs = -1;
         for (RuntimeFilterTarget target : targets) {
+            // Multiple expressions on one node share a consumer. A zero wait must win there.
+            // Keep the same conservative minimum for the builder and query-wide metadata.
+            if (target.waitTimeMs >= 0 && (forBuilder || target.node.getId().equals(nodeId))) {
+                waitTimeMs = waitTimeMs < 0 ? target.waitTimeMs : Math.min(waitTimeMs, target.waitTimeMs);
+            }
             tFilter.putToPlanIdToTargetExpr(target.node.getId().asInt(), ExprToThriftVisitor.treeToThrift(target.expr));
             hasSerialTargets = hasSerialTargets
                     || target.node.isSerialOperatorOnBe(ConnectContext.get());
@@ -432,14 +445,6 @@ public final class RuntimeFilter {
 
     public boolean hasTargets() {
         return !targets.isEmpty();
-    }
-
-    public int getWaitTimeMs() {
-        return waitTimeMs;
-    }
-
-    public void setWaitTimeMs(int waitTimeMs) {
-        this.waitTimeMs = waitTimeMs;
     }
 
     public Expr getSrcExpr() {

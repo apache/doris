@@ -85,6 +85,7 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.thrift.TMinMaxRuntimeFilterType;
+import org.apache.doris.thrift.TRuntimeFilterDesc;
 import org.apache.doris.thrift.TRuntimeFilterType;
 
 import com.google.common.collect.ImmutableList;
@@ -284,6 +285,38 @@ public class RuntimeFilterTest extends SSBTestBase {
         Assertions.assertEquals(2, filters.size());
         checkRuntimeFilterExprs(filters, ImmutableList.of(
                 Pair.of("s_suppkey", "c_custkey"), Pair.of("c_custkey", "lo_custkey")));
+    }
+
+    @Test
+    public void testGroupedRuntimeFilterWaitsPerScan() {
+        String sql = "select u.k from (select lo_custkey as k from lineorder"
+                + " union all select p_partkey as k from part) u"
+                + " join [shuffle] customer on u.k = c_custkey";
+        int previousWait = connectContext.getSessionVariable().getRuntimeFilterWaitTimeMs();
+        try {
+            connectContext.getSessionVariable().setRuntimeFilterWaitTimeMs(321);
+            for (int index : ImmutableList.of(0, 1)) {
+                RuntimeFilterContext context = getRuntimeFilterContext(sql, ctx -> {
+                    Assertions.assertEquals(2, ctx.getNereidsRuntimeFilter().size());
+                    ctx.getNereidsRuntimeFilter().get(index).setNonBlocking(true);
+                });
+                Assertions.assertEquals(1, context.getLegacyFilters().size());
+                TRuntimeFilterDesc shared = context.getLegacyFilters().get(0).toThrift();
+                Assertions.assertEquals(2, shared.getPlanIdToTargetExprSize());
+                Assertions.assertEquals(0, shared.getWaitTimeMs());
+                List<RuntimeFilter> filters = context.getNereidsRuntimeFilter();
+                for (int i = 0; i < filters.size(); i++) {
+                    TRuntimeFilterDesc target = context.getScanNodeOfLegacyRuntimeFilterTarget()
+                            .get(filters.get(i).getTargetSlot()).treeToThrift()
+                            .getNodes().get(0).getRuntimeFilters().get(0);
+                    Assertions.assertEquals(shared.getFilterId(), target.getFilterId());
+                    Assertions.assertTrue(target.isSetWaitTimeMs());
+                    Assertions.assertEquals(i == index ? 0 : 321, target.getWaitTimeMs());
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setRuntimeFilterWaitTimeMs(previousWait);
+        }
     }
 
     @Test
