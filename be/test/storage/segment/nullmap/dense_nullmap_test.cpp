@@ -1946,9 +1946,7 @@ TEST_F(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
 }
 
 TEST_F(DenseNullMapTest, SplitStringDictionaryAndFallback) {
-    const bool saved = config::enable_split_string_pages;
-    Defer restore {[&] { config::enable_split_string_pages = saved; }};
-    config::enable_split_string_pages = true;
+    ASSERT_TRUE(config::enable_split_string_pages);
     auto values = ColumnString::create();
     auto nulls = ColumnUInt8::create();
     for (size_t i = 0; i < 600; ++i) {
