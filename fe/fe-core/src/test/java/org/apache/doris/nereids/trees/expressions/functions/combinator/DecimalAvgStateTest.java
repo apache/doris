@@ -114,7 +114,8 @@ class DecimalAvgStateTest {
             FunctionCallExpr translated = (FunctionCallExpr) ExpressionTranslator.translate(producer, translatorContext);
             Assertions.assertEquals(produced.toCatalogDataType(), translated.getType());
             Assertions.assertEquals(Function.BinaryType.AGG_STATE, translated.getFn().getBinaryType());
-            Assertions.assertEquals(Function.NullableMode.ALWAYS_NOT_NULLABLE, translated.getFn().getNullableMode());
+            Assertions.assertEquals(producer == state ? Function.NullableMode.ALWAYS_NOT_NULLABLE
+                    : Function.NullableMode.ALWAYS_NULLABLE, translated.getFn().getNullableMode());
         }
         for (boolean legacy : new boolean[] {false, true}) {
             org.apache.doris.catalog.AggStateType catalog =
@@ -135,6 +136,8 @@ class DecimalAvgStateTest {
             Assertions.assertEquals(produced.getResultType().toCatalogDataType(),
                     translatedMerge.getFn().getReturnType());
             Assertions.assertEquals(catalog, translatedUnion.getFn().getReturnType());
+            Assertions.assertEquals(Function.NullableMode.ALWAYS_NULLABLE,
+                    translatedUnion.getFn().getNullableMode());
             Assertions.assertEquals(catalog, translatedMerge.getFn().getArgs()[0]);
             Assertions.assertEquals(catalog, translatedUnion.getFn().getArgs()[0]);
             Assertions.assertFalse(translatedMerge.getFn().hasVarArgs());

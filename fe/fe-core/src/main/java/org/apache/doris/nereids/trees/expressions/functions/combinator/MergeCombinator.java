@@ -24,12 +24,12 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
-import org.apache.doris.nereids.trees.expressions.functions.ComputeNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctionParams;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -44,20 +44,20 @@ import java.util.Objects;
 /**
  * AggState combinator merge
  */
-public class MergeCombinator extends AggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, ComputeNullable, Combinator, RollUpTrait {
+public class MergeCombinator extends NullableAggregateFunction
+        implements UnaryExpression, ExplicitlyCastableSignature, Combinator, RollUpTrait {
 
     private final AggregateFunction nested;
     private final AggStateType inputType;
 
     public MergeCombinator(List<Expression> arguments, AggregateFunction nested) {
-        super(nested.getName() + AggCombinerFunctionBuilder.MERGE_SUFFIX, arguments);
+        super(nested.getName() + AggCombinerFunctionBuilder.MERGE_SUFFIX, false, false, arguments);
 
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
         this.inputType = (AggStateType) arguments.get(0).getDataType();
     }
 
-    private MergeCombinator(AggregateFunctionParams functionParams, AggregateFunction nested) {
+    private MergeCombinator(NullableAggregateFunctionParams functionParams, AggregateFunction nested) {
         super(functionParams);
 
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
@@ -97,7 +97,15 @@ public class MergeCombinator extends AggregateFunction
 
     @Override
     public boolean nullable() {
-        return nested.nullable();
+        return nested.nullable() || (nested instanceof NullableAggregateFunction && super.nullable());
+    }
+
+    @Override
+    public MergeCombinator withAlwaysNullable(boolean alwaysNullable) {
+        if (!(nested instanceof NullableAggregateFunction) || isAlwaysNullable() == alwaysNullable) {
+            return this;
+        }
+        return new MergeCombinator(getAlwaysNullableFunctionParams(alwaysNullable), nested);
     }
 
     @Override
