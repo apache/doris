@@ -165,6 +165,30 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     sql """drop materialized view if exists ${mvEvolution3}"""
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable3}"""
 
+    // Empty and identity specs remain in metadata, but only day(d) has live files.
+    String daily = "${catalog_name}.${icebergDb}.evolved_daily"
+    String mvDaily = "mv_evolved_daily"
+    sql "drop materialized view if exists ${mvDaily}"
+    sql "drop table if exists ${daily}"
+    sql "create table ${daily} (d DATE, v INT) engine=iceberg"
+    sql "alter table ${daily} add partition key d"
+    sql "alter table ${daily} drop partition key d"
+    sql "alter table ${daily} add partition key day(d)"
+    sql "insert into ${daily} values ('2024-02-29', 1), ('2024-03-01', 2)"
+    sql """create materialized view ${mvDaily} build deferred refresh auto on manual
+           partition by (d) distributed by random buckets 1 properties ('replication_num' = '1')
+           as select d, v from ${daily}"""
+    sql "refresh materialized view ${mvDaily} complete"
+    waitingMTMVTaskFinishedByMvName(mvDaily, dbName)
+    qt_daily_initial "select d, v from ${mvDaily} order by d"
+
+    sql "insert into ${daily} values ('2024-03-01', 3)"
+    sql "refresh materialized view ${mvDaily} auto"
+    waitingMTMVTaskFinishedByMvName(mvDaily, dbName)
+    qt_daily_refresh_count """select json_length(NeedRefreshPartitions) from tasks('type'='mv')
+            where MvDatabaseName = '${dbName}' and MvName = '${mvDaily}' order by CreateTime desc limit 1"""
+    qt_daily_after_append "select d, sum(v) from ${mvDaily} group by d order by d"
+
     sql """ drop catalog if exists ${catalog_name} """
 }
 
