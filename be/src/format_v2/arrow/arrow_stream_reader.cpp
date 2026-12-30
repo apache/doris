@@ -36,9 +36,11 @@
 #include "core/column/column_fixed_length_object.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/data_type_serde/arrow_parent_nulls.h"
 #include "format/arrow/arrow_array_normalizer.h"
 #include "format/arrow/arrow_row_batch.h"
@@ -162,6 +164,15 @@ arrow::Result<std::shared_ptr<arrow::DataType>> input_binding_type(
         return wire;
     }
     const auto type = remove_nullable(get_serialized_type(remove_nullable(doris_type)));
+    // Arrow cannot cast a historical padded state to its packed width. Keep
+    // the original bytes for the fixed object's SerDe to convert field by field.
+    if (wire->id() == arrow::Type::FIXED_SIZE_BINARY &&
+        type->get_primitive_type() == TYPE_FIXED_LENGTH_OBJECT) {
+        const auto* layout = assert_cast<const DataTypeFixedLengthObject&>(*type).layout();
+        if (layout && wire->byte_width() == layout->legacy_size) {
+            return wire;
+        }
+    }
     // A native VARIANT carrier is a logical leaf, not a Doris STRUCT. Preserve its storage or
     // extension unchanged and let its SerDe validate the carrier shape and encoded payload.
     if (type->get_primitive_type() == TYPE_VARIANT) {

@@ -30,6 +30,7 @@
 #include "core/column/column_fixed_length_object.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
 #include "core/value/quantile_state.h"
@@ -258,11 +259,20 @@ const uint8_t* StorageLayout<FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE>::column_
 }
 
 const uint8_t* StorageLayout<FieldType::OLAP_FIELD_TYPE_AGG_STATE>::column_to_storage(
-        const IColumn& column, size_t row_pos, size_t n, StorageBuffers& buffers) {
+        const IColumn& column, size_t row_pos, size_t n, StorageBuffers& buffers,
+        const FixedObjectLayout* legacy_layout) {
     const auto& objects = assert_cast<const ColumnFixedLengthObject&>(column);
-    const size_t item_size = objects.item_size();
+    size_t item_size = objects.item_size();
     const auto* data =
             reinterpret_cast<const char*>(objects.get_data().data()) + row_pos * item_size;
+    if (legacy_layout) {
+        DORIS_CHECK_EQ(item_size, legacy_layout->packed_size);
+        item_size = legacy_layout->legacy_size;
+        buffers.bytes.resize(n * item_size);
+        auto* legacy = reinterpret_cast<char*>(buffers.bytes.data());
+        legacy_layout->to_legacy(data, legacy, n);
+        data = legacy;
+    }
     auto& cells = buffers.cells;
     cells.resize(n);
     for (size_t i = 0; i < n; ++i) {

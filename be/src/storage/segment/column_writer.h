@@ -289,6 +289,7 @@ private:
     // The StorageLayout the values are stored through: the column's own type, or what an
     // AGG_STATE column's aggregate function serialises to.
     FieldType _storage_type;
+    const FixedObjectLayout* _legacy_layout = nullptr;
     // Where append_values puts what it cannot borrow from the column.
     StorageBuffers _buffers;
 

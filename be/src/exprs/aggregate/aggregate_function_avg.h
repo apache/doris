@@ -36,6 +36,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_fixed_length_object.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/data_type/primitive_type.h"
 #include "core/types.h"
 #include "core/value/decimalv2_value.h"
@@ -71,29 +72,34 @@ template <PrimitiveType T>
 struct AggregateFunctionAvgData {
     using ResultType = typename PrimitiveTypeTraits<T>::CppType;
     static constexpr PrimitiveType ResultPType = T;
-    ResultType sum {};
-    UInt64 count = 0;
+    PackedStateField<ResultType> sum;
+    PackedStateField<UInt64> count;
+
+    static const FixedObjectLayout* layout() {
+        return FixedObjectLayout::get<ResultType, UInt64, AggregateFunctionAvgData>();
+    }
 
     AggregateFunctionAvgData& operator=(const AggregateFunctionAvgData<T>& src) = default;
 
     template <typename ResultT>
     ResultT result(ResultType multiplier) const {
-        if (!count) {
+        if (!count.load()) {
             // null is handled in AggregationNode::_get_without_key_result
-            return static_cast<ResultT>(sum);
+            return static_cast<ResultT>(sum.load());
         }
         // DecimalV2 has fixed internal scale=9; its arithmetic operators already
         // handle scale correctly, so no external multiplier is needed.
         if constexpr (T == TYPE_DECIMALV2 && IsDecimalV2<ResultT>) {
-            DecimalV2Value decimal_val_count(count, 0);
-            DecimalV2Value cal_ret = sum / decimal_val_count;
+            DecimalV2Value decimal_val_count(count.load(), 0);
+            DecimalV2Value cal_ret = sum.load() / decimal_val_count;
             return cal_ret;
         } else {
             if constexpr (T == TYPE_DECIMAL256) {
-                return static_cast<ResultT>(sum * multiplier /
-                                            typename PrimitiveTypeTraits<T>::CppType(count));
+                return static_cast<ResultT>(sum.load() * multiplier /
+                                            typename PrimitiveTypeTraits<T>::CppType(count.load()));
             } else {
-                return static_cast<ResultT>(sum * multiplier) / static_cast<ResultT>(count);
+                return static_cast<ResultT>(sum.load() * multiplier) /
+                       static_cast<ResultT>(count.load());
             }
         }
     }
@@ -102,26 +108,30 @@ struct AggregateFunctionAvgData {
     ResultT result() const {
         if constexpr (std::is_floating_point_v<ResultT>) {
             if constexpr (std::numeric_limits<ResultT>::is_iec559) {
-                return static_cast<ResultT>(sum) /
-                       static_cast<ResultT>(count); /// allow division by zero
+                return static_cast<ResultT>(sum.load()) /
+                       static_cast<ResultT>(count.load()); /// allow division by zero
             }
         }
 
-        if (!count) {
+        if (!count.load()) {
             // null is handled in AggregationNode::_get_without_key_result
-            return static_cast<ResultT>(sum);
+            return static_cast<ResultT>(sum.load());
         }
-        return static_cast<ResultT>(sum) / static_cast<ResultT>(count);
+        return static_cast<ResultT>(sum.load()) / static_cast<ResultT>(count.load());
     }
 
     void write(BufferWritable& buf) const {
-        buf.write_binary(sum);
-        buf.write_binary(count);
+        buf.write_binary(sum.load());
+        buf.write_binary(count.load());
     }
 
     void read(BufferReadable& buf) {
-        buf.read_binary(sum);
-        buf.read_binary(count);
+        ResultType value;
+        UInt64 n;
+        buf.read_binary(value);
+        buf.read_binary(n);
+        sum.store(value);
+        count.store(n);
     }
 };
 
@@ -190,25 +200,28 @@ public:
         ALLOW_FP_REASSOCIATION
         const auto& column =
                 assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
+        auto& state = this->data(place);
+        auto sum = state.sum.load();
         if constexpr (is_add) {
             if constexpr (T == TYPE_DECIMALV2) {
-                this->data(place).sum += column.get_data()[row_num];
+                sum += column.get_data()[row_num];
             } else if constexpr (is_decimal(T)) {
-                this->data(place).sum += column.get_data()[row_num].value;
+                sum += column.get_data()[row_num].value;
             } else {
-                this->data(place).sum += (DataType)column.get_data()[row_num];
+                sum += (DataType)column.get_data()[row_num];
             }
-            ++this->data(place).count;
+            state.count.store(state.count.load() + 1);
         } else {
             if constexpr (T == TYPE_DECIMALV2) {
-                this->data(place).sum += -column.get_data()[row_num];
+                sum += -column.get_data()[row_num];
             } else if constexpr (is_decimal(T)) {
-                this->data(place).sum -= column.get_data()[row_num].value;
+                sum -= column.get_data()[row_num].value;
             } else {
-                this->data(place).sum -= (DataType)column.get_data()[row_num];
+                sum -= (DataType)column.get_data()[row_num];
             }
-            --this->data(place).count;
+            state.count.store(state.count.load() - 1);
         }
+        state.sum.store(sum);
     }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
@@ -216,21 +229,20 @@ public:
         update_value<true>(place, columns, row_num);
     }
 
-    void reset(AggregateDataPtr place) const override {
-        this->data(place).sum = {};
-        this->data(place).count = 0;
-    }
+    void reset(AggregateDataPtr place) const override { this->data(place) = Data {}; }
 
     NO_SANITIZE_UNDEFINED void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
                                      Arena&) const override {
-        if constexpr (T == TYPE_DECIMALV2) {
-            this->data(place).sum += this->data(rhs).sum;
-        } else if constexpr (is_decimal(T)) {
-            this->data(place).sum += this->data(rhs).sum.value;
+        auto& state = this->data(place);
+        const auto& other = this->data(rhs);
+        auto sum = state.sum.load();
+        if constexpr (is_decimalv3(T)) {
+            sum += other.sum.load().value;
         } else {
-            this->data(place).sum += this->data(rhs).sum;
+            sum += other.sum.load();
         }
-        this->data(place).count += this->data(rhs).count;
+        state.sum.store(sum);
+        state.count.store(state.count.load() + other.count.load());
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
@@ -297,14 +309,13 @@ public:
                 if (null_map[i]) {
                     // Clear both fields when reusing output. NULL with a hidden value
                     // of 7 contributes (sum=0, count=0), not a sample with value zero.
-                    state.sum = {};
-                    state.count = 0;
+                    state = Data {};
                     continue;
                 }
             }
             // Without a map, every row contributes one value and needs no NULL check.
-            state.sum = typename Data::ResultType(src_data[i]);
-            state.count = 1;
+            state.sum.store(typename Data::ResultType(src_data[i]));
+            state.count.store(1);
         }
     }
 
@@ -324,10 +335,15 @@ public:
                 << ", begin:" << begin << ", end:" << end << ", column.size():" << column.size();
         auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
         auto* data = reinterpret_cast<const Data*>(col.get_data().data());
+        auto& state = this->data(place);
+        auto sum = state.sum.load();
+        auto count = state.count.load();
         for (size_t i = begin; i <= end; ++i) {
-            this->data(place).sum += data[i].sum;
-            this->data(place).count += data[i].count;
+            sum += data[i].sum.load();
+            count += data[i].count.load();
         }
+        state.sum.store(sum);
+        state.count.store(count);
     }
 
     bool needs_deserialize_and_merge_scratch() const override { return false; }
@@ -373,7 +389,7 @@ public:
     }
 
     DataTypePtr get_serialized_type() const override {
-        return std::make_shared<DataTypeFixedLengthObject>();
+        return std::make_shared<DataTypeFixedLengthObject>(Data::layout());
     }
 
     // Floating-point accumulation is not exactly invertible: subtracting an outgoing

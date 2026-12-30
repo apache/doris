@@ -35,6 +35,10 @@
 #include "core/block/materialize_block.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_fixed_length_object.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/fixed_object_layout.h"
+#include "core/typeid_cast.h"
 #include "exec/common/util.hpp"
 #include "exprs/aggregate/aggregate_function_ai_agg.h"
 #include "exprs/aggregate/aggregate_function_java_udaf.h"
@@ -322,6 +326,34 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     return Status::OK();
 }
 
+void AggFnEvaluator::set_version(int version) {
+    _function->set_version(version);
+    _legacy_layout = nullptr;
+    _legacy_type.reset();
+    if (version < USE_PACKED_AGG_STATE_VERSION) {
+        const auto type = _function->get_serialized_type();
+        const auto* fixed =
+                typeid_cast<const DataTypeFixedLengthObject*>(remove_nullable(type).get());
+        if (fixed && fixed->layout()) {
+            _legacy_layout = fixed->layout();
+            // The evaluator already produces legacy rows. Do not convert them
+            // again when Block::serialize invokes the column type.
+            _legacy_type = std::make_shared<DataTypeFixedLengthObject>();
+            if (type->is_nullable()) {
+                _legacy_type = make_nullable(_legacy_type);
+            }
+        }
+    }
+}
+
+MutableColumnPtr AggFnEvaluator::_encode_legacy(const IColumn& column) const {
+    return _legacy_layout->to_legacy_column(column);
+}
+
+MutableColumnPtr AggFnEvaluator::_decode_legacy(const IColumn& column) const {
+    return _legacy_layout->to_packed_column(column);
+}
+
 Status AggFnEvaluator::open(RuntimeState* state) {
     return VExpr::open(_input_exprs_ctxs, state);
 }
@@ -361,7 +393,13 @@ Status AggFnEvaluator::streaming_agg_serialize_to_column(Block* block, MutableCo
                                                          const size_t num_rows, Arena& arena) {
     RETURN_IF_ERROR(_calc_argument_columns(block));
     _function->check_input_columns_type(_agg_columns.data());
-    _function->streaming_agg_serialize_to_column(_agg_columns.data(), dst, num_rows, arena);
+    if (_legacy_layout) {
+        auto packed = _function->create_serialize_column();
+        _function->streaming_agg_serialize_to_column(_agg_columns.data(), packed, num_rows, arena);
+        dst = _encode_legacy(*packed);
+    } else {
+        _function->streaming_agg_serialize_to_column(_agg_columns.data(), dst, num_rows, arena);
+    }
     return Status::OK();
 }
 
@@ -482,6 +520,8 @@ AggFnEvaluator::AggFnEvaluator(AggFnEvaluator& evaluator, RuntimeState* state)
           _sort_description(evaluator._sort_description),
           _data_type(evaluator._data_type),
           _function(evaluator._function),
+          _legacy_layout(evaluator._legacy_layout),
+          _legacy_type(evaluator._legacy_type),
           _expr_name(evaluator._expr_name),
           _agg_columns(evaluator._agg_columns) {
     if (evaluator._fn.binary_type == TFunctionBinaryType::JAVA_UDF) {

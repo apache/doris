@@ -46,6 +46,7 @@ class Block;
 class BufferWritable;
 class IColumn;
 class QueryContext;
+struct FixedObjectLayout;
 
 class AggFnEvaluator {
 public:
@@ -128,40 +129,67 @@ public:
     // Whether the inline UInt64 count path can replace this aggregate function.
     bool is_simple_count() const;
     bool supports_streaming_agg_run_serialization() const {
-        return _function->supports_streaming_agg_run_serialization();
+        return !_legacy_layout && _function->supports_streaming_agg_run_serialization();
     }
     void merge(AggregateDataPtr place, ConstAggregateDataPtr rhs, Arena& arena) const {
         _function->merge(place, rhs, arena);
     }
     void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
                              MutableColumnPtr& dst, const size_t num_rows) const {
+        if (_legacy_layout) {
+            auto packed = _function->create_serialize_column();
+            _function->serialize_to_column(places, offset, packed, num_rows);
+            dst = _encode_legacy(*packed);
+            return;
+        }
         _function->serialize_to_column(places, offset, dst, num_rows);
     }
     void serialize_without_key_to_column(ConstAggregateDataPtr place, IColumn& to) const {
+        if (_legacy_layout) {
+            auto packed = _function->create_serialize_column();
+            _function->serialize_without_key_to_column(place, *packed);
+            to.insert_from(*_encode_legacy(*packed), 0);
+            return;
+        }
         _function->serialize_without_key_to_column(place, to);
     }
     void deserialize_and_merge_from_column(AggregateDataPtr place, const IColumn& column,
                                            Arena& arena) const {
-        _function->deserialize_and_merge_from_column(place, column, arena);
+        _with_packed_input(column, [&](const IColumn& packed) {
+            _function->deserialize_and_merge_from_column(place, packed, arena);
+        });
     }
     void deserialize_and_merge_from_column_range(AggregateDataPtr place, const IColumn& column,
                                                  size_t begin, size_t end, Arena& arena) const {
-        _function->deserialize_and_merge_from_column_range(place, column, begin, end, arena);
+        _with_packed_input(column, [&](const IColumn& packed) {
+            _function->deserialize_and_merge_from_column_range(place, packed, begin, end, arena);
+        });
     }
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const {
-        _function->deserialize_and_merge_vec(places, offset, rhs, column, arena, num_rows);
+        _with_packed_input(*column, [&](const IColumn& packed) {
+            _function->deserialize_and_merge_vec(places, offset, rhs, &packed, arena, num_rows);
+        });
     }
     void deserialize_and_merge_vec_selected(const AggregateDataPtr* places, size_t offset,
                                             AggregateDataPtr rhs, const IColumn* column,
                                             Arena& arena, const size_t num_rows) const {
-        _function->deserialize_and_merge_vec_selected(places, offset, rhs, column, arena, num_rows);
+        _with_packed_input(*column, [&](const IColumn& packed) {
+            _function->deserialize_and_merge_vec_selected(places, offset, rhs, &packed, arena,
+                                                          num_rows);
+        });
     }
     MutableColumnPtr create_serialize_column() const {
-        return _function->create_serialize_column();
+        auto column = _function->create_serialize_column();
+        if (_legacy_layout) {
+            return _encode_legacy(*column);
+        }
+        return column;
     }
-    DataTypePtr get_serialized_type() const { return _function->get_serialized_type(); }
+    DataTypePtr get_serialized_type() const {
+        return _legacy_type ? _legacy_type : _function->get_serialized_type();
+    }
     void set_query_context(QueryContext* context) { _function->set_query_context(context); }
 
     static std::string debug_string(const std::vector<AggFnEvaluator*>& exprs);
@@ -172,7 +200,7 @@ public:
     static Status check_agg_fn_output(uint32_t key_size, const std::vector<AggFnEvaluator*>& agg_fn,
                                       const RowDescriptor& output_row_desc);
 
-    void set_version(const int version) { _function->set_version(version); }
+    void set_version(int version);
 
     AggFnEvaluator* clone(RuntimeState* state, ObjectPool* pool);
 
@@ -217,6 +245,22 @@ private:
     DataTypePtr _data_type;
 
     AggregateFunctionPtr _function;
+
+    // Fixed intermediate blocks carry no function signature. For old queries
+    // emit the same column width locally and remotely, including spill.
+    const FixedObjectLayout* _legacy_layout = nullptr;
+    DataTypePtr _legacy_type;
+    MutableColumnPtr _encode_legacy(const IColumn& column) const;
+    MutableColumnPtr _decode_legacy(const IColumn& column) const;
+
+    template <typename Merge>
+    void _with_packed_input(const IColumn& input, Merge merge) const {
+        if (_legacy_layout) {
+            merge(*_decode_legacy(input));
+        } else {
+            merge(input);
+        }
+    }
 
     std::string _expr_name;
 

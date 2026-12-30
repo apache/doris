@@ -323,7 +323,7 @@ public:
 
     DataTypePtr get_serialized_type() const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            return std::make_shared<DataTypeFixedLengthObject>();
+            return std::make_shared<DataTypeFixedLengthObject>(Data::layout());
         } else {
             return std::make_shared<DataTypeString>();
         }
