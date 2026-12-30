@@ -24,22 +24,28 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -48,14 +54,24 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.TimeStampTzType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -119,6 +135,104 @@ public class WriteConstraintExtractorTest {
         ConnectorComparison cmp = (ConnectorComparison) expr;
         Assertions.assertEquals(ConnectorComparison.Operator.EQ, cmp.getOperator());
         Assertions.assertEquals("id", ((ConnectorColumnRef) cmp.getLeft()).getColumnName());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2025-01-01 00:00:00", "2025-01-01 00:00:00.123"})
+    public void boundTimestampLiteralRetainsItsExactRestriction(String value) {
+        SlotReference timestamp = slot(targetTable, "event_time", ScalarType.createDatetimeV2Type(6));
+        Expression comparison = TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(timestamp, new StringLiteral(value)));
+        Assertions.assertTrue(comparison.child(1) instanceof Cast);
+        Assertions.assertTrue(comparison.child(1).child(0) instanceof DateTimeV2Literal);
+        Plan plan = filterOver(ImmutableSet.of(comparison), timestamp);
+
+        ConnectorPredicate predicate = WriteConstraintExtractor.extract(plan, TARGET_ID, NO_EXCLUSION)
+                .orElseThrow(AssertionError::new);
+        ConnectorComparison converted = (ConnectorComparison) predicate.getExpression();
+        Assertions.assertEquals(ConnectorComparison.Operator.EQ, converted.getOperator());
+        Assertions.assertEquals("event_time", ((ConnectorColumnRef) converted.getLeft()).getColumnName());
+        Assertions.assertEquals(LocalDateTime.parse(value.replace(' ', 'T')),
+                ((ConnectorLiteral) converted.getRight()).getValue());
+        Assertions.assertFalse(WriteConstraintExtractor.extractCompletePredicate(plan, TARGET_ID, NO_EXCLUSION)
+                .isPresent(), "conflict normalization must not relax exact metadata DELETE conversion");
+    }
+
+    @Test
+    public void timestampNormalizationDoesNotFoldColumnOrLossyCasts() {
+        SlotReference timestamp = slot(targetTable, "event_time", ScalarType.createDatetimeV2Type(6));
+        DateTimeV2Literal literal = new DateTimeV2Literal("2025-01-01 00:00:00.123456");
+        for (Expression comparison : ImmutableList.of(
+                new EqualTo(new Cast(timestamp, DateTimeV2Type.of(3)), literal),
+                new EqualTo(timestamp, new Cast(literal, DateTimeV2Type.of(3))),
+                new EqualTo(timestamp, new Cast(literal, DateV2Type.INSTANCE)))) {
+            Assertions.assertFalse(WriteConstraintExtractor.extract(
+                    filterOver(ImmutableSet.of(comparison), timestamp), TARGET_ID, NO_EXCLUSION).isPresent());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2025-01-01 08:00:00+08:00", "2025-01-01 08:00:00.123+08:00"})
+    public void boundZonedTimestampLiteralPreservesItsInstant(String value) {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().timeZone = "-03:00";
+        context.setThreadLocalInfo();
+        try {
+            SlotReference timestamp = slot(targetTable, "event_time", ScalarType.createTimeStampTzType(6));
+            Expression comparison = TypeCoercionUtils.processComparisonPredicate(
+                    new EqualTo(timestamp, new StringLiteral(value)));
+            Assertions.assertTrue(comparison.child(1) instanceof Cast);
+            Assertions.assertTrue(comparison.child(1).child(0) instanceof TimestampTzLiteral);
+            ConnectorComparison converted = (ConnectorComparison) WriteConstraintExtractor.extract(
+                    filterOver(ImmutableSet.of(comparison), timestamp), TARGET_ID, NO_EXCLUSION)
+                    .orElseThrow(AssertionError::new).getExpression();
+            ConnectorLiteral literal = (ConnectorLiteral) converted.getRight();
+            Assertions.assertEquals("TIMESTAMPTZ", literal.getType().getTypeName());
+            Assertions.assertEquals(6, literal.getType().getScale());
+            Assertions.assertEquals(OffsetDateTime.parse(value.replace(' ', 'T'))
+                    .withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime(), literal.getValue());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void boundTimestampInRetainsAllOptions(boolean zoned) {
+        SlotReference timestamp = slot(targetTable, "event_time", zoned
+                ? ScalarType.createTimeStampTzType(6) : ScalarType.createDatetimeV2Type(6));
+        String suffix = zoned ? "+00:00" : "";
+        Expression in = TypeCoercionUtils.processInPredicate(new InPredicate(timestamp, ImmutableList.of(
+                new StringLiteral("2025-01-01 00:00:00" + suffix),
+                new StringLiteral("2025-01-02 00:00:00" + suffix))));
+        Assertions.assertTrue(in.child(1) instanceof Cast);
+        ConnectorIn converted = (ConnectorIn) WriteConstraintExtractor.extract(
+                filterOver(ImmutableSet.of(in), timestamp), TARGET_ID, NO_EXCLUSION)
+                .orElseThrow(AssertionError::new).getExpression();
+        Assertions.assertEquals(2, converted.getInList().size());
+        Assertions.assertEquals(LocalDateTime.of(2025, 1, 1, 0, 0),
+                ((ConnectorLiteral) converted.getInList().get(0)).getValue());
+        Assertions.assertEquals(LocalDateTime.of(2025, 1, 2, 0, 0),
+                ((ConnectorLiteral) converted.getInList().get(1)).getValue());
+    }
+
+    @Test
+    public void zonedTimestampNormalizationDoesNotChangeFamiliesOrLowerScale() {
+        SlotReference timestamp = slot(targetTable, "event_time", ScalarType.createTimeStampTzType(6));
+        TimestampTzLiteral literal = new TimestampTzLiteral("2025-01-01 00:00:00.123456+00:00");
+        for (Expression comparison : ImmutableList.of(
+                new EqualTo(new Cast(timestamp, TimeStampTzType.of(3)), literal),
+                new EqualTo(timestamp, new Cast(literal, TimeStampTzType.of(3))),
+                new EqualTo(timestamp, new Cast(literal, DateTimeV2Type.of(6))),
+                new EqualTo(timestamp, new Cast(new DateTimeV2Literal("2025-01-01 00:00:00"),
+                        TimeStampTzType.of(6))))) {
+            Assertions.assertFalse(WriteConstraintExtractor.extract(
+                    filterOver(ImmutableSet.of(comparison), timestamp), TARGET_ID, NO_EXCLUSION).isPresent());
+        }
     }
 
     @Test

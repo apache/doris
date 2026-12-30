@@ -266,6 +266,8 @@ public class PositionDeleteRowLevelDmlTransformTest {
         Assertions.assertSame(table, ((LogicalExternalRowLevelDeleteSink<?>) plan).getTargetTable());
         Assertions.assertEquals("uuid-u0/schema-1",
                 ((LogicalExternalRowLevelDeleteSink<?>) plan).getBoundWriteMetadataIdentity());
+        Assertions.assertTrue(transform.extractWriteConstraint(plan, table).isPresent(),
+                "the production sink/project wrappers must preserve the target restriction");
         Mockito.verify(table, Mockito.times(1)).getWriteSchemaSnapshot();
     }
 

@@ -25,21 +25,28 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.connector.converter.WriteConstraintExtractor;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -163,31 +170,58 @@ public class RowLevelDmlCommandTest {
 
     @ParameterizedTest
     @EnumSource(RowLevelDmlOp.class)
-    public void ordinaryCommandPassesCapturedPredicateToTransaction(RowLevelDmlOp op) throws Exception {
-        ExternalTable target = Mockito.mock(ExternalTable.class);
+    public void ordinaryCommandUsesCapturedSinkPlanForConflictScope(RowLevelDmlOp op) throws Exception {
+        PluginDrivenExternalTable target = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(target.getId()).thenReturn(7L);
+        Mockito.when(target.getName()).thenReturn("t");
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
+        Mockito.when(target.getDatabase()).thenReturn(database);
+        Column column = new Column("id", ScalarType.INT);
+        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
+                Mockito.mock(PluginDrivenExternalTable.WriteSchemaSnapshot.class);
+        Mockito.when(writeSchema.getBaseSchema()).thenReturn(ImmutableList.of(column));
+        Mockito.when(writeSchema.getWriteMetadataIdentity()).thenReturn("uuid-u0/schema-1");
+        Mockito.when(target.getWriteSchemaSnapshot()).thenReturn(writeSchema);
+        Mockito.when(target.getBaseSchema(true)).thenReturn(ImmutableList.of(column));
         SlotReference id = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), target,
-                new Column("id", ScalarType.INT), ImmutableList.of());
+                column, ImmutableList.of());
         LogicalCatalogRelation scan = Mockito.mock(LogicalCatalogRelation.class);
         Mockito.when(scan.getTable()).thenReturn(target);
         Mockito.when(scan.getAllChildrenTypes()).thenReturn(new BitSet());
         Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(id));
         Mockito.when(scan.getOutputExprIdSet()).thenReturn(ImmutableSet.of(id.getExprId()));
-        LogicalPlan analyzed = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), scan);
+        Mockito.doReturn(scan).when(scan).accept(Mockito.any(), Mockito.any());
+        LogicalPlan query = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), scan);
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         StatementContext statement = new StatementContext();
         Mockito.when(ctx.getStatementContext()).thenReturn(statement);
         Mockito.when(ctx.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(ctx.queryId()).thenReturn(new TUniqueId(1L, 2L));
         RowLevelDmlArgs args;
+        LogicalPlan analyzed;
         if (op == RowLevelDmlOp.DELETE) {
             args = RowLevelDmlArgs.forDelete(target, ImmutableList.of("t"), null, false,
-                    ImmutableList.of(), analyzed);
+                    ImmutableList.of(), query);
+            analyzed = new ExternalRowLevelDeletePlanBuilder(ImmutableList.of("t"), null, false,
+                    ImmutableList.of(), query).completeQueryPlan(ctx, query, target);
         } else if (op == RowLevelDmlOp.UPDATE) {
-            args = RowLevelDmlArgs.forUpdate(target, ImmutableList.of("t"), null, ImmutableList.of(), analyzed);
+            ImmutableList<EqualTo> assignments = ImmutableList.of(
+                    new EqualTo(new UnboundSlot("id"), new IntegerLiteral(2)));
+            args = RowLevelDmlArgs.forUpdate(target, ImmutableList.of("t"), null, assignments, query);
+            analyzed = new ExternalRowLevelUpdatePlanBuilder(ImmutableList.of("t"), null, assignments, query)
+                    .buildMergePlan(ctx, query, assignments, target);
         } else {
+            SlotReference sourceId = id.withExprId(StatementScopeIdGenerator.newExprId());
+            LogicalCatalogRelation source = Mockito.mock(LogicalCatalogRelation.class);
+            Mockito.when(source.getAllChildrenTypes()).thenReturn(new BitSet());
+            Mockito.when(source.getOutput()).thenReturn(ImmutableList.of(sourceId));
+            LogicalPlan matching = new LogicalJoin<>(JoinType.INNER_JOIN,
+                    ImmutableList.of(new EqualTo(id, sourceId)), scan, source, null);
+            analyzed = new LogicalExternalRowLevelMergeSink<>(database, target, ImmutableList.of(column),
+                    ImmutableList.of(id), true, Optional.empty(), Optional.empty(),
+                    new LogicalProject<>(ImmutableList.of(id), matching));
             args = RowLevelDmlArgs.forMerge(target, ImmutableList.of("t"), Optional.empty(), Optional.empty(),
-                    analyzed, null, ImmutableList.of(), ImmutableList.of());
+                    query, null, ImmutableList.of(), ImmutableList.of());
         }
         Mockito.when(transform.synthesize(ctx, args, op)).thenReturn(analyzed);
         Mockito.when(transform.deleteUsingMetadata(Mockito.eq(ctx), Mockito.eq(args), Mockito.any(), Mockito.any()))
@@ -213,10 +247,14 @@ public class RowLevelDmlCommandTest {
                     }).when(planner).plan(Mockito.any(), Mockito.any());
                 })) {
             new RowLevelDmlCommand(transform, args, op).run(ctx, stmtExecutor);
-            ArgumentCaptor<ConnectorPredicate> constraint = ArgumentCaptor.forClass(ConnectorPredicate.class);
-            Mockito.verify(transaction).applyWriteConstraint(constraint.capture());
-            Assertions.assertEquals(ConnectorComparison.Operator.EQ,
-                    ((ConnectorComparison) constraint.getValue().getExpression()).getOperator());
+            if (op == RowLevelDmlOp.MERGE) {
+                Mockito.verify(transaction, Mockito.never()).applyWriteConstraint(Mockito.any());
+            } else {
+                ArgumentCaptor<ConnectorPredicate> constraint = ArgumentCaptor.forClass(ConnectorPredicate.class);
+                Mockito.verify(transaction).applyWriteConstraint(constraint.capture());
+                Assertions.assertEquals(ConnectorComparison.Operator.EQ,
+                        ((ConnectorComparison) constraint.getValue().getExpression()).getOperator());
+            }
             Mockito.verify(executor).executeSingleInsert(stmtExecutor);
             Mockito.verify(planners.constructed().get(0), Mockito.never()).setAnalyzedPlan(Mockito.any());
             if (op == RowLevelDmlOp.DELETE) {

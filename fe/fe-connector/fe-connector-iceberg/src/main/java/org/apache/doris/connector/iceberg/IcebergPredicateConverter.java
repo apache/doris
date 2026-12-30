@@ -79,7 +79,8 @@ import java.util.Set;
  * legacy {@code IcebergConflictDetectionFilterUtils.convertPredicateToIcebergExpression}, a strictly different
  * matrix: it additionally pushes {@code ConnectorIsNull} / {@code ConnectorBetween}, restricts
  * {@code ConnectorNot} to {@code NOT(IS NULL)}, guards {@code ConnectorOr} to a single column, applies
- * structural/UUID guards, and drops NE / bare booleans. Scan mode (the default) is unchanged.</p>
+ * structural/UUID guards, and drops NE / bare booleans / integral ordered ranges.
+ * Scan mode (the default) is unchanged.</p>
  *
  * <p>A third mode — {@code Mode.REWRITE} (P6.6-FIX-H9) — lowers the {@code WHERE} of {@code rewrite_data_files}
  * (compaction file scoping). It mirrors legacy {@code IcebergNereidsUtils.convertNereidsToIcebergExpression}:
@@ -1002,7 +1003,7 @@ public class IcebergPredicateConverter {
             return null;
         }
         Type type = field.type();
-        if (isStructural(type) || isUuid(type)) {
+        if (isStructural(type) || isUuid(type) || isUnsafeOrderedConflictType(type)) {
             return null;
         }
         if (!(between.getLower() instanceof ConnectorLiteral)
@@ -1059,15 +1060,25 @@ public class IcebergPredicateConverter {
         }
         switch (cmp.getOperator()) {
             case EQ:
+                return buildLeafComparison(type, colName, cmp.getOperator(), value);
             case GT:
             case GE:
             case LT:
             case LE:
+                if (isUnsafeOrderedConflictType(type)) {
+                    return null;
+                }
                 return buildLeafComparison(type, colName, cmp.getOperator(), value);
             default:
                 // NE / EQ_FOR_NULL are not part of the legacy conflict matrix -> dropped.
                 return null;
         }
+    }
+
+    private static boolean isUnsafeOrderedConflictType(Type type) {
+        // Keep integral ranges conservative across partition-spec evolution: a spec introduced during
+        // commit replay must not turn an ordered conflict filter into an unsafe partition projection.
+        return type.typeId() == TypeID.INTEGER || type.typeId() == TypeID.LONG;
     }
 
     // Resolve the single iceberg field a sub-expression references (legacy resolveSingleField). Returns null

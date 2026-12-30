@@ -56,8 +56,17 @@ public class IcebergPredicateConverterCoverageTest {
             for (IcebergPredicateConverter.Mode mode : IcebergPredicateConverter.Mode.values()) {
                 for (long literal : literals) {
                     for (ConnectorComparison.Operator operator : OPERATORS) {
+                        ConnectorLiteral operand = new ConnectorLiteral(ConnectorType.of("BIGINT"), literal);
+                        if (mode == IcebergPredicateConverter.Mode.CONFLICT
+                                && operator != ConnectorComparison.Operator.EQ) {
+                            ConnectorComparison range = new ConnectorComparison(operator,
+                                    new ConnectorColumnRef("value", ConnectorType.of("UNKNOWN")), operand);
+                            Assertions.assertTrue(new IcebergPredicateConverter(schema, ZoneOffset.UTC, mode)
+                                    .convert(range).isEmpty(), "integral conflict ranges must remain conservative");
+                            continue;
+                        }
                         Evaluator evaluator = evaluator(schema, mode, operator,
-                                new ConnectorLiteral(ConnectorType.of("BIGINT"), literal));
+                                operand);
                         for (Number row : rows) {
                             Assertions.assertEquals(matches(operator, Long.compare(row.longValue(), literal)),
                                     evaluator.eval(new SingleValueRow(row)),

@@ -23,10 +23,14 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
@@ -34,6 +38,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.TimeStampTzType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -89,7 +95,8 @@ public final class WriteConstraintExtractor {
         }
         List<ConnectorExpression> converted = new ArrayList<>();
         for (Expression conjunct : targetConjuncts) {
-            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(conjunct);
+            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(
+                    conjunct.rewriteUp(WriteConstraintExtractor::normalizeTimestampLiteralCast));
             if (neutral != null) {
                 converted.add(neutral);
             }
@@ -99,6 +106,20 @@ public final class WriteConstraintExtractor {
         }
         ConnectorExpression combined = converted.size() == 1 ? converted.get(0) : new ConnectorAnd(converted);
         return Optional.of(new ConnectorPredicate(combined));
+    }
+
+    private static Expression normalizeTimestampLiteralCast(Expression expression) {
+        if (!(expression instanceof Cast)) {
+            return expression;
+        }
+        Expression child = expression.child(0);
+        boolean sameFamily = child instanceof DateTimeV2Literal && expression.getDataType() instanceof DateTimeV2Type
+                || child instanceof TimestampTzLiteral && expression.getDataType() instanceof TimeStampTzType;
+        if (sameFamily && child.getDataType().isInjectiveCastTo(expression.getDataType())) {
+            // Capture precedes literal folding. Preserve the bound value and, for TIMESTAMPTZ, its UTC carrier.
+            return ((Literal) child).checkedCastTo(expression.getDataType());
+        }
+        return expression;
     }
 
     /**
