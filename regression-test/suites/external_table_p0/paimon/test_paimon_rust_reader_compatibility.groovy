@@ -46,11 +46,13 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent
         sql "set enable_file_scanner_v2=true"
         sql "set force_jni_scanner=false"
         def profiles = new ProfileAction(context)
+        // Keep NULL and column boundaries distinct while normalizing JDBC numeric widths.
+        def cells = { List rows -> rows.collect { row -> row.collect { it?.toString() } } }
         def check = { String query, List expected, boolean rustExpected, boolean forceJni = false ->
             sql "set enable_paimon_rust_reader=false"
             sql "set force_jni_scanner=true"
             def baseline = sql(query)
-            assertEquals(expected.toString(), baseline.toString())
+            assertEquals(cells(expected), cells(baseline), query)
             sql "set enable_paimon_rust_reader=true"
             sql "set force_jni_scanner=${forceJni}"
             def actual = sql(query)
@@ -61,8 +63,11 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent
                 required.add("PaimonRustReader")
             }
             def profile = profiles.getProfile(queryId, required)
-            assertEquals(expected.toString(), actual.toString())
+            assertEquals(cells(expected), cells(actual), query)
             assertEquals(rustExpected, profile.contains("PaimonRustReader"), query)
+            if (forceJni) {
+                assertTrue(profile.contains("PaimonJniReadBatchCalls"), query)
+            }
             return profile
         }
         def createPk = { String name, String valueColumns, String extra ->
@@ -182,7 +187,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent
                         sql(entry[0])
                         contains "pushdown agg=${pushdown ? entry[2] : 'NONE'}"
                     }
-                    assertEquals(entry[1].toString(), sql(entry[0]).toString())
+                    assertEquals(cells(entry[1]), cells(sql(entry[0])), entry[0].toString())
                     def queryId = sql("select last_query_id()")[0][0].toString()
                     boolean rustExpected = rust && !pushdown
                     def profile = profiles.getProfile(queryId,
@@ -288,6 +293,31 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent
             verify("select id,v from events\$ro order by id", [[1,11],[2,22],[3,33]])
             verify("""select id,v from events@incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
                     'incrementalBetweenScanMode'='delta')""", [[2,22]])
+        }
+
+        // Match map entries by key after reading old files with an evolved sibling column.
+        // Checking only the winning value would miss duplicate entries for the same key.
+        ["parquet", "orc", "avro"].each { fmt ->
+            String name = "map_keys_" + fmt
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.${name}
+                    (id INT, labels MAP<STRING,INT>, amounts MAP<DECIMAL(20,3),INT>, w VARCHAR(10))
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'file.format'='${fmt}', 'merge-engine'='aggregation',
+                    'fields.labels.aggregate-function'='merge_map',
+                    'fields.amounts.aggregate-function'='merge_map',
+                    'fields.w.aggregate-function'='last_value');
+                INSERT INTO paimon.${database}.${name} VALUES
+                    (1,map('null',1,'a, b',7),map(12.345,1,-1.000,8),'ab');
+                INSERT INTO paimon.${database}.${name} VALUES
+                    (1,map('null',2),map(12.345,2),'cd');
+            """
+            sql "REFRESH DATABASE ${catalog}.${database}"
+            sql "ALTER TABLE ${name} MODIFY COLUMN w VARCHAR(3) NULL"
+            check("""select map_size(labels),labels['null'],labels['a, b'],
+                    map_size(amounts),amounts[cast(12.345 as decimal(20,3))],
+                    amounts[cast(-1 as decimal(20,3))],w from ${name}""", [[2,2,7,2,2,8,"cd"]], true)
+            check("select id from ${name} where labels['null']=1", [], true)
         }
 
         // Aggregation and filtering must run in this order even if the key is not projected.
@@ -582,6 +612,137 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent
             check("select v,count(*) from merge_history group by v order by v nulls first",
                     [[null,1],["ccc",510],["new",1]], false)
             check("select min(id),max(id),count(*) from merge_history where v='ccc'", [[2,511,510]], false)
+        }
+
+        // The merge limits count physical rows including the losing version. The
+        // three partitions straddle the limit by exactly one row in the same scan.
+        ["parquet", "orc", "avro", "row"].each { fmt ->
+            [false, true].each { retract ->
+                int limit = retract ? 1024 : 65536
+                String name = "merge_boundary_${fmt}_${limit}"
+                String table = "paimon.${database}.${name}"
+                spark_paimon_multi """
+                    CREATE TABLE ${table} (id BIGINT, v INT, op STRING, pt INT)
+                    USING paimon PARTITIONED BY (pt) TBLPROPERTIES (
+                        'primary-key'='pt,id', 'bucket'='1', 'file.format'='${fmt}',
+                        'write-only'='true', 'deletion-vectors.enabled'='false', 'rowkind.field'='op');
+                    INSERT INTO ${table} SELECT id,1,'+I',pt FROM range(${limit})
+                        CROSS JOIN VALUES (0),(1),(2) AS parts(pt) WHERE id < ${limit}-2+pt;
+                    INSERT INTO ${table} VALUES (0,7,'${retract ? '-D' : '+I'}',0),
+                        (0,7,'${retract ? '-D' : '+I'}',1),(0,7,'${retract ? '-D' : '+I'}',2);
+                """
+                sql "REFRESH DATABASE ${catalog}.${database}"
+                def expected = (0..2).collect { pt ->
+                    long count = limit - 2 + pt
+                    [pt,count - (retract ? 1 : 0),count * (count - 1) / 2 as long,count + (retract ? -1 : 6)]
+                }
+                // Compare each side of the cutoff independently. Seeing both counters in
+                // the combined profile alone would also accept reversed routing.
+                String query = "SELECT pt,count(*),sum(id),sum(v) FROM ${name}"
+                checkPaimonReaders { read ->
+                    [0,1,2].each { pt ->
+                        read("${query} WHERE pt=${pt} GROUP BY pt", [expected[pt]], ["jni"],
+                                pt == 2 ? ["jni"] : ["rust"])
+                    }
+                    read("${query} GROUP BY pt ORDER BY pt", expected, ["jni"], ["rust","jni"])
+                    read("SELECT pt,v FROM ${name} WHERE id=0 ORDER BY pt",
+                            retract ? [] : [[0,7],[1,7],[2,7]])
+                    read("SELECT pt FROM ${name} WHERE id=0 AND v=1", [])
+                }
+            }
+        }
+
+        // Keep deleted keys in the same files as survivors. A second delete after
+        // reinsertion must address the new row and preserve the other partition.
+        ["parquet","orc"].each { fmt ->
+            [false,true].each { bitmap64 ->
+                String name = "vector_history_${fmt}_${bitmap64}"
+                String table = "paimon.${database}.${name}"
+                def latest = {
+                    sql "REFRESH TABLE ${name}"
+                    sql("SELECT max(snapshot_id) FROM ${name}\$snapshots")[0][0]
+                }
+                def requireVector = {
+                    assertTrue((sql("""SELECT count(*) FROM ${name}\$table_indexes
+                            WHERE index_type='DELETION_VECTORS' AND row_count>0""")[0][0] as long) > 0, name)
+                }
+                spark_paimon_multi """
+                    CREATE TABLE ${table} (id INT, v INT, pt INT) USING paimon PARTITIONED BY (pt)
+                    TBLPROPERTIES ('bucket'='-1','file.format'='${fmt}','write-only'='true',
+                        'deletion-vectors.enabled'='true','deletion-vectors.bitmap64'='${bitmap64}');
+                    INSERT INTO ${table} VALUES (1,10,1),(2,20,1),(3,NULL,1),(2,90,2);
+                    DELETE FROM ${table} WHERE pt=1 AND id=2;
+                """
+                sql "REFRESH DATABASE ${catalog}.${database}"
+                def deleted = latest()
+                requireVector()
+                spark_paimon_multi """
+                    ALTER TABLE ${table} ALTER COLUMN v TYPE BIGINT;
+                    INSERT INTO ${table} VALUES (2,4294967297,1),(4,40,1);
+                """
+                def restored = latest()
+                spark_paimon "DELETE FROM ${table} WHERE pt=1 AND (id=1 OR v=4294967297)"
+                def removedAgain = latest()
+                requireVector()
+                def rows = [[1,3,null],[1,4,40L],[2,2,90L]]
+                def verify = {
+                    check("SELECT pt,id,v FROM ${name} ORDER BY pt,id", rows, true)
+                    check("SELECT id,v FROM ${name} FOR VERSION AS OF ${deleted} WHERE pt=1 ORDER BY id",
+                            [[1,10],[3,null]], true)
+                    check("SELECT pt,v FROM ${name} FOR VERSION AS OF ${restored} WHERE id=2 ORDER BY pt",
+                            [[1,4294967297L],[2,90]], true)
+                    check("SELECT id FROM ${name} WHERE pt=1 AND (v IS NULL OR id=2)", [[3]], true)
+                    check("SELECT pt,count(*),sum(v) FROM ${name} GROUP BY pt ORDER BY pt",
+                            [[1,2,40],[2,1,90]], true)
+                }
+                verify()
+                spark_paimon """CALL paimon.sys.compact(table => '${database}.${name}', compact_strategy => 'full')"""
+                assertTrue(latest() > removedAgain, name)
+                verify()
+                assertEquals(rows, spark_paimon("SELECT pt,id,v FROM ${table} ORDER BY pt,id"))
+            }
+        }
+
+        // Change the format under one table, keeping a separate expected state for
+        // every snapshot. A deleted key still has a sequence number for stale updates.
+        String mixed = "paimon.${database}.mixed_runs"
+        spark_paimon """CREATE TABLE ${mixed} (id INT, seq INT, v STRING, op STRING)
+            USING paimon TBLPROPERTIES ('primary-key'='id','bucket'='1','write-only'='true',
+                'deletion-vectors.enabled'='false','sequence.field'='seq','rowkind.field'='op',
+                'metadata.stats-mode'='none','orc.create.index'='false')"""
+        def changes = [
+            ["parquet", [[1,10,"old","+I"],[2,20,"original","+I"],[3,30,"keep","+I"]]],
+            ["orc",     [[1,11,"old","-U"],[2,19,"stale","+U"],[4,1,"first","+I"]]],
+            ["avro",    [[1,12,"restored","+U"],[2,21,"original","-D"],[3,29,"keep","-D"]]],
+            ["row",     [[1,13,null,"+U"],[2,18,"late","+I"],[4,2,"first","-D"]]],
+            ["parquet", [[1,10,"late","+I"],[2,22,"back","+I"],[4,3,"second","+I"]]]
+        ]
+        def winners = [:]
+        def checkpoints = [:]
+        changes.each { fmt, events ->
+            spark_paimon "ALTER TABLE ${mixed} SET TBLPROPERTIES ('file.format'='${fmt}')"
+            String values = events.collect { id, seq, v, op ->
+                "(${id},${seq},${v == null ? 'NULL' : "'${v}'"},'${op}')"
+            }.join(",")
+            spark_paimon "INSERT INTO ${mixed} VALUES ${values}"
+            events.each { event ->
+                if (!winners.containsKey(event[0]) || event[1] > winners[event[0]][1]) {
+                    winners[event[0]] = event
+                }
+            }
+            sql "REFRESH DATABASE ${catalog}.${database}"
+            def current = winners.values().findAll { it[3].startsWith("+") }.collect { it.take(3) }.sort { it[0] }
+            def version = sql("SELECT max(snapshot_id) FROM mixed_runs\$snapshots")[0][0]
+            checkpoints[version] = current
+            check("SELECT id,seq,v FROM mixed_runs ORDER BY id", current, true)
+            check("SELECT id FROM mixed_runs WHERE v IN ('old','stale','late') OR v IS NULL ORDER BY id",
+                    current.findAll { it[2] == null || it[2] == "old" }.collect { [it[0]] }, true)
+        }
+        assertEquals(changes.size(), checkpoints.size())
+        assertEquals(["avro","orc","parquet","row"],
+                sql("SELECT DISTINCT file_format FROM mixed_runs\$files ORDER BY file_format").flatten())
+        checkpoints.each { version, rows ->
+            check("SELECT id,seq,v FROM mixed_runs FOR VERSION AS OF ${version} ORDER BY id", rows, true)
         }
     } finally {
         saved.each { name, value -> sql "set ${name}='${value}'" }
