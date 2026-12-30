@@ -47,6 +47,7 @@ import org.apache.paimon.table.sink.RowPartitionKeyExtractor;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.utils.ExecutorThreadFactory;
+import org.apache.paimon.utils.RowKindFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -184,10 +185,13 @@ public class PaimonJniWriter extends JniWriter {
                     this.bucketMode = table.bucketMode();
 
                     CoreOptions coreOptions = CoreOptions.fromMap(table.options());
+                    PaimonWriteSchema.OrcFiles orcFiles = PaimonWriteSchema.orcFiles(table.options());
+                    boolean writesOrc = PaimonTimestampWriteGuard.writesOrc(
+                            coreOptions, !table.primaryKeys().isEmpty());
                     this.writeSchema = PaimonWriteSchema.create(table.rowType(), columnNames, changelogWrite,
                             PaimonWriteSchema.charPadding(table.options()), coreOptions.rowkindField().orElse(null),
-                            table.primaryKeys(), table.partitionKeys(), PaimonWriteSchema.orcFiles(table.options()),
-                            overwrite);
+                            table.primaryKeys(), table.partitionKeys(), orcFiles, overwrite,
+                            new PaimonTimestampWriteGuard(table.rowType(), writesOrc, RowKindFilter.of(coreOptions)));
                     this.arrowAdapter = new PaimonArrowBatchAdapter(
                             writeSchema.inputType(), ZoneId.of(timeZone), allocator);
                     validateWriteColumnsForMergeEngine(
@@ -532,6 +536,7 @@ public class PaimonJniWriter extends JniWriter {
     }
 
     private void writeRow(InternalRow row) throws Exception {
+        writeSchema.checkTimestamps(row);
         if (!fullCompactionChangelog) {
             writer.write(row);
             return;
@@ -541,6 +546,9 @@ public class PaimonJniWriter extends JniWriter {
     }
 
     private void writeRow(InternalRow row, int bucket) throws Exception {
+        // Global index assignment can discard a move or restore the previous partition,
+        // changing even rowkind.field. Validate only what reaches the SDK.
+        writeSchema.checkTimestamps(row);
         if (!fullCompactionChangelog) {
             writer.write(row, bucket);
             return;

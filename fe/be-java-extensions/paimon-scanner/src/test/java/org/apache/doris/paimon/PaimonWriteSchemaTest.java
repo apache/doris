@@ -22,6 +22,7 @@ import org.apache.doris.paimon.PaimonWriteSchema.OrcFiles;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.arrow.writer.ArrowFieldWriterFactoryVisitor;
 import org.apache.paimon.casting.DefaultValueRow;
 import org.apache.paimon.catalog.Catalog;
@@ -35,6 +36,8 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.columnar.ColumnarArray;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
@@ -51,6 +54,7 @@ import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.RowKindFilter;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -238,6 +242,215 @@ public class PaimonWriteSchemaTest {
         InternalRow writerRow = defaultValueRow.replaceRow(tableRow);
         Assertions.assertEquals(1, writerRow.getInt(0));
         Assertions.assertEquals("default-partition", writerRow.getString(1).toString());
+    }
+
+    @Test
+    public void testTimestampWriterFormats() {
+        Map<String, String> options = formatOptions("orc", "0:parquet,1:parquet");
+        options.put("num-levels", "2");
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        // A retained higher run can use the base format or an explicit override above the reduced count.
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.put("file.format", "parquet");
+        options.put("file.format.per.level", "2:orc");
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.put("file.format.per.level", "0:orc");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.remove("file.format.per.level");
+        options.put("changelog-file.format", "orc");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        for (String producer : Arrays.asList("input", "lookup", "full-compaction")) {
+            options.put("changelog-producer", producer);
+            Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+            Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        }
+        options.put("changelog-file.format", "parquet");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+    }
+
+    @Test
+    public void testTimestampDefaultsBypassArrow() {
+        // A SQL default is stored as a local timestamp. Use the writer JVM's last half second before the epoch.
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        DataType ts = DataTypes.TIMESTAMP(9);
+        assertInvalidDefault(ts, shifted, OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.ARRAY(ts), "[" + shifted + "]", OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.MAP(DataTypes.STRING(), ts), "{a -> " + shifted + "}",
+                OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.MAP(ts, DataTypes.INT()), "{" + shifted + " -> 1}",
+                OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(RowType.of(ts), "{" + shifted + "}", OrcFiles.SOME, "Paimon ORC");
+        RowType schema = timestampDefault(DataTypes.TIMESTAMP(9), shifted);
+        Assertions.assertNotNull(tableRow(PaimonWriteSchema.create(schema, new String[] {"id"}), 1)
+                .getTimestamp(1, 9));
+        PaimonWriteSchema specified = timestampSchema(schema, new String[] {"id", "ts"}, OrcFiles.ALL);
+        Timestamp supplied = Timestamp.fromEpochMillis(1234567890);
+        Assertions.assertEquals(supplied, tableRow(specified, 1, supplied).getTimestamp(1, 9));
+        PaimonWriteSchema required = timestampSchema(timestampDefault(DataTypes.TIMESTAMP(9).notNull(), shifted),
+                new String[] {"id", "ts"}, OrcFiles.ALL);
+        Assertions.assertTrue(tableRow(required, 1, null).isNullAt(1));
+    }
+
+    @Test
+    public void testTimestampValidationAfterGlobalIndexAssignment(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String engine : Arrays.asList("deduplicate", "first-row")) {
+                Identifier id = Identifier.create("db", engine.replace('-', '_'));
+                catalog.createTable(id, Schema.newBuilder()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("ts", DataTypes.TIMESTAMP(9))
+                        .column("op", DataTypes.STRING().notNull())
+                        .partitionKeys("op").primaryKey("id")
+                        .option("bucket", "-1").option("file.format", "orc")
+                        .option("merge-engine", engine).option("rowkind.field", "op")
+                        .option("ignore-delete", "true").build(), false);
+                FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+                PaimonWriteSchema schema = PaimonWriteSchema.create(table.rowType(),
+                        new String[] {"id", "ts", "op"}, false, false, "op", table.primaryKeys(),
+                        table.partitionKeys(), OrcFiles.ALL, false, new PaimonTimestampWriteGuard(
+                                table.rowType(), true, RowKindFilter.of(table.coreOptions())));
+                Timestamp unsafe = Timestamp.fromLocalDateTime(new java.sql.Timestamp(-500).toLocalDateTime());
+                List<Integer> checked = new ArrayList<>();
+                try (GlobalIndexAssigner assigner = new GlobalIndexAssigner(table, 1 << 20)) {
+                    assigner.open(1, 0, (row, bucket) -> {
+                        schema.checkTimestamps(row);
+                        checked.add(row.getInt(0));
+                    });
+                    assigner.finishBootstrap();
+                    assigner.processInput(schema.tableRow(GenericRow.of(1, null, string("+I"))));
+                    if ("deduplicate".equals(engine)) {
+                        // The old partition restores +I even though the input operation is ignored.
+                        GenericRow move = schema.tableRow(GenericRow.of(1, unsafe, string("-D")));
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> assigner.processInput(move));
+                    } else {
+                        // A FIRST_ROW move emits no row. Its timestamp must not fail the next valid insert.
+                        assigner.processInput(schema.tableRow(GenericRow.of(1, unsafe, string("+U"))));
+                        assigner.processInput(schema.tableRow(GenericRow.of(2, null, string("+I"))));
+                        Assertions.assertEquals(Arrays.asList(1, 2), checked);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTimestampGuardSkipsUnrelatedNestedData() {
+        // Inspecting even the null bitmap here would add a scan of the whole sibling array.
+        InternalArray samples = new ColumnarArray(i -> {
+            throw new AssertionError("Unrelated array element read");
+        }, 0, 100_000);
+        Timestamp valid = Timestamp.fromEpochMillis(0, 1);
+        InternalMap map = new InternalMap() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public InternalArray keyArray() {
+                return new GenericArray(new Object[] {valid});
+            }
+
+            @Override
+            public InternalArray valueArray() {
+                throw new AssertionError("Unrelated map values materialized");
+            }
+        };
+        DataType ts = DataTypes.TIMESTAMP(9);
+        RowType nested = RowType.of(ts, DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(ts, DataTypes.INT()));
+        RowType type = RowType.of(DataTypes.ARRAY(nested));
+        PaimonTimestampWriteGuard guard = new PaimonTimestampWriteGuard(type, false, null);
+        GenericRow row = GenericRow.of(new GenericArray(new Object[] {null, GenericRow.of(valid, samples, map)}));
+        Assertions.assertDoesNotThrow(() -> guard.check(row, null, null));
+        Timestamp overflow = Timestamp.fromEpochMillis(Long.MAX_VALUE);
+        GenericRow bad = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(overflow, samples, map)}));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> guard.check(bad, null, null));
+    }
+
+    @Test
+    public void testIgnoredRetractsSkipTimestampValidation() {
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        RowType type = new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT().notNull()),
+                new DataField(1, "ts", DataTypes.TIMESTAMP(9), null, shifted),
+                new DataField(2, "op", DataTypes.STRING(), null, "-D")));
+        for (boolean ignoreDeletes : new boolean[] {true, false}) {
+            PaimonWriteSchema schema = PaimonWriteSchema.create(type, new String[] {"id", "ts", "op"}, false,
+                    false, "op", Collections.singletonList("id"), Collections.emptyList(), OrcFiles.ALL, false,
+                    new PaimonTimestampWriteGuard(type, true, new RowKindFilter(ignoreDeletes, true)));
+            Timestamp unsafe = Timestamp.fromLocalDateTime(new java.sql.Timestamp(-500).toLocalDateTime());
+            Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, unsafe, BinaryString.fromString("-U")));
+            if (ignoreDeletes) {
+                Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, null, null));
+                Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, unsafe, BinaryString.fromString("-D")));
+            } else {
+                Assertions.assertThrows(IllegalArgumentException.class, () -> tableRow(schema, 1, null, null));
+            }
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> tableRow(schema, 1, unsafe, BinaryString.fromString("+I")));
+            Assertions.assertDoesNotThrow(
+                    () -> tableRow(schema, 2, Timestamp.fromEpochMillis(1234567890), BinaryString.fromString("+I")));
+        }
+    }
+
+    @Test
+    public void testRequiredTimestampDefaultOnDelete() {
+        // A deduplicate delete permits NULL payloads even for NOT NULL fields. The input log
+        // contains the substituted value, and rowkind.field can appear after the payload.
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        RowType type = new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT().notNull()),
+                new DataField(1, "ts", DataTypes.TIMESTAMP(9).notNull(), null, shifted),
+                new DataField(2, "op", DataTypes.STRING(), null, "-D")));
+        PaimonWriteSchema byField = PaimonWriteSchema.create(type, new String[] {"id", "ts", "op"}, false,
+                false, "op", Collections.singletonList("id"), Collections.emptyList(), OrcFiles.NONE, false,
+                new PaimonTimestampWriteGuard(type, true, null));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(byField, 1, null, BinaryString.fromString("-D")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> tableRow(byField, 1, null, null));
+        Assertions.assertTrue(tableRow(byField, 1, null, BinaryString.fromString("+I")).isNullAt(1));
+        PaimonWriteSchema changelog = PaimonWriteSchema.create(type,
+                new String[] {PaimonWriteSchema.ROW_KIND_COLUMN, "id", "ts"}, true, false, null,
+                Collections.singletonList("id"), Collections.emptyList(), OrcFiles.ALL, false);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(changelog, PaimonWriteSchema.DELETE_OPERATION, 1, null));
+        Assertions.assertTrue(tableRow(changelog, PaimonWriteSchema.UPDATE_OPERATION, 1, null).isNullAt(1));
+    }
+
+    @Test
+    public void testTimestampDefaultsOutsideReadableRange() {
+        for (int precision : new int[] {7, 8}) {
+            assertInvalidDefault(DataTypes.TIMESTAMP(precision), "1677-09-21 00:12:43.145224192",
+                    OrcFiles.NONE, "TIMESTAMP_NS range");
+        }
+        assertInvalidDefault(DataTypes.TIMESTAMP(9), "2262-04-11 23:47:16.854775808",
+                OrcFiles.NONE, "TIMESTAMP_NS range");
+        for (String value : Arrays.asList("1677-09-21 00:12:43.145224192", "2262-04-11 23:47:16.854775807")) {
+            RowType schema = timestampDefault(DataTypes.TIMESTAMP(9), value);
+            Assertions.assertNotNull(tableRow(PaimonWriteSchema.create(schema, new String[] {"id"}), 1)
+                    .getTimestamp(1, 9));
+        }
+    }
+
+    private static RowType timestampDefault(DataType type, String value) {
+        return new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT()),
+                new DataField(1, "ts", type, null, value)));
+    }
+
+    private static PaimonWriteSchema timestampSchema(RowType type, String[] columns, OrcFiles files) {
+        return PaimonWriteSchema.create(type, columns, false, false, null, Collections.emptyList(),
+                Collections.emptyList(), files, false);
+    }
+
+    private static void assertInvalidDefault(DataType type, String value, OrcFiles files, String message) {
+        RowType schema = timestampDefault(type, value);
+        PaimonWriteSchema omitted = timestampSchema(schema, new String[] {"id"}, files);
+        PaimonWriteSchema specified = timestampSchema(schema, new String[] {"ts", "id"}, files);
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(omitted, 1)).getMessage().contains(message));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(specified, null, 1)).getMessage().contains(message));
     }
 
     @Test
@@ -1122,6 +1335,8 @@ public class PaimonWriteSchemaTest {
     }
 
     private static InternalRow tableRow(PaimonWriteSchema schema, Object... values) {
-        return schema.tableRow(GenericRow.of(values));
+        InternalRow row = schema.tableRow(GenericRow.of(values));
+        schema.checkTimestamps(row);
+        return row;
     }
 }
