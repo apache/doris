@@ -47,20 +47,30 @@ set(FAISS_ENABLE_GPU OFF CACHE BOOL "Enable GPU support in FAISS")
 # EXCLUDE_FROM_ALL so that binary in openblas is not installed.
 add_subdirectory(${PROJECT_SOURCE_DIR}/../contrib/openblas ${PROJECT_BINARY_DIR}/openblas EXCLUDE_FROM_ALL)
 
-set(OPENBLAS_LIBRARY "${PROJECT_BINARY_DIR}/openblas/lib/libopenblas.a" CACHE PATH "Path to OpenBLAS build directory")
+# Faiss links the in-tree target for both BLAS and LAPACK. Its archive may
+# not exist yet during configuration and the target carries its link dependencies.
+set(BLAS_LIBRARIES openblas)
+set(LAPACK_LIBRARIES openblas)
 set(FAISS_ENABLE_MKL OFF CACHE BOOL "Disable MKL support in FAISS")
 set(FAISS_ENABLE_PYTHON OFF CACHE BOOL "Disable Python support in FAISS")
 set(FAISS_ENABLE_EXTRAS OFF CACHE BOOL "Disable FAISS extras")
+set(FAISS_ENABLE_METAL OFF CACHE BOOL "Disable Metal support in FAISS" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "Disable FAISS testing")
-if (DEFINED USE_AVX2 AND NOT USE_AVX2)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    # Doris links the faiss target, which builds the AVX2 kernels in dispatch mode.
+    set(FAISS_OPT_LEVEL "dd" CACHE STRING "FAISS CPU dispatch level" FORCE)
+else()
     set(FAISS_OPT_LEVEL "generic" CACHE STRING "FAISS CPU dispatch level" FORCE)
+endif()
+if (DEFINED USE_AVX2 AND NOT USE_AVX2)
     set(NO_AVX2 ON CACHE BOOL "Disable AVX2 support in OpenBLAS" FORCE)
     set(NO_AVX ON CACHE BOOL "Disable AVX support in OpenBLAS" FORCE)
 else()
-    set(FAISS_OPT_LEVEL "avx2" CACHE STRING "FAISS CPU dispatch level" FORCE)
     set(NO_AVX OFF CACHE BOOL "Disable AVX support in OpenBLAS" FORCE)
     set(NO_AVX2 OFF CACHE BOOL "Disable AVX2 support in OpenBLAS" FORCE)
 endif()
 
 # EXCLUDE_FROM_ALL so that binary in faiss is not installed.
 add_subdirectory(${PROJECT_SOURCE_DIR}/../contrib/faiss ${PROJECT_BINARY_DIR}/faiss EXCLUDE_FROM_ALL)
+# Apply Doris's warning policy to its own code when it includes Faiss headers.
+target_include_directories(faiss SYSTEM INTERFACE "$<BUILD_INTERFACE:${faiss_SOURCE_DIR}>")
