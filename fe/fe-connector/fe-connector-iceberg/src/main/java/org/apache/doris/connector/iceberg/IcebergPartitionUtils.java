@@ -775,11 +775,14 @@ final class IcebergPartitionUtils {
             }
             snapshotId = current.snapshotId();
         }
-        // Cleanup can remove spec 0. Keep the removal watermark while the daily spec survives,
-        // even if a subsequent metadata-only change makes another time transform the default.
+        // Cleanup can remove both spec 0 and the last day spec. A remaining DATE time
+        // partition must not revert to its pre-delete version when that history disappears.
+        boolean guardRanges = checkLiveSpecs || hasCleanedDaySpec(table);
+        Snapshot snapshot = null;
         Snapshot floor = null;
-        if (checkLiveSpecs || hasCleanedDaySpec(table)) {
-            Snapshot snapshot = table.snapshot(snapshotId);
+        if (checkLiveSpecs || (!table.specs().containsKey(0)
+                && table.schema().findType(table.spec().fields().get(0).sourceId()).typeId() == TypeID.DATE)) {
+            snapshot = table.snapshot(snapshotId);
             if (snapshot == null || (checkLiveSpecs && !canIgnoreHistoricalSpecsForDay(table, snapshot))) {
                 return ConnectorMvccPartitionView.unpartitioned();
             }
@@ -799,19 +802,24 @@ final class IcebergPartitionUtils {
         Type sourceType = table.schema().findField(sourceId).type();
 
         // Deduplicate by partition name (last-wins) BEFORE the merge, exactly like master, which keys both
-        // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo) so a name can
-        // never enclose its own twin. The overlap merge below MUST run over this deduped set (not the raw rows):
-        // two rows rendering the same field=value name have byte-identical ranges, and feeding both to the merge
-        // would make the name self-enclose and be dropped (0 partitions where master keeps 1).
+        // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo).
+        // Merging identical ranges under one name would make the name enclose itself and disappear.
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
         for (IcebergRawPartition raw : rows) {
             RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId);
             // Avoid the year-zero NULL sentinel and dates whose exclusive upper bound exceeds Doris DATE.
-            if (floor != null && raw.values.get(0) != null && (rb.lower.getYear() < 1 || rb.upper.getYear() > 9999)) {
+            if (guardRanges && raw.values.get(0) != null
+                    && (rb.lower.getYear() < 1 || rb.upper.getYear() > 9999)) {
                 return ConnectorMvccPartitionView.unpartitioned();
             }
-            allByName.put(rb.name, rb);
+            // A renamed field can free its old name for another transform. After expiry the
+            // same rendered name can then refer to different dates, so last-wins would lose rows.
+            RangeBuild previous = allByName.put(rb.name, rb);
+            if (guardRanges && previous != null
+                    && (!previous.lower.equals(rb.lower) || !previous.upper.equals(rb.upper))) {
+                return ConnectorMvccPartitionView.unpartitioned();
+            }
         }
 
         Set<String> survivors = new LinkedHashSet<>(allByName.keySet());
@@ -830,6 +838,12 @@ final class IcebergPartitionUtils {
             long freshness = latest > 0 ? latest : tableSnapshotId;
             if (floor != null) {
                 Snapshot updated = table.snapshot(freshness);
+                // After cleanup a cached, expired ID or an out-of-order clock can make a
+                // rollback reuse the exact version recorded for a different set of files.
+                if (!checkLiveSpecs && (updated == null || (freshness != tableSnapshotId
+                        && updated.timestampMillis() >= snapshot.timestampMillis()))) {
+                    return ConnectorMvccPartitionView.unpartitioned();
+                }
                 if (updated == null || updated.sequenceNumber() == 0) {
                     // V1 sequence numbers cannot order file changes relative to a removal.
                     freshness = tableSnapshotId;
@@ -1002,9 +1016,7 @@ final class IcebergPartitionUtils {
 
     private static boolean canIgnoreHistoricalSpecsForDay(Table table, Snapshot snapshot) {
         PartitionSpec current = table.spec();
-        // A reused initial spec becomes indistinguishable from an unevolved table after cleanup.
-        // Only admit layouts for which we can preserve the removal watermark across that transition.
-        if (current.specId() == 0 || !isDayOnDate(table, current)) {
+        if (!isDayOnDate(table, current)) {
             return false;
         }
         PartitionField day = current.fields().get(0);
@@ -1014,6 +1026,11 @@ final class IcebergPartitionUtils {
             return false;
         }
         for (PartitionSpec spec : table.specs().values()) {
+            // A newer spec can follow a rollback or reuse of an earlier default. Its MV may
+            // already store the restored snapshot ID from before the original layout was cleaned up.
+            if (spec.specId() > current.specId()) {
+                return false;
+            }
             if (spec.specId() == current.specId() || spec.fields().isEmpty()) {
                 continue;
             }
