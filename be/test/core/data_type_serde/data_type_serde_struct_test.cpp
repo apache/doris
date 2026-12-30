@@ -31,6 +31,8 @@
 #include "agent/be_exec_version_manager.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_array.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/common_data_type_serder_test.h"
 #include "core/data_type/common_data_type_test.h"
@@ -48,6 +50,7 @@
 #include "core/types.h"
 #include "storage/olap_common.h"
 #include "testutil/test_util.h"
+#include "util/slice.h"
 
 namespace doris {
 static auto serde_int32 = std::make_shared<DataTypeNumberSerDe<TYPE_INT>>();
@@ -57,6 +60,62 @@ static auto struct_serde_string = std::make_shared<DataTypeStringSerDe>(TYPE_STR
 class DataTypeStructSerDeTest : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {}
+
+    static DataTypePtr make_three_field_struct_type() {
+        DataTypePtr f1 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
+        DataTypePtr f2 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
+        DataTypePtr f3 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
+        return std::make_shared<DataTypeStruct>(DataTypes {f1, f2, f3}, Strings {"f1", "f2", "f3"});
+    }
+
+    static Status deserialize_json_cell(IColumn& col, const DataTypeSerDe& serde,
+                                        const std::string& input) {
+        DataTypeSerDe::FormatOptions opt;
+        std::string buf = input;
+        Slice slice(buf.data(), buf.size());
+        return serde.deserialize_one_cell_from_json(col, slice, opt);
+    }
+
+    static Status deserialize_csv_cell(IColumn& col, const DataTypeSerDe& serde,
+                                       const std::string& input) {
+        DataTypeSerDe::FormatOptions opt;
+        std::string buf = input;
+        Slice slice(buf.data(), buf.size());
+        return serde.deserialize_one_cell_from_csv(col, slice, opt);
+    }
+
+    static std::vector<size_t> subcolumn_sizes(const ColumnStruct& struct_col) {
+        std::vector<size_t> sizes;
+        sizes.reserve(struct_col.tuple_size());
+        for (size_t i = 0; i < struct_col.tuple_size(); ++i) {
+            sizes.push_back(struct_col.get_column(i).size());
+        }
+        return sizes;
+    }
+
+    static std::string format_three_field_row(const ColumnStruct& struct_col, size_t row) {
+        const auto& c0 = assert_cast<const ColumnNullable&>(struct_col.get_column(0));
+        const auto& c1 = assert_cast<const ColumnNullable&>(struct_col.get_column(1));
+        const auto& c2 = assert_cast<const ColumnNullable&>(struct_col.get_column(2));
+        std::string out =
+                c0.is_null_at(row)
+                        ? "null"
+                        : std::to_string(assert_cast<const ColumnInt32&>(c0.get_nested_column())
+                                                 .get_element(row));
+        out += ",";
+        out += c1.is_null_at(row)
+                       ? "null"
+                       : std::to_string(assert_cast<const ColumnInt32&>(c1.get_nested_column())
+                                                .get_element(row));
+        out += ",";
+        if (c2.is_null_at(row)) {
+            out += "null";
+        } else {
+            auto s = assert_cast<const ColumnString&>(c2.get_nested_column()).get_data_at(row);
+            out.append(s.data, s.size);
+        }
+        return out;
+    }
 };
 
 TEST_F(DataTypeStructSerDeTest, GetName) {
@@ -265,6 +324,90 @@ TEST_F(DataTypeStructSerDeTest, FromStringByFieldName) {
     std::string sbuf = R"({"f1":"notanint","f2":2.5,"f3":"a"})";
     StringRef sref(sbuf.data(), sbuf.size());
     EXPECT_FALSE(serde->from_string_strict_mode(sref, *sc, opt).ok());
+}
+
+TEST_F(DataTypeStructSerDeTest, DeserializeFromJsonRollBackBareStruct) {
+    DataTypePtr struct_type = make_three_field_struct_type();
+    auto struct_serde = struct_type->get_serde(1);
+    auto col = struct_type->create_column();
+    auto& struct_col = assert_cast<ColumnStruct&>(*col);
+    const std::vector<size_t> one_row {1, 1, 1};
+
+    ASSERT_TRUE(deserialize_json_cell(*col, *struct_serde, R"({"f1":1,"f2":2,"f3":"first"})").ok());
+    ASSERT_EQ(subcolumn_sizes(struct_col), one_row);
+
+    const std::vector<std::string> invalid_inputs = {
+            R"({"f1":10,"f2":20})", R"({"f1":99})",
+            R"({10,20})",           R"({"f1":10,})",
+            R"({"f1":10,"f2":})",   R"({"f1":1,"f2":2,"f3":"x","f4":4})",
+            R"({1,2,"x",4})",       R"({"f1":1,"wrong":2,"f3":"x"})",
+    };
+    for (const auto& bad_input : invalid_inputs) {
+        Status st = deserialize_json_cell(*col, *struct_serde, bad_input);
+        EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << bad_input << " -> " << st;
+        EXPECT_EQ(subcolumn_sizes(struct_col), one_row) << bad_input;
+    }
+
+    ASSERT_TRUE(deserialize_json_cell(*col, *struct_serde, "{}").ok());
+    EXPECT_EQ(subcolumn_sizes(struct_col), (std::vector<size_t> {2, 2, 2}));
+    EXPECT_EQ(format_three_field_row(struct_col, 1), "null,null,null");
+
+    ASSERT_TRUE(deserialize_json_cell(*col, *struct_serde, R"({"f1":3,"f2":4,"f3":"third"})").ok());
+    EXPECT_EQ(subcolumn_sizes(struct_col), (std::vector<size_t> {3, 3, 3}));
+    EXPECT_EQ(format_three_field_row(struct_col, 0), "1,2,first");
+    EXPECT_EQ(format_three_field_row(struct_col, 2), "3,4,third");
+}
+
+TEST_F(DataTypeStructSerDeTest, DeserializeFromJsonAndCsvRollBackNullableStruct) {
+    DataTypePtr nullable_struct_type =
+            std::make_shared<DataTypeNullable>(make_three_field_struct_type());
+    auto nullable_serde = nullable_struct_type->get_serde(1);
+    const std::vector<size_t> three_rows {3, 3, 3};
+
+    for (bool use_csv : {false, true}) {
+        auto col = nullable_struct_type->create_column();
+        auto& nullable_col = assert_cast<ColumnNullable&>(*col);
+        auto& struct_col = assert_cast<ColumnStruct&>(nullable_col.get_nested_column());
+        auto deser = use_csv ? &deserialize_csv_cell : &deserialize_json_cell;
+
+        ASSERT_TRUE(deser(*col, *nullable_serde, R"({"f1":1,"f2":2,"f3":"first"})").ok());
+        ASSERT_TRUE(deser(*col, *nullable_serde, R"({"f1":10,"f2":20})").ok());
+        ASSERT_TRUE(deser(*col, *nullable_serde, R"({"f1":7,"f2":8,"f3":"after"})").ok());
+
+        nullable_col.check_consistency();
+        EXPECT_EQ(nullable_col.size(), 3U);
+        EXPECT_EQ(subcolumn_sizes(struct_col), three_rows);
+        EXPECT_FALSE(nullable_col.is_null_at(0));
+        EXPECT_TRUE(nullable_col.is_null_at(1));
+        EXPECT_FALSE(nullable_col.is_null_at(2));
+        EXPECT_EQ(format_three_field_row(struct_col, 0), "1,2,first");
+        EXPECT_EQ(format_three_field_row(struct_col, 2), "7,8,after");
+    }
+}
+
+TEST_F(DataTypeStructSerDeTest, DeserializeFromJsonRollBackArrayOfStruct) {
+    DataTypePtr nullable_struct_type =
+            std::make_shared<DataTypeNullable>(make_three_field_struct_type());
+    DataTypePtr array_type = std::make_shared<DataTypeArray>(nullable_struct_type);
+    auto array_serde = array_type->get_serde(1);
+    auto col = array_type->create_column();
+    auto& array_col = assert_cast<ColumnArray&>(*col);
+    auto& elem_nullable = assert_cast<ColumnNullable&>(array_col.get_data());
+    auto& elem_struct = assert_cast<ColumnStruct&>(elem_nullable.get_nested_column());
+
+    ASSERT_TRUE(deserialize_json_cell(
+                        *col, *array_serde,
+                        R"([{"f1":1,"f2":2,"f3":"a"},{"f1":10,"f2":20},{"f1":3,"f2":4,"f3":"c"}])")
+                        .ok());
+    elem_nullable.check_consistency();
+    EXPECT_EQ(array_col.size(), 1U);
+    EXPECT_EQ(array_col.get_offsets().back(), 3U);
+    EXPECT_EQ(subcolumn_sizes(elem_struct), (std::vector<size_t> {3, 3, 3}));
+    EXPECT_FALSE(elem_nullable.is_null_at(0));
+    EXPECT_TRUE(elem_nullable.is_null_at(1));
+    EXPECT_FALSE(elem_nullable.is_null_at(2));
+    EXPECT_EQ(format_three_field_row(elem_struct, 0), "1,2,a");
+    EXPECT_EQ(format_three_field_row(elem_struct, 2), "3,4,c");
 }
 
 } // namespace doris

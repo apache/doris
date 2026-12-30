@@ -299,6 +299,15 @@ Status DataTypeStructSerDe::deserialize_one_cell_from_json(IColumn& column, Slic
 
     // check stuff:
     if (field_pos < elem_size) {
+        // Subcolumns 0..field_pos - 1 already received one element above, while
+        // field_pos..elem_size - 1 were not written yet (e.g. `{"a":1,"b":2}` for
+        // `STRUCT<a:INT,b:INT,c:INT>` leaves lengths (N+1, N+1, N)). Roll back only the
+        // written prefix so all subcolumns return to N before an outer Nullable wrapper
+        // appends a full default row via insert_default().
+        const auto rollback_cols = static_cast<size_t>(field_pos);
+        for (size_t j = 0; j < rollback_cols; j++) {
+            struct_column.get_column(j).pop_back(1);
+        }
         return Status::InvalidArgument(
                 "Actual struct field number {} is less than schema field number {}.", field_pos,
                 elem_size);
