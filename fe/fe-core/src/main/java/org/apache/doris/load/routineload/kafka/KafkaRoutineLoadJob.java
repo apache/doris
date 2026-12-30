@@ -105,7 +105,6 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     private static final String READ_COMMITTED_ZERO_ROWS_WITH_LAG_MESSAGE = "Kafka routine load consumed 0 rows "
             + "while lag is still positive under isolation.level=read_committed. If the upstream producer uses "
             + "Kafka transactions, some records may be in uncommitted transactions and are not visible yet.";
-    private static final String SENSITIVE_PROPERTY_MASK = "******";
 
     @SerializedName("bl")
     private String brokerList;
@@ -768,14 +767,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     @Override
     public String customPropertiesJsonToString() {
         Gson gson = new GsonBuilder().disableHtmlEscaping().create();
-        return gson.toJson(getMaskedCustomProperties(""));
-    }
-
-    private Map<String, String> getMaskedCustomProperties(String keyPrefix) {
-        Map<String, String> maskedProperties = new HashMap<>();
-        customProperties.forEach((key, value) -> maskedProperties.put(
-                keyPrefix + key, KafkaConfiguration.isSensitiveProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
-        return maskedProperties;
+        return gson.toJson(KafkaConfiguration.maskProperties(customProperties));
     }
 
     @Override
@@ -788,7 +780,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     public Map<String, String> getCustomProperties() {
-        return getMaskedCustomProperties("property.");
+        return KafkaConfiguration.maskProperties(customProperties, "property.");
     }
 
     @Override
@@ -918,7 +910,8 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
             }
         }
         LOG.info("modify the properties of kafka routine load job: {}, jobProperties: {}, datasource properties: {}",
-                this.id, jobProperties, dataSourceProperties);
+                this.id, jobProperties, dataSourceProperties == null ? Collections.emptyMap()
+                        : KafkaConfiguration.maskProperties(dataSourceProperties.getOriginalDataSourceProperties()));
     }
 
     private void resetCloudProgress(Cloud.ResetRLProgressRequest.Builder builder) throws DdlException {

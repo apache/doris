@@ -92,7 +92,6 @@ import java.util.UUID;
  */
 public class KinesisRoutineLoadJob extends RoutineLoadJob {
     private static final Logger LOG = LogManager.getLogger(KinesisRoutineLoadJob.class);
-    private static final String SENSITIVE_PROPERTY_MASK = "******";
 
     public static final String KINESIS_FILE_CATALOG = "kinesis";
 
@@ -637,7 +636,7 @@ public class KinesisRoutineLoadJob extends RoutineLoadJob {
     @Override
     public String customPropertiesJsonToString() {
         Gson gson = new GsonBuilder().disableHtmlEscaping().create();
-        return gson.toJson(getMaskedCustomProperties(""));
+        return gson.toJson(KinesisConfiguration.maskProperties(customProperties));
     }
 
     @Override
@@ -653,21 +652,7 @@ public class KinesisRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     public Map<String, String> getCustomProperties() {
-        return getMaskedCustomProperties("property.");
-    }
-
-    private Map<String, String> getMaskedCustomProperties(String keyPrefix) {
-        Map<String, String> maskedProperties = new HashMap<>();
-        customProperties.forEach((key, value) -> {
-            if (KinesisConfiguration.KINESIS_ACCESS_KEY.getName().equalsIgnoreCase(key)
-                    || KinesisConfiguration.KINESIS_SECRET_KEY.getName().equalsIgnoreCase(key)
-                    || KinesisConfiguration.KINESIS_SESSION_TOKEN.getName().equalsIgnoreCase(key)) {
-                maskedProperties.put(keyPrefix + key, SENSITIVE_PROPERTY_MASK);
-            } else {
-                maskedProperties.put(keyPrefix + key, value);
-            }
-        });
-        return maskedProperties;
+        return KinesisConfiguration.maskProperties(customProperties, "property.");
     }
 
     @Override
@@ -772,7 +757,8 @@ public class KinesisRoutineLoadJob extends RoutineLoadJob {
             }
         }
         LOG.info("modify the properties of kinesis routine load job: {}, jobProperties: {}, datasource properties: {}",
-                this.id, jobProperties, dataSourceProperties);
+                this.id, jobProperties, dataSourceProperties == null ? Collections.emptyMap()
+                        : KinesisConfiguration.maskProperties(dataSourceProperties.getOriginalDataSourceProperties()));
     }
 
     @Override

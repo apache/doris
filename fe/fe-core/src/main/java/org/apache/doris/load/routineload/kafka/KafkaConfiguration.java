@@ -20,9 +20,12 @@ package org.apache.doris.load.routineload.kafka;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 
 import com.google.common.base.Splitter;
+import org.apache.commons.collections4.MapUtils;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -65,11 +68,32 @@ public enum KafkaConfiguration {
     public static final String AWS_PROFILE_NAME = "aws.profile_name";
     public static final String AWS_CREDENTIALS_PROVIDER = "aws.credentials_provider";
 
+    public static final String SENSITIVE_PROPERTY_MASK = "******";
+
+    public static Map<String, String> maskProperties(Map<String, String> properties) {
+        return maskProperties(properties, "");
+    }
+
+    public static Map<String, String> maskProperties(Map<String, String> properties, String keyPrefix) {
+        Map<String, String> maskedProperties = new HashMap<>();
+        MapUtils.emptyIfNull(properties).forEach((key, value) -> maskedProperties.put(
+                keyPrefix + key, isSensitiveProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
+        return maskedProperties;
+    }
+
     public static boolean isSensitiveProperty(String key) {
-        String lowerKey = key.toLowerCase(Locale.ROOT);
+        // librdkafka passes property names to its C API, which stops at the first NUL.
+        int nulIndex = key.indexOf('\0');
+        String effectiveKey = nulIndex >= 0 ? key.substring(0, nulIndex) : key;
+        String lowerKey = effectiveKey.toLowerCase(Locale.ROOT);
+        if (lowerKey.startsWith("property.")) {
+            lowerKey = lowerKey.substring("property.".length());
+            effectiveKey = effectiveKey.substring("property.".length());
+        }
         return SASL_JAAS_CONFIG.equals(lowerKey)
                 || AWS_ACCESS_KEY.equals(lowerKey)
-                || DatasourcePrintableMap.isSensitiveKey(key)
+                || "sasl.oauthbearer.config".equals(lowerKey)
+                || DatasourcePrintableMap.isSensitiveKey(effectiveKey)
                 || lowerKey.endsWith(".password")
                 || lowerKey.endsWith(".secret")
                 || lowerKey.endsWith(".secret_key")

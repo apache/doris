@@ -150,6 +150,11 @@ public class AuditLogHelperTest {
             "CREATE ROUTINE LOAD test.audit_job ON audit_tbl FROM KAFKA"
                     + " ('kafka_topic'='public-topic', 'property.sasl.jaas.config'='<credential>')",
             "ALTER ROUTINE LOAD FOR test.audit_job FROM KAFKA ('property.ssl.key.pem'='<credential>')",
+            "ALTER ROUTINE LOAD FOR test.audit_job FROM KAFKA ('property.sasl.oauthbearer.config'='<credential>')",
+            "ALTER ROUTINE LOAD FOR test.audit_job FROM KAFKA ('property.sasl.password\\0ignored'='<credential>')",
+            "CREATE ROUTINE LOAD test.audit_job ON audit_tbl FROM KINESIS"
+                    + " ('kinesis_stream'='public-stream', 'aws.session_key'='<credential>')",
+            "ALTER ROUTINE LOAD FOR test.audit_job FROM KINESIS ('aws.session_key'='<credential>')",
             "CREATE CATALOG audit_catalog PROPERTIES ('jdbc_url'='jdbc:mysql://host/db?password=<credential>')",
             "CREATE REPOSITORY audit_repo WITH S3 ON LOCATION 's3://bucket/path?token=<credential>'"
                     + " PROPERTIES ('s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.region'='us-east-1',"
@@ -180,6 +185,13 @@ public class AuditLogHelperTest {
     @Test
     public void testAuditPreservesOrdinaryCommandText() {
         String sql = "CREATE ROLE audit_role COMMENT 'public note'";
+        AuditEvent event = successfulCommandEvent(sql);
+        Assertions.assertEquals(sql, event.stmt);
+    }
+
+    @Test
+    public void testAuditPreservesRoutineLoadEscapedJsonPaths() {
+        String sql = "ALTER ROUTINE LOAD FOR test.audit_job PROPERTIES (\"jsonpaths\" = \"[\\\"$.a\\\", \\\"$.b\\\"]\")";
         AuditEvent event = successfulCommandEvent(sql);
         Assertions.assertEquals(sql, event.stmt);
     }

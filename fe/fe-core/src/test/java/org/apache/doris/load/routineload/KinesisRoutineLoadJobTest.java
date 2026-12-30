@@ -18,20 +18,31 @@
 package org.apache.doris.load.routineload;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.routineload.kinesis.KinesisConfiguration;
 import org.apache.doris.load.routineload.kinesis.KinesisDataSourceProperties;
 import org.apache.doris.load.routineload.kinesis.KinesisProgress;
 import org.apache.doris.load.routineload.kinesis.KinesisRoutineLoadJob;
 import org.apache.doris.load.routineload.kinesis.KinesisTaskInfo;
+import org.apache.doris.mysql.authenticate.TestLogAppender;
+import org.apache.doris.nereids.trees.plans.commands.AlterRoutineLoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateRoutineLoadInfo;
+import org.apache.doris.persist.AlterRoutineLoadJobOperationLog;
+import org.apache.doris.persist.EditLog;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.Gson;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -312,6 +323,91 @@ public class KinesisRoutineLoadJobTest {
     }
 
     @Test
+    public void testModifyAndReplayPropertiesMaskSecrets() throws UserException {
+        Map<String, String> sensitiveProperties = Maps.newHashMap();
+        sensitiveProperties.put(KinesisConfiguration.KINESIS_ACCESS_KEY.getName(), "synthetic-access-key");
+        sensitiveProperties.put(KinesisConfiguration.KINESIS_SECRET_KEY.getName(), "synthetic-secret-key");
+        sensitiveProperties.put(KinesisConfiguration.KINESIS_SESSION_TOKEN.getName(), "synthetic-session-key");
+        Map<String, String> sourceProperties = Maps.newHashMap(sensitiveProperties);
+        sourceProperties.put(KinesisConfiguration.KINESIS_REGION.getName(), "us-east-1");
+        sourceProperties.put(KinesisConfiguration.KINESIS_STREAM.getName(), "updated-stream");
+        sourceProperties.put(KinesisConfiguration.KINESIS_ROLE_ARN.getName(), "arn:aws:iam::123456789012:role/test");
+        Map<String, String> originalProperties = Maps.newHashMap(sourceProperties);
+        KinesisDataSourceProperties dataSourceProperties = new KinesisDataSourceProperties(sourceProperties);
+        dataSourceProperties.setAlter(true);
+        dataSourceProperties.setTimezone("UTC");
+        dataSourceProperties.analyze();
+
+        Map<String, String> jobProperties = Maps.newHashMap();
+        jobProperties.put(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY, "2");
+        AlterRoutineLoadCommand command = Mockito.mock(AlterRoutineLoadCommand.class);
+        Mockito.when(command.getAnalyzedJobProperties()).thenReturn(jobProperties);
+        Mockito.when(command.getDataSourceProperties()).thenReturn(dataSourceProperties);
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            for (boolean replay : Arrays.asList(false, true)) {
+                KinesisRoutineLoadJob job = new KinesisRoutineLoadJob(1L, "kinesis_routine_load_job", 1L,
+                        1L, "ap-southeast-1", "stream-1", UserIdentity.ADMIN);
+                Deencapsulation.setField(job, "state", RoutineLoadJob.JobState.PAUSED);
+
+                try (TestLogAppender appender = TestLogAppender.attach(KinesisRoutineLoadJob.class, Level.INFO)) {
+                    if (replay) {
+                        job.replayModifyProperties(new AlterRoutineLoadJobOperationLog(1L,
+                                jobProperties, dataSourceProperties));
+                    } else {
+                        job.modifyProperties(command);
+                    }
+
+                    Assertions.assertTrue(appender.contains(Level.INFO,
+                            "modify the properties of kinesis routine load job: 1"));
+                    Assertions.assertTrue(appender.contains(Level.INFO,
+                            CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY + "=2"));
+                    for (Map.Entry<String, String> property : sensitiveProperties.entrySet()) {
+                        Assertions.assertTrue(appender.contains(Level.INFO, property.getKey() + "=******"));
+                        Assertions.assertFalse(appender.contains(Level.INFO, property.getValue()));
+                        Assertions.assertEquals(property.getValue(),
+                                job.getConvertedCustomProperties().get(property.getKey()));
+                    }
+                    Assertions.assertTrue(appender.contains(Level.INFO, "aws.region=us-east-1"));
+                    Assertions.assertTrue(appender.contains(Level.INFO, "kinesis_stream=updated-stream"));
+                    Assertions.assertTrue(appender.contains(Level.INFO,
+                            "aws.role_arn=arn:aws:iam::123456789012:role/test"));
+                    Assertions.assertEquals("us-east-1", job.getRegion());
+                    Assertions.assertEquals("updated-stream", job.getStream());
+                    Assertions.assertEquals(2, (int) Deencapsulation.getField(job, "desireTaskConcurrentNum"));
+                }
+            }
+            Mockito.verify(editLog).logAlterRoutineLoadJob(Mockito.any(AlterRoutineLoadJobOperationLog.class));
+        }
+        Assertions.assertEquals(originalProperties, dataSourceProperties.getOriginalDataSourceProperties());
+    }
+
+    @Test
+    public void testModifyJobPropertiesWithoutDataSource() {
+        Map<String, String> jobProperties = Maps.newHashMap();
+        jobProperties.put(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY, "2");
+
+        for (KinesisDataSourceProperties dataSourceProperties : Arrays.asList(null,
+                new KinesisDataSourceProperties(Maps.newHashMap()), new KinesisDataSourceProperties(null))) {
+            KinesisRoutineLoadJob job = new KinesisRoutineLoadJob(1L, "kinesis_routine_load_job", 1L,
+                    1L, "ap-southeast-1", "stream-1", UserIdentity.ADMIN);
+            try (TestLogAppender appender = TestLogAppender.attach(KinesisRoutineLoadJob.class, Level.INFO)) {
+                job.replayModifyProperties(new AlterRoutineLoadJobOperationLog(1L,
+                        jobProperties, dataSourceProperties));
+
+                Assertions.assertTrue(appender.contains(Level.INFO,
+                        "modify the properties of kinesis routine load job: 1"));
+                Assertions.assertTrue(appender.contains(Level.INFO, "datasource properties: {}"));
+                Assertions.assertEquals(2, (int) Deencapsulation.getField(job, "desireTaskConcurrentNum"));
+            }
+        }
+    }
+
+    @Test
     public void testDisplayCustomPropertiesMasksKinesisSecrets() {
         KinesisRoutineLoadJob routineLoadJob =
                 new KinesisRoutineLoadJob(1L, "kinesis_routine_load_job", 1L,
@@ -337,6 +433,15 @@ public class KinesisRoutineLoadJobTest {
         Assertions.assertEquals("******", showCreateCustomProperties.get("property.aws.secret_key"));
         Assertions.assertEquals("******", showCreateCustomProperties.get("property.aws.session_key"));
         Assertions.assertEquals("role_arn_value", showCreateCustomProperties.get("property.aws.role_arn"));
+    }
+
+    @Test
+    public void testKinesisConfigurationMaskProperties() {
+        Assertions.assertTrue(KinesisConfiguration.isSensitiveProperty("aws.access_key"));
+        Assertions.assertTrue(KinesisConfiguration.isSensitiveProperty("property.aws.secret_key"));
+        Assertions.assertTrue(KinesisConfiguration.isSensitiveProperty("PrOpErTy.AwS.SeSsIoN_kEy"));
+        Assertions.assertFalse(KinesisConfiguration.isSensitiveProperty("aws.role_arn"));
+        Assertions.assertTrue(KinesisConfiguration.maskProperties(null).isEmpty());
     }
 
     private Set<String> collectAssignedShards(KinesisRoutineLoadJob routineLoadJob) {

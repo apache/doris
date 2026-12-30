@@ -18,8 +18,12 @@
 package org.apache.doris.load.routineload.kinesis;
 
 import com.google.common.base.Splitter;
+import org.apache.commons.collections4.MapUtils;
 
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -135,6 +139,29 @@ public enum KinesisConfiguration {
      * Use HTTPS for Kinesis endpoint.
      */
     KINESIS_USE_HTTPS("aws.kinesis.use_https", true, Boolean::parseBoolean);
+
+    public static final String SENSITIVE_PROPERTY_MASK = "******";
+
+    public static Map<String, String> maskProperties(Map<String, String> properties) {
+        return maskProperties(properties, "");
+    }
+
+    public static Map<String, String> maskProperties(Map<String, String> properties, String keyPrefix) {
+        Map<String, String> maskedProperties = new HashMap<>();
+        MapUtils.emptyIfNull(properties).forEach((key, value) -> maskedProperties.put(
+                keyPrefix + key, isSensitiveProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
+        return maskedProperties;
+    }
+
+    public static boolean isSensitiveProperty(String key) {
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        if (lowerKey.startsWith("property.")) {
+            lowerKey = lowerKey.substring("property.".length());
+        }
+        return KINESIS_ACCESS_KEY.getName().equals(lowerKey)
+                || KINESIS_SECRET_KEY.getName().equals(lowerKey)
+                || KINESIS_SESSION_TOKEN.getName().equals(lowerKey);
+    }
 
     private final String name;
     private final Object defaultValue;
