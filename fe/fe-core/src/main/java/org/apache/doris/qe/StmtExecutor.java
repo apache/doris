@@ -573,6 +573,16 @@ public class StmtExecutor {
         return masterOpExecutor != null;
     }
 
+    /**
+     * Whether the statement was forwarded to the master and failed there. The state of the context does
+     * not tell: it stays OK, because the RPC succeeded. Neither does {@link #getProxyStatusCode()}: the
+     * master returns an error code for every state other than OK, also for the EOF of a query that
+     * succeeded.
+     */
+    public boolean hasFailedOnMaster() {
+        return MysqlStateType.ERR.name().equalsIgnoreCase(getProxyStatus());
+    }
+
     public Set<Long> getAuditStatisticsBackendIds() {
         if (masterOpExecutor != null) {
             return masterOpExecutor.getAuditStatisticsBackendIds();
@@ -1550,7 +1560,7 @@ public class StmtExecutor {
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
         masterOpExecutor.execute();
         // A successful RPC can still carry a failed statement. Do not apply its local changes.
-        if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
+        if (hasFailedOnMaster()) {
             return;
         }
         if (parsedStmt instanceof LogicalPlanAdapter) {

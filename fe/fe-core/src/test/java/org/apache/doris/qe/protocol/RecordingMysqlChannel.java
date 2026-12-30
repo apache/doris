@@ -151,8 +151,10 @@ public class RecordingMysqlChannel extends DummyMysqlChannel {
     }
 
     private void record(ByteBuffer packet, boolean flushed) {
+        // Reads the packet to its end, as the real channel does: a packet that is sent twice goes out
+        // empty the second time.
         byte[] payload = new byte[packet.remaining()];
-        packet.duplicate().get(payload);
+        packet.get(payload);
         outbound.add(new RecordedPacket(sequenceId, payload, flushed));
         accSequenceId();
     }

@@ -237,12 +237,14 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     @Override
     public boolean finishStatement(ConnectContext ctx, StmtExecutor executor, int stmtIndex, int stmtCount)
             throws IOException {
-        // Decide cancellation before selecting the owner of the terminal response. An ERR
-        // belongs to finalizeCommand, not to both this intermediate statement and the command.
+        // Decide cancellation before selecting the owner of the terminal response. An ERR, also one
+        // of the master, belongs to finishCommand, not to both this intermediate statement and the
+        // command.
         checkCancelledResult(ctx, executor);
         if (stmtIndex != stmtCount - 1) {
             ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
-            if (ctx.getState().getStateType() != MysqlStateType.ERR && channel.clientMultiStatements()) {
+            if (ctx.getState().getStateType() != MysqlStateType.ERR && !executor.hasFailedOnMaster()
+                    && channel.clientMultiStatements()) {
                 sendResponse(ctx, executor);
             }
         }

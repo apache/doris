@@ -212,16 +212,17 @@ public class MysqlProtocolAdapterTest {
         RecordingMysqlChannel channel = new RecordingMysqlChannel();
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
         MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         ctx.getState().setOk();
 
-        Assertions.assertTrue(protocol.finishStatement(ctx, null, 0, 2));
+        Assertions.assertTrue(protocol.finishStatement(ctx, executor, 0, 2));
         Assertions.assertNotEquals(0, ctx.getState().serverStatus & MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS);
         Assertions.assertTrue(channel.getOutbound().isEmpty());
 
         // The last statement is answered by finishCommand, not here.
         ctx.getState().reset();
         ctx.getState().setOk();
-        Assertions.assertTrue(protocol.finishStatement(ctx, null, 1, 2));
+        Assertions.assertTrue(protocol.finishStatement(ctx, executor, 1, 2));
         Assertions.assertEquals(0, ctx.getState().serverStatus & MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS);
         Assertions.assertTrue(channel.getOutbound().isEmpty());
 
@@ -229,7 +230,7 @@ public class MysqlProtocolAdapterTest {
         channel.setClientMultiStatements();
         ctx.getState().reset();
         ctx.getState().setOk();
-        Assertions.assertTrue(protocol.finishStatement(ctx, null, 0, 2));
+        Assertions.assertTrue(protocol.finishStatement(ctx, executor, 0, 2));
         Assertions.assertEquals(1, channel.getOutbound().size());
         Assertions.assertTrue(channel.getOutbound().get(0).isFlushed());
         // OK packet, status flags carry SERVER_MORE_RESULTS_EXISTS
@@ -242,7 +243,7 @@ public class MysqlProtocolAdapterTest {
         channel.clearOutbound();
         ctx.getState().reset();
         ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "boom");
-        Assertions.assertTrue(protocol.finishStatement(ctx, null, 0, 2));
+        Assertions.assertTrue(protocol.finishStatement(ctx, executor, 0, 2));
         Assertions.assertTrue(channel.getOutbound().isEmpty());
     }
 

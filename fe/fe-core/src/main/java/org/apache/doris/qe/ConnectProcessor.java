@@ -385,9 +385,7 @@ public abstract class ConnectProcessor {
                         break;
                     }
                     // execute failed, skip remaining stmts
-                    if (ctx.getState().getStateType() == MysqlStateType.ERR || (!Env.getCurrentEnv().isMaster()
-                            && ctx.executor != null && ctx.executor.hasForwardedToMaster()
-                            && ctx.executor.getProxyStatusCode() != 0)) {
+                    if (ctx.getState().getStateType() == MysqlStateType.ERR || executor.hasFailedOnMaster()) {
                         break;
                     }
                 } catch (Throwable throwable) {
