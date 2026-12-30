@@ -149,13 +149,14 @@ void snii_resolve_index_write_params(bool is_direct_load, bool has_norms,
                                       : config::snii_prx_zstd_level.load(),
                        3, 19);
     // Negative: the index chooses the percentage within its own size budget.
-    input->prx_zstd_budget = config::snii_prx_zstd_min_saving_percent < 0;
-    input->prx_window_limits.zstd_min_saving_percent = static_cast<uint32_t>(
-            std::clamp(config::snii_prx_zstd_min_saving_percent.load(), 0, 100));
+    const int32_t prx_zstd_min_saving_percent = config::snii_prx_zstd_min_saving_percent.load();
+    input->prx_zstd_budget = prx_zstd_min_saving_percent < 0;
+    input->prx_window_limits.zstd_min_saving_percent =
+            static_cast<uint32_t>(std::clamp(prx_zstd_min_saving_percent, 0, 100));
     // G16-d: dict block size experiment knob; <= 0 keeps the format default.
-    if (config::snii_target_dict_block_bytes > 0) {
-        input->target_dict_block_bytes =
-                static_cast<uint32_t>(config::snii_target_dict_block_bytes);
+    const int32_t target_dict_block_bytes = config::snii_target_dict_block_bytes.load();
+    if (target_dict_block_bytes > 0) {
+        input->target_dict_block_bytes = static_cast<uint32_t>(target_dict_block_bytes);
     }
     input->dict_gram_summary = config::snii_dict_gram_summary;
     input->stop_gram_df_threshold = snii_effective_stop_gram_df_threshold(*input);

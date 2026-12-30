@@ -95,8 +95,17 @@ public:
         return _val == expected;
     }
 
+    // Invokes `fn` with a temporary view while holding leaf `_mutex`. `fn` must remain short,
+    // must not re-enter this instance or acquire config locks, and must not retain or return
+    // views/pointers into the passed `std::string_view`.
     template <typename Fn>
     auto visit(Fn&& fn) const {
+        using ReturnType = std::invoke_result_t<Fn, std::string_view>;
+        static_assert(!std::is_same_v<std::decay_t<ReturnType>, std::string_view> &&
+                              !std::is_pointer_v<std::decay_t<ReturnType>> &&
+                              !std::is_reference_v<ReturnType>,
+                      "MutableStringConfig::visit callback must not return a view, pointer, or "
+                      "reference that could alias internal storage after releasing _mutex");
         std::lock_guard<std::mutex> lock(_mutex);
         return std::forward<Fn>(fn)(std::string_view(_val));
     }

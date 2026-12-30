@@ -26,6 +26,7 @@
 #include <new>
 #include <random>
 #include <thread>
+#include <utility>
 
 // Allocator is used by too many files. For compilation speed, put dependencies in `.cpp` as much as possible.
 #include "common/compiler_util.h"
@@ -78,8 +79,9 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 thread_mem_ctx->last_consumer_tracker_label(),
                 doris::GlobalMemoryArbitrator::process_mem_log_str());
 
-        if (doris::config::stacktrace_in_alloc_large_memory_bytes > 0 &&
-            size > doris::config::stacktrace_in_alloc_large_memory_bytes) {
+        const auto stacktrace_threshold =
+                doris::config::stacktrace_in_alloc_large_memory_bytes.load();
+        if (stacktrace_threshold > 0 && std::cmp_greater(size, stacktrace_threshold)) {
             *err_msg += "\nAlloc Stacktrace:\n" + doris::get_stack_trace();
         }
         return true;
@@ -100,10 +102,11 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         return;
     }
 
-    if (UNLIKELY(doris::config::mem_alloc_fault_probability > 0.0)) {
+    const double fault_prob = doris::config::mem_alloc_fault_probability.load();
+    if (UNLIKELY(fault_prob > 0.0 && fault_prob <= 1.0)) {
         std::random_device rd;
         std::mt19937 gen(rd());
-        std::bernoulli_distribution fault(doris::config::mem_alloc_fault_probability);
+        std::bernoulli_distribution fault(fault_prob);
         if (fault(gen)) {
             const std::string injection_err_msg = fmt::format(
                     "[MemAllocInjectFault] Task {} alloc memory failed due to fault "
@@ -407,9 +410,9 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
     // memory for all options.
     consume_memory(new_size);
 
-    if (!use_mmap ||
-        (old_size < doris::config::mmap_threshold && new_size < doris::config::mmap_threshold &&
-         alignment <= MALLOC_MIN_ALIGNMENT)) {
+    const auto mmap_threshold = static_cast<size_t>(doris::config::mmap_threshold.load());
+    if (!use_mmap || (old_size < mmap_threshold && new_size < mmap_threshold &&
+                      alignment <= MALLOC_MIN_ALIGNMENT)) {
         remove_address_sanitizers(buf, old_size);
         /// Resize malloc'd memory region with no special alignment requirement.
         void* new_buf = MemoryAllocator::realloc(buf, new_size);
@@ -428,8 +431,7 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 memset(reinterpret_cast<char*>(buf) + old_size, 0, new_size - old_size);
             }
         }
-    } else if (old_size >= doris::config::mmap_threshold &&
-               new_size >= doris::config::mmap_threshold) {
+    } else if (old_size >= mmap_threshold && new_size >= mmap_threshold) {
         /// Resize mmap'd memory region.
         // On apple and freebsd self-implemented mremap used (common/mremap.h)
         buf = clickhouse_mremap(buf, old_size, new_size, MREMAP_MAYMOVE, PROT_READ | PROT_WRITE,

@@ -478,13 +478,14 @@ Status ObjStorageFileWriter::_complete() {
     }
 
     // check number of parts
-    int64_t expected_num_parts1 = (_bytes_appended / config::s3_write_buffer_size) +
-                                  !!(_bytes_appended % config::s3_write_buffer_size);
+    const int64_t write_buffer_size = config::s3_write_buffer_size.load();
+    int64_t expected_num_parts1 =
+            (_bytes_appended / write_buffer_size) + !!(_bytes_appended % write_buffer_size);
     int64_t expected_num_parts2 =
-            (_bytes_appended % config::s3_write_buffer_size) ? _cur_part_num : _cur_part_num - 1;
+            (_bytes_appended % write_buffer_size) ? _cur_part_num : _cur_part_num - 1;
     DCHECK_EQ(expected_num_parts1, expected_num_parts2)
             << " bytes_appended=" << _bytes_appended << " cur_part_num=" << _cur_part_num
-            << " s3_write_buffer_size=" << config::s3_write_buffer_size;
+            << " s3_write_buffer_size=" << write_buffer_size;
     if (_failed || _completed_parts.size() != static_cast<size_t>(expected_num_parts1) ||
         expected_num_parts1 != expected_num_parts2) {
         auto st = Status::InternalError(

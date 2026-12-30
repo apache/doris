@@ -1559,6 +1559,8 @@ DEFINE_mInt64(s3_write_buffer_size, "5242880");
 // Startup checks this alignment too. Reject runtime updates such as 5.5 MiB with 1 MiB
 // cache blocks, which would let upload writers create non-grid cache blocks.
 namespace {
+// During 3-phase config::init(), coupled file-cache fields are still staged when Phase 2 runs
+// validators, so validate_staged_updates() binds their staged values on the calling thread.
 thread_local const std::optional<bool>* g_staged_enable_file_cache = nullptr;
 thread_local const std::optional<int64_t>* g_staged_file_cache_each_block_size = nullptr;
 } // namespace
@@ -2827,19 +2829,33 @@ Status update_typed_field(const Register::Field& field, const std::string& value
                                                                      field.name, new_value);
         }
     }
-    // Stage fallible copies and formatted report value before replacing be_custom.conf so that
-    // live publication after persistence uses non-allocating moves/swaps.
+    // Stage fallible copies, map node, and callback lookup before replacing be_custom.conf so
+    // that live publication after persistence uses non-allocating moves/swaps.
+    std::string field_name(field.name);
     T old_value = read_field_value<T>(field);
     T staged_value = new_value;
     std::string formatted_value;
     std::map<std::string, std::string>::iterator conf_map_it;
+    std::map<std::string, std::string>::node_type conf_map_node;
     bool has_conf_map_entry = false;
     if (full_conf_map != nullptr) {
         std::ostringstream oss;
         oss << new_value;
         formatted_value = oss.str();
-        conf_map_it = full_conf_map->find(field.name);
+        conf_map_it = full_conf_map->find(field_name);
         has_conf_map_entry = (conf_map_it != full_conf_map->end());
+        if (!has_conf_map_entry) {
+            std::map<std::string, std::string> staged_conf_entry;
+            staged_conf_entry.emplace(field_name, std::move(formatted_value));
+            conf_map_node = staged_conf_entry.extract(staged_conf_entry.begin());
+        }
+    }
+    const RegisterConfUpdateCallback::CallbackFunc* update_callback = nullptr;
+    if (RegisterConfUpdateCallback::_s_field_update_callback != nullptr) {
+        auto callback_it = RegisterConfUpdateCallback::_s_field_update_callback->find(field_name);
+        if (callback_it != RegisterConfUpdateCallback::_s_field_update_callback->end()) {
+            update_callback = &callback_it->second;
+        }
     }
     const bool* sync_override = nullptr;
     if constexpr (std::is_same_v<T, bool>) {
@@ -2848,8 +2864,7 @@ Status update_typed_field(const Register::Field& field, const std::string& value
         }
     }
     if (need_persist) {
-        Status persist_status =
-                persist_config_with_sync_policy(std::string(field.name), value, sync_override);
+        Status persist_status = persist_config_with_sync_policy(field_name, value, sync_override);
         if (!persist_status.ok()) {
             return persist_status;
         }
@@ -2859,16 +2874,13 @@ Status update_typed_field(const Register::Field& field, const std::string& value
         if (has_conf_map_entry) {
             conf_map_it->second.swap(formatted_value);
         } else {
-            (*full_conf_map)[field.name] = std::move(formatted_value);
+            full_conf_map->insert(std::move(conf_map_node));
         }
     }
-    if (RegisterConfUpdateCallback::_s_field_update_callback != nullptr) {
-        auto callback_it = RegisterConfUpdateCallback::_s_field_update_callback->find(field.name);
-        if (callback_it != RegisterConfUpdateCallback::_s_field_update_callback->end()) {
-            callback_it->second(&old_value, &new_value);
-        }
+    if (update_callback != nullptr) {
+        (*update_callback)(&old_value, &new_value);
     }
-    update_config(std::string(field.name), value);
+    update_config(field_name, value);
     return Status::OK();
 }
 

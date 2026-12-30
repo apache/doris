@@ -645,10 +645,9 @@ Status get_least_common_schema(const std::vector<TabletSchemaSPtr>& schemas,
     }
 
     inherit_column_attributes(output_schema);
-    if (check_schema_size &&
-        output_schema->columns().size() > config::variant_max_merged_tablet_schema_size) {
-        return Status::DataQualityError("Reached max column size limit {}",
-                                        config::variant_max_merged_tablet_schema_size.load());
+    const auto max_merged_schema_size = config::variant_max_merged_tablet_schema_size.load();
+    if (check_schema_size && output_schema->columns().size() > max_merged_schema_size) {
+        return Status::DataQualityError("Reached max column size limit {}", max_merged_schema_size);
     }
 
     return Status::OK();

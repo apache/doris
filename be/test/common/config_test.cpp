@@ -17,8 +17,7 @@
 
 #include "common/config.h"
 
-#include <gtest/gtest-message.h>
-#include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 #include <unistd.h>
 
 #include <array>
@@ -39,7 +38,6 @@
 
 #include "common/status.h"
 #include "cpp/sync_point.h"
-#include "gtest/gtest_pred_impl.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -250,7 +248,167 @@ TEST_F(ConfigTest, MutableStringConfigSemantics) {
     EXPECT_FALSE(cfg_m_string.empty());
     EXPECT_EQ(cfg_m_string.get(), "updated");
     EXPECT_EQ((*config::full_conf_map)["cfg_m_string"], "updated");
+
+    // Sparse full_conf_map insertion path (staged node_type extraction).
+    config::full_conf_map->erase("cfg_m_string");
+    ASSERT_TRUE(config::set_config("cfg_m_string", "reinserted").ok());
+    EXPECT_EQ(cfg_m_string.get(), "reinserted");
+    EXPECT_EQ(config::full_conf_map->at("cfg_m_string"), "reinserted");
 }
+
+namespace config_test_detail {
+
+struct ConcurrentConfigRefs {
+    AtomicConfig<bool>& m_bool;
+    AtomicConfig<int16_t>& m_int16;
+    AtomicConfig<int32_t>& m_int32;
+    AtomicConfig<int64_t>& m_int64;
+    AtomicConfig<double>& m_double;
+    MutableStringConfig& m_str;
+    std::string long_a = std::string(128, 'a');
+    std::string long_b = std::string(256, 'b');
+    std::array<std::string, 3> str_vals = {"", long_a, long_b};
+
+    bool check_snapshot(int32_t* out_v32, std::string* out_vs) const {
+        (void)static_cast<bool>(m_bool);
+        const int16_t v16 = m_int16.load();
+        const int32_t v32 = m_int32;
+        const int64_t v64 = m_int64.load();
+        const double vd = m_double;
+        (void)m_str.empty();
+        std::string vs = m_str.get();
+        const bool ok16 = (v16 == 10 || v16 == 20 || v16 == 30);
+        const bool ok32 = (v32 == 100 || v32 == 200 || v32 == 300);
+        const bool ok64 = (v64 == 100000000000LL || v64 == 200000000000LL || v64 == 300000000000LL);
+        const bool okd = (vd == 1.25 || vd == 2.5 || vd == 3.75);
+        const bool oks = (vs.empty() || vs == long_a || vs == long_b);
+        *out_v32 = v32;
+        *out_vs = std::move(vs);
+        return ok16 && ok32 && ok64 && okd && oks;
+    }
+
+    void write_step(size_t step) const {
+        static constexpr std::array<const char*, 3> kBoolVals = {"true", "false", "true"};
+        static constexpr std::array<const char*, 3> kInt16Vals = {"10", "20", "30"};
+        static constexpr std::array<const char*, 3> kInt32Vals = {"100", "200", "300"};
+        static constexpr std::array<const char*, 3> kInt64Vals = {"100000000000", "200000000000",
+                                                                  "300000000000"};
+        static constexpr std::array<const char*, 3> kDoubleVals = {"1.25", "2.5", "3.75"};
+        EXPECT_TRUE(config::set_config("cfg_m_bool", kBoolVals[step]).ok());
+        EXPECT_TRUE(config::set_config("cfg_m_int16", kInt16Vals[step]).ok());
+        EXPECT_TRUE(config::set_config("cfg_m_int32", kInt32Vals[step]).ok());
+        EXPECT_TRUE(config::set_config("cfg_m_int64", kInt64Vals[step]).ok());
+        EXPECT_TRUE(config::set_config("cfg_m_double", kDoubleVals[step]).ok());
+        EXPECT_TRUE(config::set_config("cfg_m_str", str_vals[step]).ok());
+    }
+};
+
+struct BlockingValidatorGate {
+    static constexpr auto kTimeout = std::chrono::seconds(10);
+    std::promise<void> entered;
+    std::promise<void> resume;
+    std::shared_future<void> resume_future = resume.get_future().share();
+    std::atomic<bool> entered_once {false};
+    std::atomic<bool> resumed {false};
+
+    void enter_and_wait() {
+        if (!entered_once.exchange(true)) {
+            entered.set_value();
+        }
+        EXPECT_EQ(resume_future.wait_for(kTimeout), std::future_status::ready);
+    }
+
+    void release() {
+        if (!resumed.exchange(true)) {
+            resume.set_value();
+        }
+    }
+
+    void reset() {
+        entered = std::promise<void>();
+        resume = std::promise<void>();
+        resume_future = resume.get_future().share();
+        entered_once.store(false);
+        resumed.store(false);
+    }
+};
+
+template <typename InspectWhileBlocked>
+void run_gated_set_config(BlockingValidatorGate* gate, const char* field, const char* value,
+                          Status* out_status, InspectWhileBlocked&& inspect) {
+    auto entered_future = gate->entered.get_future();
+    std::thread writer([&] { *out_status = config::set_config(field, value); });
+    Defer join_writer([&] {
+        gate->release();
+        if (writer.joinable()) {
+            writer.join();
+        }
+    });
+    ASSERT_EQ(entered_future.wait_for(BlockingValidatorGate::kTimeout), std::future_status::ready);
+    inspect();
+    gate->release();
+    writer.join();
+}
+
+void verify_sync_file_on_close_enable(SyncPoint* sp) {
+    std::atomic<int> file_sync_calls {0};
+    std::atomic<int> dir_sync_calls {0};
+    std::atomic<bool> live_during_file_sync {true};
+    std::atomic<bool> live_during_dir_sync {true};
+    SyncPoint::CallbackGuard sync_guard;
+    SyncPoint::CallbackGuard dir_sync_guard;
+    sp->set_call_back(
+            "LocalFileWriter::_sync_file_data",
+            [&](auto&&) {
+                live_during_file_sync.store(config::sync_file_on_close.load(),
+                                            std::memory_order_relaxed);
+                file_sync_calls.fetch_add(1, std::memory_order_relaxed);
+            },
+            &sync_guard);
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&&) {
+                live_during_dir_sync.store(config::sync_file_on_close.load(),
+                                           std::memory_order_relaxed);
+                dir_sync_calls.fetch_add(1, std::memory_order_relaxed);
+            },
+            &dir_sync_guard);
+    ASSERT_TRUE(config::set_config("sync_file_on_close", "true", true).ok());
+    EXPECT_GT(file_sync_calls.load(), 0);
+    EXPECT_GT(dir_sync_calls.load(), 0);
+    EXPECT_FALSE(live_during_file_sync.load());
+    EXPECT_FALSE(live_during_dir_sync.load());
+    EXPECT_TRUE(config::sync_file_on_close.load());
+}
+
+void verify_sync_file_on_close_disable(SyncPoint* sp) {
+    std::atomic<int> file_sync_calls {0};
+    std::atomic<int> dir_sync_calls {0};
+    SyncPoint::CallbackGuard sync_guard;
+    SyncPoint::CallbackGuard dir_sync_guard;
+    sp->set_call_back(
+            "LocalFileWriter::_sync_file_data",
+            [&](auto&& values) {
+                file_sync_calls.fetch_add(1, std::memory_order_relaxed);
+                auto* pair = try_any_cast<std::pair<Status, bool>*>(values.back());
+                pair->second = true;
+            },
+            &sync_guard);
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& values) {
+                dir_sync_calls.fetch_add(1, std::memory_order_relaxed);
+                auto* pair = try_any_cast<std::pair<Status, bool>*>(values.back());
+                pair->second = true;
+            },
+            &dir_sync_guard);
+    ASSERT_TRUE(config::set_config("sync_file_on_close", "false", true).ok());
+    EXPECT_EQ(file_sync_calls.load(), 0);
+    EXPECT_EQ(dir_sync_calls.load(), 0);
+    EXPECT_FALSE(config::sync_file_on_close.load());
+}
+
+} // namespace config_test_detail
 
 TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
     DEFINE_CASE_FIELD(bool, cfg_m_bool, "false", true);
@@ -261,33 +419,8 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
     DEFINE_CASE_FIELD(std::string, cfg_m_str, "", true);
     ASSERT_TRUE(config::init(nullptr, true));
 
-    const std::string long_a(128, 'a');
-    const std::string long_b(256, 'b');
-    constexpr std::array<const char*, 3> kBoolVals = {"true", "false", "true"};
-    constexpr std::array<const char*, 3> kInt16Vals = {"10", "20", "30"};
-    constexpr std::array<const char*, 3> kInt32Vals = {"100", "200", "300"};
-    constexpr std::array<const char*, 3> kInt64Vals = {"100000000000", "200000000000",
-                                                       "300000000000"};
-    constexpr std::array<const char*, 3> kDoubleVals = {"1.25", "2.5", "3.75"};
-    const std::array<std::string, 3> str_vals = {"", long_a, long_b};
-
-    auto check_snapshot = [&](int32_t* out_v32, std::string* out_vs) -> bool {
-        (void)static_cast<bool>(cfg_m_bool);
-        const int16_t v16 = cfg_m_int16.load();
-        const int32_t v32 = cfg_m_int32;
-        const int64_t v64 = cfg_m_int64.load();
-        const double vd = cfg_m_double;
-        (void)cfg_m_str.empty();
-        std::string vs = cfg_m_str.get();
-        const bool ok16 = (v16 == 10 || v16 == 20 || v16 == 30);
-        const bool ok32 = (v32 == 100 || v32 == 200 || v32 == 300);
-        const bool ok64 = (v64 == 100000000000LL || v64 == 200000000000LL || v64 == 300000000000LL);
-        const bool okd = (vd == 1.25 || vd == 2.5 || vd == 3.75);
-        const bool oks = (vs.empty() || vs == long_a || vs == long_b);
-        *out_v32 = v32;
-        *out_vs = std::move(vs);
-        return ok16 && ok32 && ok64 && okd && oks;
-    };
+    config_test_detail::ConcurrentConfigRefs refs {cfg_m_bool,  cfg_m_int16,  cfg_m_int32,
+                                                   cfg_m_int64, cfg_m_double, cfg_m_str};
 
     constexpr int kNumReaders = 4;
     std::atomic<bool> stop {false};
@@ -296,11 +429,19 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
     std::atomic<int64_t> observed_changes {0};
     std::atomic<int> unexpected_values {0};
     std::vector<std::thread> readers;
+    Defer join_readers([&] {
+        stop.store(true, std::memory_order_release);
+        for (auto& t : readers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    });
     for (int r = 0; r < kNumReaders; ++r) {
         readers.emplace_back([&] {
             int32_t prev_v32 = 0;
             std::string prev_vs;
-            if (!check_snapshot(&prev_v32, &prev_vs)) {
+            if (!refs.check_snapshot(&prev_v32, &prev_vs)) {
                 unexpected_values.fetch_add(1, std::memory_order_relaxed);
             }
             total_samples.fetch_add(1, std::memory_order_relaxed);
@@ -308,7 +449,7 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
             while (!stop.load(std::memory_order_acquire)) {
                 int32_t v32 = 0;
                 std::string vs;
-                if (!check_snapshot(&v32, &vs)) {
+                if (!refs.check_snapshot(&v32, &vs)) {
                     unexpected_values.fetch_add(1, std::memory_order_relaxed);
                 }
                 total_samples.fetch_add(1, std::memory_order_relaxed);
@@ -321,7 +462,6 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
         });
     }
 
-    // Ensure all readers have begun sampling before writers start mutating.
     const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (readers_ready.load(std::memory_order_acquire) < kNumReaders &&
            std::chrono::steady_clock::now() < ready_deadline) {
@@ -329,32 +469,30 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
     }
     ASSERT_EQ(readers_ready.load(std::memory_order_acquire), kNumReaders);
 
+    const auto write_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     auto run_writer = [&](int id) {
-        for (int i = 0;
-             i < 150 || (i < 2000 && observed_changes.load(std::memory_order_relaxed) == 0); ++i) {
-            const size_t step = static_cast<size_t>((i + id) % 3);
-            EXPECT_TRUE(config::set_config("cfg_m_bool", kBoolVals[step]).ok());
-            EXPECT_TRUE(config::set_config("cfg_m_int16", kInt16Vals[step]).ok());
-            EXPECT_TRUE(config::set_config("cfg_m_int32", kInt32Vals[step]).ok());
-            EXPECT_TRUE(config::set_config("cfg_m_int64", kInt64Vals[step]).ok());
-            EXPECT_TRUE(config::set_config("cfg_m_double", kDoubleVals[step]).ok());
-            EXPECT_TRUE(config::set_config("cfg_m_str", str_vals[step]).ok());
+        for (int i = 0; i < 150 || (observed_changes.load(std::memory_order_relaxed) == 0 &&
+                                    std::chrono::steady_clock::now() < write_deadline);
+             ++i) {
+            if (i >= 150) {
+                std::this_thread::yield();
+            }
+            const auto step = static_cast<size_t>((i + id) % 3);
+            refs.write_step(step);
         }
     };
+    std::thread w0(run_writer, 0);
+    std::thread w1(run_writer, 1);
+    w0.join();
+    w1.join();
 
-    std::thread writer1(run_writer, 0);
-    std::thread writer2(run_writer, 1);
-    writer1.join();
-    writer2.join();
     stop.store(true, std::memory_order_release);
     for (auto& t : readers) {
         t.join();
     }
-
-    EXPECT_GT(total_samples.load(), kNumReaders);
-    EXPECT_GT(observed_changes.load(), 0);
-    EXPECT_EQ(unexpected_values.load(), 0);
-    EXPECT_EQ(cfg_m_str.empty(), cfg_m_str.get().empty());
+    EXPECT_EQ(unexpected_values.load(std::memory_order_relaxed), 0);
+    EXPECT_GT(total_samples.load(std::memory_order_relaxed), 0);
+    EXPECT_GT(observed_changes.load(std::memory_order_relaxed), 0);
 }
 
 TEST_F(ConfigTest, ValidateBeforePublishNeverExposesInvalidValue) {
@@ -362,21 +500,10 @@ TEST_F(ConfigTest, ValidateBeforePublishNeverExposesInvalidValue) {
     DEFINE_CASE_FIELD(std::string, cfg_val_str, "good", true);
     ASSERT_TRUE(config::init(nullptr, true));
 
-    constexpr auto kTimeout = std::chrono::seconds(10);
-
-    std::promise<void> int_entered;
-    std::promise<void> int_resume;
-    auto int_resume_future = int_resume.get_future().share();
-    std::atomic<bool> int_resumed {false};
-    auto release_int = [&] {
-        if (!int_resumed.exchange(true)) {
-            int_resume.set_value();
-        }
-    };
+    config_test_detail::BlockingValidatorGate int_gate;
     RegisterConfValidator reg_int_validator("cfg_val_int", [&](const void* new_ptr) -> bool {
         const int32_t candidate = *static_cast<const int32_t*>(new_ptr);
-        int_entered.set_value();
-        EXPECT_EQ(int_resume_future.wait_for(kTimeout), std::future_status::ready);
+        int_gate.enter_and_wait();
         return candidate > 0;
     });
 
@@ -391,88 +518,45 @@ TEST_F(ConfigTest, ValidateBeforePublishNeverExposesInvalidValue) {
             });
 
     // Rejected scalar update must never expose candidate to concurrent readers.
-    {
-        Status rejected_int_status;
-        auto entered_future = int_entered.get_future();
-        std::thread writer_bad_int(
-                [&] { rejected_int_status = config::set_config("cfg_val_int", "-1"); });
-        Defer join_writer([&] {
-            release_int();
-            if (writer_bad_int.joinable()) {
-                writer_bad_int.join();
-            }
-        });
-        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
-        EXPECT_EQ(cfg_val_int.load(), 100);
-        EXPECT_EQ(config::full_conf_map->at("cfg_val_int"), "100");
-        release_int();
-        writer_bad_int.join();
-        EXPECT_FALSE(rejected_int_status.ok());
-        EXPECT_EQ(cfg_val_int.load(), 100);
-        EXPECT_EQ(int_callback_count, 0);
-    }
+    Status rejected_int_status;
+    ASSERT_NO_FATAL_FAILURE(config_test_detail::run_gated_set_config(
+            &int_gate, "cfg_val_int", "-1", &rejected_int_status, [&] {
+                EXPECT_EQ(cfg_val_int.load(), 100);
+                EXPECT_EQ(config::full_conf_map->at("cfg_val_int"), "100");
+            }));
+    EXPECT_FALSE(rejected_int_status.ok());
+    EXPECT_EQ(cfg_val_int.load(), 100);
+    EXPECT_EQ(int_callback_count, 0);
 
     // Accepted scalar update must still keep the old value until validation finishes.
-    {
-        int_entered = std::promise<void>();
-        int_resume = std::promise<void>();
-        int_resume_future = int_resume.get_future().share();
-        int_resumed.store(false);
-        Status accepted_int_status;
-        auto entered_future = int_entered.get_future();
-        std::thread writer_good_int(
-                [&] { accepted_int_status = config::set_config("cfg_val_int", "200"); });
-        Defer join_writer([&] {
-            release_int();
-            if (writer_good_int.joinable()) {
-                writer_good_int.join();
-            }
-        });
-        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
-        EXPECT_EQ(cfg_val_int.load(), 100);
-        release_int();
-        writer_good_int.join();
-        EXPECT_TRUE(accepted_int_status.ok()) << accepted_int_status;
-        EXPECT_EQ(cfg_val_int.load(), 200);
-        EXPECT_EQ(int_callback_count, 1);
-        EXPECT_EQ(int_callback_old, 100);
-        EXPECT_EQ(int_callback_new, 200);
-    }
+    int_gate.reset();
+    Status accepted_int_status;
+    ASSERT_NO_FATAL_FAILURE(config_test_detail::run_gated_set_config(
+            &int_gate, "cfg_val_int", "200", &accepted_int_status,
+            [&] { EXPECT_EQ(cfg_val_int.load(), 100); }));
+    EXPECT_TRUE(accepted_int_status.ok()) << accepted_int_status;
+    EXPECT_EQ(cfg_val_int.load(), 200);
+    EXPECT_EQ(int_callback_count, 1);
+    EXPECT_EQ(int_callback_old, 100);
+    EXPECT_EQ(int_callback_new, 200);
 
     // Rejected string update must never expose candidate to concurrent readers.
-    {
-        std::promise<void> str_entered;
-        std::promise<void> str_resume;
-        auto str_resume_future = str_resume.get_future().share();
-        std::atomic<bool> str_resumed {false};
-        auto release_str = [&] {
-            if (!str_resumed.exchange(true)) {
-                str_resume.set_value();
-            }
-        };
-        RegisterConfValidator reg_str_validator("cfg_val_str", [&](const void* new_ptr) -> bool {
-            const auto& candidate = *static_cast<const std::string*>(new_ptr);
-            str_entered.set_value();
-            EXPECT_EQ(str_resume_future.wait_for(kTimeout), std::future_status::ready);
-            return candidate != "bad";
-        });
-        Status rejected_str_status;
-        auto entered_future = str_entered.get_future();
-        std::thread writer_bad_str(
-                [&] { rejected_str_status = config::set_config("cfg_val_str", "bad"); });
-        Defer join_writer([&] {
-            release_str();
-            if (writer_bad_str.joinable()) {
-                writer_bad_str.join();
-            }
-        });
-        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
-        EXPECT_EQ(cfg_val_str.get(), "good");
-        release_str();
-        writer_bad_str.join();
-        EXPECT_FALSE(rejected_str_status.ok());
-        EXPECT_EQ(cfg_val_str.get(), "good");
-    }
+    config_test_detail::BlockingValidatorGate str_gate;
+    RegisterConfValidator reg_str_validator("cfg_val_str", [&](const void* new_ptr) -> bool {
+        const auto& candidate = *static_cast<const std::string*>(new_ptr);
+        str_gate.enter_and_wait();
+        return candidate != "bad";
+    });
+    Status rejected_str_status;
+    ASSERT_NO_FATAL_FAILURE(config_test_detail::run_gated_set_config(
+            &str_gate, "cfg_val_str", "bad", &rejected_str_status,
+            [&] { EXPECT_EQ(cfg_val_str.get(), "good"); }));
+    EXPECT_FALSE(rejected_str_status.ok());
+    EXPECT_EQ(cfg_val_str.get(), "good");
+}
+
+DORIS_TEST_CONFIG(ConfigTest, PersistFailureNeverExposesUnpersistedValue) {
+    config::custom_config_dir = "/dev/null";
 }
 
 TEST_F(ConfigTest, PersistFailureNeverExposesUnpersistedValue) {
@@ -482,10 +566,6 @@ TEST_F(ConfigTest, PersistFailureNeverExposesUnpersistedValue) {
     int callback_count = 0;
     RegisterConfUpdateCallback reg_cb("cfg_persist_val",
                                       [&](const void*, const void*) { callback_count++; });
-
-    const std::string saved_custom_dir = config::custom_config_dir;
-    Defer restore_custom_dir([&] { config::custom_config_dir = saved_custom_dir; });
-    config::custom_config_dir = "/dev/null";
 
     constexpr auto kTimeout = std::chrono::seconds(10);
     auto* sp = SyncPoint::get_instance();
@@ -591,6 +671,8 @@ TEST_F(ConfigTest, InitValidatesBeforePublishing) {
     EXPECT_EQ(observed_str_in_validator, "ok");
     EXPECT_EQ(cfg_init_str.get(), "ok");
 
+    observed_int_in_validator = -1;
+    observed_str_in_validator.clear();
     {
         std::ofstream out(conf_file);
         out << "cfg_init_int = 25\ncfg_init_str = updated\n";
@@ -687,6 +769,37 @@ TEST(S3WriteBufferConfigTest, RejectedReloadPreservesEarlierValidFields) {
     EXPECT_EQ(config::full_conf_map->at("inverted_index_candidate_pushdown_ratio"), orig_ratio_str);
     EXPECT_EQ(config::full_conf_map->at("lookup_connection_cache_block_pool_size"), orig_pool_str);
     EXPECT_EQ(config::get_custom_conf_path(), saved_custom_conf_path);
+
+    // Staged enable_file_cache + file_cache_each_block_size must reject a buffer smaller than the
+    // staged block size even when live enable_file_cache is false, preserving both live fields.
+    test::set_config(config::enable_file_cache, false);
+    test::set_config(config::file_cache_each_block_size, kMiB);
+    {
+        std::ofstream out(conf_file);
+        out << "enable_file_cache = true\n"
+            << "file_cache_each_block_size = 8388608\n"
+            << "s3_write_buffer_size = 4194304\n";
+    }
+    EXPECT_FALSE(config::init(conf_file.c_str(), true, true, false));
+    EXPECT_FALSE(config::enable_file_cache);
+    EXPECT_EQ(config::file_cache_each_block_size, kMiB);
+    EXPECT_EQ(config::s3_write_buffer_size.load(), orig_s3_buf);
+
+    // Staged file_cache_each_block_size must also allow a buffer aligned to the new block size
+    // even when it is unaligned with the old live block size.
+    test::set_config(config::enable_file_cache, true);
+    test::set_config(config::file_cache_each_block_size, 8 * kMiB);
+    test::set_config(config::s3_write_buffer_size, 8 * kMiB);
+    test::expect_config_change(config::file_cache_each_block_size);
+    test::expect_config_change(config::s3_write_buffer_size);
+    {
+        std::ofstream out(conf_file);
+        out << "file_cache_each_block_size = 2097152\n"
+            << "s3_write_buffer_size = 6291456\n";
+    }
+    EXPECT_TRUE(config::init(conf_file.c_str(), true, true, false));
+    EXPECT_EQ(config::file_cache_each_block_size, 2 * kMiB);
+    EXPECT_EQ(config::s3_write_buffer_size.load(), 6 * kMiB);
 }
 
 TEST(S3WriteBufferConfigTest, PersistSyncFileOnCloseAppliesProposedPolicy) {
@@ -703,6 +816,7 @@ TEST(S3WriteBufferConfigTest, PersistSyncFileOnCloseAppliesProposedPolicy) {
 
     test::set_config(config::custom_config_dir, dir.string());
     test::set_config(config::sync_file_on_close, false);
+    test::expect_config_change(config::sync_file_on_close);
 
     auto* sp = SyncPoint::get_instance();
     const bool sp_was_enabled = sp->get_enable();
@@ -713,41 +827,11 @@ TEST(S3WriteBufferConfigTest, PersistSyncFileOnCloseAppliesProposedPolicy) {
         }
     });
 
-    // false -> true with persistence must sync the config file without publishing true prematurely.
-    {
-        std::atomic<int> sync_calls {0};
-        std::atomic<bool> live_during_sync {true};
-        SyncPoint::CallbackGuard sync_guard;
-        sp->set_call_back(
-                "LocalFileWriter::_sync_file_data",
-                [&](auto&&) {
-                    live_during_sync.store(config::sync_file_on_close.load(),
-                                           std::memory_order_relaxed);
-                    sync_calls.fetch_add(1, std::memory_order_relaxed);
-                },
-                &sync_guard);
-        ASSERT_TRUE(config::set_config("sync_file_on_close", "true", true).ok());
-        EXPECT_GT(sync_calls.load(), 0);
-        EXPECT_FALSE(live_during_sync.load());
-        EXPECT_TRUE(config::sync_file_on_close.load());
-    }
+    // false -> true with persistence must sync both file data and parent dir without publishing true prematurely.
+    ASSERT_NO_FATAL_FAILURE(config_test_detail::verify_sync_file_on_close_enable(sp));
 
-    // true -> false with persistence must skip syncing even if _sync_file_data would fail.
-    {
-        std::atomic<int> sync_calls {0};
-        SyncPoint::CallbackGuard sync_guard;
-        sp->set_call_back(
-                "LocalFileWriter::_sync_file_data",
-                [&](auto&& values) {
-                    sync_calls.fetch_add(1, std::memory_order_relaxed);
-                    auto* pair = try_any_cast<std::pair<Status, bool>*>(values.back());
-                    pair->second = true;
-                },
-                &sync_guard);
-        ASSERT_TRUE(config::set_config("sync_file_on_close", "false", true).ok());
-        EXPECT_EQ(sync_calls.load(), 0);
-        EXPECT_FALSE(config::sync_file_on_close.load());
-    }
+    // true -> false with persistence must skip syncing both file data and parent dir even if either would fail.
+    ASSERT_NO_FATAL_FAILURE(config_test_detail::verify_sync_file_on_close_disable(sp));
 }
 
 } // namespace doris

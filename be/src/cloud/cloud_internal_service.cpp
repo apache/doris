@@ -473,12 +473,13 @@ bool try_reject_if_queue_timed_out(std::chrono::steady_clock::time_point enqueue
     auto wait_us = elapsed_us(enqueue_ts);
     g_file_cache_get_by_peer_queue_wait_latency << wait_us;
     auto wait_ms = wait_us / 1000;
-    if (wait_ms <= config::peer_fetch_queue_timeout_ms) {
+    const int32_t queue_timeout_ms = config::peer_fetch_queue_timeout_ms.load();
+    if (wait_ms <= queue_timeout_ms) {
         return false;
     }
 
     const std::string msg = fmt::format("fetch peer data queue timeout, wait_ms={}, timeout_ms={}",
-                                        wait_ms, config::peer_fetch_queue_timeout_ms.load());
+                                        wait_ms, queue_timeout_ms);
     g_file_cache_get_by_peer_queue_timeout_num << 1;
     set_too_many_tasks_response(response, msg);
     return true;

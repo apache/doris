@@ -126,12 +126,12 @@ public:
     }
 
     GlobalAutoIncBuffers() {
-        static_cast<void>(
-                ThreadPoolBuilder("AsyncFetchAutoIncIDExecutor")
-                        .set_min_threads(cast_set<int>(config::auto_inc_fetch_thread_num.load()))
-                        .set_max_threads(cast_set<int>(config::auto_inc_fetch_thread_num.load()))
-                        .set_max_queue_size(std::numeric_limits<int>::max())
-                        .build(&_fetch_autoinc_id_executor));
+        const int thread_num = cast_set<int>(config::auto_inc_fetch_thread_num.load());
+        static_cast<void>(ThreadPoolBuilder("AsyncFetchAutoIncIDExecutor")
+                                  .set_min_threads(thread_num)
+                                  .set_max_threads(thread_num)
+                                  .set_max_queue_size(std::numeric_limits<int>::max())
+                                  .build(&_fetch_autoinc_id_executor));
     }
     ~GlobalAutoIncBuffers() = default;
 

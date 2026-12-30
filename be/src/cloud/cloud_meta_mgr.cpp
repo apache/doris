@@ -278,11 +278,10 @@ public:
 
         long deadline = now;
         // connection age only works without list endpoint.
-        if (config::meta_service_connection_age_base_seconds > 0) {
+        const int32_t age_base_seconds = config::meta_service_connection_age_base_seconds.load();
+        if (age_base_seconds > 0) {
             std::default_random_engine rng(static_cast<uint32_t>(now));
-            std::uniform_int_distribution<> uni(
-                    config::meta_service_connection_age_base_seconds,
-                    config::meta_service_connection_age_base_seconds * 2);
+            std::uniform_int_distribution<> uni(age_base_seconds, age_base_seconds * 2);
             deadline = now + duration_cast<milliseconds>(seconds(uni(rng))).count();
         }
 

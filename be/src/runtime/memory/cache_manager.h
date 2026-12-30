@@ -71,14 +71,15 @@ public:
 
     bool need_prune(int64_t* last_timestamp, const std::string& type) {
         int64_t now = UnixSeconds();
-        if (now - *last_timestamp > config::cache_prune_interval_sec) {
+        const int64_t prune_interval_sec = config::cache_prune_interval_sec.load();
+        if (now - *last_timestamp > prune_interval_sec) {
             *last_timestamp = now;
             return true;
         }
         LOG(INFO) << fmt::format(
                 "[MemoryGC] cache no prune {}, last prune less than interval {}, now {}, last "
                 "timestamp {}",
-                type, config::cache_prune_interval_sec.load(), now, *last_timestamp);
+                type, prune_interval_sec, now, *last_timestamp);
         return false;
     }
 
