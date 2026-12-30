@@ -3,6 +3,11 @@
 2024-01-15T10:00	1
 2024-02-20T11:00	2
 
+-- !evolution_day_to_year_updated --
+2024-01-15T10:00	1
+2024-02-20T11:00	2
+2024-03-10T12:00	3
+
 -- !evolution_change_column_initial --
 2024-01-15T10:00	2024-01-16T10:00	1
 2024-02-20T11:00	2024-02-21T11:00	2
@@ -10,15 +15,4 @@
 -- !evolution_year_to_identity_initial --
 2024-01-15T10:00	1
 2024-02-20T11:00	2
-
--- !daily_initial --
-2024-02-29	1
-2024-03-01	2
-
--- !daily_refresh_count --
-1
-
--- !daily_after_append --
-2024-02-29	1
-2024-03-01	5
 

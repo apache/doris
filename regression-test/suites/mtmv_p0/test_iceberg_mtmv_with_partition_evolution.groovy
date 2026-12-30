@@ -75,7 +75,7 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     }
 
     // Test partition evolution cases
-    // Test 1: Switch from day to year on same column - should fail (any partition evolution should fail)
+    // DAY and YEAR files use the same source. The intervening empty spec has no files.
     String evolutionTable1 = "evolution_day_to_year"
     String mvEvolution1 = "mv_evolution_day_to_year"
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable1}"""
@@ -100,7 +100,8 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     sql """insert into ${catalog_name}.${icebergDb}.${evolutionTable1} values ('2024-03-10 12:00:00', 3)"""
 
     sql """REFRESH MATERIALIZED VIEW ${mvEvolution1} complete"""
-    assertRefreshFailed(mvEvolution1, "is not a valid pct table anymore")
+    waitingMTMVTaskFinishedByMvName(mvEvolution1, dbName)
+    qt_evolution_day_to_year_updated "select * from ${mvEvolution1} order by value"
 
     sql """drop materialized view if exists ${mvEvolution1}"""
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable1}"""
@@ -165,29 +166,48 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     sql """drop materialized view if exists ${mvEvolution3}"""
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable3}"""
 
-    // Empty and identity specs remain in metadata, but only day(d) has live files.
-    String daily = "${catalog_name}.${icebergDb}.evolved_daily"
-    String mvDaily = "mv_evolved_daily"
-    sql "drop materialized view if exists ${mvDaily}"
-    sql "drop table if exists ${daily}"
-    sql "create table ${daily} (d DATE, v INT) engine=iceberg"
-    sql "alter table ${daily} add partition key d"
-    sql "alter table ${daily} drop partition key d"
-    sql "alter table ${daily} add partition key day(d)"
-    sql "insert into ${daily} values ('2024-02-29', 1), ('2024-03-01', 2)"
-    sql """create materialized view ${mvDaily} build deferred refresh auto on manual
-           partition by (d) distributed by random buckets 1 properties ('replication_num' = '1')
-           as select d, v from ${daily}"""
-    sql "refresh materialized view ${mvDaily} complete"
-    waitingMTMVTaskFinishedByMvName(mvDaily, dbName)
-    qt_daily_initial "select d, v from ${mvDaily} order by d"
+    // Cross a year boundary so every transform has two partitions. Only the second changes.
+    [date: ["year", "month", "day"], datetime: ["year", "month", "day", "hour"]].each { type, transforms ->
+        transforms.each { transform ->
+            String suffix = "${type}_${transform}"
+            String base = "${catalog_name}.${icebergDb}.events_${suffix}"
+            String mv = "mv_events_${suffix}"
+            String first = type == "date" ? "2023-12-31" : "2023-12-31 23:30:00"
+            String second = type == "date" ? "2024-01-01" : "2024-01-01 00:30:00"
+            sql "create table ${base} (d ${type}, v INT) engine=iceberg"
+            sql "alter table ${base} add partition key d"
+            sql "alter table ${base} drop partition key d"
+            sql "alter table ${base} add partition key ${transform}(d)"
+            sql "insert into ${base} values ('${first}', 1), ('${second}', 2)"
+            sql """create materialized view ${mv} build deferred refresh auto on manual
+                   partition by (d) distributed by random buckets 1 properties ('replication_num' = '1')
+                   as select d, v from ${base}"""
+            sql "refresh materialized view ${mv} complete"
+            waitingMTMVTaskFinishedByMvName(mv, dbName)
+            assertEquals([1, 2], sql("select v from ${mv} order by d").collect { it[0].toInteger() })
 
-    sql "insert into ${daily} values ('2024-03-01', 3)"
-    sql "refresh materialized view ${mvDaily} auto"
-    waitingMTMVTaskFinishedByMvName(mvDaily, dbName)
-    qt_daily_refresh_count """select json_length(NeedRefreshPartitions) from tasks('type'='mv')
-            where MvDatabaseName = '${dbName}' and MvName = '${mvDaily}' order by CreateTime desc limit 1"""
-    qt_daily_after_append "select d, sum(v) from ${mvDaily} group by d order by d"
+            sql "insert into ${base} values ('${second}', 3)"
+            sql "refresh materialized view ${mv} auto"
+            waitingMTMVTaskFinishedByMvName(mv, dbName)
+            def refreshed = sql """select json_length(NeedRefreshPartitions) from tasks('type'='mv')
+                    where MvDatabaseName = '${dbName}' and MvName = '${mv}' order by CreateTime desc limit 1"""
+            assertEquals(1, refreshed[0][0].toInteger())
+            assertEquals([1, 5], sql("select sum(v) from ${mv} group by d order by d").collect { it[0].toInteger() })
+            if (transform == "day") {
+                sql "insert into ${base} values (NULL, 7)"
+                sql "refresh materialized view ${mv} complete"
+                // Only DATE expands the NULL sentinel into a single non-null day during pruning.
+                if (type == "date") {
+                    assertRefreshFailed(mv, "is not a valid pct table anymore")
+                } else {
+                    waitingMTMVTaskFinishedByMvName(mv, dbName)
+                    assertEquals([[7]], sql("select v from ${mv} where d is null"))
+                }
+            }
+            sql "drop materialized view ${mv}"
+            sql "drop table ${base}"
+        }
+    }
 
     sql """ drop catalog if exists ${catalog_name} """
 }
