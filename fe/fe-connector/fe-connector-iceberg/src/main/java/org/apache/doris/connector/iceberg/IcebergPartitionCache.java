@@ -28,10 +28,7 @@ import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartit
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.google.common.hash.Hasher;
-import com.google.common.hash.Hashing;
 import org.apache.iceberg.BaseTable;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -41,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -71,8 +69,26 @@ import java.util.function.Supplier;
  */
 final class IcebergPartitionCache {
 
-    // Weak identity keys share the digest across the token, derived and raw lookups without retaining history.
-    private static final Cache<List<Snapshot>, String> HISTORY_VERSIONS = Caffeine.newBuilder().weakKeys().build();
+    // Two REST REFS responses for the same metadata file can resolve different histories if an origin
+    // expires between their lazy ALL requests. Use the response identity without fetching that history:
+    // an ALL request can replace the shared snapshot map even when validation subsequently fails.
+    // Weak keys compare by identity and do not retain the metadata. A 304 reuses the same object and id.
+    private static final Cache<TableMetadata, Long> REFS_IDS = Caffeine.newBuilder().weakKeys().build();
+    private static final AtomicLong NEXT_REFS_ID = new AtomicLong();
+
+    static void recordRefsResponse(TableMetadata metadata) {
+        REFS_IDS.get(metadata, ignored -> NEXT_REFS_ID.incrementAndGet());
+    }
+
+    static long refsId(TableMetadata metadata) {
+        return REFS_IDS.asMap().getOrDefault(metadata, 0L);
+    }
+
+    static void restoreRefsId(TableMetadata copy, long id) {
+        if (id != 0L) {
+            REFS_IDS.put(copy, id);
+        }
+    }
 
     static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId) {
         return metadataVersion(table, snapshotId, schemaId, true);
@@ -83,7 +99,7 @@ final class IcebergPartitionCache {
     }
 
     private static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId,
-            boolean includePartitionHistory) {
+            boolean partitionView) {
         // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
         if (!(table instanceof BaseTable)) {
             return Optional.empty();
@@ -94,21 +110,8 @@ final class IcebergPartitionCache {
             return Optional.empty();
         }
         String publication = metadata.uuid() + ":" + snapshotId + ":" + schemaId + ":" + location;
-        if (!includePartitionHistory || metadata.spec().isUnpartitioned()) {
-            return Optional.of(publication);
-        }
-        // REST REFS may resolve the same publication's history before or after an origin expires.
-        // Resolve it on the statement's metadata before any cache lookup. No partitions are enumerated.
-        List<Snapshot> history = metadata.snapshots();
-        return Optional.of(publication + ":" + HISTORY_VERSIONS.get(history, IcebergPartitionCache::historyVersion));
-    }
-
-    private static String historyVersion(List<Snapshot> history) {
-        Hasher hasher = Hashing.sha256().newHasher();
-        for (Snapshot snapshot : history) {
-            hasher.putLong(snapshot.snapshotId()).putLong(snapshot.timestampMillis());
-        }
-        return hasher.hash().toString();
+        long responseId = partitionView ? refsId(metadata) : 0L;
+        return Optional.of(responseId == 0L ? publication : "refs:" + responseId + ":" + publication);
     }
 
     /** Immutable composite key for a partition projection at one metadata publication. */

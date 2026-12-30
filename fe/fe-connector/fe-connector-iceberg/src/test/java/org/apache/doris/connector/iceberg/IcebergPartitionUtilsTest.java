@@ -48,6 +48,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -399,6 +400,31 @@ public class IcebergPartitionUtilsTest {
         Assertions.assertEquals(List.of("ts_year=55", "ts_year=null"),
                 IcebergPartitionUtils.listPartitionNames(table, TableIdentifier.of("db1", "t"), cache).stream()
                         .sorted().toList());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "0,-719528", "1,0001-01-01", "9999,9999-01-01", "10000,2932897", "65537,23217370"
+    })
+    public void recoveredDayOnlyRendersSupportedSqlYears(int year, String expected) {
+        Table table = tableWith(DAY_SCHEMA, PartitionSpec.builderFor(DAY_SCHEMA).year("d").build());
+        table.updateSpec().removeField("d_year").addField(Expressions.day("d")).commit();
+        LocalDate date = LocalDate.of(year, 1, 1);
+        int ordinal = Math.toIntExact(date.toEpochDay());
+        PartitionData day = new PartitionData(table.spec().partitionType());
+        day.set(0, ordinal);
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/day.parquet")
+                .withFileSizeInBytes(100).withRecordCount(1).withFormat(FileFormat.PARQUET).withPartition(day).build())
+                .commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.newFastAppend().appendFile(nullTimeFile(table.spec())).commit();
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+
+        ConnectorPartitionInfo recovered = IcebergPartitionUtils.listPartitions(table).stream()
+                .filter(part -> part.getPartitionName().equals("d_day=" + ordinal)).findFirst().orElseThrow();
+        // The TVF must still see the raw ordinal for unsupported years, including 65537 (wraps to 1).
+        Assertions.assertEquals(expected, recovered.getPartitionValues().get("d"));
+        Assertions.assertEquals(List.of(expected), recovered.getOrderedPartitionValues());
     }
 
     @Test

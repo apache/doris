@@ -478,6 +478,8 @@ public class IcebergTableCacheTest {
         // the supplier runs during publication -> red.
         AtomicInteger snapshotLoads = new AtomicInteger();
         Table table = tableWithLazySnapshots(snapshotLoads);
+        TableMetadata original = ((BaseTable) table).operations().current();
+        IcebergPartitionCache.recordRefsResponse(original);
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             IcebergTableCache cache = new IcebergTableCache(
                     owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),
@@ -497,6 +499,10 @@ public class IcebergTableCacheTest {
             // Once the list has been fetched the same metadata is weighed and retained like any other.
             try (IcebergTableCache.TableLease lease = cache.borrow(id(), () -> table)) {
                 Assertions.assertEquals(1, cache.size());
+                TableMetadata copy = ((BaseTable) lease.snapshotReadTable()).operations().current();
+                Assertions.assertNotSame(original, copy);
+                Assertions.assertNotEquals(0L, IcebergPartitionCache.refsId(original));
+                Assertions.assertEquals(IcebergPartitionCache.refsId(original), IcebergPartitionCache.refsId(copy));
             }
             Assertions.assertEquals(1, snapshotLoads.get());
         }

@@ -962,7 +962,12 @@ final class IcebergPartitionUtils {
                 String value = raw.values.get(i);
                 // Keep the physical DAY ordinal for SHOW and RANGE. A SQL DATE needs its calendar value.
                 if (raw.recoveredDayOnDate && value != null) {
-                    value = LocalDate.ofEpochDay(Long.parseLong(value)).toString();
+                    LocalDate day = LocalDate.ofEpochDay(Long.parseLong(value));
+                    // The SQL date parser accepts extended years that DATEV2 cannot represent. Keep
+                    // the original ordinal outside the supported yyyy-MM-dd range, as before recovery.
+                    if (day.getYear() >= 1 && day.getYear() <= 9999) {
+                        value = day.toString();
+                    }
                 }
                 values.put(raw.columnNames.get(i), value);
                 valueTypes.put(raw.columnNames.get(i), raw.types.get(i));

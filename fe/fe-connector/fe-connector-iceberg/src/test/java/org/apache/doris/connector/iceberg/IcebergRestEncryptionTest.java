@@ -280,6 +280,8 @@ class IcebergRestEncryptionTest {
                 BaseTable first = (BaseTable) fixture.load();
                 BaseTable second = (BaseTable) fixture.load();
                 Assertions.assertEquals(1, fixture.notModifiedResponses.get());
+                Assertions.assertEquals(refsOnly, IcebergPartitionCache.refsId(first.operations().current()) != 0L);
+                Assertions.assertEquals(refsOnly, IcebergPartitionCache.refsId(second.operations().current()) != 0L);
                 Assertions.assertNotSame(first.currentSnapshot(), second.currentSnapshot());
                 long tagged = first.refs().get("retained").snapshotId();
                 Assertions.assertNotSame(first.snapshot(tagged), second.snapshot(tagged));

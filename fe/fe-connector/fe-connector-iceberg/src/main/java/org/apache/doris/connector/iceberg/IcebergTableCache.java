@@ -298,6 +298,7 @@ final class IcebergTableCache {
         private final Runnable cleanup;
         private final String snapshotMetadataJson;
         private final String snapshotMetadataLocation;
+        private final long snapshotRefsId;
         final MetaCacheSizeEstimate sizeEstimate;
         private final boolean cacheable;
         // A newly loaded value starts with a cache reference and a temporary loader reference. The temporary
@@ -312,6 +313,7 @@ final class IcebergTableCache {
             this.cacheable = !IcebergEncryptionRead.isEncrypted(table);
             String[] metadataJson = {null};
             String[] metadataLocation = {null};
+            long[] refsId = {0L};
             this.sizeEstimate = estimateWeight && cacheable
                     ? MetaCacheSizeEstimator.estimateSafely("iceberg_table_estimator_failure",
                             () -> {
@@ -327,6 +329,7 @@ final class IcebergTableCache {
                                     String json = TableMetadataParser.toJson(metadata);
                                     metadataJson[0] = json;
                                     metadataLocation[0] = metadata.metadataFileLocation();
+                                    refsId[0] = IcebergPartitionCache.refsId(metadata);
                                     serializedMetadataBytes =
                                             IcebergCacheSizeEstimator.estimateSerializedTableMetadata(json);
                                 }
@@ -341,6 +344,7 @@ final class IcebergTableCache {
             // needs the successful JSON to reconstruct snapshots that can resolve manifests with real IO.
             this.snapshotMetadataJson = metadataJson[0];
             this.snapshotMetadataLocation = metadataLocation[0];
+            this.snapshotRefsId = refsId[0];
             this.references = new AtomicInteger(loading ? 2 : 1);
         }
 
@@ -350,9 +354,14 @@ final class IcebergTableCache {
             }
             BaseTable baseTable = (BaseTable) table;
             TableOperations operations = baseTable.operations();
-            TableMetadata metadata = snapshotMetadataJson == null
-                    ? operations.current()
-                    : TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson);
+            TableMetadata metadata;
+            if (snapshotMetadataJson == null) {
+                metadata = operations.current();
+            } else {
+                // A weighted cache reconstructs a private copy of the same, already resolved response.
+                metadata = TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson);
+                IcebergPartitionCache.restoreRefsId(metadata, snapshotRefsId);
+            }
             return new BaseTable(new IcebergSnapshotTableOperations(operations, metadata),
                     table.name(), baseTable.reporter(), baseTable.labels());
         }
