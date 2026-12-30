@@ -469,31 +469,47 @@ Status PointQueryExecutor::_init_keys(const PTabletKeyLookupRequest* request) {
     // get row cursor and encode keys
     for (int i = 0; i < request->key_tuples().size(); ++i) {
         const KeyTuple& key_tuple = request->key_tuples(i);
-        if (UNLIKELY(cast_set<size_t>(key_tuple.key_column_literals_size()) !=
-                     schema->num_key_columns())) {
+        // Older FEs fill only key_column_rep. When typed literals are present, use them
+        // for the entire tuple, including when a malformed typed tuple also carries strings.
+        const bool legacy_keys = key_tuple.key_column_literals().empty();
+        const int key_count = legacy_keys ? key_tuple.key_column_rep_size()
+                                          : key_tuple.key_column_literals_size();
+        if (UNLIKELY(cast_set<size_t>(key_count) != schema->num_key_columns())) {
             return Status::InvalidArgument(
                     "Key column count mismatch. expected={}, actual={}, tablet_id={}",
-                    schema->num_key_columns(), key_tuple.key_column_literals_size(),
-                    _tablet->tablet_id());
+                    schema->num_key_columns(), key_count, _tablet->tablet_id());
         }
         RowCursor cursor;
         std::vector<Field> key_fields;
-        key_fields.reserve(key_tuple.key_column_literals_size());
-        for (int j = 0; j < key_tuple.key_column_literals_size(); ++j) {
+        key_fields.reserve(key_count);
+        for (int j = 0; j < key_count; ++j) {
+            const auto& col = schema->column(j);
+            if (legacy_keys && field_is_slice_type(col.type())) {
+                // Point lookup keys are raw strings, including embedded NULs in CHAR.
+                // The OLAP string deserializer normalizes CHAR for zone-map comparisons.
+                key_fields.push_back(Field::create_field<TYPE_STRING>(key_tuple.key_column_rep(j)));
+                continue;
+            }
+            auto data_type = DataTypeFactory::instance().create_data_type(
+                    col.type(), col.precision(), col.frac(), col.length());
+            if (legacy_keys) {
+                // FE sends decimal text (e.g. "12.34" for DECIMAL(9,2)), which needs
+                // the declared scale when converted to the integer used by the key coder.
+                RETURN_IF_ERROR(data_type->get_serde()->from_fe_string(key_tuple.key_column_rep(j),
+                                                                       key_fields.emplace_back()));
+                continue;
+            }
             const auto& literal_bytes = key_tuple.key_column_literals(j);
             TExprNode expr_node;
             auto len = cast_set<uint32_t>(literal_bytes.size());
             RETURN_IF_ERROR(
                     deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(literal_bytes.data()),
                                            &len, false, &expr_node));
-            const auto& col = schema->column(j);
-            auto data_type = DataTypeFactory::instance().create_data_type(
-                    col.type(), col.precision(), col.frac(), col.length());
             key_fields.push_back(data_type->get_field(expr_node));
         }
-        RETURN_IF_ERROR(cursor.init_scan_key(_tablet->tablet_schema(), std::move(key_fields)));
+        RETURN_IF_ERROR(cursor.init_scan_key(schema, std::move(key_fields)));
         cursor.encode_key_with_padding<true>(&_row_read_ctxs[i]._primary_key,
-                                             _tablet->tablet_schema()->num_key_columns(), true);
+                                             schema->num_key_columns(), true, legacy_keys);
     }
     return Status::OK();
 }

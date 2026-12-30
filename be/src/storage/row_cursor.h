@@ -73,7 +73,8 @@ public:
     // PrimitiveTypeConvertor before passing to KeyCoder.
     // CHAR fields are zero-padded to column.length() for encoding.
     template <bool is_mow = false>
-    void encode_key_with_padding(std::string* buf, size_t num_keys, bool padding_minimal) const;
+    void encode_key_with_padding(std::string* buf, size_t num_keys, bool padding_minimal,
+                                 bool preserve_overlength_char = false) const;
 
     // Encode one row into binary according given num_keys.
     // Client must ensure that row contains the first num_keys columns.
@@ -96,7 +97,7 @@ private:
     // Helper: encode a single non-null field for the given column.
     // Converts the core::Field to storage format and calls KeyCoder.
     void _encode_column_value(const TabletColumn* column, const Field& value, bool full_encode,
-                              std::string* buf) const;
+                              std::string* buf, bool preserve_overlength_char = false) const;
 
     std::unique_ptr<Schema> _schema;
     std::vector<Field> _fields;
