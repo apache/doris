@@ -167,6 +167,18 @@ bool is_serialized_index_span_safe(int64_t span_offset, int64_t span_end) {
            span_end - span_offset <= MAX_SERIALIZED_PARQUET_INDEX_BYTES;
 }
 
+ParquetPageCacheRange indexed_data_range(const tparquet::OffsetIndex& index, int64_t first_row,
+                                         int64_t end_row) {
+    const auto& pages = index.page_locations;
+    DORIS_CHECK(!pages.empty() && first_row >= 0 && first_row < end_row);
+    const auto first = std::ranges::upper_bound(pages, first_row, {},
+                                                 &tparquet::PageLocation::first_row_index) - 1;
+    const auto last = std::ranges::lower_bound(first, pages.end(), end_row, {},
+                                                &tparquet::PageLocation::first_row_index) - 1;
+    return {.offset = first->offset,
+            .size = last->offset - first->offset + last->compressed_page_size};
+}
+
 std::vector<ParquetPageCacheRange> valid_prefetch_ranges(
         const std::vector<ParquetPageCacheRange>& ranges) {
     std::vector<ParquetPageCacheRange> valid_ranges;

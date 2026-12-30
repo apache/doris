@@ -628,7 +628,9 @@ Status build_native_prefetch_ranges(
         const tparquet::FileMetaData& metadata,
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const std::vector<format::LocalColumnIndex>& scan_columns, int row_group_idx,
-        size_t file_size, bool parquet_816_padding, std::vector<ParquetPageCacheRange>* ranges) {
+        size_t file_size, bool parquet_816_padding, std::vector<ParquetPageCacheRange>* ranges,
+        const std::unordered_map<int, tparquet::OffsetIndex>* offset_indexes,
+        const RowRange* selected_range) {
     DORIS_CHECK(ranges != nullptr);
     ranges->clear();
     std::unordered_set<int> leaf_column_ids;
@@ -673,6 +675,26 @@ Status build_native_prefetch_ranges(
             if (chunk_range.offset > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
                 chunk_range.length > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
                 return Status::Corruption("Parquet column chunk range exceeds int64 coordinates");
+            }
+            // Only narrow speculative cache reads. MergeRange routing must cover the entire
+            // chunk, including header probes that precede an indexed seek.
+            if (selected_range != nullptr && !parquet_816_padding) {
+                const auto it = offset_indexes->find(leaf_column_id);
+                if (it != offset_indexes->end()) {
+                    auto data = indexed_data_range(it->second, selected_range->start,
+                                                   selected_range->start + selected_range->length);
+                    const auto start = static_cast<int64_t>(chunk_range.offset);
+                    const auto prefix = chunk.meta_data.data_page_offset - start;
+                    // Retain the dictionary, coalescing it with the first data page if adjacent.
+                    if (prefix > 0 && data.offset == chunk.meta_data.data_page_offset) {
+                        data.offset = start;
+                        data.size += prefix;
+                    } else if (prefix > 0) {
+                        ranges->push_back({.offset = start, .size = prefix});
+                    }
+                    ranges->push_back(data);
+                    continue;
+                }
             }
             // Prefetch must use the same checked chunk extent as the decoder, including the
             // PARQUET-816 compatibility padding, so warm-up cannot target different bytes.
@@ -3117,7 +3139,13 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     std::vector<ParquetPageCacheRange> ranges;
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             metadata, file_schema, scan_columns, _current_row_group_id,
-            file_context.native_file->size(), compat.parquet_816_padding, &ranges));
+            file_context.native_file->size(), compat.parquet_816_padding, &ranges,
+            &_current_offset_indexes,
+            _current_selected_ranges.size() == 1 &&
+                            _current_selected_ranges.front().length <
+                                    metadata.row_groups[_current_row_group_id].num_rows
+                    ? &_current_selected_ranges.front()
+                    : nullptr));
     file_context.prefetch_ranges(ranges, nullptr);
     return Status::OK();
 }

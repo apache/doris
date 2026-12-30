@@ -43,6 +43,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -186,6 +187,61 @@ TEST(ParquetScanMetadataSafetyTest, CheckedChunkRangesDrivePrefetchAndSplitAssig
     EXPECT_FALSE(format::parquet::detail::build_native_prefetch_ranges(
                          metadata, file_schema, {field_projection(0)}, 0, 200, false, &ranges)
                          .ok());
+}
+
+TEST(ParquetScanMetadataSafetyTest, IndexedPrefetchKeepsDictionaryAndOnlySelectedPages) {
+    using namespace format::parquet;
+    tparquet::ColumnMetaData column;
+    column.__set_type(tparquet::Type::INT32);
+    column.__set_dictionary_page_offset(80);
+    column.__set_data_page_offset(100);
+    column.__set_total_compressed_size(90);
+    tparquet::ColumnChunk chunk;
+    chunk.__set_meta_data(column);
+    tparquet::RowGroup group;
+    group.__set_num_rows(30);
+    group.__set_columns({chunk});
+    tparquet::FileMetaData metadata;
+    metadata.__set_row_groups({group});
+    std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
+    auto leaf = std::make_unique<ParquetColumnSchema>();
+    leaf->local_id = 0;
+    leaf->leaf_column_id = 0;
+    leaf->type = std::make_shared<DataTypeInt32>();
+    schema.push_back(std::move(leaf));
+
+    std::unordered_map<int, tparquet::OffsetIndex> indexes;
+    auto& pages = indexes[0].page_locations;
+    pages.resize(3);
+    for (int i = 0; i < 3; ++i) {
+        pages[i].first_row_index = i * 10;
+        pages[i].offset = 100 + i * 20;
+        pages[i].compressed_page_size = i == 2 ? 30 : 20;
+    }
+    std::vector<ParquetPageCacheRange> ranges;
+    auto build = [&](format::parquet::RowRange rows) {
+        return format::parquet::detail::build_native_prefetch_ranges(
+                metadata, schema, {field_projection(0)}, 0, 200, false, &ranges, &indexes, &rows);
+    };
+    ASSERT_TRUE(build({10, 10}).ok());
+    ASSERT_EQ(ranges.size(), 2);
+    EXPECT_EQ(ranges[0].offset, 80);
+    EXPECT_EQ(ranges[0].size, 20);
+    EXPECT_EQ(ranges[1].offset, 120);
+    EXPECT_EQ(ranges[1].size, 20);
+    ASSERT_TRUE(build({9, 2}).ok());
+    ASSERT_EQ(ranges.size(), 1);
+    EXPECT_EQ(ranges[0].offset, 80);
+    EXPECT_EQ(ranges[0].size, 60);
+    ASSERT_TRUE(build({29, 1}).ok());
+    ASSERT_EQ(ranges.size(), 2);
+    EXPECT_EQ(ranges[1].offset, 140);
+    EXPECT_EQ(ranges[1].size, 30);
+    indexes.clear();
+    ASSERT_TRUE(build({10, 10}).ok());
+    ASSERT_EQ(ranges.size(), 1);
+    EXPECT_EQ(ranges[0].offset, 80);
+    EXPECT_EQ(ranges[0].size, 90);
 }
 
 TEST(ParquetScanMetadataSafetyTest, RootOnlyRowGroupsBelongToFirstNonemptyRange) {
