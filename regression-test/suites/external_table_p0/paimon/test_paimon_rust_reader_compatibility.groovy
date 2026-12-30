@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
+suite("test_paimon_rust_reader_compatibility", "p0,external,paimon,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
         return
     }
@@ -39,7 +39,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
     sql "DROP DATABASE IF EXISTS ${database} FORCE"
     sql "CREATE DATABASE ${database}"
     sql "USE ${database}"
-    try {
+    try (def point = paimonRustReaderPoint(catalog)) {
         sql "set enable_profile=true"
         sql "set time_zone='+00:00'"
         sql "set enable_prune_nested_column=true"
@@ -82,10 +82,10 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         ["'s3.credentials_provider_type'='ANONYMOUS'"].eachWithIndex { extra, index ->
             def crossedCatalog = "${catalog}_credentials_${index}"
             sql "DROP CATALOG IF EXISTS ${crossedCatalog}"
-            try {
+            try (def crossedPoint = paimonRustReaderPoint(crossedCatalog)) {
                 // Select S3 explicitly: endpoint guessing would choose MinIO and ignore S3 auth modes.
                 // Static keys keep the catalog readable, while the conflicting provider mode must
-                // conservatively keep the scan on JNI. Role ARN and session-token conflicts are
+                // prevent the Rust override from taking effect. Role ARN and session-token conflicts are
                 // selector unit tests: on master they change the catalog's effective credentials,
                 // so deliberately invalid values cannot form a readable regression fixture.
                 sql """CREATE CATALOG ${crossedCatalog} PROPERTIES (

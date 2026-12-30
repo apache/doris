@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
@@ -108,7 +109,7 @@ final class PaimonRustReaderCapabilities {
     private boolean requiresMerge(DataSplit split) {
         // Mirror TableRead::read_pk. Streaming and materialized DV splits bypass sort-merge.
         return !schema.primaryKeys().isEmpty() && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                ? !isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
     }
 
@@ -150,6 +151,19 @@ final class PaimonRustReaderCapabilities {
             // A missing historical schema cannot establish compatibility for either path.
         }
         return new FileSchema(null, false);
+    }
+
+    static boolean isFullyMaterializedPkDvSplit(DataSplit split) {
+        if (!split.rawConvertible()) {
+            return false;
+        }
+        for (DataFileMeta file : split.dataFiles()) {
+            Optional<Long> deleteRowCount = file.deleteRowCount();
+            if (file.level() == 0 || !deleteRowCount.isPresent() || deleteRowCount.get() != 0L) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean hasCompatibleSchemaVersion(TableSchema schema) {

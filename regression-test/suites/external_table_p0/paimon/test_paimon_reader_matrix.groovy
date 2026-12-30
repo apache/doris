@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_reader_matrix", "p0,external,paimon") {
+suite("test_paimon_reader_matrix", "p0,external,paimon,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
         return
     }
@@ -208,7 +208,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         // Only the old partition needs SDK string casts. New files must remain eligible.
         sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
         sql "INSERT INTO mixed_history VALUES (4,'abc',2),(5,'def',2),(6,NULL,2)"
-        checkPaimonReaders { check ->
+        checkPaimonReaders(catalog) { check ->
             formats.each { fmt ->
                 String routed = "routed_${fmt}"
                 check("select pt,cast(v*100 as int) from ${routed} order by pt",
@@ -258,7 +258,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select id from ${gone} where v <=> null", [[2]])
                 check("select id from ${gone} where v is not null", [[3]])
                 String zeros = "zeros_${fmt}"
-                check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], [fmt], ["rust"])
+                check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], [fmt], [fmt], ["rust"])
                 ["cast('0.0' as double)", "cast('-0.0' as double)"].each { z ->
                     ["d = ${z}", "d <=> ${z}", "d in (${z},42)", "d between ${z} and ${z}"].each { pred ->
                         check("select id from ${zeros} where ${pred} order by id", [[1],[2]])
@@ -316,9 +316,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             def oldRows = [[1,"abc"],[2,null],[3,"xyz"]]
             def newRows = [[4,"abc"],[5,"def"],[6,null]]
             check("select id,v from mixed_history where pt=1 order by id", oldRows, ["jni"], ["rust"])
-            check("select id,v from mixed_history where pt=2 order by id", newRows, ["parquet"], ["rust"])
+            check("select id,v from mixed_history where pt=2 order by id", newRows, ["parquet"], ["parquet"], ["rust"])
             check("select id,v from mixed_history order by id", oldRows + newRows,
-                    ["jni","parquet"], ["rust"])
+                    ["jni","parquet"], ["rust","parquet"], ["rust"])
             check("select id from mixed_history where v='abc' order by id", [[1],[4]])
             check("select id from mixed_history where v is null order by id", [[2],[6]])
             check("select v,count(*) from mixed_history group by v order by v nulls first",
@@ -351,11 +351,11 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             sql "set enable_push_down_no_group_agg=false"
             check("select id from vectors where embedding is null", [[1]])
             check("select id from vectors where embedding[1]=1.5 and embedding[2]=-3.5", [[2]])
-            check("select id,size(embedding) from vectors order by id", [[1,null],[2,2]], ["parquet"], ["rust"])
+            check("select id,size(embedding) from vectors order by id", [[1,null],[2,2]], ["parquet"], ["parquet"], ["rust"])
             check("""select id,struct_element(s,'a'),struct_element(s,'b'),struct_element(s,'c'),
                     size(items),element_at(items,2),element_at(attrs,'k') from nested_history order by id""",
                     [[1,7,"x",null,3,null,7],[2,null,null,null,null,null,null],
-                     [3,9,null,33,0,null,null],[4,null,"z",44,1,null,null]], ["parquet"], ["rust"])
+                     [3,9,null,33,0,null,null],[4,null,"z",44,1,null,null]], ["parquet"], ["parquet"], ["rust"])
             check("select id from nested_history where struct_element(s,'c') is null order by id", [[1],[2]])
             check("select id from nested_history where element_at(attrs,'k')=7", [[1]])
             check("select id from nested_history where size(items)=0", [[3]])
@@ -404,7 +404,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 deletions[name] = fmt
             }
         }
-        checkPaimonReaders { check ->
+        checkPaimonReaders(catalog) { check ->
             histories.each { table, engine ->
                 def updated = engine == "aggregation" ? 13 : 3
                 def retained = engine == "deduplicate" ? null : 20
@@ -428,7 +428,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             }
             deletions.each { table, fmt ->
                 check("select id,v,flag from ${table} where pt=1 order by id",
-                        [[1,10,null],[3,null,null],[4,4294967297L,5]], [fmt], ["rust"])
+                        [[1,10,null],[3,null,null],[4,4294967297L,5]], [fmt], [fmt], ["rust"])
                 check("select id from ${table} where pt=1 and v in (20,4294967297)", [[4]])
                 check("select id from ${table} where pt=1 and flag is null order by id", [[1],[3]])
                 check("select id from ${table} where pt=1 and (v=20 or v is null)", [[3]])

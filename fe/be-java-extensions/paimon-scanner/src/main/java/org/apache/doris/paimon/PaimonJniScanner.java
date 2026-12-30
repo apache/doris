@@ -262,13 +262,15 @@ public class PaimonJniScanner extends JniScanner {
             }
             outputToReadIndex[outputIndex] = readIndex;
             DataField tableField = table.rowType().getFields().get(projected[readIndex]);
-            if (requiresDatetimeV2PrecisionRepair && dataSource instanceof FallbackReadFileStoreTable
+            if (dataSource instanceof FallbackReadFileStoreTable
                     && !SpecialFields.isSystemField(tableField.name())) {
                 // Fallback schemas agree positionally, but their names and field IDs are independent.
                 // Resolve positions in the data schema, not a system wrapper's rowkind-prefixed schema.
                 int dataIndex = dataSource.rowType().getFieldIndex(tableField.name());
                 Preconditions.checkState(dataIndex >= 0, "Data field %s not found in schema", tableField.name());
                 tableField = policyTableType.getFields().get(dataIndex);
+                // withProjection would replace even an ID-only remap with the wrapper's fields.
+                hasReadTypeProjection = true;
                 if (table instanceof BinlogTable) {
                     // Binlog exposes each data field as an array, even when its branch field is scalar.
                     // Preserve that wrapper while binding the branch ID, as BinlogTable.rowType() does.

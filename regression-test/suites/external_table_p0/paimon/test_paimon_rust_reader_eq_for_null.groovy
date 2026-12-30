@@ -24,7 +24,7 @@
 // verify the BE converter preserves a non-null literal as equality.
 //
 // The baseline explicitly forces JNI. The Rust leg clears that escape hatch
-// and enables the Rust reader, which is preferred over native raw-file reads
+// and uses a catalog-scoped debug point to exercise Rust on raw files
 // when compatible. The actual reader path is verified per leg through the
 // query profile (the Rust reader's PaimonRustReader timer group), and the join
 // leg forces an IN runtime filter
@@ -32,7 +32,7 @@
 // planned onto the probe scan and arrive before the split opens.
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
+suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
@@ -200,7 +200,7 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
     def originalRfMaxIn = sql("select @@runtime_filter_max_in_num")[0][0]
     def originalDisabledRules = sql("select @@disable_nereids_expression_rules")[0][0]
 
-    try {
+    try (def point = paimonRustReaderPoint(catalogName)) {
         sql """switch ${catalogName}"""
         sql """use ${dbName}"""
         // Spark rejects narrowing in its analyzer. Doris forwards these explicit
