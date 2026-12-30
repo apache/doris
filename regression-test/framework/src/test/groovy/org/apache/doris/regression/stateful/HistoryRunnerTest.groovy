@@ -31,7 +31,7 @@ class HistoryRunnerTest {
 
         List<String> operations() { ['push', 'pop'] }
 
-        boolean accepts(String op) { op == 'push' || (op == 'pop' && count > 0) }
+        boolean accepts(String op, Map options = [:]) { op == 'push' || (op == 'pop' && count > 0) }
 
         void validateOptions(String op, Map options) { HistoryRunner.fields(options, []) }
 
@@ -84,6 +84,21 @@ class HistoryRunnerTest {
         assert opened == 2 && closed == 2
         assert logged('HISTORY_COVERAGE').findAll { k, v -> k.startsWith('depth-') }.values().sum() == 22
         assert logged('HISTORY_COVERAGE')['start->push'] == 2
+    }
+
+    @Test
+    void replayFreezesPhysicalChoicesWithoutChangingThePlan() {
+        def runner = runner { action, step ->
+            if (step.index == 0) {
+                step.resolved[step.index] = [op: 'push', value: 3]
+            } else {
+                throw new AssertionError('wrong value')
+            }
+        }
+        def plan = runner.expand([table: [:], seed: 1, actions: [[op: 'push'], [op: 'pop']]])
+        assertThrows(AssertionError) { runner.run([plan], 0) }
+        assert logged('HISTORY_REPLAY').actions == [[op: 'push', value: 3], [op: 'pop']]
+        assert plan.actions == [[op: 'push'], [op: 'pop']]
     }
 
     @Test

@@ -23,6 +23,9 @@ class HistoryStep {
     String stage = 'open'
     final List<String> labels = []
 
+    // Preserve physical choices such as partitions selected by file count in the failure prefix.
+    final Map<Integer, Map> resolved = [:]
+
     /** Only committed to coverage after the whole step succeeds on the original run. */
     void cover(String label) { labels.add(label) }
 }

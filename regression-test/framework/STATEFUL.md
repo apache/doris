@@ -29,7 +29,7 @@ for a SQL example.
 ## Add a connector
 
 1. Implement `HistoryModel`. Validate connector-specific `table` options in the
-   constructor. Return a stable operation list from `operations()`. Use `accepts`
+   constructor. Return a stable operation list from `operations()`. Use `accepts(op, options)`
    for state-dependent eligibility. Check phase defaults and per-operation overrides
    in `validateOptions`. Use `generate` to materialize every random choice
    as JSON using the supplied RNG. Reject unknown keys, unsafe identifiers and
@@ -38,6 +38,10 @@ for a SQL example.
 2. Implement `HistoryTarget<M>` or provide Groovy closures for its methods.
    Open a fresh, isolated fixture for each attempt. In `execute`, issue the action
    once, retaining physical metadata or copies of pre-change values as needed.
+   If a selector depends on physical metadata, store the equivalent concrete
+   action in `step.resolved[step.index]` before executing it. The runner uses
+   this action for failure replay and reduction. It must have the same logical
+   effect and be valid input to the model.
    The runner advances the model only after success. In `verify`, read the
    target and compare with the updated model. Set `step.stage` before distinct
    assertions and record completed paths with `step.cover(label)`. Throw on
@@ -64,7 +68,7 @@ The runner reads only `op` from an action. Other fields belong to the connector.
 source. Each phase has positive `steps`, operation `weights` and optional connector
 `options`. A weight is an integer (0 to 10000) or an object with a `weight` and
 operation-specific overrides. The runner validates defaults and overrides even
-if the operation is never drawn, then passes their shallow merge to `generate`.
+if the operation is never drawn, then passes their shallow merge to `accepts` and `generate`.
 Total length is limited to 500 per history.
 The runner expands and validates the entire file before opening a target.
 

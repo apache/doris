@@ -109,7 +109,7 @@ class HistoryRunner<M extends HistoryModel> {
             }
             validateWeights(weights, model.operations())
             phase.steps.times {
-                def legal = model.operations().findAll { model.accepts(it) && weights[it] }
+                def legal = model.operations().findAll { weights[it] && model.accepts(it, options[it]) }
                 require(!legal.isEmpty(), "No legal operation at step ${actions.size() + 1}")
                 String op = choose(rng, legal, weights)
                 append(model.generate(op, rng, options[op]))
@@ -161,6 +161,7 @@ class HistoryRunner<M extends HistoryModel> {
                     log("HISTORY_FAILURE seed=${plan.seed} step=${step.index + 1} stage=${step.stage}")
                     if (step.index >= 0 && step.stage != 'close') {
                         def failed = plan + [actions: plan.actions.take(step.index + 1)]
+                        step.resolved.each { i, action -> failed.actions[i] = action }
                         log("HISTORY_REPLAY ${JsonOutput.toJson(failed)}")
                         try {
                             def reduced = reduce(failed, budget) { candidate ->

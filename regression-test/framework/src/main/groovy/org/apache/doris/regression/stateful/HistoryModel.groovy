@@ -22,7 +22,7 @@ interface HistoryModel {
     /** All recognized operation names, including those currently unavailable. */
     List<String> operations()
 
-    boolean accepts(String op)
+    boolean accepts(String op, Map options)
 
     /** Validate phase defaults (op == null) and each operation's overrides, even if never sampled. */
     void validateOptions(String op, Map options)

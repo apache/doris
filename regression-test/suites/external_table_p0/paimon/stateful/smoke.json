@@ -8,6 +8,8 @@
       {"op": "rename"},
       {"op": "add"},
       {"op": "insert", "writer": "rust", "rows": [[1,4294967297,null,1,7]], "query": "project"},
+      {"op": "schemaEvolution", "executor": "spark", "change": "reorderColumn",
+       "column": "extra", "after": "id", "query": "point"},
       {"op": "drop"},
       {"op": "compact", "query": "aggregate"}
     ]
@@ -18,7 +20,7 @@
       {"op": "insert", "writer": "spark", "rows": [[1,1,1,1],[2,2,2,1],[1,3,null,0]]},
       {"op": "delete", "id": 1, "pt": 1, "requireVector": true},
       {"op": "insert", "writer": "jni", "rows": [[1,-5,2,1]], "query": "aggregate"},
-      {"op": "compact"}
+      {"op": "compact", "selector": "mostFiles", "count": 1, "query": "distinct"}
     ]
   },
   {

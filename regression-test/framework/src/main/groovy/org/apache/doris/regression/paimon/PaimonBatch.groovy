@@ -86,6 +86,13 @@ class PaimonBatch {
         def used = live.groupBy { it[3] }.collectEntries { pt, rows -> [(pt): rows.collect { it[0] } as Set] }
         def existing = used.keySet().toList()
         def fresh = (0..<partitions).findAll { !used.containsKey(it) }
+        if (op == 'overwritePartition') {
+            def pool = chance('existingPartitionRatio', 0.5) ? existing : fresh
+            int target = pick(pool ?: (existing ?: fresh))
+            live = live.findAll { it[3] == target }
+            existing = [target]
+            fresh = []
+        }
         // Partition membership is relative to the start of this statement.
         def nextId = [:].withDefault { 0 }
         def result = []
@@ -118,8 +125,13 @@ class PaimonBatch {
             }
             def v = value(model.wide ? [-7L, 0L, 11L, 4294967297L] : [-7, 0, 11, 17], model.wide, previous)
             List row = [id, v, value([2, 8], false), pt]
-            if (model.extra) {
-                row << value([3], false)
+            model.schema.slots.drop(4).each { name ->
+                String type = model.schema.types[name]
+                def cell = value([3, -1, 0], type == 'BIGINT')
+                if (cell != null && !PaimonSchema.fits(cell, type)) {
+                    cell = PaimonSchema.LIMITS[type][cell < 0 ? 0 : 1] as int
+                }
+                row << cell
             }
             result << row
         }

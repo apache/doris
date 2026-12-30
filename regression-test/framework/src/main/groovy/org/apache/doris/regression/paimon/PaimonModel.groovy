@@ -28,20 +28,26 @@ import static org.apache.doris.regression.stateful.HistoryRunner.validateWeights
 /** Logical rows only. File layout, query results and physical snapshot IDs never determine expected values. */
 class PaimonModel implements HistoryModel {
     static final List WRITERS = ['spark', 'jni', 'rust']
-    static final List QUERIES = ['filter', 'aggregate', 'project']
-    static final List OPS = ['insert', 'overwrite', 'delete', 'compact', 'widen', 'add', 'drop', 'rename']
+    static final List QUERIES = ['filter', 'aggregate', 'project', 'range', 'distinct', 'topN', 'point']
+    static final List WRITES = ['insert', 'overwrite', 'overwritePartition']
+    static final List OPS = WRITES + ['delete', 'update', 'truncate', 'compact', 'schemaEvolution',
+                                     'createTag', 'readTag', 'dropTag', 'rollback'] + PaimonSchema.ALIASES.keySet()
+    static final Map PREDICATES = [key: ['id', 'pt'], partition: ['pt'], id: ['id'], value: ['value']]
     static final List MODELS = ['append', 'deduplicate', 'partial-update', 'aggregation', 'first-row']
     static final List FORMATS = ['parquet', 'orc', 'avro', 'row']
 
     private boolean started
     final String engine
     final boolean dv
-    boolean wide
-    boolean extra
-    boolean renamed
-    // Columns are id, value, n, partition and optionally extra. Never collapse duplicate append rows.
+    final PaimonSchema schema = new PaimonSchema()
+    private final Set<Integer> recent = [] as Set
+    private int revision
+    private int tagRevision
+    private List taggedPartitions
+    private boolean changed
+    private boolean pendingSchema
+    List<List> tagged
     List<List> rows = []
-    // Only append tables allow row deletion. PK row positions survive schema changes.
     private final Map<List, Integer> positions = [:]
 
     PaimonModel(Map spec) {
@@ -53,15 +59,35 @@ class PaimonModel implements HistoryModel {
         dv = spec.dv == true
     }
 
-    String valueColumn() { renamed ? 'amount' : 'v' }
+    String valueColumn() { schema.slots[1] }
 
-    String projection() { "id,${valueColumn()},n,pt" + (extra ? ',extra' : '') }
+    boolean isWide() { schema.types[valueColumn()] == 'BIGINT' }
+
+    List partitions() { recent.toList() }
+
+    String projection() { schema.projection(false) }
 
     List<String> operations() { OPS }
 
     void validateOptions(String op, Map options) {
-        boolean write = op == null || op in ['insert', 'overwrite']
-        fields(options, write ? ['writers', 'queries'] + PaimonBatch.OPTIONS : ['queries'])
+        List keys = ['queries']
+        if (op == null || op in WRITES) { keys += ['writers'] + PaimonBatch.OPTIONS }
+        if (op == 'schemaEvolution') {
+            keys += PaimonSchema.OPTIONS
+            PaimonSchema.validateOptions(options)
+        }
+        if (op == 'compact') {
+            keys += PaimonCompaction.OPTIONS
+            PaimonCompaction.validateOptions(options, dv)
+        }
+        if (op in ['delete', 'update']) {
+            keys += 'predicates'
+            if (options.containsKey('predicates')) {
+                require(options.predicates instanceof Map, 'Expected predicate weights')
+                validateWeights(options.predicates, PREDICATES.keySet().toList())
+            }
+        }
+        fields(options, keys)
         PaimonBatch.validate(options)
         [writers: WRITERS, queries: QUERIES].each { key, names ->
             def choices = options.getOrDefault(key, names)
@@ -78,117 +104,197 @@ class PaimonModel implements HistoryModel {
             choices instanceof Map ? choose(rng, names, choices) : choices[rng.nextInt(choices.size())]
         }
         Map step = [op: op, query: pick(QUERIES, options.getOrDefault('queries', QUERIES))]
-        if (op in ['insert', 'overwrite']) {
+        if (op in WRITES) {
             step.rows = new PaimonBatch(this, rng, options).generate(op)
             step.writer = pick(WRITERS, options.getOrDefault('writers', WRITERS))
-        } else if (op == 'delete') {
+        } else if (op in ['delete', 'update']) {
             List target = rows[rng.nextInt(rows.size())]
-            step.id = target[0]
-            step.pt = target[3]
+            step.predicate = choose(rng, PREDICATES.keySet().toList(), options.predicates ?: [key: 1])
+            step += [id: target[0], pt: target[3], value: target[1]].subMap(PREDICATES[step.predicate])
+            if (op == 'update') { step.set = target[1] == null ? 17 : null }
+        } else if (op == 'schemaEvolution') {
+            step += schema.generate(rng, options)
+        } else if (op == 'compact') {
+            step += PaimonCompaction.generate(rng, options, partitions())
         }
         return step
     }
 
-    private void validate(Map step) {
-        require(!step.containsKey('query') || step.query in QUERIES, "Invalid query: $step.query")
-        List keys = ['op', 'query']
-        if (step.op in ['insert', 'overwrite']) {
-            fields(step, keys + ['writer', 'rows'])
-            require(step.writer in WRITERS, "Invalid writer: $step.writer")
-            require(step.rows instanceof List && step.rows.size() in 1..PaimonBatch.MAX_ROWS,
-                    "Expected 1..${PaimonBatch.MAX_ROWS} rows")
-            Set seen = [] as Set
-            step.rows.each { row ->
-                require(row instanceof List && row.size() == (extra ? 5 : 4), "Invalid row width: $row")
-                row.eachWithIndex { value, i ->
-                    boolean nullable = i in [1, 2, 4]
-                    require((nullable && value == null) || (integer(value) && ((i == 1 && wide) ||
-                            (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE))), "Invalid integer: $row")
-                }
-                // Within one distributed statement the order of two versions is unspecified.
-                require(engine == 'append' || seen.add([row[0] as int, row[3] as int]), "Duplicate key in one write: $row")
+    private void validateWrite(Map step) {
+        fields(step, ['op', 'query', 'writer', 'rows'])
+        require(step.writer in WRITERS, "Invalid writer: $step.writer")
+        require(step.rows instanceof List && step.rows.size() in 1..PaimonBatch.MAX_ROWS,
+                "Expected 1..${PaimonBatch.MAX_ROWS} rows")
+        Set seen = [] as Set
+        step.rows.each { row ->
+            require(row instanceof List && row.size() == schema.slots.size(), "Invalid row width: $row")
+            row.eachWithIndex { value, i ->
+                require((!(i in [0,3]) && value == null) || PaimonSchema.fits(value, schema.types[schema.slots[i]]),
+                        "Invalid integer: $row")
             }
-        } else if (step.op == 'delete') {
-            fields(step, keys + ['id', 'pt', 'requireVector'])
-            require(integer(step.id) && integer(step.pt), 'Expected delete key and partition')
-            require(!step.containsKey('requireVector') || step.requireVector instanceof Boolean, 'Invalid requireVector')
-        } else {
-            fields(step, keys)
+            // Within one distributed statement the order of two versions is unspecified.
+            require(engine == 'append' || seen.add([row[0] as int, row[3] as int]), "Duplicate key in one write: $row")
+            require(step.op != 'overwritePartition' || row[3] == step.rows[0][3], 'Expected a single partition')
         }
     }
 
-    boolean accepts(String op) {
-        if (!started) {
-            return op in ['insert', 'overwrite']
-        }
+    boolean accepts(String op, Map options = [:]) {
+        if (!started) { return op in ['insert', 'overwrite'] }
+        boolean simple = engine in ['append', 'deduplicate']
         switch (op) {
             case 'insert':
-            case 'overwrite': return true
-            case 'delete': return dv && !rows.isEmpty()
-            case 'add': return !extra && engine in ['append', 'deduplicate']
-            case 'drop': return extra
-            case 'rename': return !renamed && engine in ['append', 'deduplicate']
-            case 'widen': return !wide && engine in ['append', 'deduplicate']
-            case 'compact': return !rows.isEmpty() && engine != 'first-row'
+            case 'overwrite':
+            case 'overwritePartition': return true
+            case 'update':
+            case 'delete': return simple && !rows.isEmpty()
+            case 'truncate': return !rows.isEmpty()
+            case 'schemaEvolution': return simple && schema.choices(options)
+            case 'add': return simple && !('extra' in schema.slots) && schema.order.size() < 32
+            case 'drop': return 'extra' in schema.slots
+            case 'rename': return simple && valueColumn() == 'v'
+            case 'widen': return simple && !wide
+            case 'compact': return !rows.isEmpty() && engine != 'first-row' &&
+                    PaimonCompaction.scopes(options, recent.size())
+            case 'createTag': return tagged == null && !pendingSchema
+            case 'readTag':
+            case 'dropTag': return tagged != null
+            case 'rollback': return tagged != null && changed && revision == tagRevision
             default: return false
         }
     }
 
+    private void touch(def pt) {
+        recent.remove(pt as int)
+        recent.add(pt as int)
+    }
+
+    private void reindex() {
+        positions.clear()
+        def live = [] as Set
+        rows.eachWithIndex { row, i ->
+            live.add(row[3] as int)
+            if (engine != 'append') { positions[[row[3] as int, row[0] as int]] = i }
+        }
+        recent.retainAll(live)
+    }
+
+    private void applyDefaults(List row) {
+        schema.defaults.each { name, value ->
+            int index = schema.slots.indexOf(name)
+            if (row[index] == null) { row[index] = value }
+        }
+    }
+
+    private void mutate(Map action) {
+        def predicate = action.getOrDefault('predicate', 'key')
+        def keys = PREDICATES[predicate]
+        require(keys != null, 'Unknown predicate')
+        fields(action, ['op', 'query', 'predicate'] + keys + (action.op == 'update' ? ['set'] : ['requireVector']))
+        keys.each { k ->
+            require(action.containsKey(k) && (k == 'value' ? action.value == null ||
+                    PaimonSchema.fits(action.value, schema.types[valueColumn()]) : PaimonSchema.fits(action[k], 'INT')),
+                    "Invalid $k")
+        }
+        def vector = action.getOrDefault('requireVector', false)
+        require(vector instanceof Boolean && (!vector || (dv && predicate == 'key')), 'Invalid requireVector')
+        def matches = { row ->
+            switch (predicate) {
+                case 'partition': return row[3] == action.pt
+                case 'id': return row[0] == action.id
+                case 'value': return row[1] == action.value
+                default: return row[0] == action.id && row[3] == action.pt
+            }
+        }
+        if (action.op == 'delete') {
+            require(rows.removeAll(matches), 'Missing delete target')
+            reindex()
+        } else {
+            require(action.containsKey('set') && (action.set == null ||
+                    PaimonSchema.fits(action.set, schema.types[valueColumn()])), 'Invalid update value')
+            List targets = rows.findAll(matches)
+            require(targets.any { it[1] != action.set }, 'Update must change at least one value')
+            targets.each { row ->
+                row[1] = action.set
+                // Spark rewrites the matched row, filling defaults even for untouched historical fields.
+                applyDefaults(row)
+                touch(row[3])
+            }
+        }
+    }
+
     void apply(Map action) {
-        if (!accepts(action.op)) {
-            throw new IllegalArgumentException("Cannot apply ${action.op} to $engine (${projection()})")
-        }
-        validate(action)
+        require(accepts(action.op), "Cannot apply ${action.op} to $engine (${projection()})")
+        require(!action.containsKey('query') || action.query in QUERIES, "Invalid query: $action.query")
         started = true
-        switch (action.op) {
-            case 'add':
-                extra = true
-                rows = rows.collect { it + [null] }
-                break
-            case 'drop':
-                extra = false
-                rows = rows.collect { it.take(4) }
-                break
-            case 'rename':
-                renamed = true
-                break
-            case 'widen':
-                wide = true
-                break
-            case 'delete':
-                if (!rows.removeAll { it[0] == action.id && it[3] == action.pt }) {
-                    throw new IllegalArgumentException("Missing delete target $action")
-                }
-                break
-            case 'overwrite':
+        if (action.op in WRITES) {
+            validateWrite(action)
+            if (action.op == 'overwrite') {
                 rows.clear()
-                positions.clear()
-                action.rows.each { write(it) }
-                break
-            case 'insert':
-                action.rows.each { write(it) }
-                break
-            case 'compact':
-                // Compaction can change files and snapshots but never the visible multiset.
-                break
+                reindex()
+            } else if (action.op == 'overwritePartition') {
+                rows.removeAll { it[3] == action.rows[0][3] }
+                reindex()
+            }
+            action.rows.each { input ->
+                List row = new ArrayList(input)
+                applyDefaults(row)
+                touch(row[3])
+                write(row)
+            }
+        } else if (action.op in ['update', 'delete']) {
+            mutate(action)
+        } else if (action.op == 'compact') {
+            PaimonCompaction.validate(action, partitions(), dv)
+            return
+        } else {
+            if (action.op != 'schemaEvolution') { fields(action, ['op', 'query']) }
+            switch (action.op) {
+                case 'createTag':
+                    tagged = rows.collect { new ArrayList(it) }
+                    taggedPartitions = partitions()
+                    tagRevision = revision
+                    changed = false
+                    return
+                case 'dropTag': tagged = null; return
+                case 'readTag': return
+                case 'rollback':
+                    rows = tagged.collect { new ArrayList(it) }
+                    recent.clear()
+                    recent.addAll(taggedPartitions)
+                    reindex()
+                    changed = false
+                    return
+                case 'truncate':
+                    rows.clear()
+                    reindex()
+                    break
+                default:
+                    schema.apply(action, rows)
+                    if (action.nullable == false) { return }
+                    pendingSchema = true
+                    revision++
+                    return
+            }
         }
+        changed = true
+        pendingSchema = false
     }
 
     private void write(List row) {
         if (engine == 'append') {
-            rows << new ArrayList(row)
+            rows << row
             return
         }
         def key = [row[3] as int, row[0] as int]
         Integer index = positions[key]
         if (index == null) {
             positions[key] = rows.size()
-            rows << new ArrayList(row)
+            rows << row
             return
         }
         def old = rows[index]
         if (engine == 'deduplicate') {
-            rows[index] = new ArrayList(row)
+            rows[index] = row
         } else if (engine == 'partial-update') {
             [1, 2].each { i -> if (row[i] != null) { old[i] = row[i] } }
         } else if (engine == 'aggregation') {
@@ -217,7 +323,7 @@ class PaimonModel implements HistoryModel {
     }
 
     // SQL and the corresponding projection of the in-memory multiset. The caller supplies the table.
-    List query(String kind, String table) {
+    List query(String kind, String table, boolean spark = false) {
         String v = valueColumn()
         switch (kind) {
             case 'aggregate':
@@ -236,9 +342,24 @@ class PaimonModel implements HistoryModel {
             case 'project':
                 return ["SELECT n,$v FROM $table WHERE pt=1 ORDER BY id,$v NULLS FIRST,n NULLS FIRST",
                         sorted().findAll { it[3] == 1 }.collect { [it[2],it[1]] }]
+            case 'range':
+                return ["SELECT id,$v,n,pt FROM $table WHERE $v BETWEEN -7 AND 11 AND pt IN (0,1) " +
+                        "ORDER BY id,$v,n NULLS FIRST,pt",
+                        sorted().findAll { it[1] != null && it[1] >= -7 && it[1] <= 11 && it[3] in [0,1] }
+                                .collect { it.take(4) }]
+            case 'distinct':
+                return ["SELECT DISTINCT pt,id FROM $table ORDER BY pt,id",
+                        rows.collect { [it[3],it[0]] }.toSet().sort { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }]
+            case 'topN':
+                return ["SELECT id,$v,n,pt FROM $table ORDER BY id DESC,$v DESC NULLS LAST," +
+                        "n DESC NULLS LAST,pt DESC LIMIT 3", sorted().reverse().take(3).collect { it.take(4) }]
+            case 'point':
+                def key = rows ? rows.last() : [0,null,null,0]
+                return ["SELECT $v,n FROM $table WHERE pt=${key[3]} AND id=${key[0]} ORDER BY $v NULLS FIRST,n NULLS FIRST",
+                        sorted().findAll { it[3] == key[3] && it[0] == key[0] }.collect { [it[1],it[2]] }]
             case 'full':
-                String order = projection().split(',').collect { "$it NULLS FIRST" }.join(',')
-                return ["SELECT ${projection()} FROM $table ORDER BY $order", sorted()]
+                String order = (1..schema.slots.size()).collect { "$it NULLS FIRST" }.join(',')
+                return ["SELECT ${schema.projection(spark)} FROM $table ORDER BY $order", sorted()]
             default:
                 throw new IllegalArgumentException("Unknown query: $kind")
         }

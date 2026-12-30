@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import groovy.json.JsonSlurper
 import org.apache.doris.regression.action.ProfileAction
+import org.apache.doris.regression.paimon.PaimonCompaction
 import org.apache.doris.regression.paimon.PaimonModel
 import org.apache.doris.regression.stateful.HistoryRunner
 import org.apache.doris.regression.stateful.HistoryTarget
@@ -41,7 +43,7 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
     def createTable = { plan, table ->
         def codecs = [parquet: "'file.compression'='snappy'", orc: "'orc.compress'='NONE'",
                       avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
-        String options = plan.model == "append" ? "'bucket'='-1'" :
+        String options = plan.model == "append" ? "'bucket'='-1', 'compaction.min.file-num'='2'" :
                 "'primary-key'='pt,id', 'bucket'='2', 'merge-engine'='${plan.model}'"
         if (plan.model == "aggregation") {
             options += ", 'fields.v.aggregate-function'='sum', 'fields.n.aggregate-function'='max'"
@@ -56,53 +58,93 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
         sql "REFRESH DATABASE ${catalog}.${db}"
     }
 
+    def partitionId = { value -> value.toString().replace("{", "").replace("}", "") as int }
+    def files = { name ->
+        sql("SELECT `partition`,file_path,level,schema_id FROM ${name}\$files")
+                .groupBy { partitionId(it[0]) }.collectEntries { pt, rows -> [(pt): rows.collect { it.drop(1) } as Set] }
+    }
+    def vectors = { name ->
+        sql("SELECT DISTINCT `partition` FROM ${name}\$table_indexes WHERE index_type='DELETION_VECTORS' AND row_count>0")
+                .collect { partitionId(it[0]) } as Set
+    }
+
     def execute = { step, state, name, table, progress ->
         switch (step.op) {
             case "insert":
             case "overwrite":
+            case "overwritePartition":
                 String verb = step.op == "insert" ? "INSERT INTO" : "INSERT OVERWRITE TABLE"
                 // Keep a single profiled INSERT SELECT without building one UNION branch per row.
-                String values = step.rows.collect { row ->
-                    "(" + row.collect { it == null ? "NULL" : it }.join(",") + ")"
-                }.join(",")
+                boolean partition = step.op == "overwritePartition"
+                String spec = partition ? " PARTITION(pt=${step.rows[0][3]})" : ""
+                List names = state.schema.writeColumns(partition)
+                String values = step.rows.collect { state.schema.values(it, names) }.join(",")
                 String selects = "SELECT * FROM (VALUES ${values}) AS batch_rows"
-                String columns = state.projection()
+                String columns = names.join(",")
                 if (step.writer == "spark") {
-                    spark_paimon "${verb} ${table} (${columns}) ${selects}"
+                    spark_paimon "${verb} ${table}${spec} (${columns}) ${selects}"
                     return "spark"
                 }
                 boolean rust = step.writer == "rust"
                 sql "SET enable_paimon_rust_writer=${rust}"
-                sql "${verb} ${name} (${columns}) ${selects}"
+                sql "${verb} ${name}${spec} (${columns}) ${selects}"
                 progress.stage = "writer"
                 String id = sql("SELECT last_query_id()")[0][0].toString()
                 // The planner distinguishes overwrite from append even when both use Rust FFI.
                 String reason = !rust ? "rust_writer_disabled" :
                         state.engine == "first-row" ? "first_row_requires_compaction" :
                         state.dv ? "table_option:deletion-vectors.enabled" :
-                        step.op == "overwrite" ? "supported_overwrite" : "supported_append"
+                        step.op != "insert" ? "supported_overwrite" : "supported_append"
                 String backend = reason.startsWith("supported_") ? "Rust FFI" : "Java JNI"
                 profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonWriterSelectionReason: " + reason,
                         "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
                 return backend
             case "delete":
-                spark_paimon "DELETE FROM ${table} WHERE id=${step.id} AND pt=${step.pt}"
+            case "update":
+                String value = state.valueColumn()
+                String predicate
+                switch (step.predicate) {
+                    case "partition": predicate = "pt=${step.pt}"; break
+                    case "id": predicate = "id=${step.id}"; break
+                    case "value": predicate = step.value == null ? "${value} IS NULL" : "${value}=${step.value}"; break
+                    default: predicate = "id=${step.id} AND pt=${step.pt}"
+                }
+                String stmt = step.op == "delete" ? "DELETE FROM ${table}" :
+                        "UPDATE ${table} SET ${value}=${step.set == null ? 'NULL' : step.set}"
+                spark_paimon "${stmt} WHERE ${predicate}"
+                progress.cover("${step.op}/${step.predicate ?: 'key'}")
                 break
-            case "compact":
-                spark_paimon "CALL paimon.sys.compact(table => '${db}.${name}', compact_strategy => 'full')"
+            case "truncate":
+                spark_paimon "TRUNCATE TABLE ${table}"
                 break
-            case "widen":
-                spark_paimon "ALTER TABLE ${table} ALTER COLUMN ${state.valueColumn()} TYPE BIGINT"
+            case "readTag": break
+            case "createTag":
+            case "dropTag":
+            case "rollback":
+                String proc = [createTag: "create_tag", dropTag: "delete_tag", rollback: "rollback"][step.op]
+                spark_paimon "CALL paimon.sys.${proc}(table => '${db}.${name}', tag => 'saved_state')"
                 break
-            case "add":
-                spark_paimon "ALTER TABLE ${table} ADD COLUMN extra INT"
-                break
-            case "drop":
-                spark_paimon "ALTER TABLE ${table} DROP COLUMN extra"
-                break
-            case "rename":
-                spark_paimon "ALTER TABLE ${table} RENAME COLUMN v TO amount"
-                break
+            default:
+                Map change = state.schema.change(step)
+                String ddl = state.schema.ddl(change)
+                if (change.nullable == false) {
+                    // Rejecting NOT NULL must leave even the schema history unchanged.
+                    def versions = "SELECT max(schema_id) FROM ${name}\$schemas"
+                    def previous = sql(versions)
+                    test {
+                        sql "ALTER TABLE ${name} ${ddl}"
+                        exception "cannot specify NOT NULL"
+                    }
+                    assertEquals(previous, sql(versions))
+                    progress.cover("rejected-not-null")
+                } else if (change.executor == "spark") {
+                    spark_paimon "ALTER TABLE ${table} ${ddl}"
+                } else {
+                    sql "ALTER TABLE ${name} ${ddl}"
+                    // Spark caches the schema across DDL issued through the other catalog.
+                    spark_paimon "REFRESH TABLE ${table}"
+                }
+                progress.cover("${change.executor}/${change.change}")
         }
         return null
     }
@@ -124,10 +166,37 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
         createTable(plan, table)
         def snapshot = null
         List prior
+        List tagQuery
+        def tagSnapshot
+        Map observedIds = [:]
+        Map before
         def mutate = { state, step, progress ->
             // Freeze the prior values before partial-update or aggregation mutates them in place.
             prior = state.rows.collect { [it[0], it[2], it[3]] }.sort { a, b ->
                 a[0] <=> b[0] ?: a[1] <=> b[1] ?: a[2] <=> b[2]
+            }
+            if (step.op == "compact") {
+                progress.stage = "compact-input"
+                before = files(name)
+                def dv = step.selector == "withDeletionVectors" ? vectors(name) : [] as Set
+                Map resolved = PaimonCompaction.resolve(step, before, dv, state.partitions())
+                progress.resolved[progress.index] = resolved
+                def targets = resolved.partitions ?: before.keySet()
+                assertTrue(!targets.isEmpty() && targets.every {
+                    before[it] && before[it].size() >= (step.minInputFiles ?: 0)
+                }, step.toString())
+                String spec = resolved.partitions ?
+                        ", partitions => '${targets.collect { 'pt=' + it }.join(';')}'" : ""
+                String strategy = step.strategy ?: "full"
+                progress.stage = "compact"
+                spark_paimon "CALL paimon.sys.compact(table => '${db}.${name}', compact_strategy => '${strategy}'${spec})"
+                progress.cover("${strategy}/${spec ? targets.size() + ' partitions' : 'table'}")
+                return
+            }
+            if (step.op == "createTag") {
+                tagSnapshot = snapshot
+                tagQuery = state.query("full", "${name}@tag(saved_state)")
+                tagQuery[1] = tagQuery[1].collect { new ArrayList(it) }
             }
             def backend = execute(step, state, name, table, progress)
             if (backend) {
@@ -139,19 +208,35 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             progress.stage = "snapshot"
             sql "REFRESH TABLE ${name}"
             def latest = sql("SELECT max(snapshot_id) FROM ${name}\$snapshots")[0][0]
-            if (step.writer || step.op == "delete") {
+            if (step.writer || step.op in ["delete", "update", "truncate"]) {
                 assertTrue(latest != null && (snapshot == null || latest > snapshot), step.toString())
             }
+            if (step.op == "compact") {
+                progress.stage = "compact-files"
+                PaimonCompaction.verify(progress.resolved[progress.index], before, files(name), snapshot, latest)
+            }
             if (step.requireVector) {
-                assertTrue((sql("""SELECT count(*) FROM ${name}\$table_indexes
-                        WHERE index_type='DELETION_VECTORS' AND row_count>0""")[0][0] as long) > 0)
+                assertTrue(vectors(name).contains(step.pt))
+            }
+            if (step.op == "rollback") {
+                assertEquals(tagSnapshot, latest)
+            }
+            if (step.op in ["createTag", "dropTag"]) {
+                assertEquals(step.op == "createTag" ? [[snapshot]] : [],
+                        sql("SELECT snapshot_id FROM ${name}\$tags WHERE tag_name='saved_state'"))
+            }
+            if (progress.index == 0 || step.op in ["schemaEvolution", "add", "drop", "rename", "widen"]) {
+                progress.stage = "schema"
+                assertEquals(state.schema.order, sql("DESC ${name}").collect { it[0] })
+                def json = sql("SELECT fields FROM ${name}\$schemas ORDER BY schema_id DESC LIMIT 1")[0][0]
+                state.schema.checkFields(new JsonSlurper().parseText(json.toString()), observedIds)
             }
 
             progress.stage = "spark"
             // Spark's raw ROW projection can decode PK values as zeros. Use its key/value decoder.
             String reference = plan.format == "row" && plan.model != "append" ?
                     "paimon.${db}.`${name}\$audit_log`" : table
-            def (sparkQuery, expected) = state.query("full", reference)
+            def (sparkQuery, expected) = state.query("full", reference, true)
             def normalize = { values -> values.collect { row -> row.collect { it?.toString() } } }
             assertEquals(normalize(expected), normalize(spark_paimon(sparkQuery)), sparkQuery)
             def (full, rows) = state.query("full", name)
@@ -165,7 +250,12 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 check(full, rows, normal, rows ? ["rust"] : null)
                 progress.stage = "${kind}-${mode}"
                 check(query, result)
-                if (snapshot != null) {
+                if (step.op in ["createTag", "readTag"]) {
+                    progress.stage = "tag-${mode}"
+                    check(tagQuery[0], tagQuery[1])
+                }
+                // Rollback removes snapshots newer than the tag.
+                if (snapshot != null && step.op != "rollback") {
                     progress.stage = "history-${mode}"
                     check("SELECT id,n,pt FROM ${name} FOR VERSION AS OF ${snapshot} ORDER BY id,n NULLS FIRST,pt", prior)
                 }

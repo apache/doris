@@ -74,7 +74,7 @@ actions from that state. No SQL, Groovy or expected result files are needed.
   A whole-file delete may leave no vector.
 * Supply an integer seed even for a fixed history. Random operations are sampled
   among legal, positively weighted choices. Writers and queries default to the
-  lists in the first example. Each random delete targets a live key. Invalid histories, empty
+  available choices. Each random delete targets live rows. Invalid histories, empty
   choices and histories longer than 500 steps fail before creating the catalog.
 
 ## Combine workloads
@@ -119,8 +119,8 @@ An operation can have a numeric weight or an object with `weight` and overrides.
 Overrides replace individual phase options, including the entire writer or query
 distribution. Lists sample uniformly. Weight maps use relative integer weights
 from 0 to 10000. At least one eligible choice must have positive weight.
-All operations can override `queries`. Only insert and overwrite accept write
-options. One statement uses one writer, chosen independently for each step.
+All operations can override `queries`. Only insert, overwrite and overwritePartition accept
+write options. One statement uses one writer, chosen independently for each step.
 
 | Write option | Default | Meaning |
 | --- | --- | --- |
@@ -142,6 +142,125 @@ For aggregation, generated deltas keep the running sum within INT bounds.
 Large batches increase the cost of every subsequent full scan. Start small and
 increase the batch size or step count for dedicated runs.
 
+## Change a schema and compact files
+
+Use [extended.json](extended.json) as `paimonHistoryFile` to run the longer histories.
+Each object also runs on its own.
+
+| Seed | What to check |
+| --- | --- |
+| 72 | Add a default through Doris, read old and new rows, reorder, rename, widen, drop and reuse a name |
+| 73 | Write a struct through Spark, Rust and JNI across nested field changes |
+| 74 | Save a tag, update and delete across partitions, read the tag, roll back, truncate and write again |
+| 75 | Require a physical rewrite of one partition, overwrite partitions with all three writers and run minor compaction |
+| 76 | Pick an ORC partition with a deletion vector, compact it and update a partition |
+| 77 | Generate a narrow integer with a default, write boundary values, reorder, compact and reject NOT NULL |
+
+For a mixed workload, use this object as a complete input. The first two writes
+put different versions of a key in separate files. The random phase draws a
+legal operation, then draws its parameters. A write remains eligible even after the last row is deleted.
+
+```json
+{
+  "table": {"model": "deduplicate", "format": "parquet"},
+  "seed": 81,
+  "actions": [
+    {"op": "insert", "writer": "spark", "rows": [[1,10,2,0],[1,20,4,1]]},
+    {"op": "insert", "writer": "rust", "rows": [[1,null,3,0]]}
+  ],
+  "random": {
+    "steps": 12,
+    "weights": {
+      "insert": {"weight": 6, "batchSize": {"min": 2, "max": 5}},
+      "overwritePartition": 1,
+      "update": {"weight": 2, "predicates": {"id": 1, "value": 1}},
+      "delete": {"weight": 1, "predicates": {"key": 3, "partition": 1}},
+      "schemaEvolution": {
+        "weight": 4, "executors": {"spark": 2, "doris": 1},
+        "operations": {"addColumn": 3, "dropColumn": 1, "renameColumn": 1,
+          "modifyColumnType": 2, "reorderColumn": 1, "addNestedField": 2,
+          "dropNestedField": 1, "renameNestedField": 1},
+        "types": {"INT": 2, "BIGINT": 1, "STRUCT": 1},
+        "minColumns": 4, "maxColumns": 8, "defaultValueRatio": 0.5,
+        "nullableRatio": 0.9, "reuseDroppedColumnNameRatio": 0.8
+      },
+      "compact": {
+        "weight": 3, "strategies": {"full": 2, "minor": 1},
+        "scopes": {"table": 1, "singlePartition": 2, "multiplePartitions": 1},
+        "partitionSelection": {"random": 1, "recentlyWritten": 2, "mostFiles": 1},
+        "maxPartitionsPerOperation": 3
+      }
+    }
+  }
+}
+```
+
+### Schema evolution
+
+Use `schemaEvolution` on append or deduplicate. Fixed actions require `executor`,
+`change` and `column`. Random actions sample eligible changes, executors and new
+column types uniformly unless their weight maps specify otherwise.
+
+| Change | Fixed action parameters and effect |
+| --- | --- |
+| `addColumn` | Name `extra` or `c` followed by 1–4 digits and `type` TINYINT, SMALLINT, INT or BIGINT. Spark also accepts `payload` with type STRUCT. |
+| `dropColumn` | Remove an added column and its input slots. Adding it again creates a new field with NULL for old rows. |
+| `renameColumn` | Set `to` to another available extra name, or switch v and amount. |
+| `modifyColumnType` | Set `type` to a wider integer for v, amount or an added integer. |
+| `reorderColumn` | Move a scalar other than id or pt immediately `after` another column. |
+| `addNestedField`, `dropNestedField`, `renameNestedField` | Spark only. Use `payload.f1` through four-digit suffixes. Give both paths for a rename, e.g. `"column":"payload.f1","to":"payload.f2"`. |
+
+Each added scalar appends a slot to the JSON row. STRUCT adds one INT slot for
+`payload.keep`. Add up to seven more INT fields, each at the end of the input
+row, even when other columns follow payload in the table. Renames and reorders
+keep input slots stable. The suite checks physical order, field IDs, types,
+defaults and projected values independently.
+
+* `minColumns` and `maxColumns` limit random drops and adds (defaults 4 and 12,
+  both in 4–32). The core four columns remain. `reuseDroppedColumnNameRatio`
+  defaults to 0.5 for available dropped scalar names.
+* For Doris scalar additions, `defaultValue` supplies an integer for subsequent
+  writes of NULL. Existing rows remain NULL until rewritten. Spark updates
+  fill defaults on matching rows. `defaultValueRatio` defaults to zero.
+  `nullableRatio` defaults to one. A fixed `"nullable":false` or a generated
+  NOT NULL addition must fail and leave the schema history unchanged.
+
+### Compaction
+
+`compact` calls Spark with `strategy` full (default) or minor. Omit `partitions`
+for the entire table, or supply a list of live integer partition IDs. Random
+`scopes` default to table. Multiple partitions means two through
+`maxPartitionsPerOperation` (default 3, range 1–100), limited by live partitions.
+`partitionSelection` defaults to random. Recently written uses logical write
+order. `mostFiles` and `withDeletionVectors` (DV tables only) sort eligible live
+partitions by descending active file count, then ascending partition ID.
+These two selectors resolve at execution and the replay records the chosen IDs.
+
+A procedure may do no work. To test a required rewrite, set
+`"minInputFiles":2,"requirePhysicalRewrite":true` as in seed 75. Each targeted
+partition must meet the input count and lose and gain a file path. The snapshot
+must advance. Defaults are 0 and false. Missing physical inputs fail the test.
+The suite always checks other partitions' file paths, levels and schema IDs
+for scoped compaction. Append fixtures set the minimum file count to two.
+
+## Change rows and revisit snapshots
+
+* `overwritePartition` writes exactly one pt per batch. Other partitions survive.
+  Random batches choose a partition first, then sample keys within it.
+* On append and deduplicate, Spark `delete` and `update` support `predicate`
+  key (id and pt, default), id (all partitions), partition (pt) or value
+  (exact v including NULL). Use the corresponding fields on a fixed action.
+  An update also needs `set`, an integer or NULL for v. Random `predicates`
+  choose a live row and match all rows satisfying that predicate. Updates
+  alternate a sampled value between NULL and 17. `requireVector` applies to
+  key deletes on DV tables and checks the affected partition.
+* Spark `truncate` empties a nonempty table. `createTag` captures one committed
+  snapshot. After DDL, write before creating the tag. `readTag` compares the
+  tagged rows using the original projection in all reader modes. `rollback` restores the tagged
+  state after a data change within the same schema. Newer snapshots are
+  removed, so the previous snapshot check is skipped on that step. `dropTag`
+  releases the tag. Each of these operations accepts a numeric random weight.
+
 ## Check and replay
 
 Each step compares all rows with the in-memory model through Spark and four
@@ -151,7 +270,9 @@ writes check the committed backend and selection reason, including Java fallback
 for first-row and append with deletion vectors when Rust is requested.
 Each Doris mode also checks id, n and pt in the preceding snapshot and one query per step.
 `filter` (default) selects null or negative values, `project` selects n and v in
-partition 1, and `aggregate` groups counts and sums by partition.
+partition 1, and `aggregate` groups counts and sums by partition. `range` combines
+partition and value predicates. `point` looks up a key, `distinct` deduplicates
+partition and ID, and `topN` selects the three greatest core tuples.
 
 Find `HISTORY_STEP` in the regression log for the actual operations and
 `HISTORY_COVERAGE` for completed checks. Copy the JSON after `HISTORY_REPLAY` to

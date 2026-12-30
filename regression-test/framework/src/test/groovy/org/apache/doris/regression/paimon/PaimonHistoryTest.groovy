@@ -59,9 +59,9 @@ class PaimonHistoryTest {
          [actions: [first + [query: 'select 1']]], [actions: [first + [sql: 'select 1']]],
          [actions: [insert([1,4294967297L,1,1])]], [actions: [insert(['1',2,3,4])]],
          [table: plan.table + [model: 'deduplicate'], actions: [first + [rows: first.rows * 2]]],
-         [actions: [first, [op: 'delete', id: 1, pt: 1]]],
+         [actions: [first, [op: 'delete', id: 1, pt: 1, requireVector: true]]],
          [table: plan.table + [dv: true], actions: [first, [op: 'delete', id: 1, pt: 0]]],
-         [random: [steps: 1, weights: [delete: 1]]], [random: [steps: 500, weights: [insert: 1]]],
+         [random: [steps: 1, weights: [readTag: 1]]], [random: [steps: 500, weights: [insert: 1]]],
          [random: [steps: 2, weights: [insert: -1]]]].each { invalid ->
             assertThrows(IllegalArgumentException) { runner.expand(plan + invalid) }
         }
@@ -188,6 +188,163 @@ class PaimonHistoryTest {
          [steps: 1, weights: [insert: [writers: ['jni']]]],
          [[steps: 1, weights: [insert: 1]], [steps: 499, weights: [insert: 1]]]].each { bad ->
             assertThrows(IllegalArgumentException) { runner.expand(plan + [random: bad]) }
+        }
+    }
+
+    @Test
+    void schemaChangesKeepSlotsButNotDroppedValues() {
+        def model = new PaimonModel(plan.table)
+        model.apply(insert([1,1,2,0]))
+        def change = { kind, column, opts = [:] ->
+            model.apply([op: 'schemaEvolution', executor: 'spark', change: kind, column: column] + opts)
+        }
+        change('addColumn', 'c1', [type: 'TINYINT', executor: 'doris', defaultValue: 7])
+        model.apply(insert([2,2,2,0,null]))
+        change('reorderColumn', 'c1', [after: 'id'])
+        assert model.schema.order == ['id','c1','v','n','pt']
+        change('renameColumn', 'c1', [to: 'c2'])
+        change('modifyColumnType', 'c2', [type: 'BIGINT'])
+        model.apply(insert([3,3,2,0,4294967297L]))
+        assert model.rows.collect { it[4] } == [null,7,4294967297L]
+        model.apply([op: 'update', id: 1, pt: 0, set: -2])
+        assert model.rows.first() == [1,-2,2,0,7]
+        change('dropColumn', 'c2')
+        change('addColumn', 'c2', [type: 'SMALLINT'])
+        assert model.rows.every { it[4] == null }
+        change('addColumn', 'payload', [type: 'STRUCT'])
+        change('addNestedField', 'payload.f1')
+        change('addColumn', 'c3', [type: 'INT'])
+        change('addNestedField', 'payload.f2')
+        model.apply(insert([4,4,2,1,10,11,12,13,14]))
+        change('renameNestedField', 'payload.f1', [to: 'payload.f3'])
+        change('dropNestedField', 'payload.f2')
+        assert model.schema.writeColumns(false) == ['id','v','n','pt','c2','payload','c3']
+        assert model.rows.last() == [4,4,2,1,10,11,12,13]
+        change('dropColumn', 'payload')
+        assert model.rows.last() == [4,4,2,1,10,13]
+    }
+
+    @Test
+    void rejectsReusedFieldIdsEvenWhenEveryValueIsNull() {
+        def model = new PaimonModel(plan.table)
+        model.apply(insert([1,1,2,0]))
+        def fields = model.schema.order.withIndex().collect { name, i -> [name: name, id: i, type: 'INT'] }
+        def observed = [:]
+        model.apply([op: 'add'])
+        fields.add([name: 'extra', id: 4, type: 'INT'])
+        model.schema.checkFields(fields, observed)
+        model.apply([op: 'drop'])
+        model.apply([op: 'add'])
+        assertThrows(AssertionError) { model.schema.checkFields(fields, observed) }
+        fields.last().id = 5
+        model.schema.checkFields(fields, observed)
+    }
+
+    @Test
+    void rejectedChangeKeepsBothTheTagAndWriteSchema() {
+        def model = new PaimonModel(plan.table)
+        model.apply(insert([1,2,3,0]))
+        model.apply([op: 'createTag'])
+        def options = [operations: [addColumn: 1], types: [INT: 1], executors: [doris: 1],
+                       nullableRatio: 0, defaultValueRatio: 1]
+        def step = model.generate('schemaEvolution', new Random(123), options)
+        assert step.nullable == false && step.defaultValue != null
+        model.apply(step)
+        assert model.schema.defaults.isEmpty() && model.schema.order == ['id','v','n','pt']
+        model.apply(insert([4,5,6,1]))
+        model.apply([op: 'rollback'])
+        assert model.rows == [[1,2,3,0]]
+    }
+
+    @Test
+    void generatedSchemaChangesRespectBoundsAndReplay() {
+        Map config = [weight: 2, minColumns: 4, maxColumns: 7, defaultValueRatio: 0.5,
+                      reuseDroppedColumnNameRatio: 1, executors: [doris: 1, spark: 2],
+                      types: [INT: 1, TINYINT: 1, STRUCT: 2]]
+        def spec = plan + [random: [steps: 200, weights: [schemaEvolution: config, insert: 1,
+                overwritePartition: 1, delete: [weight: 1, predicates: [key: 1, partition: 1]],
+                update: [weight: 1, predicates: [id: 1, value: 1]], compact: [weight: 1,
+                    scopes: [singlePartition: 2, multiplePartitions: 1], strategies: [minor: 1]]]]]
+        Set changes = [] as Set
+        (1..5).each { seed ->
+            def expanded = runner.expand(spec + [seed: seed])
+            assert expanded == runner.expand(new ObjectMapper().readValue(JsonOutput.toJson(expanded), Map))
+            def model = new PaimonModel(plan.table)
+            expanded.actions.each { action ->
+                model.apply(action)
+                assert model.schema.order.size() in 4..7
+                assert model.schema.slots.toSet().size() == model.schema.slots.size()
+                assert model.rows.every { it.size() == model.schema.slots.size() }
+                if (action.change) { changes.add(action.change) }
+                if (action.op == 'compact') { assert action.strategy == 'minor' && action.partitions }
+            }
+        }
+        assert changes == PaimonSchema.CHANGES.toSet()
+    }
+
+    @Test
+    void partitionMutationsAndRollbackRestoreThePrimaryKeyIndex() {
+        def model = new PaimonModel(plan.table + [model: 'deduplicate'])
+        model.apply([op: 'insert', writer: 'spark', rows: [[1,10,2,0],[1,20,3,1],[2,null,4,0]]])
+        model.apply(insert([1,20,3,1]))
+        model.apply([op: 'createTag'])
+        model.apply([op: 'delete', predicate: 'value', value: null])
+        model.apply([op: 'update', predicate: 'id', id: 1, set: -1])
+        model.apply([op: 'overwritePartition', writer: 'rust', rows: [[2,7,2,0]]])
+        model.apply(insert([1,8,4,1]))
+        assert model.sorted() == [[1,8,4,1],[2,7,2,0]]
+        model.apply([op: 'truncate'])
+        assert model.rows.empty && model.partitions().empty
+        model.apply([op: 'rollback'])
+        assert model.partitions() == [0,1]
+        model.apply(insert([1,12,7,0]))
+        assert model.sorted() == [[1,12,7,0],[1,20,3,1],[2,null,4,0]]
+        assert model.tagged.first() == [1,10,2,0]
+        model.apply([op: 'dropTag'])
+        assert !model.accepts('rollback')
+    }
+
+    @Test
+    void physicalCompactionRequiresReplacementAndIsolatesPartitions() {
+        Map before = [0: [['a',0,0],['b',0,1]], 1: [['c',0,1]]]
+        Map selector = [op: 'compact', selector: 'mostFiles', count: 1, requirePhysicalRewrite: true]
+        Map step = PaimonCompaction.resolve(selector, before, [] as Set, [1,0])
+        assert step.partitions == [0] && !step.selector && !step.count
+        assert PaimonCompaction.resolve(selector + [selector: 'withDeletionVectors'], before, [1] as Set,
+                [1,0]).partitions == [1]
+        Map after = before + [0: [['d',1,1]]]
+        PaimonCompaction.verify(step, before, after, 3, 4)
+        [before, before + [0: [['a',1,0],['b',1,1]]], after + [1: [['e',1,1]]]].each { bad ->
+            assertThrows(AssertionError) { PaimonCompaction.verify(step, before, bad, 3, 4) }
+        }
+        assertThrows(AssertionError) { PaimonCompaction.verify(step, before, after, 3, 3) }
+        assertThrows(IllegalArgumentException) {
+            PaimonCompaction.resolve(selector + [selector: 'withDeletionVectors'], before, [] as Set, [1,0])
+        }
+    }
+
+    @Test
+    void rejectsIllegalOrUnsafeOperationsBeforeOpeningTheTable() {
+        def ddl = [op: 'schemaEvolution', executor: 'spark']
+        def invalid = [ddl + [change: 'dropColumn', column: 'id'],
+                       ddl + [change: 'addColumn', column: 'c1', type: 'INT', defaultValue: 1],
+                       ddl + [change: 'renameColumn', column: 'v', to: 'x; drop table t'],
+                       ddl + [change: 'addNestedField', column: 'payload.f1'],
+                       ddl + [change: 'modifyColumnType', column: 'v', type: 'SMALLINT'],
+                       [op: 'overwritePartition', writer: 'jni', rows: [[1,2,3,0],[1,2,3,1]]],
+                       [op: 'update', predicate: 'partition', pt: 1, set: '1+2'],
+                       [op: 'compact', partitions: []], [op: 'compact', partitions: [1,1]],
+                       [op: 'compact', strategy: 'invalid'], [op: 'compact', selector: 'withDeletionVectors', count: 1],
+                       [op: 'rollback'], [op: 'readTag']]
+        invalid.each { action ->
+            assertThrows(IllegalArgumentException) { runner.expand(plan + [actions: plan.actions + [action]]) }
+        }
+        [[schemaEvolution: [operations: [dropColumn: 1]]], [schemaEvolution: [types: [BOOLEAN: 1]]],
+         [schemaEvolution: [executors: [doris: 1], types: [STRUCT: 1], operations: [addColumn: 1]]],
+         [compact: [scopes: [multiplePartitions: 1]]], [compact: [minInputFiles: -1]],
+         [delete: [predicates: [invalid: 1]]]].each { options ->
+            def weights = options.collectEntries { k, v -> [(k): v + [weight: 1]] }
+            assertThrows(IllegalArgumentException) { runner.expand(plan + [random: [steps: 1, weights: weights]]) }
         }
     }
 }
