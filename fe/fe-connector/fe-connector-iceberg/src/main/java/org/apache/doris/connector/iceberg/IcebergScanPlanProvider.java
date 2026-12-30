@@ -59,7 +59,9 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataTask;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFileIndex;
+import org.apache.iceberg.DorisManifestsTable;
 import org.apache.iceberg.DorisPartitionsTable;
+import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
@@ -633,8 +635,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 throw new UnsupportedOperationException("This Iceberg metadata table requires synchronous planning");
             }
             TableScan metadataScan = projectedMetadataScan(metadataTable, iceHandle, columns, filter, session);
-            return new IcebergMetadataSplitSource(metadataScan::planFiles, metadataScan.schema(),
-                    metadataTable.schema(), request.getScanContext(), context);
+            return new IcebergMetadataSplitSource(() -> planMetadataFiles(metadataScan, iceHandle),
+                    metadataScan.schema(), metadataTable.schema(), request.getScanContext(), context);
         }
         Table table = resolveTable(session, iceHandle);
         Schema scanSchema = pinnedSchema(table, iceHandle);
@@ -1273,7 +1275,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         List<ConnectorScanRange> ranges = new ArrayList<>();
         if (IcebergEncryptionRead.isEncrypted(((BaseMetadataTable) metadataTable).table())) {
             try (IcebergMetadataSplitSource source = new IcebergMetadataSplitSource(
-                    scan::planFiles, scan.schema(), metadataTable.schema(), scanContext, context)) {
+                    () -> planMetadataFiles(scan, handle), scan.schema(), metadataTable.schema(),
+                    scanContext, context)) {
                 ranges = source.collectForPlanning(64L << 20);
             } catch (IOException failure) {
                 throw new IllegalStateException("Failed to close Iceberg metadata rows", failure);
@@ -1292,6 +1295,18 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         LOG.debug("Iceberg planScan produced {} system-table splits for {}.{}${}", ranges.size(),
                 handle.getDbName(), handle.getTableName(), handle.getSysTableName());
         return ranges;
+    }
+
+    private static CloseableIterable<FileScanTask> planMetadataFiles(TableScan scan, IcebergTableHandle handle) {
+        if (MetadataTableType.from(handle.getSysTableName()) == MetadataTableType.ALL_MANIFESTS
+                && IcebergV4FileIO.find(scan.table().io()) != null) {
+            return DorisManifestsTable.planHistory(scan, IcebergScanPlanProvider::bindList);
+        }
+        return scan.planFiles();
+    }
+
+    private static FileIO bindList(FileIO io, Snapshot snapshot) {
+        return IcebergScanFileIO.replaceResolver(io, IcebergV4FileIO.find(io).forSnapshot(snapshot));
     }
 
     private TableScan projectedMetadataScan(Table table, IcebergTableHandle handle,
@@ -4339,6 +4354,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private Table resolveSysTable(ConnectorSession session, IcebergTableHandle handle,
             ConnectorScanContext scanContext) {
         Table table = resolveSysBaseTable(session, handle);
+        MetadataTableType type = MetadataTableType.from(handle.getSysTableName());
         if (IcebergEncryptionRead.isEncrypted(table)) {
             // This request's cancellation must reach metadata IO without entering shared catalog state.
             BaseTable base = (BaseTable) table;
@@ -4346,19 +4362,22 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             table = new BaseTable(new IcebergSnapshotTableOperations(operations, operations.current(),
                     new IcebergScanFileIO(base.io(), scanContext::checkCancelled)),
                     base.name(), base.reporter(), base.labels());
-            if (MetadataTableType.PARTITIONS == MetadataTableType.from(handle.getSysTableName())) {
+            if (type == MetadataTableType.PARTITIONS) {
                 // SDK partitions materializes before row batching, so enforce its aggregate budget first.
                 return new DorisPartitionsTable(table, DorisPartitionsTable.MAX_AGGREGATION_BYTES,
                         scanContext::checkCancelled);
             }
-            if (MetadataTableType.MANIFESTS == MetadataTableType.from(handle.getSysTableName())) {
+            if (type == MetadataTableType.MANIFESTS) {
                 // SDK ManifestsTable collects and formats the whole list before a row budget sees it.
-                return new org.apache.iceberg.DorisManifestsTable(table, scanContext::checkCancelled);
+                return new DorisManifestsTable(table, scanContext::checkCancelled);
             }
         }
-        return MetadataTableUtils.createMetadataTableInstance(
-                table,
-                MetadataTableType.from(handle.getSysTableName()));
+        if ((type == MetadataTableType.ALL_FILES || type == MetadataTableType.ALL_DATA_FILES
+                || type == MetadataTableType.ALL_DELETE_FILES || type == MetadataTableType.ALL_ENTRIES)
+                && IcebergV4FileIO.find(table.io()) != null) {
+            table = DorisReadTableMetadata.forManifestHistory((BaseTable) table, IcebergScanPlanProvider::bindList);
+        }
+        return MetadataTableUtils.createMetadataTableInstance(table, type);
     }
 
     /** The base table a system-table scan reads, shared with metadata binding; see {@link #resolveSysTable}. */

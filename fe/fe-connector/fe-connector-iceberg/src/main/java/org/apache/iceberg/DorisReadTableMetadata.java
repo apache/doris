@@ -17,10 +17,15 @@
 
 package org.apache.iceberg;
 
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
+
 import org.apache.doris.connector.iceberg.IcebergV4FileIO;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -77,6 +82,12 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
                 ? null : DorisRelocatedFiles.manifestList(producer);
     }
 
+    @Override
+    public Map<String, Long> latestListProducers() {
+        // Index references only. Looking up a producer must not clone the entire private history.
+        return IcebergV4FileIO.indexListProducers(source == null ? this : source);
+    }
+
     /** Snapshot fields needed to trace statistics through data-preserving rewrites. */
     public record SnapshotLineage(long snapshotId, long timestampMillis, String operation, Long parentId) {
         public static SnapshotLineage from(Snapshot snapshot) {
@@ -89,6 +100,40 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
         // A lazy private copy can wrap a fully loaded REST response. Keep only the lineage fields:
         // serializing each ancestor also visits summaries and can materialize inline manifests.
         return source != null && loaded.test(source) ? SnapshotLineage.from(source.snapshot(id)) : null;
+    }
+
+    /** ALL_FILES and ALL_ENTRIES open lists during planning, before individual tasks exist. */
+    public static Table forManifestHistory(BaseTable base, BiFunction<FileIO, Snapshot, FileIO> bind) {
+        return new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
+            @Override
+            public Iterable<Snapshot> snapshots() {
+                return Iterables.transform(super.snapshots(), snapshot -> {
+                    String path = snapshot.manifestListLocation();
+                    if (path == null || !path.startsWith("/")) {
+                        return snapshot;
+                    }
+                    // SDK workers share table.io(). Bind each open independently, including parallel reads.
+                    return new BaseSnapshot(snapshot.sequenceNumber(), snapshot.snapshotId(), snapshot.parentId(),
+                            snapshot.timestampMillis(), snapshot.operation(), snapshot.summary(), snapshot.schemaId(),
+                            path, snapshot.firstRowId(), snapshot.addedRows(), snapshot.keyId()) {
+                        @Override
+                        public List<ManifestFile> allManifests(FileIO io) {
+                            return super.allManifests(bind.apply(io, this));
+                        }
+
+                        @Override
+                        public List<ManifestFile> dataManifests(FileIO io) {
+                            return super.dataManifests(bind.apply(io, this));
+                        }
+
+                        @Override
+                        public List<ManifestFile> deleteManifests(FileIO io) {
+                            return super.deleteManifests(bind.apply(io, this));
+                        }
+                    };
+                });
+            }
+        };
     }
 
     private static Snapshot copySnapshot(Snapshot snapshot) {

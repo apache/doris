@@ -20,6 +20,7 @@ package org.apache.iceberg;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
@@ -31,6 +32,7 @@ import java.nio.ByteBuffer;
 import java.util.AbstractList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /** Streams encrypted manifest descriptors before the SDK can collect and format every metadata row. */
 public final class DorisManifestsTable extends ManifestsTable {
@@ -46,19 +48,36 @@ public final class DorisManifestsTable extends ManifestsTable {
         return new StaticTableScan(table(), schema(), MetadataTableType.MANIFESTS, this::streamingTask);
     }
 
+    /** Encrypted ALL_MANIFESTS consumes SDK tasks on the FE, without the serialized task binding. */
+    public static CloseableIterable<FileScanTask> planHistory(TableScan scan,
+            BiFunction<FileIO, Snapshot, FileIO> bind) {
+        return CloseableIterable.transform(scan.planFiles(), task -> {
+            if (!(task instanceof AllManifestsTable.ManifestListReadTask list)
+                    || !list.manifestList().location().startsWith("/")) {
+                return task;
+            }
+            // Resolve only tasks that survived the SDK's reference_snapshot_id filter.
+            FileIO io = bind.apply(list.io(), scan.table().snapshot(list.referenceSnapshotId()));
+            return new AllManifestsTable.ManifestListReadTask(list.dataTableSchema(), io, list.schema(),
+                    list.specsById(), list.manifestList(), list.residual(), list.referenceSnapshotId());
+        });
+    }
+
     private DataTask streamingTask(StaticTableScan scan) {
         checkCancelled.run();
-        boolean inline = scan.snapshot().manifestListLocation() == null;
-        InputFile input = inline
-                ? table().io().newInputFile(table().operations().current().metadataFileLocation())
-                : table().io().newInputFile(DorisRelocatedFiles.manifestList(scan.snapshot()));
+        Snapshot snapshot = scan.snapshot();
+        InputFile input = snapshot.manifestListLocation() == null ? null
+                : table().io().newInputFile(DorisRelocatedFiles.manifestList(snapshot));
         Schema fullSchema = schema();
         Schema projectedSchema = scan.schema();
         Map<Integer, PartitionSpec> specs = Map.copyOf(table().specs());
         // Only FE consumes this lazy task. DorisMetadataRows assigns the exact row count to each
         // detached transport batch, so planning must not enumerate the list to count its rows here.
-        DataFile file = DataFiles.builder(PartitionSpec.unpartitioned()).withPath(input.location())
-                .withFileSizeInBytes(input.getLength()).withRecordCount(1).withFormat(FileFormat.METADATA).build();
+        // Inline V1 lists already live in the snapshot. REST need not supply a readable metadata JSON.
+        DataFile file = DataFiles.builder(PartitionSpec.unpartitioned())
+                .withPath(input == null ? "inline-manifests-" + snapshot.snapshotId() : input.location())
+                .withFileSizeInBytes(input == null ? 0 : input.getLength())
+                .withRecordCount(1).withFormat(FileFormat.METADATA).build();
         return new DataTask() {
             @Override
             public Schema schema() {
@@ -78,8 +97,8 @@ public final class DorisManifestsTable extends ManifestsTable {
                 StructProjection projection = StructProjection.create(fullSchema, projectedSchema);
                 // V1 snapshots can embed the list in table JSON. It is already loaded, but their
                 // metadata rows must still be projected/formatted lazily like external lists.
-                CloseableIterable<ManifestFile> manifests = inline
-                        ? CloseableIterable.withNoopClose(scan.snapshot().allManifests(table().io()))
+                CloseableIterable<ManifestFile> manifests = input == null
+                        ? CloseableIterable.withNoopClose(snapshot.allManifests(table().io()))
                         : openManifests(input);
                 return CloseableIterable.transform(manifests, manifest -> {
                     checkCancelled.run();
@@ -169,23 +188,24 @@ public final class DorisManifestsTable extends ManifestsTable {
                 case 4:
                     value = manifest.snapshotId();
                     break;
+                // V1 counts can be unknown. Keep both operands boxed to avoid unboxing null.
                 case 5:
-                    value = data ? manifest.addedFilesCount() : 0;
+                    value = data ? manifest.addedFilesCount() : Integer.valueOf(0);
                     break;
                 case 6:
-                    value = data ? manifest.existingFilesCount() : 0;
+                    value = data ? manifest.existingFilesCount() : Integer.valueOf(0);
                     break;
                 case 7:
-                    value = data ? manifest.deletedFilesCount() : 0;
+                    value = data ? manifest.deletedFilesCount() : Integer.valueOf(0);
                     break;
                 case 8:
-                    value = data ? 0 : manifest.addedFilesCount();
+                    value = data ? Integer.valueOf(0) : manifest.addedFilesCount();
                     break;
                 case 9:
-                    value = data ? 0 : manifest.existingFilesCount();
+                    value = data ? Integer.valueOf(0) : manifest.existingFilesCount();
                     break;
                 case 10:
-                    value = data ? 0 : manifest.deletedFilesCount();
+                    value = data ? Integer.valueOf(0) : manifest.deletedFilesCount();
                     break;
                 case 11:
                     value = partitionSummaries();

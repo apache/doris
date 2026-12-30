@@ -32,11 +32,13 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.ManifestWriter;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -45,8 +47,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +62,70 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
 
 class IcebergManifestStreamingFollowupTest {
+    @Test
+    void encryptedHistoryReadsEachProducersOwnList() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            Snapshot legacy = fixture.current().currentSnapshot();
+            fixture.commit(fixture.current(), fixture.current().upgradeToFormatVersion(4));
+            // An overwrite leaves a file visible only in history, so skipping the old list must fail.
+            Table writer = new BaseTable(fixture, "writer");
+            String first = writer.location() + "/plain.parquet";
+            String second = writer.location() + "/second.parquet";
+            writer.newOverwrite().overwriteByRowFilter(Expressions.alwaysTrue()).addFile(DataFiles.builder(writer.spec())
+                    .withPath(second).withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+            Snapshot current = fixture.current().currentSnapshot();
+            Assertions.assertNotNull(legacy.keyId());
+            Assertions.assertNotNull(current.keyId());
+            Assertions.assertNotEquals(legacy.keyId(), current.keyId());
+            String shared = "/metadata/list.avro";
+            // Copy the actual ciphertext. Setting the encryption property after writing misses wrong-key reads.
+            for (Snapshot snapshot : List.of(legacy, current)) {
+                String path = snapshot == legacy ? shared : fixture.current().location() + "/" + shared;
+                try (SeekableInputStream in = fixture.io().newInputFile(snapshot.manifestListLocation()).newStream();
+                        OutputStream out = fixture.io().newOutputFile(path).create()) {
+                    in.transferTo(out);
+                }
+            }
+            RecordingIcebergCatalogOps catalog = new RecordingIcebergCatalogOps();
+            catalog.table = fixture.queryTable(json -> json.replace(legacy.manifestListLocation(), shared)
+                    .replace(current.manifestListLocation(), shared));
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    catalog, EncryptedManifestFixture.verifiedContext());
+            IcebergTableHandle handle = new IcebergTableHandle("db", "table");
+            Assertions.assertEquals(List.of(first), provider.planScan(null, ConnectorScanRequest.builder(
+                    handle.withSnapshot(legacy.snapshotId(), null, 0), List.of()).build()).stream()
+                    .map(range -> range.getPath().orElseThrow()).toList());
+            Assertions.assertEquals(List.of(second), provider.planScan(null, ConnectorScanRequest.builder(
+                    handle, List.of()).build()).stream().map(range -> range.getPath().orElseThrow()).toList());
+            List<Long> producers = new ArrayList<>();
+            IcebergTableHandle lists = IcebergTableHandle.forSystemTable(
+                    "db", "table", "all_manifests", -1L, null, -1L);
+            try (ConnectorSplitSource source = provider.streamSplits(null, ConnectorScanRequest.builder(
+                    lists, List.of(new IcebergColumnHandle("reference_snapshot_id", 1))).build())) {
+                while (source.hasNext()) {
+                    FileScanTask task = IcebergSystemTableSerialization.deserializeFromBase64(
+                            ((IcebergScanRange) source.next()).getSerializedSplit());
+                    try (CloseableIterable<StructLike> rows = task.asDataTask().rows()) {
+                        for (StructLike row : rows) {
+                            producers.add(row.get(0, Long.class));
+                        }
+                    }
+                }
+            }
+            Assertions.assertEquals(1, Collections.frequency(producers, legacy.snapshotId()));
+            Assertions.assertEquals(2, Collections.frequency(producers, current.snapshotId()));
+            Set<String> paths = new HashSet<>();
+            IcebergTableHandle files = IcebergTableHandle.forSystemTable(
+                    "db", "table", "all_files", -1L, null, -1L);
+            for (ConnectorScanRange range : provider.planScan(null, ConnectorScanRequest.builder(
+                    files, List.of(new IcebergColumnHandle("file_path", 1))).build())) {
+                collectPaths(range, paths);
+            }
+            Assertions.assertEquals(Set.of(first, second), paths);
+        }
+    }
+
     @Test
     void firstProjectedManifestBatchDoesNotReadTheWholeEncryptedList() throws Exception {
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(3, false)) {

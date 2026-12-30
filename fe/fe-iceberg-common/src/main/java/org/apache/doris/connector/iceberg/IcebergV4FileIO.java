@@ -55,6 +55,7 @@ import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -72,6 +73,7 @@ public final class IcebergV4FileIO implements FileIO {
     private final Map<String, MetadataLocation> taskLocations;
     private final transient TableMetadata metadata;
     private transient Snapshot selectedSnapshot;
+    private transient ListProducers listProducers = new ListProducers();
     private transient LoadingCache<String, Integer> manifestVersions;
     private transient LoadingCache<Long, MetadataHeader> snapshotHeaders;
     private transient ConcurrentMap<String, MetadataLocation> metadataLocations;
@@ -113,6 +115,7 @@ public final class IcebergV4FileIO implements FileIO {
         IcebergV4FileIO view = new IcebergV4FileIO(replacement, tableLocation, metadata, taskLocations);
         // Per-consumer authentication changes the IO delegate, not this statement's frozen path provenance.
         view.selectedSnapshot = selectedSnapshot;
+        view.listProducers = listProducers;
         view.metadataLocations = locations();
         view.manifestReads = manifestReads();
         return view;
@@ -298,6 +301,8 @@ public final class IcebergV4FileIO implements FileIO {
         ManifestListFile manifestList(long snapshotId);
 
         Iterable<Snapshot> availableSnapshots();
+
+        Map<String, Long> latestListProducers();
     }
 
     private synchronized LoadingCache<Long, MetadataHeader> snapshots() {
@@ -322,7 +327,7 @@ public final class IcebergV4FileIO implements FileIO {
         RuntimeException nonAvroCandidate = null;
         try {
             if (relative != null && (!path.startsWith("/") || file.encryptionKeyID() == null
-                    || checkEncryptedManifestHeader(relative))) {
+                    || (!hasLaterListProducer(path, snapshotId) && checkEncryptedManifestHeader(relative)))) {
                 header = existingAvroHeader(file, relative);
             }
         } catch (RuntimeException failure) {
@@ -349,6 +354,49 @@ public final class IcebergV4FileIO implements FileIO {
             throw nonAvroCandidate;
         }
         throw new NotFoundException("Cannot find manifest list for snapshot %s: %s", snapshotId, path);
+    }
+
+    private boolean hasLaterListProducer(String path, long snapshotId) {
+        if (metadata == null) {
+            return false;
+        }
+        Snapshot current = metadata.currentSnapshot();
+        if (current != null && current.snapshotId() == snapshotId
+                && current.sequenceNumber() == metadata.lastSequenceNumber()) {
+            return false;
+        }
+        // A V4 upgrade is monotonic. Of two retained producers with the same spelling only the
+        // newer one can own the relative object. Never try the legacy key on its ciphertext.
+        return listProducers.latest(metadata).getOrDefault(path, snapshotId) != snapshotId;
+    }
+
+    // Share one lazy index across snapshot views. Rebuilding it per list makes history scans quadratic.
+    private static final class ListProducers {
+        private Map<String, Long> latest;
+
+        synchronized Map<String, Long> latest(TableMetadata metadata) {
+            if (latest == null) {
+                latest = metadata instanceof ManifestListLookup lookup
+                        ? lookup.latestListProducers() : indexListProducers(metadata);
+            }
+            return latest;
+        }
+    }
+
+    public static Map<String, Long> indexListProducers(TableMetadata metadata) {
+        Map<String, Long> latest = new HashMap<>();
+        String prefix = metadata.location() + "/";
+        for (Snapshot snapshot : metadata.snapshots()) {
+            String path = snapshot.manifestListLocation();
+            if (path != null && path.startsWith(prefix)) {
+                path = path.substring(prefix.length());
+            }
+            if (path != null && path.startsWith("/")) {
+                latest.merge(path, snapshot.snapshotId(), (a, b) ->
+                        metadata.snapshot(a).sequenceNumber() > metadata.snapshot(b).sequenceNumber() ? a : b);
+            }
+        }
+        return latest;
     }
 
     private boolean checkEncryptedManifestHeader(String location) {

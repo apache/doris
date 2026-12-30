@@ -17,18 +17,24 @@
 
 package org.apache.doris.connector.iceberg;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DorisManifestsTable;
+import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Namespace;
@@ -37,16 +43,50 @@ import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.JsonUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 class DorisManifestsTableTest {
+    @Test
+    void retainedInlineManifestsNeedNeitherCountsNorAMetadataFile() throws Exception {
+        try (InMemoryCatalog catalog = new InMemoryCatalog()) {
+            catalog.initialize("fixture", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            Table table = catalog.createTable(TableIdentifier.of("db", "legacy"),
+                    new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "1"));
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("memory:///data.parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+            String manifest = table.currentSnapshot().allManifests(table.io()).get(0).path();
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+            TableMetadata metadata = ((BaseTable) table).operations().current();
+            // V1 stored only manifest paths. REST can supply this history without a metadata JSON location.
+            ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(metadata));
+            ObjectNode snapshot = (ObjectNode) json.get("snapshots").get(0);
+            snapshot.remove("manifest-list");
+            snapshot.putArray("manifests").add(manifest);
+            for (String location : new String[] {metadata.metadataFileLocation(), null}) {
+                TableMetadata parsed = TableMetadataParser.fromJson(location, json.toString());
+                Table inline = new BaseTable(new StaticTableOperations(DorisReadTableMetadata.copy(parsed),
+                        table.io()), table.name());
+                TableScan scan = new DorisManifestsTable(inline, () -> { }).newScan();
+                Assertions.assertEquals(List.of(List.of(manifest)), rows(scan.select("path")));
+                Assertions.assertEquals(List.of(Arrays.asList(null, null, null)), rows(scan.select(
+                        "added_data_files_count", "existing_data_files_count", "deleted_data_files_count")));
+                Assertions.assertEquals(Arrays.asList(null, null, null, 0, 0, 0),
+                        ((List<?>) rows(scan).get(0)).subList(5, 11));
+            }
+        }
+    }
+
     @Test
     void projectedManifestRowsMatchSdkAcrossContentsAndPinnedSnapshots() throws Exception {
         try (InMemoryCatalog catalog = new InMemoryCatalog()) {
