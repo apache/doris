@@ -516,6 +516,39 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         Assertions.assertFalse(nonPartitionFilteredScanNode.hasPartitionPredicate());
     }
 
+    private OlapScanNode findPartitionedScan(String sql) throws Exception {
+        return getSQLPlanner(sql).getScanNodes().stream()
+                .filter(OlapScanNode.class::isInstance)
+                .map(OlapScanNode.class::cast)
+                .filter(scan -> scan.getOlapTable().getName().equals("partitioned_t"))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    @Test
+    public void testPartitionPruningRespectsJoinSemantics() throws Exception {
+        String select = "select /*+ SET_VAR(runtime_filter_type='MIN_MAX', enable_runtime_filter_prune=false, "
+                + "enable_runtime_filter_partition_prune=true, disable_join_reorder=true) */ p.k1 "
+                + "from (select k1, p1 as part_key from test_db.partitioned_t) p ";
+        String on = " [broadcast] test_db.t d on p.part_key = d.a";
+        for (String join : ImmutableList.of("inner join", "left semi join")) {
+            OlapScanNode scan = findPartitionedScan(select + join + on);
+            TOlapScanNode thrift = scan.treeToThrift().getNodes().get(0).olap_scan_node;
+            Assertions.assertEquals(2, thrift.getPartitionBoundariesSize(), join);
+            Assertions.assertEquals(Sets.newHashSet(scan.getSelectedPartitionIds()),
+                    thrift.getPartitionBoundaries().stream().map(boundary -> boundary.getPartitionId())
+                            .collect(Collectors.toSet()), join);
+        }
+
+        // A partition with no build-side match still contributes rows to these joins.
+        for (String join : ImmutableList.of("left outer join", "left anti join")) {
+            OlapScanNode scan = findPartitionedScan(select + join + on);
+            Assertions.assertEquals(2, scan.getSelectedPartitionIds().size(), join);
+            Assertions.assertFalse(scan.treeToThrift().getNodes().get(0).olap_scan_node
+                    .isSetPartitionBoundaries(), join);
+        }
+    }
+
     @Test
     public void testRfPartitionPruneSnapshotSurvivesEnablementChange() throws Exception {
         int oldRuntimeFilterType = connectContext.getSessionVariable().getRuntimeFilterType();
@@ -530,19 +563,8 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             connectContext.getSessionVariable().setEnableRuntimeFilterPrune(false);
             connectContext.getSessionVariable().setDisableJoinReorder(true);
 
-            Planner planner = getSQLPlanner("select p.* from test_db.partitioned_t p "
+            OlapScanNode partitionedScan = findPartitionedScan("select p.* from test_db.partitioned_t p "
                     + "join [broadcast] test_db.t d on p.p1 = d.a");
-            List<OlapScanNode> scanNodes = new ArrayList<>();
-            for (PlanFragment fragment : planner.getFragments()) {
-                PlanNode root = fragment.getPlanRoot();
-                if (root != null) {
-                    root.collect(OlapScanNode.class, scanNodes);
-                }
-            }
-            OlapScanNode partitionedScan = scanNodes.stream()
-                    .filter(scan -> scan.getOlapTable().getName().equals("partitioned_t"))
-                    .findFirst()
-                    .orElseThrow();
             Assertions.assertEquals(2, partitionedScan.getSelectedPartitionIds().size());
 
             connectContext.getSessionVariable().setEnableRuntimeFilterPartitionPrune(false);

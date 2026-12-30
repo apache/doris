@@ -204,15 +204,14 @@ protected:
     }
 
     template <PrimitiveType PT>
-    VExprSPtr minmax_predicate_le(const CppType<PT>& value, const DataTypePtr& type) {
+    VExprSPtr minmax_predicate(const CppType<PT>& value, const DataTypePtr& type,
+                               TExprOpcode::type op) {
         VExprSPtr pred;
         TExprNode node;
-        EXPECT_TRUE(create_vbin_predicate(type, TExprOpcode::LE, pred, &node, false).ok());
-        VExprSPtr lhs;
+        EXPECT_TRUE(create_vbin_predicate(type, op, pred, &node, false).ok());
         VExprSPtr rhs;
-        EXPECT_TRUE(create_literal(type, &value, lhs).ok());
         EXPECT_TRUE(create_literal(type, &value, rhs).ok());
-        pred->add_child(lhs);
+        pred->add_child(slot_ref_expr(type));
         pred->add_child(rhs);
         return pred;
     }
@@ -237,6 +236,12 @@ protected:
         auto expr = std::make_shared<IdentityWrapperExpr>(type);
         expr->add_child(slot_ref_expr(type));
         return expr;
+    }
+
+    VExprContextSPtr rf_conjunct(int filter_id, const VExprSPtr& impl) {
+        auto wrapper = RuntimeFilterExpr::create_shared(impl->clone_texpr_node(), impl, 0, false,
+                                                        filter_id);
+        return std::make_shared<VExprContext>(wrapper);
     }
 
     TRuntimeFilterDesc rf_desc_with_monotonicity(int filter_id, int scan_node_id,
@@ -278,7 +283,8 @@ protected:
         RuntimeFilterPartitionPruner minmax_pruner;
         phmap::flat_hash_set<int64_t> minmax_pruned;
         minmax_pruner._try_prune_by_single_rf(
-                parsed_boundaries, minmax_predicate_le<PT>(keep_value, slot.type()), minmax_pruned);
+                parsed_boundaries, minmax_predicate<PT>(keep_value, slot.type(), TExprOpcode::LE),
+                minmax_pruned);
         EXPECT_FALSE(minmax_pruned.contains(1));
         EXPECT_TRUE(minmax_pruned.contains(2));
 
@@ -655,12 +661,7 @@ TEST_F(RuntimeFilterPartitionPrunerTest, PublicPruneByRuntimeFiltersIdentitySlot
 
     auto impl = in_predicate<TYPE_INT>(keep);
     impl->add_child(slot_ref_expr(slot.type()));
-    TExprNode wrapper_node;
-    wrapper_node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
-    wrapper_node.__set_node_type(TExprNodeType::IN_PRED);
-    wrapper_node.__set_opcode(TExprOpcode::FILTER_IN);
-    auto wrapper = RuntimeFilterExpr::create_shared(wrapper_node, impl, 0, false, /*filter_id=*/7);
-    VExprContextSPtrs conjuncts {std::make_shared<VExprContext>(wrapper)};
+    VExprContextSPtrs conjuncts {rf_conjunct(7, impl)};
 
     RuntimeFilterPartitionPruner pruner;
     std::vector<TRuntimeFilterDesc> rf_descs {rf_desc_with_monotonicity(/*filter_id=*/7,
@@ -678,6 +679,127 @@ TEST_F(RuntimeFilterPartitionPrunerTest, PublicPruneByRuntimeFiltersIdentitySlot
                                                 &newly_pruned)
                         .ok());
     EXPECT_EQ(newly_pruned, 0);
+}
+
+TEST_F(RuntimeFilterPartitionPrunerTest, MinMaxPrunesBothSidesOfPlannedPartition) {
+    auto slot = slot_desc(TYPE_INT, false);
+    // Both bounds of a MIN_MAX filter share one filter ID. The lower bound is
+    // exactly the exclusive end of the preceding partition.
+    VExprContextSPtrs conjuncts {
+            rf_conjunct(7, minmax_predicate<TYPE_INT>(19, slot.type(), TExprOpcode::LE)),
+            rf_conjunct(7, minmax_predicate<TYPE_INT>(10, slot.type(), TExprOpcode::GE))};
+    auto parsed = parse_boundaries(
+            TYPE_INT, {range_boundary<TYPE_INT>(11, 0, 10), range_boundary<TYPE_INT>(42, 10, 20),
+                       range_boundary<TYPE_INT>(33, 20, 30)});
+    auto desc = rf_desc_with_monotonicity(7, 0, {11, 42, 33});
+    RuntimeFilterPartitionPruner pruner;
+    int64_t newly_pruned = 0;
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, conjuncts, {desc}, 0, &newly_pruned).ok());
+    EXPECT_EQ(parsed->total_partitions(), 3);
+    EXPECT_EQ(newly_pruned, 2);
+    EXPECT_TRUE(pruner.is_partition_pruned(11));
+    EXPECT_FALSE(pruner.is_partition_pruned(42));
+    EXPECT_TRUE(pruner.is_partition_pruned(33));
+}
+
+TEST_F(RuntimeFilterPartitionPrunerTest, LateInFilterIntersectsEarlierFilter) {
+    auto parsed = parse_boundaries(
+            TYPE_INT, {range_boundary<TYPE_INT>(1, 0, 10), range_boundary<TYPE_INT>(2, 10, 20),
+                       range_boundary<TYPE_INT>(3, 20, 30), range_boundary<TYPE_INT>(4, 30, 40)});
+    auto slot = slot_desc(TYPE_INT, false);
+    auto upper = rf_conjunct(7, minmax_predicate<TYPE_INT>(19, slot.type(), TExprOpcode::LE));
+    // The first filter keeps partitions 1 and 2, the second keeps 2 and 4.
+    // Partition 3 is rejected by both and must be counted only once.
+    auto in = in_predicate<TYPE_INT>(10);
+    int32_t other_key = 30;
+    in->get_set_func()->insert(&other_key);
+    in->add_child(slot_ref_expr(slot.type()));
+    auto exact = rf_conjunct(8, in);
+    std::vector<TRuntimeFilterDesc> descs {rf_desc_with_monotonicity(7, 0, {1, 2, 3, 4}),
+                                           rf_desc_with_monotonicity(8, 0, {1, 2, 3, 4})};
+
+    RuntimeFilterPartitionPruner pruner;
+    int64_t newly_pruned = 0;
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, {upper}, descs, 0, &newly_pruned).ok());
+    EXPECT_EQ(newly_pruned, 2);
+    EXPECT_TRUE(pruner.is_partition_pruned(3));
+    EXPECT_TRUE(pruner.is_partition_pruned(4));
+
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, {exact}, descs, 0, &newly_pruned).ok());
+    EXPECT_EQ(newly_pruned, 1);
+    EXPECT_EQ(pruner.pruned_partition_count(), 3);
+
+    RuntimeFilterPartitionPruner together;
+    ASSERT_TRUE(together.prune_by_runtime_filters(*parsed, {upper, exact}, descs, 0, &newly_pruned)
+                        .ok());
+    EXPECT_EQ(newly_pruned, 3);
+    for (int64_t id : {1, 2, 3, 4}) {
+        EXPECT_EQ(together.is_partition_pruned(id), id != 2);
+        EXPECT_EQ(pruner.is_partition_pruned(id), id != 2);
+    }
+}
+
+TEST_F(RuntimeFilterPartitionPrunerTest, BloomPrunesOnlyEligibleListPartitions) {
+    auto parsed = parse_boundaries(
+            TYPE_INT,
+            {list_boundary<TYPE_INT>(1, {literal_node<TYPE_INT>(1)}),
+             list_boundary<TYPE_INT>(2, {literal_node<TYPE_INT>(2), literal_node<TYPE_INT>(3)}),
+             list_boundary<TYPE_INT>(3, {literal_node<TYPE_INT>(4)}),
+             list_boundary<TYPE_INT>(4, {literal_node<TYPE_INT>(5)}),
+             list_boundary<TYPE_INT>(5, {literal_node<TYPE_INT>(6)})});
+    auto slot = slot_desc(TYPE_INT, false);
+    auto bloom = bloom_predicate<TYPE_INT>({3});
+    bloom->add_child(slot_ref_expr(slot.type()));
+    VExprContextSPtrs conjuncts {rf_conjunct(7, bloom)};
+    auto desc = rf_desc_with_monotonicity(7, 0, {1, 2, 3, 4, 5});
+    RuntimeFilterPartitionPruner pruner;
+    int64_t newly_pruned = 0;
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, conjuncts, {desc}, 0, &newly_pruned).ok());
+    EXPECT_EQ(parsed->total_partitions(), 5);
+    EXPECT_EQ(newly_pruned, 4);
+    EXPECT_FALSE(pruner.is_partition_pruned(2));
+
+    auto range = parse_boundaries(TYPE_INT, {range_boundary<TYPE_INT>(1, 10, 20)});
+    RuntimeFilterPartitionPruner range_pruner;
+    auto range_desc = rf_desc_with_monotonicity(7, 0, {1});
+    ASSERT_TRUE(
+            range_pruner.prune_by_runtime_filters(*range, conjuncts, {range_desc}, 0, &newly_pruned)
+                    .ok());
+    EXPECT_EQ(newly_pruned, 0);
+    EXPECT_FALSE(range_pruner.is_partition_pruned(1));
+}
+
+TEST_F(RuntimeFilterPartitionPrunerTest, ProjectedTargetRequiresMatchingFilterScanAndPartition) {
+    auto parsed = parse_boundaries(
+            TYPE_INT, {range_boundary<TYPE_INT>(1, 0, 10), range_boundary<TYPE_INT>(2, 10, 20),
+                       range_boundary<TYPE_INT>(3, 20, 30)});
+    auto slot = slot_desc(TYPE_INT, false);
+    auto in = in_predicate<TYPE_INT>(15);
+    in->add_child(identity_wrapper_expr(slot.type()));
+    VExprContextSPtrs conjuncts {rf_conjunct(7, in)};
+    RuntimeFilterPartitionPruner pruner;
+    int64_t newly_pruned = 0;
+    auto desc = rf_desc_with_monotonicity(7, 0, {1, 2});
+    ParsedPartitionBoundaries empty;
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(empty, conjuncts, {desc}, 0, &newly_pruned).ok());
+    EXPECT_EQ(newly_pruned, 0);
+
+    // Metadata for another scan or another filter cannot authorize pruning.
+    auto other_scan = rf_desc_with_monotonicity(7, 1, {1, 2, 3});
+    auto other_filter = rf_desc_with_monotonicity(8, 0, {1, 2, 3});
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, conjuncts, {other_scan, other_filter}, 0,
+                                                &newly_pruned)
+                        .ok());
+    EXPECT_EQ(newly_pruned, 0);
+    EXPECT_EQ(pruner.pruned_partition_count(), 0);
+
+    // The target is projectable only for the first two partitions. Keep the
+    // third one even though its range does not contain 15.
+    ASSERT_TRUE(pruner.prune_by_runtime_filters(*parsed, conjuncts, {desc}, 0, &newly_pruned).ok());
+    EXPECT_EQ(newly_pruned, 1);
+    EXPECT_TRUE(pruner.is_partition_pruned(1));
+    EXPECT_FALSE(pruner.is_partition_pruned(2));
+    EXPECT_FALSE(pruner.is_partition_pruned(3));
 }
 
 } // namespace doris
