@@ -23,6 +23,8 @@ import org.apache.doris.regression.stateful.HistoryJournal
 import org.apache.doris.regression.stateful.HistoryRunner
 import org.apache.doris.regression.stateful.HistoryTarget
 import org.apache.doris.regression.stateful.RowPredicate
+import org.apache.doris.regression.stateful.TypedHistory
+import org.apache.doris.regression.stateful.TypedTarget
 
 suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
     def config = context.config.otherConfigs
@@ -176,6 +178,35 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
         def open = { plan ->
             String name = "events_${++attempt}"
             String table = "paimon.${db}.${name}"
+            if (plan.containsKey("types")) {
+                def profile = { writer ->
+                    String id = doris("SELECT last_query_id()")[0][0].toString()
+                    String backend = writer == "rust" ? "Rust FFI" : "Java JNI"
+                    profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonTransactionState: COMMITTED",
+                                             "Profile Completion State: COMPLETE"])
+                }
+                def matrix = { progress, statement, rows, unique, sizes ->
+                    int mode = 0
+                    checkPaimonReaders { check ->
+                        progress.stage = "typed-paimon-${++mode}"
+                        journal.event([engine: "doris", mode: mode, sql: statement])
+                        check(statement, rows)
+                        if (rows) {
+                            String id = doris("SELECT last_query_id()")[0][0].toString()
+                            String text = profiles.getProfile(id, ["Profile Completion State: COMPLETE", "FileScannerV2"])
+                            def readers = ["PaimonRustReader", "PaimonJniReadBatchCalls", "ParquetReader",
+                                           "OrcReader", "AvroReader"].findAll { text.contains(it) }
+                            journal.event([queryId: id, readers: readers])
+                            assertTrue(!readers.isEmpty(), id)
+                            progress.cover("readers:" + readers.join("+"))
+                        }
+                        journal.event([engine: "doris", mode: mode, sql: unique])
+                        check(unique, sizes)
+                    }
+                }
+                return new TypedTarget(new TypedHistory("paimon", plan), name, table, doris, spark, journal,
+                        matrix, profile)
+            }
             createTable(plan, table)
             def snapshot = null
             List prior
@@ -289,7 +320,9 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             [execute: mutate, verify: verify, close: { spark "DROP TABLE IF EXISTS ${table}" }] as HistoryTarget
         }
 
-        def runner = new HistoryRunner({ new PaimonModel(it) }, open, log, journal)
+        def runner = new HistoryRunner({
+            it.containsKey("types") ? new TypedHistory("paimon", it) : new PaimonModel(it)
+        }, open, log, journal)
         def plans = runner.load(new File(journal.directory, "source.json"))
         journal.event([session: sql("SELECT @@version_comment, @@time_zone")[0]])
         sql """CREATE CATALOG ${catalog} PROPERTIES (

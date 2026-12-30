@@ -15,12 +15,52 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import datetime
+import decimal
 import json
 import re
 import sys
 
 import lance
 import pyarrow as pa
+
+
+def convert(value, dtype):
+    if value is None:
+        return None
+    if pa.types.is_date(dtype):
+        return datetime.date.fromisoformat(value)
+    if pa.types.is_timestamp(dtype):
+        return datetime.datetime.fromisoformat(value)
+    if pa.types.is_decimal(dtype):
+        return decimal.Decimal(value)
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype):
+        return bytes.fromhex(value)
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        return [convert(item, dtype.value_type) for item in value]
+    if pa.types.is_struct(dtype):
+        return {field.name: convert(value[field.name], field.type) for field in dtype}
+    return value
+
+
+def batches(schema, action):
+    # Expand the eight patterns in bounded chunks. The history stores only the recipe.
+    templates = {}
+    for field in schema:
+        if field.name in ("id", "v", "n", "pt", "extra", "row_token"):
+            continue
+        values = [convert(row[field.name], field.type) for row in action["samples"]]
+        templates[field.name] = pa.array(values, type=field.type)
+
+    for start in range(0, action["count"], 8192):
+        ids = range(start, min(start + 8192, action["count"]))
+        indices = pa.array([(i + action["offset"]) % 8 for i in ids], type=pa.int32())
+        data = {"row_token": [f"r-{i}-{action['batch']}" for i in ids],
+                "id": ids, "v": [action["batch"]] * len(ids), "n": [action["offset"]] * len(ids),
+                "pt": [i % action["partitions"] for i in ids], "extra": [action["batch"]] * len(ids)}
+        arrays = [templates[f.name].take(indices) if f.name in templates else pa.array(data[f.name], type=f.type)
+                  for f in schema]
+        yield pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
 def write(request):
@@ -30,7 +70,10 @@ def write(request):
     dataset = lance.dataset(f"s3://warehouse/lance/{table}.lance")
     action = request["action"]
     op = action["op"]
-    if op in ("insert", "overwrite", "merge"):
+    if "samples" in action:
+        reader = pa.RecordBatchReader.from_batches(dataset.schema, batches(dataset.schema, action))
+        lance.write_dataset(reader, dataset.uri, mode="append" if op == "insert" else "overwrite")
+    elif op in ("insert", "overwrite", "merge"):
         batch = pa.Table.from_arrays(list(zip(*action["rows"])), schema=dataset.schema)
         if op == "merge":
             (dataset.merge_insert(["id", "pt"])

@@ -33,9 +33,14 @@ class LakeSuite {
                 String name = "$catalog.$db.${catalog}_${++attempt}"
                 def other = lance || !externalWrite ? externalWrite :
                         journal.statements(connector == 'hive' ? 'hive' : 'spark', externalWrite)
+                if (table.containsKey('types')) {
+                    return new TypedTarget(new TypedHistory(connector, table), name, null, sql, other, journal)
+                }
                 new LakeTarget(new LakeHistory(connector, table), name, table.format, journal, sql, other)
             }
-            def runner = new HistoryRunner({ new LakeHistory(connector, it) }, open, log, journal)
+            def runner = new HistoryRunner({
+                it.containsKey('types') ? new TypedHistory(connector, it) : new LakeHistory(connector, it)
+            }, open, log, journal)
             def plans = runner.load(new File(journal.directory, 'source.json'))
             if (connector == 'iceberg' && plans.any { it.table.spark }) {
                 // Point Spark at the same HMS as Doris. The default Spark catalog uses a different warehouse.

@@ -1,0 +1,63 @@
+[
+  {
+    "table": {"types":["boolean","bigint","string","decimal","array","map","struct","records","binary"],"partitions":7,"format":"lance"},
+    "seed": 9401,
+    "actions": [
+      {"op":"insert","count":1000000,"offset":2,"batch":0,"writer":"pylance"}
+    ]
+  },
+  {
+    "table": {"types":["boolean","int","bigint","float","double","decimal","string","date","timestamp","array","map","struct","matrix","records","arraysByKey","maps","recordsByKey","payload","nested","mapsByKey","deep","prices","dates","times","mixed","binary","tinyint","smallint"],"partitions":3,"format":"lance"},
+    "seed": 9402,
+    "actions": [
+      {"op":"insert","count":8193,"offset":1,"batch":0,"writer":"pylance"},
+      {"op":"insert","count":4095,"offset":4,"batch":1,"writer":"pylance"}
+    ]
+  },
+  {
+    "table": {"types":["decimal","date","timestamp","array","struct","payload","recordsByKey","mixed"],"partitions":3,"format":"lance"},
+    "seed": 9403,
+    "actions": [
+      {"op":"insert","count":32769,"offset":2,"batch":0,"writer":"pylance"},
+      {"op":"add"},
+      {"op":"insert","count":4097,"offset":7,"batch":1,"writer":"pylance"},
+      {"op":"update","batch":0},
+      {"op":"delete","batch":1},
+      {"op":"drop"},
+      {"op":"overwrite","count":4097,"offset":4,"batch":2,"writer":"pylance"}
+    ]
+  },
+  {
+    "table": {"types":["string","int","bigint","array","maps","nested","prices","times","deep"],"partitions":3,"format":"lance"},
+    "seed": 9404,
+    "actions": [
+      {"op":"insert","count":65537,"offset":7,"batch":0,"writer":"pylance"}
+    ],
+    "random": {
+      "steps": 5,
+      "weights": {
+        "insert": 6,
+        "overwrite": 2,
+        "read": 1,
+        "refresh": 1,
+        "add": 1,
+        "drop": 1,
+        "update": 2,
+        "delete": 1,
+        "compact": 1
+      },
+      "options": {
+        "counts": [
+          4095,
+          4096,
+          4097,
+          8193,
+          65537
+        ],
+        "writers": [
+          "pylance"
+        ]
+      }
+    }
+  }
+]

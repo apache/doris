@@ -33,6 +33,11 @@ the same command with `--conf <config-file>` before `--run`. Each history starts
 fresh partitioned table. The suite creates a unique catalog and database for each
 run and removes its fixtures during cleanup.
 
+Use [volume.json](volume.json) for generated batches up to 10 million rows
+and scalar, binary, array, map, struct and nested columns. See the
+[typed operations](../../../../framework/STATEFUL.md#large-batches-and-typed-columns)
+for the separate input schema and verification rules.
+
 For example, keep the same key in two partitions and update only partition 1.
 Remove the `random` block to stop at that exact state. Keep it to explore ten more
 actions from that state. No SQL, Groovy or expected result files are needed.

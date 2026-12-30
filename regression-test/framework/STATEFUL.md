@@ -154,6 +154,88 @@ also check all four base columns at the previous snapshot or version when one
 exists. Hive has no equivalent snapshot check here. Paimon uses its own reader
 matrix, writer profiles and physical file checks.
 
+## Large batches and typed columns
+
+Set the suite's history file to its optional volume plan. The default smoke suite
+stays small. Each volume file contains a million-row write, a wide table,
+a mutation history and a seeded workload. Run one object alone to isolate it.
+
+| Suite | File | Writers |
+| --- | --- | --- |
+| Iceberg | [volume.json](../suites/external_table_p0/iceberg/stateful/volume.json) | `doris` |
+| Hive | [volume.json](../suites/external_table_p0/hive/stateful/volume.json) | `doris` |
+| Paimon | [volume.json](../suites/external_table_p0/paimon/stateful/volume.json) | `rust`, `jni`, `spark` |
+| Lance | [volume.json](../suites/external_table_p0/lance/stateful/volume.json) | `pylance` |
+
+Setting `table.types` selects generated batches. Omit it to keep explicit
+`rows`, custom predicates, history operations and the other options above.
+Use distinct names from the following table. Each creates a column prefixed
+with `c_`. The initial schema also contains id, v (batch ID), n (offset),
+row_token (a string unique to the batch and ID), and pt.
+
+| JSON types | Values exercised |
+| --- | --- |
+| `boolean`, `tinyint`, `smallint`, `int`, `bigint` | Both truth values, signed limits, zero, values outside INT. Omit tinyint and smallint on Iceberg |
+| `float`, `double`, `decimal` | Exactly representable fractions and DECIMAL(30,6) limits |
+| `date`, `timestamp` | Pre-epoch dates, leap days and six fractional digits |
+| `string`, `binary` | Empty, long and Unicode strings, spaces, zero bytes, non-UTF-8 bytes |
+| `array`, `map`, `struct` | ARRAY of INT, MAP from STRING to INT, STRUCT of code INT and label STRING |
+| `matrix`, `maps`, `records` | ARRAY containing the array, map or struct above |
+| `arraysByKey`, `mapsByKey`, `recordsByKey` | MAP from STRING to the array, map or struct above |
+| `payload`, `nested`, `deep` | STRUCT of array and map, STRUCT with a struct child, MAP from STRING to ARRAY of structs |
+| `prices`, `dates`, `times`, `mixed` | Arrays of decimals, dates or timestamps, and a struct of boolean, decimal and date |
+
+For example, this Iceberg history appends after adding a column, updates
+the old batch, then samples six more operations.
+
+```json
+{
+  "table":{"format":"parquet","version":3,"partitions":7,
+           "types":["string","decimal","dates","payload","deep"]},
+  "seed":101,
+  "actions":[
+    {"op":"insert","batch":0,"count":1000000,"offset":0,"writer":"doris"},
+    {"op":"add"},
+    {"op":"insert","batch":1,"count":8193,"offset":3,"writer":"doris"},
+    {"op":"update","batch":0}
+  ],
+  "random":{"steps":6,"weights":{"insert":5,"overwrite":1,"delete":1,"compact":1},
+            "options":{"counts":[4095,4096,4097,65537],"writers":["doris"]}}
+}
+```
+
+- `partitions` is 1–32 (default 1). ID starts at zero in each batch. Its
+  remainder modulo partitions determines pt. Lance uses pt as an ordinary
+  column. Iceberg also accepts version, sort and distribution. Paimon
+  requires model append or deduplicate and uses (pt,v,id) for deduplication.
+- Start with `insert` or `overwrite`. Specify a writer, `count` (1–10,000,000),
+  `batch` (0–1,000,000) and `offset` (0–7). Live batches have distinct IDs.
+  Overwrite replaces all batches. For Hive it must cover every partition.
+  Paimon checks the actual writer in the profile. Enabling Rust can select
+  JNI for unsupported types in ORC or Avro. In generated batches,
+  `writer/rust` counts requests with Rust enabled. The suite checks
+  `PaimonWriteBackend` against the expected backend for each Doris write.
+- All suites accept `read` and `refresh`. Except on Hive, `add` appends a
+  nullable BIGINT extra column, populated with the batch ID on subsequent
+  writes. `drop` removes it. `update` sets n to NULL for a given live batch
+  once and `delete` removes that batch. Both require Iceberg v2+ or Paimon
+  or Lance. Iceberg and Lance can request `compact` with two live batches.
+- Random writes sample `counts` (default 4095, 4096, 4097, 65537) and
+  `writers` (default all listed for that suite), choose an offset and assign
+  an unused batch ID. The replay stores these choices. Generated inputs
+  use SQL number ranges or Arrow batches of up to 8,192 rows.
+- After each action the suite verifies the distinct ID count per batch
+  and groups every row by batch, ID remainder modulo eight times the
+  partition count, pt, n and projected values. It checks group counts,
+  minimum and maximum IDs, and every row token. The eight repeating
+  patterns rotate by offset. Checks include parent nullability, collection
+  sizes, key presence, element order and leaf values. This bounds JDBC
+  results by the number of batches and partitions.
+- Paimon reads with all four scanner settings and records reader markers
+  in the failure journal. The other suites read with lazy materialization
+  off and on. These checks cover the current table state. Use the
+  explicit-row histories for snapshot comparisons and tags.
+
 ## Recover a failure
 
 Look up `HISTORY_ARTIFACTS` in the log. Each suite creates a unique directory

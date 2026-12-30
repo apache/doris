@@ -1,0 +1,54 @@
+[
+  {
+    "table": {"types":["boolean","bigint","string","decimal","array","map","struct","records","binary"],"partitions":7,"format":"parquet"},
+    "seed": 9201,
+    "actions": [
+      {"op":"insert","count":1000000,"offset":2,"batch":0,"writer":"doris"}
+    ]
+  },
+  {
+    "table": {"types":["boolean","int","bigint","float","double","decimal","string","date","timestamp","array","map","struct","matrix","records","arraysByKey","maps","recordsByKey","payload","nested","mapsByKey","deep","prices","dates","times","mixed","binary","tinyint","smallint"],"partitions":3,"format":"parquet"},
+    "seed": 9202,
+    "actions": [
+      {"op":"insert","count":8193,"offset":1,"batch":0,"writer":"doris"},
+      {"op":"insert","count":4095,"offset":4,"batch":1,"writer":"doris"}
+    ]
+  },
+  {
+    "table": {"types":["decimal","date","timestamp","array","struct","payload","recordsByKey","mixed"],"partitions":3,"format":"orc"},
+    "seed": 9203,
+    "actions": [
+      {"op":"insert","count":32769,"offset":2,"batch":0,"writer":"doris"},
+      {"op":"insert","count":4097,"offset":7,"batch":1,"writer":"doris"},
+      {"op":"overwrite","count":4097,"offset":4,"batch":2,"writer":"doris"}
+    ]
+  },
+  {
+    "table": {"types":["string","int","bigint","array","maps","nested","prices","times","deep"],"partitions":3,"format":"parquet"},
+    "seed": 9204,
+    "actions": [
+      {"op":"insert","count":65537,"offset":7,"batch":0,"writer":"doris"}
+    ],
+    "random": {
+      "steps": 5,
+      "weights": {
+        "insert": 6,
+        "overwrite": 2,
+        "read": 1,
+        "refresh": 1
+      },
+      "options": {
+        "counts": [
+          4095,
+          4096,
+          4097,
+          8193,
+          65537
+        ],
+        "writers": [
+          "doris"
+        ]
+      }
+    }
+  }
+]
