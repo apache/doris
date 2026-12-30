@@ -1661,7 +1661,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
     @Test
     void testGroupedAggReusesOldMvForNotNullNonKeyColumnsOnDeleteRows() {
-        AggRewriteResult result = rewriteAgg(buildGroupedAgg(buildScan()));
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(buildGroupedAgg(buildScan()), null, "id");
+        Assertions.assertTrue(result.mtmv.getColumn("id").isKey());
 
         // Grouped agg must pass through __doris_ivm_old_mv_* for every non-key NOT NULL column,
         // and finalProject must guard them with If(dml_factor < 0, oldMvSlot, liveExpr) while

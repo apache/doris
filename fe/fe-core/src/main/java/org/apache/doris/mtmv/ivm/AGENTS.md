@@ -154,7 +154,7 @@ accepted one, and a mark join can stop matching a row the MV already holds.
 ## Recursive Delta Rewrite
 
 - **Aggregate top-level invariant**: In an IVM aggregate MV, the original normalized plan allows **only
-  `LogicalProject` (or `LogicalSubQueryAlias`) and sink nodes above `LogicalAggregate`** — never
+  `LogicalProject` and sink nodes above `LogicalAggregate`** — never
   `LogicalFilter` (`HAVING`), `LogicalJoin`, `LogicalUnion`, or another `LogicalAggregate`
   (enforced in `IvmNormalizeUniqKeysMTMV#visitLogicalAggregate`). Grouped aggregate delta rewrite
   (`IvmAggDeltaHandler#buildApplyPlan`) relies on this invariant and on `buildNetZeroFilter`
