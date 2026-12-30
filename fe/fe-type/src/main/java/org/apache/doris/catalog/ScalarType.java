@@ -995,6 +995,10 @@ public class ScalarType extends Type {
         return (type == PrimitiveType.VARCHAR || type == PrimitiveType.HLL) && (len == -1 || len == MAX_VARCHAR_LENGTH);
     }
 
+    public boolean isUnboundedVarchar() {
+        return type == PrimitiveType.VARCHAR && len < 0;
+    }
+
     @Override
     public boolean isWildcardChar() {
         return type == PrimitiveType.CHAR && (len == -1 || len == MAX_CHAR_LENGTH);

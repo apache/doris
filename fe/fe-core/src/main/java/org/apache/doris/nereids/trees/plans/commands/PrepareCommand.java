@@ -19,6 +19,9 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.mysql.MysqlCommand;
@@ -132,7 +135,12 @@ public class PrepareCommand extends Command {
             ResultSetMetaData md = ((Command) logicalPlan).getResultSetMetaData();
             slots = Lists.newArrayList();
             for (Column c : md.getColumns()) {
-                slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(c.getType())));
+                Type colType = c.getType();
+                if (colType.getPrimitiveType() == PrimitiveType.VARCHAR
+                        && colType.getLength() < ScalarType.MAX_VARCHAR_LENGTH) {
+                    colType = ScalarType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH);
+                }
+                slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(colType)));
             }
         } else {
             slots = executor.planPrepareStatementSlots();

@@ -19,6 +19,8 @@ package org.apache.doris.mysql.protocol;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
@@ -36,6 +38,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.ShortCircuitQueryContext;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.protocol.ResultSender;
 
 import org.apache.logging.log4j.LogManager;
@@ -58,6 +61,9 @@ import java.util.List;
  */
 public class MysqlResultSender implements ResultSender {
     private static final Logger LOG = LogManager.getLogger(MysqlResultSender.class);
+    // Preserve at least the legacy 255 / 3 = 85 character width for synthetic ShowResultSet columns
+    // whose commands supply small placeholder VARCHAR lengths (e.g. VARCHAR(20) / VARCHAR(30)).
+    private static final int SHOW_RESULT_MIN_VARCHAR_LENGTH = 85;
 
     private final ConnectContext ctx;
     private final MysqlProtocolAdapter adapter;
@@ -78,7 +84,7 @@ public class MysqlResultSender implements ResultSender {
     @Override
     public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, boolean binaryRows)
             throws IOException {
-        sendMetaData(resultSet.getMetaData(), fieldInfos);
+        sendMetaData(resultSet, fieldInfos);
         if (binaryRows) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Use binary protocol to set result.");
@@ -246,7 +252,8 @@ public class MysqlResultSender implements ResultSender {
         }
     }
 
-    private void sendMetaData(ResultSetMetaData metaData, List<FieldInfo> fieldInfos) throws IOException {
+    private void sendMetaData(ResultSet resultSet, List<FieldInfo> fieldInfos) throws IOException {
+        ResultSetMetaData metaData = resultSet.getMetaData();
         MysqlSerializer serializer = serializer();
         MysqlChannel channel = channel();
         // sends how many columns
@@ -256,16 +263,52 @@ public class MysqlResultSender implements ResultSender {
         // send field one by one
         for (int i = 0; i < metaData.getColumns().size(); i++) {
             Column col = metaData.getColumn(i);
+            Type fieldType = resolveResultSetFieldType(resultSet, i, col.getType());
             serializer.reset();
             if (fieldInfos == null) {
                 // TODO(zhaochun): only support varchar type
-                serializer.writeField(col.getName(), col.getType());
+                serializer.writeField(col.getName(), fieldType);
             } else {
-                serializer.writeField(fieldInfos.get(i), col.getType());
+                serializer.writeField(fieldInfos.get(i), fieldType);
             }
             channel.sendOnePacket(serializer.toByteBuffer());
         }
         sendMetadataTerminatorIfNeeded();
+    }
+
+    static Type resolveResultSetFieldType(ResultSet resultSet, int columnIndex, Type colType) {
+        PrimitiveType primitiveType = colType.getPrimitiveType();
+        if (primitiveType != PrimitiveType.VARCHAR && primitiveType != PrimitiveType.CHAR) {
+            return colType;
+        }
+        if (colType instanceof ScalarType && ((ScalarType) colType).isUnboundedVarchar()) {
+            return colType;
+        }
+        int maxActualLen = 0;
+        List<List<String>> rows = resultSet.getResultRows();
+        if (rows != null) {
+            for (List<String> row : rows) {
+                if (row != null && columnIndex < row.size()) {
+                    String item = row.get(columnIndex);
+                    if (item != null && !item.equals(FeConstants.null_string)) {
+                        maxActualLen = Math.max(maxActualLen, item.length());
+                    }
+                }
+            }
+        }
+        int declaredLen = colType.getLength();
+        if (primitiveType == PrimitiveType.VARCHAR) {
+            int minLen = resultSet instanceof ShowResultSet
+                    ? Math.max(declaredLen, SHOW_RESULT_MIN_VARCHAR_LENGTH) : declaredLen;
+            int targetLen = Math.max(minLen, maxActualLen);
+            return targetLen != declaredLen ? ScalarType.createVarcharType(targetLen) : colType;
+        }
+        if (maxActualLen > declaredLen) {
+            return maxActualLen <= ScalarType.MAX_CHAR_LENGTH
+                    ? ScalarType.createCharType(maxActualLen)
+                    : ScalarType.createVarcharType(maxActualLen);
+        }
+        return colType;
     }
 
     private void sendMetadataTerminatorIfNeeded() throws IOException {

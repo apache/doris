@@ -476,6 +476,7 @@ public enum PrimitiveType {
             case JSONB:
             case VARIANT:
                 return MysqlColType.MYSQL_TYPE_JSON;
+            case VARCHAR:
             case VARBINARY:
             case GEOMETRY:
             case GEOGRAPHY:

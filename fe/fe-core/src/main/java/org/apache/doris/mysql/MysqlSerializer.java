@@ -19,6 +19,7 @@ package org.apache.doris.mysql;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MysqlColType;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 
@@ -350,16 +351,16 @@ public class MysqlSerializer {
             }
             case CHAR: {
                 int len = type.getLength();
-                if (len < 0) {
+                if (len < 0 || len > ScalarType.MAX_CHAR_LENGTH) {
                     len = ScalarType.MAX_CHAR_LENGTH;
                 }
-                return (int) Math.min((long) len * UTF8_MAX_BYTES_PER_CHAR, Integer.MAX_VALUE);
+                return len * UTF8_MAX_BYTES_PER_CHAR;
             }
             case VARCHAR: {
-                int len = type.getLength();
-                if (len < 0) {
-                    len = ScalarType.MAX_VARCHAR_LENGTH;
+                if (isTextCapacityVarchar(type)) {
+                    return ScalarType.MAX_STRING_LENGTH;
                 }
+                int len = type.getLength();
                 return (int) Math.min((long) len * UTF8_MAX_BYTES_PER_CHAR, Integer.MAX_VALUE);
             }
             case STRING: {
@@ -397,8 +398,25 @@ public class MysqlSerializer {
     private MysqlColType getMysqlResultType(Type type) {
         // MySQL's binary temporal value contains at most microseconds. TIMESTAMP_NS is
         // serialized by BE as a length-encoded string so the metadata must advertise a string too.
-        return isTimestampNs(type) ? MysqlColType.MYSQL_TYPE_STRING
-                : type.getPrimitiveType().toMysqlType();
+        if (isTimestampNs(type)) {
+            return MysqlColType.MYSQL_TYPE_STRING;
+        }
+        // Unbounded VARCHAR expressions (len == -1) and VARCHAR values wider than MAX_VARCHAR_LENGTH
+        // are not truncated at 65533 at runtime, so advertise text-capacity metadata (LONGTEXT).
+        if (isTextCapacityVarchar(type)) {
+            return MysqlColType.MYSQL_TYPE_BLOB;
+        }
+        return type.getPrimitiveType().toMysqlType();
+    }
+
+    private boolean isTextCapacityVarchar(Type type) {
+        if (type.getPrimitiveType() != PrimitiveType.VARCHAR) {
+            return false;
+        }
+        if (type instanceof ScalarType && ((ScalarType) type).isUnboundedVarchar()) {
+            return true;
+        }
+        return type.getLength() > ScalarType.MAX_VARCHAR_LENGTH;
     }
 
     private boolean isTimestampNs(Type type) {
