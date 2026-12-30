@@ -742,14 +742,18 @@ public class StreamingInsertJobOffsetPersistenceTest {
     }
 
     @Test
-    public void testReplayUpdatedRestoresStartTime() {
+    public void testReplayUpdatedRestoresStartTimeAndBindingWithoutInFlightTask() {
         TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1015L);
+        job.runningStreamTask = null;
         TestStreamingInsertJob replayJob = newJob(new JdbcSourceOffsetProvider(), 1016L);
         replayJob.setStartTimeMs(1234L);
+        Deencapsulation.setField(replayJob, "boundBackendId", 42L);
 
         job.replayOnUpdated(replayJob);
 
         Assertions.assertEquals(1234L, job.getStartTimeMs());
+        Assertions.assertEquals(42L, job.getBoundBackendId());
+        Assertions.assertNull(job.getRunningStreamTask());
     }
 
     @Test
@@ -1078,7 +1082,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
     private static class NoopStreamingMultiTblTask extends StreamingMultiTblTask {
         NoopStreamingMultiTblTask(long taskId) {
             super(9001L, taskId, null, null, null, null, null,
-                    new StreamingJobProperties(new HashMap<>()), null, null);
+                    new StreamingJobProperties(new HashMap<>()), null);
             Deencapsulation.setField(this, "status", TaskStatus.RUNNING);
         }
 

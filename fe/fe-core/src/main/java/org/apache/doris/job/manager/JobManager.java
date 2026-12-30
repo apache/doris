@@ -39,6 +39,7 @@ import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.InsertJob;
+import org.apache.doris.job.extensions.insert.streaming.CdcReaderBackendSelector;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.scheduler.JobScheduler;
@@ -79,6 +80,8 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
 
     @Getter
     private final StreamingTaskManager streamingTaskManager = new StreamingTaskManager();
+    @Getter
+    private final CdcReaderBackendSelector cdcReaderBackendSelector = new CdcReaderBackendSelector(jobMap.values());
     @Getter
     private StreamingTaskScheduler streamingTaskScheduler;
 

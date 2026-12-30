@@ -25,6 +25,8 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
@@ -46,6 +48,7 @@ import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.statistics.repository.ResultRow;
+import org.apache.doris.system.Backend;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -74,6 +77,39 @@ public class StreamingJobUtilsTest {
     @BeforeEach
     public void setUp() {
         MockitoAnnotations.initMocks(this);
+    }
+
+    @Test
+    void limitTaskCandidatesAndReusedBindingsToAvailableGroupMembers() throws Exception {
+        CloudSystemInfoService system = Mockito.mock(CloudSystemInfoService.class);
+        Backend active = new Backend(1, "a", 9050);
+        Backend draining = new Backend(2, "b", 9050);
+        Backend disabled = new Backend(3, "c", 9050);
+        Backend other = new Backend(4, "d", 9050);
+        active.setAlive(true);
+        other.setAlive(true);
+        draining.setAlive(true);
+        draining.setDecommissioning(true);
+        disabled.setAlive(true);
+        disabled.setLoadDisabled(true);
+        Mockito.when(system.getBackendsByClusterName("group")).thenReturn(List.of(draining, active, disabled, other));
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
+                MockedStatic<Config> config = Mockito.mockStatic(Config.class)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Assertions.assertSame(active, StreamingJobUtils.getAvailableBoundBackend("group", 1));
+            Assertions.assertNull(StreamingJobUtils.getAvailableBoundBackend("group", 2));
+            Assertions.assertNull(StreamingJobUtils.getAvailableBoundBackend("group", 3));
+            Assertions.assertNull(StreamingJobUtils.getAvailableBoundBackend("group", 5));
+            Assertions.assertSame(active, StreamingJobUtils.selectBackend("group", 1));
+
+            List<Backend> eligible = List.of(active, other);
+            Assertions.assertEquals(eligible, StreamingJobUtils.getCandidateBackends("group"));
+            Assertions.assertTrue(eligible.contains(StreamingJobUtils.selectBackend("group")));
+            Assertions.assertTrue(eligible.contains(StreamingJobUtils.selectBackend("group", 2)));
+            Assertions.assertThrows(JobException.class, () -> StreamingJobUtils.selectBackend("empty"));
+            Mockito.verify(system, Mockito.never()).getBackendInCurrentCluster(Mockito.anyString(), Mockito.anyLong());
+        }
     }
 
     @ParameterizedTest
