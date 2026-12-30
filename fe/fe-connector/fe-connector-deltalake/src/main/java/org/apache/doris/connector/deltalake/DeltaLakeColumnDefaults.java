@@ -97,7 +97,12 @@ final class DeltaLakeColumnDefaults {
         }
         if (sql.length() >= 2 && (sql.charAt(0) == '\'' || sql.charAt(0) == '"')
                 && sql.charAt(sql.length() - 1) == sql.charAt(0)) {
-            String decoded = decodeString(field, sql);
+            String decoded;
+            try {
+                decoded = decodeString(sql);
+            } catch (DorisConnectorException e) {
+                throw invalid(field);
+            }
             if (type instanceof StringType) {
                 return quoteDoris(decoded);
             }
@@ -115,8 +120,7 @@ final class DeltaLakeColumnDefaults {
     private static String literal(StructField field, String value, boolean reading) {
         DataType type = field.getDataType();
         if (type instanceof StringType) {
-            // Spark recognizes backslash escapes inside string literals.
-            return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'";
+            return quoteSpark(value);
         }
         String upper = value.toUpperCase(Locale.ROOT);
         if (type instanceof BooleanType) {
@@ -183,16 +187,20 @@ final class DeltaLakeColumnDefaults {
         throw invalid(field);
     }
 
-    private static String decodeString(StructField field, String sql) {
+    static String quoteSpark(String value) {
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'";
+    }
+
+    static String decodeString(String sql) {
         StringBuilder result = new StringBuilder();
         for (int i = 1; i < sql.length() - 1; i++) {
             char c = sql.charAt(i);
             if (c == sql.charAt(0)) {
-                throw invalid(field);
+                throw new DorisConnectorException("Unsupported Spark string literal");
             }
             if (c == '\\') {
                 if (++i == sql.length() - 1) {
-                    throw invalid(field);
+                    throw new DorisConnectorException("Unsupported Spark string literal");
                 }
                 c = switch (sql.charAt(i)) {
                     case '\\', '\'', '"' -> sql.charAt(i);
@@ -200,13 +208,23 @@ final class DeltaLakeColumnDefaults {
                     case 'r' -> '\r';
                     case 't' -> '\t';
                     case 'b' -> '\b';
-                    case '0' -> '\0';
-                    default -> throw invalid(field);
+                    case '0' -> {
+                        // Spark treats three octal digits as one character.
+                        if (i + 2 < sql.length() && isOctal(sql.charAt(i + 1)) && isOctal(sql.charAt(i + 2))) {
+                            throw new DorisConnectorException("Unsupported Spark octal escape");
+                        }
+                        yield '\0';
+                    }
+                    default -> throw new DorisConnectorException("Unsupported Spark string literal");
                 };
             }
             result.append(c);
         }
         return result.toString();
+    }
+
+    private static boolean isOctal(char digit) {
+        return digit >= '0' && digit <= '7';
     }
 
     private static String quoteDoris(String text) {
