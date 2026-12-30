@@ -30,6 +30,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilderAssistant;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -128,7 +129,8 @@ public class ExternalRowLevelMergePlanBuilder {
         return MergeUtils.buildMergeJoin(targetPlan, source, onClause, !notMatchedClauses.isEmpty());
     }
 
-    private NamedExpression generateBranchLabel(Expression rowIdExpr) {
+    private NamedExpression generateBranchLabel(Expression rowIdExpr, ConnectContext ctx,
+            PluginDrivenExternalTable table, List<Column> columns) {
         Expression matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
                 "Only the last matched clause could without case predicate.", 0,
                 new NullLiteral(IntegerType.INSTANCE));
@@ -136,6 +138,12 @@ public class ExternalRowLevelMergePlanBuilder {
                 "Only the last not matched clause could without case predicate.",
                 matchedClauses.size(), new NullLiteral(IntegerType.INSTANCE));
         Expression label = MergeUtils.selectBranch(new Not(new IsNull(rowIdExpr)), matchedLabel, inserted);
+        // The bottom-up DEFAULT rewrite skips ShortCircuitIf children. Resolve target defaults without
+        // evaluating any guarded branch, using the same writer schema as the assignments.
+        if (label.anyMatch(Default.class::isInstance) && table.hasWriteOnlyDefaults()) {
+            label = ConnectorWriteSchemaUtils.resolveDefaultReferences(
+                    label, columns, table, ctx, targetNameParts, targetAlias.orElse(null));
+        }
         return new UnboundAlias(label, BRANCH_LABEL);
     }
 
@@ -342,7 +350,7 @@ public class ExternalRowLevelMergePlanBuilder {
             finalProjections.add(buildInsertProjection(clause, columns, ctx, table, rowIdType));
         }
 
-        NamedExpression label = generateBranchLabel(rowIdExpr);
+        NamedExpression label = generateBranchLabel(rowIdExpr, ctx, table, columns);
         LogicalPlan plan = generateBasePlan();
         plan = injectRowIdColumn(plan, table);
         List<NamedExpression> outputProjections = new ArrayList<>();

@@ -97,9 +97,9 @@ public final class CreateTableInfoToConnectorRequestConverter {
         Map<String, String> generated = new LinkedHashMap<>();
         for (ColumnDefinition def : defs) {
             def.getGeneratedColumnDesc().ifPresent(desc -> {
-                ConnectorWriteRuleBinder.validateGeneration(desc.getExpression(), ordinary);
                 // CompoundPredicate.toSql() uses AND[...] and OR[...], which are not executable SQL.
-                generated.put(def.getName(), desc.getOriginalSql());
+                generated.put(def.getName(), ConnectorWriteRuleBinder.generationSql(
+                        desc.getOriginalSql(), desc.getExpression(), ordinary));
             });
         }
         return generated;

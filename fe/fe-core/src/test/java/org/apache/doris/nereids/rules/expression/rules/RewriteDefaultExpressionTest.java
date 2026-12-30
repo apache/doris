@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.expression.rules;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
@@ -61,6 +62,33 @@ public class RewriteDefaultExpressionTest extends ExpressionRewriteTestHelper {
 
         Assertions.assertEquals(
                 TypeCoercionUtils.castIfNotSameType(PARSER.parseExpression("9"), IntegerType.INSTANCE), rewritten);
+    }
+
+    @Test
+    public void unsetFieldIdsMatchOnlyOneColumnByName() {
+        SlotReference score = scoreSlot(true);
+        score.getOriginalColumn().get().setUniqueId(Column.COLUMN_UNIQUE_ID_INIT_VALUE);
+        Column first = new Column("id", PrimitiveType.INT, true);
+        first.setConnectorDefaultValueSql("1");
+        Column second = new Column("SCORE", PrimitiveType.INT, true);
+        second.setConnectorDefaultValueSql("7");
+        StatementContext statement = cascadesContext.getStatementContext();
+        statement.setConnectorWriteSchema(TABLE_ID, ImmutableList.of(first, second));
+        Assertions.assertEquals(new IntegerLiteral(7), executor.rewrite(new Default(score), context));
+        statement.setConnectorWriteSchema(TABLE_ID, ImmutableList.of(first, second, new Column(second)));
+        Assertions.assertThrows(AnalysisException.class, () -> executor.rewrite(new Default(score), context));
+        statement.setConnectorWriteSchema(TABLE_ID, ImmutableList.of(first));
+        Assertions.assertThrows(AnalysisException.class, () -> executor.rewrite(new Default(score), context));
+    }
+
+    @Test
+    public void mappedColumnsCannotFallBackToReusedNames() {
+        SlotReference score = scoreSlot(true);
+        Column replacement = new Column("score", PrimitiveType.INT, true);
+        replacement.setUniqueId(FIELD_ID + 1);
+        replacement.setConnectorDefaultValueSql("1");
+        cascadesContext.getStatementContext().setConnectorWriteSchema(TABLE_ID, ImmutableList.of(replacement));
+        Assertions.assertThrows(AnalysisException.class, () -> executor.rewrite(new Default(score), context));
     }
 
     @Test

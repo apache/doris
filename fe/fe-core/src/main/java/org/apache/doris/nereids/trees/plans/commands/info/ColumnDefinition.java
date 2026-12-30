@@ -67,6 +67,7 @@ public class ColumnDefinition {
     // Distinguishes an explicit NULL/NOT NULL clause from the parser's default nullability.
     private final boolean nullableSpecified;
     private Optional<DefaultValue> defaultValue;
+    private String decodedStringDefault;
     private Optional<DefaultValue> onUpdateDefaultValue = Optional.empty();
     private final String comment;
     // Distinguishes an explicit COMMENT '' clause from an omitted COMMENT clause.
@@ -207,6 +208,11 @@ public class ColumnDefinition {
 
     public boolean hasDefaultValue() {
         return defaultValue.isPresent();
+    }
+
+    /** Capture SQL mode at parse time. Connector DDL consumes values, while OLAP keeps its catalog spelling. */
+    public void setDecodedStringDefault(String decodedStringDefault) {
+        this.decodedStringDefault = decodedStringDefault;
     }
 
     public boolean hasOnUpdateDefaultValue() {
@@ -418,6 +424,9 @@ public class ColumnDefinition {
 
     private void validateInternal(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet,
             boolean isEnableMergeOnWrite, KeysType keysType, boolean nestedColumn, boolean isSystemGeneratedTable) {
+        if (!isOlap && decodedStringDefault != null) {
+            defaultValue = Optional.of(new DefaultValue(decodedStringDefault));
+        }
         try {
             // if enableAddHiddenColumn is true, can add hidden column.
             // So does not check if the column name starts with __DORIS_

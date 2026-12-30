@@ -136,6 +136,7 @@ final class DeltaLakeSchemaBuilder {
     private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,
             boolean nullableStructFields) {
         List<ConnectorColumn> columns = new ArrayList<>();
+        boolean mapped = hasColumnMapping(snapshot);
         for (StructField field : snapshot.getSchema().fields()) {
             String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
             // Root names stay remote names, matching partition keys and column handles. The engine
@@ -144,6 +145,9 @@ final class DeltaLakeSchemaBuilder {
                     DeltaLakeTypeMapping.toConnectorType(field.getDataType(),
                             mapTimestampTz, mapVarbinary, nullableStructFields),
                     comment, field.isNullable(), null);
+            if (mapped) {
+                column = column.withUniqueId(Math.toIntExact(field.getMetadata().getLong(COLUMN_ID)));
+            }
             if (field.getDataType() instanceof TimestampType) {
                 column = column.withTimeZone();
             }
@@ -157,7 +161,11 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static TDeltaLakeColumnMappingMode columnMappingMode(Snapshot snapshot) {
-        String mode = snapshot.getTableProperties().getOrDefault("delta.columnMapping.mode", "none");
+        return columnMappingMode(snapshot.getTableProperties());
+    }
+
+    static TDeltaLakeColumnMappingMode columnMappingMode(Map<String, String> properties) {
+        String mode = properties.getOrDefault("delta.columnMapping.mode", "none");
         if ("none".equalsIgnoreCase(mode)) {
             return TDeltaLakeColumnMappingMode.NONE;
         }

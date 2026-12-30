@@ -828,7 +828,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
             String mappedName = metadata.fromRemoteColumnName(session, dbName, tableName, col.getName());
             if (!mappedName.equals(col.getName())) {
                 ConnectorColumn remapped = new ConnectorColumn(mappedName, col.getType(),
-                        col.getComment(), col.isNullable(), col.getDefaultValue(), col.isKey());
+                        col.getComment(), col.isNullable(), col.getDefaultValue(), col.isKey())
+                        .withUniqueId(col.getUniqueId());
                 // Preserve the WITH_TIMEZONE marker across the name remap (the 6-arg ctor defaults it off)
                 // so DESC still shows the Extra marker for renamed/explicitly-mapped TZ columns.
                 if (col.isWithTimeZone()) {

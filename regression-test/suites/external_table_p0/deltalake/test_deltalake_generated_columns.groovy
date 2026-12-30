@@ -30,6 +30,51 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         sql "refresh table generated_by_doris"
         assertSparkDorisResultEquals(reference("select id, x, x * 2 from ${created} order by id"),
                 sql("select * from generated_by_doris order by id"))
+        reference("alter table ${created} add columns (extra int)")
+        sql "refresh table generated_by_doris"
+        sql "insert into generated_by_doris (id, x) values (3, 11)"
+        assertSparkDorisResultEquals(reference("select id, x, x * 2, extra from ${created} order by id"),
+                sql("select * from generated_by_doris order by id"))
+
+        sql "drop table if exists mismatched_width"
+        test {
+            sql "create table mismatched_width (x int, g bigint generated always as (x))"
+            exception "Generated expression type does not match column g"
+        }
+        test {
+            sql "create table mismatched_width (x bigint, g int generated always as (x))"
+            exception "Generated expression type does not match column g"
+        }
+
+        sql "drop table if exists generated_escapes"
+        def previousMode = sql("select @@sql_mode")[0][0]
+        try {
+            sql "set sql_mode = ''"
+            sql "create table generated_escapes (id int, tag string generated always as ('a\\nb'))"
+            sql "insert into generated_escapes (id) values (1)"
+            sql "set sql_mode = 'NO_BACKSLASH_ESCAPES'"
+            sql "insert into generated_escapes (id) values (2)"
+            test {
+                sql "insert into generated_escapes values (3, 'a\\nb')"
+                exception "Generated column mismatch"
+            }
+            assertSparkDorisResultEquals(reference("select 1, '610A62' union all select 2, '610A62' order by 1"),
+                    sql("select id, hex(tag) from generated_escapes order by id"))
+        } finally {
+            sql "set sql_mode = '${previousMode}'"
+        }
+
+        sql "drop table if exists generated_exponent"
+        sql """create table generated_exponent (`1E0` decimal(1,0),
+                g decimal(1,0) generated always as (1E0), tag string generated always as ('O''Brien'))"""
+        sql "insert into generated_exponent (`1E0`) values (7)"
+        String exponent = "delta.`${support.warehouse}/m7_generated/generated_exponent`"
+        reference("alter table ${exponent} add columns (extra int)")
+        reference("insert into ${exponent} (`1E0`) values (8)")
+        sql "refresh table generated_exponent"
+        assertSparkDorisResultEquals(reference("""select * from values (7,1,'4F27427269656E'),
+                (8,1,'4F27427269656E') as expected(id,g,tag) order by id"""),
+                sql("select cast(`1E0` as int), cast(g as int), hex(tag) from generated_exponent order by 1"))
         sql "drop table if exists incompatible_generation"
         test {
             sql "create table incompatible_generation (id int, f double generated always as (id))"

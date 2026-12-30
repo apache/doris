@@ -4345,8 +4345,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             }
         }
         Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
-        return new ColumnDefinition(colName, colType, isKey, aggType, nullableType, autoIncInitValue, defaultValue,
-                onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
+        ColumnDefinition definition = new ColumnDefinition(colName, colType, isKey, aggType, nullableType,
+                autoIncInitValue, defaultValue, onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
+        if (ctx.stringValue != null && colType.isStringLikeType()) {
+            definition.setDecodedStringDefault(SqlLiteralUtils.parseStringLiteral(ctx.stringValue.getText()));
+        }
+        return definition;
     }
 
     @Override

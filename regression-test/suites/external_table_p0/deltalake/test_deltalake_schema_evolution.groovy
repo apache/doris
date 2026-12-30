@@ -80,6 +80,29 @@ suite("test_deltalake_schema_evolution", "p0,external,deltalake,external_docker"
         assertSparkDorisResultEquals(reference("select * from ${clusterSource} order by k"),
                 sql("select * from clustered_evolution order by k"))
 
+        sql "drop table if exists missing_stats"
+        sql """create table missing_stats (k int, region int)
+               properties ('delta.dataSkippingNumIndexedCols'='1')"""
+        sql "insert into missing_stats values (1, 10)"
+        test {
+            sql "alter table missing_stats cluster by (region)"
+            exception "statistics configuration excludes clustering column"
+        }
+        sql """alter table missing_stats set ('delta.dataSkippingNumIndexedCols'='2')"""
+        def oldVersion = sql('select max(version) from `missing_stats$history`')
+        test {
+            sql "alter table missing_stats cluster by (region)"
+            exception "Missing Delta clustering statistics"
+        }
+        assertEquals(oldVersion, sql('select max(version) from `missing_stats$history`'))
+        sql "alter table missing_stats cluster by (k)"
+        sql "insert into missing_stats values (2, 20)"
+        long newVersion = sql('select max(version) from `missing_stats$history`')[0][0] as long
+        def stats = json.parseText(actions("missing_stats", newVersion).find { it.add }.add.stats)
+        assertEquals(2, stats.minValues.k)
+        assertEquals(2, stats.maxValues.k)
+        assertEquals(0, stats.nullCount.k)
+
         sql "drop table if exists nested_evolution"
         String nested = "delta.`${root}/nested_evolution`"
         reference("""create table ${nested} (id int, s struct<x:int>, a array<struct<x:int>>,

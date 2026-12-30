@@ -101,11 +101,7 @@ public final class ConnectorWriteSchemaUtils {
                     && ((SlotReference) reference).getOriginalTable()
                             .map(table -> table.getId() == targetTable.getId()).orElse(false)) {
                 Column referencedColumn = ((SlotReference) reference).getOriginalColumn().get();
-                column = columns.stream()
-                        .filter(candidateColumn ->
-                                candidateColumn.getUniqueId() == referencedColumn.getUniqueId())
-                        .findFirst()
-                        .orElse(null);
+                column = findWriteColumn(columns, referencedColumn).orElse(null);
             } else {
                 throw new AnalysisException("DEFAULT requires a target column reference");
             }
@@ -117,6 +113,25 @@ public final class ConnectorWriteSchemaUtils {
             // must bind against the column's type, as the bound DEFAULT rewrite does.
             return TypeCoercionUtils.castUnbound(resolveDefault(column), DataType.fromCatalogType(column.getType()));
         });
+    }
+
+    /** Resolve a bound read slot on the pinned target. Unset field IDs are not column identities. */
+    public static Optional<Column> findWriteColumn(List<Column> columns, Column read) {
+        Column match = null;
+        for (Column candidate : columns) {
+            if (candidate.getUniqueId() != read.getUniqueId()) {
+                continue;
+            }
+            if (read.getUniqueId() == Column.COLUMN_UNIQUE_ID_INIT_VALUE
+                    && !candidate.getName().equalsIgnoreCase(read.getName())) {
+                continue;
+            }
+            if (match != null) {
+                throw new AnalysisException("Ambiguous write column for DEFAULT(" + read.getName() + ")");
+            }
+            match = candidate;
+        }
+        return Optional.ofNullable(match);
     }
 
     /** Parse the catalog default expression for a connector write column. */

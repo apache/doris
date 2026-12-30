@@ -1249,8 +1249,8 @@ public class CreateTableInfo {
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
                 if (!targetIsInternalCatalog) {
-                    ConnectorWriteRuleBinder.validateGenerationType(column.getName(), expr.getDataType(),
-                            column.getType());
+                    ConnectorWriteRuleBinder.validateGenerationType(column.getName(), boundSlotExpression,
+                            expr.getDataType(), column.getType());
                 }
                 TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);

@@ -57,5 +57,37 @@ suite("test_deltalake_column_defaults", "p0,external,deltalake,external_docker")
                 sql("select * from with_defaults order by id"))
         assertSparkDorisResultEquals(reference("select 7, 9, 'spark', 42"),
                 sql("select * from with_defaults where id = 7"))
+
+        ["none", "name", "id"].each { mode ->
+            String table = "predicate_defaults_" + mode
+            sql "drop table if exists ${table}"
+            sql """create table ${table} (a int default '1', b int default '7', c int)
+                    properties ('delta.columnMapping.mode'='${mode}')"""
+            sql "insert into ${table} values (10, 1, 0), (20, 7, 0)"
+            sql "update ${table} set c = 99 where b = default(b)"
+            assertSparkDorisResultEquals(reference("select 10, 1, 0 union all select 20, 7, 99 order by 1"),
+                    sql("select * from ${table} order by a"))
+            sql """merge into ${table} t using (select 10 as a union all select 20) s
+                   on t.a = s.a and t.b = default(t.b)
+                   when matched then update set c = 100"""
+            assertSparkDorisResultEquals(reference("select 10, 1, 0 union all select 20, 7, 100 order by 1"),
+                    sql("select * from ${table} order by a"))
+            sql """merge into ${table} t using (select 10 as a union all select 20) s
+                   on t.a = s.a when matched and t.b = default(t.b) then update set c = 101"""
+            assertSparkDorisResultEquals(reference("select 10, 1, 0 union all select 20, 7, 101 order by 1"),
+                    sql("select * from ${table} order by a"))
+        }
+
+        sql "drop table if exists quoted_defaults"
+        sql "create table quoted_defaults (id int, s string default 'O''Brien')"
+        sql "insert into quoted_defaults (id) values (1)"
+        String quoted = "delta.`${support.warehouse}/m7_defaults/quoted_defaults`"
+        reference("insert into ${quoted} (id) values (2)")
+        sql "refresh table quoted_defaults"
+        sql "alter table quoted_defaults modify column s string default 'D''Angelo'"
+        sql "insert into quoted_defaults values (3, default)"
+        assertSparkDorisResultEquals(reference("""select * from values (1,'4F27427269656E'),
+                (2,'4F27427269656E'),(3,'4427416E67656C6F') as expected(id,s) order by id"""),
+                sql("select id, hex(s) from quoted_defaults order by id"))
     }
 }

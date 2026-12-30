@@ -86,6 +86,22 @@ public class CreateTableInfoToConnectorRequestConverterTest {
     }
 
     @Test
+    public void externalStringDefaultsAreDecodedOnceFromSql() {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+            scope.call();
+            CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
+                    "CREATE TABLE t (s STRING DEFAULT 'O''Brien')");
+            var info = create.getCreateTableInfo();
+            var column = info.getColumnDefinitions().get(0);
+            column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
+            column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
+            var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+            Assertions.assertEquals("O'Brien", request.getColumns().get(0).getDefaultValue());
+            Assertions.assertEquals("O'Brien", column.translateToCatalogStyleForSchemaChange().getDefaultValue());
+        }
+    }
+
+    @Test
     public void generatedColumnExpressionsRemainSeparateFromDefaults() {
         ColumnDefinition id = new ColumnDefinition("id", IntegerType.INSTANCE, true);
         ColumnDefinition out = new ColumnDefinition("derived", IntegerType.INSTANCE, true);

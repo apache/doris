@@ -27,6 +27,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -229,7 +230,8 @@ public class ExternalRowLevelMergePlanBuilderTest {
         ExternalRowLevelMergePlanBuilder builder = new ExternalRowLevelMergePlanBuilder(
                 ImmutableList.of("test_catalog", "test_db", "test_table"),
                 Optional.empty(), Optional.empty(), source, BooleanLiteral.TRUE,
-                ImmutableList.of(new MergeMatchedClause(Optional.empty(),
+                ImmutableList.of(new MergeMatchedClause(Optional.of(
+                        new EqualTo(new UnboundSlot("c2"), new Default(new UnboundSlot("c2")))),
                         ImmutableList.of(new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1))), false)),
                 ImmutableList.of(new MergeNotMatchedClause(Optional.empty(), ImmutableList.of("c1"),
                         ImmutableList.of(new UnboundAlias(new IntegerLiteral(5))))));
@@ -240,6 +242,7 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Column omitted = new Column("c2", ScalarType.createType(PrimitiveType.INT));
         omitted.setConnectorDefaultValueSql("4242");
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.hasWriteOnlyDefaults()).thenReturn(true);
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
                 Mockito.mock(PluginDrivenExternalTable.WriteSchemaSnapshot.class);
         Mockito.when(table.getName()).thenReturn("test_table");
@@ -250,6 +253,12 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Mockito.doReturn(ImmutableList.of(assigned, omitted, rowId)).when(table).getFullSchema();
 
         LogicalPlan plan = builder.buildMergePlan(ctx, table);
+
+        LogicalProject<?> branches = (LogicalProject<?>) plan.child(0).child(0).child(0);
+        Expression label = branches.getProjects().get(branches.getProjects().size() - 1);
+        Assertions.assertFalse(label.anyMatch(Default.class::isInstance));
+        Assertions.assertTrue(label.anyMatch(e -> isLiteral(e, "4242")), label.toString());
+        Assertions.assertFalse(label.anyMatch(e -> isLiteral(e, "4141")), label.toString());
 
         Expression c2 = ((LogicalProject<?>) plan.child(0)).getProjects().stream()
                 .filter(project -> project instanceof UnboundAlias

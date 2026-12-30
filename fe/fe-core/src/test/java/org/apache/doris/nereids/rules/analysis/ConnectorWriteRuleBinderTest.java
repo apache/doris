@@ -22,16 +22,20 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
@@ -39,6 +43,7 @@ import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.MemoTestUtils;
+import org.apache.doris.qe.SqlModeHelper;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -81,10 +86,31 @@ class ConnectorWriteRuleBinderTest {
 
     @Test
     void acceptsCompatibleWriterTypesAndRejectsAnUnwritableGeneration() {
-        ConnectorWriteRuleBinder.validateGenerationType("n", IntegerType.INSTANCE, TinyIntType.INSTANCE);
-        ConnectorWriteRuleBinder.validateGenerationType("s", VarcharType.createVarcharType(10), StringType.INSTANCE);
+        var n = new SlotReference("n", IntegerType.INSTANCE);
+        var s = new SlotReference("s", VarcharType.createVarcharType(10));
+        ConnectorWriteRuleBinder.validateGenerationType("s", s, s.getDataType(), StringType.INSTANCE);
+        for (var target : List.of(TinyIntType.INSTANCE, BigIntType.INSTANCE, DoubleType.INSTANCE)) {
+            Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.validateGenerationType(
+                    "f", n, n.getDataType(), target));
+        }
+        var doubled = new Multiply(n, new TinyIntLiteral((byte) 2));
+        ConnectorWriteRuleBinder.validateGenerationType("g", doubled, BigIntType.INSTANCE, IntegerType.INSTANCE);
         Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.validateGenerationType(
-                "f", IntegerType.INSTANCE, DoubleType.INSTANCE));
+                "g", doubled, BigIntType.INSTANCE, BigIntType.INSTANCE));
+    }
+
+    @Test
+    void rejectsSessionDependentDefinitionsAndKeepsLiteralParsing() {
+        String sql = "'a\\nb'";
+        NereidsParser parser = new NereidsParser();
+        var escaped = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> parser.parseExpression(sql));
+        var literal = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
+                () -> parser.parseExpression(sql));
+        Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(sql, escaped, Set.of()));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ConnectorWriteRuleBinder.generationSql(sql, literal, Set.of()));
+        Assertions.assertEquals("CAST(1 AS DECIMAL(1,0))",
+                ConnectorWriteRuleBinder.generationSql("1E0", parser.parseExpression("(1E0)"), Set.of()));
     }
 
     @Test

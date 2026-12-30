@@ -413,6 +413,9 @@ class DeltaLakeAlterTableTest {
         FieldMetadata replacement = after.getSchema().get("Part").getMetadata();
         Assertions.assertTrue(replacement.getLong(ID) > old.getLong(ID));
         Assertions.assertNotEquals(old.getString(PHYSICAL), replacement.getString(PHYSICAL));
+        int replacementId = Math.toIntExact(replacement.getLong(ID));
+        Assertions.assertEquals(replacementId, DeltaLakeSchemaBuilder.columns(after, true, true).get(0).getUniqueId());
+        Assertions.assertEquals(replacementId, DeltaLakeSchemaBuilder.writeColumns(after).get(0).getUniqueId());
         assertSingleDataRow(after, null, 7);
         assertSingleDataRow(before, 7, 11);
     }
@@ -531,6 +534,40 @@ class DeltaLakeAlterTableTest {
         Assertions.assertEquals(2, latest().getVersion());
         Assertions.assertNotEquals(before.getSchema().get("Part").getMetadata().getLong(ID),
                 latest().getSchema().get("Part").getMetadata().getLong(ID));
+    }
+
+    @Test
+    void clusteringRequiresStatisticsOnEveryLiveFile() throws Exception {
+        ConnectorTableHandle handle = create(Map.of(MODE, "name"), false);
+        appendPhysicalRow(latest(), 7, 11);
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setClusteringColumns(null, handle, List.of("Part")));
+        Assertions.assertTrue(error.getMessage().contains("old.parquet"), error.getMessage());
+        Assertions.assertEquals(1, latest().getVersion());
+        Assertions.assertTrue(latest().getClusteringColumnInfos().isEmpty());
+    }
+
+    @Test
+    void clusteringUsesPostAlterStatisticsPolicy() {
+        String limit = "delta.dataSkippingNumIndexedCols";
+        ConnectorTableHandle handle = create(Map.of(limit, "1"), false);
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setClusteringColumns(null, handle, List.of("Part")));
+        Assertions.assertEquals(0, latest().getVersion());
+        ddl.setTableProperties(null, handle, Map.of(DeltaLakeDdl.CLUSTERING_COLUMNS, "Part", limit, "2"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, Map.of(limit, "1")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, Map.of("delta.dataSkippingStatsColumns", "Key")));
+        Assertions.assertEquals(1, latest().getVersion());
+        ddl.setClusteringColumns(null, handle, List.of("Key"));
+        ddl.setTableProperties(null, handle, Map.of(limit, "1"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.reorderColumns(null, handle, List.of("Part", "Key")));
+        Assertions.assertEquals(3, latest().getVersion());
+        ddl.setClusteringColumns(null, handle, List.of());
+        ddl.reorderColumns(null, handle, List.of("Part", "Key"));
+        Assertions.assertEquals(5, latest().getVersion());
     }
 
     @Test

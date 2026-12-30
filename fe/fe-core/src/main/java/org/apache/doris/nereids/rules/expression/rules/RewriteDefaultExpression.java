@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.plans.commands.ConnectorWriteSchemaUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -134,8 +135,6 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
     private static Optional<Column> pinnedWriteColumn(StatementContext statementContext, TableIf table,
             Column readColumn) {
         return statementContext.getConnectorWriteSchema(table.getId())
-                .flatMap(columns -> columns.stream()
-                        .filter(column -> column.getUniqueId() == readColumn.getUniqueId())
-                        .findFirst());
+                .flatMap(columns -> ConnectorWriteSchemaUtils.findWriteColumn(columns, readColumn));
     }
 }

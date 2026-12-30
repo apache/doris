@@ -26,10 +26,10 @@ import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -45,9 +45,13 @@ import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -55,6 +59,9 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.qe.SqlModeHelper;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -106,9 +113,10 @@ public final class ConnectorWriteRuleBinder {
             if (index == null) {
                 throw new AnalysisException("Unknown generated column " + name);
             }
-            Expression computed = bind(entry.getValue(), ordinary, child, context);
+            Expression resolved = resolve(entry.getValue(), ordinary);
+            Expression computed = analyze(resolved, child, context);
             DataType type = DataType.fromCatalogType(columns.get(index - offset).getType());
-            validateGenerationType(name, computed.getDataType(), type);
+            validateGenerationType(name, resolved, computed.getDataType(), type);
             if (!computed.getDataType().equals(type)) {
                 // An implicit narrowing must never turn a non-null expression into a null generated value.
                 computed = new Cast(computed, type, true, true);
@@ -138,7 +146,7 @@ public final class ConnectorWriteRuleBinder {
             Map<String, Slot> row = slots(result.getOutput(), positions);
             Set<Expression> checks = new LinkedHashSet<>();
             for (var entry : rules.getChecks().entrySet()) {
-                Expression predicate = bind(entry.getValue(), row, result, context);
+                Expression predicate = analyze(resolve(entry.getValue(), row), result, context);
                 if (!predicate.getDataType().isBooleanType()) {
                     throw new AnalysisException("Connector check requires a boolean expression: " + entry.getKey());
                 }
@@ -164,41 +172,79 @@ public final class ConnectorWriteRuleBinder {
     }
 
     /** Reject definitions at CREATE time that the connector writer could never bind. */
-    public static void validateGenerationType(String name, DataType actual, DataType target) {
+    public static void validateGenerationType(String name, Expression resolved, DataType actual, DataType target) {
+        // Persisted SQL has no implicit sink cast. Check it before Nereids widens arithmetic operands,
+        // even when the wider Doris result happens to match the declared type.
+        if (actual.isIntegralType()) {
+            actual = integralResultType(resolved);
+        }
         // A connector can expose CHAR and VARCHAR as STRING in the pinned write schema.
-        if (!actual.equals(target) && !(actual.isIntegralType() && target.isIntegralType())
-                && !(actual.isStringLikeType() && target.isStringLikeType())) {
+        if (!actual.equals(target) && !(actual.isStringLikeType() && target.isStringLikeType())) {
             throw new AnalysisException("Generated expression type does not match column " + name);
         }
     }
 
-    /** Validate the same subset before persisting a generation expression in an external table. */
-    public static void validateGeneration(Expression expression, Set<String> ordinaryColumns) {
+    private static DataType integralResultType(Expression expr) {
+        if (expr instanceof BinaryArithmetic binary) {
+            return binary.getDataTypeForOthers(integralResultType(binary.left()), integralResultType(binary.right()));
+        }
+        // The supported calendar functions return INT in Spark SQL. Unsuffixed integer literals
+        // also start at INT there, whereas the Doris parser chooses the smallest fitting type.
+        if (expr instanceof UnboundFunction || expr instanceof IntegerLikeLiteral
+                && (expr.getDataType().isTinyIntType() || expr.getDataType().isSmallIntType())) {
+            return IntegerType.INSTANCE;
+        }
+        return expr.getDataType();
+    }
+
+    /** Keep compound SQL intact and preserve the type and value of literal generation expressions. */
+    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns) {
         validate(expression);
+        if (!parseStoredExpression(sql).equals(expression)) {
+            throw new AnalysisException("Generated expression changes meaning under the connector SQL mode");
+        }
         expression.foreach(node -> {
             if (node instanceof UnboundSlot ref && !ordinaryColumns.contains(ref.getNameParts().get(0))) {
                 throw new AnalysisException("Cannot reference another generated column: " + ref.getName());
             }
         });
+        if (expression instanceof DecimalV3Literal decimal) {
+            // Spark otherwise infers DOUBLE for 1E0, and INT for its plain spelling 1.
+            DecimalV3Type type = (DecimalV3Type) decimal.getDataType();
+            return "CAST(" + decimal.getStringValue() + " AS DECIMAL("
+                    + type.getPrecision() + "," + type.getScale() + "))";
+        }
+        if (expression instanceof StringLikeLiteral text) {
+            // Spark treats adjacent quoted literals as concatenation, so use a backslash for apostrophes.
+            return "'" + text.getStringValue().replace("\\", "\\\\").replace("'", "\\'") + "'";
+        }
+        return sql;
     }
 
-    static Expression bind(String sql, Map<String, Slot> slots, Plan input, CascadesContext context) {
-        Expression parsed = new NereidsParser().parseExpression(sql);
-        if (parsed instanceof UnboundAlias) {
-            parsed = parsed.child(0);
-        }
+    private static Expression parseStoredExpression(String sql) {
+        // Stored expressions outlive the session. Force the full grammar (e.g. 1E0 is not a column name).
+        Expression parsed = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT,
+                () -> new NereidsParser().parseExpression("(" + sql + ")"));
+        return parsed instanceof UnboundAlias ? parsed.child(0) : parsed;
+    }
+
+    private static Expression resolve(String sql, Map<String, Slot> slots) {
+        Expression parsed = parseStoredExpression(sql);
         validate(parsed);
-        return new ExpressionAnalyzer(input, new Scope(List.of()), context, false, false) {
-            @Override
-            public Expression visitUnboundSlot(UnboundSlot ref, ExpressionRewriteContext rewrite) {
-                Slot slot = slots.get(ref.getNameParts().get(0));
-                if (slot == null) {
-                    throw new AnalysisException("Unknown or generated column in connector expression: "
-                            + ref.getName());
-                }
-                return slot;
+        return parsed.rewriteDownShortCircuit(node -> {
+            if (!(node instanceof UnboundSlot ref)) {
+                return node;
             }
-        }.analyze(parsed);
+            Slot slot = slots.get(ref.getNameParts().get(0));
+            if (slot == null) {
+                throw new AnalysisException("Unknown or generated column in connector expression: " + ref.getName());
+            }
+            return slot;
+        });
+    }
+
+    private static Expression analyze(Expression expression, Plan input, CascadesContext context) {
+        return new ExpressionAnalyzer(input, new Scope(List.of()), context, false, false).analyze(expression);
     }
 
     // Restrict the parsed tree before function resolution. No subqueries, qualified references, variables,
@@ -209,7 +255,8 @@ public final class ConnectorWriteRuleBinder {
         }
         boolean supported = expr instanceof ComparisonPredicate || expr instanceof IsNull || expr instanceof And
                 || expr instanceof Or || expr instanceof Not || expr instanceof Add || expr instanceof Subtract
-                || expr instanceof Multiply || expr instanceof Cast cast && cast.getDataType().isDateV2Type();
+                || expr instanceof Multiply || expr instanceof Cast cast && (cast.getDataType().isDateV2Type()
+                || cast.getDataType().isDecimalV3Type() && cast.child(0) instanceof NumericLiteral);
         if (expr instanceof UnboundFunction function) {
             supported = function.getDbName() == null && !function.isDistinct() && function.arity() == 1
                     && Set.of("year", "month", "day", "dayofmonth").contains(

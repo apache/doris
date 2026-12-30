@@ -168,6 +168,16 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void rejectsClusteredFileWithoutRequiredColumnStatistics() throws Exception {
+        create(DATA, DataLayoutSpec.clustered(List.of(new Column("id"))), Map.of());
+        var writer = txn(latest(), QUERY);
+        report(writer, QUERY, 1);
+        var error = Assertions.assertThrows(DorisConnectorException.class, writer::commit);
+        Assertions.assertTrue(error.getMessage().contains("clustering statistics"), error.getMessage());
+        Assertions.assertEquals(0, latest().getVersion());
+    }
+
+    @Test
     void clusterDomainFollowsPhysicalNamesAcrossSchemaEvolutionAndWrites() throws Exception {
         create(DATA.add("payload", StringType.STRING),
                 DataLayoutSpec.clustered(List.of(new Column("id"), new Column("payload"))),
@@ -179,11 +189,15 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         DeltaLakeAlterTable.renameColumn(runtime.engine, location, tableId, "id", "renamed");
         DeltaLakeAlterTable.addColumns(runtime.engine, location, tableId, List.of(
                 new ConnectorColumn("extra", ConnectorType.of("INT"), null, true, null)), null);
+        String id = DeltaLakePartitionValues.logKey(initial.getSchema().get("id"), true);
+        String payload = DeltaLakePartitionValues.logKey(initial.getSchema().get("payload"), true);
+        var stats = new TDeltaLakeColumnStats().setMinValues(Map.of(id, "17")).setMaxValues(Map.of(id, "17"))
+                .setNullCounts(Map.of(id, 0L, payload, 1L));
         var writer = txn(latest(), QUERY);
-        writer.addCommitData(serialize(data("ab/" + name(QUERY, 1), List.of())));
+        writer.addCommitData(serialize(data("ab/" + name(QUERY, 1), List.of()).setColumnStats(stats)));
         writer.commit();
         var replace = overwrite(latest(), DeltaLakeOverwrite.Mode.WHOLE_TABLE, Map.of());
-        replace.addCommitData(serialize(data("cd/" + name(QUERY, 2), List.of())));
+        replace.addCommitData(serialize(data("cd/" + name(QUERY, 2), List.of()).setColumnStats(stats)));
         replace.commit();
         Snapshot after = latest();
         Assertions.assertEquals(domain, after.getDomainMetadata("delta.clustering").orElseThrow());

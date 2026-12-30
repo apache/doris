@@ -27,6 +27,7 @@ import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.hash.Hashing;
@@ -246,6 +247,7 @@ final class DeltaKernelCompat {
                     System::currentTimeMillis);
         }
         validateDdl(tablePath, transaction.getProtocol(), metadata, catalog);
+        validateClusteringPolicy(transaction, metadata);
         try {
             commitDdl(engine, transaction, guard);
             Metadata committed = preparedMetadata(transaction, null);
@@ -337,6 +339,84 @@ final class DeltaKernelCompat {
         });
     }
 
+    private static List<Column> validateClusteringPolicy(TransactionImpl transaction, Metadata metadata) {
+        List<Column> keys = transaction.getEffectiveClusteringColumns().orElse(List.of());
+        if (!keys.isEmpty()) {
+            // Clustering and partitioning are mutually exclusive. Validate the post-DDL schema and
+            // configuration together, including a reorder that moves a key beyond the indexed prefix.
+            Map<String, String> properties = metadata.getConfiguration();
+            new DeltaLakeWriteSchema(metadata.getSchema(), DeltaLakeSchemaBuilder.columnMappingMode(properties),
+                    List.of(), false, properties).requireClusteringStats(keys);
+        }
+        return keys;
+    }
+
+    private static List<Column> physicalClusteringKeys(Snapshot snapshot) {
+        return snapshot.getClusteringColumnInfos().orElse(List.of()).stream()
+                .map(info -> info.getPhysicalColumn()).toList();
+    }
+
+    private static void checkNewClusteringKeys(Engine engine, Snapshot snapshot, List<Column> keys) {
+        if (keys.isEmpty()) {
+            return;
+        }
+        List<Column> previous = physicalClusteringKeys(snapshot);
+        List<Column> added = keys.stream().filter(key -> !previous.contains(key)).toList();
+        if (added.isEmpty()) {
+            return;
+        }
+        // Check the live AddFiles of this OCC attempt, including stats_parsed-only checkpoints.
+        try {
+            visitFiles(engine, snapshot, add -> true, add -> {
+                requireClusteringStats(add, added);
+                return true;
+            });
+        } catch (IOException e) {
+            throw new DorisConnectorException("Cannot read Delta clustering statistics", e);
+        }
+    }
+
+    private static JsonNode statistic(JsonNode stats, String kind, Column key) {
+        JsonNode value = stats.path(kind);
+        for (String part : key.getNames()) {
+            value = value.path(part);
+        }
+        return value;
+    }
+
+    private static boolean hasBound(JsonNode value) {
+        return value.isValueNode() && !value.isNull();
+    }
+
+    private static void requireClusteringStats(AddFile add, List<Column> keys) {
+        JsonNode stats;
+        try {
+            stats = WRITE_METADATA_JSON.readTree(add.getStatsJson().orElse("{}"));
+        } catch (JsonProcessingException e) {
+            throw new DorisConnectorException("Invalid Delta file statistics for " + add.getPath(), e);
+        }
+        JsonNode records = stats.path("numRecords");
+        long deleted = add.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L);
+        if (!records.isIntegralNumber() || !records.canConvertToLong() || records.longValue() < deleted) {
+            throw new DorisConnectorException("Missing Delta clustering statistics for " + add.getPath()
+                    + ": invalid or absent numRecords");
+        }
+        // Wide bounds count physical rows. Tight bounds count only records surviving the deletion vector.
+        long count = records.longValue() - (stats.path("tightBounds").asBoolean(false) ? deleted : 0);
+        for (Column key : keys) {
+            JsonNode nulls = statistic(stats, "nullCount", key);
+            // All-null columns do not have lower and upper bounds.
+            boolean covered = nulls.isIntegralNumber() && nulls.canConvertToLong()
+                    && nulls.longValue() >= 0 && nulls.longValue() <= count
+                    && (nulls.longValue() == count || (hasBound(statistic(stats, "minValues", key))
+                    && hasBound(statistic(stats, "maxValues", key))));
+            if (!covered) {
+                throw new DorisConnectorException("Missing Delta clustering statistics for " + key
+                        + " in " + add.getPath());
+            }
+        }
+    }
+
     private static void alterTable(AlterTarget target, boolean requireSameSchema,
             Function<Snapshot, TransactionImpl> prepare) {
         StructType initialSchema = null;
@@ -365,7 +445,9 @@ final class DeltaKernelCompat {
             var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
             Snapshot wrapped = withCommitter(engine, snapshot, guard.wrap(snapshot.getCommitter()));
             TransactionImpl transaction = prepare.apply(wrapped);
-            validateDdl(tablePath, transaction.getProtocol(), preparedMetadata(transaction, null), target.catalog());
+            Metadata metadata = preparedMetadata(transaction, null);
+            validateDdl(tablePath, transaction.getProtocol(), metadata, target.catalog());
+            checkNewClusteringKeys(engine, snapshot, validateClusteringPolicy(transaction, metadata));
             try {
                 TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
                 if (!target.managed() || publishAlter(target, result.getVersion())) {
@@ -2087,6 +2169,7 @@ final class DeltaKernelCompat {
             if (removals instanceof RowChanges change) {
                 actions.addAll(change.replacements);
             }
+            List<Column> clustering = physicalClusteringKeys(snapshot);
             for (TDeltaLakeCommitData file : files) {
                 DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
                         file.getModificationTime(), Optional.of(schema.statistics(file)));
@@ -2096,6 +2179,10 @@ final class DeltaKernelCompat {
                 try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
                         Utils.singletonCloseableIterator(status), context)) {
                     Row generated = rows.next();
+                    if (!clustering.isEmpty()) {
+                        requireClusteringStats(new AddFile(generated.getStruct(SingleAction.ADD_FILE_ORDINAL)),
+                                clustering);
+                    }
                     if (isOptimize) {
                         String rel = filePathToRelative.get(file.getFilePath());
                         actions.add(((OptimizeFiles) removals).prepareAddAction(generated, rel));
