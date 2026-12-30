@@ -103,6 +103,32 @@ class DorisLexerStringLiteralTest {
     }
 
     @Test
+    void skipsModePredicatesForInsertValuesWithoutBackslashes() {
+        String row = "('plain', \"\", 'it''s', \"a\"\"b\")";
+        String sql = "INSERT INTO t VALUES " + row + ("," + row).repeat(127);
+        for (boolean noBackslashEscapes : new boolean[] {false, true}) {
+            Assertions.assertEquals(0, predicateCalls(sql, noBackslashEscapes));
+            new DorisSqlParser(noBackslashEscapes, false).parseStatement(sql);
+        }
+    }
+
+    @Test
+    void handlesDoubledQuotesBeforeAndAfterTheFirstBackslash() {
+        for (String quote : List.of("'", "\"")) {
+            String doubled = quote + quote;
+            String prefix = quote + "a" + doubled + "b\\";
+            assertSingleStringToken(prefix + quote + "c" + doubled + "d" + quote, false);
+            assertSingleStringToken(prefix + doubled + "c\\" + quote, true);
+
+            String dense = quote + "\\n".repeat(1024) + quote;
+            for (boolean noBackslashEscapes : new boolean[] {false, true}) {
+                assertSingleStringToken(dense, noBackslashEscapes);
+                Assertions.assertTrue(predicateCalls(dense, noBackslashEscapes) <= 2);
+            }
+        }
+    }
+
+    @Test
     void semanticPredicateCallsDoNotScaleWithStringLength() {
         int shortCount = predicateCalls(singleQuoted("a".repeat(16)), false);
         int longCount = predicateCalls(singleQuoted("a".repeat(4096)), false);

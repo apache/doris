@@ -681,15 +681,17 @@ COMMENT_START: '/*';
 ATSIGN: '@';
 DOUBLEATSIGN: '@@';
 
+// Both modes agree until the first backslash. Testing the mode there lets ANTLR
+// cache the transition on the opening quote and keeps predicates out of the loops.
 STRING_LITERAL
-    : '\'' (
-          {!isNoBackslashEscapes}? ('\\' . | '\'\'' | ~('\'' | '\\'))*
+    : '\'' ('\'\'' | ~('\'' | '\\'))* ('\\' (
+          {!isNoBackslashEscapes}? . ('\\' . | '\'\'' | ~('\'' | '\\'))*
         | {isNoBackslashEscapes}? ('\'\'' | ~('\''))*
-      ) '\''
-    | '"' (
-          {!isNoBackslashEscapes}? ('\\' . | '""' | ~('"' | '\\'))*
+      ))? '\''
+    | '"' ('""' | ~('"' | '\\'))* ('\\' (
+          {!isNoBackslashEscapes}? . ('\\' . | '""' | ~('"' | '\\'))*
         | {isNoBackslashEscapes}? ('""' | ~('"'))*
-      ) '"'
+      ))? '"'
     ;
 
 VARBINARY_LITERAL
