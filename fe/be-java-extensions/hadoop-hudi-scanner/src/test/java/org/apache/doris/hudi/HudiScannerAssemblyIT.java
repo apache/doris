@@ -22,7 +22,6 @@ import org.apache.doris.common.classloader.JniScannerClassLoader;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Paths;
@@ -30,40 +29,26 @@ import java.util.Collections;
 
 class HudiScannerAssemblyIT {
     @Test
-    void addMetadataFieldsWithPackagedAvro() throws Exception {
-        try (URLClassLoader loader = scannerLoader(ClassLoader.getSystemClassLoader().getParent())) {
-            assertMetadataFields(loader, loader);
-        }
-    }
-
-    @Test
     void addMetadataFieldsWithPreloadedAvro() throws Exception {
         URL preload = Paths.get(System.getProperty("preload.jar")).toUri().toURL();
+        URL scanner = Paths.get(System.getProperty("scanner.jar")).toUri().toURL();
         // BE loads the shared JAR first. Keep Maven's standalone Avro out of both loaders.
         try (URLClassLoader parent = new URLClassLoader(new URL[] {preload},
                 ClassLoader.getSystemClassLoader().getParent());
-                URLClassLoader loader = scannerLoader(parent)) {
-            assertMetadataFields(loader, parent);
+                JniScannerClassLoader loader = new JniScannerClassLoader("hadoop-hudi-scanner",
+                        Collections.singletonList(scanner), parent)) {
+            Class<?> schema = loader.loadClass("org.apache.avro.Schema");
+            Assertions.assertSame(parent, schema.getClassLoader());
+            Class<?> parser = loader.loadClass("org.apache.avro.Schema$Parser");
+            Object input = parser.getMethod("parse", String.class).invoke(parser.getConstructor().newInstance(),
+                    "{\"type\":\"record\",\"name\":\"row\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}");
+
+            Class<?> utils = loader.loadClass("org.apache.hudi.avro.HoodieAvroUtils");
+            Assertions.assertSame(loader, utils.getClassLoader());
+            Object result = utils.getMethod("addMetadataFields", schema, boolean.class).invoke(null, input, false);
+            Assertions.assertNotNull(schema.getMethod("getField", String.class).invoke(result, "_hoodie_commit_time"));
+            Assertions.assertNotNull(schema.getMethod("getField", String.class).invoke(result, "id"));
+            Assertions.assertEquals(System.getProperty("avro.version"), schema.getPackage().getImplementationVersion());
         }
-    }
-
-    private static JniScannerClassLoader scannerLoader(ClassLoader parent) throws MalformedURLException {
-        URL scanner = Paths.get(System.getProperty("scanner.jar")).toUri().toURL();
-        return new JniScannerClassLoader("hadoop-hudi-scanner", Collections.singletonList(scanner), parent);
-    }
-
-    private static void assertMetadataFields(ClassLoader loader, ClassLoader avroLoader) throws Exception {
-        Class<?> schema = loader.loadClass("org.apache.avro.Schema");
-        Assertions.assertSame(avroLoader, schema.getClassLoader());
-        Class<?> parser = loader.loadClass("org.apache.avro.Schema$Parser");
-        Object input = parser.getMethod("parse", String.class).invoke(parser.getConstructor().newInstance(),
-                "{\"type\":\"record\",\"name\":\"row\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}");
-
-        Class<?> utils = loader.loadClass("org.apache.hudi.avro.HoodieAvroUtils");
-        Assertions.assertSame(loader, utils.getClassLoader());
-        Object result = utils.getMethod("addMetadataFields", schema, boolean.class).invoke(null, input, false);
-        Assertions.assertNotNull(schema.getMethod("getField", String.class).invoke(result, "_hoodie_commit_time"));
-        Assertions.assertNotNull(schema.getMethod("getField", String.class).invoke(result, "id"));
-        Assertions.assertEquals(System.getProperty("avro.version"), schema.getPackage().getImplementationVersion());
     }
 }

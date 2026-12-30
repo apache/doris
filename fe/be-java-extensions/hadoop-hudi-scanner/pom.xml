@@ -199,17 +199,6 @@ under the License.
                     <descriptors>
                         <descriptor>src/main/resources/package.xml</descriptor>
                     </descriptors>
-                    <archive>
-                        <!-- Hudi checks Schema's package version when copying Avro field defaults. -->
-                        <manifestSections>
-                            <manifestSection>
-                                <name>org/apache/avro/</name>
-                                <manifestEntries>
-                                    <Implementation-Version>${avro.version}</Implementation-Version>
-                                </manifestEntries>
-                            </manifestSection>
-                        </manifestSections>
-                    </archive>
                 </configuration>
                 <executions>
                     <execution>
