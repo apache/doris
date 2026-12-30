@@ -2643,8 +2643,6 @@ TEST_F(FunctionSearchTest, TestBuildLeafQueryClucenePrefixOfAStopwordStaysAPrefi
 class SniiScoringFixture {
 public:
     SniiScoringFixture(int64_t index_id, uint32_t rows) : num_rows(rows) {
-        // support_phrase is what makes is_need_similarity_score accept a MATCH query type, which
-        // is the production gate the leaf builder consults before wiring up a score sink.
         _properties = {{INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_STANDARD},
                        {INVERTED_INDEX_PARSER_PHRASE_SUPPORT_KEY,
                         INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES}};

@@ -434,7 +434,7 @@ Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
     // A scoring query publishes its scores while it runs, so neither a cached bitmap nor a
     // leader's can answer it.
     const bool scoring = context->collection_similarity != nullptr &&
-                         IndexReaderHelper::is_need_similarity_score(query_type, &_index_meta);
+                         IndexReaderHelper::is_need_similarity_score(query_type);
     const bool allow_result_cache = !scoring && admission.cacheable;
     InvertedIndexQueryCache::CacheKey cache_key;
     std::string index_file_key;
