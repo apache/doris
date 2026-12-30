@@ -37,7 +37,6 @@ import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mysql.MysqlAuthPacket;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.MysqlPassword;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
@@ -357,8 +356,6 @@ class BootstrapAuthenticationTest {
                     () -> BootstrapPasswordGuard.check(context, parser.parseSingle(sql)), sql);
             Assertions.assertEquals(ErrorCode.ERR_MUST_CHANGE_PASSWORD, error.getMysqlErrorCode(), sql);
         }
-        Assertions.assertFalse(BootstrapPasswordGuard.isAllowedCommand(MysqlCommand.COM_FIELD_LIST));
-        Assertions.assertFalse(BootstrapPasswordGuard.isAllowedCommand(MysqlCommand.COM_INIT_DB));
     }
 
     @Test

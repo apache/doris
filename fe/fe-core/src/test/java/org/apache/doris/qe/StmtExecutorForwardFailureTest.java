@@ -19,7 +19,9 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
@@ -61,6 +63,32 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
             Assertions.assertSame(errorPacket, executor.getOutputPacket());
         } finally {
             GlobalVariable.versionComment = originalVersionComment;
+        }
+    }
+
+    @Test
+    public void testAStatementIsForwardedToRunItButNotToPrepareIt() throws Exception {
+        try {
+            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_QUERY, MysqlCommand.COM_STMT_PREPARE}) {
+                connectContext.setCommand(command);
+                connectContext.getState().reset();
+                StmtExecutor executor = Mockito.spy(new StmtExecutor(connectContext, "select 1"));
+                Mockito.doReturn(true).when(executor).isForwardToMaster();
+                try (MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class)) {
+                    if (command == MysqlCommand.COM_QUERY) {
+                        executor.execute();
+                        Assertions.assertEquals(1, masters.constructed().size());
+                    } else {
+                        UserException refused = Assertions.assertThrows(UserException.class, executor::execute);
+                        Assertions.assertEquals("Forward master command is not supported for prepare statement",
+                                refused.getDetailMessage());
+                        Assertions.assertTrue(masters.constructed().isEmpty());
+                    }
+                }
+            }
+        } finally {
+            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+            connectContext.getState().reset();
         }
     }
 

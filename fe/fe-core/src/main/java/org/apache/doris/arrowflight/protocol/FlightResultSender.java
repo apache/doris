@@ -19,9 +19,9 @@ package org.apache.doris.arrowflight.protocol;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.qe.protocol.ResultSender;
 
 import java.nio.ByteBuffer;
@@ -47,12 +47,12 @@ public class FlightResultSender implements ResultSender {
     }
 
     @Override
-    public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, boolean binaryRows) {
+    public void sendResultSet(ResultSet resultSet, List<ResultColumn> fieldInfos, boolean binaryRows) {
         adapter.getChannel().addResult(DebugUtil.printId(ctx.queryId()), adapter.getRunningQuery(), resultSet);
     }
 
     @Override
-    public void sendFields(List<String> colNames, List<FieldInfo> fieldInfos, List<Type> types) {
+    public void sendFields(List<String> colNames, List<ResultColumn> fieldInfos, List<Type> types) {
         throw new IllegalStateException(
                 "an Arrow Flight SQL client pulls query results from the backend, not through the frontend");
     }

@@ -26,6 +26,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -38,7 +39,7 @@ class NereidsPlannerFeResultTest extends TestWithFeService {
         String originalCloudId = Config.cloud_unique_id;
         String originalZone = connectContext.getSessionVariable().getTimeZone();
         boolean originalFold = connectContext.getSessionVariable().isEnableFoldConstantByBe();
-        MysqlCommand originalCommand = connectContext.getCommand();
+        ClientRequest originalCommand = connectContext.getCommand();
         ConnectContext originalContext = connectContext;
         connectContext = Mockito.spy(originalContext);
         Mockito.doThrow(new ComputeGroupException("No compute group",

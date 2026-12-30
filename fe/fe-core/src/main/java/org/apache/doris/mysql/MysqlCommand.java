@@ -17,18 +17,19 @@
 
 package org.apache.doris.mysql;
 
+import org.apache.doris.qe.protocol.ClientRequest;
+
 import com.google.common.collect.Maps;
 
 import java.util.EnumSet;
 import java.util.Map;
 
 // MySQL protocol text command
-// Reused by arrow flight protocol
-public enum MysqlCommand {
-    COM_SLEEP("Sleep", 0),
+public enum MysqlCommand implements ClientRequest {
+    COM_SLEEP("Sleep", 0, Kind.IDLE),
     COM_QUIT("Quit", 1),
     COM_INIT_DB("Init DB", 2),
-    COM_QUERY("Query", 3),
+    COM_QUERY("Query", 3, Kind.QUERY),
     COM_FIELD_LIST("Field List", 4),
     COM_CREATE_DB("Create DB", 5),
     COM_DROP_DB("Drop Db", 6),
@@ -43,8 +44,8 @@ public enum MysqlCommand {
     COM_TIME("Time", 15),
     COM_DELETE_INSERT("DELETE_INSERT", 16),
     COM_CHANGE_USER("Change user", 17),
-    COM_STMT_PREPARE("COM_STMT_PREPARE", 22),
-    COM_STMT_EXECUTE("COM_STMT_EXECUTE", 23),
+    COM_STMT_PREPARE("COM_STMT_PREPARE", 22, Kind.PREPARE),
+    COM_STMT_EXECUTE("COM_STMT_EXECUTE", 23, Kind.EXECUTE),
     COM_STMT_SEND_LONG_DATA("COM_STMT_SEND_LONG_DATA", 24),
     COM_STMT_CLOSE("COM_STMT_CLOSE", 25),
     COM_STMT_RESET("COM_STMT_RESET", 26),
@@ -64,14 +65,25 @@ public enum MysqlCommand {
 
     private final String description;
     private final int commandCode;
+    private final Kind kind;
 
     private MysqlCommand(String description, int commandCode) {
+        this(description, commandCode, Kind.OTHER);
+    }
+
+    private MysqlCommand(String description, int commandCode, Kind kind) {
         this.description = description;
         this.commandCode = commandCode;
+        this.kind = kind;
     }
 
     public static MysqlCommand fromCode(int code) {
         return codeMap.get(code);
+    }
+
+    @Override
+    public Kind kind() {
+        return kind;
     }
 
     @Override

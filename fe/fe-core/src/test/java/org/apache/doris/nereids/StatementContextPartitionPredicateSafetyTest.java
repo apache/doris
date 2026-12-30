@@ -95,6 +95,7 @@ import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.rpc.RpcException;
@@ -667,6 +668,7 @@ public class StatementContextPartitionPredicateSafetyTest {
             variables.setEnableSqlCache(false);
             variables.enableBinarySearchFilteringPartitions = false;
             queryState.setIsQuery(true);
+            Mockito.when(context.getCommand()).thenReturn(ClientRequest.QUERY);
             Mockito.when(context.getSessionVariable()).thenReturn(variables);
             Mockito.when(context.getState()).thenReturn(queryState);
             Mockito.when(context.getCurrentUserIdentity()).thenReturn(user);

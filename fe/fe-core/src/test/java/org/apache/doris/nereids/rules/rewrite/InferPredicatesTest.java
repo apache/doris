@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -27,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -120,6 +122,24 @@ class InferPredicatesTest extends TestWithFeService implements MemoPatternMatchS
                                         & filter.getPredicate().toSql().contains("sid > 1"))
                         )
                 );
+    }
+
+    @Test
+    void nothingIsInferredWhileAStatementIsPrepared() {
+        String sql = "select * from student join score on student.id = score.sid where student.id > 1";
+        try {
+            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_SLEEP, MysqlCommand.COM_QUERY,
+                    MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
+                connectContext.setCommand(command);
+                Plan plan = PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
+                Assertions.assertEquals(command != MysqlCommand.COM_STMT_PREPARE,
+                        plan.anyMatch(node -> node instanceof LogicalFilter
+                                && ExpressionUtils.isInferred(((LogicalFilter<?>) node).getPredicate())),
+                        command.name());
+            }
+        } finally {
+            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+        }
     }
 
     @Test

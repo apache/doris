@@ -22,7 +22,6 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlEofPacket;
@@ -36,6 +35,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.ShortCircuitQueryContext;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.qe.protocol.ResultSender;
 
 import org.apache.logging.log4j.LogManager;
@@ -76,7 +76,7 @@ public class MysqlResultSender implements ResultSender {
     }
 
     @Override
-    public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, boolean binaryRows)
+    public void sendResultSet(ResultSet resultSet, List<ResultColumn> fieldInfos, boolean binaryRows)
             throws IOException {
         sendMetaData(resultSet.getMetaData(), fieldInfos);
         if (binaryRows) {
@@ -90,7 +90,7 @@ public class MysqlResultSender implements ResultSender {
     }
 
     @Override
-    public void sendFields(List<String> colNames, List<FieldInfo> fieldInfos, List<Type> types) throws IOException {
+    public void sendFields(List<String> colNames, List<ResultColumn> fieldInfos, List<Type> types) throws IOException {
         MysqlSerializer serializer = serializer();
         MysqlChannel channel = channel();
         // sends how many columns
@@ -209,7 +209,7 @@ public class MysqlResultSender implements ResultSender {
                     String dbName = database == null ? "" : database.getFullName();
                     // Read the table name once in case it is renamed after planning.
                     String tableName = table.getName();
-                    FieldInfo fieldInfo = new FieldInfo(dbName, tableName, tableName,
+                    ResultColumn fieldInfo = new ResultColumn(dbName, tableName, tableName,
                             slot.getName(), column.getName());
                     serializer.writeField(fieldInfo, column.getType());
                 } else {
@@ -246,7 +246,7 @@ public class MysqlResultSender implements ResultSender {
         }
     }
 
-    private void sendMetaData(ResultSetMetaData metaData, List<FieldInfo> fieldInfos) throws IOException {
+    private void sendMetaData(ResultSetMetaData metaData, List<ResultColumn> fieldInfos) throws IOException {
         MysqlSerializer serializer = serializer();
         MysqlChannel channel = channel();
         // sends how many columns

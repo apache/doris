@@ -18,7 +18,6 @@
 package org.apache.doris.qe.protocol;
 
 import org.apache.doris.catalog.Type;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.qe.ResultSet;
 
 import java.io.IOException;
@@ -50,14 +49,14 @@ public interface ResultSender {
      * @param binaryRows  encode the rows in the protocol's binary row format, if it has one,
      *                    instead of the text format
      */
-    void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, boolean binaryRows) throws IOException;
+    void sendResultSet(ResultSet resultSet, List<ResultColumn> fieldInfos, boolean binaryRows) throws IOException;
 
     /**
      * Delivers the column definitions of a result stream a backend produces. Only a protocol
      * whose results go through the frontend implements this; one whose client pulls the result
      * from the backend never receives a call.
      */
-    void sendFields(List<String> colNames, List<FieldInfo> fieldInfos, List<Type> types) throws IOException;
+    void sendFields(List<String> colNames, List<ResultColumn> fieldInfos, List<Type> types) throws IOException;
 
     /**
      * Delivers one packet of a result stream that is already in this protocol's wire format: a

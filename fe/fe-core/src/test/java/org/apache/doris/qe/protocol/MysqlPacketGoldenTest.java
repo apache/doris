@@ -20,6 +20,8 @@ package org.apache.doris.qe.protocol;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.mysql.MysqlCapability;
+import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
@@ -64,7 +66,9 @@ import java.util.List;
  *   <li>connection commands: {@code COM_FIELD_LIST}, {@code COM_STMT_PREPARE},
  *       {@code COM_STMT_CLOSE}, {@code COM_SET_OPTION}, {@code COM_RESET_CONNECTION},
  *       {@code COM_PING}, {@code COM_INIT_DB}, {@code COM_STATISTICS}, an unknown command, and
- *       {@code COM_QUIT}.</li>
+ *       {@code COM_QUIT};</li>
+ *   <li>every command of a session that has to set its password first, which may send only some of
+ *       them.</li>
  * </ul>
  *
  * <p>Regenerate from the {@code fe} directory with:
@@ -180,12 +184,38 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
                 .add(command("unknown command 0x2A", 0x2A, "")));
         cases.add(new GoldenCase("com-quit", MODERN_CLIENT)
                 .add(command("COM_QUIT", 0x01, "")));
+        cases.add(everyCommandOfASessionThatMustSetItsPassword());
         return cases;
+    }
+
+    private static GoldenCase everyCommandOfASessionThatMustSetItsPassword() {
+        // Which commands are refused is what counts here, not the text of the refusal.
+        GoldenCase goldenCase = new GoldenCase("password-reset-required", MODERN_CLIENT,
+                ProtocolGolden.Fidelity.SUMMARY);
+        goldenCase.passwordResetRequired = true;
+        for (int code = 0; code < 256; code++) {
+            MysqlCommand command = MysqlCommand.fromCode(code);
+            if (command == null) {
+                continue;
+            }
+            // For a command that names a prepared statement, this names one that does not exist.
+            String argument = "\u007f".repeat(64);
+            if (command == MysqlCommand.COM_QUERY || command == MysqlCommand.COM_STMT_PREPARE) {
+                argument = "select 'no password yet'";
+            } else if (command == MysqlCommand.COM_CHANGE_USER) {
+                // User, password, database, character set, plugin. Nobody changes to root, so no password is checked.
+                argument = "root\0" + "\0" + "\0" + "\0\0" + "mysql_native_password\0";
+            }
+            goldenCase.add(command(command.name(), code, argument));
+        }
+        return goldenCase;
     }
 
     private String render(GoldenCase goldenCase) throws Exception {
         RecordingMysqlChannel channel = new RecordingMysqlChannel();
         ConnectContext ctx = newContext(channel, goldenCase.clientFlags);
+        ctx.setPasswordResetRequired(goldenCase.passwordResetRequired);
+        MysqlProtocolAdapter.of(ctx).setHandshakePacket(new MysqlHandshakePacket(1));
         MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
         StringBuilder rendered = new StringBuilder();
         rendered.append("=== case ").append(goldenCase.name).append(" ===\n");
@@ -286,6 +316,7 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
         private final int clientFlags;
         private final ProtocolGolden.Fidelity fidelity;
         private final List<Command> commands = Lists.newArrayList();
+        private boolean passwordResetRequired;
 
         GoldenCase(String name, int clientFlags) {
             this(name, clientFlags, ProtocolGolden.Fidelity.BYTES);

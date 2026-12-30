@@ -31,7 +31,6 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolTestSupport;
@@ -42,6 +41,7 @@ import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -673,7 +673,7 @@ public class DorisFlightSqlProducerTest {
         ctx.setConnectScheduler(scheduler);
         scheduler.submit(ctx);
         Assertions.assertEquals(-1, scheduler.getConnectPoolMgr().registerConnection(ctx));
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
         ctx.setStartTime();
         long waitTimeoutMs = ctx.getSessionVariable().getWaitTimeoutS() * 1000L;
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
@@ -707,7 +707,7 @@ public class DorisFlightSqlProducerTest {
                 action.run();
                 long after = ctx.getStartTime();
                 Assertions.assertTrue(after > before, "the action did not count as activity");
-                Assertions.assertEquals(MysqlCommand.COM_SLEEP, ctx.getCommand());
+                Assertions.assertEquals(ClientRequest.IDLE, ctx.getCommand());
                 // Idle since the action, not since before it: alive at the boundary counted from
                 // the action ...
                 ctx.checkTimeout(before + waitTimeoutMs + 1);

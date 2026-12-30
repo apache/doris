@@ -29,7 +29,6 @@ import org.apache.doris.common.proc.ProcNodeInterface;
 import org.apache.doris.common.proc.ProcService;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.test.TestExternalCatalog;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -47,6 +46,7 @@ import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -277,7 +277,17 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         Assertions.assertEquals(timeout, session.getQueryTimeoutS());
         Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, Assertions.assertThrows(
                 FlightRuntimeException.class, () -> schema("SELECT 1; SELECT 2")).status().code());
-        Assertions.assertEquals(MysqlCommand.COM_SLEEP, flightContext.getCommand());
+        Assertions.assertEquals(ClientRequest.IDLE, flightContext.getCommand());
+    }
+
+    @Test
+    void theSessionIsBusyWhileAQueryIsAnalyzed() {
+        Mockito.clearInvocations(flightContext);
+        schema("SELECT id FROM schema_input");
+        Assertions.assertEquals(Arrays.asList("Query", "Sleep"),
+                Mockito.mockingDetails(flightContext).getInvocations().stream()
+                        .filter(call -> call.getMethod().getName().equals("setCommand"))
+                        .map(call -> call.getArgument(0).toString()).collect(Collectors.toList()));
     }
 
     @Test

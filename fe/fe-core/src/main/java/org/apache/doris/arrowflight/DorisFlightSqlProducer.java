@@ -37,7 +37,6 @@ import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.qe.ConnectContext;
@@ -45,6 +44,7 @@ import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.tls.server.TlsProtocolSet;
@@ -413,7 +413,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             LOG.error(errMsg, e);
             throw queryFailure(connectContext.getState(), errMsg, e);
         } finally {
-            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+            connectContext.setCommand(ClientRequest.IDLE);
         }
     }
 

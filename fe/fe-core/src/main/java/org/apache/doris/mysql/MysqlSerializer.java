@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.qe.protocol.ResultColumn;
 
 import com.google.common.base.Strings;
 import org.apache.logging.log4j.LogManager;
@@ -170,7 +171,7 @@ public class MysqlSerializer {
         }
     }
 
-    public void writeField(FieldInfo fieldInfo, Type type) {
+    public void writeField(ResultColumn fieldInfo, Type type) {
         // Catalog Name: length encoded string
         writeLenEncodedString("def");
         // Schema: length encoded string

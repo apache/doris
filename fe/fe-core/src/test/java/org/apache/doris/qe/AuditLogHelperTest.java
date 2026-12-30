@@ -200,6 +200,19 @@ public class AuditLogHelperTest {
     }
 
     @Test
+    public void testCommandTypeIsTheTextOfTheRequest() {
+        for (MysqlCommand command : MysqlCommand.values()) {
+            ConnectContext ctx = createMockContext(false, false);
+            ctx.setCommand(command);
+            ctx.getState().setNoop();
+            AuditEvent event = captureAuditEvent(ctx, "SELECT 1", null);
+            Assertions.assertEquals(command.toString(), event.commandType);
+            // Preparing a statement sends its own answer, which leaves the state at NOOP, but it succeeded.
+            Assertions.assertEquals(command == MysqlCommand.COM_STMT_PREPARE ? "OK" : "NOOP", event.state, command.name());
+        }
+    }
+
+    @Test
     public void testAuditPreservesUnplannedMultiStatementTextAndError() {
         String sql = "SET @note = 'public; note'; SHOW DATABASES";
         ConnectContext ctx = createMockContext(false, false);

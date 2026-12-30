@@ -58,11 +58,6 @@ KNOWN='
 DorisFE.java org.apache.doris.arrowflight.FlightSqlClientProtocol
 DorisFE.java org.apache.doris.mysql.MysqlClientProtocol
 analysis/PassVar.java org.apache.doris.mysql.MysqlPassword
-analysis/Queriable.java org.apache.doris.mysql.FieldInfo
-arrowflight/DorisFlightSqlProducer.java org.apache.doris.mysql.MysqlCommand
-arrowflight/FlightSqlConnectProcessor.java org.apache.doris.mysql.MysqlCommand
-arrowflight/FlightSqlQuerySchema.java org.apache.doris.mysql.MysqlCommand
-arrowflight/protocol/FlightResultSender.java org.apache.doris.mysql.FieldInfo
 load/loadv2/MysqlLoadManager.java org.apache.doris.mysql.MysqlSerializer
 mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlAuthPacket
 mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlChannel
@@ -96,22 +91,10 @@ mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlHa
 mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlSerializer
 mysql/privilege/Auth.java org.apache.doris.mysql.MysqlPassword
 mysql/privilege/UserManager.java org.apache.doris.mysql.MysqlPassword
-nereids/NereidsPlanner.java org.apache.doris.mysql.FieldInfo
-nereids/SqlCacheContext.java org.apache.doris.mysql.FieldInfo
-nereids/StatementContext.java org.apache.doris.mysql.MysqlCommand
-nereids/glue/LogicalPlanAdapter.java org.apache.doris.mysql.FieldInfo
-nereids/rules/analysis/ExpressionAnalyzer.java org.apache.doris.mysql.MysqlCommand
-nereids/rules/rewrite/InferPredicates.java org.apache.doris.mysql.MysqlCommand
 nereids/trees/expressions/literal/Literal.java org.apache.doris.mysql.MysqlProto
-nereids/trees/plans/commands/PrepareCommand.java org.apache.doris.mysql.MysqlCommand
-nereids/trees/plans/logical/LogicalSqlCache.java org.apache.doris.mysql.FieldInfo
-nereids/trees/plans/physical/PhysicalSqlCache.java org.apache.doris.mysql.FieldInfo
-qe/AuditLogHelper.java org.apache.doris.mysql.MysqlCommand
-qe/BootstrapPasswordGuard.java org.apache.doris.mysql.MysqlCommand
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel
-qe/ConnectContext.java org.apache.doris.mysql.MysqlCommand
 qe/ConnectContext.java org.apache.doris.mysql.MysqlHandshakePacket
 qe/ConnectContext.java org.apache.doris.mysql.MysqlSslContext
 qe/ConnectContext.java org.apache.doris.mysql.ProxyMysqlChannel
@@ -120,20 +103,15 @@ qe/ConnectContext.java org.xnio.StreamConnection
 qe/ConnectProcessor.java org.apache.doris.mysql.MysqlCommand
 qe/ConnectProcessor.java org.apache.doris.mysql.MysqlServerStatusFlag
 qe/ConnectProcessor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/CoordinatorContext.java org.apache.doris.mysql.MysqlCommand
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlProto
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlResultSetEndPacket
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlSerializer
 qe/FEOpExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/PointQueryExecutor.java org.apache.doris.mysql.MysqlCommand
 qe/QueryState.java org.apache.doris.mysql.MysqlEofPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlErrPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlOkPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlPacket
-qe/StmtExecutor.java org.apache.doris.mysql.FieldInfo
-qe/StmtExecutor.java org.apache.doris.mysql.MysqlCommand
 qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/protocol/ResultSender.java org.apache.doris.mysql.FieldInfo
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 '
 

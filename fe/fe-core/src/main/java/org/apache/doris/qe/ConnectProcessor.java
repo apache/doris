@@ -412,9 +412,9 @@ public abstract class ConnectProcessor {
         // the mysql protocol has different between COM_QUERY and COM_STMT_EXECUTE,
         // the sql cache use the result of COM_QUERY, so we can not provide the
         // result of sql cache for COM_STMT_EXECUTE/COM_STMT_PREPARE
-        switch (ctx.getCommand()) {
-            case COM_STMT_EXECUTE:
-            case COM_STMT_PREPARE:
+        switch (ctx.getCommand().kind()) {
+            case EXECUTE:
+            case PREPARE:
                 return null;
             default: { }
         }

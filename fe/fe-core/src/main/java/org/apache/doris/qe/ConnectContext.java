@@ -54,7 +54,6 @@ import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.MysqlSslContext;
 import org.apache.doris.mysql.ProxyMysqlChannel;
@@ -66,6 +65,7 @@ import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.plugin.AuditEvent.AuditEventBuilder;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
@@ -196,7 +196,7 @@ public class ConnectContext {
     // Executor
     protected volatile StmtExecutor executor;
     // Command this connection is processing.
-    protected volatile MysqlCommand command;
+    protected volatile ClientRequest command;
     // Timestamp in millisecond last command starts at
     protected volatile long startTime;
     // Timestamp with nanosecond precision when the current command starts.
@@ -385,7 +385,7 @@ public class ConnectContext {
         lastQueryId = null;
         setTraceId(null);
         insertResult = null;
-        command = MysqlCommand.COM_SLEEP;
+        command = ClientRequest.IDLE;
         returnRows = 0;
     }
 
@@ -429,7 +429,7 @@ public class ConnectContext {
         isKilled = false;
         resetSessionVariable();
         userVars = new HashMap<>();
-        command = MysqlCommand.COM_SLEEP;
+        command = ClientRequest.IDLE;
 
         sessionId = UUID.randomUUID().toString();
         if (!FeConstants.runningUnitTest) {
@@ -480,7 +480,7 @@ public class ConnectContext {
 
     private ConnectContext(ConnectContext parent) {
         protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
-        command = MysqlCommand.COM_QUERY;
+        command = ClientRequest.QUERY;
         state = new QueryState();
         sessionVariable = VariableMgr.cloneSessionVariable(parent.sessionVariable);
         userVars.putAll(parent.userVars);
@@ -835,11 +835,11 @@ public class ConnectContext {
         this.connectScheduler = connectScheduler;
     }
 
-    public MysqlCommand getCommand() {
+    public ClientRequest getCommand() {
         return command;
     }
 
-    public void setCommand(MysqlCommand command) {
+    public void setCommand(ClientRequest command) {
         this.command = command;
     }
 
@@ -1316,7 +1316,7 @@ public class ConnectContext {
         long delta = now - startTime;
         boolean killFlag = false;
         boolean killConnection = false;
-        if (command == MysqlCommand.COM_SLEEP) {
+        if (command.kind() == ClientRequest.Kind.IDLE) {
             if (delta > sessionVariable.getWaitTimeoutS() * 1000L) {
                 // Need kill this connection.
                 killFlag = true;
@@ -1525,7 +1525,7 @@ public class ConnectContext {
     }
 
     public boolean supportHandleByFe() {
-        return protocolAdapter.supportsFeSideResult() && getCommand() != MysqlCommand.COM_STMT_EXECUTE;
+        return protocolAdapter.supportsFeSideResult() && getCommand().kind() != ClientRequest.Kind.EXECUTE;
     }
 
     public void setCloudCluster(String cluster) {

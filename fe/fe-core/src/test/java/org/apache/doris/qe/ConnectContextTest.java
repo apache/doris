@@ -45,6 +45,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
@@ -158,7 +159,7 @@ public class ConnectContextTest {
         Assertions.assertEquals(nextPreparedStmtId, ctx.getPreparedStmtId());
         Assertions.assertTrue(initialPreparedStmtId != ctx.getPreparedStmtId());
         Assertions.assertNull(ctx.getInsertResult());
-        Assertions.assertEquals(MysqlCommand.COM_SLEEP, ctx.getCommand());
+        Assertions.assertEquals(ClientRequest.IDLE, ctx.getCommand());
         Assertions.assertEquals(0, ctx.getReturnRows());
     }
 
@@ -384,6 +385,49 @@ public class ConnectContextTest {
                     .toRow(-1, 0, Optional.empty());
             Assertions.assertEquals(columns.size(), flightRow.size());
             Assertions.assertEquals("ArrowFlightSQL", flightRow.get(flightRow.size() - 1));
+        }
+    }
+
+    @Test
+    public void testProcessListShowsTheTextOfTheRequest() throws Exception {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9030));
+            ConnectContext ctx = new ConnectContext();
+            Assertions.assertEquals("Sleep", commandInProcessList(ctx));
+            for (MysqlCommand command : MysqlCommand.values()) {
+                ctx.setCommand(command);
+                Assertions.assertEquals(command.toString(), commandInProcessList(ctx));
+            }
+            Assertions.assertEquals("Query", commandInProcessList(ctx.createInternalQueryContext()));
+            ctx.resetConnection();
+            Assertions.assertEquals("Sleep", commandInProcessList(ctx));
+        }
+    }
+
+    private static String commandInProcessList(ConnectContext ctx) {
+        return ctx.toThreadInfo(false).toRow(1, 1000, Optional.of("+08:00")).get(7);
+    }
+
+    @Test
+    public void testOnlyAnIdleSessionEndsAtWaitTimeout() {
+        for (MysqlCommand command : MysqlCommand.values()) {
+            ConnectContext ctx = new ConnectContext();
+            int waitTimeoutS = ctx.getSessionVariable().getWaitTimeoutS();
+            ctx.getSessionVariable().setQueryTimeoutS(waitTimeoutS + 10);
+            StmtExecutor running = Mockito.mock(StmtExecutor.class);
+            ctx.setExecutor(running);
+            ctx.setCommand(command);
+            ctx.setStartTime();
+
+            ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 5) * 1000L);
+            boolean idle = command == MysqlCommand.COM_SLEEP;
+            Assertions.assertEquals(idle, ctx.isKilled(), command.name());
+            Mockito.verify(running, Mockito.times(idle ? 1 : 0)).cancel(Mockito.any());
+
+            ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 15) * 1000L);
+            Assertions.assertEquals(idle, ctx.isKilled(), command.name());
+            Mockito.verify(running, Mockito.times(idle ? 2 : 1)).cancel(Mockito.any());
         }
     }
 

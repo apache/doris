@@ -21,12 +21,12 @@ import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.protocol.ResultColumn;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -43,7 +43,7 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
     private final Long parsingSqlMode;
     private List<Expr> resultExprs;
     private ArrayList<String> colLabels;
-    private List<FieldInfo> fieldInfos;
+    private List<ResultColumn> fieldInfos;
     private List<String> viewDdlSqls;
     private String digest = "";
 
@@ -93,7 +93,7 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
     }
 
     @Override
-    public List<FieldInfo> getFieldInfos() {
+    public List<ResultColumn> getFieldInfos() {
         return fieldInfos;
     }
 
@@ -114,7 +114,7 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
         this.colLabels = colLabels;
     }
 
-    public void setFieldInfos(List<FieldInfo> fieldInfos) {
+    public void setFieldInfos(List<ResultColumn> fieldInfos) {
         this.fieldInfos = fieldInfos;
     }
 

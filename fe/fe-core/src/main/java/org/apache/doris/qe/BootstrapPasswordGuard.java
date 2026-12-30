@@ -22,7 +22,6 @@ import org.apache.doris.analysis.SetType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.UserException;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
@@ -56,26 +55,6 @@ public final class BootstrapPasswordGuard {
             "connection_id", "current_user", "database", "schema", "session_user", "user", "version");
 
     private BootstrapPasswordGuard() {
-    }
-
-    public static boolean isAllowedCommand(MysqlCommand command) {
-        switch (command) {
-            case COM_QUERY:
-            case COM_QUIT:
-            case COM_PING:
-            case COM_CHANGE_USER:
-            case COM_RESET_CONNECTION:
-            case COM_SET_OPTION:
-            case COM_STMT_PREPARE:
-            case COM_STMT_EXECUTE:
-            case COM_STMT_CLOSE:
-            case COM_STMT_RESET:
-            case COM_STMT_FETCH:
-            case COM_STMT_SEND_LONG_DATA:
-                return true;
-            default:
-                return false;
-        }
     }
 
     public static void check(ConnectContext ctx, LogicalPlan plan) throws UserException {

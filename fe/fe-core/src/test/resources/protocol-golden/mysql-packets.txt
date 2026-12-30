@@ -408,3 +408,79 @@ client capability: deprecate_eof=true multi_statements=false
   packet seq=1 len=8 kind=OK flushed
     0000  00 00 00 00 00 00 00 00                          |........|
 
+=== case password-reset-required ===
+client capability: deprecate_eof=true multi_statements=false
+--> COM_SLEEP
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_QUIT
+  kinds: OK flushed
+--> COM_INIT_DB
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_QUERY
+  kinds: PAYLOAD (repeated), EOF flushed
+--> COM_FIELD_LIST
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_CREATE_DB
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_DROP_DB
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_REFRESH
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_SHUTDOWN
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_STATISTICS
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_PROCESS_INFO
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_CONNECT
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_PROCESS_KILL
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_DEBUG
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_PING
+  kinds: OK flushed
+--> COM_TIME
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_DELETE_INSERT
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_CHANGE_USER
+  kinds: ERR flushed
+  err: errorCode=1045 sqlState=28000 message="Change to root or admin is forbidden"
+--> COM_STMT_PREPARE
+  kinds: OK, PAYLOAD flushed
+--> COM_STMT_EXECUTE
+  kinds: ERR flushed
+  err: errorCode=1243 sqlState=HY000 message="Unknown prepared statement handler (2139062143) given to mysqld_stmt_exe..."
+--> COM_STMT_SEND_LONG_DATA
+  <no response packet>
+--> COM_STMT_CLOSE
+  <no response packet>
+--> COM_STMT_RESET
+  kinds: ERR flushed
+  err: errorCode=1243 sqlState=HY000 message="Unknown prepared statement handler (2139062143) given to mysqld_stmt_res..."
+--> COM_SET_OPTION
+  kinds: OK flushed
+--> COM_STMT_FETCH
+  kinds: ERR flushed
+  err: errorCode=1243 sqlState=HY000 message="Unknown prepared statement handler (2139062143) given to mysqld_stmt_fet..."
+--> COM_DAEMON
+  kinds: ERR flushed
+  err: errorCode=1820 sqlState=HY000 message="Set a nonempty root password before executing this statement: SET PASSWO..."
+--> COM_RESET_CONNECTION
+  kinds: OK flushed
+

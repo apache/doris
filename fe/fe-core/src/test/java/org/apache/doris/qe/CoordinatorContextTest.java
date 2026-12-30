@@ -19,6 +19,7 @@ package org.apache.doris.qe;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.thrift.TQueryGlobals;
 import org.apache.doris.thrift.TQueryOptions;
 
@@ -118,6 +119,17 @@ class CoordinatorContextTest {
             Assertions.assertEquals(planningBeExecVersion, queryOptions.getBeExecVersion());
         } finally {
             Config.be_exec_version = originalBeExecVersion;
+        }
+    }
+
+    @Test
+    void testOnlyAnExecutedPreparedStatementGetsBinaryRows() {
+        for (MysqlCommand command : MysqlCommand.values()) {
+            ConnectContext context = new ConnectContext();
+            context.setCommand(command);
+            TQueryOptions queryOptions = CoordinatorContext.initQueryOptions(context, Config.be_exec_version);
+            Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE, queryOptions.isMysqlRowBinaryFormat(),
+                    command.name());
         }
     }
 }

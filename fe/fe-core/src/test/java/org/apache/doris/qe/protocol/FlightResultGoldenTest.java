@@ -32,6 +32,7 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -83,6 +84,19 @@ public class FlightResultGoldenTest extends TestWithFeService {
             actual.append(render(flightCase.statement, flightCase.detail));
         }
         ProtocolGolden.verify(GOLDEN_FILE, actual.toString());
+    }
+
+    @Test
+    public void testTheSessionIsBusyUntilTheRequestEnds() throws Exception {
+        ConnectContext ctx = newContext();
+        Assertions.assertEquals("Sleep", ctx.getCommand().toString());
+        try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(ctx)) {
+            processor.handleQuery("show variables like 'wait_timeout'");
+            Assertions.assertEquals("Query", ctx.getCommand().toString());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+        Assertions.assertEquals("Sleep", ctx.getCommand().toString());
     }
 
     private List<FlightCase> cases() {

@@ -294,9 +294,9 @@ public class NereidsSqlCacheManager {
      * tryAddFeCache
      */
     public void tryAddFeSqlCache(ConnectContext connectContext, String sql) {
-        switch (connectContext.getCommand()) {
-            case COM_STMT_EXECUTE:
-            case COM_STMT_PREPARE:
+        switch (connectContext.getCommand().kind()) {
+            case EXECUTE:
+            case PREPARE:
                 return;
             default: { }
         }
@@ -326,9 +326,9 @@ public class NereidsSqlCacheManager {
      * tryAddBeCache
      */
     public void tryAddBeCache(ConnectContext connectContext, String sql, CacheAnalyzer analyzer) {
-        switch (connectContext.getCommand()) {
-            case COM_STMT_EXECUTE:
-            case COM_STMT_PREPARE:
+        switch (connectContext.getCommand().kind()) {
+            case EXECUTE:
+            case PREPARE:
                 return;
             default: { }
         }
@@ -376,9 +376,9 @@ public class NereidsSqlCacheManager {
      * tryParseSql
      */
     public Optional<LogicalSqlCache> tryParseSql(ConnectContext connectContext, String sql) {
-        switch (connectContext.getCommand()) {
-            case COM_STMT_EXECUTE:
-            case COM_STMT_PREPARE:
+        switch (connectContext.getCommand().kind()) {
+            case EXECUTE:
+            case PREPARE:
                 return Optional.empty();
             default: { }
         }

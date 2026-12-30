@@ -20,7 +20,6 @@ package org.apache.doris.nereids.trees.plans.logical;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -34,6 +33,7 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.ImmutableList;
@@ -46,7 +46,7 @@ import java.util.Optional;
 public class LogicalSqlCache extends LogicalLeaf implements SqlCache, TreeStringPlan, BlockFuncDepsPropagation {
     private final TUniqueId queryId;
     private final List<String> columnLabels;
-    private final List<FieldInfo> fieldInfos;
+    private final List<ResultColumn> fieldInfos;
     private final List<Expr> resultExprs;
     private final Optional<ResultSet> resultSetInFe;
     private final List<InternalService.PCacheValue> cacheValues;
@@ -55,7 +55,7 @@ public class LogicalSqlCache extends LogicalLeaf implements SqlCache, TreeString
 
     /** LogicalSqlCache */
     public LogicalSqlCache(TUniqueId queryId,
-            List<String> columnLabels, List<FieldInfo> fieldInfos, List<Expr> resultExprs,
+            List<String> columnLabels, List<ResultColumn> fieldInfos, List<Expr> resultExprs,
             Optional<ResultSet> resultSetInFe, List<InternalService.PCacheValue> cacheValues,
             String backendAddress, String planBody) {
         super(PlanType.LOGICAL_SQL_CACHE, Optional.empty(), Optional.empty());
@@ -89,7 +89,7 @@ public class LogicalSqlCache extends LogicalLeaf implements SqlCache, TreeString
         return columnLabels;
     }
 
-    public List<FieldInfo> getFieldInfos() {
+    public List<ResultColumn> getFieldInfos() {
         return fieldInfos;
     }
 

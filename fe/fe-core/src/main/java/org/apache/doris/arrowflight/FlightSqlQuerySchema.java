@@ -34,7 +34,6 @@ import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.CatalogIf;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -88,6 +87,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.ClientRequest;
 
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.util.AutoCloseables;
@@ -154,7 +154,7 @@ final class FlightSqlQuerySchema {
         NameSpaceContext previousNamespace = context.getNameSpaceContext();
         List<StatementBase> statements = Collections.emptyList();
         try {
-            context.setCommand(MysqlCommand.COM_QUERY);
+            context.setCommand(ClientRequest.QUERY);
             // Parsing SET_VAR hints already mutates session variables. Isolate them even when parsing fails.
             context.setSessionVariable(VariableMgr.cloneSessionVariable(previousSession));
             context.setState(new QueryState());
@@ -303,7 +303,7 @@ final class FlightSqlQuerySchema {
                 context.setExecutor(previousExecutor);
                 // Restoring the captured namespace does not contact a catalog.
                 context.restoreNameSpaceContext(previousNamespace);
-                context.setCommand(MysqlCommand.COM_SLEEP);
+                context.setCommand(ClientRequest.IDLE);
             }
         }
     }

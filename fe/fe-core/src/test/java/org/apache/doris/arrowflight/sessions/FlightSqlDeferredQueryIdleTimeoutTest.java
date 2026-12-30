@@ -20,11 +20,11 @@ package org.apache.doris.arrowflight.sessions;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.thrift.TUniqueId;
 
 import org.junit.jupiter.api.AfterEach;
@@ -71,7 +71,7 @@ public class FlightSqlDeferredQueryIdleTimeoutTest {
     // A Flight session that ran a query and has been sleeping since; the client never closed it.
     private static ConnectContext sleepingFlightSession() {
         ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
         ctx.setStartTime();
         return ctx;
     }
@@ -248,7 +248,7 @@ public class FlightSqlDeferredQueryIdleTimeoutTest {
     public void testMysqlSessionIsUntouched() {
         Config.arrow_flight_deferred_query_idle_timeout_second = 1;
         ConnectContext ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
         ctx.setStartTime();
 
         // idle far beyond the Flight bound but within wait_timeout: still alive

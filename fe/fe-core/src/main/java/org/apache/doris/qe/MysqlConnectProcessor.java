@@ -440,7 +440,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             LOG.debug("handle command {}", command);
         }
         ctx.setCommand(command);
-        if (ctx.isPasswordResetRequired() && !BootstrapPasswordGuard.isAllowedCommand(command)) {
+        if (ctx.isPasswordResetRequired() && !isAllowedBeforePasswordReset(command)) {
             ctx.getState().setError(ErrorCode.ERR_MUST_CHANGE_PASSWORD,
                     ErrorCode.ERR_MUST_CHANGE_PASSWORD.formatErrorMsg());
             return;
@@ -507,6 +507,27 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     LOG.warn("COM_SLEEP packet: [{}]", getPacket());
                 }
                 break;
+        }
+    }
+
+    // What a session may send while it still has to set its password; BootstrapPasswordGuard checks the statements.
+    private static boolean isAllowedBeforePasswordReset(MysqlCommand command) {
+        switch (command) {
+            case COM_QUERY:
+            case COM_QUIT:
+            case COM_PING:
+            case COM_CHANGE_USER:
+            case COM_RESET_CONNECTION:
+            case COM_SET_OPTION:
+            case COM_STMT_PREPARE:
+            case COM_STMT_EXECUTE:
+            case COM_STMT_CLOSE:
+            case COM_STMT_RESET:
+            case COM_STMT_FETCH:
+            case COM_STMT_SEND_LONG_DATA:
+                return true;
+            default:
+                return false;
         }
     }
 

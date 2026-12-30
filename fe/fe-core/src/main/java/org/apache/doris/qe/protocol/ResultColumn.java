@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.mysql;
+package org.apache.doris.qe.protocol;
 
 /**
- * according to mysql text protocol ColumnDefinition41. Field should be filled by these attribute.
+ * The names of a result column: the label the client reads, and the table and column its values come from, empty where
+ * there is none. MySQL sends all of them, in a ColumnDefinition41 packet.
  */
-public class FieldInfo {
+public class ResultColumn {
 
     private final String schema;
     private final String table;
@@ -28,7 +29,7 @@ public class FieldInfo {
     private final String name;
     private final String originalName;
 
-    public FieldInfo(String schema, String table, String originalTable, String name, String originalName) {
+    public ResultColumn(String schema, String table, String originalTable, String name, String originalName) {
         this.schema = schema;
         this.table = table;
         this.originalTable = originalTable;

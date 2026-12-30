@@ -1394,18 +1394,21 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Assertions.assertTrue(insertSql.metadataVersionsMatch(),
                 "INSERT planning must not allocate pre-lookup SQL cache watches");
 
-        // 2. Binary prepared execute skips temporary SQL cache watches.
-        ConnectContext preparedCtx = Mockito.spy(connectContext);
-        Mockito.doReturn(MysqlCommand.COM_STMT_EXECUTE).when(preparedCtx).getCommand();
-        StatementContext preparedStmt = new StatementContext(
-                preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
-        preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
-        preparedStmt.watchTableMetadata(target);
-        Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
-        SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
-        preparedSql.addUsedTable(target);
-        Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
-                "binary prepared statement execution must not retain temporary SQL cache watches");
+        // 2. Preparing and executing a binary prepared statement skip temporary SQL cache watches.
+        for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
+            ConnectContext preparedCtx = Mockito.spy(connectContext);
+            Mockito.doReturn(command).when(preparedCtx).getCommand();
+            StatementContext preparedStmt = new StatementContext(
+                    preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+            preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
+            preparedStmt.watchTableMetadata(target);
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
+            SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
+            preparedSql.addUsedTable(target);
+            Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
+                    command + " must not retain temporary SQL cache watches");
+        }
     }
 
     @Test

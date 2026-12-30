@@ -27,10 +27,18 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -261,6 +269,33 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                 + "where order_id = 1 and pay_date = '2026-08-05'");
 
         Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+    }
+
+    // A point query that is executed again puts its new values on the slots noted here.
+    @Test
+    void testOnlyAnExecutionNotesTheSlotsOfItsParameters() {
+        try {
+            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_SLEEP, MysqlCommand.COM_QUERY,
+                    MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
+                connectContext.setCommand(command);
+                LogicalPlanAdapter statement = (LogicalPlanAdapter) new NereidsParser()
+                        .parseSQL("select * from tbl_point_query where `key` = ?").get(0);
+                StatementContext statementContext = statement.getStatementContext();
+                statementContext.setConnectContext(connectContext);
+                connectContext.setStatementContext(statementContext);
+                PlaceholderId parameter = statementContext.getPlaceholders().get(0).getPlaceholderId();
+                statementContext.getIdToPlaceholderRealExpr().put(parameter, new IntegerLiteral(1));
+
+                CascadesContext.initContext(statementContext, statement.getLogicalPlan(), PhysicalProperties.ANY)
+                        .newAnalyzer().analyze();
+
+                SlotReference slot = statementContext.getIdToComparisonSlot().get(parameter);
+                Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE ? "key" : null,
+                        slot == null ? null : slot.getName(), command.name());
+            }
+        } finally {
+            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+        }
     }
 
     @Test

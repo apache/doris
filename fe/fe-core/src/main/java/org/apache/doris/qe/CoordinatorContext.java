@@ -25,7 +25,6 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
@@ -40,6 +39,7 @@ import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.runtime.LoadProcessor;
 import org.apache.doris.qe.runtime.QueryProcessor;
@@ -361,7 +361,7 @@ public class CoordinatorContext {
             LOG.info("try set timeout less than 1", new RuntimeException(""));
         }
         queryOptions.setFeProcessUuid(ExecuteEnv.getInstance().getProcessUUID());
-        queryOptions.setMysqlRowBinaryFormat(context.getCommand() == MysqlCommand.COM_STMT_EXECUTE);
+        queryOptions.setMysqlRowBinaryFormat(context.getCommand().kind() == ClientRequest.Kind.EXECUTE);
 
         setOptionsFromUserProperty(context, queryOptions);
         return queryOptions;

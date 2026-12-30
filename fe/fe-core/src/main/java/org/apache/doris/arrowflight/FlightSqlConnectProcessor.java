@@ -25,7 +25,6 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.proto.InternalService;
@@ -34,6 +33,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -89,7 +89,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         return publicAddresses.get(part);
     }
 
-    public void prepare(MysqlCommand command) {
+    public void prepare(ClientRequest command) {
         // set status of query to OK.
         ctx.getState().reset();
         executor = null;
@@ -108,8 +108,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
     }
 
     public void handleQuery(String query) throws ConnectionException {
-        MysqlCommand command = MysqlCommand.COM_QUERY;
-        prepare(command);
+        prepare(ClientRequest.QUERY);
         resolveWorkloadGroupName();
 
         FlightProtocolAdapter.of(ctx).setRunningQuery(query);
@@ -250,7 +249,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
 
     @Override
     public void close() throws Exception {
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
         // A result left on the backends is released with the request, unless the backends still need
         // this frontend for it: an external-table scan in batch mode fetches its splits from here
         // during DoGet (see FlightProtocolAdapter#endRequest, #62259 and #67503).

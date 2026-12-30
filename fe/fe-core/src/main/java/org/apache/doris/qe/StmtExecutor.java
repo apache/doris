@@ -71,8 +71,6 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.FieldInfo;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlanProcess;
@@ -127,7 +125,9 @@ import org.apache.doris.qe.cache.Cache;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
 import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.qe.protocol.RemoteResultCancellation;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.computegroup.ComputeGroupMgr;
@@ -991,7 +991,7 @@ public class StmtExecutor {
         LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
         BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
-        if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+        if (context.getCommand().kind() == ClientRequest.Kind.PREPARE) {
             if (isForwardToMaster()) {
                 throw new UserException("Forward master command is not supported for prepare statement");
             }
@@ -1024,7 +1024,7 @@ public class StmtExecutor {
                     if (logicalPlan instanceof InsertIntoTableCommand) {
                         profileType = ProfileType.LOAD;
                     }
-                    if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+                    if (context.getCommand().kind() == ClientRequest.Kind.PREPARE) {
                         throw new UserException("Forward master command is not supported for prepare statement");
                     }
                     if (isProxy) {
@@ -1090,7 +1090,7 @@ public class StmtExecutor {
             if (isForwardToMaster()) {
                 // some times the follower's meta data is out of date.
                 // so we need forward the query to master until the meta data is sync with master
-                if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+                if (context.getCommand().kind() == ClientRequest.Kind.PREPARE) {
                     throw new UserException("Forward master command is not supported for prepare statement");
                 }
                 if (!context.getProtocolAdapter().canReplayForwardedQueryResult()) {
@@ -2196,7 +2196,7 @@ public class StmtExecutor {
         sendResultSet(resultSet, null);
     }
 
-    public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos) throws IOException {
+    public void sendResultSet(ResultSet resultSet, List<ResultColumn> fieldInfos) throws IOException {
         sendResultSet(resultSet, fieldInfos, context.getResultSender());
     }
 
@@ -2205,7 +2205,7 @@ public class StmtExecutor {
      * the session's own sender; an internal executor streams to the sender of the session that
      * issued it, because its own session is not connected to that client.
      */
-    private void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos, ResultSender sender)
+    private void sendResultSet(ResultSet resultSet, List<ResultColumn> fieldInfos, ResultSender sender)
             throws IOException {
         context.updateReturnRows(resultSet.getResultRows().size());
         sender.sendResultSet(resultSet, fieldInfos, isComStmtExecute);

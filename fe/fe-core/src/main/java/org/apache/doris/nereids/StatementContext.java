@@ -59,7 +59,6 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -106,6 +105,7 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
 
@@ -1185,8 +1185,8 @@ public class StatementContext implements Closeable {
             return false;
         }
         if (connectContext != null) {
-            MysqlCommand command = connectContext.getCommand();
-            if (command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE) {
+            ClientRequest.Kind request = connectContext.getCommand().kind();
+            if (request == ClientRequest.Kind.PREPARE || request == ClientRequest.Kind.EXECUTE) {
                 return false;
             }
         }
