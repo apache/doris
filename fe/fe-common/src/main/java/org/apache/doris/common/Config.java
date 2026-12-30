@@ -526,6 +526,10 @@ public class Config extends ConfigBase {
     @ConfField(description = "The port of FE Arrow-Flight-SQL server")
     public static int arrow_flight_sql_port = 8070;
 
+    @ConfField(mutable = true, minValue = "1", maxValue = "86400",
+            description = "Lifetime in seconds for opening a BE result stream with a signed Arrow Flight ticket")
+    public static volatile int arrow_flight_ticket_lifetime_seconds = 10800;
+
     @ConfField(description = "The number of IO threads in the MySQL service")
     public static int mysql_service_io_threads_num = 4;
 

@@ -23,6 +23,8 @@ import org.apache.doris.arrowflight.results.FlightSqlChannel;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
@@ -77,6 +79,7 @@ import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementR
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetCatalogs;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
+import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -332,6 +335,17 @@ public class DorisFlightSqlProducerTest {
         }
     }
 
+    private static ConnectContext backendResultContext() {
+        ConnectContext ctx = ConnectContext.forFlight("token");
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(env.getClusterId()).thenReturn(42);
+        Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(new TokenManager.Snapshot(
+                List.of(new TokenManager.TokenEntry("T1", "active"), new TokenManager.TokenEntry("T2", "pending")),
+                "T1"));
+        ctx.setEnv(env);
+        return ctx;
+    }
+
     // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259):
     // executeAndSendResult() registers it as a deferred executor on the ConnectContext right after
     // submitting it to the BE. GetFlightInfo then still has to fetch the Arrow schema from the BE.
@@ -341,7 +355,7 @@ public class DorisFlightSqlProducerTest {
     // and query registration leak until the next query starts or the connection is torn down.
     @Test
     public void testGetFlightInfoFinalizesDeferredExecutorWhenSchemaFetchFails() throws Exception {
-        ConnectContext ctx = Mockito.spy(ConnectContext.forFlight("token"));
+        ConnectContext ctx = Mockito.spy(backendResultContext());
 
         // Stands in for the just-planned external-table query whose results DoGet would pull from BE.
         StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
@@ -396,7 +410,7 @@ public class DorisFlightSqlProducerTest {
     // fetch then fails. duringQuery runs at the end of the query, to defer its executor for instance.
     private static void failSchemaFetchAfterRouting(TUniqueId queryId, TUniqueId resultId,
             List<TNetworkAddress> backends, Consumer<ConnectContext> duringQuery) throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = backendResultContext();
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
                 Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx));
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
@@ -851,7 +865,7 @@ public class DorisFlightSqlProducerTest {
     // the setting: only results this FE holds lose their location.
     @Test
     public void testBackendHeldResultKeepsTheBackendAddress() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = backendResultContext();
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE, sessionsOf(ctx));
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
@@ -870,6 +884,11 @@ public class DorisFlightSqlProducerTest {
                 Config.arrow_flight_fe_result_empty_location = emptyLocation;
                 FlightEndpoint endpoint = onlyEndpoint(producer.getFlightInfoStatement(request, callOf("token"),
                         FlightDescriptor.command(new byte[0])));
+                String handle = Any.parseFrom(endpoint.getTicket().getBytes()).unpack(TicketStatementQuery.class)
+                        .getStatementHandle().toStringUtf8();
+                // The version follows the address directly. No SQL travels in the result ticket.
+                Assertions.assertEquals(9, handle.split("&", -1).length);
+                Assertions.assertTrue(handle.startsWith("1-2&doris-be-0.doris-be.svc.cluster.local&8060&v1&42&T1&"));
                 Assertions.assertEquals(
                         ImmutableList.of(Location.forGrpcInsecure("doris-be-0.doris-be.svc.cluster.local", 8050)),
                         endpoint.getLocations(), "arrow_flight_fe_result_empty_location=" + emptyLocation);

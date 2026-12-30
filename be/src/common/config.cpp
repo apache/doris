@@ -82,6 +82,9 @@ DEFINE_Int32(brpc_port, "8060");
 
 DEFINE_Int32(arrow_flight_sql_port, "8050");
 
+// Disable only during rolling upgrades while unsigned FE tickets are still in use.
+DEFINE_Bool(enable_arrow_flight_ticket_signature_check, "true");
+
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DEFINE_Bool(enable_arrow_input_validation, "true");
 

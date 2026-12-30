@@ -90,12 +90,14 @@ suite("test_flight_parallel_partitions", "arrow_flight_sql") {
                 assertTrue(!info.endpoints.isEmpty())
                 def tickets = info.endpoints.collect { Base64.encoder.encodeToString(it.ticket.bytes) }
                 assertEquals(tickets.size(), tickets.toSet().size(), "Duplicate Flight result tickets")
+                def handles = info.endpoints.collect { endpoint ->
+                    Any.parseFrom(endpoint.ticket.bytes).unpack(FlightSql.TicketStatementQuery.class)
+                            .statementHandle.toStringUtf8().split("&", -1)
+                }
+                assertTrue(handles.every { it.length == 9 && it[3] == "v1" && it[5] && it[8] })
+                assertEquals(1, handles.collect { it[5] }.toSet().size(), "Expected one signing token per query")
                 if (parallel) {
-                    def resultAddresses = info.endpoints.collect { endpoint ->
-                        def fields = Any.parseFrom(endpoint.ticket.bytes).unpack(FlightSql.TicketStatementQuery.class)
-                                .statementHandle.toStringUtf8().split("&")
-                        "${fields[1]}:${fields[2]}".toString()
-                    }
+                    def resultAddresses = handles.collect { fields -> "${fields[1]}:${fields[2]}".toString() }
                     // Instance parallelism must not publish multiple readers for the same BE result buffer.
                     assertEquals(info.endpoints.size(), resultAddresses.toSet().size())
                     if (resultBackendCount > 1) {
