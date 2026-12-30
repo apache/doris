@@ -236,6 +236,22 @@ public class InsertOverwriteTableCommand extends Command
             );
         }
         LogicalPlan logicalQuery = this.logicalQuery.get();
+        // For internal MV refresh, check the owner's target CREATE privilege before planner.plan()
+        // acquires table read locks so any synchronous LDAP role cache refresh happens outside
+        // metadata lock scope.
+        if (targetTableIf instanceof OlapTable
+                && InsertIntoTableCommand.resolveInternalMvRefreshTarget(ctx, targetTableIf)) {
+            OlapTable targetOlapTable = (OlapTable) targetTableIf;
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                    targetOlapTable.getDatabase().getCatalog().getName(),
+                    targetOlapTable.getQualifiedDbName(), targetOlapTable.getName(), PrivPredicate.CREATE)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
+                        ctx.getQualifiedUser(),
+                        ctx.getRemoteIP() != null ? ctx.getRemoteIP()
+                                : ctx.getCurrentUserIdentity().getHost(),
+                        targetOlapTable.getQualifiedDbName() + ": " + targetOlapTable.getName());
+            }
+        }
         LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(logicalQuery, ctx.getStatementContext());
         NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
         LineageInfoExtractor.registerAnalyzePlanHook(ctx.getStatementContext(), planner);
@@ -263,12 +279,19 @@ public class InsertOverwriteTableCommand extends Command
                 InternalDatabaseUtil
                         .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ConnectContext.get());
                 // check auth
+                ConnectContext currentCtx = ConnectContext.get();
+                boolean isInternalMvRefresh = InsertIntoTableCommand.resolveInternalMvRefreshTarget(
+                        currentCtx, targetTable);
+                PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), targetTable.getDatabase().getCatalog().getName(),
+                        .checkTblPriv(currentCtx, targetTable.getDatabase().getCatalog().getName(),
                                 ((OlapTable) targetTable).getQualifiedDbName(),
-                                targetTable.getName(), PrivPredicate.LOAD)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                            ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                                targetTable.getName(), requiredPriv)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                            isInternalMvRefresh ? "CREATE" : "LOAD",
+                            currentCtx.getQualifiedUser(),
+                            currentCtx.getRemoteIP() != null ? currentCtx.getRemoteIP()
+                                    : currentCtx.getCurrentUserIdentity().getHost(),
                             ((OlapTable) targetTable).getQualifiedDbName() + ": " + targetTable.getName());
                 }
             }
@@ -541,7 +564,22 @@ public class InsertOverwriteTableCommand extends Command
             ConnectContext ctx, StmtExecutor executor) throws Exception {
         InsertIntoTableCommand insertCommand = new InsertIntoTableCommand(logicalQuery, labelName,
                 Optional.of(insertCtx), Optional.empty(), false, branchName);
-        insertCommand.run(ctx, executor);
+        // Re-enable authorization for the executing source plan of an internal MTMV refresh
+        // (skipAuth only exempts internal temp-partition creation and atomic replacement on the target MV).
+        boolean isInternalMvRefresh = ctx.getStatementContext() != null
+                && ctx.getStatementContext().getMtmvRefreshTargetId() != -1L;
+        boolean prevSkipAuth = ctx.isSkipAuth();
+        if (isInternalMvRefresh) {
+            ctx.setSkipAuth(false);
+            ctx.getStatementContext().setPrivChecked(false);
+        }
+        try {
+            insertCommand.run(ctx, executor);
+        } finally {
+            if (isInternalMvRefresh) {
+                ctx.setSkipAuth(prevSkipAuth);
+            }
+        }
         if (ctx.getState().getStateType() == MysqlStateType.ERR) {
             if (insertCtx.hasCommitted()) {
                 // The rows are durable and only their publication timed out, which the session's

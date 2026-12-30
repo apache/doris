@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -279,10 +280,18 @@ public class FunctionRegistry {
         // database of the view to resolve in; the reader's current database would make it depend on who reads it.
         if (ConnectContext.get() != null && (dbName != null || ConnectContext.get().getStatementContext() == null
                 || !ConnectContext.get().getStatementContext().inExternalViewScope())) {
-            dbName = dbName == null ? ConnectContext.get().getDatabase() : dbName;
-            if (dbName == null || !Env.getCurrentEnv().getAccessManager()
-                    .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
-                            PrivPredicate.SELECT)) {
+            ConnectContext ctx = ConnectContext.get();
+            dbName = dbName == null ? ctx.getDatabase() : dbName;
+            UserIdentity mvCacheOwner = ctx.getStatementContext() != null
+                    ? ctx.getStatementContext().getMvCacheOwnerIdentity() : null;
+            boolean hasDbSelectPriv = dbName != null && (mvCacheOwner != null
+                    ? Env.getCurrentEnv().getAccessManager()
+                            .checkDbPriv(mvCacheOwner, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                                    PrivPredicate.SELECT)
+                    : Env.getCurrentEnv().getAccessManager()
+                            .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                                    PrivPredicate.SELECT));
+            if (!hasDbSelectPriv) {
                 scopes = ImmutableList.of(GLOBAL_FUNCTION);
             } else {
                 scopes = ImmutableList.of(dbName, GLOBAL_FUNCTION);

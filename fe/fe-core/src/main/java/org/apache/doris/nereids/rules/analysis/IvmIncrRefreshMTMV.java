@@ -27,6 +27,7 @@ import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -62,6 +63,10 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
             return plan;
         }
         IvmRewriteContext context = rewriteContext.get();
+        // Check source table/column SELECT privileges on the pre-delta analyzed plan before IVM
+        // rewrites prune idle/excluded UNION ALL arms or collapse empty deltas to LogicalEmptyRelation.
+        new CheckPrivileges().rewriteRoot(plan, jobContext);
+        statementContext.setPrivChecked(false);
         Plan rewritten = rewriteIncrementalPlan(plan, rewriteResult, context,
                 jobContext.getCascadesContext().getConnectContext());
         CloudTableStreamReadStateHook.installReadStates(rewritten);

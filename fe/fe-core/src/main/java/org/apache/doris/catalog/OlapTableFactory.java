@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
@@ -57,6 +58,7 @@ public class OlapTableFactory {
         public MTMVPartitionInfo mvPartitionInfo;
         public MTMVRelation relation;
         public Map<String, String> sessionVariables;
+        public UserIdentity owner;
     }
 
     private BuildParams params;
@@ -196,6 +198,14 @@ public class OlapTableFactory {
         return this;
     }
 
+    private OlapTableFactory withOwner(UserIdentity owner) {
+        Preconditions.checkState(params instanceof MTMVParams, "Invalid argument for "
+                + params.getClass().getSimpleName());
+        MTMVParams mtmvParams = (MTMVParams) params;
+        mtmvParams.owner = owner;
+        return this;
+    }
+
     public OlapTableFactory withExtraParams(CreateTableInfo createTableInfo) {
         boolean isMaterializedView = createTableInfo instanceof CreateMTMVInfo;
         if (!isMaterializedView) {
@@ -208,6 +218,7 @@ public class OlapTableFactory {
                 .withMvProperties(createMTMVInfo.getMvProperties())
                 .withMvPartitionInfo(createMTMVInfo.getMvPartitionInfo())
                 .withSessionVariables(createMTMVInfo.getSessionVariables())
+                .withOwner(createMTMVInfo.getOwner())
                 .withMvRelation(createMTMVInfo.getRelation());
         }
     }

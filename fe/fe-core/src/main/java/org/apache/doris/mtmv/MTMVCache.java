@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -122,21 +123,33 @@ public class MTMVCache {
             boolean needCost, boolean needLock,
             ConnectContext currentContext,
             boolean addSessionVarGuard) throws AnalysisException {
+        return from(defSql, createCacheContext, needCost, needLock, currentContext, addSessionVarGuard, null);
+    }
+
+    public static MTMVCache from(String defSql,
+            ConnectContext createCacheContext,
+            boolean needCost, boolean needLock,
+            ConnectContext currentContext,
+            boolean addSessionVarGuard,
+            UserIdentity mvOwnerIdentity) throws AnalysisException {
         StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
                 new OriginStatement(defSql, 0));
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
         }
-        if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
-            mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
+        if (mvOwnerIdentity != null) {
+            mvSqlStatementContext.setMvCacheOwnerIdentity(mvOwnerIdentity);
         }
-        createCacheContext.getStatementContext().setForceRecordTmpPlan(true);
-        mvSqlStatementContext.setForceRecordTmpPlan(true);
         boolean originalRewriteFlag = createCacheContext.getSessionVariable().enableMaterializedViewRewrite;
-        createCacheContext.getSessionVariable().enableMaterializedViewRewrite = false;
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
-        NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
         try {
+            if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
+                mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
+            }
+            createCacheContext.getStatementContext().setForceRecordTmpPlan(true);
+            mvSqlStatementContext.setForceRecordTmpPlan(true);
+            createCacheContext.getSessionVariable().enableMaterializedViewRewrite = false;
+            LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
+            NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
             // Can not convert to table sink, because use the same column from different table when self join
             // the out slot is wrong
             if (needCost) {
@@ -184,11 +197,15 @@ public class MTMVCache {
                     ? cascadesContext.getMemo().getRoot().getStatistics() : null, tmpPlanUsedForRewrite,
                     outputPredicates);
         } finally {
-            createCacheContext.getStatementContext().setForceRecordTmpPlan(false);
+            if (createCacheContext.getStatementContext() != null) {
+                createCacheContext.getStatementContext().setForceRecordTmpPlan(false);
+            }
             mvSqlStatementContext.setForceRecordTmpPlan(false);
             createCacheContext.getSessionVariable().enableMaterializedViewRewrite = originalRewriteFlag;
             if (currentContext != null) {
                 currentContext.setThreadLocalInfo();
+            } else {
+                ConnectContext.remove();
             }
         }
     }

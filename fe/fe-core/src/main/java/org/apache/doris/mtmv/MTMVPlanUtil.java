@@ -52,6 +52,7 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -155,7 +156,12 @@ public class MTMVPlanUtil {
     public static final List<RuleType> DISABLE_RULES_WHEN_RUN_MTMV_TASK = DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE;
 
     public static ConnectContext createMTMVContext(MTMV mtmv, List<RuleType> disableRules) {
-        ConnectContext ctx = createBasicMvContext(null, disableRules, mtmv.getSessionVariables());
+        return createMTMVContext(mtmv, disableRules, mtmv.getOwner());
+    }
+
+    public static ConnectContext createMTMVContext(MTMV mtmv, List<RuleType> disableRules,
+            UserIdentity userIdentity) {
+        ConnectContext ctx = createBasicMvContext(null, disableRules, mtmv.getSessionVariables(), userIdentity);
         Optional<String> workloadGroup = mtmv.getWorkloadGroup();
         if (workloadGroup.isPresent()) {
             ctx.getSessionVariable().setWorkloadGroup(workloadGroup.get());
@@ -168,6 +174,21 @@ public class MTMVPlanUtil {
     }
 
     /**
+     * Checks that the MV owner exists before creating, refreshing, or dry-running an MV.
+     * Supports both local accounts and LDAP-authenticated accounts.
+     */
+    public static void checkOwnerExists(UserIdentity owner) throws UserException {
+        UserIdentity effectiveOwner = owner != null ? owner : UserIdentity.ADMIN;
+        Auth auth = Env.getCurrentEnv().getAuth();
+        boolean exists = auth.doesUserExist(effectiveOwner)
+                || (auth.isLdapAuthEnabled()
+                && auth.getLdapManager().doesUserExist(effectiveOwner.getQualifiedUser()));
+        if (!exists) {
+            throw new UserException("Owner user '" + effectiveOwner.getQualifiedUser() + "' does not exist");
+        }
+    }
+
+    /**
      * Create an internal MTMV context for refresh execution, dry run, or EXPLAIN REFRESH.
      * Session variable overrides are applied in precedence order:
      * {@code explicit REFRESH SET_VAR hint > MV property refresh_hints > MV query SQL SET_VAR hint
@@ -176,8 +197,13 @@ public class MTMVPlanUtil {
      */
     public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
             @Nullable Map<String, String> refreshSessionVariables) {
+        return createMTMVRefreshContext(mtmv, disableRules, refreshSessionVariables, mtmv.getOwner());
+    }
+
+    public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
+            @Nullable Map<String, String> refreshSessionVariables, UserIdentity userIdentity) {
         ConnectContext previousContext = ConnectContext.get();
-        ConnectContext ctx = createMTMVContext(mtmv, disableRules);
+        ConnectContext ctx = createMTMVContext(mtmv, disableRules, userIdentity);
         try {
             MTMVRefreshHints mvRefreshHints = mtmv.getRefreshHints();
             Map<String, String> effectiveSessionVariables = mergeRefreshSessionVariables(
@@ -450,10 +476,10 @@ public class MTMVPlanUtil {
     }
 
     public static ConnectContext createBasicMvContext(@Nullable ConnectContext parentContext,
-            List<RuleType> disableRules, Map<String, String> sessionVariables) {
+            List<RuleType> disableRules, Map<String, String> sessionVariables, UserIdentity userIdentity) {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
-        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        ctx.setCurrentUserIdentity(userIdentity != null ? userIdentity : UserIdentity.ADMIN);
         ctx.getState().reset();
         ctx.getState().setInternal(true);
         ConnectContext previousContext = ConnectContext.get();
@@ -585,6 +611,9 @@ public class MTMVPlanUtil {
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         StatementContext original = ctx.getStatementContext();
         try (StatementContext tempCtx = new StatementContext()) {
+            if (ctx.getState().isInternal()) {
+                tempCtx.setMtmvRefreshTargetId(0L);
+            }
             ctx.setStatementContext(tempCtx);
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -847,6 +876,10 @@ public class MTMVPlanUtil {
         }
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        if (ctx.getState().isInternal() && ctx.getStatementContext() != null) {
+            ctx.getStatementContext().setMtmvRefreshTargetId(mtmv.getId());
+            ctx.getStatementContext().setMvCacheOwnerIdentity(mtmv.getOwner());
+        }
         DistributionInfo defaultDistributionInfo = mtmv.getDefaultDistributionInfo();
         DistributionDescriptor distribution = new DistributionDescriptor(defaultDistributionInfo.getType().equals(
                 DistributionInfoType.HASH), defaultDistributionInfo.getAutoBucket(),

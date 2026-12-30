@@ -60,7 +60,8 @@ public class MvInfosTableValuedFunction extends MetadataTableValuedFunction {
             new Column("MvProperties", ScalarType.createStringType()),
             new Column("MvPartitionInfo", ScalarType.createStringType()),
             new Column("SyncWithBaseTables", ScalarType.createType(PrimitiveType.BOOLEAN)),
-            new Column("IvmBaseTableStreams", ScalarType.createStringType()));
+            new Column("IvmBaseTableStreams", ScalarType.createStringType()),
+            new Column("Owner", ScalarType.createStringType()));
 
     private static final ImmutableMap<String, Integer> COLUMN_TO_INDEX;
 

@@ -26,6 +26,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
@@ -75,6 +76,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     private final Optional<IvmDryRunLimit> dryRunLimit;
     private Plan explainPlan;
     private Optional<NereidsPlanner> explainPlanner = Optional.empty();
+    private MTMV explainMtmv;
 
     public RefreshMTMVCommand(RefreshMTMVInfo refreshMTMVInfo) {
         this(refreshMTMVInfo, false, false, Optional.empty());
@@ -131,7 +133,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                             + "only supports IVM materialized views");
         }
 
-        // createDryRunConnectContext installs the internal ADMIN context as the thread-local
+        // createDryRunConnectContext installs the internal owner context as the thread-local
         // ConnectContext, and leaves it installed when its compute group check fails. Restore the
         // caller's context afterwards, mirroring ExplainCommand: the next statement of the same
         // multi-statement request must not observe the internal identity/session.
@@ -139,6 +141,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         Integer previousTimeoutOverride = ctx.getStatementQueryTimeoutOverrideS();
         try {
             ConnectContext internalCtx = createDryRunConnectContext(mtmv);
+            checkOwnerCreatePrivilege(mtmv, internalCtx);
             if (internalCtx.isSessionVarOverridden(SessionVariable.QUERY_TIMEOUT)) {
                 ctx.setStatementQueryTimeoutOverrideS(internalCtx.getSessionVariable().getQueryTimeoutS());
             }
@@ -148,7 +151,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             LogicalPlanAdapter adapter = new LogicalPlanAdapter(queryPlan, stmtCtx);
             adapter.setOrigStmt(new OriginStatement(mtmv.getQuerySql(), 0));
 
-            // Execute on a dedicated internal executor (admin identity, MV session variables)
+            // Execute on a dedicated internal executor (MV owner identity, MV session variables)
             // and stream each batch to the client through this session's result sender. The
             // internal executor owns a fresh query id that KILL QUERY cannot reach, so forward
             // cancellations of the outer statement (Ctrl+C / KILL / timeout) to it while it runs.
@@ -181,6 +184,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
      */
     @VisibleForTesting
     ConnectContext createDryRunConnectContext(MTMV mtmv) throws UserException {
+        MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
         // Read the session's group first, while this session is still the thread-local context.
         String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
         ConnectContext internalCtx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
@@ -198,6 +202,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         StatementContext stmtCtx = new StatementContext(
                 internalCtx, new OriginStatement(mtmv.getQuerySql(), 0));
         stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.incrementalDryRun(mtmv, dryRunLimit)));
+        stmtCtx.setMtmvRefreshTargetId(mtmv.getId());
         // Excluded trigger tables must not be validated for changelog / key-type support.
         stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         // The MV query is parsed before the internal executor is created. SET_VAR hints
@@ -206,22 +211,42 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         return stmtCtx;
     }
 
+    private void checkOwnerCreatePrivilege(MTMV mtmv, ConnectContext internalCtx) throws AnalysisException {
+        String mvDbName = mtmv.getQualifiedDbName() != null
+                ? mtmv.getQualifiedDbName() : refreshMTMVInfo.getMvName().getDb();
+        String mvTblName = mtmv.getName() != null
+                ? mtmv.getName() : refreshMTMVInfo.getMvName().getTbl();
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(internalCtx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
+            String host = internalCtx.getRemoteIP() != null
+                    ? internalCtx.getRemoteIP() : internalCtx.getCurrentUserIdentity().getHost();
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
+                    internalCtx.getQualifiedUser(), host,
+                    mvDbName + "." + mvTblName);
+        }
+    }
+
     @Override
     public ConnectContext getExplainConnectContext(ConnectContext ctx) throws Exception {
         refreshMTMVInfo.analyze(ctx);
         MTMV mtmv = getMtmv();
+        MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
+        explainMtmv = mtmv;
         explainPlan = null;
         explainPlanner = Optional.empty();
         ConnectContext explainCtx = createExplainConnectContext(mtmv);
+        checkOwnerCreatePrivilege(mtmv, explainCtx);
         StatementContext statementContext = new StatementContext(explainCtx, null);
         explainCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(explainCtx);
+        statementContext.setMtmvRefreshTargetId(mtmv.getId());
         return explainCtx;
     }
 
     @Override
     public Plan getExplainPlan(ConnectContext ctx) throws Exception {
-        initializeExplainPlanIfNeeded(getMtmv(), ctx.getStatementContext(), ctx);
+        MTMV targetMtmv = explainMtmv != null ? explainMtmv : getMtmv();
+        initializeExplainPlanIfNeeded(targetMtmv, ctx.getStatementContext(), ctx);
         return explainPlan;
     }
 
@@ -263,7 +288,8 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     @Override
     public Optional<NereidsPlanner> getExplainPlanner(
             LogicalPlan logicalPlan, StatementContext ctx) throws Exception {
-        initializeExplainPlanIfNeeded(getMtmv(), ctx, ctx.getConnectContext());
+        MTMV targetMtmv = explainMtmv != null ? explainMtmv : getMtmv();
+        initializeExplainPlanIfNeeded(targetMtmv, ctx, ctx.getConnectContext());
         return explainPlanner;
     }
 
@@ -272,6 +298,13 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             throws Exception {
         if (explainPlan != null) {
             return;
+        }
+        if (statementContext != null && statementContext.getMtmvRefreshTargetId() != -1L
+                && statementContext.getMtmvRefreshTargetId() != mtmv.getId()) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    "Resolved materialized view '" + mtmv.getName() + "' (id=" + mtmv.getId()
+                            + ") does not match explain target id "
+                            + statementContext.getMtmvRefreshTargetId());
         }
         // createRefreshCommand installs an EXPLAIN-kind rewrite context for both the
         // INCREMENTAL and COMPLETE branches, so guards that protect real execution (and

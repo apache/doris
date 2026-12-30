@@ -18,6 +18,7 @@
 package org.apache.doris.job.extensions.mtmv;
 
 import org.apache.doris.analysis.PartitionKeyDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -34,6 +35,8 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
@@ -44,6 +47,7 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
@@ -77,6 +81,7 @@ import org.apache.doris.mtmv.ivm.IvmRefreshFailureStage;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
@@ -394,12 +399,17 @@ public class MTMVTask extends AbstractTask {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
+        try {
+            MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
+        } catch (UserException e) {
+            throw new JobException(e.getMessage(), e);
+        }
         ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
         // The planning done on this context (base table resolution, partition calculation) must see
         // the same compute group the refresh will execute in, otherwise the workload group would be
         // looked up in a different namespace.
-        applyComputeGroup(ctx);
+        Optional<String> declaredComputeGroup = applyComputeGroup(ctx);
         try {
             if (LOG.isDebugEnabled()) {
                 String taskSessionContext = ctx.getSessionVariable().toJson().toJSONString();
@@ -424,8 +434,12 @@ public class MTMVTask extends AbstractTask {
             // This checks whether an MV in SCHEMA_CHANGE state still matches
             // its base-table schema and partition definition. It is not part of
             // refresh fallback: incompatible MV definitions must fail directly.
-            ensureQueryUsableIfNeeded(ctx, tableIfs);
+            ensureQueryUsableIfNeeded(tableIfs);
             failureStage = IvmRefreshFailureStage.OTHER.name();
+            // Preflight the owner's CREATE grant and resource bindings before any partition
+            // sync or durable rebuild marks so a denied refresh leaves MV partition epochs untouched.
+            checkOwnerCreatePrivilege(ctx);
+            preflightComputeAndWorkloadGroups(ctx, declaredComputeGroup);
             RefreshRequest request = resolveRefreshRequest();
             failureStage = IvmRefreshFailureStage.PARTITION_SYNC_FAILED.name();
             try {
@@ -531,12 +545,26 @@ public class MTMVTask extends AbstractTask {
         }
     }
 
-    private void ensureQueryUsableIfNeeded(ConnectContext ctx, List<TableIf> tableIfs)
+    private void ensureQueryUsableIfNeeded(List<TableIf> tableIfs)
             throws JobException, AnalysisException {
         MetaLockUtils.readLockTables(tableIfs);
         try {
             if (MTMVState.SCHEMA_CHANGE.equals(mtmv.getStatus().getState())) {
-                MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, ctx);
+                // Structural schema-compatibility reanalysis runs as ADMIN so it never performs
+                // synchronous external directory role lookups while holding source-table read locks.
+                ConnectContext prevCtx = ConnectContext.get();
+                try {
+                    ConnectContext adminCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                            taskContext.getSessionVariables(), UserIdentity.ADMIN);
+                    MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, adminCtx);
+                } finally {
+                    if (prevCtx != null) {
+                        prevCtx.setThreadLocalInfo();
+                    } else {
+                        ConnectContext.remove();
+                    }
+                }
             }
         } finally {
             MetaLockUtils.readUnlockTables(tableIfs);
@@ -1716,11 +1744,63 @@ public class MTMVTask extends AbstractTask {
         return null;
     }
 
+    private void checkOwnerCreatePrivilege(ConnectContext ctx) throws JobException {
+        if (ctx == null || ctx.getCurrentUserIdentity() == null) {
+            return;
+        }
+        String mvDbName = mtmv.getQualifiedDbName();
+        String mvTblName = mtmv.getName();
+        if (Strings.isNullOrEmpty(mvDbName) || Strings.isNullOrEmpty(mvTblName)) {
+            return;
+        }
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
+            try {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.CREATE.getPrivs().toString(), mvTblName);
+            } catch (AnalysisException e) {
+                throw new JobException(e.getMessage(), e);
+            }
+        }
+    }
+
+    private void preflightComputeAndWorkloadGroups(ConnectContext ctx, Optional<String> declaredComputeGroup)
+            throws UserException {
+        if (ctx == null || ctx.getCurrentUserIdentity() == null) {
+            return;
+        }
+        if (Config.isCloudMode()) {
+            checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
+            if (!declaredComputeGroup.isPresent()) {
+                String boundCluster = ctx.getCloudCluster(false);
+                if (!Strings.isNullOrEmpty(boundCluster)) {
+                    // For borrowed placement, resolve virtual compute groups to their effective physical
+                    // group (matching backend placement) before checking owner USAGE privilege.
+                    String effectiveCluster = Env.getCurrentEnv().getComputeGroupMgr()
+                            .getComputeGroupByName(boundCluster).getName();
+                    ((org.apache.doris.cloud.catalog.CloudEnv) Env.getCurrentEnv())
+                            .checkCloudClusterPriv(effectiveCluster);
+                }
+            }
+        }
+        if (Config.enable_workload_group && Env.getCurrentEnv().getWorkloadGroupMgr() != null) {
+            Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroup(ctx);
+        }
+    }
+
     private void reconcileIvmStreams(ConnectContext ctx) throws JobException {
         try {
             Database mvDb = (Database) mtmv.getDatabase();
+            // Verify the MV owner can write to the MV before repairing its hidden internal streams.
+            // Base-table SELECT privilege is verified per direct base table below (and again during refresh).
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, mvDb.getFullName(), mtmv.getName(),
+                    PrivPredicate.CREATE)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.CREATE.getPrivs().toString(), mtmv.getName());
+            }
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
-            for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
                 // Resolve the live table first so the exclusion check uses its current qualifiers
                 // (required for legacy ID-only entries and lower_case_table_names=2 casing changes).
                 // Only fall back to recorded qualifiers if lookup fails for an excluded table.
@@ -1750,6 +1830,13 @@ public class MTMVTask extends AbstractTask {
                 OlapTable baseTable = (OlapTable) table;
                 if (usableIvmStream(mvDb, baseTable) != null) {
                     continue;
+                }
+                List<String> baseQualifiers = baseTable.getFullQualifiers();
+                if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                        baseQualifiers.get(0), baseQualifiers.get(1), baseQualifiers.get(2),
+                        PrivPredicate.SELECT)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                            PrivPredicate.SELECT.getPrivs().toString(), baseQualifiers.get(2));
                 }
                 CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, baseTable);
             }
@@ -1856,6 +1943,7 @@ public class MTMVTask extends AbstractTask {
         // StatementContext is null and a NullPointerException is thrown.
         mtmvCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(mtmvCtx);
+        statementContext.setMtmvRefreshTargetId(mtmv.getId());
         statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         statementContext.setIvmRewriteContext(rewriteContext);
         for (Entry<MvccTableInfo, MvccSnapshot> entry : snapshots.entrySet()) {
@@ -1974,10 +2062,8 @@ public class MTMVTask extends AbstractTask {
      * privileges revoked while the MV exists, and without this the refresh would fail later with an
      * unrelated message.
      *
-     * <p>The identity used here is whatever the refresh actually runs as, which today is the
-     * hardcoded {@code admin} (see {@link MTMVPlanUtil#createBasicMvContext}). That makes the
-     * privilege half of the check always pass; the existence half is what has teeth right now. Once
-     * an MV carries a real owner, passing that owner here is the only change needed.
+     * <p>The identity used here is the MV owner that the refresh actually runs as
+     * (see {@link MTMVPlanUtil#createMTMVContext}).
      */
     private void checkComputeGroupBeforeTask(ConnectContext ctx, Optional<String> declaredComputeGroup)
             throws UserException {

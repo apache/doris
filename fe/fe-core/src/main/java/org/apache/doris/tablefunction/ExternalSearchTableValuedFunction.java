@@ -48,6 +48,7 @@ import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -336,8 +337,13 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
      */
     private static void refuseDataPolicies(String catalogName, PluginDrivenExternalTable table, Set<String> columns,
             String functionName, String sourceTableName) throws AnalysisException {
-        UserIdentity user = ConnectContext.get().getCurrentUserIdentity();
+        ConnectContext ctx = ConnectContext.get();
+        UserIdentity user = ctx.getCurrentUserIdentity();
         if (user.isSystemUser()) {
+            return;
+        }
+        StatementContext stmtCtx = ctx.getStatementContext();
+        if (stmtCtx != null && (stmtCtx.getMtmvRefreshTargetId() != -1L || stmtCtx.isForceRecordTmpPlan())) {
             return;
         }
         AccessControllerManager accessManager = Env.getCurrentEnv().getAccessManager();
