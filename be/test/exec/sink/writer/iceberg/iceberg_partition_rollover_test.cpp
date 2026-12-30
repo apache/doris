@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -27,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -38,8 +40,11 @@
 #include "exprs/vslot_ref.h"
 #include "io/fs/local_file_writer.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -98,6 +103,41 @@ protected:
         }
         Block block({{std::move(dates), type, "d"}});
         return writer->write_prepared_block(block);
+    }
+
+    Status write_with_budget(Block& block, int64_t limit) {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "iceberg-rollover", limit);
+        tracker->set_enable_check_limit(true);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            } else {
+                memory.disable_wait_gc();
+            }
+        });
+        Status status;
+        EXPECT_NO_THROW(status = writer->write_prepared_block(block));
+        return status;
+    }
+
+    void check_failed_rollover_cleanup(const Status& status) {
+        const auto path = dir.path() / "p=1970-01";
+        using Iterator = std::filesystem::directory_iterator;
+        EXPECT_EQ(2, std::distance(Iterator(path), Iterator()));
+
+        ASSERT_TRUE(writer->close(status).ok());
+        EXPECT_TRUE(writer->_partitions_to_writers.empty());
+        EXPECT_TRUE(std::filesystem::is_empty(path));
+        const auto files = state.iceberg_commit_datas();
+        ASSERT_EQ(1, files.size());
+        EXPECT_EQ(3, files.front().row_count);
+        EXPECT_FALSE(std::filesystem::exists(files.front().file_path));
     }
 
     arrow::MemoryPool* previous_pool = nullptr;
@@ -172,6 +212,26 @@ TEST_F(IcebergBlockRolloverTest, DoesNotRollAtExactTarget) {
     const auto files = state.iceberg_commit_datas();
     ASSERT_EQ(1, files.size());
     EXPECT_EQ(6, files.front().row_count);
+}
+
+TEST_F(IcebergBlockRolloverTest, RowListOomAfterRolloverCleansBothFiles) {
+    // Keep the allocation failure in row-list growth regardless of the test environment.
+    const auto previous = config::mem_tracker_consume_min_size_bytes;
+    Defer restore_threshold([&] { config::mem_tracker_consume_min_size_bytes = previous; });
+    config::mem_tracker_consume_min_size_bytes = 1 << 20;
+    ASSERT_NO_FATAL_FAILURE(init_writer(1));
+    ASSERT_TRUE(write_dates().ok());
+
+    // Prepare the input outside the limit. The INT month column fits in 12 KiB,
+    // but growing the pending row list to hold 1800 size_t entries cannot.
+    DateV2Value<DateV2ValueType> date;
+    date.unchecked_set_time(1970, 1, 1, 0, 0, 0);
+    Block block({{ColumnDateV2::create(1800, date.to_date_int_val()), type, "d"}});
+    const auto status = write_with_budget(block, 12 * 1024);
+    ASSERT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+    ASSERT_EQ(1, writer->_partitions_to_writers.size());
+    EXPECT_EQ(1, writer->_partitions_to_writers.begin()->second->file_name_index());
+    check_failed_rollover_cleanup(status);
 }
 
 TEST_F(IcebergBlockRolloverTest, FailedCloseDoesNotOpenReplacement) {
