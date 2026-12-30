@@ -138,6 +138,7 @@ import org.apache.doris.statistics.util.InternalQueryBuffer;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.BackendService.Client;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TResultBatch;
 import org.apache.doris.thrift.TResultFileSink;
@@ -554,12 +555,9 @@ public class StmtExecutor {
         return debugPoint != null && debugPoint.param("forwardAllQueries", false);
     }
 
-    public ByteBuffer getOutputPacket() {
-        if (masterOpExecutor == null) {
-            return null;
-        } else {
-            return masterOpExecutor.getOutputPacket();
-        }
+    /** What the master returned for this statement, null if it was not forwarded. */
+    public TMasterOpResult getForwardResult() {
+        return masterOpExecutor == null ? null : masterOpExecutor.getForwardResult();
     }
 
     /**
@@ -2609,18 +2607,6 @@ public class StmtExecutor {
 
     private String getStmtForLoggingBeforeParse() {
         return getStmtForLogging(originStmt == null ? null : originStmt.originStmt);
-    }
-
-    public void sendProxyQueryResult() throws IOException {
-        if (masterOpExecutor == null) {
-            return;
-        }
-        masterOpExecutor.prepareQueryResultForClient();
-        List<ByteBuffer> queryResultBufList = masterOpExecutor.getQueryResultBufList();
-        ResultSender sender = context.getResultSender();
-        for (ByteBuffer byteBuffer : queryResultBufList) {
-            sender.sendRow(byteBuffer);
-        }
     }
 
     public String getPrepareStmtName() {

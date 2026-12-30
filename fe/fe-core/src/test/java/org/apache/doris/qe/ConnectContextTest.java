@@ -180,8 +180,7 @@ public class ConnectContextTest {
         ConnectContext ctx = new ConnectContext();
         ctx.getSessionVariable().enableServeSidePreparedStatement = true;
         ctx.addPreparedStatementContext("1", new PreparedStatementContext(null, ctx, null, "select 1"));
-        ConnectProcessor processor = new ConnectProcessor(ctx) {
-        };
+        MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
 
         ctx.getState().reset();
         processor.handleStmtResetById(1);
@@ -192,8 +191,7 @@ public class ConnectContextTest {
     @Test
     public void testHandleStmtResetReturnsErrorForUnknownStatement() {
         ConnectContext ctx = new ConnectContext();
-        ConnectProcessor processor = new ConnectProcessor(ctx) {
-        };
+        MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
 
         ctx.getState().reset();
         processor.handleStmtResetById(1);

@@ -121,7 +121,7 @@ public class MysqlConnectProcessorExecuteCleanupTest {
     }
 
     private static ConnectContext newContext() {
-        ConnectContext context = new ConnectContext(null, false);
+        ConnectContext context = new ConnectContext();
         context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
         return context;
     }

@@ -19,6 +19,7 @@ package org.apache.doris.utframe;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DatasourcePrintableMap;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.qe.protocol.ClientProtocols;
 import org.apache.doris.service.FrontendBootstrap;
 import org.apache.doris.service.FrontendBootstrap.StartupOptions;
@@ -185,7 +186,7 @@ public class MockedFrontend {
             options.enableHttpServer = false;
             options.enableQeService = false;
             FrontendBootstrap.start(frontend.getRunningDir(), frontend.getRunningDir(), args,
-                    new ClientProtocols(List.of()), options);
+                    new ClientProtocols(List.of(), MysqlClientProtocol::newForwardReplay), options);
         }
     }
 

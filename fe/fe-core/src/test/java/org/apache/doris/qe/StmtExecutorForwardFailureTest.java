@@ -25,14 +25,13 @@ import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
-
-import java.nio.ByteBuffer;
 
 public class StmtExecutorForwardFailureTest extends TestWithFeService {
     @Test
@@ -46,13 +45,13 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
         DdlException rejected = Assertions.assertThrows(DdlException.class,
                 () -> command.run(connectContext, executor));
         Assertions.assertTrue(rejected.getMessage().contains("read only"));
-        ByteBuffer errorPacket = ByteBuffer.wrap(new byte[] {(byte) 0xff, 1, 2});
+        TMasterOpResult result = new TMasterOpResult().setPacket(new byte[] {(byte) 0xff, 1, 2});
 
         try (MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
                 (master, construction) -> {
                     Mockito.when(master.getProxyStatus()).thenReturn(QueryState.MysqlStateType.ERR.name());
                     Mockito.when(master.getErrMsg()).thenReturn(rejected.getMessage());
-                    Mockito.when(master.getOutputPacket()).thenReturn(errorPacket);
+                    Mockito.when(master.getForwardResult()).thenReturn(result);
                 })) {
             Deencapsulation.invoke(executor, "forwardToMaster");
 
@@ -60,7 +59,7 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
             Assertions.assertEquals(originalVersionComment, GlobalVariable.versionComment);
             Assertions.assertEquals(QueryState.MysqlStateType.ERR.name(), executor.getProxyStatus());
             Assertions.assertEquals(rejected.getMessage(), executor.getProxyErrMsg());
-            Assertions.assertSame(errorPacket, executor.getOutputPacket());
+            Assertions.assertSame(result, executor.getForwardResult());
         } finally {
             GlobalVariable.versionComment = originalVersionComment;
         }

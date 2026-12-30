@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.mysql.MysqlCapability;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
@@ -88,7 +89,7 @@ public class MysqlPreparedStatementForwardingTest {
                         prepared.command.getOriginalStmt(), follower, true).buildStmtForwardParams();
                 TMasterOpRequest restored = new TMasterOpRequest();
                 new TDeserializer().deserialize(restored, new TSerializer().serialize(request));
-                ConnectContext master = new ConnectContext(null, true);
+                ConnectContext master = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
                 PreparedStatementContext reprepared = prepare(master);
                 ByteBuffer forwarded = ByteBuffer.wrap(restored.getPrepareExecuteBuffer())
                         .order(ByteOrder.LITTLE_ENDIAN);
@@ -108,7 +109,7 @@ public class MysqlPreparedStatementForwardingTest {
 
     @Test
     public void testTheMasterDoesNotAnswerWhenItPreparesTheStatementAgain() throws Exception {
-        ConnectContext master = new ConnectContext(null, true);
+        ConnectContext master = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
         master.setStatementContext(new StatementContext());
         master.setCommand(MysqlCommand.COM_STMT_PREPARE);
         prepare(master).command.run(master, Mockito.mock(StmtExecutor.class));

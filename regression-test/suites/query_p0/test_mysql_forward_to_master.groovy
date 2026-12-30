@@ -24,8 +24,8 @@ import java.sql.SQLException
 // client negotiated (MysqlProtocolAdapter.fillForwardRequest / restoreFromForwardRequest: the
 // capability flags, CLIENT_DEPRECATE_EOF, and for a COM_STMT_EXECUTE the execute packet and whether
 // a cursor was asked for), and relays the master's packets as they are
-// (MysqlProtocolAdapter.finishCommand -> StmtExecutor.sendProxyQueryResult), reshaped for the
-// client's cursor expectations by FEOpExecutor.prepareQueryResultForClient. This needs more than
+// (MysqlProtocolAdapter.finishCommand -> MysqlForwardedResult.send), reshaped there for the client's
+// cursor expectations when the master is of an older release. This needs more than
 // one FE, so it can only be exercised in a docker cluster: on a single-FE deployment
 // StmtExecutor.shouldForwardToMaster() returns false immediately.
 //

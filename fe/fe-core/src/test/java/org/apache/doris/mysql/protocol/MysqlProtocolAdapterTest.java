@@ -23,6 +23,7 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlServerStatusFlag;
@@ -30,8 +31,8 @@ import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
-import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.BackendResult;
@@ -40,6 +41,7 @@ import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TResultSinkType;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -94,7 +96,7 @@ public class MysqlProtocolAdapterTest {
 
     @Test
     public void testProxyContextCollectsThePacketsOfTheForwardedStatement() throws Exception {
-        ConnectContext ctx = ConnectContext.forMysqlProxy("session-1");
+        ConnectContext ctx = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
         MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
 
         Assertions.assertEquals(ConnectType.MYSQL, ctx.getConnectType());
@@ -186,7 +188,7 @@ public class MysqlProtocolAdapterTest {
         // The master sends CURSOR_EXISTS in its final packet; retain it on the client-facing FE.
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(executor.hasForwardedToMaster()).thenReturn(true);
-        Mockito.when(executor.getOutputPacket()).thenReturn(ByteBuffer.wrap(
+        Mockito.when(executor.getForwardResult()).thenReturn(new TMasterOpResult().setPacket(
                 new byte[] {(byte) 0xFE, 0, 0, 0x40, 0, 0, 0, 0}));
         protocol.finishCommand(ctx, executor);
         Assertions.assertTrue(prepared.isEmptyCursorOpen());
@@ -349,7 +351,7 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertFalse(request.isSetCursorFetchRequested());
 
         // The master can execute the request using its default proxy capabilities.
-        ConnectContext proxy = ConnectContext.forMysqlProxy("http-session");
+        ConnectContext proxy = MysqlClientProtocol.newForwardReplay("http-session").getConnectContext();
         MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
         Assertions.assertNotNull(proxy.getCapability());
         Assertions.assertFalse(proxy.getCapability().isDeprecatedEOF());
@@ -389,7 +391,7 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertTrue(request.isEmptyCursorSupported());
 
         // The master's proxy context takes them over.
-        ConnectContext proxy = ConnectContext.forMysqlProxy("session-1");
+        ConnectContext proxy = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
         MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
         Assertions.assertEquals(flags, proxy.getCapability().getFlags());
         Assertions.assertTrue(proxy.getCapability().isDeprecatedEOF());
@@ -401,7 +403,7 @@ public class MysqlProtocolAdapterTest {
     public void testConnectionLifecycleGoesThroughTheChannel() throws Exception {
         MysqlChannel channel = Mockito.mock(MysqlChannel.class);
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
-        ConnectProcessor processor = Mockito.mock(ConnectProcessor.class);
+        MysqlConnectProcessor processor = Mockito.mock(MysqlConnectProcessor.class);
         MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
 
         protocol.startAcceptQuery(ctx, processor);

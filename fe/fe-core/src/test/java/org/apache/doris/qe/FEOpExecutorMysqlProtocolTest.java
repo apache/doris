@@ -22,11 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
-import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.collect.ImmutableMap;
@@ -38,10 +36,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
 
 public class FEOpExecutorMysqlProtocolTest {
     @Test
@@ -106,22 +101,6 @@ public class FEOpExecutorMysqlProtocolTest {
     }
 
     @Test
-    public void testForwardResponseRequiresExplicitProtocolConfirmation() {
-        TestFEOpExecutor executor = new TestFEOpExecutor(createContext());
-        executor.setResult(new TMasterOpResult());
-        Assertions.assertFalse(executor.isClientDeprecatedEofApplied());
-        Assertions.assertFalse(executor.hasQueryResultPackets());
-
-        TMasterOpResult confirmed = new TMasterOpResult();
-        confirmed.setClientDeprecatedEofApplied(true);
-        confirmed.setQueryResultBufList(Collections.singletonList(ByteBuffer.wrap(new byte[] {1})));
-        confirmed.setAffectedRows(7);
-        executor.setResult(confirmed);
-        Assertions.assertTrue(executor.isClientDeprecatedEofApplied());
-        Assertions.assertTrue(executor.hasQueryResultPackets());
-    }
-
-    @Test
     public void testForwardedCapabilityAndMissingCursorFlag() throws Exception {
         int legacyFlags = MysqlCapability.DEFAULT_CAPABILITY.getFlags()
                 & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
@@ -148,77 +127,6 @@ public class FEOpExecutorMysqlProtocolTest {
         Assertions.assertFalse(context.isCursorFetchRequested());
     }
 
-    @Test
-    public void testOldMasterPacketMatrix() {
-        for (boolean legacyMaster : new boolean[] {false, true}) {
-            for (boolean cursor : new boolean[] {false, true}) {
-                for (String version : new String[] {"8.2.0", "9.4.0", "9.5.0"}) {
-                    for (boolean rows : new boolean[] {false, true}) {
-                        ConnectContext context = createContext();
-                        context.getMysqlChannel().setClientDeprecatedEOF();
-                        context.setCursorFetchRequested(cursor);
-                        context.setConnectAttributes(ImmutableMap.of(
-                                "_client_name", "MySQL Connector/J", "_client_version", version));
-                        TestFEOpExecutor executor = new TestFEOpExecutor(context);
-                        List<ByteBuffer> packets = new ArrayList<>();
-                        packets.add(ByteBuffer.wrap(new byte[] {1})); // column count
-                        packets.add(ByteBuffer.wrap(new byte[] {3, 'd', 'e', 'f'})); // opaque column definition
-                        if (legacyMaster) {
-                            packets.add(ByteBuffer.wrap(new byte[] {(byte) 0xFE, 3, 0, 2, 0}));
-                        }
-                        ByteBuffer row = ByteBuffer.wrap(new byte[] {0, 0, 42});
-                        if (rows) {
-                            packets.add(row);
-                        }
-                        TMasterOpResult result = new TMasterOpResult();
-                        result.setQueryResultBufList(packets);
-                        result.setStatus("EOF");
-                        result.setStatusCode(1105); // production successful SELECT mapping
-                        result.setPacket(ByteBuffer.wrap(legacyMaster
-                                ? new byte[] {(byte) 0xFE, 3, 0, 2, 0}
-                                : new byte[] {(byte) 0xFE, 0, 0, 2, 0, 3, 0, 0}));
-                        executor.setResult(result);
-                        executor.prepareQueryResultForClient();
-                        boolean shim = cursor && !version.equals("9.5.0");
-                        Assertions.assertEquals(2 + (shim ? 1 : 0) + (rows ? 1 : 0),
-                                executor.getQueryResultBufList().size());
-                        if (shim) {
-                            Assertions.assertEquals(8, executor.getQueryResultBufList().get(2).remaining());
-                        }
-                        if (rows) {
-                            Assertions.assertSame(row, executor.getQueryResultBufList().get(shim ? 3 : 2));
-                        }
-                        ByteBuffer end = executor.getOutputPacket().duplicate();
-                        Assertions.assertEquals(0xFE, MysqlProto.readInt1(end));
-                        Assertions.assertEquals(0, MysqlProto.readVInt(end));
-                        Assertions.assertEquals(0, MysqlProto.readVInt(end));
-                        Assertions.assertEquals(2, MysqlProto.readInt2(end));
-                        Assertions.assertEquals(3, MysqlProto.readInt2(end));
-                        List<ByteBuffer> normalized = executor.getQueryResultBufList();
-                        executor.prepareQueryResultForClient();
-                        Assertions.assertSame(normalized, executor.getQueryResultBufList());
-                    }
-                }
-            }
-        }
-    }
-
-    @Test
-    public void testOkAndErrorAreNotRebuilt() {
-        ConnectContext context = createContext();
-        context.getMysqlChannel().setClientDeprecatedEOF();
-        TestFEOpExecutor executor = new TestFEOpExecutor(context);
-        for (byte[] bytes : Arrays.asList(new byte[] {0, 7, 0, 2, 0, 3, 0, 4, 'i', 'n', 'f', 'o'},
-                new byte[] {(byte) 0xFF, 1, 2})) {
-            TMasterOpResult result = new TMasterOpResult();
-            ByteBuffer packet = ByteBuffer.wrap(bytes);
-            result.setPacket(packet);
-            executor.setResult(result);
-            executor.prepareQueryResultForClient();
-            Assertions.assertEquals(packet, executor.getOutputPacket());
-        }
-    }
-
     private static MockedStatic<Env> mockSelfNode() {
         Env env = Mockito.mock(Env.class);
         Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
@@ -242,10 +150,6 @@ public class FEOpExecutorMysqlProtocolTest {
 
         private TMasterOpRequest build() throws AnalysisException {
             return buildStmtForwardParams();
-        }
-
-        private void setResult(TMasterOpResult result) {
-            this.result = result;
         }
     }
 }

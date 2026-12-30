@@ -101,7 +101,8 @@ public class QeServiceTest {
     }
 
     private static QeService serviceOf(ClientProtocol... protocols) {
-        return new QeService(new ClientProtocols(List.of(protocols)), ExecuteEnv.getInstance().getScheduler());
+        return new QeService(new ClientProtocols(List.of(protocols), MysqlClientProtocol::newForwardReplay),
+                ExecuteEnv.getInstance().getScheduler());
     }
 
     @Test

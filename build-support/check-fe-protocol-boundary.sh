@@ -92,17 +92,8 @@ qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlHandshakePacket
 qe/ConnectContext.java org.apache.doris.mysql.MysqlSslContext
-qe/ConnectContext.java org.apache.doris.mysql.ProxyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 qe/ConnectContext.java org.xnio.StreamConnection
-qe/ConnectProcessor.java org.apache.doris.mysql.MysqlCommand
-qe/ConnectProcessor.java org.apache.doris.mysql.MysqlServerStatusFlag
-qe/ConnectProcessor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/FEOpExecutor.java org.apache.doris.mysql.MysqlProto
-qe/FEOpExecutor.java org.apache.doris.mysql.MysqlResultSetEndPacket
-qe/FEOpExecutor.java org.apache.doris.mysql.MysqlSerializer
-qe/FEOpExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 '
 
 cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../fe}"

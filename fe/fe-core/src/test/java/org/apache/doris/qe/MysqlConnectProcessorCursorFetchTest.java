@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
@@ -40,7 +41,8 @@ public class MysqlConnectProcessorCursorFetchTest {
     @Test
     public void testZeroParameterExecutePreservesForwardingBuffer() throws Exception {
         for (boolean proxy : new boolean[] {false, true}) {
-            ConnectContext context = new ConnectContext(null, proxy);
+            ConnectContext context = proxy ? MysqlClientProtocol.newForwardReplay("session-1").getConnectContext()
+                    : new ConnectContext();
             context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
             PrepareCommand command = Mockito.mock(PrepareCommand.class);
             Mockito.when(command.getOriginalStmt()).thenReturn(new OriginStatement("select 1", 0));

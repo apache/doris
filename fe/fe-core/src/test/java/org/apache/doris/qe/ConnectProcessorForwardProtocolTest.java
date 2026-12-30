@@ -17,90 +17,104 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
-import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.mysql.protocol.MysqlResponsePackets;
+import org.apache.doris.qe.protocol.RecordingMysqlChannel;
+import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
+import org.apache.doris.thrift.TMasterOpResult;
 
+import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Map;
 
 public class ConnectProcessorForwardProtocolTest {
     @Test
     public void testOldMasterSuccessfulEofDoesNotBecomeError() throws Exception {
         TestContext context = new TestContext();
-        StmtExecutor executor = forwardedExecutor();
+        byte[] packet = {(byte) 0xFE, 0, 0, 2, 0, 3, 0, 0};
+        StmtExecutor executor = forwardedExecutor(new TMasterOpResult().setPacket(packet));
         Mockito.when(executor.getProxyStatusCode()).thenReturn(1105);
-        ByteBuffer packet = ByteBuffer.wrap(new byte[] {(byte) 0xFE, 0, 0, 2, 0, 3, 0, 0});
-        Mockito.when(executor.getOutputPacket()).thenReturn(packet);
 
         new TestProcessor(context, executor).finalizeCommand();
 
-        Assertions.assertEquals(packet, context.channel.packet);
-        Mockito.verify(executor).sendProxyQueryResult();
+        assertSent(context, packet);
     }
 
     @Test
     public void testOldMasterDmlPreservesCompleteOk() throws Exception {
         TestContext context = new TestContext();
-        StmtExecutor executor = forwardedExecutor();
         QueryState state = new QueryState();
         state.setOk(7, 3, "label=load_1,txnId=123,status=VISIBLE");
         state.serverStatus = 2;
         MysqlSerializer serializer = MysqlSerializer.newInstance();
         MysqlResponsePackets.of(state).writeTo(serializer);
-        ByteBuffer packet = serializer.toByteBuffer();
-        Mockito.when(executor.getOutputPacket()).thenReturn(packet);
+        byte[] packet = serializer.toArray();
 
-        new TestProcessor(context, executor).finalizeCommand();
+        new TestProcessor(context, forwardedExecutor(new TMasterOpResult().setPacket(packet))).finalizeCommand();
 
-        Assertions.assertEquals(packet, context.channel.packet);
-        Mockito.verify(executor).sendProxyQueryResult();
+        assertSent(context, packet);
     }
 
     @Test
     public void testRemoteErrorsRemainUnchanged() throws Exception {
         TestContext context = new TestContext();
-        StmtExecutor executor = forwardedExecutor();
+        byte[] packet = {(byte) 0xFF, 1};
+        StmtExecutor executor = forwardedExecutor(new TMasterOpResult().setPacket(packet));
         Mockito.when(executor.getProxyStatusCode()).thenReturn(1064);
-        Mockito.when(executor.getOutputPacket()).thenReturn(ByteBuffer.wrap(new byte[] {(byte) 0xFF, 1}));
 
         new TestProcessor(context, executor).finalizeCommand();
 
-        Assertions.assertEquals(0xFF, MysqlProto.readInt1(context.channel.packet));
-        Mockito.verify(executor).sendProxyQueryResult();
+        assertSent(context, packet);
     }
 
     @Test
     public void testNewMasterPacketsRemainUnchanged() throws Exception {
-        TestContext context = new TestContext();
-        StmtExecutor executor = forwardedExecutor();
-
-        new TestProcessor(context, executor).finalizeCommand();
-
-        Mockito.verify(executor).sendProxyQueryResult();
+        TMasterOpResult result = resultOfAQuery();
+        result.setClientDeprecatedEofApplied(true);
+        assertSentAsReturned(new TestContext(), result);
     }
 
     @Test
     public void testLegacyEofClientDoesNotRequireConfirmation() throws Exception {
-        TestContext context = new TestContext(false);
-        StmtExecutor executor = forwardedExecutor();
-
-        new TestProcessor(context, executor).finalizeCommand();
-
-        Mockito.verify(executor).sendProxyQueryResult();
+        assertSentAsReturned(new TestContext(false), resultOfAQuery());
     }
 
-    private StmtExecutor forwardedExecutor() {
+    // One column, its definition, an EOF, one row, and the EOF that ends the result.
+    private static TMasterOpResult resultOfAQuery() {
+        byte[] eof = {(byte) 0xFE, 0, 0, 2, 0};
+        return new TMasterOpResult().setPacket(eof).setQueryResultBufList(Lists.newArrayList(
+                ByteBuffer.wrap(new byte[] {1}), ByteBuffer.wrap(new byte[] {3, 'd', 'e', 'f'}),
+                ByteBuffer.wrap(eof), ByteBuffer.wrap(new byte[] {1, '7'})));
+    }
+
+    // With this cursor and driver, a result that is adapted to the client gets one more packet.
+    private static void assertSentAsReturned(TestContext context, TMasterOpResult result) throws IOException {
+        context.setCursorFetchRequested(true);
+        context.setConnectAttributes(Map.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
+
+        new TestProcessor(context, forwardedExecutor(result)).finalizeCommand();
+
+        assertSent(context, new byte[] {1}, new byte[] {3, 'd', 'e', 'f'}, new byte[] {(byte) 0xFE, 0, 0, 2, 0},
+                new byte[] {1, '7'}, new byte[] {(byte) 0xFE, 0, 0, 2, 0});
+    }
+
+    private static void assertSent(TestContext context, byte[]... packets) {
+        Assertions.assertArrayEquals(packets,
+                context.channel.getOutbound().stream().map(RecordedPacket::getPayload).toArray(byte[][]::new));
+    }
+
+    private static StmtExecutor forwardedExecutor(TMasterOpResult result) {
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(executor.hasForwardedToMaster()).thenReturn(true);
         Mockito.when(executor.getProxyStatusCode()).thenReturn(0);
+        Mockito.when(executor.getForwardResult()).thenReturn(result);
         return executor;
     }
 
@@ -128,9 +142,7 @@ public class ConnectProcessorForwardProtocolTest {
         }
     }
 
-    private static class RecordingChannel extends DummyMysqlChannel {
-        private ByteBuffer packet;
-
+    private static class RecordingChannel extends RecordingMysqlChannel {
         private RecordingChannel(boolean clientDeprecatedEof) {
             int flags = MysqlCapability.Flag.CLIENT_PROTOCOL_41.getFlagBit();
             if (clientDeprecatedEof) {
@@ -140,11 +152,6 @@ public class ConnectProcessorForwardProtocolTest {
             if (clientDeprecatedEof) {
                 setClientDeprecatedEOF();
             }
-        }
-
-        @Override
-        public void sendAndFlush(ByteBuffer packet) throws IOException {
-            this.packet = packet.duplicate();
         }
     }
 }

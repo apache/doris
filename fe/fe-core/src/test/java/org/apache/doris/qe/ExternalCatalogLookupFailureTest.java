@@ -31,6 +31,7 @@ import org.apache.doris.httpv2.rest.StmtExecutionAction;
 import org.apache.doris.httpv2.util.ExecutionResultSet;
 import org.apache.doris.httpv2.util.StatementSubmitter;
 import org.apache.doris.mysql.DummyMysqlChannel;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.thrift.TMasterOpRequest;
@@ -306,7 +307,7 @@ public class ExternalCatalogLookupFailureTest extends TestWithFeService {
         request.setUser(user.getQualifiedUser());
         request.setCurrentUserIdent(user.toThrift());
         request.setSql(sql);
-        return new MysqlConnectProcessor(ConnectContext.forMysqlProxy("lookup-failure-session")).proxyExecute(request);
+        return MysqlClientProtocol.newForwardReplay("lookup-failure-session").proxyExecute(request);
     }
 
     public static class FailingProvider implements TestExternalCatalog.TestCatalogProvider {

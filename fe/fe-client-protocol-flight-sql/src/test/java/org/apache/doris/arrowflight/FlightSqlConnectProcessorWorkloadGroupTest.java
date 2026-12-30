@@ -17,6 +17,7 @@
 
 package org.apache.doris.arrowflight;
 
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
@@ -24,6 +25,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -31,6 +33,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+
+import java.util.List;
 
 /**
  * The workload_group field on ConnectContext, which is written into the audit_log, is resolved before the query of a
@@ -97,9 +101,11 @@ public class FlightSqlConnectProcessorWorkloadGroupTest {
         }
 
         @Override
-        public void executeQuery(String originStmt) {
-            // Record that resolve ran before the query pipeline starts.
+        protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
+                SessionVariable sessionVariable) {
+            // Record that resolve ran before the query pipeline starts, and give it nothing to run.
             resolvedBeforeHandleQuery = resolveCalled;
+            return null;
         }
     }
 }

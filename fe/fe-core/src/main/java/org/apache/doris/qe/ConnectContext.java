@@ -56,7 +56,6 @@ import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.MysqlSslContext;
-import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
@@ -439,28 +438,11 @@ public class ConnectContext {
 
     /** An internal context: it speaks MySQL to a channel that discards everything. */
     public ConnectContext() {
-        this(null, false);
+        this(new MysqlProtocolAdapter(new DummyMysqlChannel()));
     }
 
     public ConnectContext(StreamConnection connection) {
-        this(connection, false);
-    }
-
-    public ConnectContext(StreamConnection connection, boolean isProxy, String sessionId) {
-        this(connection, isProxy);
-        // used for binding new created temporary table with its original session
-        this.sessionId = sessionId;
-    }
-
-    public ConnectContext(StreamConnection connection, boolean isProxy) {
-        if (connection != null) {
-            protocolAdapter = new MysqlProtocolAdapter(new MysqlChannel(connection, this));
-        } else if (isProxy) {
-            protocolAdapter = new MysqlProtocolAdapter(new ProxyMysqlChannel());
-            this.isProxy = isProxy;
-        } else {
-            protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
-        }
+        protocolAdapter = new MysqlProtocolAdapter(new MysqlChannel(connection, this));
         init();
     }
 
@@ -508,12 +490,15 @@ public class ConnectContext {
     }
 
     /**
-     * The context the master builds to run a statement forwarded by another frontend. Its
-     * channel collects the MySQL packets of the result so they can be handed back to the
-     * frontend the client is connected to.
+     * The context the master builds to run a statement forwarded by another frontend. {@code adapter}
+     * collects the encoded result so it can be handed back to the frontend the client is connected to.
      */
-    public static ConnectContext forMysqlProxy(String sessionId) {
-        return new ConnectContext(null, true, sessionId);
+    public static ConnectContext forProxy(ProtocolAdapter adapter, String sessionId) {
+        ConnectContext context = new ConnectContext(adapter);
+        context.isProxy = true;
+        // used for binding new created temporary table with its original session
+        context.sessionId = sessionId;
+        return context;
     }
 
     public Map<String, String> getConnectAttributes() {

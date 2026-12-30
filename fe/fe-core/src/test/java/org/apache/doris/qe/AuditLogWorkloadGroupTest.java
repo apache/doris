@@ -291,10 +291,6 @@ public class AuditLogWorkloadGroupTest {
         DirectResolveProcessor(ConnectContext ctx) {
             super(ctx);
         }
-
-        @Override
-        public void processOnce() {
-        }
     }
 
     /**
@@ -316,7 +312,7 @@ public class AuditLogWorkloadGroupTest {
         }
 
         @Override
-        public void executeQuery(String originStmt) {
+        protected void handleQuery(String originStmt) {
             // short-circuit; do not run the real query pipeline.
         }
 
@@ -373,10 +369,6 @@ public class AuditLogWorkloadGroupTest {
             // Capture the resolved workload group at the moment the audit is emitted,
             // which is exactly the value that would be written into audit_log.
             auditedWorkloadGroups.add(ctx.getWorkloadGroupName());
-        }
-
-        @Override
-        public void processOnce() {
         }
     }
 }

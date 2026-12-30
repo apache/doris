@@ -37,7 +37,7 @@ import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
-import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.ShowResultSet;
@@ -45,6 +45,7 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TResultSinkType;
 
 import org.apache.logging.log4j.LogManager;
@@ -284,8 +285,9 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
                 && ctx.getState().getStateType() != MysqlStateType.ERR) {
             ShowResultSet resultSet = executor.getShowResultSet();
             if (resultSet == null) {
-                executor.sendProxyQueryResult();
-                packet = executor.getOutputPacket();
+                TMasterOpResult result = executor.getForwardResult();
+                MysqlForwardedResult.send(ctx, this, result);
+                packet = result.packet;
             } else {
                 executor.sendResultSet(resultSet);
                 packet = responsePacket(ctx);
@@ -440,7 +442,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
 
     // The xnio read loop. A command is read and processed while reads are suspended, which is what
     // serializes the commands of one connection.
-    public void startAcceptQuery(ConnectContext ctx, ConnectProcessor connectProcessor) {
+    public void startAcceptQuery(ConnectContext ctx, MysqlConnectProcessor connectProcessor) {
         channel.startAcceptQuery(ctx, connectProcessor);
     }
 

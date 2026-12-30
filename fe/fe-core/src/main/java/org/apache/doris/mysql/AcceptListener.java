@@ -25,7 +25,6 @@ import org.apache.doris.mysql.ProxyProtocolHandler.ProtocolType;
 import org.apache.doris.mysql.ProxyProtocolHandler.ProxyProtocolResult;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.qe.MysqlConnectProcessor;
 
@@ -196,7 +195,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             context.setUserQueryTimeout(userQueryTimeout);
             context.setUserInsertTimeout(
                     context.getEnv().getAuth().getInsertTimeout(context.getQualifiedUser()));
-            ConnectProcessor processor = new MysqlConnectProcessor(context);
+            MysqlConnectProcessor processor = new MysqlConnectProcessor(context);
             MysqlProtocolAdapter.of(context).startAcceptQuery(context, processor);
         } catch (AfterConnectedException e) {
             // do not need to print log for this kind of exception.

@@ -26,6 +26,7 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.privilege.Auth;
@@ -778,7 +779,7 @@ public class MysqlConnectProcessorLongDataTest {
 
     @Test
     public void testForwardedPrepareUsesParserContext() throws Exception {
-        ConnectContext context = new ConnectContext(null, true);
+        ConnectContext context = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
         OriginStatement sql = new OriginStatement("SELECT HEX(?)", 0);
         StmtExecutor executor = new StmtExecutor(context, sql, true);
         StatementContext constructorContext = context.getStatementContext();
@@ -813,8 +814,9 @@ public class MysqlConnectProcessorLongDataTest {
         }
 
         Harness(int parameterCount) throws Exception {
-            this(new ConnectContext(null, true), IntStream.range(0, parameterCount)
-                    .mapToObj(i -> new Placeholder(new PlaceholderId(i))).toList());
+            this(MysqlClientProtocol.newForwardReplay("session-1").getConnectContext(),
+                    IntStream.range(0, parameterCount)
+                            .mapToObj(i -> new Placeholder(new PlaceholderId(i))).toList());
         }
 
         private Harness(ConnectContext context, List<Placeholder> placeholders) throws Exception {

@@ -24,8 +24,8 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.QueryState;
 
 import org.junit.jupiter.api.Assertions;
@@ -99,7 +99,7 @@ public class ConnectionExceedTest {
             ConnectContext context = Mockito.mock(ConnectContext.class);
             MysqlProtocolAdapter protocol = Mockito.mock(MysqlProtocolAdapter.class);
             QueryState queryState = Mockito.mock(QueryState.class);
-            ConnectProcessor processor = Mockito.mock(ConnectProcessor.class);
+            MysqlConnectProcessor processor = Mockito.mock(MysqlConnectProcessor.class);
             ConduitStreamSourceChannel channel = Mockito.mock(ConduitStreamSourceChannel.class);
             XnioWorker worker = Mockito.mock(XnioWorker.class);
 

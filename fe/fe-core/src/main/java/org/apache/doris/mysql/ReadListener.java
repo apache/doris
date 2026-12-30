@@ -19,7 +19,7 @@ package org.apache.doris.mysql;
 
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.MysqlConnectProcessor;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -36,9 +36,9 @@ public class ReadListener implements ChannelListener<ConduitStreamSourceChannel>
     private static final Logger LOG = LogManager.getLogger(ReadListener.class);
     private ConnectContext ctx;
     private MysqlProtocolAdapter protocol;
-    private ConnectProcessor connectProcessor;
+    private MysqlConnectProcessor connectProcessor;
 
-    public ReadListener(ConnectContext connectContext, ConnectProcessor connectProcessor) {
+    public ReadListener(ConnectContext connectContext, MysqlConnectProcessor connectProcessor) {
         this.ctx = connectContext;
         this.protocol = MysqlProtocolAdapter.of(connectContext);
         this.connectProcessor = connectProcessor;

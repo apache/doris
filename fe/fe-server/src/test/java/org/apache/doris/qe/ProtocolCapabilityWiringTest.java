@@ -29,6 +29,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
+import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
@@ -86,9 +87,10 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
                     request.setMysqlCapability(flags);
                 }
                 request.setClientDeprecatedEOF(deprecateEof);
-                ConnectContext proxy = ConnectContext.forMysqlProxy("invalid-count");
+                ConnectProcessor processor = MysqlClientProtocol.newForwardReplay("invalid-count");
+                ConnectContext proxy = processor.getConnectContext();
                 try {
-                    TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+                    TMasterOpResult result = processor.proxyExecute(request);
                     Assertions.assertEquals(MysqlStateType.ERR.name(), result.getStatus());
                     Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR.getCode(), result.getStatusCode());
                     Assertions.assertTrue(proxy.getState().getErrorMessage().contains("data_queue_max_blocks"));
@@ -195,9 +197,10 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             request.setSql("select 1");
             request.setMysqlCapability(flags);
             request.setClientDeprecatedEOF(deprecateEof);
-            ConnectContext proxy = ConnectContext.forMysqlProxy("session-1");
+            ConnectProcessor processor = MysqlClientProtocol.newForwardReplay("session-1");
+            ConnectContext proxy = processor.getConnectContext();
             try {
-                TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+                TMasterOpResult result = processor.proxyExecute(request);
 
                 // A query's state is EOF, the end of its result set; only an OK state sets statusCode 0.
                 Assertions.assertEquals(MysqlStateType.EOF.name(), result.getStatus(),

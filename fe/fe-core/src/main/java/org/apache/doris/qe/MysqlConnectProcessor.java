@@ -54,6 +54,8 @@ import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.base.Preconditions;
@@ -103,6 +105,28 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         packetBuf = packetBuf.order(ByteOrder.LITTLE_ENDIAN);
         int stmtId = packetBuf.getInt();
         handleStmtResetById(stmtId);
+    }
+
+    protected void handleStmtResetById(int stmtId) {
+        PreparedStatementContext prepared = ctx.getPreparedStementContext(String.valueOf(stmtId));
+        if (prepared == null) {
+            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_STMT_HANDLER,
+                    String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_reset", stmtId));
+            return;
+        }
+        prepared.clearLongData();
+        prepared.setEmptyCursorOpen(false);
+        ctx.getState().setOk();
+    }
+
+    protected void handleStmtClose(int stmtId) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("close stmt id: {}", stmtId);
+        }
+        ConnectContext.get().removePrepareStmt(String.valueOf(stmtId));
+        // No response packet is sent back to the client, see
+        // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_stmt_close.html
+        ctx.getState().setNoop();
     }
 
     private void handleSendLongData() {
@@ -156,7 +180,10 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         return hex.toString();
     }
 
-    @Override
+    private static boolean isNull(byte[] bitmap, int position) {
+        return (bitmap[position / 8] & (1 << (position & 7))) != 0;
+    }
+
     protected void handleExecute(PrepareCommand prepareCommand, long stmtId, PreparedStatementContext prepCtx,
             ByteBuffer packetBuf, TUniqueId queryId) {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
@@ -395,6 +422,44 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             return;
         }
         handleExecute(preparedStatementContext.command, stmtId, preparedStatementContext, packetBuf, null);
+    }
+
+    @Override
+    protected void restoreForwardedClient(TMasterOpRequest request) {
+        MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+    }
+
+    @Override
+    protected void executeForwardedPrepared(StmtExecutor executor, TMasterOpRequest request, TUniqueId queryId)
+            throws Exception {
+        ctx.setCommand(MysqlCommand.COM_STMT_PREPARE);
+        executor.execute();
+        ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        String preparedStmtId = executor.getPrepareStmtName();
+        PreparedStatementContext preparedStatementContext = ctx.getPreparedStementContext(preparedStmtId);
+        if (preparedStatementContext == null) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Something error, just support nereids preparedStmtId:{}", preparedStmtId);
+            }
+            throw new RuntimeException("Prepare failed when proxy execute");
+        }
+        handleExecute(preparedStatementContext.command, Long.parseLong(preparedStmtId), preparedStatementContext,
+                ByteBuffer.wrap(request.getPrepareExecuteBuffer()).order(ByteOrder.LITTLE_ENDIAN), queryId);
+    }
+
+    @Override
+    protected void fillForwardedResponse(TMasterOpRequest request, TMasterOpResult result) {
+        if (request.moreResultExists) {
+            ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
+        }
+        MysqlProtocolAdapter mysqlAdapter = MysqlProtocolAdapter.of(ctx);
+        result.setPacket(mysqlAdapter.responsePacket(ctx));
+        result.setClientDeprecatedEofApplied(mysqlAdapter.getChannel().clientDeprecatedEOF());
+    }
+
+    @Override
+    protected List<ByteBuffer> forwardedRows() {
+        return MysqlProtocolAdapter.of(ctx).proxyResultPackets();
     }
 
     protected void handleStmtFetch(int stmtId) {

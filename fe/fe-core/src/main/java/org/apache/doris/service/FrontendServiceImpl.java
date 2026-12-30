@@ -130,7 +130,6 @@ import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.HttpStreamParams;
 import org.apache.doris.qe.MasterCatalogExecutor;
 import org.apache.doris.qe.MasterOpExecutor;
-import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
@@ -1234,11 +1233,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return shortcut;
         }
         logForwardRequest(params);
-        ConnectContext context = createForwardContext(params, requester);
-        // createForwardContext() always builds a MySQL proxy context: the master replays the
-        // forwarded statement over a ProxyMysqlChannel and hands the packets back to the
-        // origin FE, whatever protocol the client is speaking there.
-        ConnectProcessor processor = new MysqlConnectProcessor(context);
+        ConnectProcessor processor = exeEnv.getClientProtocols().newForwardReplay(params.getSessionId());
+        ConnectContext context = processor.getConnectContext();
+        initForwardContext(context, params, requester);
         Runnable clearCallback = registerProxyQuery(params, context);
         try {
             return executeForward(params, context, processor);
@@ -1378,8 +1375,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
     }
 
-    private ConnectContext createForwardContext(TMasterOpRequest params, Frontend requester) {
-        ConnectContext context = ConnectContext.forMysqlProxy(params.getSessionId());
+    private void initForwardContext(ConnectContext context, TMasterOpRequest params, Frontend requester) {
         // Set current connected FE to the client address, so that we can know where
         // this request come from.
         context.setCurrentConnectedFEIp(params.getClientNodeHost());
@@ -1388,7 +1384,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (Config.isCloudMode() && !Strings.isNullOrEmpty(params.getCloudCluster())) {
             context.setCloudCluster(params.getCloudCluster());
         }
-        return context;
     }
 
     private Runnable registerProxyQuery(TMasterOpRequest params, ConnectContext context) {

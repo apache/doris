@@ -18,13 +18,26 @@
 package org.apache.doris.mysql;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
+import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.protocol.ClientProtocol;
 import org.apache.doris.tls.server.ServerStarter;
 
 /** The MySQL protocol, on {@code query_port}. */
 public class MysqlClientProtocol implements ClientProtocol {
+    /**
+     * On the master, a processor for a statement that another frontend forwarded. Its channel collects the packets of
+     * the result, so that they can be handed back to the frontend the client is connected to.
+     */
+    public static ConnectProcessor newForwardReplay(String sessionId) {
+        return new MysqlConnectProcessor(
+                ConnectContext.forProxy(new MysqlProtocolAdapter(new ProxyMysqlChannel()), sessionId));
+    }
+
     @Override
     public ConnectType type() {
         return ConnectType.MYSQL;

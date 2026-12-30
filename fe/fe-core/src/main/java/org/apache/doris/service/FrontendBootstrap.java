@@ -291,6 +291,10 @@ public class FrontendBootstrap {
                 FileCacheAdmissionManager.getInstance().loadOnStartup();
             }
 
+            // Before the thrift server starts: other frontends may then forward statements at once, and it takes the
+            // client protocols to run those.
+            ExecuteEnv.getInstance().setClientProtocols(clientProtocols);
+
             // init and start:
             // 1. HttpServer for HTTP Server
             // 2. FE thrift server starter

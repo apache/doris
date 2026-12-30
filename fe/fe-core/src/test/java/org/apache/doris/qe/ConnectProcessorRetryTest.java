@@ -259,11 +259,6 @@ public class ConnectProcessorRetryTest extends TestWithFeService {
             super(context);
         }
 
-        @Override
-        public void processOnce() {
-            // Test implementation - do nothing
-        }
-
         // Expose protected methods for testing
         public List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
                 SessionVariable sessionVariable) throws ConnectionException {

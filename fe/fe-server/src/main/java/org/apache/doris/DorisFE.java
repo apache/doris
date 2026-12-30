@@ -31,6 +31,9 @@ import java.util.List;
 public class DorisFE {
     public static void main(String[] args) {
         FrontendBootstrap.start(args, new ClientProtocols(
-                List.of(new MysqlClientProtocol(), new FlightSqlClientProtocol())));
+                List.of(new MysqlClientProtocol(), new FlightSqlClientProtocol()),
+                // The master returns the result of a forwarded statement in MySQL packets, also for a client of
+                // Arrow Flight SQL.
+                MysqlClientProtocol::newForwardReplay));
     }
 }

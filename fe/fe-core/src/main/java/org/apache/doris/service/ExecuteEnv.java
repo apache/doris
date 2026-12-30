@@ -20,7 +20,9 @@ package org.apache.doris.service;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.io.DiskUtils;
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.protocol.ClientProtocols;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 
 import java.util.ArrayList;
@@ -34,6 +36,8 @@ public class ExecuteEnv {
     private long processUUID;
 
     private List<FeDiskInfo> diskInfos;
+
+    private volatile ClientProtocols clientProtocols;
 
     private ExecuteEnv() {
         scheduler = new ConnectScheduler(Config.qe_max_connection, Config.arrow_flight_max_connections);
@@ -63,6 +67,16 @@ public class ExecuteEnv {
 
     public ConnectScheduler getScheduler() {
         return scheduler;
+    }
+
+    /** The client protocols of this frontend. {@link FrontendBootstrap} sets them before the Thrift server starts. */
+    public ClientProtocols getClientProtocols() {
+        Preconditions.checkState(clientProtocols != null, "client protocols are not set");
+        return clientProtocols;
+    }
+
+    public void setClientProtocols(ClientProtocols clientProtocols) {
+        this.clientProtocols = clientProtocols;
     }
 
     public long getStartupTime() {

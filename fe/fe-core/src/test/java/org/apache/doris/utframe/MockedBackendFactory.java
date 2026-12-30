@@ -59,6 +59,7 @@ import org.apache.doris.thrift.TPythonEnvInfo;
 import org.apache.doris.thrift.TPythonPackageInfo;
 import org.apache.doris.thrift.TQueryIngestBinlogRequest;
 import org.apache.doris.thrift.TQueryIngestBinlogResult;
+import org.apache.doris.thrift.TResultBatch;
 import org.apache.doris.thrift.TRoutineLoadTask;
 import org.apache.doris.thrift.TSnapshotRequest;
 import org.apache.doris.thrift.TStatus;
@@ -78,10 +79,14 @@ import org.apache.doris.thrift.TWarmUpTabletsResponse;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Queues;
+import com.google.protobuf.ByteString;
 import io.grpc.stub.StreamObserver;
 import org.apache.thrift.TException;
+import org.apache.thrift.TSerializer;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
@@ -482,6 +487,7 @@ public class MockedBackendFactory {
         private static final AtomicInteger execPlanFragmentTimeouts = new AtomicInteger();
         private static volatile String execPlanFragmentErrorMsg = null;
         private static final AtomicInteger execPlanFragmentCalls = new AtomicInteger();
+        private static volatile ByteString resultRows = null;
 
         /** Makes the next {@code times} exec_plan_fragment rpcs of every mocked backend time out. */
         public static void failNextExecPlanFragments(int times) {
@@ -505,6 +511,16 @@ public class MockedBackendFactory {
         /** How many of the failures asked for by {@link #failNextExecPlanFragments} are still pending. */
         public static int getPendingExecPlanFragmentFailures() {
             return execPlanFragmentTimeouts.get();
+        }
+
+        /** Makes every query return {@code rows}, in the encoding of the client's protocol; null for no rows. */
+        public static void returnRows(byte[][] rows) throws TException {
+            if (rows == null) {
+                resultRows = null;
+                return;
+            }
+            List<ByteBuffer> encoded = Arrays.stream(rows).map(ByteBuffer::wrap).collect(Collectors.toList());
+            resultRows = ByteString.copyFrom(new TSerializer().serialize(new TResultBatch(encoded, false, 0)));
         }
 
         private static InternalService.PExecPlanFragmentResult execPlanFragmentResult() {
@@ -561,14 +577,18 @@ public class MockedBackendFactory {
         public void fetchData(InternalService.PFetchDataRequest request,
                               StreamObserver<InternalService.PFetchDataResult> responseObserver) {
             System.out.println("get fetch_data request");
-            responseObserver.onNext(InternalService.PFetchDataResult.newBuilder()
+            InternalService.PFetchDataResult.Builder result = InternalService.PFetchDataResult.newBuilder()
                     .setStatus(Types.PStatus.newBuilder().setStatusCode(0))
                     .setQueryStatistics(Data.PQueryStatistics.newBuilder()
                             .setScanRows(0L)
                             .setScanBytes(0L))
                     .setEos(true)
-                    .setPacketSeq(0L)
-                    .build());
+                    .setPacketSeq(0L);
+            ByteString rows = resultRows;
+            if (rows != null) {
+                result.setRowBatch(rows);
+            }
+            responseObserver.onNext(result.build());
             responseObserver.onCompleted();
         }
 

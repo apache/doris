@@ -17,17 +17,32 @@
 
 package org.apache.doris.qe.protocol;
 
+import org.apache.doris.qe.ConnectProcessor;
+
 import java.util.List;
+import java.util.function.Function;
 
 /** The protocols that this frontend serves to clients, in the order in which their servers start. */
 public final class ClientProtocols {
     private final List<ClientProtocol> protocols;
+    private final Function<String, ConnectProcessor> forwardReplay;
 
-    public ClientProtocols(List<ClientProtocol> protocols) {
+    /** {@code forwardReplay} makes the processors of {@link #newForwardReplay} from the session id. */
+    public ClientProtocols(List<ClientProtocol> protocols, Function<String, ConnectProcessor> forwardReplay) {
         this.protocols = List.copyOf(protocols);
+        this.forwardReplay = forwardReplay;
     }
 
     public List<ClientProtocol> all() {
         return protocols;
+    }
+
+    /**
+     * A processor, with a context of its own, that runs a statement forwarded by another frontend, where the client
+     * has the session {@code sessionId}. Its encoding is the one in which frontends exchange results, whatever
+     * protocol the client speaks.
+     */
+    public ConnectProcessor newForwardReplay(String sessionId) {
+        return forwardReplay.apply(sessionId);
     }
 }

@@ -22,7 +22,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.MysqlConnectProcessor;
 
 import com.google.common.base.Preconditions;
 import org.apache.logging.log4j.LogManager;
@@ -635,7 +635,7 @@ public class MysqlChannel implements BytesChannel {
         return remoteHostPortString;
     }
 
-    public void startAcceptQuery(ConnectContext connectContext, ConnectProcessor connectProcessor) {
+    public void startAcceptQuery(ConnectContext connectContext, MysqlConnectProcessor connectProcessor) {
         conn.getSourceChannel().setReadListener(new ReadListener(connectContext, connectProcessor));
         conn.getSourceChannel().resumeReads();
     }
