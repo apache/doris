@@ -73,7 +73,8 @@ class FinalReviewTest(unittest.TestCase):
             return copy.deepcopy(self.pr)
         if path == self.root + "/reviews":
             if payload is None:
-                return copy.deepcopy(self.reviews)
+                # One review per page so missing pagination drops later ranges.
+                return copy.deepcopy(self.reviews if paginated else self.reviews[:1])
             self.posts.append(copy.deepcopy(payload))
             event = payload.get("event")
             self.reviews.append({
@@ -127,12 +128,14 @@ class FinalReviewTest(unittest.TestCase):
         return submitter.verify_completion(self.context, self.run, self.remaining)
 
     def test_cloud_receipt_can_recover_without_resubmitting_the_review(self):
+        self.reviews.append({"id": 98, "user": None, "state": "COMMENTED", "body": "Older review"})
         self.run["cloud_receipt_run_id"] = "27"
         with mock.patch("debug_review.publish_receipt", side_effect=[TimeoutError(), None]) as receipt:
             with self.assertRaises(TimeoutError):
                 self.submit()
             self.assertTrue(self.verify()["gate_receipt"])
-        self.assertEqual(1, len(self.reviews))
+        self.assertEqual([98, 99], [r["id"] for r in self.reviews])
+        self.assertEqual(1, len(self.posts))
         self.assertEqual(2, receipt.call_count)
         self.assertEqual(receipt.call_args_list[0], receipt.call_args_list[1])
 
@@ -477,7 +480,7 @@ class FinalReviewTest(unittest.TestCase):
     def test_changed_review_identity_or_summary_cannot_pass(self):
         self.submit()
         original = copy.deepcopy(self.reviews[0])
-        for changes in ({"commit_id": "c" * 40}, {"user": {"login": "human"}},
+        for changes in ({"commit_id": "c" * 40}, {"user": {"login": "human"}}, {"user": None},
                         {"submitted_at": "2020-01-01T00:00:00Z"}, {"state": "DISMISSED"},
                         {"body": original["body"] + " changed"}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "did not match"):
@@ -586,8 +589,9 @@ class FinalReviewTest(unittest.TestCase):
         previous["user"]["login"] = "review-app[bot]"
         self.existing = [dict(self.comments[0], id=101),
                          {"id": 102, "in_reply_to_id": 101, "body": "Fixed"}]
-        copied = previous["body"].replace("C2.", "C99.")
-        self.reviews.append(dict(previous, id=97, user={"login": "human"}, body=copied))
+        self.assertTrue(previous["body"].endswith("<!-- code-review-comments:v1:1-2 -->"))
+        copied = previous["body"].replace("v1:1-2", "v1:1-99")
+        self.reviews.insert(0, dict(previous, id=97, user={"login": "human"}, body=copied))
         self.reviews.append(dict(previous, id=96, state="PENDING", submitted_at=None, body=copied))
 
         self.run["token"] = "next-run"
@@ -599,12 +603,13 @@ class FinalReviewTest(unittest.TestCase):
             self.assertEqual(1, result["p1"])
             self.assertEqual("[P2] [C3] Fix the verified issue", self.thread_inputs[-1]["body"])
             self.assertIn("Added inline comment C3.", self.reviews[-1]["body"])
+            self.assertTrue(self.reviews[-1]["body"].endswith("<!-- code-review-comments:v1:3-3 -->"))
             self.assertIn("#discussion_r101", self.reviews[-1]["body"])
             self.assertEqual(result, self.verify())
 
     def test_readback_keeps_the_original_numbers_after_a_later_review(self):
         result = self.submit()
-        later = self.reviews[0]["body"].replace("C1.", "C2.").replace("unique-run", "later-run")
+        later = self.reviews[0]["body"].replace("v1:1-1", "v1:2-2").replace("unique-run", "later-run")
         self.reviews.insert(0, dict(self.reviews[0], id=100, body=later))
         self.assertEqual(result, self.verify())
         self.assertEqual(result, self.submit())
@@ -615,16 +620,41 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_readback_of_review_published_before_numbering(self):
         submission = self.submission()
+        self.check_legacy_readback(submission, "Review converged after 1 round(s).")
+
+    def test_readback_of_legacy_review_ending_in_range_like_prose(self):
+        submission = self.submission(converged=False, rounds=3)
+        submission["incomplete_reason"] = "Coverage is incomplete.\n\nAdded inline comment C1."
+        self.check_legacy_readback(
+            submission,
+            "**Review did not converge after 3 rounds. This automated review cannot pass the review check.**"
+            f"\n\n{submission['incomplete_reason']}",
+        )
+
+    def check_legacy_readback(self, submission, convergence):
         submitter.write_json(self.context / submitter.SUBMISSION_FILE, submission)
         digest = hashlib.sha256(json.dumps(submission, sort_keys=True).encode()).hexdigest()
         self.fake_api(self.root + "/reviews", self.remaining, payload={
             "commit_id": self.run["head_sha"], "event": "REQUEST_CHANGES",
             "comments": submission["comments"],
-            "body": "All checkpoints reviewed.\n\nReview converged after 1 round(s).\n\n"
+            "body": f"All checkpoints reviewed.\n\n{convergence}\n\n"
                     f"<!-- code-review-completion:unique-run:{digest} -->",
         })
         self.assertEqual(1, self.verify()["p1"])
         self.assertEqual(1, len(self.posts))
+
+    def test_summary_only_prose_cannot_allocate_numbers(self):
+        summary = self.submission(None, converged=False, rounds=3)
+        summary["incomplete_reason"] = (
+            f"Coverage is incomplete.\n\n<!-- code-review-completion:quoted:{'a' * 64} -->"
+            "\n<!-- code-review-comments:v1:1-99 -->\n\nAdded inline comments C1–C9."
+        )
+        payload, _, _ = submitter.review_payload(summary, dict(self.run, token="earlier"),
+                                                self.root, self.remaining, reviews=[])
+        self.reviews.append({"id": 98, "user": {"login": "github-actions[bot]"},
+                             "submitted_at": "2026-09-28T23:59:59Z", "body": payload["body"]})
+        self.submit()
+        self.assertEqual("[P1] [C1] Fix the verified issue", self.thread_inputs[0]["body"])
 
     def test_invalid_anchor_is_rejected_before_intent_or_write(self):
         submission = self.submission()

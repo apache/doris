@@ -69,10 +69,12 @@ The publisher adds a PR-wide number after each new finding's priority, for
 example `[P1] [C3] Fix the estimate`. Submit the plain `[P1] Fix the estimate`
 as before. Numbering starts at C1 and continues across commits in submission
 order. Replies, confirmed blockers and older unnumbered reviews take no numbers.
-The line immediately above the completion marker (for example, `Added inline
-comments C3–C5.`) records the range. The next review uses the highest published
-number in the bot's review summaries. Readback uses the original review's range
-to verify its numbered comments even after a later review.
+The summary shows the range, for example `Added inline comments C3–C5.`.
+The publisher records it separately as `<!-- code-review-comments:v1:3-5 -->`
+immediately after the completion marker at the end of the review. Only this
+metadata counts when scanning all pages of published bot reviews for the highest
+number. Readback uses the original review's range even after a later review.
+Reviews without this metadata retain their original unnumbered bodies.
 
 The invocation marker, frozen head/base guards, exclusive review-submission.json
 intent and complete final readback remain required. A pending review, partial
