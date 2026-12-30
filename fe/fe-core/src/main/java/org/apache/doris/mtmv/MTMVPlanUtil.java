@@ -248,7 +248,8 @@ public class MTMVPlanUtil {
         }
         ConnectContext validationCtx = new ConnectContext();
         validationCtx.setEnv(callerCtx.getEnv());
-        validationCtx.setCurrentUserIdentity(callerCtx.getCurrentUserIdentity());
+        // the identity AND its SU narrowing: the overrides are validated as the session
+        validationCtx.inheritIdentityFrom(callerCtx);
         validationCtx.setSessionVariable(VariableMgr.newSessionVariable());
         applyRefreshSessionVariables(validationCtx, null, refreshSessionVariables);
         validateRefreshPrivilegedSessionVariables(callerCtx, validationCtx);

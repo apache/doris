@@ -33,6 +33,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -115,6 +116,9 @@ public class MvInfosTableValuedFunction extends MetadataTableValuedFunction {
         TMaterializedViewsMetadataParams mtmvParam = new TMaterializedViewsMetadataParams();
         mtmvParam.setDatabase(databaseName);
         mtmvParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
+        if (ConnectContext.get().isSessionRoleNarrowed()) {
+            mtmvParam.setCurrentRoles(new HashSet<>(ConnectContext.get().getSessionRoleOverride()));
+        }
         metaScanRange.setMaterializedViewsParams(mtmvParam);
         if (LOG.isDebugEnabled()) {
             LOG.debug("getMetaScanRange() end");

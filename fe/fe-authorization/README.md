@@ -171,6 +171,14 @@ the source installed for the instance; database, table and columns go to the
 source their catalog is bound to. Row filters and column masks
 (`evalRowFilterPolicies`, `evalDataMaskPolicy`) route the same way.
 
+One rule sits on the route, and it only refuses: a session switched and
+narrowed by `SU` has its role narrowing applied by the built-in model alone,
+so a check of such a session — a privilege, a row filter or a column mask —
+that routes to any other source, instance-wide or catalog-bound, is refused
+by the manager without asking that source. A check of a session that is not
+narrowed is routed and answered exactly as described above. (`SU` itself is
+refused while `access_controller_type` names a source other than `default`.)
+
 **Lifecycle.** A source is created once and kept: unlike an authentication
 attempt, an authorization decision happens many times within a single statement,
 so a source that caches policies has to be the same instance throughout. The

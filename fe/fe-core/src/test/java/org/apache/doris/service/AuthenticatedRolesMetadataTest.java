@@ -128,7 +128,7 @@ public class AuthenticatedRolesMetadataTest extends TestWithFeService {
             identity.unsetAuthenticatedRoles();
             assertMetadata(identity, Collections.singletonList("local_table"));
             // Mapping roles must not become persistent bindings on the local account.
-            Assertions.assertFalse(Env.getCurrentEnv().getAuth().getRolesByUser(session.getCurrentUserIdentity(), true)
+            Assertions.assertFalse(Env.getCurrentEnv().getAuth().getGrantedRoleNames(session.getCurrentUserIdentity())
                     .contains(MAPPED_ROLE));
         } finally {
             connectContext.setThreadLocalInfo();

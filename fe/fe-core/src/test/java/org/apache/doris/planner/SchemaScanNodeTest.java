@@ -24,6 +24,7 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -39,6 +40,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.Set;
 
 public class SchemaScanNodeTest {
     private static final String MASTER_HOST = "10.0.0.1";
@@ -100,12 +102,43 @@ public class SchemaScanNodeTest {
         Assertions.assertEquals(LOCAL_RPC_PORT, columnsNode.getSchemaScanNode().getPort());
     }
 
+    /**
+     * A scan the master FE answers is refused for a session narrowed by SU while the master runs another
+     * build, which could not apply the role subset; a scan this FE answers is not.
+     */
+    @Test
+    public void testNarrowedSessionIsRefusedAtAMasterOfAnotherBuild() throws Exception {
+        for (String tableName : new String[] {"tables", "routine_load_jobs"}) {
+            UserException refused = Assertions.assertThrows(UserException.class,
+                    () -> finalizeAndSerialize(tableName, true, Collections.singleton("tenant"), false));
+            Assertions.assertTrue(refused.getMessage().contains("different FE build"), refused.getMessage());
+
+            TPlanNode sameBuild = finalizeAndSerialize(tableName, true, Collections.singleton("tenant"), true);
+            Assertions.assertEquals(MASTER_HOST, sameBuild.getSchemaScanNode().getIp());
+            Assertions.assertEquals(Collections.singleton("tenant"), sameBuild.getSchemaScanNode().getCurrentRoles());
+
+            TPlanNode local = finalizeAndSerialize(tableName, false, Collections.singleton("tenant"), false);
+            Assertions.assertEquals(LOCAL_HOST, local.getSchemaScanNode().getIp());
+
+            TPlanNode notNarrowed = finalizeAndSerialize(tableName, true, null, false);
+            Assertions.assertEquals(MASTER_HOST, notNarrowed.getSchemaScanNode().getIp());
+            Assertions.assertFalse(notNarrowed.getSchemaScanNode().isSetCurrentRoles());
+        }
+    }
+
     private TPlanNode finalizeAndSerialize(String tableName, boolean enableFromMaster) throws Exception {
+        return finalizeAndSerialize(tableName, enableFromMaster, null, true);
+    }
+
+    private TPlanNode finalizeAndSerialize(String tableName, boolean enableFromMaster, Set<String> narrowedRoles,
+            boolean masterRunsSameBuild) throws Exception {
         SessionVariable sv = new SessionVariable();
         sv.enableSchemaScanFromMasterFe = enableFromMaster;
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         Mockito.when(ctx.getSessionVariable()).thenReturn(sv);
         Mockito.when(ctx.getCurrentUserIdentityForRpc()).thenReturn(UserIdentity.ROOT.toThrift());
+        Mockito.when(ctx.isSessionRoleNarrowed()).thenReturn(narrowedRoles != null);
+        Mockito.when(ctx.getSessionRoleOverride()).thenReturn(narrowedRoles);
 
         SchemaTable table = Mockito.mock(SchemaTable.class);
         DatabaseIf<?> db = Mockito.mock(DatabaseIf.class);
@@ -122,6 +155,7 @@ public class SchemaScanNodeTest {
         Env env = Mockito.mock(Env.class);
         Mockito.when(env.getMasterHost()).thenReturn(MASTER_HOST);
         Mockito.when(env.getMasterRpcPort()).thenReturn(MASTER_RPC_PORT);
+        Mockito.when(env.masterRunsSameBuild()).thenReturn(masterRunsSameBuild);
 
         try (MockedStatic<ConnectContext> ctxMock = Mockito.mockStatic(ConnectContext.class);
                 MockedStatic<Env> envMock = Mockito.mockStatic(Env.class);

@@ -152,7 +152,12 @@ concrete failure mode.
   and are listed in `README.md`: `isSkipAuth()`, `skip_catalog_priv_check` on a
   catalog with its own source, and the two literal `root`/`admin` accounts being
   exempt from data policies in `LogicalCheckPolicy`. Adding a fourth means
-  amending that list, not quietly widening one of these.
+  amending that list, not quietly widening one of these. One refusal sits on
+  the route and grants nothing: a check of a session narrowed by `SU` (a
+  privilege, a row filter or a mask) routed to any source but the built-in
+  model is refused there without asking that source
+  (`AccessControllerManager.refusesNarrowedSession`); a session that is not
+  narrowed is routed as before.
 - **A source installed instance-wide answers for administration itself.**
   `grantedByGlobalScopeAuthority` answers false when the asking source *is* the
   instance-scope authority, on purpose: it would otherwise ask itself a question

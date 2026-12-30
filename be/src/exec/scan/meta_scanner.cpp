@@ -27,6 +27,7 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/logging.h"
@@ -55,12 +56,26 @@ namespace doris {
 
 MetaScanner::MetaScanner(RuntimeState* state, ScanLocalStateBase* local_state, TupleId tuple_id,
                          const TScanRangeParams& scan_range, int64_t limit, RuntimeProfile* profile,
-                         TUserIdentity user_identity)
+                         TUserIdentity user_identity, std::set<std::string> current_roles)
         : Scanner(state, local_state, limit, profile),
           _meta_eos(false),
           _tuple_id(tuple_id),
           _user_identity(user_identity),
+          _current_roles(std::move(current_roles)),
           _scan_range(scan_range.scan_range) {}
+
+void MetaScanner::_set_session_identity(TMetadataTableRequestParams* params) const {
+    _set_session_identity(_user_identity, _current_roles, params);
+}
+
+void MetaScanner::_set_session_identity(const TUserIdentity& user_identity,
+                                        const std::set<std::string>& current_roles,
+                                        TMetadataTableRequestParams* params) {
+    params->__set_current_user_ident(user_identity);
+    if (!current_roles.empty()) {
+        params->__set_current_roles(current_roles);
+    }
+}
 
 Status MetaScanner::_open_impl(RuntimeState* state) {
     VLOG_CRITICAL << "MetaScanner::open";
@@ -268,14 +283,14 @@ Status MetaScanner::_fetch_metadata(const TMetaScanRange& meta_scan_range) {
         RETURN_IF_ERROR(_build_partition_values_metadata_request(meta_scan_range, &request));
         break;
     case TMetadataType::CONNECTOR_TABLE_FUNCTION:
-        RETURN_IF_ERROR(_build_connector_table_function_metadata_request(meta_scan_range,
-                                                                         _user_identity, &request));
+        RETURN_IF_ERROR(_build_connector_table_function_metadata_request(
+                meta_scan_range, _user_identity, _current_roles, &request));
         break;
     case TMetadataType::LANCE_INDEX_ENTRIES:
         // Planned only by a branch-4.1 / branch-4.2 FE, while a rolling upgrade has upgraded the BEs first; this
         // FE plans lance_index_entries() as a CONNECTOR_TABLE_FUNCTION.
         RETURN_IF_ERROR(_build_lance_index_entries_metadata_request(meta_scan_range, _user_identity,
-                                                                    &request));
+                                                                    _current_roles, &request));
         break;
     default:
         _meta_eos = true;
@@ -322,6 +337,7 @@ Status MetaScanner::_build_backends_metadata_request(const TMetaScanRange& meta_
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::BACKENDS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_backends_metadata_params(meta_scan_range.backends_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -341,6 +357,7 @@ Status MetaScanner::_build_frontends_metadata_request(const TMetaScanRange& meta
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::FRONTENDS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_frontends_metadata_params(meta_scan_range.frontends_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -360,6 +377,7 @@ Status MetaScanner::_build_frontends_disks_metadata_request(const TMetaScanRange
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::FRONTENDS_DISKS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_frontends_metadata_params(meta_scan_range.frontends_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -377,7 +395,7 @@ Status MetaScanner::_build_workload_sched_policy_metadata_request(
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::WORKLOAD_SCHED_POLICY);
-    metadata_table_params.__set_current_user_ident(_user_identity);
+    _set_session_identity(&metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();
@@ -393,7 +411,7 @@ Status MetaScanner::_build_catalogs_metadata_request(const TMetaScanRange& meta_
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::CATALOGS);
-    metadata_table_params.__set_current_user_ident(_user_identity);
+    _set_session_identity(&metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();
@@ -413,6 +431,7 @@ Status MetaScanner::_build_materialized_views_metadata_request(
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::MATERIALIZED_VIEWS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_materialized_views_metadata_params(
             meta_scan_range.materialized_views_params);
 
@@ -434,6 +453,7 @@ Status MetaScanner::_build_partitions_metadata_request(const TMetaScanRange& met
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::PARTITIONS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_partitions_metadata_params(meta_scan_range.partitions_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -453,6 +473,7 @@ Status MetaScanner::_build_jobs_metadata_request(const TMetaScanRange& meta_scan
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::JOBS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_jobs_metadata_params(meta_scan_range.jobs_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -472,6 +493,7 @@ Status MetaScanner::_build_tasks_metadata_request(const TMetaScanRange& meta_sca
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::TASKS);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_tasks_metadata_params(meta_scan_range.tasks_params);
 
     request->__set_metada_table_params(metadata_table_params);
@@ -492,6 +514,7 @@ Status MetaScanner::_build_partition_values_metadata_request(
     // create TMetadataTableRequestParams
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::PARTITION_VALUES);
+    _set_session_identity(&metadata_table_params);
     metadata_table_params.__set_partition_values_metadata_params(
             meta_scan_range.partition_values_params);
 
@@ -501,7 +524,7 @@ Status MetaScanner::_build_partition_values_metadata_request(
 
 Status MetaScanner::_build_connector_table_function_metadata_request(
         const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-        TFetchSchemaTableDataRequest* request) {
+        const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request) {
     VLOG_CRITICAL << "MetaScanner::_build_connector_table_function_metadata_request";
     if (!meta_scan_range.__isset.connector_table_function_params) {
         return Status::InternalError(
@@ -516,7 +539,7 @@ Status MetaScanner::_build_connector_table_function_metadata_request(
     metadata_table_params.__set_metadata_type(TMetadataType::CONNECTOR_TABLE_FUNCTION);
     metadata_table_params.__set_connector_table_function_params(
             meta_scan_range.connector_table_function_params);
-    metadata_table_params.__set_current_user_ident(user_identity);
+    _set_session_identity(user_identity, current_roles, &metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();
@@ -524,7 +547,7 @@ Status MetaScanner::_build_connector_table_function_metadata_request(
 
 Status MetaScanner::_build_lance_index_entries_metadata_request(
         const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-        TFetchSchemaTableDataRequest* request) {
+        const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request) {
     VLOG_CRITICAL << "MetaScanner::_build_lance_index_entries_metadata_request";
     if (!meta_scan_range.__isset.lance_index_params) {
         return Status::InternalError(
@@ -539,7 +562,7 @@ Status MetaScanner::_build_lance_index_entries_metadata_request(
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::LANCE_INDEX_ENTRIES);
     metadata_table_params.__set_lance_index_metadata_params(meta_scan_range.lance_index_params);
-    metadata_table_params.__set_current_user_ident(user_identity);
+    _set_session_identity(user_identity, current_roles, &metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();

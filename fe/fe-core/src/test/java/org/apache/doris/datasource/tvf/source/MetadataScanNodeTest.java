@@ -19,12 +19,15 @@ package org.apache.doris.datasource.tvf.source;
 
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
 import org.apache.doris.tablefunction.MetadataTableValuedFunction;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataType;
+import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TScanRangeLocations;
 
 import org.junit.jupiter.api.Assertions;
@@ -35,6 +38,7 @@ import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
 import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -140,6 +144,35 @@ public class MetadataScanNodeTest {
 
         // Verify that getMetaScanRange was only called once (during first call)
         Mockito.verify(mockTvf, Mockito.times(1)).getMetaScanRange(Mockito.anyList());
+    }
+
+    /**
+     * The scan of a metadata table function names, for a session narrowed by SU, the target and the role
+     * subset the session runs under, which the BE sends back on its metadata requests; for a session that is
+     * not narrowed it names no subset.
+     */
+    @Test
+    public void testScanNamesTheRoleSubsetOfANarrowedSession() {
+        Mockito.when(mockTvf.getMetadataType()).thenReturn(TMetadataType.CATALOGS);
+        MetadataScanNode scanNode = new MetadataScanNode(planNodeId, tupleDescriptor, mockTvf, ScanContext.EMPTY);
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("meta_svc", "%"));
+        ctx.setThreadLocalInfo();
+        try {
+            TPlanNode plain = new TPlanNode();
+            scanNode.toThrift(plain);
+            Assertions.assertEquals("meta_svc", plain.getMetaScanNode().getCurrentUserIdent().getUsername());
+            Assertions.assertFalse(plain.getMetaScanNode().isSetCurrentRoles());
+
+            ctx.applySessionNarrowing(UserIdentity.createAnalyzedUserIdentWithIp("meta_person", "%"),
+                    Collections.singleton("meta_role"));
+            TPlanNode narrowed = new TPlanNode();
+            scanNode.toThrift(narrowed);
+            Assertions.assertEquals("meta_person", narrowed.getMetaScanNode().getCurrentUserIdent().getUsername());
+            Assertions.assertEquals(Collections.singleton("meta_role"), narrowed.getMetaScanNode().getCurrentRoles());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     /**

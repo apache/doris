@@ -31,6 +31,7 @@ import org.apache.doris.thrift.TTasksMetadataParams;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -97,6 +98,9 @@ public class TasksTableValuedFunction extends MetadataTableValuedFunction {
         TTasksMetadataParams taskParam = new TTasksMetadataParams();
         taskParam.setType(jobType.name());
         taskParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
+        if (ConnectContext.get().isSessionRoleNarrowed()) {
+            taskParam.setCurrentRoles(new HashSet<>(ConnectContext.get().getSessionRoleOverride()));
+        }
         metaScanRange.setTasksParams(taskParam);
         return metaScanRange;
     }
