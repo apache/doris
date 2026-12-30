@@ -47,6 +47,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -801,36 +802,77 @@ public abstract class DataType {
         return this instanceof UnsupportedType;
     }
 
+    /**
+     * Inspect logical types, including unresolved signature placeholders, without allocating
+     * an equivalent catalog type tree.
+     */
+    public boolean anySubTypeMatch(Predicate<DataType> predicate) {
+        if (predicate.test(this)) {
+            return true;
+        }
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().anySubTypeMatch(predicate);
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().anySubTypeMatch(predicate)
+                    || ((MapType) this).getValueType().anySubTypeMatch(predicate);
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getDataType().anySubTypeMatch(predicate));
+        } else if (this instanceof AggStateType) {
+            AggStateType aggStateType = (AggStateType) this;
+            return aggStateType.getSubTypes().stream().anyMatch(t -> t.anySubTypeMatch(predicate))
+                    || (aggStateType.getResultType() != null
+                            && aggStateType.getResultType().anySubTypeMatch(predicate));
+        } else if (this instanceof VariantType) {
+            return ((VariantType) this).getPredefinedFields().stream()
+                    .anyMatch(field -> field.getDataType().anySubTypeMatch(predicate));
+        }
+        return false;
+    }
+
     /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
     public boolean typeContainsFile() {
-        if (this instanceof ArrayType) {
-            return ((ArrayType) this).getItemType().typeContainsFile();
-        } else if (this instanceof MapType) {
-            return ((MapType) this).getKeyType().typeContainsFile()
-                    || ((MapType) this).getValueType().typeContainsFile();
-        } else if (this instanceof StructType) {
-            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsFile());
-        } else if (this instanceof AggStateType) {
-            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsFile);
-        }
-        return isFileType();
+        return anySubTypeMatch(DataType::isFileType);
     }
 
     /** Whether this type or a nested complex type contains TIME. */
     public boolean typeContainsTime() {
-        if (this instanceof ArrayType) {
-            return ((ArrayType) this).getItemType().typeContainsTime();
-        } else if (this instanceof MapType) {
-            return ((MapType) this).getKeyType().typeContainsTime()
-                    || ((MapType) this).getValueType().typeContainsTime();
-        } else if (this instanceof StructType) {
-            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsTime());
-        } else if (this instanceof AggStateType) {
-            AggStateType aggStateType = (AggStateType) this;
-            return aggStateType.getSubTypes().stream().anyMatch(DataType::typeContainsTime)
-                    || (aggStateType.getResultType() != null && aggStateType.getResultType().typeContainsTime());
+        return anySubTypeMatch(DataType::isTimeType);
+    }
+
+    /** Whether this type or a nested complex type contains VARBINARY. */
+    public boolean typeContainsVarbinary() {
+        return anySubTypeMatch(DataType::isVarBinaryType);
+    }
+
+    /** Whether this type or a nested complex type contains GEOMETRY or GEOGRAPHY. */
+    public boolean typeContainsSpatialType() {
+        return anySubTypeMatch(t -> t instanceof GeometryType || t instanceof GeographyType);
+    }
+
+    /** Whether this type or a nested complex type contains BITMAP, HLL, QUANTILE_STATE, or AGG_STATE. */
+    public boolean typeContainsObjectOrAggState() {
+        return anySubTypeMatch(t -> t.isObjectType() || t.isAggStateType());
+    }
+
+    /** Whether this type or a nested VARIANT declares a predefined field that Variant cannot store. */
+    public boolean hasUnsupportedVariantTemplate() {
+        return anySubTypeMatch(t -> t instanceof VariantType
+                && !((VariantType) t).getPredefinedFields().isEmpty()
+                && hasInvalidCatalogVariantTemplate((VariantType) t));
+    }
+
+    private static boolean hasInvalidCatalogVariantTemplate(VariantType variantType) {
+        for (VariantField field : variantType.getPredefinedFields()) {
+            DataType fieldType = field.getDataType();
+            if (fieldType.anySubTypeMatch(sub -> sub instanceof UnsupportedType
+                    || sub instanceof org.apache.doris.nereids.types.coercion.AnyDataType
+                    || sub instanceof org.apache.doris.nereids.types.coercion.FollowToAnyDataType
+                    || sub instanceof org.apache.doris.nereids.types.coercion.FollowToArgumentType)) {
+                return true;
+            }
         }
-        return isTimeType();
+        return variantType.toCatalogDataType().hasUnsupportedVariantTemplate();
     }
 
     public boolean isFileType() {

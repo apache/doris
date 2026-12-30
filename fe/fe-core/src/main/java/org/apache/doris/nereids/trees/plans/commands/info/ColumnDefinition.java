@@ -471,18 +471,25 @@ public class ColumnDefinition {
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
         }
-        if (isOlap && containsSpatialType(type)) {
-            throw new AnalysisException("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
-        }
         if (!nestedColumn && type.isVariantType() && name.indexOf('.') != -1) {
             throw new AnalysisException(
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
         analyzeType();
+        if (isOlap && containsSpatialType(type)) {
+            throw new AnalysisException("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
+        }
         type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
         if (type.typeContainsFile()) {
             throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
                     + "': FILE and types containing FILE cannot be used as table columns");
+        }
+        if (isOlap) {
+            Optional<String> unsupportedOlapReason =
+                    type.toCatalogDataType().getUnsupportedOlapStorageReason(name);
+            if (unsupportedOlapReason.isPresent()) {
+                throw new AnalysisException(unsupportedOlapReason.get());
+            }
         }
         type = updateCharacterTypeLength(type);
         if (!isSystemGeneratedTable && isOlap && keysType != KeysType.AGG_KEYS && isAggregateTableOnlyType()

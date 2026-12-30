@@ -185,6 +185,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -3745,6 +3746,11 @@ public class InternalCatalog implements CatalogIf<Database> {
         boolean encounterValue = false;
         boolean hasKey = false;
         for (Column column : columns) {
+            Optional<String> unsupportedReason =
+                    column.getType().getUnsupportedOlapStorageReason(column.getName());
+            if (unsupportedReason.isPresent()) {
+                throw new DdlException(unsupportedReason.get());
+            }
             if (column.isKey()) {
                 if (encounterValue) {
                     ErrorReport.reportDdlException(ErrorCode.ERR_OLAP_KEY_MUST_BEFORE_VALUE);

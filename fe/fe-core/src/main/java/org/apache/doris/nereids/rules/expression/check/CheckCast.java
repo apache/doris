@@ -193,7 +193,6 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeV2Type.class);
         allowToStringLikeType(allowedTypes);
-        allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(TimeV2Type.class, allowedTypes);
 
         // Char, Varchar, String
@@ -300,6 +299,11 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowToComplexType(allowedTypes);
         allowedTypes.add(UuidType.class);
         allowedTypes.remove(JsonType.class);
+        allowedTypes.remove(TimeV2Type.class);
+        allowedTypes.remove(BitmapType.class);
+        allowedTypes.remove(HllType.class);
+        allowedTypes.remove(QuantileStateType.class);
+        allowedTypes.remove(AggStateType.class);
         strictCastWhiteList.put(VariantType.class, allowedTypes);
 
         /*------------------------------FOR UN-STRICT CAST--------------------------------------*/
@@ -380,6 +384,14 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         return cast;
     }
 
+    private static boolean isSupportedVariantCastEndpoint(DataType dataType) {
+        return !dataType.typeContainsTime()
+                && !dataType.typeContainsFile()
+                && !dataType.typeContainsSpatialType()
+                && !dataType.typeContainsVarbinary()
+                && !dataType.typeContainsObjectOrAggState();
+    }
+
     public static boolean checkWithLooseAggState(DataType originalType, DataType targetType, boolean isStrictMode) {
         return check(originalType, targetType, isStrictMode, true);
     }
@@ -396,10 +408,14 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (originalType.typeContainsFile() || targetType.typeContainsFile()) {
             return false;
         }
-        // Variant V1 has no spatial primitive, including leaves of Array/Map/Struct.
-        // A generic Variant cast must not admit these values and lose their type metadata.
-        if ((targetType.isVariantType() && originalType.toCatalogDataType().typeContainsSpatialType())
-                || (originalType.isVariantType() && targetType.toCatalogDataType().typeContainsSpatialType())) {
+        if (originalType.hasUnsupportedVariantTemplate() || targetType.hasUnsupportedVariantTemplate()) {
+            return false;
+        }
+        // Variant cannot carry or materialize non-persistable or aggregate-state types
+        // (TIME, FILE, GEOMETRY/GEOGRAPHY, VARBINARY, BITMAP, HLL, QUANTILE_STATE, AGG_STATE),
+        // either directly or as leaves of ARRAY/MAP/STRUCT.
+        if ((targetType.isVariantType() && !isSupportedVariantCastEndpoint(originalType))
+                || (originalType.isVariantType() && !isSupportedVariantCastEndpoint(targetType))) {
             return false;
         }
         if (originalType instanceof ConnectorComputeVariantType && targetType.isVariantType()) {

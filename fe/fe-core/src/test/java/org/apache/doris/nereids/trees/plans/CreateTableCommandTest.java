@@ -1312,6 +1312,91 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                 "select k1, cast(v_str as time), cast(v_str as array<time>), "
                         + "cast(v_str as map<string, time>), cast(v_str as struct<t:time>) "
-                        + "from test.tbl_time_base"));
+                        + "from test.tbl_time_base").rewrite());
+
+        // VARIANT schema templates cannot declare TIME, FILE, VARBINARY, or spatial types.
+        String[] invalidVariantTemplates = new String[] {
+            "create table test.tbl_var_tpl_time (k1 int, v variant<'a' : time>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_var_tpl_time_arr (k1 int, v variant<'a' : array<time>>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_var_tpl_file (k1 int, v variant<'a' : file>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_var_tpl_file_arr (k1 int, v variant<'a' : array<file>>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_var_tpl_vb (k1 int, v variant<'a' : varbinary>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_var_tpl_geo (k1 int, v variant<'a' : geometry>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')"
+        };
+        for (String sql : invalidVariantTemplates) {
+            AnalysisException ex = Assertions.assertThrows(
+                    AnalysisException.class, () -> createTable(sql), "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("unsupported sub-type")
+                    || ex.getMessage().contains("not supported"),
+                    "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
+        }
+
+        // VARBINARY and nested VARBINARY must also be rejected across ALTER TABLE, AGG_STATE, and sync MV.
+        String[] invalidVarbinaryOlapSqls = new String[] {
+            "create table test.tbl_vb_agg (k1 int, v agg_state<max_by(int, varbinary)> generic) "
+                    + "aggregate key(k1) distributed by hash(k1) buckets 1 "
+                    + "properties('replication_num' = '1')",
+            "alter table test.tbl_time_base add column c_vb varbinary",
+            "alter table test.tbl_time_base modify column v_str varbinary"
+        };
+        for (String sql : invalidVarbinaryOlapSqls) {
+            Exception ex = Assertions.assertThrows(
+                    Exception.class,
+                    () -> {
+                        if (sql.startsWith("create")) {
+                            createTable(sql);
+                        } else {
+                            alterTableSync(sql);
+                        }
+                    },
+                    "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("doris do not support varbinary"),
+                    "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
+        }
+
+        Exception syncMvVbEx = Assertions.assertThrows(
+                Exception.class,
+                () -> createMv("create materialized view mv_vb as "
+                        + "select k1 as k, cast(v_str as varbinary) as vb from test.tbl_time_base order by k1"));
+        Assertions.assertTrue(syncMvVbEx.getMessage().contains("doris do not support varbinary"),
+                "Unexpected sync MV varbinary message: " + syncMvVbEx.getMessage());
+
+        // Runtime CAST of TIME / VARBINARY (or containers holding them) to VARIANT and writing into a VARIANT
+        // table column must be rejected during FE analysis.
+        createTable("create table test.tbl_variant_sink (k1 int, v variant) duplicate key(k1) "
+                + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')");
+        String[] invalidVariantCastsAndInserts = new String[] {
+            "select cast(cast('12:34:56' as time) as variant)",
+            "select cast(cast(v_str as array<time>) as variant) from test.tbl_time_base",
+            "select cast(map('t', cast('12:34:56' as time)) as variant)",
+            "select cast(named_struct('t', cast('12:34:56' as time)) as variant)",
+            "select cast('{\"a\":\"12:34:56\"}' as variant<'a' : time>)",
+            "select cast(X'ABCD' as variant)",
+            "select cast(array(X'ABCD') as variant)",
+            "select cast(v as time) from test.tbl_variant_sink",
+            "select cast(v as array<time>) from test.tbl_variant_sink",
+            "insert into test.tbl_variant_sink select k1, cast('12:34:56' as time) from test.tbl_time_base",
+            "insert into test.tbl_variant_sink select k1, cast(v_str as array<time>) from test.tbl_time_base"
+        };
+        for (String sql : invalidVariantCastsAndInserts) {
+            Exception ex = Assertions.assertThrows(
+                    Exception.class,
+                    () -> {
+                        if (sql.startsWith("insert")) {
+                            PlanChecker.from(connectContext).getInsertExecutor(sql);
+                        } else {
+                            PlanChecker.from(connectContext).analyze(sql).rewrite();
+                        }
+                    },
+                    "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("cannot cast") || ex.getMessage().contains("can not cast"),
+                    "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
+        }
     }
 }

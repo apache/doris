@@ -19,6 +19,7 @@ suite("check_time_type", "p0") {
     sql "DROP TABLE IF EXISTS check_time_type"
     sql "DROP TABLE IF EXISTS check_time_type_create"
     sql "DROP TABLE IF EXISTS check_time_type_ctas"
+    sql "DROP TABLE IF EXISTS check_time_type_variant_sink"
 
     test {
         sql """
@@ -112,6 +113,84 @@ suite("check_time_type", "p0") {
         exception "Time type is not supported for olap table"
     }
 
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v AGG_STATE<max_by(INT, VARBINARY)> GENERIC
+            )
+            AGGREGATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "doris do not support varbinary"
+    }
+
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v VARIANT<'a' : TIME>
+            )
+            DUPLICATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "VARIANT unsupported sub-type"
+    }
+
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v VARIANT<'a' : ARRAY<TIME>>
+            )
+            DUPLICATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "VARIANT unsupported sub-type"
+    }
+
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v VARIANT<'a' : FILE>
+            )
+            DUPLICATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "VARIANT unsupported sub-type"
+    }
+
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v VARIANT<'a' : ARRAY<FILE>>
+            )
+            DUPLICATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "VARIANT unsupported sub-type"
+    }
+
+    test {
+        sql """
+            CREATE TABLE check_time_type_create (
+                k1 INT,
+                v VARIANT<'a' : VARBINARY>
+            )
+            DUPLICATE KEY(k1)
+            DISTRIBUTED BY HASH(k1) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        exception "VARIANT unsupported sub-type"
+    }
+
     sql """
         CREATE TABLE check_time_type
         (
@@ -131,12 +210,12 @@ suite("check_time_type", "p0") {
     """
 
     sql """
-        INSERT INTO check_time_type VALUES (1, 2, 3, ["a"], {1}, "[\x2712:34:56\x27,\x2722:10:10\x27]")
+        INSERT INTO check_time_type VALUES (1, 2, 3, ["a"], {1}, '["12:34:56","22:10:10"]')
     """
 
     // Runtime CAST to TIME and ARRAY<TIME> in queries remains supported.
-    sql """
-        SELECT k1, CAST("12:34:56" AS TIME), CAST(v4 AS ARRAY<TIME>) FROM check_time_type ORDER BY k1
+    order_qt_runtime_cast """
+        SELECT k1, CAST("12:34:56" AS TIME), CAST(v4 AS ARRAY<TIME>) FROM check_time_type
     """
 
     test {
@@ -169,6 +248,16 @@ suite("check_time_type", "p0") {
     }
 
     test {
+        sql """ ALTER TABLE check_time_type ADD COLUMN new_var_tpl VARIANT<'a' : TIME> """
+        exception "VARIANT unsupported sub-type"
+    }
+
+    test {
+        sql """ ALTER TABLE check_time_type ADD COLUMN new_vb VARBINARY """
+        exception "doris do not support varbinary"
+    }
+
+    test {
         sql """ ALTER TABLE check_time_type MODIFY COLUMN v2 ARRAY<TIME> """
         exception "errCode = 2, detailMessage = Time type is not supported for olap table"
     }
@@ -179,6 +268,11 @@ suite("check_time_type", "p0") {
     }
 
     test {
+        sql """ ALTER TABLE check_time_type MODIFY COLUMN v4 VARBINARY """
+        exception "doris do not support varbinary"
+    }
+
+    test {
         sql """
             CREATE MATERIALIZED VIEW mv_check_time_type AS
             SELECT k1 AS m_k1, CAST(v4 AS TIME) AS m_t FROM check_time_type ORDER BY k1
@@ -186,7 +280,86 @@ suite("check_time_type", "p0") {
         exception "Time type is not supported for olap table"
     }
 
+    test {
+        sql """
+            CREATE MATERIALIZED VIEW mv_check_varbinary_type AS
+            SELECT k1 AS m_k1, CAST(v4 AS VARBINARY) AS m_vb FROM check_time_type ORDER BY k1
+        """
+        exception "doris do not support varbinary"
+    }
+
     sql """
-        SELECT * FROM check_time_type ORDER BY k1, k2
+        CREATE TABLE check_time_type_variant_sink (
+            k1 INT,
+            v VARIANT
+        )
+        DUPLICATE KEY(k1)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+
+    test {
+        sql """ SELECT CAST(CAST("12:34:56" AS TIME) AS VARIANT) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(CAST(v4 AS ARRAY<TIME>) AS VARIANT) FROM check_time_type """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(MAP("t", CAST("12:34:56" AS TIME)) AS VARIANT) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(NAMED_STRUCT("t", CAST("12:34:56" AS TIME)) AS VARIANT) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST('{"a":"12:34:56"}' AS VARIANT<'a' : TIME>) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(X'ABCD' AS VARIANT) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST([X'ABCD'] AS VARIANT) """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(v AS TIME) FROM check_time_type_variant_sink """
+        exception "not cast"
+    }
+
+    test {
+        sql """ SELECT CAST(v AS ARRAY<TIME>) FROM check_time_type_variant_sink """
+        exception "not cast"
+    }
+
+    test {
+        sql """
+            INSERT INTO check_time_type_variant_sink
+            SELECT k1, CAST("12:34:56" AS TIME) FROM check_time_type
+        """
+        exception "not cast"
+    }
+
+    test {
+        sql """
+            INSERT INTO check_time_type_variant_sink
+            SELECT k1, CAST(v4 AS ARRAY<TIME>) FROM check_time_type
+        """
+        exception "not cast"
+    }
+
+    order_qt_select_base """
+        SELECT * FROM check_time_type
     """
 }

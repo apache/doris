@@ -66,6 +66,64 @@ import java.util.List;
 
 public class CheckCastTest {
     @Test
+    public void testVariantRejectsNonPersistableTypesAndInvalidTemplates() {
+        org.apache.doris.nereids.types.FileType fileType = org.apache.doris.nereids.types.FileType.INSTANCE;
+        AggStateType aggStateType = new AggStateType("max",
+                Collections.singletonList(IntegerType.INSTANCE),
+                Collections.singletonList(true), true);
+        List<DataType> nonPersistableLeaves = List.of(
+                TimeV2Type.SYSTEM_DEFAULT,
+                TimeV2Type.MAX,
+                fileType,
+                VarBinaryType.INSTANCE,
+                BitmapType.INSTANCE,
+                HllType.INSTANCE,
+                QuantileStateType.INSTANCE,
+                aggStateType);
+        for (DataType leaf : nonPersistableLeaves) {
+            StructType structure = new StructType(List.of(new StructField("f", leaf, true, "")));
+            for (DataType candidate : List.of(leaf, ArrayType.of(leaf),
+                    MapType.of(StringType.INSTANCE, leaf), structure,
+                    ArrayType.of(MapType.of(StringType.INSTANCE, structure)))) {
+                for (boolean strict : List.of(false, true)) {
+                    Assertions.assertFalse(CheckCast.check(candidate, VariantType.INSTANCE, strict),
+                            candidate.toSql());
+                    Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, candidate, strict),
+                            candidate.toSql());
+                    Assertions.assertFalse(CheckCast.check(candidate, ConnectorComputeVariantType.INSTANCE, strict),
+                            candidate.toSql());
+                }
+            }
+        }
+        for (DataType badFieldType : List.of(
+                TimeV2Type.SYSTEM_DEFAULT,
+                ArrayType.of(TimeV2Type.MAX),
+                fileType,
+                ArrayType.of(fileType),
+                VarBinaryType.INSTANCE,
+                ArrayType.of(VarBinaryType.INSTANCE),
+                new GeometryType("OGC:CRS84"),
+                BitmapType.INSTANCE)) {
+            VariantType invalidTemplate = new VariantType(List.of(
+                    new org.apache.doris.nereids.types.VariantField("p", badFieldType, "")));
+            for (boolean strict : List.of(false, true)) {
+                Assertions.assertFalse(CheckCast.check(StringType.INSTANCE, invalidTemplate, strict),
+                        invalidTemplate.toSql());
+                Assertions.assertFalse(CheckCast.check(JsonType.INSTANCE, invalidTemplate, strict),
+                        invalidTemplate.toSql());
+                Assertions.assertFalse(CheckCast.check(StringType.INSTANCE, ArrayType.of(invalidTemplate), strict),
+                        invalidTemplate.toSql());
+            }
+        }
+        Assertions.assertFalse(CheckCast.check(
+                org.apache.doris.nereids.types.coercion.AnyDataType.INSTANCE_WITHOUT_INDEX,
+                IntegerType.INSTANCE, false));
+        Assertions.assertFalse(CheckCast.check(
+                ArrayType.of(org.apache.doris.nereids.types.coercion.AnyDataType.INSTANCE_WITHOUT_INDEX),
+                ArrayType.of(IntegerType.INSTANCE), false));
+    }
+
+    @Test
     public void testVariantRejectsSpatialLeavesWithoutChangingOrdinaryValues() {
         for (DataType spatial : List.of(new GeometryType("OGC:CRS84"),
                 new GeographyType("OGC:CRS84", "spherical"))) {
@@ -1127,7 +1185,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, true));
         Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, StringType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, JsonType.INSTANCE, true));
-        Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
+        Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, true));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, true));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, true));
@@ -1157,7 +1215,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, false));
         Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, StringType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, JsonType.INSTANCE, false));
-        Assertions.assertTrue(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
+        Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, false));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, false));
         Assertions.assertFalse(CheckCast.check(TimeV2Type.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, false));
