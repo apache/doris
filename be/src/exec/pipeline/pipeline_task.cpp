@@ -365,7 +365,7 @@ bool PipelineTask::_is_blocked() {
 }
 
 void PipelineTask::unblock_on_cancel() {
-    _unblock_all_dependencies();
+    _unblock_dependencies();
 }
 
 void PipelineTask::request_early_termination(PipelineId downstream_pipeline) {
@@ -379,7 +379,7 @@ void PipelineTask::request_early_termination(PipelineId downstream_pipeline) {
     // NONE and SINK_FINISHED are negative. Store the nonnegative pipeline ID itself
     // so one atomic write records both the request and which downstream pipeline sent it.
     _early_termination_source = static_cast<EarlyTerminationSource>(downstream_pipeline);
-    _unblock_all_dependencies();
+    _unblock_on_early_termination();
 }
 
 std::string PipelineTask::_early_termination_description() const {
@@ -400,28 +400,38 @@ void PipelineTask::_request_sink_termination() {
                                                       EarlyTerminationSource::SINK_FINISHED);
 }
 
-void PipelineTask::_unblock_all_dependencies() {
+void PipelineTask::_unblock_on_early_termination() {
+    _unblock_dependencies();
+    // A task waiting for memory still needs a worker to terminate it. We cannot read
+    // _blocked_dep without the execution lock, so another wake may also enqueue it.
+    if (!_memory_sufficient_dependency->ready()) {
+        wake_up();
+    }
+}
+
+void PipelineTask::_unblock_dependencies() {
+    // Never call _memory_sufficient_dependency->set_ready() here. All tasks in the
+    // query share this dependency. Suppose tasks A and B are paused while C spills.
+    // If a downstream LIMIT stops A, set_ready() would also wake B, which could
+    // allocate more memory before C finishes reclaiming it.
+    // Early termination wakes A directly. QueryContext::cancel() already calls
+    // set_always_ready() on the shared dependency before visiting individual tasks.
+    //
     // prepare() fixes these lists before publication. Their shared_ptrs survive
     // finalize(), so even a synchronous wake-up may overlap operator teardown.
-    try {
-        for (const auto& dep : _write_dependencies) {
+    for (const auto& dep : _write_dependencies) {
+        dep->set_always_ready();
+    }
+    for (const auto& dep : _finish_dependencies) {
+        dep->set_always_ready();
+    }
+    for (const auto& deps : _read_dependencies) {
+        for (const auto& dep : deps) {
             dep->set_always_ready();
         }
-        for (const auto& dep : _finish_dependencies) {
-            dep->set_always_ready();
-        }
-        for (const auto& deps : _read_dependencies) {
-            for (const auto& dep : deps) {
-                dep->set_always_ready();
-            }
-        }
-        // Execution and memory dependencies can be shared across the query.
-        for (const auto& dep : _execution_dependencies) {
-            dep->set_ready();
-        }
-        _memory_sufficient_dependency->set_ready();
-    } catch (const doris::Exception& e) {
-        LOG(WARNING) << "unblock_all_dependencies failed: " << e.code() << ", " << e.to_string();
+    }
+    for (const auto& dep : _execution_dependencies) {
+        dep->set_ready();
     }
 }
 
@@ -499,8 +509,8 @@ bool PipelineTask::_should_trigger_revoking(const size_t reserve_size) const {
  */
 Status PipelineTask::execute(bool* done) {
     if (_exec_state == State::BLOCKED) {
-        // The previous registration was consumed. Even if the same dependency has
-        // blocked again, run the normal checks to register a fresh callback.
+        // Early termination can bypass a memory wait. Its weak callback may still
+        // enqueue a late wake, which the scheduler discards after finalize().
         _blocked_dep = nullptr;
         RETURN_IF_ERROR(_state_transition(State::RUNNABLE));
     }
@@ -570,9 +580,10 @@ Status PipelineTask::execute(bool* done) {
     SCOPED_TIMER(_task_profile->total_time_counter());
     SCOPED_TIMER(_exec_timer);
 
-    if (!_early_termination_requested()) {
-        RETURN_IF_ERROR(_prepare());
+    if (_early_termination_requested()) {
+        return Status::OK();
     }
+    RETURN_IF_ERROR(_prepare());
     DBUG_EXECUTE_IF("fault_inject::PipelineXTask::execute", {
         Status status = Status::Error<INTERNAL_ERROR>("fault_inject pipeline_task execute failed");
         return status;
@@ -752,7 +763,7 @@ Status PipelineTask::execute(bool* done) {
                     if (required_pipeline_id == pipeline_id() && required_task_id == task_id() &&
                         fragment_context->get_fragment_id() == required_fragment_id) {
                         _request_sink_termination();
-                        _unblock_all_dependencies();
+                        _unblock_on_early_termination();
                     } else if (required_pipeline_id == pipeline_id() &&
                                fragment_context->get_fragment_id() == required_fragment_id) {
                         LOG(WARNING) << "PipelineTask::execute.terminate sleep 5s";
@@ -810,7 +821,7 @@ Status PipelineTask::do_revoke_memory() {
                 delta_cpu_time);
 
         if (_early_termination_requested()) {
-            _unblock_all_dependencies();
+            _unblock_on_early_termination();
             _eos = true;
             _revocable_size = 0;
             THROW_IF_ERROR(_root->terminate(_state));
@@ -930,7 +941,7 @@ void PipelineTask::stop_if_finished() {
     if (_sink->is_finished(_state)) {
         _request_sink_termination();
         execution_lock.unlock();
-        _unblock_all_dependencies();
+        _unblock_on_early_termination();
     }
 }
 

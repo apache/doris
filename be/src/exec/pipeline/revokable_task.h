@@ -66,7 +66,7 @@ public:
 
     Status finalize() override { return _task->finalize(); }
 
-    std::unique_lock<std::mutex> try_acquire_execution_lock() const override {
+    std::unique_lock<std::recursive_mutex> try_acquire_execution_lock() const override {
         return _task->try_acquire_execution_lock();
     }
 

@@ -135,7 +135,8 @@ public:
     void put_in_runnable_queue();
     void pop_out_runnable_queue();
 
-    [[nodiscard]] virtual std::unique_lock<std::mutex> try_acquire_execution_lock() const {
+    [[nodiscard]] virtual std::unique_lock<std::recursive_mutex> try_acquire_execution_lock()
+            const {
         return std::unique_lock(_execution_lock, std::try_to_lock);
     }
 
@@ -175,7 +176,8 @@ private:
     // Reads operator state. Only the worker holding the execution lock may call this.
     virtual bool _refresh_blockable_hint();
 
-    void _unblock_all_dependencies();
+    void _unblock_on_early_termination();
+    void _unblock_dependencies();
     bool _early_termination_requested() const {
         return _early_termination_source != EarlyTerminationSource::NONE;
     }
@@ -270,8 +272,9 @@ private:
 
     DependencySPtr _memory_sufficient_dependency;
     // After prepare(), this lock covers operator access and task state through finalize().
+    // A timeout in close_task() can synchronously re-enter debug_string() on the same worker.
     // Queue callbacks and dependency notifications never take it.
-    mutable std::mutex _execution_lock;
+    mutable std::recursive_mutex _execution_lock;
     // Submitters can race with execution. Use the last worker's answer only for routing.
     std::atomic<bool> _blockable_hint {false};
     std::atomic<size_t> _revocable_size {0};

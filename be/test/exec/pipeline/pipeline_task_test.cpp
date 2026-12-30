@@ -166,6 +166,31 @@ public:
                 .get();
     }
 
+    static bool completes_while_locked(std::unique_lock<std::recursive_mutex>& lock,
+                                       std::function<void()> operation) {
+        auto result = std::async(std::launch::async, std::move(operation));
+        const bool ready = result.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        // If the operation started waiting for this lock, let it finish before joining.
+        if (!ready) {
+            lock.unlock();
+        }
+        result.get();
+        return ready;
+    }
+
+    static auto scoped_load_stream_mgr() {
+        auto* env = ExecEnv::GetInstance();
+        const bool created = env->new_load_stream_mgr() == nullptr;
+        if (created) {
+            env->set_new_load_stream_mgr(NewLoadStreamMgr::create_unique());
+        }
+        return Defer {[env, created] {
+            if (created) {
+                env->clear_new_load_stream_mgr();
+            }
+        }};
+    }
+
     static void expect_empty_queues(const HybridTaskScheduler& scheduler) {
         for (const auto* pool : {&scheduler._simple_scheduler, &scheduler._blocking_scheduler}) {
             EXPECT_EQ(pool->_task_queue._prio_task_queues.front()._total_task_size.load(), 0);
@@ -889,14 +914,13 @@ TEST_F(PipelineTaskTest, BusyTaskSkipsSinkInspectionAndDetailedDiagnostics) {
     {
         auto execution_lock = task->try_acquire_execution_lock();
         ASSERT_TRUE(execution_lock);
-        std::thread observer([&] {
+        ASSERT_TRUE(completes_while_locked(execution_lock, [&] {
             task->stop_if_finished();
             EXPECT_NE(task->debug_string().find("execution busy"), std::string::npos);
             bool busy = false;
             EXPECT_EQ(_context->get_revocable_size(&busy), 0);
             EXPECT_TRUE(busy);
-        });
-        observer.join();
+        }));
         EXPECT_FALSE(task->_early_termination_requested());
         EXPECT_FALSE(read->ready());
     }
@@ -914,6 +938,9 @@ TEST_F(PipelineTaskTest, BusyTaskSkipsSinkInspectionAndDetailedDiagnostics) {
         auto execution_lock = task->try_acquire_execution_lock();
         ASSERT_TRUE(execution_lock);
         ASSERT_TRUE(task->close(Status::OK()).ok());
+        // Timeout cancellation can dump the fragment before the worker calls finalize().
+        EXPECT_NE(_context->debug_string().find("operators: "), std::string::npos);
+        EXPECT_FALSE(can_lock_from_another_thread(*task));
         ASSERT_TRUE(task->finalize().ok());
     }
     EXPECT_EQ(task->_sink, nullptr);
@@ -927,7 +954,63 @@ TEST_F(PipelineTaskTest, BusyTaskSkipsSinkInspectionAndDetailedDiagnostics) {
     EXPECT_TRUE(task->is_finalized());
 }
 
+TEST_F(PipelineTaskTest, EarlyTerminationWakesOnlyTheTargetMemoryWaiter) {
+    auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+    OperatorPtr source(new DummyOperator());
+    ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
+    DataSinkOperatorPtr sink(new DummySinkOperatorX(1, 2, 3));
+    ASSERT_TRUE(pipeline->set_sink(sink).ok());
+    RuntimeProfile profile("memory wait");
+    _runtime_state->resize_op_id_to_local_state(-1);
+    auto task =
+            std::make_shared<PipelineTask>(pipeline, 0, _runtime_state.get(), _context, &profile,
+                                           decltype(PipelineTask::_shared_state_map) {}, 0);
+    ASSERT_TRUE(task->prepare({}, 0, TDataSink {}).ok());
+    _query_ctx->get_execution_dependency()->set_ready();
+    _query_ctx->set_memory_sufficient(false);
+    const auto& memory = _query_ctx->get_memory_sufficient_dependency();
+    int sibling_wakes = 0;
+    ASSERT_TRUE(memory->is_blocked([&] { ++sibling_wakes; }));
+
+    {
+        auto lock = task->try_acquire_execution_lock();
+        ASSERT_TRUE(lock);
+        bool done = false;
+        ASSERT_TRUE(task->execute(&done).ok());
+        ASSERT_FALSE(done);
+        ASSERT_EQ(task->_blocked_dep, memory.get());
+        ASSERT_TRUE(completes_while_locked(lock, [&] { task->request_early_termination(1); }));
+        EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
+        EXPECT_FALSE(memory->ready());
+        EXPECT_EQ(sibling_wakes, 0);
+    }
+    ASSERT_EQ(_task_scheduler->submit_count(), 1);
+    ASSERT_EQ(_task_scheduler->_task_queue->take(0), task);
+    {
+        auto lock = task->try_acquire_execution_lock();
+        ASSERT_TRUE(lock);
+        bool done = false;
+        ASSERT_TRUE(task->execute(&done).ok());
+        ASSERT_TRUE(done);
+        EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._terminated);
+        ASSERT_TRUE(task->close(Status::OK()).ok());
+        ASSERT_TRUE(task->finalize().ok());
+    }
+
+    // A late request can enqueue the finalized task, but must leave other waiters paused.
+    task->request_early_termination(2);
+    ASSERT_EQ(_task_scheduler->_task_queue->take(0), task);
+    EXPECT_TRUE(task->is_finalized());
+    EXPECT_FALSE(memory->ready());
+    EXPECT_EQ(sibling_wakes, 0);
+    task.reset();
+    _query_ctx->set_memory_sufficient(true);
+    EXPECT_EQ(sibling_wakes, 1);
+    EXPECT_EQ(_task_scheduler->submit_count(), 2);
+}
+
 TEST_F(PipelineTaskTest, CancelBypassesRequiredFinishWhileBusy) {
+    auto stream_mgr = scoped_load_stream_mgr();
     auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
     OperatorPtr source(new DummyOperator());
     ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
@@ -943,6 +1026,9 @@ TEST_F(PipelineTaskTest, CancelBypassesRequiredFinishWhileBusy) {
     finish->require_finish_after_downstream_closes();
     finish->add();
     task->_finish_dependencies.push_back(finish);
+    _context->_tasks.emplace_back().emplace_back(task, std::move(_runtime_state));
+    _context->_total_tasks = 1;
+    _query_ctx->set_pipeline_context(_context->get_fragment_id(), _context);
     auto execution_lock = task->try_acquire_execution_lock();
     ASSERT_TRUE(execution_lock);
     ASSERT_TRUE(task->_is_blocked_by(finish.get()));
@@ -950,12 +1036,16 @@ TEST_F(PipelineTaskTest, CancelBypassesRequiredFinishWhileBusy) {
     EXPECT_FALSE(finish->ready());
     EXPECT_FALSE(task->_early_termination_requested());
 
-    _query_ctx->cancel(Status::Cancelled("cancel during RF sync"));
-    task->unblock_on_cancel();
+    _query_ctx->set_memory_sufficient(false);
+    ASSERT_TRUE(completes_while_locked(execution_lock, [&] {
+        _query_ctx->cancel(Status::Cancelled("cancel during RF sync"));
+    }));
+    EXPECT_TRUE(_query_ctx->get_memory_sufficient_dependency()->ready());
     EXPECT_TRUE(finish->ready());
     EXPECT_FALSE(task->_early_termination_requested());
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
     EXPECT_EQ(_task_scheduler->submit_count(), 1);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
     finish->sub();
 }
 
@@ -1008,7 +1098,7 @@ TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
     class BlockingTask final : public PipelineTask {
     public:
         using PipelineTask::PipelineTask;
-        std::unique_lock<std::mutex> try_acquire_execution_lock() const override {
+        std::unique_lock<std::recursive_mutex> try_acquire_execution_lock() const override {
             auto lock = PipelineTask::try_acquire_execution_lock();
             if (!lock && !observed_busy.exchange(true)) {
                 busy.set_value();
@@ -1172,16 +1262,7 @@ TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
     _context->_pip_id_to_pipeline[pip->id()] = pip.get();
     _context->_total_tasks = 2;
 
-    auto* exec_env = ExecEnv::GetInstance();
-    bool need_clear_new_load_stream_mgr = exec_env->new_load_stream_mgr() == nullptr;
-    if (need_clear_new_load_stream_mgr) {
-        exec_env->set_new_load_stream_mgr(NewLoadStreamMgr::create_unique());
-    }
-    Defer clear_new_load_stream_mgr {[&]() {
-        if (need_clear_new_load_stream_mgr) {
-            exec_env->clear_new_load_stream_mgr();
-        }
-    }};
+    auto stream_mgr = scoped_load_stream_mgr();
 
     HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
     _query_ctx->_task_scheduler = &scheduler;
@@ -2192,6 +2273,7 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
     }
     // Case 6: early termination during revocation, callback fires on wrapper destruction.
     {
+        _query_ctx->set_memory_sufficient(false);
         task->_request_sink_termination();
         task->_eos = false;
         task->_operators.front()->cast<DummyOperator>()._terminated = false;
@@ -2218,6 +2300,8 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
         EXPECT_TRUE(task->_operators.front()->cast<DummyOperator>()._terminated);
         EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._terminated);
         EXPECT_TRUE(callback_fired);
+        EXPECT_FALSE(_query_ctx->get_memory_sufficient_dependency()->ready());
+        EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
     }
     // Completion runs in a destructor. A failed callback must not escape or be retried.
     {
