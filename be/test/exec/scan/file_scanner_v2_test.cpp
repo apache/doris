@@ -39,8 +39,10 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_variant.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exec/scan/file_scan_io_context.h"
@@ -56,6 +58,7 @@
 #include "format_v2/expr/cast.h"
 #include "format_v2/file_scan_context.h"
 #include "storage/id_manager.h"
+#include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
@@ -492,21 +495,42 @@ TEST(FileScannerV2Test, FileScanLocalStateSelectsV2ForSupportedQueriesOnly) {
     EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
 }
 
-TEST(FileScannerV2Test, WalReplayUsesV2WithoutFrontendOptIn) {
+TEST(FileScannerV2Test, OnlyVariantWalReplayUsesV2WithoutFrontendOptIn) {
+    ObjectPool pool;
+    DescriptorTblBuilder builder(&pool);
+    builder.declare_tuple() << std::make_shared<DataTypeInt32>();
+    builder.declare_tuple() << std::make_shared<DataTypeInt32>()
+                            << make_nullable(std::make_shared<DataTypeVariant>());
+    const auto* descriptors = builder.build();
+    const auto* scalar_tuple = descriptors->get_tuple_descriptor(0);
+    const auto* variant_tuple = descriptors->get_tuple_descriptor(1);
+    ASSERT_NE(scalar_tuple, nullptr);
+    ASSERT_NE(variant_tuple, nullptr);
+
     TQueryOptions options;
     TFileScanRangeParams params;
     params.__set_format_type(TFileFormatType::FORMAT_WAL);
     params.__set_file_type(TFileType::FILE_STREAM);
 
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                     scalar_tuple));
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                    variant_tuple));
     options.__set_enable_file_scanner_v2(false);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, true, params));
-
-    params.__set_format_type(TFileFormatType::FORMAT_JSON);
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                     scalar_tuple));
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                    variant_tuple));
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, true, params,
+                                                                     variant_tuple));
     options.__set_enable_file_scanner_v2(true);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                    scalar_tuple));
+
+    options.__set_enable_file_scanner_v2(false);
+    params.__set_format_type(TFileFormatType::FORMAT_JSON);
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params,
+                                                                     variant_tuple));
 }
 
 TEST(FileScannerV2Test, IcebergOrcDefaultCannotHideDeferredParquetRanges) {
