@@ -20,7 +20,7 @@ import groovy.json.JsonSlurper
 import org.awaitility.Awaitility;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-suite('test_use_cloud_cluster_command') {
+suite('test_use_cloud_cluster_command', 'docker, p0') {
     if (!isCloudMode()) {
         return;
     }
