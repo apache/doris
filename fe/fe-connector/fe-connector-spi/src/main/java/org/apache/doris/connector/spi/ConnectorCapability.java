@@ -331,8 +331,12 @@ public enum ConnectorCapability {
      */
     SUPPORTS_WRITE_ONLY_DEFAULTS,
 
-    /** Table-scoped opt-in for setting or clearing a top-level column default with MODIFY COLUMN. */
-    SUPPORTS_MODIFY_COLUMN_DEFAULT,
+    /**
+     * Accept SQL literal values for CREATE and top-level MODIFY COLUMN defaults, including DEFAULT NULL.
+     * ON UPDATE is not an insert default. Opt in at catalog level for CREATE and at table or catalog level
+     * for ALTER. Reading write defaults alone does not imply DDL support.
+     */
+    SUPPORTS_COLUMN_DEFAULT_DDL,
     /** Catalog-wide opt-in to creating stored generated columns and enforcing them in the writer. */
     SUPPORTS_GENERATED_COLUMNS
 }

@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.Map;
+import java.util.Set;
 
 public class RewriteDefaultExpressionTest extends ExpressionRewriteTestHelper {
 
@@ -72,7 +73,7 @@ public class RewriteDefaultExpressionTest extends ExpressionRewriteTestHelper {
         SlotReference score = scoreSlot(true);
         pinWriterColumn("NULL");
         cascadesContext.getStatementContext().setConnectorWriteRules(TABLE_ID,
-                new ConnectorWriteRules(Map.of("SCORE", "x * 2"), Map.of()));
+                new ConnectorWriteRules(Map.of("SCORE", "x * 2"), Set.of()));
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> executor.rewrite(new Default(score), context));
         Assertions.assertTrue(error.getMessage().contains("DEFAULT cannot be used on generated column"));

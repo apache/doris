@@ -29,7 +29,6 @@ import org.apache.doris.connector.spi.ddl.ConnectorSortField;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ConnectorWriteRuleBinder;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -99,7 +98,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
             def.getGeneratedColumnDesc().ifPresent(desc -> {
                 // CompoundPredicate.toSql() uses AND[...] and OR[...], which are not executable SQL.
                 generated.put(def.getName(), ConnectorWriteRuleBinder.generationSql(
-                        desc.getOriginalSql(), desc.getExpression(), ordinary, def.getType()));
+                        desc.getOriginalSql(), desc.getExpression(), ordinary));
             });
         }
         return generated;
@@ -112,10 +111,6 @@ public final class CreateTableInfoToConnectorRequestConverter {
         }
         List<ConnectorColumn> out = new ArrayList<>(defs.size());
         for (ColumnDefinition d : defs) {
-            // ConnectorColumn carries INSERT defaults only. Never silently drop an ON UPDATE clause.
-            if (d.hasOnUpdateDefaultValue()) {
-                throw new AnalysisException("ON UPDATE is not supported for external column " + d.getName());
-            }
             DataType nereidsType = d.getType();
             ConnectorType type = ConnectorColumnConverter.toConnectorType(
                     nereidsType.toCatalogDataType());

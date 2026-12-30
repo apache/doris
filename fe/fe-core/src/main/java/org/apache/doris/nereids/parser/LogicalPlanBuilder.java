@@ -947,7 +947,6 @@ import org.apache.doris.nereids.trees.plans.commands.info.AlterUserInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.BuildIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
-import org.apache.doris.nereids.trees.plans.commands.info.ClusterByOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColocateGroupName;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CopyFromDesc;
@@ -6329,16 +6328,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 : Maps.newHashMap();
         return new ModifyColumnOp(columnDefinitionWithPath.columnDefinition, columnDefinitionWithPath.columnPath,
                 columnPosition, rollupName, properties);
-    }
-
-    @Override
-    public AlterTableOp visitClusterByClause(DorisParser.ClusterByClauseContext ctx) {
-        if (ctx.NONE() != null) {
-            return new ClusterByOp(List.of());
-        }
-        List<String> columns = visitIdentifierList(ctx.identifierList());
-        columns.forEach(column -> requireNonEmptyColumnIdentifier(ctx.identifierList(), column));
-        return new ClusterByOp(columns);
     }
 
     @Override

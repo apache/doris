@@ -135,7 +135,7 @@ final class DeltaLakeWriteSchema {
                 ambiguous.add(leaf.wirePath());
             }
         }
-        List<Column> requested = explicit == null ? List.of() : parseColumns(explicit, STATS_COLUMNS);
+        List<Column> requested = explicit == null ? List.of() : parseColumns(explicit);
         for (int i = 0; i < leaves.size() && (limit < 0 || i < limit); i++) {
             Leaf leaf = leaves.get(i);
             // A collection consumes one indexed leaf slot, but its repeated Parquet values cannot
@@ -221,7 +221,7 @@ final class DeltaLakeWriteSchema {
 
     // Kernel 4.4.1 recognizes this property but does not parse it. Match logical identifiers before
     // converting to physical keys; a quoted `a.b` is one name and `p`.`a``b` has two components.
-    static List<Column> parseColumns(String text, String property) {
+    private static List<Column> parseColumns(String text) {
         List<Column> result = new ArrayList<>();
         if (text.isBlank()) {
             return result;
@@ -231,7 +231,7 @@ final class DeltaLakeWriteSchema {
         int start = 0;
         while (start < text.length()) {
             if (!matcher.region(start, text.length()).lookingAt()) {
-                throw new DorisConnectorException("Invalid column identifier in " + property + ": " + text);
+                throw new DorisConnectorException("Invalid column identifier in " + STATS_COLUMNS + ": " + text);
             }
             String part = matcher.group(1);
             path.add(part.startsWith("`") ? part.substring(1, part.length() - 1).replace("``", "`") : part);
@@ -242,7 +242,7 @@ final class DeltaLakeWriteSchema {
             }
             start = matcher.end();
             if (!separator.isEmpty() && start == text.length()) {
-                throw new DorisConnectorException("Incomplete column identifier in " + property + ": " + text);
+                throw new DorisConnectorException("Incomplete column identifier in " + STATS_COLUMNS + ": " + text);
             }
         }
         return result;

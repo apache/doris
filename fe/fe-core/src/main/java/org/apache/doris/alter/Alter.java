@@ -49,7 +49,6 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVHookService;
@@ -71,7 +70,6 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionLikeOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterMultiPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ClusterByOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
@@ -454,11 +452,7 @@ public class Alter {
         }
     }
 
-    private static Column externalColumn(Column column, ColumnDefinition definition) throws DdlException {
-        if (definition.getGeneratedColumnDesc().isPresent()) {
-            // External ALTER has no expression payload or historical backfill contract.
-            throw new DdlException("ALTER TABLE cannot add or redefine an external generated column");
-        }
+    private static Column externalColumn(Column column, ColumnDefinition definition) {
         String explicitNull = definition.getExplicitNullDefaultSql();
         if (explicitNull == null) {
             return column;
@@ -525,11 +519,6 @@ public class Alter {
                 ModifyColumnCommentOp modifyColumnComment = (ModifyColumnCommentOp) alterOp;
                 table.getCatalog().modifyColumnComment(
                         table, modifyColumnComment.getColumnPath(), modifyColumnComment.getComment());
-            } else if (alterOp instanceof ClusterByOp op) {
-                if (!(table.getCatalog() instanceof PluginDrivenExternalCatalog catalog)) {
-                    throw new DdlException("CLUSTER BY requires an external connector that supports clustering");
-                }
-                catalog.setClusteringColumns(table, op.getColumns());
             } else if (alterOp instanceof ReorderColumnsOp) {
                 ReorderColumnsOp reorderColumns = (ReorderColumnsOp) alterOp;
                 table.getCatalog().reorderColumns(table, reorderColumns.getColumnsByPos());

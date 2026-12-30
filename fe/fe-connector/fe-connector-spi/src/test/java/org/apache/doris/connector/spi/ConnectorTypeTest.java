@@ -76,12 +76,6 @@ public class ConnectorTypeTest {
     }
 
     @Test
-    public void testStructAcceptsImmutableFieldNames() {
-        ConnectorType type = ConnectorType.structOf(List.of("a", "b"), List.of(INT, STR));
-        Assertions.assertEquals(List.of("a", "b"), type.getFieldNames());
-    }
-
-    @Test
     public void testStructWithNullFieldNameRejected() {
         // A null name is unresolvable in exactly the same way a missing one is.
         Assertions.assertThrows(IllegalArgumentException.class,

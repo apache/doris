@@ -53,52 +53,18 @@ suite("test_deltalake_schema_evolution", "p0,external,deltalake,external_docker"
         }
 
         sql "drop table if exists clustered_evolution"
-        sql """create table clustered_evolution (k int, region int) properties ('delta.columnMapping.mode'='name')"""
-        String clusterSource = "delta.`${root}/clustered_evolution`"
-        sql "insert into clustered_evolution values (1,10)"
-        sql "alter table clustered_evolution cluster by (region,k)"
-        def json = new JsonSlurper()
-        def original = actions("clustered_evolution", 0).find { it.metaData }.metaData
-        def physical = json.parseText(original.schemaString).fields.collectEntries {
-            [(it.name): it.metadata['delta.columnMapping.physicalName']]
-        }
-        def domain = actions("clustered_evolution", 2).find { it.domainMetadata?.domain == "delta.clustering" }
-        assertEquals([[physical.region], [physical.k]],
-                json.parseText(domain.domainMetadata.configuration).clusteringColumns)
-        def clustering = {
-            json.parseText(sql('select to_json(clusteringColumns) from `clustered_evolution$detail`')[0][0])
-        }
-        assertEquals(["region", "k"], clustering())
+        sql """create table clustered_evolution (k int, region int)
+               properties ('delta.clusteringColumns'='k', 'delta.dataSkippingNumIndexedCols'='1')"""
+        sql "insert into clustered_evolution values (1, 10)"
         test {
-            sql "alter table clustered_evolution cluster by (k,K)"
-            exception "repeated Delta Lake layout column"
-        }
-        reference("insert into ${clusterSource} values (2,20)")
-        sql "refresh table clustered_evolution"
-        sql "alter table clustered_evolution cluster by none"
-        assertEquals([], clustering())
-        assertSparkDorisResultEquals(reference("select * from ${clusterSource} order by k"),
-                sql("select * from clustered_evolution order by k"))
-
-        sql "drop table if exists missing_stats"
-        sql """create table missing_stats (k int, region int)
-               properties ('delta.dataSkippingNumIndexedCols'='1')"""
-        sql "insert into missing_stats values (1, 10)"
-        test {
-            sql "alter table missing_stats cluster by (region)"
+            sql "alter table clustered_evolution order by (region, k)"
             exception "statistics configuration excludes clustering column"
         }
-        sql """alter table missing_stats set ('delta.dataSkippingNumIndexedCols'='2')"""
-        def oldVersion = sql('select max(version) from `missing_stats$history`')
-        test {
-            sql "alter table missing_stats cluster by (region)"
-            exception "Missing Delta clustering statistics"
-        }
-        assertEquals(oldVersion, sql('select max(version) from `missing_stats$history`'))
-        sql "alter table missing_stats cluster by (k)"
-        sql "insert into missing_stats values (2, 20)"
-        long newVersion = sql('select max(version) from `missing_stats$history`')[0][0] as long
-        def stats = json.parseText(actions("missing_stats", newVersion).find { it.add }.add.stats)
+        assertEquals(1L, sql('select max(version) from `clustered_evolution$history`')[0][0] as long)
+        sql """alter table clustered_evolution set ('delta.dataSkippingNumIndexedCols'='2')"""
+        sql "alter table clustered_evolution order by (region, k)"
+        sql "insert into clustered_evolution values (20, 2)"
+        def stats = new JsonSlurper().parseText(actions("clustered_evolution", 4).find { it.add }.add.stats)
         assertEquals(2, stats.minValues.k)
         assertEquals(2, stats.maxValues.k)
         assertEquals(0, stats.nullCount.k)

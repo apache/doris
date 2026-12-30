@@ -1308,21 +1308,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         afterExternalDdl(externalTable, updateTime);
     }
 
-    /** Pass logical identifiers as separate values so punctuation cannot change the layout. */
-    public void setClusteringColumns(TableIf dorisTable, List<String> columns) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.setClusteringColumns(session, handle, List.copyOf(columns));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
     /**
      * {@code ColumnPath} column-DDL overrides. #65329 rewired {@code Alter.java} to dispatch every external
      * column op through the {@code ColumnPath} overloads; the base {@link ExternalCatalog} throws for them, so

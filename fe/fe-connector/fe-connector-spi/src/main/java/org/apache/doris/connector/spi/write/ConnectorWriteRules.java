@@ -32,19 +32,12 @@ import java.util.Set;
  */
 public final class ConnectorWriteRules {
     private final Map<String, String> generatedColumns;
-    private final Map<String, String> checks;
     private final Set<String> emptyAsNullColumns;
     private volatile boolean bound;
 
-    public ConnectorWriteRules(Map<String, String> generatedColumns, Map<String, String> checks) {
-        this(generatedColumns, checks, Set.of());
-    }
-
-    public ConnectorWriteRules(Map<String, String> generatedColumns, Map<String, String> checks,
-            Set<String> emptyAsNullColumns) {
+    public ConnectorWriteRules(Map<String, String> generatedColumns, Set<String> emptyAsNullColumns) {
         this.emptyAsNullColumns = Set.copyOf(emptyAsNullColumns);
         this.generatedColumns = Collections.unmodifiableMap(new LinkedHashMap<>(generatedColumns));
-        this.checks = Collections.unmodifiableMap(new LinkedHashMap<>(checks));
     }
 
     public Map<String, String> getGeneratedColumns() {
@@ -54,10 +47,6 @@ public final class ConnectorWriteRules {
     /** String or binary columns whose storage representation normalizes empty values to null. */
     public Set<String> getEmptyAsNullColumns() {
         return emptyAsNullColumns;
-    }
-
-    public Map<String, String> getChecks() {
-        return checks;
     }
 
     /** Called by the engine only after constructing all required projections and assertions. */

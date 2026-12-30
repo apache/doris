@@ -297,12 +297,6 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     }
 
     @Override
-    public void setClusteringColumns(ConnectorSession session, ConnectorTableHandle handle, List<String> columns) {
-        List<String> keys = List.copyOf(columns);
-        alter(dataTable(handle), target -> DeltaKernelCompat.updateProperties(target, Map.of(), keys));
-    }
-
-    @Override
     public void reorderColumns(ConnectorSession session, ConnectorTableHandle handle,
             List<String> newOrder) {
         alter(dataTable(handle), target -> DeltaLakeAlterTable.reorderColumns(target, newOrder));

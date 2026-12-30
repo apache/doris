@@ -797,6 +797,12 @@ public class CreateTableInfo {
                 }
             }
 
+            if (columns.stream().anyMatch(c -> c.hasDefaultValue() || c.hasOnUpdateDefaultValue())
+                    && Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName)
+                            instanceof PluginDrivenExternalCatalog plugin
+                    && plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_COLUMN_DEFAULT_DDL)) {
+                columns.forEach(ColumnDefinition::prepareConnectorDefault);
+            }
             for (ColumnDefinition columnDef : columns) {
                 columnDef.setIsKey(true);
             }

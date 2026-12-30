@@ -75,7 +75,7 @@ public class InsertUtilsTest {
     @Test
     void preservesGeneratedDefaultsAcrossValuesNormalization() {
         StatementContext statement = new StatementContext(0);
-        statement.setConnectorWriteRules(1L, new ConnectorWriteRules(Map.of("id", "x * 2"), Map.of()));
+        statement.setConnectorWriteRules(1L, new ConnectorWriteRules(Map.of("id", "x * 2"), Set.of()));
         List<NamedExpression> omitted = List.of(new DefaultValueSlot());
         List<NamedExpression> explicit = List.of(new UnboundAlias(new NullLiteral()));
         InsertUtils.recordGeneratedDefaults(statement, 1L, List.of("ID"), List.of(), List.of(omitted));
@@ -436,7 +436,7 @@ public class InsertUtilsTest {
             Assertions.assertThrows(AnalysisException.class,
                     () -> InsertUtils.checkNormalizedWriteGeneration(statement, table, Optional.of(context)));
             statement.setConnectorWriteRules(table.getId(),
-                    new ConnectorWriteRules(Map.of("derived", "x + 1"), Map.of()));
+                    new ConnectorWriteRules(Map.of("derived", "x + 1"), Set.of()));
             if ("v2".equals(version)) {
                 Assertions.assertThrows(AnalysisException.class,
                         () -> InsertUtils.checkNormalizedWriteGeneration(statement, table, Optional.of(context)));

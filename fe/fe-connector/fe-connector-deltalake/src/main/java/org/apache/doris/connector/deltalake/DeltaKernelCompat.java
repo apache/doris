@@ -319,27 +319,12 @@ final class DeltaKernelCompat {
     }
 
     static void updateProperties(AlterTarget target, Map<String, String> properties) {
-        updateProperties(target, properties, null);
+        alterTable(target, false, snapshot -> (TransactionImpl) snapshot
+                .buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                .withTablePropertiesAdded(properties).withMaxRetries(0).build(target.engine()));
     }
 
-    static void updateProperties(AlterTarget target, Map<String, String> properties, List<String> clustering) {
-        alterTable(target, clustering != null, snapshot -> {
-            var builder = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
-                    .withTablePropertiesAdded(properties).withMaxRetries(0);
-            if (clustering != null) {
-                Map<String, StructField> fields = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-                snapshot.getSchema().fields().forEach(field -> fields.put(field.getName(), field));
-                if (clustering.isEmpty() && !TableFeatures.isClusteringTableFeatureSupported(snapshot.getProtocol())) {
-                    throw new DorisConnectorException("Cannot clear clustering on an unclustered Delta Lake table");
-                }
-                builder.withClusteringColumns(clustering.isEmpty() ? List.of()
-                        : DeltaLakeDdl.layoutColumns(clustering, fields));
-            }
-            return (TransactionImpl) builder.build(target.engine());
-        });
-    }
-
-    private static List<Column> validateClusteringPolicy(TransactionImpl transaction, Metadata metadata) {
+    private static void validateClusteringPolicy(TransactionImpl transaction, Metadata metadata) {
         List<Column> keys = transaction.getEffectiveClusteringColumns().orElse(List.of());
         if (!keys.isEmpty()) {
             // Clustering and partitioning are mutually exclusive. Validate the post-DDL schema and
@@ -348,32 +333,11 @@ final class DeltaKernelCompat {
             new DeltaLakeWriteSchema(metadata.getSchema(), DeltaLakeSchemaBuilder.columnMappingMode(properties),
                     List.of(), false, properties).requireClusteringStats(keys);
         }
-        return keys;
     }
 
     private static List<Column> physicalClusteringKeys(Snapshot snapshot) {
         return snapshot.getClusteringColumnInfos().orElse(List.of()).stream()
                 .map(info -> info.getPhysicalColumn()).toList();
-    }
-
-    private static void checkNewClusteringKeys(Engine engine, Snapshot snapshot, List<Column> keys) {
-        if (keys.isEmpty()) {
-            return;
-        }
-        List<Column> previous = physicalClusteringKeys(snapshot);
-        List<Column> added = keys.stream().filter(key -> !previous.contains(key)).toList();
-        if (added.isEmpty()) {
-            return;
-        }
-        // Check the live AddFiles of this OCC attempt, including stats_parsed-only checkpoints.
-        try {
-            visitFiles(engine, snapshot, add -> true, add -> {
-                requireClusteringStats(add, added);
-                return true;
-            });
-        } catch (IOException e) {
-            throw new DorisConnectorException("Cannot read Delta clustering statistics", e);
-        }
     }
 
     private static JsonNode statistic(JsonNode stats, String kind, Column key) {
@@ -447,7 +411,7 @@ final class DeltaKernelCompat {
             TransactionImpl transaction = prepare.apply(wrapped);
             Metadata metadata = preparedMetadata(transaction, null);
             validateDdl(tablePath, transaction.getProtocol(), metadata, target.catalog());
-            checkNewClusteringKeys(engine, snapshot, validateClusteringPolicy(transaction, metadata));
+            validateClusteringPolicy(transaction, metadata);
             try {
                 TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
                 if (!target.managed() || publishAlter(target, result.getVersion())) {

@@ -225,8 +225,6 @@ class DeltaLakeDdlTest {
             metadata.createDatabase(null, "db", Map.of());
             for (var invalid : List.of(
                     table("../escape"), table("t").columns(List.of()),
-                    table("t").columns(List.of(new ConnectorColumn("m", ConnectorType.mapOf(
-                            ConnectorType.arrayOf(ConnectorType.of("VARIANT")), ID.getType()), "", true, null))),
                     table("t").columns(List.of(ID, new ConnectorColumn("id", ID.getType(), "", true, null))),
                     table("t").columns(List.of(new ConnectorColumn("n", ID.getType(), "", true, null, false, true))),
                     table("t").columns(List.of(

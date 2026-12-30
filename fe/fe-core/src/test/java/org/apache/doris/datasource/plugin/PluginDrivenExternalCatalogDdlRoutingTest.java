@@ -1427,20 +1427,6 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     }
 
     @Test
-    public void clusterByRoutesOnceAndRefreshesOnlyAfterSuccess() throws Exception {
-        ExternalTable table = mockAlterTable();
-        ConnectorTableHandle handle = stubAlterHandle();
-        catalog.setClusteringColumns(table, Arrays.asList("Mixed", "a,b"));
-        Mockito.verify(metadata).setClusteringColumns(session, handle, Arrays.asList("Mixed", "a,b"));
-        Mockito.doThrow(new DorisConnectorException("CLUSTER BY not supported")).when(metadata)
-                .setClusteringColumns(session, handle, Collections.emptyList());
-        Assertions.assertThrows(DdlException.class, () -> catalog.setClusteringColumns(table, Collections.emptyList()));
-        Mockito.verify(mockEditLog, Mockito.times(1)).logRefreshExternalTable(Mockito.any());
-        Mockito.verify(mockRefreshManager, Mockito.times(1))
-                .refreshTableInternal(Mockito.eq(table.getDb()), Mockito.eq(table), Mockito.anyLong());
-    }
-
-    @Test
     public void testReorderColumnsRoutes() throws Exception {
         ExternalTable table = mockAlterTable();
         ConnectorTableHandle handle = stubAlterHandle();

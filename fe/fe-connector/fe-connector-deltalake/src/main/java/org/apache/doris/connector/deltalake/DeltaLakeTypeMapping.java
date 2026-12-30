@@ -93,11 +93,8 @@ final class DeltaLakeTypeMapping {
             }
             case "VARIANT", "VARIANT_COMPUTE_V2" -> VariantType.VARIANT;
             case "ARRAY" -> new ArrayType(toDeltaType(type.getChildren().get(0)), type.isChildNullable(0));
-            case "MAP" -> {
-                DataType key = toDeltaType(type.getChildren().get(0));
-                validateMapKey(key);
-                yield new MapType(key, toDeltaType(type.getChildren().get(1)), type.isChildNullable(1));
-            }
+            case "MAP" -> new MapType(toDeltaType(type.getChildren().get(0)), toDeltaType(type.getChildren().get(1)),
+                    type.isChildNullable(1));
             case "STRUCT" -> {
                 List<StructField> fields = new ArrayList<>();
                 for (int i = 0; i < type.getChildren().size(); i++) {
@@ -110,16 +107,13 @@ final class DeltaLakeTypeMapping {
         };
     }
 
-    // Spark's checkForMapKeyType walks the whole key, including structs and arrays.
-    static void validateMapKey(DataType key) {
-        if (key instanceof MapType || key instanceof VariantType) {
-            throw new DorisConnectorException("Delta Lake MAP key cannot contain MAP or VARIANT: " + key);
+    /** Make the result width explicit in Delta metadata, independent of a writer's integer promotion rules. */
+    static String generationExpression(DataType type, String sql) {
+        if (type instanceof ByteType || type instanceof ShortType || type instanceof IntegerType
+                || type instanceof LongType) {
+            return "CAST((" + sql + ") AS " + PRIMITIVES.get(type) + ")";
         }
-        if (key instanceof StructType struct) {
-            struct.fields().forEach(field -> validateMapKey(field.getDataType()));
-        } else if (key instanceof ArrayType array) {
-            validateMapKey(array.getElementType());
-        }
+        return sql;
     }
 
     static StructField toDeltaField(String name, ConnectorType type, boolean nullable, String comment) {

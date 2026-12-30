@@ -71,7 +71,7 @@ final class DeltaLakeWriteRules {
                 emptyAsNull.add(field.getName());
             }
         }
-        return new ConnectorWriteRules(generated, Map.of(), emptyAsNull);
+        return new ConnectorWriteRules(generated, emptyAsNull);
     }
 
     static void requireBound(ConnectorSession session, DeltaLakeTableHandle table, Snapshot snapshot) {

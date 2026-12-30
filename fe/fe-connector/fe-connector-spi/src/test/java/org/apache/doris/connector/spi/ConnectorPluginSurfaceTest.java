@@ -88,8 +88,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Version 75 adds Delta schema evolution, generated columns and default changes.
-        Assertions.assertEquals("75.0", version.getProperty("api.version"));
+        // Version 75 also exposed clustering DDL and CHECK rules.
+        Assertions.assertEquals("76.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

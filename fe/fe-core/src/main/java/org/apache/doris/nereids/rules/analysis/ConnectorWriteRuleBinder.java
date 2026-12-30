@@ -148,21 +148,6 @@ public final class ConnectorWriteRuleBinder {
         if (!output.equals(input)) {
             result = new LogicalProject<>(output, result);
         }
-        if (!rules.getChecks().isEmpty()) {
-            Map<String, Slot> row = slots(result.getOutput(), positions);
-            Set<Expression> checks = new LinkedHashSet<>();
-            for (var entry : rules.getChecks().entrySet()) {
-                Expression parsed = parseStoredExpression(portableGenerationSql(entry.getValue(), false));
-                Expression predicate = analyze(resolve(parsed, row), result, context);
-                if (!predicate.getDataType().isBooleanType()) {
-                    throw new AnalysisException("Connector check requires a boolean expression: " + entry.getKey());
-                }
-                // A deletion has no post-image. AssertTrue raises on FALSE and NULL and returns TRUE otherwise.
-                Expression required = deleted == null ? predicate : new Or(deleted, predicate);
-                checks.add(new AssertTrue(required, new VarcharLiteral("Check constraint failed: " + entry.getKey())));
-            }
-            result = new LogicalFilter<>(checks, result);
-        }
         rules.markBound();
         return result;
     }
@@ -189,8 +174,7 @@ public final class ConnectorWriteRuleBinder {
     }
 
     /** Persist the validated expression in the SQL subset shared by the writers. */
-    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns,
-            DataType target) {
+    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns) {
         validate(expression);
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> portableGenerationSql(sql, true));
         if (!parseStoredExpression(stored).equals(expression)) {
@@ -201,10 +185,6 @@ public final class ConnectorWriteRuleBinder {
                 throw new AnalysisException("Cannot reference another generated column: " + ref.getName());
             }
         });
-        if (target.isIntegralType()) {
-            // Persist the declared result width instead of predicting another writer's type promotion.
-            return "CAST((" + stored + ") AS " + target.toSql() + ")";
-        }
         if (expression instanceof DecimalV3Literal decimal) {
             // Preserve precision and scale across different interpretations of exponent literals.
             DecimalV3Type type = (DecimalV3Type) decimal.getDataType();
@@ -214,8 +194,8 @@ public final class ConnectorWriteRuleBinder {
         return stored;
     }
 
-    // Rewrite only actual tokens, including literals inside predicates. Spark concatenates adjacent
-    // quoted strings and interprets || as concatenation. Never reinterpret those forms in a remote log.
+    // Preserve the parsed meaning in stored SQL. Never guess the dialect of ambiguous operators or
+    // adjacent quoted literals in a remote expression. Identifiers, comments and literal contents are opaque.
     private static String portableGenerationSql(String sql, boolean fromDdl) {
         if (!fromDdl && !sql.contains("||") && !sql.contains("&&") && !sql.contains("''") && !sql.contains("\"\"")) {
             return sql;

@@ -91,8 +91,8 @@ final class DeltaLakeDdl {
                         || field.getDataType().isNested() || field.getDataType() instanceof VariantType) {
                     throw new DorisConnectorException("Invalid generated Delta Lake column " + field.getName());
                 }
-                columnMetadata.put(field.getName(),
-                        FieldMetadata.builder().putString(DeltaLakeWriteRules.GENERATION, expression).build());
+                columnMetadata.put(field.getName(), FieldMetadata.builder().putString(DeltaLakeWriteRules.GENERATION,
+                        DeltaLakeTypeMapping.generationExpression(field.getDataType(), expression)).build());
             } else if (column.getDefaultValue() != null || column.getDefaultValueSql() != null) {
                 String sql = column.getDefaultValue() == null ? "NULL"
                         : DeltaLakeColumnDefaults.fromDdl(field, column.getDefaultValue());
@@ -119,7 +119,8 @@ final class DeltaLakeDdl {
             if (spec != null) {
                 throw new DorisConnectorException("Delta Lake clustering requires columns and excludes PARTITION BY");
             }
-            layout = DataLayoutSpec.clustered(layoutColumns(clusteringNames(clustering), byName));
+            List<String> names = Arrays.stream(clustering.split(",", -1)).map(String::trim).toList();
+            layout = DataLayoutSpec.clustered(layoutColumns(names, byName));
         } else if (spec != null) {
             if (spec.hasExplicitPartitionValues() || (spec.getStyle() != ConnectorPartitionSpec.Style.IDENTITY
                     && spec.getStyle() != ConnectorPartitionSpec.Style.LIST)) {
@@ -192,24 +193,7 @@ final class DeltaLakeDdl {
         return result;
     }
 
-    static String clusteringIdentifier(String name) {
-        return name.codePoints().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')
-                ? name : "`" + name.replace("`", "``") + "`";
-    }
-
-    static List<String> clusteringNames(String value) {
-        if (!value.contains("`")) {
-            return Arrays.stream(value.split(",", -1)).map(String::trim).toList();
-        }
-        return DeltaLakeWriteSchema.parseColumns(value, CLUSTERING_COLUMNS).stream().map(column -> {
-            if (column.getNames().length != 1) {
-                throw new DorisConnectorException("Delta clustering requires top-level columns");
-            }
-            return column.getNames()[0];
-        }).toList();
-    }
-
-    static List<Column> layoutColumns(List<String> names, Map<String, StructField> schema) {
+    private static List<Column> layoutColumns(List<String> names, Map<String, StructField> schema) {
         if (names.isEmpty()) {
             throw new DorisConnectorException("Delta Lake data layout requires at least one column");
         }

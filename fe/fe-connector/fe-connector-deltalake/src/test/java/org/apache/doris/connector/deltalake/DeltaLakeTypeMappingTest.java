@@ -94,20 +94,13 @@ class DeltaLakeTypeMappingTest {
     }
 
     @Test
-    void rejectsMapAndVariantAnywhereInTheKeyButAllowsThemInValues() {
-        ConnectorType number = ConnectorType.of("INT");
-        ConnectorType variant = ConnectorType.of("VARIANT_COMPUTE_V2");
-        ConnectorType map = ConnectorType.mapOf(number, variant);
-        for (ConnectorType key : List.of(map, variant, ConnectorType.arrayOf(variant),
-                ConnectorType.structOf(List.of("child"), List.of(ConnectorType.arrayOf(map))))) {
-            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.mapOf(key, number)));
-            Assertions.assertTrue(error.getMessage().contains("MAP key"), error.getMessage());
+    void persistsIntegralGenerationWithTheDeclaredDeltaType() {
+        for (String type : List.of("TINYINT", "SMALLINT", "INT", "BIGINT")) {
+            DataType target = DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(type));
+            Assertions.assertEquals("CAST((x + 1) AS " + type + ")",
+                    DeltaLakeTypeMapping.generationExpression(target, "x + 1"));
         }
-        Assertions.assertDoesNotThrow(() -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.mapOf(
-                ConnectorType.structOf(List.of("child"), List.of(ConnectorType.arrayOf(number))), map)));
-        Assertions.assertEquals(new DecimalType(27, 9),
-                DeltaLakeTypeMapping.toDeltaType(ConnectorType.of("DECIMALV2", 27, 9)));
+        Assertions.assertEquals("x IS NULL", DeltaLakeTypeMapping.generationExpression(BooleanType.BOOLEAN, "x IS NULL"));
     }
 
     @Test

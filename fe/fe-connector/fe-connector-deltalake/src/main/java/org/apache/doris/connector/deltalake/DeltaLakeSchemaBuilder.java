@@ -50,7 +50,6 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
@@ -103,8 +102,7 @@ final class DeltaLakeSchemaBuilder {
         }
         snapshot.getClusteringColumnInfos().filter(columnsInfo -> !columnsInfo.isEmpty()).ifPresent(columnsInfo ->
                 tableProperties.put(DeltaLakeDdl.CLUSTERING_COLUMNS, columnsInfo.stream()
-                        .map(info -> Arrays.stream(info.getLogicalColumn().getNames())
-                                .map(DeltaLakeDdl::clusteringIdentifier).collect(Collectors.joining(".")))
+                        .map(info -> String.join(".", info.getLogicalColumn().getNames()))
                         .collect(Collectors.joining(","))));
         DeltaLakePartitionValues.partitionKeysCsv(snapshot.getPartitionColumnNames())
                 .ifPresent(keys -> tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY, keys));

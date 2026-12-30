@@ -215,6 +215,16 @@ public class ColumnDefinition {
         this.decodedStringDefault = decodedStringDefault;
     }
 
+    /** Only connectors accepting literal defaults opt into this conversion before column validation. */
+    public void prepareConnectorDefault() {
+        if (hasOnUpdateDefaultValue()) {
+            throw new AnalysisException("ON UPDATE is not supported for external column " + name);
+        }
+        if (decodedStringDefault != null) {
+            defaultValue = Optional.of(new DefaultValue(decodedStringDefault));
+        }
+    }
+
     public boolean hasOnUpdateDefaultValue() {
         return onUpdateDefaultValue.isPresent();
     }
@@ -424,9 +434,6 @@ public class ColumnDefinition {
 
     private void validateInternal(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet,
             boolean isEnableMergeOnWrite, KeysType keysType, boolean nestedColumn, boolean isSystemGeneratedTable) {
-        if (!isOlap && decodedStringDefault != null) {
-            defaultValue = Optional.of(new DefaultValue(decodedStringDefault));
-        }
         try {
             // if enableAddHiddenColumn is true, can add hidden column.
             // So does not check if the column name starts with __DORIS_

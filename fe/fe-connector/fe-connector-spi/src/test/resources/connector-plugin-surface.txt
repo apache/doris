@@ -20,11 +20,11 @@ org.apache.doris.connector.spi.Connector#preCreateValidation(org.apache.doris.co
 org.apache.doris.connector.spi.Connector#schemaCacheTtlSecondOverride():java.util.OptionalLong
 org.apache.doris.connector.spi.Connector#testConnection(org.apache.doris.connector.spi.ConnectorSession):org.apache.doris.connector.spi.ConnectorTestResult
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_AUTO_ANALYZE
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_DEFAULT_DDL
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CONNECTOR_PARTITION_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_FIELD_ID_ACCESS_PATH
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_GENERATED_COLUMNS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_METADATA_PRELOAD
-org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MODIFY_COLUMN_DEFAULT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MVCC_SNAPSHOT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE
@@ -363,7 +363,6 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresPartitio
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportedOperations():java.util.Set
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportsWriteBranch():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#validateRowLevelDml(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest):void
-org.apache.doris.connector.spi.write.ConnectorWriteRules#getChecks():java.util.Map
 org.apache.doris.connector.spi.write.ConnectorWriteRules#getEmptyAsNullColumns():java.util.Set
 org.apache.doris.connector.spi.write.ConnectorWriteRules#getGeneratedColumns():java.util.Map
 org.apache.doris.connector.spi.write.ConnectorWriteRules#isBound():boolean

@@ -32,7 +32,6 @@ import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -303,7 +302,6 @@ final class DeltaLakeAlterTable {
                 if (key.isNullable()) {
                     throw new DorisConnectorException("Delta Lake MAP key cannot be nullable: " + path);
                 }
-                DeltaLakeTypeMapping.validateMapKey(key.getDataType());
                 return new MapType(key, map.getValueField());
             }
         }
@@ -328,20 +326,7 @@ final class DeltaLakeAlterTable {
         if (properties == null || properties.isEmpty()) {
             throw new DorisConnectorException("Delta Lake SET PROPERTIES requires at least one property");
         }
-        // Clustering is a domain action, not a table configuration key. Resolve names after each OCC reload.
-        Map<String, String> values = new LinkedHashMap<>(properties);
-        String clustering = null;
-        for (var entry : properties.entrySet()) {
-            if (DeltaLakeDdl.CLUSTERING_COLUMNS.equalsIgnoreCase(entry.getKey())) {
-                if (clustering != null || entry.getValue() == null) {
-                    throw new DorisConnectorException("Invalid or repeated " + DeltaLakeDdl.CLUSTERING_COLUMNS);
-                }
-                clustering = values.remove(entry.getKey());
-            }
-        }
-        List<String> keys = clustering == null ? null : clustering.isBlank() ? List.of()
-                : DeltaLakeDdl.clusteringNames(clustering);
-        DeltaKernelCompat.updateProperties(target, DeltaLakeDdl.validatedProperties(values), keys);
+        DeltaKernelCompat.updateProperties(target, DeltaLakeDdl.validatedProperties(properties));
     }
 
     private static int columnIndex(StructType schema, String name) {

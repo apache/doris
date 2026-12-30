@@ -86,7 +86,7 @@ public class CreateTableInfoToConnectorRequestConverterTest {
     }
 
     @Test
-    public void externalStringDefaultsAreDecodedOnceFromSql() {
+    public void onlyOptedInConnectorsReceiveDecodedStringDefaults() {
         try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
             scope.call();
             CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
@@ -94,6 +94,10 @@ public class CreateTableInfoToConnectorRequestConverterTest {
             var info = create.getCreateTableInfo();
             var column = info.getColumnDefinitions().get(0);
             column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
+            Assertions.assertEquals("O''Brien", CreateTableInfoToConnectorRequestConverter.convert(info, "db")
+                    .getColumns().get(0).getDefaultValue());
+            column.prepareConnectorDefault();
+            column.prepareConnectorDefault();
             column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
             var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
             Assertions.assertEquals("O'Brien", request.getColumns().get(0).getDefaultValue());
@@ -109,7 +113,7 @@ public class CreateTableInfoToConnectorRequestConverterTest {
         CreateTableInfo info = stubInfo("t", Arrays.asList(id, out), null, null, "",
                 Collections.emptyMap(), false);
         ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
-        Assertions.assertEquals(ImmutableMap.of("derived", "CAST((id) AS INT)"), request.getGeneratedColumns());
+        Assertions.assertEquals(ImmutableMap.of("derived", "id"), request.getGeneratedColumns());
         Assertions.assertNull(request.getColumns().get(1).getDefaultValueSql());
     }
 
@@ -129,13 +133,15 @@ public class CreateTableInfoToConnectorRequestConverterTest {
     }
 
     @Test
-    public void onUpdateCannotBeConvertedToJustAnInsertDefault() {
+    public void onlyOptedInConnectorsRejectOnUpdateForInsertDefaults() {
         try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
             scope.call();
             CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
                     "CREATE TABLE t (updated DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6))");
+            var info = create.getCreateTableInfo();
+            Assertions.assertDoesNotThrow(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "db"));
             AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    () -> CreateTableInfoToConnectorRequestConverter.convert(create.getCreateTableInfo(), "db"));
+                    info.getColumnDefinitions().get(0)::prepareConnectorDefault);
             Assertions.assertTrue(error.getMessage().contains("ON UPDATE"));
         }
     }
