@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -54,6 +56,26 @@ struct TermSet {
     std::vector<std::string> terms;
     bool require_all = false;
     uint32_t min_should_match = 0;
+    // Where the terms of each position end in `terms`, set only when a position holds several.
+    // Those are alternatives, so all-of and the threshold count positions instead of terms.
+    std::vector<size_t> position_ends {};
+
+    // What all-of and the threshold count: the terms of a position, or each term by itself.
+    std::vector<std::span<const std::string>> alternatives() const {
+        std::vector<std::span<const std::string>> groups;
+        if (position_ends.empty()) {
+            for (const auto& term : terms) {
+                groups.emplace_back(&term, 1);
+            }
+            return groups;
+        }
+        size_t begin = 0;
+        for (const size_t end : position_ends) {
+            groups.emplace_back(std::span(terms).subspan(begin, end - begin));
+            begin = end;
+        }
+        return groups;
+    }
 };
 
 // Groups alternatives by token position, with slop and ordering rules for phrase matches.

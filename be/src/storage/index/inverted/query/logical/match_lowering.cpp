@@ -29,6 +29,7 @@ namespace doris::index_query::logical {
 
 using segment_v2::InvertedIndexQueryType;
 using detail::flatten;
+using detail::lower_term_set;
 using detail::lower_phrase;
 using detail::lower_phrase_prefix;
 using detail::lower_phrase_edge;
@@ -112,12 +113,14 @@ Status lower_match(InvertedIndexQueryType query_type, std::string_view value,
         lower_phrase_edge(std::move(tokens), out);
     } else if (tokens.size() == 1 && tokens.front().is_single_term()) {
         out->value.emplace<Term>().term = std::move(std::get<std::string>(tokens.front().term));
-    } else {
+    } else if (query_type == InvertedIndexQueryType::EQUAL_QUERY) {
         // A row equal to the value holds every one of its tokens.
-        auto& terms = out->value.emplace<TermSet>();
-        terms.terms = flatten(std::move(tokens));
-        terms.require_all = query_type == InvertedIndexQueryType::MATCH_ALL_QUERY ||
-                            query_type == InvertedIndexQueryType::EQUAL_QUERY;
+        out->value =
+                TermSet {.field = {}, .terms = flatten(std::move(tokens)), .require_all = true};
+    } else {
+        out->value = lower_term_set(std::move(tokens),
+                                    query_type == InvertedIndexQueryType::MATCH_ALL_QUERY,
+                                    /*min_should_match=*/0);
     }
     return Status::OK();
 }

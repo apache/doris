@@ -20,6 +20,7 @@
 #include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <map>
 #include <sstream>
 #include <string>
@@ -366,6 +367,59 @@ TEST(SearchLoweringTest, AnyAndAllLowerToTermSets) {
     EXPECT_TRUE(one->as<TermSet>()->require_all);
     EXPECT_NE(lower(leaf("ANY", kKeyword, "a b"), catalog)->as<Term>(), nullptr);
     EXPECT_NE(lower(leaf("ALL", kText, ""), catalog)->as<Empty>(), nullptr);
+}
+
+// Terms at one position are alternatives, so all-of and the threshold count positions.
+TEST(SearchLoweringTest, AllOfCountsPositionsThatHoldSeveralTerms) {
+    FakeCatalog catalog;
+    const auto check = [](const Node& node, uint32_t min_should_match) {
+        const auto* set = node.as<TermSet>();
+        ASSERT_NE(set, nullptr);
+        EXPECT_EQ(set->terms, (std::vector<std::string> {"quick", "brown", "red", "fox"}));
+        EXPECT_EQ(set->position_ends, (std::vector<size_t> {1, 3, 4}));
+        EXPECT_EQ(set->min_should_match, min_should_match);
+        const auto groups = set->alternatives();
+        ASSERT_EQ(groups.size(), 3U);
+        EXPECT_EQ(std::vector<std::string>(groups[1].begin(), groups[1].end()),
+                  (std::vector<std::string> {"brown", "red"}));
+    };
+    const std::string value = "quick brown|red fox";
+    check(match(InvertedIndexQueryType::MATCH_ALL_QUERY, value, catalog), 0);
+    check(*lower(leaf("ALL", kText, value), catalog), 0);
+    check(*lower(leaf("TERM", kText, value), catalog, {.default_operator = "and"}), 0);
+    check(*lower(leaf("TERM", kText, value), catalog, {.minimum_should_match = 2}), 2);
+}
+
+TEST(SearchLoweringTest, OnePositionWithSeveralTermsIsAnyOfThem) {
+    FakeCatalog catalog;
+    const auto check = [](const Node& node) {
+        const auto* set = node.as<TermSet>();
+        ASSERT_NE(set, nullptr);
+        EXPECT_EQ(set->terms, (std::vector<std::string> {"brown", "red"}));
+        EXPECT_FALSE(set->require_all);
+        EXPECT_EQ(set->min_should_match, 0U);
+        EXPECT_TRUE(set->position_ends.empty());
+    };
+    check(match(InvertedIndexQueryType::MATCH_ALL_QUERY, "brown|red", catalog));
+    check(*lower(leaf("ALL", kText, "brown|red"), catalog));
+    check(*lower(leaf("TERM", kText, "brown|red"), catalog, {.default_operator = "and"}));
+    check(*lower(leaf("TERM", kText, "brown|red"), catalog, {.minimum_should_match = 2}));
+}
+
+// Any-of needs no positions, and a row equal to a value holds every token of it.
+TEST(SearchLoweringTest, AnyOfAndEqualIgnorePositions) {
+    FakeCatalog catalog;
+    const std::string value = "quick brown|red";
+    const std::vector<std::string> terms = {"quick", "brown", "red"};
+    for (const auto query_type :
+         {InvertedIndexQueryType::MATCH_ANY_QUERY, InvertedIndexQueryType::EQUAL_QUERY}) {
+        const Node node = match(query_type, value, catalog);
+        const auto* set = node.as<TermSet>();
+        ASSERT_NE(set, nullptr);
+        EXPECT_EQ(set->terms, terms);
+        EXPECT_EQ(set->require_all, query_type == InvertedIndexQueryType::EQUAL_QUERY);
+        EXPECT_TRUE(set->position_ends.empty());
+    }
 }
 
 TEST(SearchLoweringTest, PrefixOnAnalyzedIndexIsItsNormalizedStem) {

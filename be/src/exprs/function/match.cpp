@@ -72,32 +72,48 @@ private:
     std::unordered_set<std::string_view> _terms;
 };
 
+// Every position of the query has to match, by any of the terms it holds.
 class MatchAllTerms {
 public:
     explicit MatchAllTerms(const std::vector<segment_v2::TermInfo>& query_tokens) {
-        for (const auto& token : query_tokens) {
-            _term_ids.emplace(token.get_single_term(), _term_ids.size());
+        for (size_t i = 0; i < query_tokens.size(); ++i) {
+            if (i == 0 || query_tokens[i].position != query_tokens[i - 1].position) {
+                _position_last_seen.push_back(0);
+            }
+            _terms[query_tokens[i].get_single_term()].positions.push_back(
+                    _position_last_seen.size() - 1);
         }
-        _last_seen_row.resize(_term_ids.size());
     }
 
     void start_row(size_t row) {
         _row_marker = row + 1;
-        _remaining = _term_ids.size();
+        _remaining = _position_last_seen.size();
     }
 
     bool feed(std::string_view term) {
-        auto it = _term_ids.find(term);
-        if (it == _term_ids.end() || _last_seen_row[it->second] == _row_marker) {
+        auto it = _terms.find(term);
+        if (it == _terms.end() || it->second.last_seen == _row_marker) {
             return false;
         }
-        _last_seen_row[it->second] = _row_marker;
-        return --_remaining == 0;
+        it->second.last_seen = _row_marker;
+        for (const size_t position : it->second.positions) {
+            if (_position_last_seen[position] != _row_marker) {
+                _position_last_seen[position] = _row_marker;
+                --_remaining;
+            }
+        }
+        return _remaining == 0;
     }
 
 private:
-    std::unordered_map<std::string_view, size_t> _term_ids;
-    std::vector<size_t> _last_seen_row;
+    struct QueryTerm {
+        std::vector<size_t> positions;
+        size_t last_seen = 0;
+    };
+
+    std::unordered_map<std::string_view, QueryTerm> _terms;
+    // The row marker of the last row that matched each position.
+    std::vector<size_t> _position_last_seen;
     size_t _row_marker = 0;
     size_t _remaining = 0;
 };

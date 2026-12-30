@@ -331,19 +331,19 @@ Status compile_bool(const logical::Bool& boolean, const SearchLeafContext& ctx,
     return Status::OK();
 }
 
-// A threshold counts the set's terms above the field's compiler, so every format
-// answers it the same way: each term is its own leaf on the field.
+// A threshold counts the set's terms, or its positions when they hold several, above the field's
+// compiler, so every format answers it the same way: each one is its own leaf on the field.
 Status compile_term_threshold(const logical::TermSet& set, const SearchLeafContext& ctx,
                               SearchLeafCompiler& compiler, query_v2::QueryPtr* out) {
     auto builder = query_v2::create_occur_boolean_query_builder();
     builder->set_minimum_number_should_match(set.min_should_match);
     const query_v2::Occur occur = set.require_all ? query_v2::Occur::MUST : query_v2::Occur::SHOULD;
-    for (const auto& term : set.terms) {
-        const auto leaf = logical::make_node(logical::TermSet {
-                .field = set.field, .terms = {term}, .require_all = false, .min_should_match = 0});
-        query_v2::QueryPtr term_query;
-        RETURN_IF_ERROR(compiler.compile(*leaf, ctx, &term_query));
-        builder->add(term_query, occur, set.field.binding);
+    for (const auto terms : set.alternatives()) {
+        const auto leaf = logical::make_node(
+                logical::TermSet {.field = set.field, .terms = {terms.begin(), terms.end()}});
+        query_v2::QueryPtr any_term;
+        RETURN_IF_ERROR(compiler.compile(*leaf, ctx, &any_term));
+        builder->add(any_term, occur, set.field.binding);
     }
     *out = builder->build();
     return Status::OK();

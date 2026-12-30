@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@
 namespace doris::index_query::logical::detail {
 
 std::vector<std::string> flatten(std::vector<Token> tokens);
+TermSet lower_term_set(std::vector<Token> tokens, bool require_all, uint32_t min_should_match);
 void lower_phrase(Phrase phrase, std::vector<Token> tokens, Node* out);
 void lower_phrase_prefix(std::vector<Token> tokens, Node* out);
 void lower_phrase_edge(std::vector<Token> tokens, Node* out);

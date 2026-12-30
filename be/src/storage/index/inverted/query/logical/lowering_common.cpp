@@ -62,6 +62,29 @@ std::vector<std::string> flatten(std::vector<Token> tokens) {
     return terms;
 }
 
+// Tokens at one position are spellings of one word, such as the original and the pinyin of a
+// Chinese word, so any of them matches it. One position forms no boolean to count.
+TermSet lower_term_set(std::vector<Token> tokens, bool require_all, uint32_t min_should_match) {
+    const size_t token_count = tokens.size();
+    std::vector<Token> slots = group_by_position(std::move(tokens));
+    const bool stacked = slots.size() < token_count;
+    TermSet set;
+    if (slots.size() > 1) {
+        set.require_all = require_all;
+        set.min_should_match = min_should_match;
+    } else {
+        set.require_all = require_all && !stacked;
+    }
+    const bool counts_positions = stacked && (set.require_all || set.min_should_match > 0);
+    for (auto& slot : slots) {
+        append_terms(std::move(slot), &set.terms);
+        if (counts_positions) {
+            set.position_ends.push_back(set.terms.size());
+        }
+    }
+    return set;
+}
+
 // Sets `out` to `phrase` over `tokens`, or to any of their terms when they take one position.
 void lower_phrase(Phrase phrase, std::vector<Token> tokens, Node* out) {
     phrase.slots = group_by_position(std::move(tokens));

@@ -556,6 +556,49 @@ TEST(FunctionMatchTest, array_match_uses_tokens_from_all_elements) {
     check_match(match_any, "", {0, 0, 0, 1, 0});
 }
 
+// asciifolding with preserve_original puts "cafe" and "café" at one position; MATCH_ALL takes
+// either of them, and a term counts for every position that holds it.
+TEST(FunctionMatchTest, match_all_takes_any_term_of_each_position) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto context = FunctionContext::create_context(&runtime_state, {}, {});
+
+    segment_v2::inverted_index::Settings folding_settings;
+    folding_settings.set("preserve_original", "true");
+    segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
+    builder.with_tokenizer_config("standard", {});
+    builder.add_token_filter_config("asciifolding", folding_settings);
+    auto provider =
+            std::make_shared<segment_v2::inverted_index::CustomAnalyzerProvider>(builder.build());
+    auto ctx = std::make_unique<InvertedIndexAnalyzerCtx>();
+    ctx->analyzer_name = "folding_with_original";
+    ctx->analyzer_provider = provider;
+    ctx->analyzer = provider->get_analyzer();
+
+    auto string_col = ColumnString::create();
+    for (const std::string value : {"cafe noir", "café noir", "café", "noir", ""}) {
+        string_col->insert_data(value.data(), value.size());
+    }
+    FunctionMatchAll match_all;
+    ASSERT_EQ(match_all.analyse_query_str_token(ctx.get(), "café noir", "body").size(), 3);
+    const auto check_match = [&](const std::string& query, const std::vector<uint8_t>& expected) {
+        SCOPED_TRACE(query);
+        ColumnUInt8::Container result(expected.size(), 0);
+        ASSERT_TRUE(match_all
+                            .execute_match(context.get(), "body", query, expected.size(),
+                                           string_col.get(), ctx.get(), nullptr, result)
+                            .ok());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            EXPECT_EQ(result[row], expected[row]) << "row: " << row;
+        }
+    };
+    check_match("café noir", {1, 1, 0, 0, 0});
+    check_match("café", {1, 1, 1, 0, 0});
+    check_match("cafe café", {1, 1, 1, 0, 0});
+    check_match("noir noir", {1, 1, 0, 1, 0});
+}
+
 TEST(FunctionMatchTest, array_phrase_does_not_span_elements) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);

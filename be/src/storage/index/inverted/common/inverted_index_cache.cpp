@@ -72,6 +72,10 @@ void append_leaf(const index_query::logical::Node& leaf, std::string* output) {
         output->push_back(static_cast<char>(set->require_all));
         put_fixed32_le(output, set->min_should_match);
         append_terms(set->terms, output);
+        put_fixed32_le(output, static_cast<uint32_t>(set->position_ends.size()));
+        for (const size_t end : set->position_ends) {
+            put_fixed32_le(output, static_cast<uint32_t>(end));
+        }
     } else if (const auto* phrase = leaf.as<logical::Phrase>()) {
         put_fixed32_le(output, static_cast<uint32_t>(phrase->slop));
         output->push_back(static_cast<char>(phrase->ordered));

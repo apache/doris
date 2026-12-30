@@ -27,8 +27,8 @@
 namespace doris::index_query::logical {
 
 using segment_v2::InvertedIndexQueryType;
-using detail::flatten;
 using detail::lower_phrase;
+using detail::lower_term_set;
 
 namespace {
 
@@ -127,22 +127,19 @@ Status lower_analyzed_leaf(const std::string& clause_type, const LoweringOptions
         *out = std::make_shared<const Node>(std::move(node));
         return Status::OK();
     }
-    std::vector<std::string> terms = flatten(std::move(tokens));
     bool require_all = false;
     uint32_t min_should_match = 0;
     if (clause_type == "TERM") {
         require_all = options.default_operator == "and";
-        // The threshold applies to the boolean the terms form; one term forms none.
-        if (options.minimum_should_match > 0 && terms.size() > 1) {
+        if (options.minimum_should_match > 0) {
             min_should_match = static_cast<uint32_t>(options.minimum_should_match);
         }
     } else if (clause_type == "ALL") {
         require_all = true;
     }
-    *out = make_node(TermSet {.field = std::move(field),
-                              .terms = std::move(terms),
-                              .require_all = require_all,
-                              .min_should_match = min_should_match});
+    TermSet set = lower_term_set(std::move(tokens), require_all, min_should_match);
+    set.field = std::move(field);
+    *out = make_node(std::move(set));
     return Status::OK();
 }
 
