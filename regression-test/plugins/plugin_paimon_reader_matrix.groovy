@@ -15,13 +15,42 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import com.google.common.io.Closer
 import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.suite.Suite
+import org.apache.doris.regression.util.NodeType
 import org.junit.jupiter.api.Assertions
+
+// Keep the override local to one catalog and remove it before the suite restores SQL settings.
+Suite.metaClass.paimonRustReaderPoint = { String catalog ->
+    Suite suite = delegate as Suite
+    Assertions.assertEquals("true", suite.getFeConfig("enable_debug_points"),
+            "The Paimon Rust reader override requires enable_debug_points=true on the FEs")
+    String point = "PaimonScan.testRustReader.${catalog}"
+    def debug = suite.GetDebugPoint()
+    def closer = Closer.create()
+    try {
+        debug.operateDebugPointForAllFEs { host, port ->
+            if (port != -1) {
+                // A timed-out request may already have installed the point.
+                closer.register({ debug.disableDebugPoint(host, port, NodeType.FE, point, suite.context.config) }
+                        as Closeable)
+                debug.enableDebugPoint(host, port, NodeType.FE, point, [timeout: 600], suite.context.config)
+            }
+        }
+        return closer
+    } catch (Throwable error) {
+        try {
+            throw closer.rethrow(error)
+        } finally {
+            closer.close()
+        }
+    }
+}
 
 // Each case supplies an independent oracle. The first query for each fixture can also
 // request exact reader sets for default and Rust-enabled scans, including mixed splits.
-Suite.metaClass.checkPaimonReaders = { Closure cases ->
+Suite.metaClass.checkPaimonReaders = { String rustCatalog = null, Closure cases ->
     Suite suite = delegate as Suite
     def profiles = new ProfileAction(suite.context)
     def settings = ["enable_file_scanner_v2", "enable_profile", "force_jni_scanner",
@@ -36,17 +65,17 @@ Suite.metaClass.checkPaimonReaders = { Closure cases ->
         suite.sql "set enable_file_scanner_v2=true"
         suite.sql "set enable_profile=true"
         suite.sql "set enable_push_down_no_group_agg=false"
-        [[true, false], [false, false], [false, true], [true, true]].each { force, rust ->
+        def runCases = { boolean force, boolean rust, boolean override ->
             suite.sql "set force_jni_scanner=${force}"
             suite.sql "set enable_paimon_rust_reader=${rust}"
-            cases.call { String query, List expected, List normal = null, List enabled = null ->
-                String label = "force_jni_scanner=${force}, enable_paimon_rust_reader=${rust}, ${query}"
+            cases.call { String query, List expected, List normal = null, List enabled = null, List forcedRust = enabled ->
+                String label = "force_jni_scanner=${force}, enable_paimon_rust_reader=${rust}, override=${override}, ${query}"
                 def actual = suite.sql(query)
                 Assertions.assertEquals(rows(expected), rows(actual), label)
                 if (normal == null && enabled == null) {
                     return
                 }
-                List readers = force ? ["jni"] : (rust ? enabled : normal)
+                List readers = force ? ["jni"] : (override ? forcedRust : (rust ? enabled : normal))
                 Assertions.assertTrue(readers && markers.keySet().containsAll(readers), label)
                 String queryId = suite.sql("select last_query_id()")[0][0].toString()
                 def required = ["Profile Completion State: COMPLETE", "FileScannerV2"]
@@ -63,6 +92,14 @@ Suite.metaClass.checkPaimonReaders = { Closure cases ->
                 Assertions.assertTrue(total > 0 && raw <= total, label)
                 Assertions.assertEquals(readers.any { nativeMarkers.containsKey(it) }, raw > 0, label)
                 Assertions.assertEquals(readers.contains("jni") || readers.contains("rust"), raw < total, label)
+            }
+        }
+        [[true, false], [false, false], [false, true], [true, true]].each { force, rust ->
+            runCases(force, rust, false)
+        }
+        if (rustCatalog != null) {
+            try (def point = suite.paimonRustReaderPoint(rustCatalog)) {
+                runCases(false, true, true)
             }
         }
     } finally {

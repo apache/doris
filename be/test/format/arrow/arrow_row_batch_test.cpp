@@ -22,6 +22,8 @@
 #include <arrow/ipc/api.h>
 #include <gtest/gtest.h>
 
+#include "agent/be_exec_version_manager.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
@@ -71,6 +73,26 @@ void expect_legacy_batch(const Block& block, const std::shared_ptr<arrow::Record
     ASSERT_TRUE(reader->ReadNext(&batch).ok());
     EXPECT_TRUE(schema->Equals(*batch->schema(), true));
     EXPECT_TRUE(extended->Equals(*batch, false));
+}
+
+TEST(ArrowSchemaConvertorTest, NullableAggregateStateKeepsSerializedTypeAndFieldNullability) {
+    const auto string_type = std::make_shared<DataTypeString>();
+    const auto state = std::make_shared<DataTypeAggState>(
+            DataTypes {string_type}, false, "group_concat",
+            BeExecVersionManager::get_newest_version(), string_type);
+    const auto nullable_state = make_nullable(state);
+    Block block;
+    block.insert({state->create_column(), state, "state"});
+    block.insert({nullable_state->create_column(), nullable_state, "combined"});
+
+    std::shared_ptr<arrow::Schema> schema;
+    auto status = ArrowFlightSchemaConvertor("UTC").get_arrow_schema_from_block(block, &schema);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(2, schema->num_fields());
+    EXPECT_TRUE(schema->field(0)->type()->Equals(arrow::utf8()));
+    EXPECT_FALSE(schema->field(0)->nullable());
+    EXPECT_TRUE(schema->field(1)->type()->Equals(arrow::utf8()));
+    EXPECT_TRUE(schema->field(1)->nullable());
 }
 
 TEST(ArrowSchemaConvertorTest, ProtocolsKeepNestedTimestampAndMetadataPoliciesSeparate) {

@@ -42,7 +42,12 @@ final class LanceDatasetIndexDiscovery {
     static final Set<String> SYSTEM_INDEX_NAMES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("__lance_frag_reuse", "__lance_mem_wal")));
 
-    private LanceDatasetIndexDiscovery() {
+    final List<IndexDescription> descriptions;
+    final boolean hasFragmentReuse;
+
+    LanceDatasetIndexDiscovery(List<IndexDescription> descriptions, boolean hasFragmentReuse) {
+        this.descriptions = descriptions;
+        this.hasFragmentReuse = hasFragmentReuse;
     }
 
     /**
@@ -53,7 +58,7 @@ final class LanceDatasetIndexDiscovery {
      * segments the FE plans and therefore never use such an index; an ordinary scan may still use
      * a legacy scalar index through Lance's own index selection.
      */
-    static List<IndexDescription> describeUserIndexes(Dataset dataset) {
+    static LanceDatasetIndexDiscovery discover(Dataset dataset) {
         List<String> listedNames = dataset.listIndexes();
         if (listedNames == null) {
             throw new IllegalArgumentException(
@@ -137,7 +142,8 @@ final class LanceDatasetIndexDiscovery {
             }
             descriptions.add(description);
         }
-        return descriptions;
+        // System indexes are not described, but fragment reuse invalidates raw ZoneMap offsets.
+        return new LanceDatasetIndexDiscovery(descriptions, listedNames.contains("__lance_frag_reuse"));
     }
 
     /** Names with at least one physical entry and no segment carrying index details. */

@@ -19,7 +19,7 @@ import org.apache.doris.regression.action.ProfileAction
 
 // These are legal physical column names on an ordinary table. Vector score aliases must
 // only apply to a vector-search split, including when Spark preserves mixed-case names.
-suite("test_paimon_rust_reader_vector_column_names", "p0,external,paimon") {
+suite("test_paimon_rust_reader_vector_column_names", "p0,external,paimon,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
@@ -63,7 +63,7 @@ suite("test_paimon_rust_reader_vector_column_names", "p0,external,paimon") {
     def originalRust = sql("select @@enable_paimon_rust_reader")[0][0]
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalProfile = sql("select @@enable_profile")[0][0]
-    try {
+    try (def point = paimonRustReaderPoint("test_paimon_vector_names")) {
         sql "SWITCH test_paimon_vector_names"
         sql "USE test_paimon_vector_names_db"
         sql "set enable_file_scanner_v2=true"

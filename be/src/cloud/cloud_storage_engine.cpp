@@ -51,6 +51,7 @@
 #include "common/signal_handler.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
+#include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/file_cache_common.h"
@@ -203,8 +204,6 @@ struct RefreshFSVaultVisitor {
 };
 
 Status CloudStorageEngine::open() {
-    sync_storage_vault();
-
     // Intermediate rowsets of sorting schema change are written to file cache paths, remove the
     // ones left by previous BE processes, e.g. BE crashed during schema change.
     for (const auto& path : io::FileCacheFactory::instance()->get_base_paths()) {
@@ -462,7 +461,9 @@ void CloudStorageEngine::sync_storage_vault() {
     cloud::StorageVaultInfos vault_infos;
     bool enable_storage_vault = false;
 
-    auto st = _meta_mgr->get_storage_vault_info(&vault_infos, &enable_storage_vault);
+    auto st = SYNC_POINT_HOOK_RETURN_VALUE(
+            _meta_mgr->get_storage_vault_info(&vault_infos, &enable_storage_vault),
+            "CloudStorageEngine::sync_storage_vault.fetch", _meta_mgr.get());
     if (!st.ok()) {
         LOG(WARNING) << "failed to get storage vault info. err=" << st;
         return;

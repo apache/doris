@@ -447,6 +447,36 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(1, raw.loadCountForTest());
     }
 
+    @Test
+    public void refsHistoryLoadedByRefreshFloorReusesTheLiveSpecManifestList() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t1"), PARTITIONED_SCHEMA);
+        table.updateSpec().addField(Expressions.day("ts")).commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/day1.parquet", "ts_day=2024-01-02")).commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/day2.parquet", "ts_day=2024-01-03")).commit();
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        List<Snapshot> all = TableMetadataParser.fromJson(TableMetadataParser.toJson(published)).snapshots();
+        AtomicInteger opens = new AtomicInteger();
+        AtomicInteger historyLoads = new AtomicInteger();
+        TableMetadata refs = refsOnlyMetadata(published, () -> {
+            Assertions.assertEquals(1, opens.get(), "check the live specs before walking parent snapshots");
+            historyLoads.incrementAndGet();
+            return all;
+        });
+        FileIO io = withInputStreamHook(table.io(), refs.currentSnapshot().manifestListLocation(), stream -> {
+            opens.incrementAndGet();
+            return stream;
+        });
+        Table read = new BaseTable(new StaticTableOperations(refs, io), table.name());
+        ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(read,
+                refs.currentSnapshot().snapshotId());
+        Assertions.assertEquals(List.of(1L, 1L), rowCounts(view));
+        Assertions.assertEquals(1, historyLoads.get());
+        Assertions.assertEquals(1, opens.get(), "the selected snapshot must survive a REST history replacement");
+    }
+
     private static TableMetadata refsOnlyMetadata(
             TableMetadata published, SerializableSupplier<List<Snapshot>> history) {
         return TableMetadata.buildFrom(TableMetadata.buildFrom(published).suppressHistoricalSnapshots().build())
@@ -659,11 +689,15 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         TwoSnap f = twoSnapshotTable();
         f.table.updateSpec().removeField("ts_day").addNonDefaultSpec().commit();
         Assertions.assertEquals(2, f.table.specs().size());
-        Assertions.assertFalse(IcebergPartitionUtils.isValidRelatedTable(f.table));
+        Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table),
+                "an unused layout must not disqualify the current time spec");
 
         TableIdentifier id = TableIdentifier.of("db1", "t1");
         IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
         Assertions.assertEquals(2, IcebergPartitionUtils.listPartitionNames(f.table, id, raw).size());
+        Assertions.assertEquals(List.of(1L, 1L),
+                rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
+        Assertions.assertEquals(1, raw.loadCountForTest());
 
         f.table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
         Assertions.assertEquals(1, f.table.specs().size());
