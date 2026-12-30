@@ -525,6 +525,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StDisjoint;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistance;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistanceSphere;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StEquals;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeogFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometries;
@@ -535,9 +536,11 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryfro
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomfromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StIntersects;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StIsClosed;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StLatFromGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLength;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLinefromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLinestringfromtext;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StLongFromGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumGeometries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumPoints;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StOverlaps;
@@ -2553,6 +2556,18 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitStLinestringfromtext(StLinestringfromtext stLinestringfromtext, C context) {
         return visitScalarFunction(stLinestringfromtext, context);
+    }
+
+    default R visitStGeoHash(StGeoHash function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
+    default R visitStLatFromGeoHash(StLatFromGeoHash function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
+    default R visitStLongFromGeoHash(StLongFromGeoHash function, C context) {
+        return visitScalarFunction(function, context);
     }
 
     default R visitStPoint(StPoint stPoint, C context) {

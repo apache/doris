@@ -53,6 +53,7 @@
 #include "exprs/function/geo/geo_common.h"
 #include "exprs/function/geo/geo_types.h"
 #include "exprs/function/geo/geography_calculation.h"
+#include "exprs/function/geo/geohash.h"
 #include "exprs/function/geo/spatial_wkb_validation.h"
 #include "exprs/function/geo/wkb_parse.h"
 #include "exprs/function/simple_function_factory.h"
@@ -3203,6 +3204,95 @@ static void expect_typed_binary_arrow_result(PrimitiveType primitive) {
 TEST(VGeoFunctionsTest, TypedAsBinaryProducesBinaryArrowWkbAndNulls) {
     expect_typed_binary_arrow_result(TYPE_GEOMETRY);
     expect_typed_binary_arrow_result(TYPE_GEOGRAPHY);
+}
+
+TEST(VGeoFunctionsTest, GeoHashBottomLeft) {
+    auto corner = geohash::decode("ezs42");
+    ASSERT_TRUE(corner.has_value());
+    EXPECT_DOUBLE_EQ(-5.625, corner->longitude);
+    EXPECT_DOUBLE_EQ(42.5830078125, corner->latitude);
+
+    corner = geohash::decode("000000000000");
+    ASSERT_TRUE(corner.has_value());
+    EXPECT_DOUBLE_EQ(-180.0, corner->longitude);
+    EXPECT_DOUBLE_EQ(-90.0, corner->latitude);
+}
+
+TEST(VGeoFunctionsTest, GeoHashDecodeBytes) {
+    for (int byte = 0; byte < 256; ++byte) {
+        const char c = static_cast<char>(byte);
+        const char lower = c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c;
+        const auto corner = geohash::decode(std::string(1, c));
+        if (geohash::ALPHABET.find(lower) == std::string_view::npos) {
+            EXPECT_FALSE(corner.has_value());
+            continue;
+        }
+        ASSERT_TRUE(corner.has_value());
+        geohash::Buffer buffer;
+        ASSERT_TRUE(geohash::encode(corner->longitude, corner->latitude, 1, buffer));
+        EXPECT_EQ(lower, buffer[0]);
+    }
+}
+
+TEST(VGeoFunctionsTest, GeoHashBase32Pairs) {
+    geohash::Buffer buffer;
+    for (char first : geohash::ALPHABET) {
+        for (char second : geohash::ALPHABET) {
+            const std::string hash {first, second};
+            auto corner = geohash::decode(hash);
+            ASSERT_TRUE(corner.has_value());
+            ASSERT_TRUE(geohash::encode(corner->longitude, corner->latitude, 2, buffer));
+            EXPECT_EQ(hash, std::string(buffer.data(), 2));
+        }
+    }
+}
+
+TEST(VGeoFunctionsTest, GeoHashPrecisionAndBounds) {
+    geohash::Buffer buffer;
+    for (int length = 1; length <= geohash::MAX_PRECISION; ++length) {
+        ASSERT_TRUE(geohash::encode(-5.6, 42.6, length, buffer));
+        std::string hash(buffer.data(), length);
+        EXPECT_EQ(hash, std::string("ezs42e44yx96", length));
+        auto corner = geohash::decode(hash);
+        ASSERT_TRUE(corner.has_value());
+        ASSERT_TRUE(geohash::encode(corner->longitude, corner->latitude, length, buffer));
+        EXPECT_EQ(hash, std::string(buffer.data(), length));
+    }
+    ASSERT_TRUE(geohash::encode(-1e-14, 0, 1, buffer));
+    EXPECT_EQ('e', buffer[0]);
+    ASSERT_TRUE(geohash::encode(0, -1e-14, 1, buffer));
+    EXPECT_EQ('k', buffer[0]);
+    EXPECT_FALSE(geohash::encode(std::numeric_limits<double>::quiet_NaN(), 0, 1, buffer));
+    EXPECT_FALSE(geohash::encode(0, std::numeric_limits<double>::infinity(), 1, buffer));
+    EXPECT_FALSE(geohash::decode(""));
+    EXPECT_FALSE(geohash::decode("ezs42!"));
+    EXPECT_FALSE(geohash::decode("0000000000000"));
+}
+
+TEST(VGeoFunctionsTest, GeoHashFunctions) {
+    InputTypeSet types = {TYPE_DOUBLE, TYPE_DOUBLE, TYPE_INT};
+    DataSet rows = {{{-5.6, 42.6, 5}, std::string("ezs42")},
+                    {{0.0, 0.0, 1}, std::string("s")},
+                    {{-180.0, -90.0, 1}, std::string("0")},
+                    {{180.0, 90.0, 12}, std::string("zzzzzzzzzzzz")},
+                    {{181.0, 0.0, 5}, Null()},
+                    {{0.0, -91.0, 5}, Null()},
+                    {{0.0, 0.0, 0}, Null()},
+                    {{0.0, 0.0, 13}, Null()},
+                    {{Null(), 0.0, 5}, Null()},
+                    {{0.0, 0.0, Null()}, Null()}};
+    static_cast<void>(check_function<DataTypeString, true>("st_geohash", types, rows));
+
+    InputTypeSet fixed_precision = {TYPE_DOUBLE, TYPE_DOUBLE, Consted {TYPE_INT}};
+    DataSet coords = {{{-5.6, 42.6, 5}, std::string("ezs42")},
+                      {{0.0, 0.0, 5}, std::string("s0000")}};
+    static_cast<void>(check_function<DataTypeString, true>("st_geohash", fixed_precision, coords));
+
+    InputTypeSet strings = {TYPE_VARCHAR};
+    DataSet lat = {{{std::string("EZS42")}, 42.5830078125}, {{std::string("i")}, Null()}};
+    DataSet lon = {{{std::string("ezs42")}, -5.625}, {{Null()}, Null()}};
+    static_cast<void>(check_function<DataTypeFloat64, true>("st_latfromgeohash", strings, lat));
+    static_cast<void>(check_function<DataTypeFloat64, true>("st_longfromgeohash", strings, lon));
 }
 
 TEST(VGeoFunctionsTest, function_geo_st_point_test) {

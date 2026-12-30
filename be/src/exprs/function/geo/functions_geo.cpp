@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "common/cast_set.h"
@@ -54,6 +55,7 @@
 #include "exprs/function/geo/geo_common.h"
 #include "exprs/function/geo/geo_types.h"
 #include "exprs/function/geo/geography_calculation.h"
+#include "exprs/function/geo/geohash.h"
 #include "exprs/function/geo/wkb_parse.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function/string_hex_util.h"
@@ -184,6 +186,68 @@ struct StPoint {
             res->insert_data(buf.data(), buf.size());
         }
 
+        block.replace_by_position(result,
+                                  ColumnNullable::create(std::move(res), std::move(null_map)));
+        return Status::OK();
+    }
+};
+
+struct StGeoHash {
+    static constexpr auto NAME = "st_geohash";
+    static constexpr size_t NUM_ARGS = 3;
+    using Type = DataTypeString;
+
+    static Status execute(Block& block, const ColumnNumbers& arguments, size_t result) {
+        DCHECK_EQ(arguments.size(), NUM_ARGS);
+        auto lon = ColumnView<TYPE_DOUBLE>::create(block.get_by_position(arguments[0]).column);
+        auto lat = ColumnView<TYPE_DOUBLE>::create(block.get_by_position(arguments[1]).column);
+        auto precision = ColumnView<TYPE_INT>::create(block.get_by_position(arguments[2]).column);
+        const auto rows = lon.size();
+        auto res = ColumnString::create();
+        res->reserve(rows);
+        auto null_map = ColumnUInt8::create(rows, 0);
+        geohash::Buffer buffer;
+        for (size_t row = 0; row < rows; ++row) {
+            const int length = precision.value_at(row);
+            if (geohash::encode(lon.value_at(row), lat.value_at(row), length, buffer)) {
+                res->insert_data(buffer.data(), length);
+            } else {
+                null_map->get_data()[row] = 1;
+                res->insert_default();
+            }
+        }
+        block.replace_by_position(result,
+                                  ColumnNullable::create(std::move(res), std::move(null_map)));
+        return Status::OK();
+    }
+};
+
+enum class GeoHashResult { LATITUDE, LONGITUDE };
+
+template <GeoHashResult Result>
+struct StFromGeoHash {
+    static constexpr auto NAME =
+            Result == GeoHashResult::LATITUDE ? "st_latfromgeohash" : "st_longfromgeohash";
+    static constexpr size_t NUM_ARGS = 1;
+    using Type = DataTypeFloat64;
+
+    static Status execute(Block& block, const ColumnNumbers& arguments, size_t result) {
+        DCHECK_EQ(arguments.size(), NUM_ARGS);
+        const auto& input = block.get_by_position(arguments[0]).column;
+        auto res = ColumnFloat64::create();
+        res->reserve(input->size());
+        auto null_map = ColumnUInt8::create(input->size(), 0);
+        for (size_t row = 0; row < input->size(); ++row) {
+            const auto value = input->get_data_at(row);
+            const auto corner = geohash::decode({value.data, value.size});
+            if (!corner) {
+                null_map->get_data()[row] = 1;
+                res->insert_default();
+                continue;
+            }
+            res->insert_value(Result == GeoHashResult::LATITUDE ? corner->latitude
+                                                                : corner->longitude);
+        }
         block.replace_by_position(result,
                                   ColumnNullable::create(std::move(res), std::move(null_map)));
         return Status::OK();
@@ -1520,6 +1584,9 @@ void register_function_h3(SimpleFunctionFactory& factory);
 void register_function_geo(SimpleFunctionFactory& factory) {
     register_function_h3(factory);
     factory.register_function<GeoFunction<StPoint>>();
+    factory.register_function<GeoFunction<StGeoHash>>();
+    factory.register_function<GeoFunction<StFromGeoHash<GeoHashResult::LATITUDE>>>();
+    factory.register_function<GeoFunction<StFromGeoHash<GeoHashResult::LONGITUDE>>>();
     factory.register_function<SpatialWkbGeoFunction<StAsText<StAsWktName>>>();
     factory.register_function<SpatialWkbGeoFunction<StAsText<StAsTextName>>>();
     factory.register_function<SpatialWkbGeoFunction<StX>>();
