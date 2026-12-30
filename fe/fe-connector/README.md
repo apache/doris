@@ -101,8 +101,10 @@ sibling is the live example), but never a catalog of its own.
 Hudi and Paimon each run in their own plugin. An existing Hive catalog can read
 Paimon tables without an additional catalog. To create one, specify
 `ENGINE=paimon`. Omitting the engine still creates a Hive table. The Paimon
-sibling uses the Hive catalog's metastore and storage settings. Its metastore
-type is always HMS.
+sibling uses the Hive catalog's metastore and storage settings. With
+`hive.metastore.type=dlf` and the default `DLF_ONLY` proxy mode, it uses the
+Paimon DLF backend. Configure `warehouse` and OSS or OSS-HDFS access on the
+Hive catalog. Ordinary HMS and hybrid proxy modes keep using HMS.
 
 A gateway creates at most one sibling of each type per catalog, through
 `ConnectorContext.createSiblingConnector`. Keep the returned plugin in a

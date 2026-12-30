@@ -25,6 +25,7 @@ suite("test_paimon_dlf_catalog_new_param", "p2,external") {
     assertTrue(warehouse != null && !warehouse.trim().isEmpty(),
             "Configure dlfWarehouse before enabling Legacy DLF suites")
 
+    String gateway = "test_paimon_dlf_gateway"
     try {
         String catalog = "test_paimon_dlf_catalog_new_param"
         String uid = context.config.otherConfigs.get("dlf_uid")
@@ -34,13 +35,8 @@ suite("test_paimon_dlf_catalog_new_param", "p2,external") {
         String secret_key = context.config.otherConfigs.get("dlf_secret_key")
         String oss_endpoint = context.config.otherConfigs.get("s3Endpoint")
         String dlf_vpc_endpoint = context.config.otherConfigs.get("dlf_vpc_endpoint")
-        String dlf_public_endpoint = context.config.otherConfigs.get("dlf_public_endpoint")
 
-        sql """drop catalog if exists ${catalog};"""
-        sql """
-            create catalog if not exists ${catalog} properties (
-            "type" = "paimon",
-            "paimon.catalog.type" = "dlf",
+        String common = """
             "warehouse" = "${warehouse}",
             "dlf.proxy.mode" = "DLF_ONLY",
             "dlf.uid" = "${uid}",
@@ -52,29 +48,43 @@ suite("test_paimon_dlf_catalog_new_param", "p2,external") {
             "oss.endpoint"="${oss_endpoint}",
             "oss.access_key" = "${access_key}",
             "oss.secret_key" = "${secret_key}"
-            );
         """
+        sql "DROP CATALOG IF EXISTS ${catalog}"
+        sql "DROP CATALOG IF EXISTS ${gateway}"
+        sql """CREATE CATALOG ${catalog} PROPERTIES (
+                "type" = "paimon", "paimon.catalog.type" = "dlf", ${common})"""
+        sql """CREATE CATALOG ${gateway} PROPERTIES (
+                "type" = "hms", "hive.metastore.type" = "dlf", ${common})"""
         sql """ switch ${catalog} """
         sql """ show databases """
         sql """ use ${catalog}.regression_paimon """
         sql """ show tables"""
 
-        sql """set force_jni_scanner=false"""
+        String table = "${gateway}.regression_paimon.tb_simple"
+        def compare = { String query ->
+            assertEquals(sql(query), sql(query.replace("tb_simple", table)), query)
+        }
+        sql "SET force_jni_scanner=false"
         qt_c1 """ select * from tb_simple order by id """
-        sql """set force_jni_scanner=true"""
+        compare("SELECT * FROM tb_simple ORDER BY id")
+        sql "SET force_jni_scanner=true"
         qt_c2 """ select * from tb_simple order by id """
-        // 3.1 new features
-        // batch incremental
-        sql """SELECT * FROM tb_simple @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM tb_simple FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // system table
-        sql """SELECT * FROM tb_simple\$snapshots;"""
+        sql "REFRESH TABLE ${table}"
+        compare("SELECT * FROM tb_simple ORDER BY id")
+        compare("SELECT * FROM tb_simple FOR VERSION AS OF 1 ORDER BY id")
+        compare("SELECT snapshot_id FROM tb_simple\$snapshots ORDER BY snapshot_id")
+        compare("SELECT * FROM tb_simple @incr('startTimestamp'='876488912') ORDER BY id")
+        sql "SET force_jni_scanner=false"
 
+        // Both registrations use the same table name in different databases of one DLF catalog.
+        if ("true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))) {
+            assertEquals(sql("SELECT id, name FROM tb_simple ORDER BY id"),
+                    sql("""SELECT p.id, i.name FROM ${table} p
+                           JOIN ${gateway}.regression_iceberg.tb_simple i ON p.id = i.id ORDER BY p.id"""))
+        }
     } finally {
         sql """set force_jni_scanner=false"""
+        sql "DROP CATALOG IF EXISTS ${gateway}"
     }
 }
 

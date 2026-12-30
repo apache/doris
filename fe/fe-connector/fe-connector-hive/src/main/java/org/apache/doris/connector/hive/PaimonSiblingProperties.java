@@ -20,24 +20,30 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.commons.lang3.StringUtils;
+
 import java.util.HashMap;
 import java.util.Map;
 
-/** Keep the gateway's HMS, storage, authentication, type mapping and Paimon options together. */
+/** Keep the gateway's metastore, storage, authentication, type mapping and Paimon options together. */
 final class PaimonSiblingProperties {
     private PaimonSiblingProperties() {
     }
 
     static Map<String, String> synthesize(Map<String, String> properties) {
-        if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
-            throw new DorisConnectorException("Paimon tables in Hive catalogs require a Hive Metastore");
+        boolean dlfOnly = HmsClientConfig.isDlfOnlyMetastore(properties);
+        // Siblings skip standalone CREATE CATALOG validation. Without a warehouse the SDK can
+        // create the default Hive directory on the local filesystem instead of using OSS.
+        if (dlfOnly && StringUtils.isBlank(properties.get("warehouse"))) {
+            throw new DorisConnectorException("Paimon tables in a DLF_ONLY Hive catalog require a warehouse");
         }
         Map<String, String> result = new HashMap<>(properties);
         // The connector selects its backend by paimon.catalog.type. The SDK also accepts a raw
         // metastore override through the paimon.* passthrough. Neither may redirect this sibling.
         result.keySet().removeIf(key -> "paimon.catalog.type".equalsIgnoreCase(key)
                 || "paimon.metastore".equalsIgnoreCase(key));
-        result.put("paimon.catalog.type", "hms");
+        // DLF_ONLY has no Thrift endpoint. Hybrid modes keep using the gateway's HMS connection.
+        result.put("paimon.catalog.type", dlfOnly ? "dlf" : "hms");
         return result;
     }
 }
