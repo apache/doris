@@ -289,7 +289,7 @@ fi
 
 eval set -- "${OPTS}"
 
-PARALLEL="$(($(nproc) / 4 + 1))"
+PARALLEL=""
 BUILD_FE=0
 BUILD_BE=0
 BUILD_CLOUD=0
@@ -477,6 +477,14 @@ if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_
     clean_be
     clean_fe
     exit 0
+fi
+
+if [[ -z "${PARALLEL}" ]]; then
+    if [[ "${TARGET_SYSTEM}" == 'Darwin' ]]; then
+        PARALLEL="$(($(sysctl -n hw.logicalcpu) / 4 + 1))"
+    else
+        PARALLEL="$(($(nproc) / 4 + 1))"
+    fi
 fi
 
 # build thirdparty libraries if necessary. check last thirdparty lib installation
