@@ -16,7 +16,7 @@
 // under the License.
 
 import groovy.json.JsonOutput
-import groovy.json.JsonSlurper
+import org.apache.doris.regression.action.ProfileAction
 import groovy.json.StringEscapeUtils
 import org.apache.doris.regression.util.Http
 
@@ -71,7 +71,7 @@ suite('profile_safe') {
     """
     Thread.sleep(200)
     def wholeString = getProfileList(masterAddress)
-    def profileListData = new JsonSlurper().parseText(wholeString).data.rows
+    def profileListData = ProfileAction.parseProfileRows(wholeString)
     for (def profileList : profileListData) {
         def stmt = profileList["Sql Statement"].toString()
         if (stmt.contains("INSERT INTO profile_safe VALUES")) {
@@ -85,7 +85,7 @@ suite('profile_safe') {
     for (int i = 0; i < 10; i++) {
         Thread.sleep(500)
         wholeString = getProfileList(masterAddress)
-        profileListData = new JsonSlurper().parseText(wholeString).data.rows
+        profileListData = ProfileAction.parseProfileRows(wholeString)
         for (def profileList : profileListData) {
             def taskType = profileList["Task Type"].toString()
             def stmt = profileList["Sql Statement"].toString()
