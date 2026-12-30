@@ -33,15 +33,12 @@
 #include "format/transformer/vfile_format_transformer.h"
 #include "io/fs/file_writer.h"
 #include "runtime/descriptors.h"
-#include "runtime/result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
-class ResultBlockBufferBase;
 class RuntimeState;
 
-class GetResultBatchCtx;
-using MySQLResultBlockBuffer = ResultBlockBuffer<GetResultBatchCtx>;
 class VExprContext;
 struct ResultFileOptions;
 } // namespace doris

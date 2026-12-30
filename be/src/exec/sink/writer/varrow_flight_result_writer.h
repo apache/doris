@@ -20,67 +20,13 @@
 #include "common/status.h"
 #include "exec/sink/writer/result_writer.h"
 #include "exprs/vexpr_fwd.h"
-#include "runtime/result_block_buffer.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
 class RuntimeState;
-class PFetchArrowDataResult;
-class QueryContext;
 
 class Block;
-
-class GetArrowResultBatchCtx {
-public:
-    using ResultType = Block;
-    ENABLE_FACTORY_CREATOR(GetArrowResultBatchCtx)
-    GetArrowResultBatchCtx(PFetchArrowDataResult* result, google::protobuf::Closure* done)
-            : _result(result), _done(done) {}
-#ifdef BE_TEST
-    GetArrowResultBatchCtx() = default;
-#endif
-    MOCK_FUNCTION ~GetArrowResultBatchCtx() = default;
-
-    MOCK_FUNCTION void on_failure(const Status& status);
-    MOCK_FUNCTION void on_close(int64_t packet_seq, int64_t /* returned_rows */);
-    MOCK_FUNCTION Status on_data(const std::shared_ptr<Block>& block, const int64_t packet_seq,
-                                 ResultBlockBufferBase* buffer);
-
-private:
-#ifndef BE_TEST
-    const int32_t _max_msg_size = std::numeric_limits<int32_t>::max();
-#else
-    int32_t _max_msg_size = std::numeric_limits<int32_t>::max();
-#endif
-    PFetchArrowDataResult* _result = nullptr;
-    google::protobuf::Closure* _done = nullptr;
-};
-
-class ArrowFlightResultBlockBuffer final : public ResultBlockBuffer<GetArrowResultBatchCtx> {
-public:
-    using ResultType = Block;
-    ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
-                                 std::shared_ptr<arrow::Schema> schema, int buffer_size);
-    ~ArrowFlightResultBlockBuffer() override = default;
-    // A timed wait may return OK with no block and eos=false; the caller must retry.
-    Status get_arrow_batch(std::shared_ptr<Block>* result, bool* eos);
-    void cancel_query(const Status& reason);
-    const TUniqueId& query_id() const { return _query_id; }
-    void get_timezone(cctz::time_zone& timezone_obj) { timezone_obj = _timezone_obj; }
-    Status get_schema(std::shared_ptr<arrow::Schema>* arrow_schema);
-
-private:
-    friend class GetArrowResultBatchCtx;
-    const std::shared_ptr<arrow::Schema> _arrow_schema;
-    // only used for ArrowFlightBatchRemoteReader
-    RuntimeProfile _profile;
-    RuntimeProfile::Counter* _serialize_batch_ns_timer = nullptr;
-    RuntimeProfile::Counter* _uncompressed_bytes_counter = nullptr;
-    RuntimeProfile::Counter* _compressed_bytes_counter = nullptr;
-    cctz::time_zone _timezone_obj;
-    const TUniqueId _query_id;
-    std::weak_ptr<QueryContext> _query_ctx;
-};
 
 class VArrowFlightResultWriter final : public ResultWriter {
 public:

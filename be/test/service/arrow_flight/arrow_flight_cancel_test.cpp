@@ -33,6 +33,7 @@
 
 #include "exec/pipeline/dependency.h"
 #include "load/channel/load_stream_mgr.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/cluster_info.h"
 #include "runtime/frontend_info.h"
 #include "runtime/result_buffer_mgr.h"
@@ -59,10 +60,7 @@ protected:
         _state._batch_size = 1;
         _id.hi = 1;
         _id.lo = 2;
-        auto schema = arrow::schema({arrow::field("value", arrow::int64())});
-        std::shared_ptr<ResultBlockBufferBase> buffer;
-        ASSERT_TRUE(_mgr.create_sender(_id, 16, &buffer, &_state, true, schema).ok());
-        _buffer = std::dynamic_pointer_cast<ArrowFlightResultBlockBuffer>(buffer);
+        _buffer = register_buffer(_id);
         _dep = Dependency::create_shared(0, 0, "Result", true);
         _buffer->set_dependency(_state.fragment_instance_id(), _dep);
         TNetworkAddress address;
@@ -75,6 +73,13 @@ protected:
         // The constructor registers a process-wide result_buffer_block_count hook that captures
         // `this`; deregister it before the fixture destroys the manager.
         _mgr.stop();
+    }
+    std::shared_ptr<ArrowFlightResultBlockBuffer> register_buffer(const TUniqueId& id) {
+        auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(
+                id, &_state, arrow::schema({arrow::field("value", arrow::int64())}), 16);
+        const auto status = _mgr.register_buffer(buffer, _state.execution_timeout());
+        EXPECT_TRUE(status.ok()) << status;
+        return buffer;
     }
     void fill_buffer() {
         auto block = std::make_shared<Block>(ColumnHelper::create_block<DataTypeInt64>({1, 2}));
@@ -123,13 +128,9 @@ TEST_F(ArrowFlightCancelTest, DestructionReleasesAbandonedBuffer) {
 TEST_F(ArrowFlightCancelTest, CloseReleasesSiblingBuffersAfterContextExpires) {
     TUniqueId sibling_id = _id;
     ++sibling_id.lo;
-    std::shared_ptr<ResultBlockBufferBase> sibling;
-    ASSERT_TRUE(_mgr.create_sender(sibling_id, 16, &sibling, &_state, true,
-                                   arrow::schema({arrow::field("value", arrow::int64())}))
-                        .ok());
-    auto arrow_sibling = std::dynamic_pointer_cast<ArrowFlightResultBlockBuffer>(sibling);
+    auto sibling = register_buffer(sibling_id);
     auto block = std::make_shared<Block>(ColumnHelper::create_block<DataTypeInt64>({1, 2}));
-    ASSERT_TRUE(arrow_sibling->add_batch(&_state, block).ok());
+    ASSERT_TRUE(sibling->add_batch(&_state, block).ok());
     auto reader = ArrowFlightBatchLocalReader::Create(_statement);
     ASSERT_TRUE(reader.ok()) << reader.status();
     _state._query_ctx_uptr.reset();
@@ -138,21 +139,18 @@ TEST_F(ArrowFlightCancelTest, CloseReleasesSiblingBuffersAfterContextExpires) {
     EXPECT_FALSE(registered());
     std::shared_ptr<ArrowFlightResultBlockBuffer> found;
     EXPECT_FALSE(_mgr.find_buffer(sibling_id, found).ok());
-    EXPECT_TRUE(arrow_sibling->_result_batch_queue.empty());
+    EXPECT_TRUE(sibling->_result_batch_queue.empty());
 }
 
 TEST_F(ArrowFlightCancelTest, CancelledStatusCoversQueryAndInstanceIds) {
     fill_buffer();
-    std::shared_ptr<ResultBlockBufferBase> parallel_buffer;
-    ASSERT_TRUE(_mgr.create_sender(_state.query_id(), 16, &parallel_buffer, &_state, true,
-                                   arrow::schema({arrow::field("value", arrow::int64())}))
-                        .ok());
+    register_buffer(_state.query_id());
     const auto failure = Status::InvalidArgument("failed before fetching schema");
-    _mgr.cancel_arrow_flight_buffers(_state.query_id(), failure);
+    _mgr.cancel_query_buffers(_state.query_id(), failure);
     EXPECT_TRUE(_buffer->_result_batch_queue.empty());
     EXPECT_TRUE(_dep->ready());
     EXPECT_TRUE(_mgr._buffer_map.empty());
-    EXPECT_TRUE(_mgr._arrow_flight_query_buffers.empty());
+    EXPECT_TRUE(_mgr._query_buffers.empty());
     for (const auto& id : {_id, _state.query_id()}) {
         std::shared_ptr<ArrowFlightResultBlockBuffer> found;
         const auto status = _mgr.find_buffer(id, found);
@@ -164,8 +162,8 @@ TEST_F(ArrowFlightCancelTest, CancelledStatusCoversQueryAndInstanceIds) {
 
 TEST_F(ArrowFlightCancelTest, RepeatedCancellationPreservesFirstErrorUntilCleanup) {
     const auto failure = Status::InvalidArgument("original execution failure");
-    _mgr.cancel_arrow_flight_buffers(_state.query_id(), failure);
-    _mgr.cancel_arrow_flight_buffers(_state.query_id(), Status::Cancelled("later cancellation"));
+    _mgr.cancel_query_buffers(_state.query_id(), failure);
+    _mgr.cancel_query_buffers(_state.query_id(), Status::Cancelled("later cancellation"));
     std::shared_ptr<ArrowFlightResultBlockBuffer> found;
     const auto status = _mgr.find_buffer(_id, found);
     EXPECT_EQ(status.code(), failure.code());
@@ -178,7 +176,7 @@ TEST_F(ArrowFlightCancelTest, RepeatedCancellationPreservesFirstErrorUntilCleanu
 TEST_F(ArrowFlightCancelTest, CancelledStatusExpiresWithoutSinkClose) {
     test::set_config(config::result_buffer_cancelled_interval_time, 0);
     const auto failure = Status::InvalidArgument("unclaimed query failure");
-    _mgr.cancel_arrow_flight_buffers(_state.query_id(), failure);
+    _mgr.cancel_query_buffers(_state.query_id(), failure);
     ASSERT_TRUE(_mgr.init().ok());
     std::shared_ptr<ArrowFlightResultBlockBuffer> found;
     for (int attempt = 0; attempt < 200; ++attempt) {
@@ -587,7 +585,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CloseReachesResultBackend) {
     EXPECT_TRUE((*result)->Close().ok());
     EXPECT_FALSE(registered());
     EXPECT_TRUE(_dep->ready());
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
     EXPECT_TRUE((*result)->Close().ok());
 }
 
@@ -600,7 +598,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CancelBypassesRejectedArrowWork) {
     ASSERT_TRUE((*reader)->Close().ok());
     EXPECT_FALSE(registered());
     EXPECT_TRUE(_dep->ready());
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
     EXPECT_EQ(_coordinator->calls, 1);
 }
 
@@ -612,7 +610,7 @@ TEST_F(ArrowFlightRemoteCancelTest, RetryCoordinatorApplicationError) {
     ASSERT_TRUE((*reader)->Close().ok());
     EXPECT_EQ(_coordinator->calls, 2);
     EXPECT_FALSE(registered());
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, CloseIgnoresLongTimeoutSharedTransport) {
@@ -631,7 +629,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CloseIgnoresLongTimeoutSharedTransport) {
     // The first call times out after 2 s, and the retry cancels the query.
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(4));
     EXPECT_EQ(_coordinator->calls, 2);
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, CloseMovesPastUnreachableFrontend) {
@@ -649,7 +647,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CloseMovesPastUnreachableFrontend) {
     ASSERT_TRUE((*reader)->Close().ok());
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
     EXPECT_EQ(_coordinator->calls, 1);
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, CloseAsksReachableFrontendsFirst) {
@@ -681,7 +679,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CloseAsksReachableFrontendsFirst) {
     ASSERT_TRUE((*reader)->Close().ok());
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
     EXPECT_EQ(_coordinator->calls, 1);
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, OlderResultBackendReceivesQueryCancellation) {
@@ -746,7 +744,7 @@ TEST_F(ArrowFlightRemoteCancelTest, CancellationInterruptsPendingBrpcFetch) {
     EXPECT_EQ(ready, std::future_status::ready);
     EXPECT_FALSE(fetch.get().ok());
     EXPECT_FALSE(registered());
-    EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_FALSE(_cancel_status.ok());
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, FetchAfterCancellationStillCompletesRpc) {
@@ -834,7 +832,7 @@ TEST_F(ArrowFlightRemoteCancelTest, NormalEofDoesNotCancelQuery) {
     EXPECT_TRUE((*result)->ReadNext(&batch).ok());
     EXPECT_EQ(batch, nullptr);
     EXPECT_TRUE((*result)->Close().ok());
-    EXPECT_FALSE(_state.get_query_ctx()->is_cancelled());
+    EXPECT_TRUE(_cancel_status.ok());
 }
 
 } // namespace doris::flight

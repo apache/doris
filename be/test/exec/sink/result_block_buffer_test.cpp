@@ -28,7 +28,7 @@
 #include <gtest/gtest.h>
 
 #include "exec/pipeline/dependency.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {

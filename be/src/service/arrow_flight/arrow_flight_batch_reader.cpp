@@ -30,6 +30,7 @@
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "format/arrow/arrow_utils.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/exec_env.h"
 #include "runtime/frontend_info.h"
 #include "runtime/memory/mem_tracker_limiter.h"
@@ -104,7 +105,11 @@ void ArrowFlightBatchReaderBase::close(const Status& reason) {
     auto* env = ExecEnv::GetInstance();
     if (_statement->result_addr.hostname == BackendOptions::get_localhost() &&
         _statement->result_addr.port == config::brpc_port) {
-        env->result_mgr()->cancel_arrow_flight_query(_statement->query_id, reason);
+        std::shared_ptr<ArrowFlightResultBlockBuffer> buffer;
+        if (env->result_mgr()->find_buffer(_statement->query_id, buffer).ok()) {
+            env->result_mgr()->cancel_query_buffers(buffer->query_id(), reason);
+            buffer->cancel_query(reason);
+        }
     }
     // A result endpoint can outlive its local fragment. Find the owning FE by buffer ID,
     // then use its query-wide cancellation route, including for older result BEs.

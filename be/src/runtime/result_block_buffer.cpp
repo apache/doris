@@ -30,12 +30,11 @@
 #include <utility>
 #include <vector>
 
-#include "arrow/type_fwd.h"
 #include "common/config.h"
 #include "core/block/block.h"
 #include "exec/pipeline/dependency.h"
-#include "exec/sink/writer/varrow_flight_result_writer.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "util/thrift_util.h"
@@ -46,6 +45,7 @@ template <typename ResultCtxType>
 ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* state,
                                                     int buffer_size)
         : _fragment_id(std::move(id)),
+          _query_id(state->query_id()),
           _is_close(false),
           _batch_size(state->batch_size()),
           _timezone(state->timezone()),
@@ -84,7 +84,7 @@ Status ResultBlockBuffer<ResultCtxType>::close(const TUniqueId& id, Status exec_
     // All instances have closed: the buffer is now fully closed.
     is_fully_closed = true;
     _is_close = true;
-    _arrow_data_arrival.notify_all();
+    _wake_blocked_readers();
 
     if (!_waiting_rpc.empty()) {
         if (_status.ok()) {
@@ -109,7 +109,7 @@ void ResultBlockBuffer<ResultCtxType>::cancel(const Status& reason) {
     if (_status.ok()) {
         _status = reason;
     }
-    _arrow_data_arrival.notify_all();
+    _wake_blocked_readers();
     for (auto& ctx : _waiting_rpc) {
         ctx->on_failure(reason);
     }
@@ -232,15 +232,13 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
                 _instance_rows_in_queue.emplace_back();
                 _result_batch_queue.push_back(std::move(result));
                 _last_batch_bytes = batch_size;
-                _arrow_data_arrival
-                        .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+                _wake_blocked_readers();
             }
         } else {
             _instance_rows_in_queue.emplace_back();
             _result_batch_queue.push_back(std::move(result));
             _last_batch_bytes = batch_size;
-            _arrow_data_arrival
-                    .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+            _wake_blocked_readers();
         }
         _instance_rows[state->fragment_instance_id()] += num_rows;
         _instance_rows_in_queue.back()[state->fragment_instance_id()] += num_rows;

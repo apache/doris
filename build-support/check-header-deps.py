@@ -153,6 +153,14 @@ RULES = [
         for server in ("service/arrow_flight/", "arrow/flight/sql/")
     ],
     (
+        "runtime/",
+        "exec/sink/writer/",
+        set(),
+        "the result writers in exec/ fill the result buffers in runtime/, not the "
+        "other way round; what both need, such as how a protocol answers a read, "
+        "belongs in runtime/ with the buffer",
+    ),
+    (
         "runtime/exec_env.h",
         "storage/index/",
         {

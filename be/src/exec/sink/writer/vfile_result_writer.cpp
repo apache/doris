@@ -40,7 +40,6 @@
 #include "core/value/decimalv2_value.h"
 #include "core/value/large_int_value.h"
 #include "exec/operator/result_sink_operator.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/function/cast/cast_to_string.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"

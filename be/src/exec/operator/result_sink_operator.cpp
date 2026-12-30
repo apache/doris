@@ -29,11 +29,100 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format/arrow/arrow_row_batch.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/exec_env.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/result_block_buffer.h"
 #include "runtime/result_buffer_mgr.h"
 
 namespace doris {
+
+// What the protocol of the client decides in a result sink: the buffer that holds the rows until the
+// client reads them, and the writer that fills it. Only create() looks at the sink type.
+class ResultSinkFactory {
+public:
+    static Result<std::unique_ptr<const ResultSinkFactory>> create(const TResultSink& sink);
+
+    virtual ~ResultSinkFactory() = default;
+
+    virtual Result<std::shared_ptr<ResultBlockBufferBase>> create_buffer(
+            const TUniqueId& buffer_id, RuntimeState* state,
+            const VExprContextSPtrs& output_exprs) const = 0;
+
+    virtual std::shared_ptr<ResultWriter> create_writer(
+            const std::shared_ptr<ResultBlockBufferBase>& buffer, RuntimeState* state,
+            const VExprContextSPtrs& output_exprs, RuntimeProfile* profile) const = 0;
+};
+
+namespace {
+
+class MySQLResultSinkFactory final : public ResultSinkFactory {
+public:
+    Result<std::shared_ptr<ResultBlockBufferBase>> create_buffer(
+            const TUniqueId& buffer_id, RuntimeState* state,
+            const VExprContextSPtrs& /*output_exprs*/) const override {
+        return std::make_shared<MySQLResultBlockBuffer>(buffer_id, state, RESULT_SINK_BUFFER_SIZE);
+    }
+
+    std::shared_ptr<ResultWriter> create_writer(
+            const std::shared_ptr<ResultBlockBufferBase>& buffer, RuntimeState* state,
+            const VExprContextSPtrs& output_exprs, RuntimeProfile* profile) const override {
+        return std::make_shared<VMysqlResultWriter>(buffer, output_exprs, profile,
+                                                    state->mysql_row_binary_format());
+    }
+};
+
+class ArrowFlightResultSinkFactory final : public ResultSinkFactory {
+public:
+    explicit ArrowFlightResultSinkFactory(const TResultSink& sink)
+            : _enable_type_metadata(sink.__isset.enable_arrow_type_metadata &&
+                                    sink.enable_arrow_type_metadata),
+              _map_as_list(sink.__isset.arrow_flight_sql_map_as_list &&
+                           sink.arrow_flight_sql_map_as_list) {}
+
+    Result<std::shared_ptr<ResultBlockBufferBase>> create_buffer(
+            const TUniqueId& buffer_id, RuntimeState* state,
+            const VExprContextSPtrs& output_exprs) const override {
+        // Capability negotiation selects one immutable policy for schema fetches and batches.
+        std::unique_ptr<const DorisArrowSchemaConvertor> convertor;
+        if (_enable_type_metadata) {
+            convertor =
+                    std::make_unique<ArrowFlightSchemaConvertor>(state->timezone(), _map_as_list);
+        } else {
+            convertor = std::make_unique<LegacyArrowFlightSchemaConvertor>(state->timezone(),
+                                                                           _map_as_list);
+        }
+        std::shared_ptr<arrow::Schema> schema;
+        RETURN_IF_ERROR_RESULT(convertor->get_arrow_schema_from_expr_ctxs(output_exprs, &schema));
+        return std::make_shared<ArrowFlightResultBlockBuffer>(
+                buffer_id, state, std::move(schema),
+                config::arrow_flight_result_sink_buffer_size_rows);
+    }
+
+    std::shared_ptr<ResultWriter> create_writer(
+            const std::shared_ptr<ResultBlockBufferBase>& buffer, RuntimeState* /*state*/,
+            const VExprContextSPtrs& output_exprs, RuntimeProfile* profile) const override {
+        return std::make_shared<VArrowFlightResultWriter>(buffer, output_exprs, profile);
+    }
+
+private:
+    const bool _enable_type_metadata;
+    const bool _map_as_list;
+};
+
+} // namespace
+
+Result<std::unique_ptr<const ResultSinkFactory>> ResultSinkFactory::create(
+        const TResultSink& sink) {
+    switch (sink.__isset.type ? sink.type : TResultSinkType::MYSQL_PROTOCOL) {
+    case TResultSinkType::MYSQL_PROTOCOL:
+        return std::make_unique<const MySQLResultSinkFactory>();
+    case TResultSinkType::ARROW_FLIGHT_PROTOCOL:
+        return std::make_unique<const ArrowFlightResultSinkFactory>(sink);
+    default:
+        return ResultError(Status::InternalError("Unknown result sink type"));
+    }
+}
 
 bool ResultSinkLocalState::is_blockable() const {
     return VExpr::contains_blockable_function(_output_vexpr_ctxs);
@@ -56,15 +145,9 @@ Status ResultSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info)
     if (state->query_options().enable_parallel_result_sink) {
         _sender = _parent->cast<ResultSinkOperatorX>()._sender;
     } else {
-        std::shared_ptr<arrow::Schema> arrow_schema;
-        if (p._sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL) {
-            RETURN_IF_ERROR(p._arrow_schema_convertor->get_arrow_schema_from_expr_ctxs(
-                    _output_vexpr_ctxs, &arrow_schema));
-        }
         VLOG_DEBUG << "create sender in INIT with instance id " << fragment_instance_id;
-        RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
-                fragment_instance_id, p._result_sink_buffer_size_rows, &_sender, state,
-                p._sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema));
+        RETURN_IF_ERROR(
+                p._create_sender(fragment_instance_id, state, _output_vexpr_ctxs, &_sender));
     }
     _sender->set_dependency(fragment_instance_id, _dependency->shared_from_this());
     return Status::OK();
@@ -75,44 +158,26 @@ Status ResultSinkLocalState::open(RuntimeState* state) {
     SCOPED_TIMER(_open_timer);
     RETURN_IF_ERROR(Base::open(state));
     auto& p = _parent->cast<ResultSinkOperatorX>();
-    // create writer based on sink type
-    switch (p._sink_type) {
-    case TResultSinkType::MYSQL_PROTOCOL: {
-        _writer.reset(new (std::nothrow) VMysqlResultWriter(
-                _sender, _output_vexpr_ctxs, custom_profile(), state->mysql_row_binary_format()));
-        break;
-    }
-    case TResultSinkType::ARROW_FLIGHT_PROTOCOL: {
-        _writer.reset(new (std::nothrow) VArrowFlightResultWriter(_sender, _output_vexpr_ctxs,
-                                                                  custom_profile()));
-        break;
-    }
-    default:
-        return Status::InternalError("Unknown result sink type");
-    }
-
+    _writer = p._factory->create_writer(_sender, state, _output_vexpr_ctxs, custom_profile());
     RETURN_IF_ERROR(_writer->init(state));
     return Status::OK();
 }
 
 ResultSinkOperatorX::ResultSinkOperatorX(int operator_id, int node_id,
                                          const RowDescriptor& row_desc,
-                                         const std::vector<TExpr>& t_output_expr,
-                                         const TResultSink& sink)
+                                         const std::vector<TExpr>& t_output_expr)
         : DataSinkOperatorX(operator_id, node_id, node_id),
-          _sink_type(!sink.__isset.type || sink.type == TResultSinkType::MYSQL_PROTOCOL
-                             ? TResultSinkType::MYSQL_PROTOCOL
-                             : sink.type),
-          _enable_arrow_type_metadata(sink.__isset.enable_arrow_type_metadata &&
-                                      sink.enable_arrow_type_metadata),
-          _arrow_flight_sql_map_as_list(sink.__isset.arrow_flight_sql_map_as_list &&
-                                        sink.arrow_flight_sql_map_as_list),
-          _result_sink_buffer_size_rows(_sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL
-                                                ? config::arrow_flight_result_sink_buffer_size_rows
-                                                : RESULT_SINK_BUFFER_SIZE),
           _row_desc(row_desc),
           _t_output_expr(t_output_expr) {
     _name = "ResultSink";
+}
+
+ResultSinkOperatorX::~ResultSinkOperatorX() = default;
+
+Status ResultSinkOperatorX::init(const TDataSink& tsink) {
+    RETURN_IF_ERROR(DataSinkOperatorX<ResultSinkLocalState>::init(tsink));
+    _factory = DORIS_TRY(ResultSinkFactory::create(tsink.result_sink));
+    return Status::OK();
 }
 
 Status ResultSinkOperatorX::prepare(RuntimeState* state) {
@@ -123,29 +188,21 @@ Status ResultSinkOperatorX::prepare(RuntimeState* state) {
     // Prepare the exprs to run.
     RETURN_IF_ERROR(VExpr::prepare(_output_vexpr_ctxs, state, _row_desc));
 
-    if (_sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL) {
-        // Capability negotiation selects one immutable policy for schema fetches and batches.
-        if (_enable_arrow_type_metadata) {
-            _arrow_schema_convertor = std::make_shared<ArrowFlightSchemaConvertor>(
-                    state->timezone(), _arrow_flight_sql_map_as_list);
-        } else {
-            _arrow_schema_convertor = std::make_shared<LegacyArrowFlightSchemaConvertor>(
-                    state->timezone(), _arrow_flight_sql_map_as_list);
-        }
-    }
-
     if (state->query_options().enable_parallel_result_sink) {
-        std::shared_ptr<arrow::Schema> arrow_schema;
-        if (_sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL) {
-            RETURN_IF_ERROR(_arrow_schema_convertor->get_arrow_schema_from_expr_ctxs(
-                    _output_vexpr_ctxs, &arrow_schema));
-        }
         VLOG_DEBUG << "create sender in prepare with query id " << state->query_id();
-        RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
-                state->query_id(), _result_sink_buffer_size_rows, &_sender, state,
-                _sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema));
+        RETURN_IF_ERROR(_create_sender(state->query_id(), state, _output_vexpr_ctxs, &_sender));
     }
     return VExpr::open(_output_vexpr_ctxs, state);
+}
+
+Status ResultSinkOperatorX::_create_sender(const TUniqueId& buffer_id, RuntimeState* state,
+                                           const VExprContextSPtrs& output_exprs,
+                                           std::shared_ptr<ResultBlockBufferBase>* sender) const {
+    auto buffer = DORIS_TRY(_factory->create_buffer(buffer_id, state, output_exprs));
+    RETURN_IF_ERROR(
+            state->exec_env()->result_mgr()->register_buffer(buffer, state->execution_timeout()));
+    *sender = std::move(buffer);
+    return Status::OK();
 }
 
 Status ResultSinkOperatorX::sink_impl(RuntimeState* state, Block* block, bool eos) {

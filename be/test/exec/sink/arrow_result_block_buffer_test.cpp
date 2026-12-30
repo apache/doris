@@ -27,8 +27,13 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "common/config.h"
@@ -40,6 +45,7 @@
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
@@ -351,6 +357,40 @@ TEST_F(ArrowResultBlockBufferTest, TestErrorClose) {
         EXPECT_FALSE(close);
         EXPECT_FALSE(fail);
     }
+}
+
+// A reader looks at the buffer again every 20 ms, so a missing wakeup would only make it slower.
+// The test waits on the condition variable itself to see each wakeup.
+TEST_F(ArrowResultBlockBufferTest, EveryChangeWakesABlockedReader) {
+    MockRuntimeState state;
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+    buffer.set_dependency(TUniqueId(), Dependency::create_shared(0, 0, "Test", true));
+    auto woken_by = [&](const std::function<void()>& change) {
+        std::promise<void> locked;
+        auto reader = std::async(std::launch::async, [&] {
+            std::unique_lock<std::mutex> lock(buffer._lock);
+            locked.set_value();
+            return buffer._arrow_data_arrival.wait_for(lock, std::chrono::seconds(10));
+        });
+        locked.get_future().wait();
+        // The reader holds the lock until it waits, and every change needs the lock.
+        change();
+        return reader.get() == std::cv_status::no_timeout;
+    };
+    // The second batch does not fit into the block of the first one.
+    for (int batch = 0; batch < 2; ++batch) {
+        EXPECT_TRUE(woken_by([&] {
+            auto block = std::make_shared<Block>(
+                    ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+            EXPECT_TRUE(buffer.add_batch(&state, block).ok());
+        })) << batch;
+    }
+    EXPECT_EQ(buffer._result_batch_queue.size(), 2);
+    EXPECT_TRUE(woken_by([&] {
+        bool is_fully_closed = false;
+        EXPECT_TRUE(buffer.close(TUniqueId(), Status::OK(), 20, is_fully_closed).ok());
+    }));
+    EXPECT_TRUE(woken_by([&] { buffer.cancel(Status::Cancelled("client is gone")); }));
 }
 
 DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, DryRunSkipsResultMaterialization) {

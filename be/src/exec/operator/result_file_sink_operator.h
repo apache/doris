@@ -69,6 +69,11 @@ private:
         requires(std::is_base_of_v<AsyncResultWriter, Writer>)
     friend class AsyncWriterSink;
 
+    // Creates a buffer that the client can read by `buffer_id`. The result is a row about the
+    // written files, in the format of the MySQL protocol.
+    Status _create_sender(const TUniqueId& buffer_id, RuntimeState* state,
+                          std::shared_ptr<ResultBlockBufferBase>* sender) const;
+
     const RowDescriptor& _row_desc;
     const std::vector<TExpr>& _t_output_expr;
 

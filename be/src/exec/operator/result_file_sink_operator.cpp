@@ -24,7 +24,7 @@
 #include "exec/operator/exchange_sink_buffer.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/result_sink_operator.h"
-#include "runtime/result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/result_buffer_mgr.h"
 
 namespace doris {
@@ -76,10 +76,19 @@ Status ResultFileSinkOperatorX::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(DataSinkOperatorX<ResultFileSinkLocalState>::prepare(state));
     RETURN_IF_ERROR(VExpr::prepare(_output_vexpr_ctxs, state, _row_desc));
     if (state->query_options().enable_parallel_outfile) {
-        RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
-                state->query_id(), _buf_size, &_sender, state, false, nullptr));
+        RETURN_IF_ERROR(_create_sender(state->query_id(), state, &_sender));
     }
     return VExpr::open(_output_vexpr_ctxs, state);
+}
+
+Status ResultFileSinkOperatorX::_create_sender(
+        const TUniqueId& buffer_id, RuntimeState* state,
+        std::shared_ptr<ResultBlockBufferBase>* sender) const {
+    auto buffer = std::make_shared<MySQLResultBlockBuffer>(buffer_id, state, _buf_size);
+    RETURN_IF_ERROR(
+            state->exec_env()->result_mgr()->register_buffer(buffer, state->execution_timeout()));
+    *sender = std::move(buffer);
+    return Status::OK();
 }
 
 Status ResultFileSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info) {
@@ -94,8 +103,7 @@ Status ResultFileSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& i
     if (state->query_options().enable_parallel_outfile) {
         _sender = _parent->cast<ResultFileSinkOperatorX>()._sender;
     } else {
-        RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
-                state->fragment_instance_id(), p._buf_size, &_sender, state, false, nullptr));
+        RETURN_IF_ERROR(p._create_sender(state->fragment_instance_id(), state, &_sender));
     }
     _sender->set_dependency(state->fragment_instance_id(), _dependency->shared_from_this());
 

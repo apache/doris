@@ -33,8 +33,8 @@
 
 #include "common/status.h"
 #include "cpp/sync_point.h"
-#include "exec/sink/writer/varrow_flight_result_writer.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "util/defer_op.h"
 

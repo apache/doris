@@ -1292,8 +1292,7 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
         auto& pipeline = _pipelines[cur_pipeline_id];
         int child_node_id = pipeline->operators().back()->node_id();
         _sink = std::make_shared<ResultSinkOperatorX>(next_sink_operator_id(), child_node_id + 1,
-                                                      row_desc, output_exprs,
-                                                      thrift_sink.result_sink);
+                                                      row_desc, output_exprs);
         break;
     }
     case TDataSinkType::DICTIONARY_SINK: {

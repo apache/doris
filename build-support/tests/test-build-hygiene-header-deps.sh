@@ -56,6 +56,7 @@ TARGETS=(
     "be/src/format_v2/schema_reader.h"
     "be/src/runtime/broker_mgr.h"
     "be/src/udf/python/python_udf_client.h"
+    "be/src/runtime/result_buffer_mgr.h"
 )
 # Files the CLucene cases create; restore() removes them.
 PROBE_INNER="be/src/util/zz_clucene_probe_inner.h"
@@ -143,6 +144,17 @@ inject_flight '#include "service/arrow_flight/flight_sql_service.h"' "service/ar
 # The library itself, in both spellings: the source tree uses both.
 inject_flight '#include <arrow/flight/sql/server.h>' "arrow/flight/sql/"
 inject_flight '#include "arrow/flight/sql/server.h"' "arrow/flight/sql/"
+
+# ---- RED: the result buffers must not reach the writers that fill them ----
+printf '\n#include "exec/sink/writer/vmysql_result_writer.h"\n' \
+    >> "${ROOT}/be/src/runtime/result_buffer_mgr.h"
+OUT="$(run_gate)"; EC=$?
+[ "${EC}" -eq 1 ] || fail "result writer below the buffers expected exit 1, got ${EC}"
+echo "${OUT}" | grep -Fq "error: runtime/result_buffer_mgr.h must not reach exec/sink/writer/*" \
+    || fail "result writer rule not reported"
+echo "${OUT}" | grep -q "chain:" || fail "result writer rule failure lacks the include chain"
+echo "${OUT}" | grep -q "fix:" || fail "result writer rule failure lacks a fix path"
+cp "${BACKUP}/be/src/runtime/result_buffer_mgr.h" "${ROOT}/be/src/runtime/result_buffer_mgr.h"
 
 # ---- RED: CLucene-free roots ----
 # A root header including CLucene itself (query headers must not include CLucene), in both

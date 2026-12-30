@@ -25,8 +25,8 @@
 #include "runtime/result_block_buffer.h"
 
 namespace doris {
-class DorisArrowSchemaConvertor;
 class ResultBlockBufferBase;
+class ResultSinkFactory;
 
 struct ResultFileOptions {
     std::string file_path;
@@ -145,7 +145,10 @@ private:
 class ResultSinkOperatorX final : public DataSinkOperatorX<ResultSinkLocalState> {
 public:
     ResultSinkOperatorX(int operator_id, int node_id, const RowDescriptor& row_desc,
-                        const std::vector<TExpr>& select_exprs, const TResultSink& sink);
+                        const std::vector<TExpr>& select_exprs);
+    ~ResultSinkOperatorX() override;
+
+    Status init(const TDataSink& tsink) override;
     Status prepare(RuntimeState* state) override;
 
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
@@ -153,11 +156,13 @@ public:
 private:
     friend class ResultSinkLocalState;
 
-    const TResultSinkType::type _sink_type;
-    const bool _enable_arrow_type_metadata;
-    const bool _arrow_flight_sql_map_as_list;
-    std::shared_ptr<const DorisArrowSchemaConvertor> _arrow_schema_convertor;
-    const int _result_sink_buffer_size_rows;
+    // Creates a buffer that the client can read by `buffer_id`.
+    Status _create_sender(const TUniqueId& buffer_id, RuntimeState* state,
+                          const VExprContextSPtrs& output_exprs,
+                          std::shared_ptr<ResultBlockBufferBase>* sender) const;
+
+    // Set by init(), for the protocol of the client.
+    std::unique_ptr<const ResultSinkFactory> _factory;
 
     // Owned by the RuntimeState.
     const RowDescriptor& _row_desc;

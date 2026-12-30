@@ -49,7 +49,7 @@
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
-#include "runtime/result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
