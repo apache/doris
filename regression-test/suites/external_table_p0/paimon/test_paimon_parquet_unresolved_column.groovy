@@ -48,22 +48,20 @@ suite("test_paimon_parquet_unresolved_column", "p0,external,paimon,external_dock
         def scan = """FROM ${catalog}.sample.events FOR VERSION AS OF 1
                       WHERE event_day = '2025-01-15'"""
         def hint = "/*+ SET_VAR(force_jni_scanner=false, enable_file_scanner_v2=false) */"
-        def valid = "SELECT ${hint} event_key, seq_no ${scan} ORDER BY seq_no"
+        def withoutPayload = "SELECT ${hint} event_key, seq_no ${scan} ORDER BY seq_no"
         def expected = [["row0", 0L], ["row1", 1L], ["row2", 2L]]
-        assertEquals(expected, sql(valid))
+        assertEquals(expected, sql(withoutPayload))
 
-        // A JNI fallback or a generic backend disconnect must not satisfy this test.
-        def invalid = "SELECT ${hint} event_key, payload, seq_no ${scan}"
+        // The Parquet timestamp contract requires V2 even with the legacy scanner hint.
+        // Native V2 resolves payload by field ID 1 despite the different footer name.
+        def withPayload = "SELECT ${hint} event_key, payload, seq_no ${scan} ORDER BY seq_no"
         explain {
             verbose true
-            sql invalid
+            sql withPayload
             contains "paimonNativeReadSplits=1/1"
         }
-        test {
-            sql invalid
-            exception "Parquet column 'payload' mapped to 'payload' has no data source in file"
-        }
-        assertEquals(expected, sql(valid))
+        assertEquals([["row0", "v0", 0L], ["row1", "v1", 1L], ["row2", "v2", 2L]], sql(withPayload))
+        assertEquals(expected, sql(withoutPayload))
     } finally {
         try {
             sql "DROP CATALOG IF EXISTS ${catalog}"
