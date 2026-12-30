@@ -321,6 +321,152 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
                 assertEquals([[0L]], sql("SELECT count(*) FROM ${name} WHERE id >= 4096"))
             }
         }
+
+        def verifyCommit = { String backend ->
+            def id = sql("SELECT last_query_id()")[0][0].toString()
+            new ProfileAction(context).getProfile(id, ["PaimonWriteBackend: ${backend}".toString(),
+                    "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
+        }
+        // Gauges are registered lazily. Once observed, a missing gauge cannot prove release.
+        def observed = [] as Set
+        def usage = { backend ->
+            String metrics = Http.GET("http://${hosts[backend]}:${ports[backend]}/metrics", false, false).toString()
+            def active = metrics =~ /(?m)^doris_be_paimon_rust_active_writers\s+([0-9.]+)/
+            def credit = metrics =~ /(?m)^doris_be_paimon_rust_fixed_memory_bytes\s+([0-9.]+)/
+            if (!active.find()) {
+                assertFalse(observed.contains(backend), "Lost Rust writer gauge on BE ${backend}")
+                return [0d, 0d]
+            }
+            observed.add(backend)
+            assertTrue(credit.find(), "Missing Rust writer credit on BE ${backend}")
+            [active.group(1).toDouble(), credit.group(1).toDouble()]
+        }
+        def idle = { backends.every { backend -> usage(backend).every { it == 0 } } }
+        // Cancel a live INSERT on its own JDBC session. Blocking prepare keeps the query
+        // cancellable after a writer has acquired credit, even on a very fast BE.
+        awaitCondition("previous writers closed", idle)
+        def savedFiles = keys("t_be_failure", "bucket-0")
+        def savedSnapshots = keys("t_be_failure", "snapshot")
+        def sessionId = sql("SELECT connection_id()")[0][0]
+        try {
+            writers.each { bePoint(it, blockPoint, true) }
+            def cancel = extraThread("paimon-cancel-writer") {
+                awaitCondition("Rust writers have reserved memory on both BEs") {
+                    writers.every { backend -> usage(backend).every { it > 0 } }
+                }
+                sql "KILL QUERY ${sessionId}"
+            }
+            try {
+                test {
+                    sql insertSql("t_be_failure")
+                    exception "cancel"
+                }
+            } finally {
+                cancel.get(75, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        } finally {
+            writers.each { bePoint(it, blockPoint, false) }
+        }
+        awaitCondition("cancelled writers release slots and credit", idle)
+        awaitCondition("cancelled write leaves only the baseline files") {
+            keys("t_be_failure", "bucket-0") == savedFiles
+        }
+        assertEquals(savedSnapshots, keys("t_be_failure", "snapshot"))
+        assertEquals(sessionId, sql("SELECT connection_id()")[0][0])
+        sql insertSql("t_be_failure")
+        verifyCommit("Rust FFI")
+        awaitCondition("retried writers release slots and credit", idle)
+        assertEquals(savedSnapshots.size() + 1, keys("t_be_failure", "snapshot").size())
+        assertEquals([[10001L,10001L,-1L,9999L]], sql("""SELECT count(*),count(distinct id),min(id),max(id)
+                FROM t_be_failure"""))
+
+        // Let a higher sequence commit through JNI while a Rust append to the same key
+        // is in flight. The overwrite must remove only the earlier rows of its partition.
+        spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_distributed_db.t_race;
+            CREATE TABLE paimon.test_paimon_rust_distributed_db.t_race
+                (id INT, seq INT, payload STRING, region STRING) USING paimon PARTITIONED BY (region)
+                TBLPROPERTIES ('primary-key'='id,region', 'bucket'='1', 'sequence.field'='seq',
+                    'write-only'='true', 'file.format'='parquet');
+        """
+        sql "REFRESH DATABASE test_paimon_rust_distributed_catalog.test_paimon_rust_distributed_db"
+        sql """INSERT INTO t_race SELECT 0,10,'old','east' UNION ALL SELECT 0,10,'keep','west'"""
+        def raceRows = { String version ->
+            sql "SELECT id,seq,payload,region FROM t_race ${version} ORDER BY region,id"
+        }
+        def snapshots = { sql("SELECT snapshot_id FROM t_race\$snapshots ORDER BY snapshot_id") }
+        def baseline = snapshots()
+        awaitCondition("baseline writer closed", idle)
+        def appendAsync = { int seq, int extraKey ->
+            extraThread("paimon-overlapping-append-${seq}") {
+                sql "SWITCH test_paimon_rust_distributed_catalog"
+                sql "USE test_paimon_rust_distributed_db"
+                sql "SET enable_profile=true"
+                sql "SET enable_paimon_rust_writer=true"
+                sql "SET parallel_pipeline_task_num=1"
+                sql """INSERT INTO t_race SELECT 1,${seq},'update','east'
+                        UNION ALL SELECT ${extraKey},${seq},'added','east'"""
+                verifyCommit("Rust FFI")
+            }
+        }
+        def pendingWrite
+        try {
+            backends.each { bePoint(it, blockPoint, true) }
+            pendingWrite = appendAsync(20, 2)
+            awaitCondition("Rust append holds credit") {
+                backends.any { backend -> usage(backend).every { it > 0 } }
+            }
+            sql "SET enable_paimon_rust_writer=false"
+            sql "INSERT OVERWRITE TABLE t_race PARTITION(region='east') SELECT 1,30,'winner'"
+            verifyCommit("Java JNI")
+            assertFalse(pendingWrite.isDone())
+            assertEquals([[1,30,"winner","east"],[0,10,"keep","west"]], raceRows(""))
+        } finally {
+            backends.each { bePoint(it, blockPoint, false) }
+            sql "SET enable_paimon_rust_writer=true"
+            pendingWrite?.get(120, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        sql "REFRESH TABLE t_race"
+        def versions = snapshots()
+        assertEquals(baseline.size() + 2, versions.size())
+        assertEquals([[0,10,"old","east"],[0,10,"keep","west"]],
+                raceRows("FOR VERSION AS OF ${baseline.last()[0]}"))
+        assertEquals([[1,30,"winner","east"],[0,10,"keep","west"]],
+                raceRows("FOR VERSION AS OF ${versions[-2][0]}"))
+        def committed = [[1,30,"winner","east"],[2,20,"added","east"],[0,10,"keep","west"]]
+        assertEquals(committed, raceRows(""))
+        assertEquals(committed, spark_paimon("""SELECT id,seq,payload,region
+                FROM paimon.test_paimon_rust_distributed_db.t_race ORDER BY region,id"""))
+        awaitCondition("overlapping writers closed", idle)
+
+        // Both statements write key 1. Distinct extra keys make a lost commit visible
+        // even if the surviving statement happens to carry the highest sequence.
+        def jobs = []
+        try {
+            backends.each { bePoint(it, blockPoint, true) }
+            [40, 50].each { seq ->
+                jobs << appendAsync(seq, seq == 40 ? 3 : 4)
+            }
+            awaitCondition("both Rust appends hold credit") {
+                backends.sum { backend -> usage(backend)[0] } >= 2
+            }
+            assertTrue(jobs.every { !it.isDone() })
+        } finally {
+            backends.each { bePoint(it, blockPoint, false) }
+            try {
+                jobs.each { it.get(120, java.util.concurrent.TimeUnit.SECONDS) }
+            } finally {
+                jobs.findAll { !it.isDone() }.each { it.cancel(true) }
+            }
+        }
+        sql "REFRESH TABLE t_race"
+        assertEquals(versions.size() + 2, snapshots().size())
+        def finalRows = [[1,50,"update","east"],[2,20,"added","east"],[3,40,"added","east"],
+                         [4,50,"added","east"],[0,10,"keep","west"]]
+        assertEquals(finalRows, raceRows(""))
+        assertEquals(finalRows, spark_paimon("""SELECT id,seq,payload,region
+                FROM paimon.test_paimon_rust_distributed_db.t_race ORDER BY region,id"""))
+        awaitCondition("concurrent writers closed", idle)
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
