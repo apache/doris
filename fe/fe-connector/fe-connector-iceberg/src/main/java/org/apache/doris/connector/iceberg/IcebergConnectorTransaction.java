@@ -118,7 +118,8 @@ import java.util.function.Consumer;
  * <p><b>Conflict detection (P6.3-T05).</b> The DELETE, UPDATE and MERGE {@link RowDelta} commit is guarded by the
  * optimistic conflict-detection validation suite (validateFromSnapshot from the begin-time
  * {@link #baseSnapshotId} / conflictDetectionFilter / serializable validateNoConflictingDataFiles /
- * validateDeletedFiles / validateDataFilesExist / validateNoConflictingDeleteFiles except for V2 DELETE)
+ * validateDeletedFiles / validateDataFilesExist / validateNoConflictingDeleteFiles except for V2 DELETE
+ * with proven independent row selection)
  * and, on V3 tables, deletion-vector replacement via {@code removeDeletes}. The conflict filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
  * at commit). When no target predicate can be converted, conflict detection uses the full-table scope.</p>

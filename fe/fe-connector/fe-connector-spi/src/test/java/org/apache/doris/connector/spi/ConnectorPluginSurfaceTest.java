@@ -99,8 +99,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 56 adds per-range partition predicate proofs.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // Major 57 exposes table UUIDs and independent DELETE selection for write validation.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -177,6 +177,7 @@ public class ConnectorPluginSurfaceTest {
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
             org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
+            org.apache.doris.connector.spi.pushdown.ConnectorPredicate.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,

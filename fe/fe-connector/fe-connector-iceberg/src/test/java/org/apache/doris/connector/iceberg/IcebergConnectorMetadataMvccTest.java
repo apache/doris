@@ -418,6 +418,7 @@ public class IcebergConnectorMetadataMvccTest {
                 .resolveTimeTravel(null, handle(),
                         ConnectorTimeTravelSpec.timestamp(String.valueOf(f.tsS2), true));
         Assertions.assertTrue(snap.isPresent());
+        Assertions.assertEquals(f.table.uuid(), snap.get().getTableUuid().orElseThrow());
         Assertions.assertEquals(f.s2, snap.get().getSnapshotId());
         Assertions.assertEquals(f.schemaIdS2, snap.get().getSchemaId());
     }
