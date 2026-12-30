@@ -412,8 +412,9 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
     auto split_options = format::SplitReadOptions {};
     split_options.partition_values = {};
     split_options.partition_prune_conjuncts = {};
-    // Slices must share their scan's authenticated footer, never a process-wide entry.
-    split_options.cache = _split_cache;
+    // Only Parquet slices share footers. Passing the cache to Avro would retain decoded
+    // blocks across system-table splits that previously released them on close.
+    split_options.cache = file_format == format::FileFormat::PARQUET ? _split_cache : nullptr;
     RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_range_charge, &split_options.payload_charge));
     split_options.current_range = _current_range;
     auto& physical_range = split_options.current_range;

@@ -69,6 +69,7 @@
 #include "util/debug/leak_annotations.h"
 #include "util/defer_op.h"
 #include "util/dns_cache.h"
+#include "util/mem_info.h"
 #include "util/private_rpc_tls.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_server.h"
@@ -404,7 +405,7 @@ private:
 };
 
 Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool* has_next,
-                         TFileRangeDesc* range) {
+                         TFileRangeDesc* range, bool process_pressure = false) {
     TQueryOptions options;
     options.__set_query_type(TQueryType::SELECT);
     options.__set_mem_limit(128L * 1024 * 1024);
@@ -425,6 +426,13 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
     RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
     std::atomic_bool scanner_stop {false};
     FileScanSplit split;
+    if (process_pressure) {
+        // Set the process limit after query creation, which otherwise caps the query at that limit.
+        const auto previous_limit = MemInfo::mem_limit();
+        Defer restore_limit {[&] { MemInfo::set_mem_limit_for_test(previous_limit); }};
+        MemInfo::set_mem_limit_for_test(1);
+        return source.get_next(has_next, &split, &scanner_stop);
+    }
     const auto status = source.get_next(has_next, &split, &scanner_stop);
     if (source_id == DelayedSplitService::CONSTRAINED_SOURCE) {
         // Rejecting the second range must unwind the admitted first range before source teardown.
@@ -935,6 +943,11 @@ TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     const auto status =
             fetch_test_source(address, DelayedSplitService::CONSTRAINED_SOURCE, &has_next, &range);
     EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_FALSE(has_next);
+
+    has_next = true;
+    const auto pressure = fetch_test_source(address, 8, &has_next, &range, true);
+    EXPECT_TRUE(pressure.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << pressure;
     EXPECT_FALSE(has_next);
 }
 

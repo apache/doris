@@ -19,6 +19,7 @@
 
 #include <gen_cpp/Status_types.h>
 
+#include "core/allocator.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
 
@@ -233,6 +234,22 @@ Status RemoteSplitSourceConnector::_fetch_batch(const std::atomic_bool* scanner_
         break;
     } while (true);
     _last_batch = result.splits.empty();
+    if (_last_batch) {
+        return Status::OK();
+    }
+    // The deque bypasses DorisVector's process check. Check the whole queue before
+    // publishing any split. Nested buffers move from the RPC result and are not new storage.
+    size_t range_count = 0;
+    for (const auto& location : result.splits) {
+        range_count += location.scan_range.ext_scan_range.file_scan_range.ranges.size();
+    }
+    if (range_count == 0) {
+        return Status::IOError("Remote split batch contains no file ranges");
+    }
+    std::string error;
+    if (Allocator<false>().sys_memory_exceed(range_count * sizeof(FileScanSplit), &error)) {
+        return Status::MemoryLimitExceeded("{}", error);
+    }
     // Remote concurrency is chosen from _num_splits before fetching. Flatten in FE order
     // and move each descriptor once instead of cloning a potentially large singleton.
     for (auto& location : result.splits) {
@@ -242,9 +259,6 @@ Status RemoteSplitSourceConnector::_fetch_batch(const std::atomic_bool* scanner_
                                                         &next.payload_charge));
             next.range = std::move(range);
         }
-    }
-    if (pending->empty() && !_last_batch) {
-        return Status::IOError("Remote split batch contains no file ranges");
     }
     return Status::OK();
 }

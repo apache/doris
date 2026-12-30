@@ -515,7 +515,9 @@ void check_normalized_delete_resource(TFileFormatType::type format, const std::s
     delete_file.__set_content(1);
     delete_file.__set_file_format(format);
     delete_file.__set_path(path);
+    ShardedKVCache cache(1);
     IcebergPositionDeleteSysTableV2Reader reader;
+    reader._split_cache = &cache;
     reader._runtime_state = &state;
     reader._scanner_profile = &profile;
     reader._scan_params = &params;
@@ -527,8 +529,11 @@ void check_normalized_delete_resource(TFileFormatType::type format, const std::s
     reader._current_range.__set_start_offset(37);
     reader._current_range.__set_size(64);
     ASSERT_TRUE(reader._init_split().ok());
-    const auto& file = *static_cast<format::NativeTableReader*>(reader._position_reader.get())
-                                ->_current_task->data_file;
+    const auto* nested = static_cast<format::NativeTableReader*>(reader._position_reader.get());
+    ASSERT_NE(nested, nullptr);
+    EXPECT_EQ(nested->_encrypted_file_cache,
+              format == TFileFormatType::FORMAT_PARQUET ? &cache : nullptr);
+    const auto& file = *nested->_current_task->data_file;
     EXPECT_EQ(file.path, path.starts_with("viewfs:") ? "viewfs:///warehouse/delete.avro" : path);
     EXPECT_EQ(file.fs_name, path.starts_with("viewfs:") ? "viewfs:///" : "hdfs://namenode");
     EXPECT_EQ(file.range_start_offset, 37);
