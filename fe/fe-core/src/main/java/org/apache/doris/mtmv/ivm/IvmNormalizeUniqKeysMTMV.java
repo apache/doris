@@ -1063,7 +1063,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     // whitelisted: result sink — recurse into child, then prepend row-id to output exprs
     @Override
     public Plan visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, NormalizeContext context) {
-        List<NamedExpression> sinkOutputs = alignResultSinkOutputsWithMtmv(sink.getOutputExprs());
+        List<NamedExpression> sinkOutputs = IvmNormalizeCommonChecker.alignResultSinkOutputsWithMtmv(
+                ivmRewriteContext.getMtmv(), sink.getOutputExprs());
         IvmNormalizeCommonChecker.checkResultSinkOutputNames(sinkOutputs);
         Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
@@ -1103,36 +1104,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             rewriteResult.setIdentityKeySlots(sinkKeys);
         }
         return result;
-    }
-
-    /**
-     * When normalizing a {@link LogicalResultSink} against an existing MV (such as
-     * {@code REFRESH ... INCREMENTAL WITH DRY RUN}), {@code BindExpression} skips
-     * {@code InferPlanOutputAlias} because the statement is a query, leaving unnamed expressions
-     * with raw expression names instead of the MV's physical column names. Rename each visible
-     * output slot positionally to the MV's visible column name (preserving ExprId) so downstream
-     * state rebinding and delta finalization see the MV's actual column names.
-     */
-    private List<NamedExpression> alignResultSinkOutputsWithMtmv(List<NamedExpression> outputs) {
-        MTMV mtmv = ivmRewriteContext.getMtmv();
-        if (mtmv == null) {
-            return outputs;
-        }
-        List<Column> visibleColumns = mtmv.getBaseSchema(false);
-        if (visibleColumns.size() != outputs.size()) {
-            return outputs;
-        }
-        List<NamedExpression> aligned = new ArrayList<>(outputs.size());
-        for (int i = 0; i < outputs.size(); i++) {
-            NamedExpression output = outputs.get(i);
-            String mvColName = visibleColumns.get(i).getName();
-            if (output instanceof Slot && !mvColName.equals(output.getName())) {
-                aligned.add(((Slot) output).withName(mvColName));
-            } else {
-                aligned.add(output);
-            }
-        }
-        return aligned;
     }
 
     @Override

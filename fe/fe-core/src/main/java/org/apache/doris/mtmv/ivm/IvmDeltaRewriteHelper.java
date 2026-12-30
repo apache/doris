@@ -235,6 +235,25 @@ public class IvmDeltaRewriteHelper {
         return current;
     }
 
+    /**
+     * Finalizes an append-only detail MV's dry-run delta into the MV's visible column schema,
+     * applying column naming, target type coercion/truncation, and slot origin preservation
+     * without appending unique-key hidden columns.
+     */
+    public LogicalProject<?> finalizeDetailDryRunQuery(Plan rootPlan, Plan deltaPlan,
+            IvmIncrRefreshContext ctx, Map<String, Expression> columnMapping) {
+        List<Slot> rootOutputs = rootPlan.getOutput();
+        List<Slot> deltaOutputs = deltaPlan.getOutput();
+        List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
+        ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
+                insertedColumns.size());
+        for (String colName : insertedColumns) {
+            outputs.add(resolveInsertedColumnOutput(
+                    colName, columnMapping.get(colName), rootOutputs, deltaOutputs, ctx, true));
+        }
+        return new LogicalProject<>(outputs.build(), deltaPlan);
+    }
+
     public List<NamedExpression> rebindSinkOutputs(List<NamedExpression> outputs, List<Slot> childOutputs,
             String context) {
         Map<String, Slot> outputByName = indexOutputsByName(childOutputs);
@@ -322,9 +341,7 @@ public class IvmDeltaRewriteHelper {
     }
 
     private SlotReference preserveSlotOrigin(SlotReference deltaSlot, SlotReference sourceSlot) {
-        if (deltaSlot.getOneLevelColumn().isPresent()
-                || !sourceSlot.getOneLevelColumn().isPresent()
-                || !deltaSlot.getDataType().equals(sourceSlot.getDataType())) {
+        if (!deltaSlot.getDataType().equals(sourceSlot.getDataType())) {
             return deltaSlot;
         }
         return sourceSlot.withExprId(deltaSlot.getExprId())

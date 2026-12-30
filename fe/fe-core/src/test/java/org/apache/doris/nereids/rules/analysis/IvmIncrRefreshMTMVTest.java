@@ -164,6 +164,34 @@ class IvmIncrRefreshMTMVTest {
     }
 
     @Test
+    void testDryRunResultSinkColumnMappingIsCaseInsensitive() {
+        org.apache.doris.nereids.trees.expressions.Alias exprAlias =
+                new org.apache.doris.nereids.trees.expressions.Alias(
+                        scan.getOutput().get(1), "(name)", true);
+        LogicalProject<Plan> childProject = new LogicalProject<>(
+                ImmutableList.of(scan.getOutput().get(0), exprAlias), scan);
+        LogicalResultSink<Plan> root = new LogicalResultSink<>(
+                ImmutableList.of(
+                        childProject.getOutput().get(0).withName("id"),
+                        childProject.getOutput().get(1).withName("__expr_1")),
+                childProject);
+        LogicalProject<Plan> deltaPlan = new LogicalProject<>(
+                ImmutableList.of(new org.apache.doris.nereids.trees.expressions.Alias(
+                        scan.getOutput().get(0), "id")), scan);
+        RecordingRule rule = new RecordingRule(deltaPlan);
+
+        rule.rewriteRoot(root, newJobContext(root,
+                IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty()),
+                newRewriteResult(SIGNATURE)));
+
+        Assertions.assertNotNull(rule.rewriter.externalColumnMapping);
+        Assertions.assertEquals(childProject.getOutput().get(0),
+                rule.rewriter.externalColumnMapping.get("ID"));
+        Assertions.assertEquals(childProject.getOutput().get(1),
+                rule.rewriter.externalColumnMapping.get("__EXPR_1"));
+    }
+
+    @Test
     void testTargetTableMismatchThrows() {
         LogicalOlapTableSink<Plan> sink = newSink(mockMtmv(200L, SIGNATURE), scan);
         RecordingRule rule = new RecordingRule(scan);
@@ -336,6 +364,7 @@ class IvmIncrRefreshMTMVTest {
         private Plan normalizedPlan;
         private IvmRewriteResult rewriteResult;
         private IvmRewriteContext rewriteContext;
+        private Map<String, Expression> externalColumnMapping;
 
         private RecordingDeltaRewriter(Plan deltaPlan) {
             this.deltaPlan = deltaPlan;
@@ -349,6 +378,7 @@ class IvmIncrRefreshMTMVTest {
             this.normalizedPlan = normalizedPlan;
             this.rewriteResult = rewriteResult;
             this.rewriteContext = rewriteContext;
+            this.externalColumnMapping = externalColumnMapping;
             if (deltaPlan == null) {
                 return new LogicalEmptyRelation(
                         connectContext.getStatementContext().getNextRelationId(), normalizedPlan.getOutput());

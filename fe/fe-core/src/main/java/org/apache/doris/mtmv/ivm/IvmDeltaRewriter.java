@@ -84,6 +84,12 @@ public class IvmDeltaRewriter {
                     "an append-only detail MV holds no aggregate");
             Optional<Plan> deltaPlan = IvmDupDeltaRewriter.generateIncrRefreshPlan(sinkChild, refreshContext,
                     rewriteContext.getIncrementalScopePartitionIds());
+            if (rewriteContext.isDryRun()) {
+                return deltaPlan.isPresent()
+                        ? helper.finalizeDetailDryRunQuery(
+                                sinkChild, deltaPlan.get(), refreshContext, externalColumnMapping)
+                        : emptyDetailDryRunPlan(sinkChild, refreshContext, externalColumnMapping);
+            }
             return deltaPlan.orElseGet(() -> emptyDeltaPlan(sinkChild, refreshContext));
         }
         Pair<Plan, List<LogicalProject<?>>> prefixChain = helper.detachAdaptProjectChain(sinkChild);
@@ -145,12 +151,49 @@ public class IvmDeltaRewriter {
         if (insertedColumns.isEmpty() || seqCol == null) {
             return emptyDeltaPlan(sinkChild, refreshContext);
         }
+        ImmutableList.Builder<NamedExpression> outputs = buildEmptyDryRunInsertedOutputs(
+                mtmv, insertedColumns, externalColumnMapping, 2);
+        if (outputs == null) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.SEQUENCE_COL,
+                DataType.fromCatalogType(seqCol.getType()), seqCol.isAllowNull(), ImmutableList.of()));
+        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.DELETE_SIGN,
+                TinyIntType.INSTANCE, false, ImmutableList.of()));
+        return new LogicalEmptyRelation(
+                refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
+                outputs.build());
+    }
+
+    /**
+     * Builds an empty dry-run relation for an append-only detail MV matching its visible column schema,
+     * target types, and slot origin metadata.
+     */
+    private Plan emptyDetailDryRunPlan(Plan sinkChild, IvmIncrRefreshContext refreshContext,
+            Map<String, Expression> externalColumnMapping) {
+        MTMV mtmv = refreshContext.getMtmv();
+        List<String> insertedColumns = mtmv.getInsertedColumnNames();
+        if (insertedColumns.isEmpty()) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        ImmutableList.Builder<NamedExpression> outputs = buildEmptyDryRunInsertedOutputs(
+                mtmv, insertedColumns, externalColumnMapping, 0);
+        if (outputs == null) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        return new LogicalEmptyRelation(
+                refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
+                outputs.build());
+    }
+
+    private ImmutableList.Builder<NamedExpression> buildEmptyDryRunInsertedOutputs(MTMV mtmv,
+            List<String> insertedColumns, Map<String, Expression> externalColumnMapping, int extraCapacity) {
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
-                insertedColumns.size() + 2);
+                insertedColumns.size() + extraCapacity);
         for (String colName : insertedColumns) {
             Column col = mtmv.getColumn(colName);
             if (col == null) {
-                return emptyDeltaPlan(sinkChild, refreshContext);
+                return null;
             }
             DataType targetType = DataType.fromCatalogType(col.getType());
             Expression sourceExpr = externalColumnMapping.get(colName);
@@ -167,13 +210,7 @@ public class IvmDeltaRewriter {
                         effectiveType, col.isAllowNull(), ImmutableList.of()));
             }
         }
-        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.SEQUENCE_COL,
-                DataType.fromCatalogType(seqCol.getType()), seqCol.isAllowNull(), ImmutableList.of()));
-        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.DELETE_SIGN,
-                TinyIntType.INSTANCE, false, ImmutableList.of()));
-        return new LogicalEmptyRelation(
-                refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
-                outputs.build());
+        return outputs;
     }
 
     Optional<IvmDeltaRewriteResult> rewriteDelta(Plan plan, IvmIncrRefreshContext ctx,

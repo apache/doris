@@ -19,35 +19,45 @@ suite("test_ivm_unnamed_columns") {
     sql """SET enable_materialized_view_rewrite = false"""
     sql """SET enable_dml_materialized_view_rewrite = false"""
 
-    def assertLastTask = { mvName, expectedStatus, expectedMethod, expectedFallback ->
+    def taskIdsOf = { mvName ->
+        sql_return_maparray("""
+            SELECT TaskId FROM tasks('type'='mv')
+            WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
+        """).collect { it.TaskId.toString() } as Set
+    }
+
+    def assertLastTask = { mvName, Set<String> beforeTaskIds, expectedStatus, expectedMethod, expectedFallback ->
         def rows = sql_return_maparray """
-            SELECT Status, IvmRefreshMethod, IvmFallbackReason
+            SELECT TaskId, Status, IvmRefreshMethod, IvmFallbackReason
             FROM tasks('type'='mv')
             WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
-            ORDER BY CreateTime DESC
-            LIMIT 1
+            ORDER BY CreateTime DESC, CAST(TaskId AS BIGINT) DESC
         """
-        assertEquals(1, rows.size())
-        assertEquals(expectedStatus, rows[0].Status)
-        assertEquals(expectedMethod, rows[0].IvmRefreshMethod)
+        def newRows = rows.findAll { !beforeTaskIds.contains(it.TaskId.toString()) }
+        def task = !newRows.isEmpty() ? newRows[0] : (rows.isEmpty() ? null : rows[0])
+        assertNotNull(task)
+        assertEquals(expectedStatus, task.Status)
+        assertEquals(expectedMethod, task.IvmRefreshMethod)
         if (expectedFallback == null) {
-            assertTrue(rows[0].IvmFallbackReason == null || rows[0].IvmFallbackReason == "\\N",
-                    "expected no fallback reason, but got: " + rows[0].IvmFallbackReason)
+            assertTrue(task.IvmFallbackReason == null || task.IvmFallbackReason == "\\N",
+                    "expected no fallback reason, but got: " + task.IvmFallbackReason)
         } else {
-            assertEquals(expectedFallback, rows[0].IvmFallbackReason)
+            assertEquals(expectedFallback, task.IvmFallbackReason)
         }
     }
 
     def refreshComplete = { mvName ->
+        def before = taskIdsOf(mvName)
         sql """REFRESH MATERIALIZED VIEW ${mvName} COMPLETE"""
         waitingMTMVTaskFinishedByMvName(mvName)
-        assertLastTask(mvName, "SUCCESS", "COMPLETE", null)
+        assertLastTask(mvName, before, "SUCCESS", "COMPLETE", null)
     }
 
     def refreshIncremental = { mvName ->
+        def before = taskIdsOf(mvName)
         sql """REFRESH MATERIALIZED VIEW ${mvName} INCREMENTAL"""
         waitingMTMVTaskFinishedByMvName(mvName)
-        assertLastTask(mvName, "SUCCESS", "INCREMENTAL", null)
+        assertLastTask(mvName, before, "SUCCESS", "INCREMENTAL", null)
     }
 
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_agg_basic"""
@@ -244,9 +254,10 @@ suite("test_ivm_unnamed_columns") {
             continue
         }
         if (mv == "mv_unnamed_auto") {
+            def beforeAuto = taskIdsOf("mv_unnamed_auto")
             sql """REFRESH MATERIALIZED VIEW mv_unnamed_auto AUTO"""
             waitingMTMVTaskFinishedByMvName("mv_unnamed_auto")
-            assertLastTask("mv_unnamed_auto", "SUCCESS", "INCREMENTAL", null)
+            assertLastTask("mv_unnamed_auto", beforeAuto, "SUCCESS", "INCREMENTAL", null)
         } else {
             refreshIncremental(mv)
         }
@@ -631,12 +642,160 @@ suite("test_ivm_unnamed_columns") {
     sql """INSERT INTO ivm_unnamed_join_meta_l VALUES (2, 5)"""
     sql """INSERT INTO ivm_unnamed_join_meta_r VALUES (11, 5, 20)"""
     def joinMetaPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_join_meta INCREMENTAL WITH DRY RUN""")
-    assertTrue(joinMetaPopulated.rows.size() > 0)
+    def keyIdIdx = joinMetaPopulated.labels.indexOf("key_id")
+    def addIdx = joinMetaPopulated.labels.indexOf("__add_1")
+    assertTrue(keyIdIdx >= 0 && addIdx >= 0)
+    def joinDryRunPairs = joinMetaPopulated.rows.collect {
+        [(it[keyIdIdx] as Number).intValue(), (it[addIdx] as Number).longValue()]
+    }.sort { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }
+    assertEquals([[1, 21L], [2, 11L], [2, 21L]], joinDryRunPairs)
     refreshIncremental("mv_unnamed_join_meta")
+    order_qt_join_meta """SELECT key_id, __add_1 FROM mv_unnamed_join_meta"""
     def joinMetaEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_join_meta INCREMENTAL WITH DRY RUN""")
     assertEquals(0, joinMetaEmpty.rows.size())
     assertEquals(joinMetaPopulated.labels, joinMetaEmpty.labels)
     assertEquals(joinMetaPopulated.names, joinMetaEmpty.names)
     assertEquals(joinMetaPopulated.tables, joinMetaEmpty.tables)
     assertEquals(joinMetaPopulated.types, joinMetaEmpty.types)
+
+    // 21. Append-only DUP detail MV dry runs must align unnamed/long labels, apply target-column
+    // truncation coercion, omit unique-key hidden columns, and preserve two-sided JOIN origin metadata.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_dup_l"""
+    sql """DROP TABLE IF EXISTS ivm_unnamed_dup_r"""
+    sql """
+        CREATE TABLE ivm_unnamed_dup_l (
+            id INT,
+            j INT,
+            v INT,
+            s STRING
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "changelog.enable" = "true"
+        );
+    """
+    sql """
+        CREATE TABLE ivm_unnamed_dup_r (
+            id INT,
+            j INT,
+            v INT
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "changelog.enable" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_dup_l VALUES (1, 5, 10, 'hello')"""
+    sql """INSERT INTO ivm_unnamed_dup_r VALUES (10, 5, 10)"""
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_dup_detail_expr"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_dup_detail_expr
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT id, v + 1, CONCAT(s, '${longLiteral}') FROM ivm_unnamed_dup_l;
+    """
+    refreshComplete("mv_unnamed_dup_detail_expr")
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_dup_detail_trunc"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_dup_detail_trunc
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT CAST(CONCAT(s, s) AS STRING), id FROM ivm_unnamed_dup_l;
+    """
+    refreshComplete("mv_unnamed_dup_detail_trunc")
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_dup_detail_join"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_dup_detail_join
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT l.id AS key_id, r.v + 1 FROM ivm_unnamed_dup_l l JOIN ivm_unnamed_dup_r r ON l.j = r.j;
+    """
+    refreshComplete("mv_unnamed_dup_detail_join")
+
+    sql """INSERT INTO ivm_unnamed_dup_l VALUES (2, 5, 20, repeat('b', 40000))"""
+    sql """INSERT INTO ivm_unnamed_dup_r VALUES (11, 5, 20)"""
+
+    def dupExprPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_dup_detail_expr INCREMENTAL WITH DRY RUN""")
+    assertEquals(["id", "__add_1", "__concat_2"], dupExprPopulated.labels)
+    assertEquals(1, dupExprPopulated.rows.size())
+    assertEquals(2, (dupExprPopulated.rows[0][0] as Number).intValue())
+    assertEquals(21L, (dupExprPopulated.rows[0][1] as Number).longValue())
+    refreshIncremental("mv_unnamed_dup_detail_expr")
+    def dupExprEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_dup_detail_expr INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, dupExprEmpty.rows.size())
+    assertEquals(dupExprPopulated.labels, dupExprEmpty.labels)
+    assertEquals(dupExprPopulated.names, dupExprEmpty.names)
+    assertEquals(dupExprPopulated.tables, dupExprEmpty.tables)
+    assertEquals(dupExprPopulated.types, dupExprEmpty.types)
+    order_qt_dup_detail_expr """SELECT id, __add_1, length(__concat_2) FROM mv_unnamed_dup_detail_expr"""
+
+    def dupTruncPopulated = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_dup_detail_trunc INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dupTruncPopulated.size())
+    assertEquals(65533, (dupTruncPopulated[0].__cast_0 as String).length())
+    def dupTruncNoAutoCastPop = readResultMeta(
+            """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_dup_detail_trunc INCREMENTAL WITH DRY RUN""")
+    assertEquals(1, dupTruncNoAutoCastPop.rows.size())
+    assertEquals(["__cast_0", "id"], dupTruncNoAutoCastPop.labels)
+    assertEquals(80000, (dupTruncNoAutoCastPop.rows[0][0] as String).length())
+    refreshIncremental("mv_unnamed_dup_detail_trunc")
+    def dupTruncNoAutoCastEmpty = readResultMeta(
+            """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_dup_detail_trunc INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, dupTruncNoAutoCastEmpty.rows.size())
+    assertEquals(dupTruncNoAutoCastPop.labels, dupTruncNoAutoCastEmpty.labels)
+    assertEquals(dupTruncNoAutoCastPop.types, dupTruncNoAutoCastEmpty.types)
+    order_qt_dup_detail_trunc """SELECT id, length(__cast_0) FROM mv_unnamed_dup_detail_trunc"""
+
+    def dupJoinPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_dup_detail_join INCREMENTAL WITH DRY RUN""")
+    assertEquals(["key_id", "__add_1"], dupJoinPopulated.labels)
+    def dupJoinPairs = dupJoinPopulated.rows.collect {
+        [(it[0] as Number).intValue(), (it[1] as Number).longValue()]
+    }.sort { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }
+    assertEquals([[1, 21L], [2, 11L], [2, 21L]], dupJoinPairs)
+    refreshIncremental("mv_unnamed_dup_detail_join")
+    def dupJoinEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_dup_detail_join INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, dupJoinEmpty.rows.size())
+    assertEquals(dupJoinPopulated.labels, dupJoinEmpty.labels)
+    assertEquals(dupJoinPopulated.names, dupJoinEmpty.names)
+    assertEquals(dupJoinPopulated.tables, dupJoinEmpty.tables)
+    assertEquals(dupJoinPopulated.types, dupJoinEmpty.types)
+    order_qt_dup_detail_join """SELECT key_id, __add_1 FROM mv_unnamed_dup_detail_join"""
+
+    // 22. One-arm UNION ALL dry run must keep normalized UNION empty origin metadata (matching empty dry run).
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_union_meta"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_union_meta
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT id AS key_id, j + 1 FROM ivm_unnamed_join_meta_l
+           UNION ALL
+           SELECT id AS key_id, j + 1 FROM ivm_unnamed_join_meta_r;
+    """
+    refreshComplete("mv_unnamed_union_meta")
+    sql """INSERT INTO ivm_unnamed_join_meta_l VALUES (3, 7)"""
+    def unionOneArmPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_union_meta INCREMENTAL WITH DRY RUN""")
+    def unionKeyIdx = unionOneArmPopulated.labels.indexOf("key_id")
+    def unionAddIdx = unionOneArmPopulated.labels.indexOf("j + 1")
+    assertTrue(unionKeyIdx >= 0 && unionAddIdx >= 0)
+    assertEquals("key_id", unionOneArmPopulated.names[unionKeyIdx])
+    assertEquals("", unionOneArmPopulated.tables[unionKeyIdx])
+    assertEquals(1, unionOneArmPopulated.rows.size())
+    assertEquals(3, (unionOneArmPopulated.rows[0][unionKeyIdx] as Number).intValue())
+    assertEquals(8L, (unionOneArmPopulated.rows[0][unionAddIdx] as Number).longValue())
+    refreshIncremental("mv_unnamed_union_meta")
+    def unionEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_union_meta INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, unionEmpty.rows.size())
+    assertEquals(unionOneArmPopulated.labels, unionEmpty.labels)
+    assertEquals(unionOneArmPopulated.names, unionEmpty.names)
+    assertEquals(unionOneArmPopulated.tables, unionEmpty.tables)
+    assertEquals(unionOneArmPopulated.types, unionEmpty.types)
+    order_qt_union_meta """SELECT key_id, `j + 1` FROM mv_unnamed_union_meta"""
 }
