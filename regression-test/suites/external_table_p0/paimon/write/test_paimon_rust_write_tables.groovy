@@ -298,6 +298,55 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         def snapshotIds = { name ->
             sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id").collect { it[0] }
         }
+        // Keep separate runs so scanning each writer's own files cannot hide a merge error.
+        dataOptions.each { fmt, options ->
+            def append = "cross_append_" + fmt
+            def keyed = "cross_pk_" + fmt
+            def properties = """'file.format'='${fmt}', 'metadata.stats-mode'='none',
+                    'write-only'='true', 'orc.create.index'='false', ${options}"""
+            spark_paimon_multi """
+                DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.${append};
+                CREATE TABLE paimon.test_paimon_rust_tables_db.${append}
+                    (id INT, seq INT, payload STRING) USING paimon
+                    TBLPROPERTIES ('bucket'='-1', ${properties});
+                ${createPk(keyed, "seq INT, payload STRING",
+                        "'bucket'='1', 'sequence.field'='seq', " + properties)}
+                INSERT INTO paimon.test_paimon_rust_tables_db.${append} VALUES (1,10,'spark');
+                INSERT INTO paimon.test_paimon_rust_tables_db.${keyed} VALUES (1,10,'spark');
+            """
+            [append, keyed].each { name ->
+                sql "SET enable_paimon_rust_writer=false"
+                sql """INSERT INTO ${name} SELECT 1,30,'null' UNION ALL SELECT 2,10,NULL"""
+                checkWriter("Java JNI", "rust_writer_disabled")
+                def before = snapshotIds(name).last()
+                sql "SET enable_paimon_rust_writer=true"
+                sql """INSERT INTO ${name} SELECT 1,20,'stale' UNION ALL SELECT 2,20,'a, b'
+                        UNION ALL SELECT 3,10,NULL"""
+                checkWriter()
+                def history = snapshotIds(name)
+                assertEquals(3, history.size())
+                assertEquals(before, history[-2])
+                def oldRows = [[1,30,"null"],[2,10,null]]
+                def rows = [[1,30,"null"],[2,20,"a, b"],[3,10,null]]
+                if (name == append) {
+                    oldRows = [[1,10,"spark"],[1,30,"null"],[2,10,null]]
+                    rows = [[1,10,"spark"],[1,20,"stale"],[1,30,"null"],
+                            [2,10,null],[2,20,"a, b"],[3,10,null]]
+                }
+                String projection = "SELECT id,seq,payload FROM ${name}"
+                def normal = name == append && fmt != "row" ? [fmt] : ["jni"]
+                checkPaimonReaders { check ->
+                    check("${projection} ORDER BY id,seq", rows, normal, ["rust"])
+                    check("${projection} FOR VERSION AS OF ${before} ORDER BY id,seq", oldRows)
+                    check("SELECT id FROM ${name} WHERE payload IS NULL ORDER BY id",
+                            name == append ? [[2],[3]] : [[3]])
+                    check("SELECT id FROM ${name} WHERE payload='stale'", name == append ? [[1]] : [])
+                }
+                assertEquals(rows, spark_paimon("""SELECT id,seq,payload
+                        FROM paimon.test_paimon_rust_tables_db.${name} ORDER BY id,seq"""))
+            }
+        }
+
         // A snapshot keeps the greatest sequence per key. The input log must also contain
         // superseded rows, including a sequence older than the previous commit.
         dataOptions.keySet().each { data ->

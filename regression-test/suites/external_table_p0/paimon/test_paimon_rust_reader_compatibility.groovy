@@ -46,11 +46,13 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         sql "set enable_file_scanner_v2=true"
         sql "set force_jni_scanner=false"
         def profiles = new ProfileAction(context)
+        // Keep NULL and column boundaries distinct while normalizing JDBC numeric widths.
+        def cells = { List rows -> rows.collect { row -> row.collect { it?.toString() } } }
         def check = { String query, List expected, boolean rustExpected, boolean forceJni = false ->
             sql "set enable_paimon_rust_reader=false"
             sql "set force_jni_scanner=true"
             def baseline = sql(query)
-            assertEquals(expected.toString(), baseline.toString())
+            assertEquals(cells(expected), cells(baseline), query)
             sql "set enable_paimon_rust_reader=true"
             sql "set force_jni_scanner=${forceJni}"
             def actual = sql(query)
@@ -61,8 +63,11 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 required.add("PaimonRustReader")
             }
             def profile = profiles.getProfile(queryId, required)
-            assertEquals(expected.toString(), actual.toString())
+            assertEquals(cells(expected), cells(actual), query)
             assertEquals(rustExpected, profile.contains("PaimonRustReader"), query)
+            if (forceJni) {
+                assertTrue(profile.contains("PaimonJniReadBatchCalls"), query)
+            }
             return profile
         }
         def createPk = { String name, String valueColumns, String extra ->
@@ -182,7 +187,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                         sql(entry[0])
                         contains "pushdown agg=${pushdown ? entry[2] : 'NONE'}"
                     }
-                    assertEquals(entry[1].toString(), sql(entry[0]).toString())
+                    assertEquals(cells(entry[1]), cells(sql(entry[0])), entry[0].toString())
                     def queryId = sql("select last_query_id()")[0][0].toString()
                     boolean rustExpected = rust && !pushdown
                     def profile = profiles.getProfile(queryId,
@@ -288,6 +293,31 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             verify("select id,v from events\$ro order by id", [[1,11],[2,22],[3,33]])
             verify("""select id,v from events@incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
                     'incrementalBetweenScanMode'='delta')""", [[2,22]])
+        }
+
+        // Match map entries by key after reading old files with an evolved sibling column.
+        // Checking only the winning value would miss duplicate entries for the same key.
+        ["parquet", "orc", "avro"].each { fmt ->
+            String name = "map_keys_" + fmt
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.${name}
+                    (id INT, labels MAP<STRING,INT>, amounts MAP<DECIMAL(20,3),INT>, w VARCHAR(10))
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'file.format'='${fmt}', 'merge-engine'='aggregation',
+                    'fields.labels.aggregate-function'='merge_map',
+                    'fields.amounts.aggregate-function'='merge_map',
+                    'fields.w.aggregate-function'='last_value');
+                INSERT INTO paimon.${database}.${name} VALUES
+                    (1,map('null',1,'a, b',7),map(12.345,1,-1.000,8),'ab');
+                INSERT INTO paimon.${database}.${name} VALUES
+                    (1,map('null',2),map(12.345,2),'cd');
+            """
+            sql "REFRESH DATABASE ${catalog}.${database}"
+            sql "ALTER TABLE ${name} MODIFY COLUMN w VARCHAR(3) NULL"
+            check("""select map_size(labels),labels['null'],labels['a, b'],
+                    map_size(amounts),amounts[cast(12.345 as decimal(20,3))],
+                    amounts[cast(-1 as decimal(20,3))],w from ${name}""", [[2,2,7,2,2,8,"cd"]], true)
+            check("select id from ${name} where labels['null']=1", [], true)
         }
 
         // Aggregation and filtering must run in this order even if the key is not projected.
