@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
@@ -59,15 +60,24 @@ public class AITranslate extends AIFunction {
         super("ai_translate", arg0, arg1, arg2);
     }
 
+    private AITranslate(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_translate", volatileIdentity, children);
+    }
+
     @Override
     public AITranslate withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
                 "AI_TRANSLATE only accepts 2 or 3 arguments");
         if (children.size() == 2) {
-            return new AITranslate(new StringLiteral(getResourceName()),
-                    children.get(0), children.get(1));
+            return new AITranslate(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0), children.get(1)));
         }
-        return new AITranslate(children.get(0), children.get(1), children.get(2));
+        return new AITranslate(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AITranslate withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AITranslate(volatileIdentity, children);
     }
 
     @Override

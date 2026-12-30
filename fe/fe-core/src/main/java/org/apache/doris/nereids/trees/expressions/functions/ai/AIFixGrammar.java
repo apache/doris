@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
@@ -56,14 +57,24 @@ public class AIFixGrammar extends AIFunction {
         super("ai_fixgrammar", arg0, arg1);
     }
 
+    private AIFixGrammar(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_fixgrammar", volatileIdentity, children);
+    }
+
     @Override
     public AIFixGrammar withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
                 "AI_FIXGRAMMAR only accepts 1 or 2 arguments");
         if (children.size() == 1) {
-            return new AIFixGrammar(new StringLiteral(getResourceName()), children.get(0));
+            return new AIFixGrammar(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0)));
         }
-        return new AIFixGrammar(children.get(0), children.get(1));
+        return new AIFixGrammar(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AIFixGrammar withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AIFixGrammar(volatileIdentity, children);
     }
 
     @Override

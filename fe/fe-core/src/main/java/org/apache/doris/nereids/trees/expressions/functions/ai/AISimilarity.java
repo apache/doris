@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.FloatType;
@@ -60,15 +61,24 @@ public class AISimilarity extends AIFunction {
         super("ai_similarity", arg0, arg1, arg2);
     }
 
+    private AISimilarity(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_similarity", volatileIdentity, children);
+    }
+
     @Override
     public AISimilarity withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
                 "AI_SIMILARITY only accepts 2 or 3 arguments");
         if (children.size() == 2) {
-            return new AISimilarity(new StringLiteral(getResourceName()),
-                    children.get(0), children.get(1));
+            return new AISimilarity(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0), children.get(1)));
         }
-        return new AISimilarity(children.get(0), children.get(1), children.get(2));
+        return new AISimilarity(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AISimilarity withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AISimilarity(volatileIdentity, children);
     }
 
     @Override

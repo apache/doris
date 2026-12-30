@@ -23,6 +23,7 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -74,15 +75,24 @@ public class Embed extends AIFunction {
         super("embed", arg0, arg1);
     }
 
+    private Embed(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("embed", volatileIdentity, children);
+    }
+
     @Override
     public Embed withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() >= 1 && children.size() <= 2,
                 "Function EMBED only accepts 1 or 2 arguments");
         if (children.size() == 1) {
-            return new Embed(new StringLiteral(getResourceName()),
-                    children.get(0));
+            return new Embed(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0)));
         }
-        return new Embed(children.get(0), children.get(1));
+        return new Embed(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public Embed withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new Embed(volatileIdentity, children);
     }
 
     @Override

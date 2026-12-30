@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
@@ -60,15 +61,24 @@ public class AIMask extends AIFunction {
         super("ai_mask", arg0, arg1, arg2);
     }
 
+    private AIMask(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_mask", volatileIdentity, children);
+    }
+
     @Override
     public AIMask withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
                 "AI_Mask only accepts 2 or 3 arguments");
         if (children.size() == 2) {
-            return new AIMask(new StringLiteral(getResourceName()),
-                    children.get(0), children.get(1));
+            return new AIMask(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0), children.get(1)));
         }
-        return new AIMask(children.get(0), children.get(1), children.get(2));
+        return new AIMask(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AIMask withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AIMask(volatileIdentity, children);
     }
 
     @Override
