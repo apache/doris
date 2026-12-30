@@ -20,6 +20,7 @@ package org.apache.doris.datasource.connector.converter;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
@@ -27,7 +28,10 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -48,13 +52,17 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateV2Type;
@@ -78,6 +86,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Predicate;
 
 /**
@@ -416,6 +425,80 @@ public class WriteConstraintExtractorTest {
         Assertions.assertEquals(7L, ((ConnectorLiteral) predicate.getRight()).getValue());
         Assertions.assertFalse(WriteConstraintExtractor.extractCompletePredicate(
                 project, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void externalSourceRequiresDistinctPhysicalTableRegardlessOfSnapshotId() {
+        ExternalTable table = targetTableWithId();
+        ExternalTable other = Mockito.mock(ExternalTable.class);
+        Mockito.when(other.getId()).thenReturn(2L);
+        SlotReference target = externalSlot(table, "id");
+        SlotReference source = externalSlot(other, "id");
+        Plan join = new LogicalJoin<>(JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(target, source)),
+                ImmutableList.of(new EqualTo(target, new IntegerLiteral(7))),
+                fileScan(table, target), fileScan(other, source), null);
+        UUID uuid = UUID.randomUUID();
+        StatementContext statement = Mockito.mock(StatementContext.class);
+        Mockito.when(statement.getSnapshot(table, Optional.empty(), Optional.empty())).thenReturn(
+                Optional.of(PluginDrivenMvccSnapshot.deferred(ConnectorMvccSnapshot.builder()
+                        .tableUuid(uuid).snapshotId(1).build())));
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(statement);
+        context.setThreadLocalInfo();
+        try {
+            Assertions.assertFalse(WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION).isPresent());
+            Mockito.when(statement.getSnapshot(other, Optional.empty(), Optional.empty())).thenReturn(
+                    Optional.of(PluginDrivenMvccSnapshot.deferred(ConnectorMvccSnapshot.builder()
+                            .tableUuid(uuid).snapshotId(2).build())));
+            Assertions.assertFalse(WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION).isPresent());
+            Mockito.when(statement.getSnapshot(other, Optional.empty(), Optional.empty())).thenReturn(
+                    Optional.of(PluginDrivenMvccSnapshot.deferred(ConnectorMvccSnapshot.builder()
+                            .tableUuid(UUID.randomUUID()).snapshotId(1).build())));
+            Assertions.assertTrue(WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION).isPresent());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    private LogicalFileScan fileScan(ExternalTable table, SlotReference slot) {
+        return new LogicalFileScan(new RelationId((int) table.getId()), table, ImmutableList.of("db1"),
+                ImmutableList.of(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.of(ImmutableList.of(slot)));
+    }
+
+    @Test
+    public void deleteRequiresRowLocalSelectionEvenWithATargetFilter() {
+        ExternalTable table = targetTableWithId();
+        SlotReference id = externalSlot(table, "id");
+        Plan filter = filterOver(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), id);
+        LogicalExternalRowLevelDeleteSink<Plan> sink = new LogicalExternalRowLevelDeleteSink<>(
+                Mockito.mock(ExternalDatabase.class), table, ImmutableList.of(), ImmutableList.of(id),
+                Optional.empty(), Optional.empty(), filter);
+        ConnectorPredicate independent = WriteConstraintExtractor.extract(sink, TARGET_ID, NO_EXCLUSION).orElseThrow();
+        Assertions.assertTrue(independent.isRowLocalDelete());
+        Assertions.assertTrue(independent.getExpression() instanceof ConnectorComparison);
+
+        Plan limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, filter);
+        Assertions.assertFalse(WriteConstraintExtractor.extract(sink.withChildren(ImmutableList.of(limit)),
+                TARGET_ID, NO_EXCLUSION).isPresent());
+
+        // A per-row comparison does not need to be convertible into a conflict filter.
+        Plan scalar = filterOver(ImmutableSet.of(new EqualTo(id, externalSlot(table, "v"))), id);
+        ConnectorPredicate unsupported = WriteConstraintExtractor.extract(sink.withChildren(ImmutableList.of(scalar)),
+                TARGET_ID, NO_EXCLUSION).orElseThrow();
+        Assertions.assertTrue(unsupported.isRowLocalDelete());
+        Assertions.assertNull(unsupported.getExpression());
+
+        Plan join = new LogicalJoin<>(JoinType.INNER_JOIN, ImmutableList.of(),
+                ImmutableList.of(new EqualTo(id, new IntegerLiteral(1))), filter,
+                new LogicalEmptyRelation(new RelationId(1), ImmutableList.of()), null);
+        ConnectorPredicate joined = WriteConstraintExtractor.extract(sink.withChildren(ImmutableList.of(join)),
+                TARGET_ID, NO_EXCLUSION).orElseThrow();
+        Assertions.assertFalse(joined.isRowLocalDelete());
     }
 
     @Test

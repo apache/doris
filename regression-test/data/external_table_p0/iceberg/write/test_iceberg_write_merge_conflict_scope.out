@@ -29,3 +29,28 @@
 1	10	100
 1	20	200
 
+-- !alias_conflict --
+0	0	0
+1	10	0
+1	20	1
+
+-- !alias_retry --
+0	0	0
+1	10	2
+1	20	1
+
+-- !independent_source --
+0	0	0
+1	10	8
+1	20	3
+
+-- !delete_conflict --
+2
+3
+
+-- !delete_retry --
+3
+
+-- !independent_deletes --
+3
+

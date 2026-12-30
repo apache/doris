@@ -3106,7 +3106,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true)
+                .tableUuid(pin.tableUuid).snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true)
                 .statistics(pin.statistics);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
@@ -3162,7 +3162,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
         return new IcebergLatestSnapshotCache.CachedSnapshot(
                 current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle,
-                IcebergPuffinStatistics.read(table, current));
+                IcebergPuffinStatistics.read(table, current), IcebergWritePlanProvider.tableUuid(table));
     }
 
     /**
@@ -3198,6 +3198,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.empty();
                 }
                 return Optional.of(ConnectorMvccSnapshot.builder()
+                        .tableUuid(IcebergWritePlanProvider.tableUuid(table))
                         .snapshotId(id)
                         .statistics(IcebergPuffinStatistics.read(table, snapshot))
                         .schemaId(snapshot.schemaId())
@@ -3215,6 +3216,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 }
                 Snapshot snapshot = table.snapshot(snapshotId);
                 return Optional.of(ConnectorMvccSnapshot.builder()
+                        .tableUuid(IcebergWritePlanProvider.tableUuid(table))
                         .snapshotId(snapshotId)
                         .statistics(IcebergPuffinStatistics.read(table, snapshot))
                         .schemaId(snapshot.schemaId())
@@ -3251,6 +3253,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         long schemaId = SnapshotUtil.schemaFor(table, refName).schemaId();
         return Optional.of(ConnectorMvccSnapshot.builder()
+                .tableUuid(IcebergWritePlanProvider.tableUuid(table))
                 .snapshotId(ref.snapshotId())
                 .statistics(IcebergPuffinStatistics.read(table, table.snapshot(ref.snapshotId())))
                 .schemaId(schemaId)

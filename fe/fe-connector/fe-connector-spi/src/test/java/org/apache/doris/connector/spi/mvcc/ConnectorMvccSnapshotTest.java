@@ -20,6 +20,8 @@ package org.apache.doris.connector.spi.mvcc;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.UUID;
+
 /**
  * Contracts for the additive {@code schemaId} field on {@link ConnectorMvccSnapshot}
  * (B5b schema-at-pinned-snapshot support).
@@ -31,6 +33,18 @@ import org.junit.jupiter.api.Test;
  * fields must round-trip unchanged so adding the field did not perturb them.</p>
  */
 public class ConnectorMvccSnapshotTest {
+
+    @Test
+    public void physicalIdentityIsOptionalAndIndependentOfSnapshotId() {
+        UUID uuid = UUID.randomUUID();
+        ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder().tableUuid(uuid).snapshotId(7).build();
+        ConnectorMvccSnapshot unknown = ConnectorMvccSnapshot.builder().snapshotId(7).build();
+        Assertions.assertTrue(unknown.getTableUuid().isEmpty());
+        Assertions.assertEquals(uuid, pin.getTableUuid().orElseThrow());
+        Assertions.assertNotEquals(pin, unknown);
+        Assertions.assertNotEquals(pin, ConnectorMvccSnapshot.builder().tableUuid(UUID.randomUUID())
+                .snapshotId(7).build());
+    }
 
     @Test
     public void schemaPublicationRequiresExplicitOptIn() {

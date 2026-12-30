@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 
 import org.apache.iceberg.catalog.TableIdentifier;
 
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -60,6 +61,7 @@ final class IcebergLatestSnapshotCache {
     /** Immutable atomic pin for the latest snapshot/schema and its resolved-empty partition style. */
     static final class CachedSnapshot {
         final long snapshotId;
+        final UUID tableUuid;
         final long schemaId;
         final ConnectorSnapshotStatistics statistics;
         final ConnectorMvccPartitionView.Style emptyPartitionStyle;
@@ -71,6 +73,12 @@ final class IcebergLatestSnapshotCache {
 
         CachedSnapshot(long snapshotId, long schemaId,
                 ConnectorMvccPartitionView.Style emptyPartitionStyle, ConnectorSnapshotStatistics statistics) {
+            this(snapshotId, schemaId, emptyPartitionStyle, statistics, null);
+        }
+
+        CachedSnapshot(long snapshotId, long schemaId, ConnectorMvccPartitionView.Style emptyPartitionStyle,
+                ConnectorSnapshotStatistics statistics, UUID tableUuid) {
+            this.tableUuid = tableUuid;
             this.statistics = statistics;
             this.snapshotId = snapshotId;
             this.schemaId = schemaId;

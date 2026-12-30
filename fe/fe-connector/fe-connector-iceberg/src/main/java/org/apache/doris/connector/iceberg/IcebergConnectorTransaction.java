@@ -1335,9 +1335,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             rowDelta.validateNoConflictingDataFiles();
         }
         rowDelta.validateDeletedFiles();
-        // V2 position deletes are additive. UPDATE and MERGE can resurrect a concurrently deleted
-        // row, and a V3 DELETE replaces existing deletion vectors, so those must validate new deletes.
-        if (writeOperation != WriteOperation.DELETE || shouldRewritePreviousDeleteFiles()) {
+        // V2 positions compose only when another delete cannot change which rows this DELETE selects.
+        // LIMIT can select a different next row. V3 also replaces existing deletion vectors.
+        if (writeOperation != WriteOperation.DELETE || shouldRewritePreviousDeleteFiles()
+                || writeConstraint == null || !writeConstraint.isRowLocalDelete()) {
             rowDelta.validateNoConflictingDeleteFiles();
         }
         if (!referencedDataFiles.isEmpty()) {

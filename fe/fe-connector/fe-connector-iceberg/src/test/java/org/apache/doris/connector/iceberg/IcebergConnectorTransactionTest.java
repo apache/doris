@@ -2114,6 +2114,8 @@ public class IcebergConnectorTransactionTest {
             "UPDATE,serializable,eu,region,true,true,false",
             "UPDATE,snapshot,eu,id,true,true,true",
             "UPDATE,snapshot,eu,region,true,true,false",
+            "DELETE,serializable,eu,all,true,true,true",
+            "DELETE,snapshot,eu,all,true,true,true",
             "DELETE,serializable,eu,id,true,true,false",
             "DELETE,serializable,eu,region,true,true,false",
             "DELETE,snapshot,eu,id,true,true,false",
@@ -2154,10 +2156,11 @@ public class IcebergConnectorTransactionTest {
                         new ConnectorColumnRef("region", ConnectorType.of("STRING")),
                         new ConnectorLiteral(ConnectorType.of("STRING"), "us"))));
             } else if ("id".equals(predicate)) {
-                txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
-                        ConnectorComparison.Operator.GT,
+                ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.GT,
                         new ConnectorColumnRef("id", ConnectorType.of("INT")),
-                        new ConnectorLiteral(ConnectorType.of("INT"), 0))));
+                        new ConnectorLiteral(ConnectorType.of("INT"), 0));
+                txn.applyWriteConstraint(operation == WriteOperation.DELETE
+                        ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
             }
             // Interleave independent transactions deterministically: read, concurrent write, commit.
             Set<String> expectedFiles = new HashSet<>(Collections.singleton(seed));
@@ -2229,6 +2232,51 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"serializable,true", "snapshot,true", "serializable,false", "snapshot,false"})
+    public void concurrentV2DeletesOnOneFileRequireIndependentSelection(String isolation, boolean rowLocal)
+            throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "positions");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write.delete.isolation-level", isolation));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "data.parquet";
+        String ours = location + "ours.parquet";
+        String other = location + "other.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), data, 3L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "positions", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            // Even a target filter does not prove independence. A join can also supply one.
+            ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                    new ConnectorLiteral(ConnectorType.of("INT"), 2));
+            txn.applyWriteConstraint(rowLocal
+                    ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
+            txn.addCommitData(commitBytes(positionDeleteItem(ours, 1L, data)));
+            catalog.loadTable(id).newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec())
+                    .ofPositionDeletes().withPath(other).withFormat(FileFormat.PARQUET)
+                    .withFileSizeInBytes(128L).withRecordCount(1L).withReferencedDataFile(data).build()).commit();
+            if (rowLocal) {
+                txn.commit();
+            } else {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            }
+            Set<String> deletes = new HashSet<>();
+            try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+                for (FileScanTask task : tasks) {
+                    Assertions.assertEquals(data, task.file().location());
+                    task.deletes().forEach(file -> deletes.add(file.location()));
+                }
+            }
+            Assertions.assertEquals(rowLocal ? Set.of(ours, other) : Set.of(other), deletes);
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"serializable", "snapshot"})
     public void deleteCannotReplaceConcurrentDeletionVector(String isolation) {
         InMemoryCatalog catalog = freshCatalog();
@@ -2242,6 +2290,7 @@ public class IcebergConnectorTransactionTest {
         IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
         try {
             txn.beginWrite(SESSION, "db1", "dv", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(null));
             TIcebergCommitData delete = positionDeleteItem(location + "ours.puffin", 1L, data);
             delete.setFileContent(TFileContent.DELETION_VECTOR);
             delete.setContentOffset(0L);

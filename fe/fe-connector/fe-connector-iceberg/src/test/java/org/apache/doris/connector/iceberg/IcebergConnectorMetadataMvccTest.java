@@ -255,11 +255,13 @@ public class IcebergConnectorMetadataMvccTest {
                 new GenericBlobMetadata("other", f.s2, 2, List.of(1), Map.of("ndv", "8")));
         IcebergConnectorMetadata md = metadataFor(f.table, new RecordingIcebergCatalogOps());
         ConnectorMvccSnapshot latest = md.beginQuerySnapshot(null, handle()).orElseThrow();
+        Assertions.assertEquals(f.table.uuid(), latest.getTableUuid().orElseThrow());
         Assertions.assertEquals(2, latest.getStatistics().rowCount());
         Assertions.assertEquals(Map.of(2, new ColumnNdv(2, f.tsS2)), latest.getStatistics().columnNdvs());
         for (ConnectorTimeTravelSpec spec : List.of(ConnectorTimeTravelSpec.snapshotId(String.valueOf(f.s1)),
                 ConnectorTimeTravelSpec.tag("tag1"))) {
             ConnectorMvccSnapshot pin = md.resolveTimeTravel(null, handle(), spec).orElseThrow();
+            Assertions.assertEquals(latest.getTableUuid(), pin.getTableUuid());
             Assertions.assertEquals(1, pin.getStatistics().rowCount());
             Assertions.assertEquals(Map.of(2, new ColumnNdv(1, f.table.snapshot(f.s1).timestampMillis())),
                     pin.getStatistics().columnNdvs());

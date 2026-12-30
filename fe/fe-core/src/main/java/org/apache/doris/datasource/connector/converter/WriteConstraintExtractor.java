@@ -23,11 +23,17 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
@@ -36,6 +42,8 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
@@ -49,6 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Predicate;
 
 /**
@@ -80,19 +89,99 @@ public final class WriteConstraintExtractor {
      * @param targetTableId the id of the target table whose own-column conjuncts are kept
      * @param exclusion a predicate marking slots to exclude (synthetic {@code $row_id} / metadata columns);
      *                  a conjunct referencing any excluded slot is dropped. May be {@code null} (no exclusion).
-     * @return the neutral predicate over the target table's own columns, or empty when none survive
+     * @return the target predicate or row-local DELETE proof, or empty when neither can be established
      */
     public static Optional<ConnectorPredicate> extract(Plan analyzedPlan, long targetTableId,
             Predicate<SlotReference> exclusion) {
         if (analyzedPlan == null) {
             return Optional.empty();
         }
+        Plan plan = analyzedPlan;
+        Plan source = null;
+        boolean rowLocalDelete = plan instanceof LogicalExternalRowLevelDeleteSink;
         List<Expression> candidates = new ArrayList<>();
-        Optional<LogicalCatalogRelation> scan = collectTargetConditions(analyzedPlan, targetTableId, candidates);
-        if (!scan.isPresent()) {
+        while (!(plan instanceof LogicalCatalogRelation)) {
+            if (hasSubquery(plan)) {
+                return Optional.empty();
+            }
+            if (plan instanceof LogicalJoin) {
+                // MergeUtils places the target on the left. A preserved target row need not match ON.
+                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+                JoinType type = join.getJoinType();
+                if (source != null || join.isMarkJoin()
+                        || (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN)) {
+                    return Optional.empty();
+                }
+                source = join.right();
+                rowLocalDelete = false;
+                // A filter above the join selects actions after matching. It cannot restrict the read.
+                candidates.clear();
+                join.getOnClauseCondition().ifPresent(on -> candidates.addAll(ExpressionUtils.extractConjunction(on)));
+            } else if (plan instanceof LogicalFilter) {
+                candidates.addAll(((LogicalFilter<?>) plan).getConjuncts());
+            } else if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
+                    && !(plan instanceof LogicalCheckPolicy) && !(plan instanceof LogicalSubQueryAlias)) {
+                return Optional.empty();
+            }
+            if (rowLocalDelete && plan.getExpressions().stream().anyMatch(expr -> expr.containsNondeterministic()
+                    || expr.anyMatch(node -> node instanceof WindowExpression || node instanceof AggregateFunction))) {
+                rowLocalDelete = false;
+            }
+            plan = plan.child(0);
+        }
+        LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
+        if (scan.getTable().getId() != targetTableId || (source != null && mayReadTarget(source, scan))) {
             return Optional.empty();
         }
-        Set<ExprId> targetSlots = scan.get().getOutputExprIdSet();
+        Optional<ConnectorExpression> filter = convertTargetFilter(candidates, scan, exclusion);
+        if (rowLocalDelete) {
+            // An unsupported scalar filter still makes its decision independently for each row.
+            return Optional.of(ConnectorPredicate.forRowLocalDelete(filter.orElse(null)));
+        }
+        return filter.map(ConnectorPredicate::new);
+    }
+
+    private static boolean hasSubquery(Plan plan) {
+        return plan.getExpressions().stream().anyMatch(expr -> expr.anyMatch(node -> node instanceof SubqueryExpr));
+    }
+
+    // Doris IDs are catalog-local. Only distinct physical identities prove an external source independent.
+    private static boolean mayReadTarget(Plan source, LogicalCatalogRelation target) {
+        Optional<UUID> targetUuid = tableUuid(target);
+        return source.anyMatch(node -> {
+            if (node instanceof LogicalCTEConsumer || hasSubquery((Plan) node)) {
+                return true;
+            }
+            if (!(node instanceof LogicalCatalogRelation)) {
+                return false;
+            }
+            LogicalCatalogRelation relation = (LogicalCatalogRelation) node;
+            if (relation.getTable().getId() == target.getTable().getId()) {
+                return true;
+            }
+            if (!(relation.getTable() instanceof ExternalTable)) {
+                return false;
+            }
+            Optional<UUID> sourceUuid = tableUuid(relation);
+            return !targetUuid.isPresent() || !sourceUuid.isPresent() || targetUuid.equals(sourceUuid);
+        });
+    }
+
+    private static Optional<UUID> tableUuid(LogicalCatalogRelation relation) {
+        if (!(relation instanceof LogicalFileScan)) {
+            return Optional.empty();
+        }
+        LogicalFileScan scan = (LogicalFileScan) relation;
+        return MvccUtil.getSnapshotFromContext(scan.getTable(), scan.getTableSnapshot(), scan.getScanParams())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(PluginDrivenMvccSnapshot.class::cast)
+                .flatMap(pin -> pin.getConnectorSnapshot().getTableUuid());
+    }
+
+    private static Optional<ConnectorExpression> convertTargetFilter(List<Expression> candidates,
+            LogicalCatalogRelation scan, Predicate<SlotReference> exclusion) {
+        Set<ExprId> targetSlots = scan.getOutputExprIdSet();
+        long targetTableId = scan.getTable().getId();
         List<ConnectorExpression> converted = new ArrayList<>();
         for (Expression conjunct : candidates) {
             if (!isExactPhysicalTargetPredicate(conjunct, targetTableId, exclusion)
@@ -108,8 +197,7 @@ public final class WriteConstraintExtractor {
         if (converted.isEmpty()) {
             return Optional.empty();
         }
-        ConnectorExpression combined = converted.size() == 1 ? converted.get(0) : new ConnectorAnd(converted);
-        return Optional.of(new ConnectorPredicate(combined));
+        return Optional.of(converted.size() == 1 ? converted.get(0) : new ConnectorAnd(converted));
     }
 
     private static Expression normalizeTimestampLiteralCast(Expression expression) {
@@ -124,40 +212,6 @@ public final class WriteConstraintExtractor {
             return ((Literal) child).checkedCastTo(expression.getDataType());
         }
         return expression;
-    }
-
-    /**
-     * MergeUtils.buildMergeJoin places the target on the left. Only matched target rows can contribute
-     * on that side of an inner or right outer join. A second target read can affect the source even
-     * outside the match condition, so self-joins and unresolved CTE sources retain full validation.
-     */
-    private static Optional<LogicalCatalogRelation> collectTargetConditions(Plan plan, long targetTableId,
-            List<Expression> candidates) {
-        boolean seenJoin = false;
-        while (!(plan instanceof LogicalCatalogRelation)) {
-            if (plan instanceof LogicalJoin) {
-                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
-                JoinType type = join.getJoinType();
-                if (seenJoin || join.isMarkJoin() || (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN)
-                        || join.right().anyMatch(node -> node instanceof LogicalCTEConsumer
-                                || (node instanceof LogicalCatalogRelation
-                                && ((LogicalCatalogRelation) node).getTable().getId() == targetTableId))) {
-                    return Optional.empty();
-                }
-                seenJoin = true;
-                // A filter above the join selects actions after matching. It cannot restrict the read.
-                candidates.clear();
-                join.getOnClauseCondition().ifPresent(on -> candidates.addAll(ExpressionUtils.extractConjunction(on)));
-            } else if (plan instanceof LogicalFilter) {
-                candidates.addAll(((LogicalFilter<?>) plan).getConjuncts());
-            } else if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
-                    && !(plan instanceof LogicalCheckPolicy) && !(plan instanceof LogicalSubQueryAlias)) {
-                return Optional.empty();
-            }
-            plan = plan.child(0);
-        }
-        LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
-        return scan.getTable().getId() == targetTableId ? Optional.of(scan) : Optional.empty();
     }
 
     /**

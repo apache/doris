@@ -82,7 +82,8 @@ import java.util.Set;
  * legacy {@code IcebergConflictDetectionFilterUtils.convertPredicateToIcebergExpression}, a strictly different
  * matrix: it additionally pushes {@code ConnectorIsNull} / {@code ConnectorBetween}, restricts
  * {@code ConnectorNot} to {@code NOT(IS NULL)}, guards {@code ConnectorOr} to a single column, applies
- * structural/UUID guards, and drops NE / bare booleans / integral ordered ranges.
+ * structural/UUID guards, and drops NE and bare booleans. Integral ranges require a known partition
+ * spec history with no truncate transform on the filtered field.
  * Scan mode (the default) is unchanged.</p>
  *
  * <p>A third mode — {@code Mode.REWRITE} (P6.6-FIX-H9) — lowers the {@code WHERE} of {@code rewrite_data_files}
