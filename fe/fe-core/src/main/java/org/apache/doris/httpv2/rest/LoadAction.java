@@ -29,7 +29,6 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.LoadException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
-import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.entity.RestBaseResult;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.httpv2.util.HttpHeaderUtils;
@@ -57,7 +56,6 @@ import org.apache.commons.validator.routines.InetAddressValidator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
@@ -90,19 +88,6 @@ public class LoadAction extends RestBaseController {
     private ExecuteEnv execEnv = ExecuteEnv.getInstance();
 
     private int lastSelectedBackendIndex = 0;
-
-    @RequestMapping(path = "/api/{" + DB_KEY + "}/{" + TABLE_KEY + "}/_load", method = RequestMethod.PUT)
-    public Object load(HttpServletRequest request, HttpServletResponse response,
-            @PathVariable(value = DB_KEY) String db, @PathVariable(value = TABLE_KEY) String table) {
-        if (Config.disable_mini_load) {
-            ResponseEntity entity = ResponseEntityBuilder.notFound("The mini load operation has been"
-                    + " disabled by default, if you need to add disable_mini_load=false in fe.conf.");
-            return entity;
-        } else {
-            executeCheckPassword(request, response);
-            return executeWithoutPassword(request, response, db, table, false, false);
-        }
-    }
 
     @RequestMapping(path = "/api/{" + DB_KEY + "}/{" + TABLE_KEY + "}/_stream_load", method = RequestMethod.PUT)
     public Object streamLoad(HttpServletRequest request,
