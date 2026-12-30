@@ -300,7 +300,12 @@ public class HboUtils {
      */
     public static Optional<PlanNodeAndHash> getHboPlanNodeAndHash(AbstractPlan planNode,
             GroupStructInfo.LiteralMode mode) {
-        Optional<String> fingerprint = GroupStructInfo.fingerprintOfPlanNode(planNode, mode);
+        return getHboPlanNodeAndHash(planNode, mode, null);
+    }
+
+    static Optional<PlanNodeAndHash> getHboPlanNodeAndHash(AbstractPlan planNode,
+            GroupStructInfo.LiteralMode mode, GroupStructInfo.ConditionKeyCache cache) {
+        Optional<String> fingerprint = GroupStructInfo.fingerprintOfPlanNode(planNode, mode, cache);
         return fingerprint.map(hash -> new PlanNodeAndHash(planNode, Optional.of(hash)));
     }
 

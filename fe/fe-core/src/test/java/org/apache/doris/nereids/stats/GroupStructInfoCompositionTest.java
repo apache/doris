@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.stats;
 
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.Memo;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -26,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
@@ -44,9 +46,11 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.Hashing;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +114,63 @@ public class GroupStructInfoCompositionTest {
         }
         Assertions.assertEquals(describedOnce, GroupStructInfo.getDescribedGroupCount(),
                 "a group was described again after it had been built");
+    }
+
+    @Test
+    void testParentReusesConditionBytesWithoutChangingEitherFingerprint() {
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "t", 0);
+        IntegerLiteral literal = Mockito.spy(new IntegerLiteral(42));
+        EqualTo condition = new EqualTo(scan.getOutput().get(0), literal);
+        LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(ImmutableSet.of(condition), scan);
+        LogicalLimit<?> plan = new LogicalLimit<>(5, 0, LimitPhase.ORIGIN, filter);
+        Group root = new Memo(null, plan).getRoot();
+        GroupStructInfo parent = GroupStructInfo.of(root);
+        GroupStructInfo child = GroupStructInfo.of(root.getFirstLogicalExpression().child(0));
+        GroupStructInfo reference = GroupStructInfo.of(new Memo(null, plan).getRoot());
+        Assertions.assertTrue(parent.isValid(), parent.getSkipReason());
+        String exact = reference.getFingerprint(WITH_LITERAL);
+        String folded = reference.getFingerprint(NO_LITERAL);
+        Assertions.assertNotEquals(exact, folded);
+
+        CascadesContext context = CascadesContext.initTempContext();
+        context.toMemo();
+        GroupStructInfo.ConditionKeyCache cache = context.getHboConditionKeyCache();
+        Assertions.assertNotSame(cache, CascadesContext.initTempContext().getHboConditionKeyCache());
+        Mockito.clearInvocations(literal);
+        child.getFingerprint(WITH_LITERAL, cache);
+        Mockito.verify(literal).getValue();
+        Mockito.clearInvocations(literal);
+        Assertions.assertEquals(exact, parent.getFingerprint(WITH_LITERAL, context.getHboConditionKeyCache()));
+        Mockito.verify(literal, Mockito.never()).getValue();
+        Assertions.assertEquals(folded, parent.getFingerprint(NO_LITERAL, cache));
+
+        context.releaseMemo();
+        Assertions.assertNotSame(cache, context.getHboConditionKeyCache());
+    }
+
+    @Test
+    void testEqualSlotsWithDifferentQualifiersHaveDistinctConditionKeys() {
+        SlotReference slot = (SlotReference) PlanConstructor.newLogicalOlapScan(0, "t", 0).getOutput().get(0);
+        SlotReference alias = slot.withQualifier(ImmutableList.of("other"));
+        Assertions.assertEquals(slot, alias);
+        GroupStructInfo.ConditionKeyCache cache = new GroupStructInfo.ConditionKeyCache();
+        byte[] first = cache.getOrCompute(slot, WITH_LITERAL);
+        Assertions.assertSame(first, cache.getOrCompute(slot, WITH_LITERAL));
+        Assertions.assertFalse(Arrays.equals(first, cache.getOrCompute(alias, WITH_LITERAL)));
+    }
+
+    @Test
+    void testLargeConditionStillEncodesWhenCacheBudgetIsExhausted() {
+        GroupStructInfo.ConditionKeyCache cache = new GroupStructInfo.ConditionKeyCache();
+        StringLiteral first = new StringLiteral("a".repeat(150 * 1024));
+        StringLiteral second = new StringLiteral("b".repeat(150 * 1024));
+        byte[] saved = cache.getOrCompute(first, WITH_LITERAL);
+        byte[] skipped = cache.getOrCompute(second, WITH_LITERAL);
+        byte[] retried = cache.getOrCompute(second, WITH_LITERAL);
+        Assertions.assertNotSame(skipped, retried);
+        Assertions.assertArrayEquals(skipped, retried);
+        Assertions.assertSame(saved, cache.getOrCompute(first, WITH_LITERAL));
+        Assertions.assertSame(cache.getOrCompute(second, NO_LITERAL), cache.getOrCompute(second, NO_LITERAL));
     }
 
     private static String tokenOf(String canonical) {
