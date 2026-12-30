@@ -29,7 +29,6 @@
 #include "common/check.h"
 #include "common/config.h"
 #include "format/format_common.h"
-#include "format_v2/parquet/authenticated_footer_cache.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
@@ -48,6 +47,7 @@
 #include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/thread_context.h"
 #include "util/coding.h"
+#include "util/lru_cache.h"
 #include "util/slice.h"
 #include "util/thrift_util.h"
 #include "util/time.h"
@@ -477,12 +477,9 @@ Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string
     return Status::OK();
 }
 
-size_t authenticated_footer_charge(const NativeParquetMetadata& metadata,
-                                   const std::string& identity, const TFileEncryptionInfo& info) {
-    // Keep the existing budget for the LRU key and the overlapping in-flight identity.
-    return metadata.estimated_cache_bytes() + 1024 + identity.size() * 2 +
-           retained_key_bytes(info, true);
-}
+struct CachedFooter final : LRUCacheValueBase {
+    std::shared_ptr<const NativeParquetMetadata> metadata;
+};
 
 } // namespace
 
@@ -573,23 +570,45 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             return Status::OK();
         };
         if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
-            auto cache = scan_cache->get<AuthenticatedFooterCache>(
-                    "parquet-authenticated-footers",
-                    [] { return std::make_shared<AuthenticatedFooterCache>(); });
-            bool cold = false;
-            RETURN_IF_ERROR(cache->get_or_load(
-                    file_identity, &loaded->metadata_owner,
-                    [&](AuthenticatedFooterCache::Metadata* owner) -> Status {
-                        cold = true;
-                        std::unique_ptr<NativeParquetMetadata> parsed;
-                        RETURN_IF_ERROR(parse(&parsed));
-                        auto charge = authenticated_footer_charge(*parsed, file_identity,
-                                                                  *encryption_info);
-                        *owner = cache->put(file_identity, std::move(parsed), charge);
-                        return Status::OK();
-                    }));
+            constexpr uint32_t MAX_FOOTERS = 8;
+            auto cache = scan_cache->get<LRUCache>("parquet-authenticated-footers", [] {
+                auto lru = std::make_shared<LRUCache>(LRUCacheType::SIZE);
+                lru->set_capacity(64ULL << 20);
+                lru->set_element_count_capacity(MAX_FOOTERS);
+                return lru;
+            });
+            const CacheKey key(file_identity);
+            const auto hash = key.hash(key.data(), key.size(), 0);
+            if (auto* handle = cache->lookup(key, hash)) {
+                // Readers keep the immutable metadata without pinning the LRU entry.
+                auto* value =
+                        static_cast<CachedFooter*>(reinterpret_cast<LRUHandle*>(handle)->value);
+                loaded->metadata_owner = value->metadata;
+                cache->release(handle);
+                ++native_footer_cache_hits;
+            } else {
+                // Concurrent misses may parse independently. Publish only a verified, charged footer.
+                std::unique_ptr<NativeParquetMetadata> parsed;
+                RETURN_IF_ERROR(parse(&parsed));
+                loaded->metadata_owner = std::move(parsed);
+                // SIZE accounts for the handle and key. An oversize footer stays reader-local.
+                const auto charge = loaded->metadata_owner->estimated_cache_bytes() +
+                                    sizeof(CachedFooter) +
+                                    retained_key_bytes(*encryption_info, true);
+                if (charge <= cache->max_entry_charge(key)) {
+                    auto value = std::make_unique<CachedFooter>();
+                    value->metadata = loaded->metadata_owner;
+                    auto* inserted = cache->insert(key, hash, value.get(), charge);
+                    value.release();
+                    // If all victims were pinned, release() enforces only the byte limit.
+                    // Drop this key to keep the scan within its entry limit.
+                    if (cache->get_element_count() > MAX_FOOTERS) {
+                        cache->erase(key, hash);
+                    }
+                    cache->release(inserted);
+                }
+            }
             loaded->metadata = loaded->metadata_owner.get();
-            native_footer_cache_hits += !cold;
         } else if (has_stable_meta_cache_identity && meta_cache != nullptr &&
                    meta_cache->enabled() &&
                    meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
