@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Suppliers;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFile;
@@ -39,6 +40,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -775,10 +777,9 @@ final class IcebergPartitionUtils {
 
         long tableSnapshotId = snapshot.snapshotId();
         Snapshot floor = checkLiveSpecs ? refreshFloor(table, snapshot) : null;
-        // A cached physical listing can predate metadata cleanup at the same snapshot and spec ID.
-        List<IcebergRawPartition> rows = checkLiveSpecs || !table.specs().containsKey(0)
-                ? loadRawPartitionsUncached(table, tableSnapshotId, true)
-                : loadRawPartitions(id, table, tableSnapshotId, cache);
+        // Cache only physical names. After creator expiry a NULL tuple no longer identifies
+        // its original transform, but SHOW PARTITIONS can still use the original name.
+        List<IcebergRawPartition> rows = loadRawPartitions(id, table, tableSnapshotId, cache);
 
         // Deduplicate by partition name (last-wins) BEFORE the merge, exactly like master, which keys both
         // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo).
@@ -829,10 +830,15 @@ final class IcebergPartitionUtils {
                             ? floor.snapshotId() : tableSnapshotId;
                 }
             }
-            // MTMV compares related partition names before versions. Cleanup or rollback can
-            // switch version rules without changing the surviving file's snapshot ID.
-            String name = checkLiveSpecs ? rb.name + "@time" : rb.name;
-            partitions.add(new ConnectorMvccPartition(name, rb.lowerBound, rb.upperBound, freshness));
+            if (checkLiveSpecs) {
+                // Scans count physical names, while MTMV groups identical ranges. Keep each
+                // name and distinguish these removal-aware versions across cleanup or rollback.
+                for (String name : mergeMap.getOrDefault(rb.name, Collections.singleton(rb.name))) {
+                    partitions.add(new ConnectorMvccPartition(name + "@time", rb.lowerBound, rb.upperBound, freshness));
+                }
+            } else {
+                partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness));
+            }
         }
         // Deterministic order (the generic model re-keys by name; sorting only stabilizes tests/diagnostics).
         partitions.sort(Comparator.comparing(ConnectorMvccPartition::getName));
@@ -968,6 +974,11 @@ final class IcebergPartitionUtils {
     private static Snapshot refreshFloor(Table table, Snapshot snapshot) {
         Snapshot floor = snapshot;
         while (DataOperations.APPEND.equals(floor.operation()) && floor.parentId() != null) {
+            // A RowDelta that adds data can be labeled APPEND even when removing a
+            // delete file restores rows in a different partition.
+            if (floor.summary() == null || floor.summary().containsKey(SnapshotSummary.REMOVED_DELETE_FILES_PROP)) {
+                break;
+            }
             Snapshot parent = table.snapshot(floor.parentId());
             if (parent == null) {
                 break;
@@ -1021,7 +1032,6 @@ final class IcebergPartitionUtils {
 
     private static PartitionSpec recoverTimeSpec(Table table, StructProjection data, Map<Integer, Integer> ordinals) {
         // Expiry can leave spec ID zero. Only the original transform's field is populated.
-        // A fully NULL tuple has the same range under every compatible time transform.
         int sourceId = table.spec().fields().get(0).sourceId();
         for (PartitionSpec spec : table.specs().values()) {
             if (matchesTimeSpec(spec, sourceId)) {
@@ -1031,7 +1041,10 @@ final class IcebergPartitionUtils {
                 }
             }
         }
-        return table.spec();
+        // All time transforms give NULL the same range. Preserve the reported field
+        // name for SHOW PARTITIONS when spec zero is itself a compatible layout.
+        PartitionSpec initial = table.specs().get(0);
+        return matchesTimeSpec(initial, sourceId) ? initial : table.spec();
     }
 
     /**
@@ -1052,15 +1065,14 @@ final class IcebergPartitionUtils {
     private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
             IcebergPartitionCache cache) {
         if (cache == null) {
-            return loadRawPartitionsUncached(table, snapshotId, false);
+            return loadRawPartitionsUncached(table, snapshotId);
         }
         return cache.getOrLoad(new IcebergPartitionCache.Key(
                         id, snapshotId, table.schema().schemaId(), table.spec().specId()),
-                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshotId, false)));
+                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshotId)));
     }
 
-    private static List<IcebergRawPartition> loadRawPartitionsUncached(
-            Table table, long snapshotId, boolean timeOnly) {
+    private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, long snapshotId) {
         StructType unifiedPartitionType = Partitioning.partitionType(table);
         Map<Integer, Integer> partitionFieldOrdinals = new HashMap<>();
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
@@ -1068,7 +1080,8 @@ final class IcebergPartitionUtils {
         }
         Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS);
         List<IcebergRawPartition> partitions = new ArrayList<>();
-        boolean checkedSpecs = timeOnly;
+        var timeOnly = Suppliers.memoize(() -> isValidRelatedTable(table)
+                && hasOnlyTimeFiles(table, table.snapshot(snapshotId), table.spec().fields().get(0).sourceId()));
         try (CloseableIterable<FileScanTask> tasks = partitionsTable.newScan().useSnapshot(snapshotId).planFiles()) {
             for (FileScanTask task : tasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
@@ -1077,17 +1090,10 @@ final class IcebergPartitionUtils {
                     PartitionSpec liveSpec = table.specs().get(specId);
                     // With an expired creator Iceberg reports spec zero, even if that spec
                     // still exists but its files have disappeared. Check manifests once per scan.
-                    if (specId == 0 && (liveSpec == null
-                            || (table.specs().size() > 1 && row.get(10, Long.class) == null))) {
-                        if (!checkedSpecs) {
-                            checkedSpecs = true;
-                            timeOnly = isValidRelatedTable(table) && hasOnlyTimeFiles(table, table.snapshot(snapshotId),
-                                    table.spec().fields().get(0).sourceId());
-                        }
-                        if (timeOnly) {
-                            liveSpec = recoverTimeSpec(table, row.get(0, StructProjection.class),
-                                    partitionFieldOrdinals);
-                        }
+                    boolean missingSpec = specId == 0 && (liveSpec == null
+                            || (table.specs().size() > 1 && row.get(10, Long.class) == null));
+                    if (missingSpec && timeOnly.get()) {
+                        liveSpec = recoverTimeSpec(table, row.get(0, StructProjection.class), partitionFieldOrdinals);
                     }
                     Preconditions.checkState(liveSpec != null, "Unknown Iceberg partition spec %s", specId);
                     boolean hasUnrepresentableField = liveSpec.fields().stream()
@@ -1103,7 +1109,8 @@ final class IcebergPartitionUtils {
                 }
             }
         } catch (IOException e) {
-            if (timeOnly) {
+            // Never cache a partial listing that can drive MV partition alignment.
+            if (isValidRelatedTable(table)) {
                 throw new java.io.UncheckedIOException(e);
             }
             LOG.warn("Failed to get Iceberg table {} partition info.", table.name(), e);

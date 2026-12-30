@@ -167,7 +167,9 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable3}"""
 
     // Cross a year boundary so every transform has two partitions. Only the second changes.
-    [date: ["year", "month", "day"], datetime: ["year", "month", "day", "hour"]].each { type, transforms ->
+    sql "set time_zone = '+00:00'"
+    def timeTransforms = ["year", "month", "day", "hour"]
+    [date: ["year", "month", "day"], datetime: timeTransforms, timestamptz: timeTransforms].each { type, transforms ->
         transforms.each { transform ->
             String suffix = "${type}_${transform}"
             String base = "${catalog_name}.${icebergDb}.events_${suffix}"

@@ -23,6 +23,8 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionData;
@@ -1230,6 +1232,47 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
+    public void mergedTimeRangePreservesPhysicalPartitionCount() {
+        Table table = dateTable();
+        table.updateSpec().addField(Expressions.month("d")).commit();
+        appendFile(table, "jan.parquet", "d_month=0");
+        appendFile(table, "feb.parquet", "d_month=1");
+        table.updateSpec().removeField("d_month").addField(Expressions.year("d")).commit();
+        appendFile(table, "year.parquet", "d_year=0");
+
+        List<ConnectorMvccPartition> partitions = IcebergPartitionUtils.buildMvccPartitionView(table, -1L)
+                .getPartitions();
+        Assertions.assertEquals(3, partitions.stream().map(ConnectorMvccPartition::getName).distinct().count());
+        for (ConnectorMvccPartition partition : partitions) {
+            Assertions.assertEquals(List.of("1970-01-01"), partition.getLowerBound());
+            Assertions.assertEquals(List.of("1971-01-01"), partition.getUpperBound());
+            Assertions.assertEquals(table.currentSnapshot().snapshotId(), partition.getFreshnessValue());
+        }
+    }
+
+    @Test
+    public void removingDeleteFileDuringAppendRestoresRowsInAnotherPartition() {
+        Table table = dateTable();
+        table.updateSpec().addField(Expressions.day("d")).commit();
+        appendDay(table, "2024-03-01");
+        DeleteFile deletion = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPartitionPath("d_day=2024-03-01").withPath("delete.parquet")
+                .withFileSizeInBytes(100).withRecordCount(1).build();
+        table.newRowDelta().addDeletes(deletion).commit();
+        ConnectorMvccPartition before = IcebergPartitionUtils.buildMvccPartitionView(table, -1L)
+                .getPartitions().get(0);
+
+        DataFile next = DataFiles.builder(table.spec()).withPartitionPath("d_day=2024-03-02")
+                .withPath("next.parquet").withFileSizeInBytes(100).withRecordCount(1).build();
+        table.newRowDelta().removeDeletes(deletion).addRows(next).commit();
+        Assertions.assertEquals(DataOperations.APPEND, table.currentSnapshot().operation());
+        ConnectorMvccPartition after = IcebergPartitionUtils.buildMvccPartitionView(table, -1L)
+                .getPartitions().get(0);
+        Assertions.assertEquals(before.getName(), after.getName());
+        Assertions.assertNotEquals(before.getFreshnessValue(), after.getFreshnessValue());
+    }
+
+    @Test
     public void liveUnpartitionedDeletePreventsDailyTracking() {
         Table table = dateTable();
         table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(1)
@@ -1313,8 +1356,36 @@ public class IcebergPartitionUtilsTest {
                 IcebergPartitionUtils.buildMvccPartitionView(table, -1L, id, cache).getStyle());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void physicalNamesSurviveExpiryOfNullPartitionCreator(boolean startWithMonth) {
+        Table table = tableWith(RELATED_SCHEMA, startWithMonth
+                ? PartitionSpec.builderFor(RELATED_SCHEMA).month("ts").build() : PartitionSpec.unpartitioned());
+        if (!startWithMonth) {
+            table.updateSpec().addField(Expressions.month("ts")).commit();
+        }
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath("null.parquet")
+                .withPartition(new PartitionData(table.spec().partitionType()))
+                .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        long expired = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_month").addField(Expressions.day("ts")).commit();
+        appendFile(table, "day.parquet", "ts_day=2024-03-01");
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        IcebergPartitionCache cache = new IcebergPartitionCache(100, 1000);
+        Set<String> names = new HashSet<>(IcebergPartitionUtils.listPartitionNames(table));
+        Assertions.assertTrue(names.contains("ts_month=null"));
+        Assertions.assertEquals(ConnectorMvccPartitionView.Style.RANGE,
+                IcebergPartitionUtils.buildMvccPartitionView(table, -1L, id, cache).getStyle());
+        table.expireSnapshots().expireSnapshotId(expired).cleanExpiredFiles(false).cleanExpiredMetadata(false).commit();
+        Assertions.assertEquals(names, new HashSet<>(IcebergPartitionUtils.listPartitionNames(table, id, cache)));
+        Assertions.assertEquals(1, cache.loadCountForTest());
+        if (startWithMonth) {
+            Assertions.assertEquals(names, new HashSet<>(IcebergPartitionUtils.listPartitionNames(table)));
+        }
+    }
+
     @Test
-    public void cleanupInvalidatesCachedPartitionProjectionWithoutNewSnapshot() {
+    public void cleanupPreservesCachedPartitionProjectionWithoutNewSnapshot() {
         Table table = dateTable();
         table.updateSpec().addField(Expressions.day("d")).commit();
         appendDay(table, "2024-03-01");
