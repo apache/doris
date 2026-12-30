@@ -89,6 +89,7 @@
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/id_manager.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -3406,6 +3407,42 @@ TEST(FileScannerV2Test, RemotePartitionAdmissionPrecedesDecoding) {
                 ASSERT_TRUE(native->abort_split().ok());
                 EXPECT_EQ(tracker->consumption(), baseline);
             });
+}
+
+TEST(FileScannerV2Test, BinaryPartitionChargeExcludesHexAndAllocatorOwnedBytes) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("binary_partition");
+    SlotDescriptor slot;
+    slot._type = make_nullable(std::make_shared<DataTypeVarbinary>());
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._partition_slot_descs["part"] = {&slot, "part"};
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "partition");
+    TFileRangeDesc range;
+    range.__set_columns_from_path_keys({"part"});
+    range.__set_columns_from_path({"0x" + std::string(2 * 4096, 'a')});
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(range, query, &scanner._current_split.payload_charge).ok());
+    auto charge = [&] {
+        std::shared_ptr<SplitPayloadCharge> owner;
+        EXPECT_TRUE(scanner._reserve_partition_values(range, &owner).ok());
+        return owner ? owner->bytes() : 0;
+    };
+    // A row-ID worker allocates on a different tracker. Only the decoded bytes belong to the query.
+    const auto remote = charge();
+    {
+        SCOPED_ATTACH_TASK(query);
+        const auto local = charge();
+        EXPECT_GT(local, 0);
+        EXPECT_EQ(remote - local, 4096);
+        std::map<std::string, Field> values;
+        ASSERT_TRUE(scanner._generate_partition_values(range, &values).ok());
+        EXPECT_EQ(values.at("part").get<TYPE_VARBINARY>().size(), 4096);
+    }
+    range.__set_columns_from_path_is_null({true});
+    EXPECT_EQ(charge(), remote - 4096);
+    range.__set_columns_from_path_is_null({false});
+    range.__set_columns_from_path({"0x0001"});
+    EXPECT_EQ(charge(), remote - 4096);
 }
 
 TEST(FileScannerV2Test, RejectMismatchedPartitionValues) {

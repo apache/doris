@@ -43,6 +43,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/string_ref.h"
+#include "core/string_view.h"
 #include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
 #include "exec/operator/scan_operator.h"
@@ -81,7 +82,9 @@
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/file_scan_profile.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "service/backend_options.h"
 #include "storage/id_manager.h"
 #include "util/stopwatch.hpp"
@@ -968,9 +971,25 @@ Status FileScannerV2::_reserve_partition_values(const TFileRangeDesc& range,
     for (size_t i = 0; i < range.columns_from_path_keys.size(); ++i) {
         auto it = _partition_slot_descs.find(range.columns_from_path_keys[i]);
         if (it != _partition_slot_descs.end()) {
+            auto payload = range.columns_from_path[i].size();
+            if (it->second.slot_desc->col_type() == TYPE_VARBINARY) {
+                // The range owns the hex literal. Field already charges its non-inline binary
+                // buffer unless a row-ID worker allocates it on a different limiter.
+                const auto decoded = payload > 2 ? (payload - 2) / 2 : 0;
+                const bool is_null = range.__isset.columns_from_path_is_null &&
+                                     i < range.columns_from_path_is_null.size() &&
+                                     range.columns_from_path_is_null[i];
+                SCOPED_INIT_THREAD_CONTEXT();
+                auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+                payload = 0;
+                if (!is_null && decoded > StringView::kInlineSize &&
+                    manager->limiter_mem_tracker() != source->tracker().get()) {
+                    payload = decoded;
+                }
+            }
             bytes += cast_set<int64_t>(sizeof(std::pair<const std::string, Field>) +
                                        4 * sizeof(void*) + it->second.canonical_name.size() +
-                                       range.columns_from_path[i].size());
+                                       payload);
         }
     }
     return bytes == 0 ? Status::OK()

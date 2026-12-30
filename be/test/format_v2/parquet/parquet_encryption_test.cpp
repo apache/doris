@@ -73,6 +73,7 @@
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/coding.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/lru_cache.h"
 #include "util/thrift_util.h"
@@ -186,7 +187,9 @@ std::vector<uint8_t> encrypted_file(
 
 class EncryptionMemoryReader final : public io::FileReader {
 public:
-    explicit EncryptionMemoryReader(std::vector<uint8_t> bytes) : _bytes(std::move(bytes)) {}
+    explicit EncryptionMemoryReader(std::vector<uint8_t> bytes,
+                                    CountDownLatch* first_reads = nullptr)
+            : _bytes(std::move(bytes)), _first_reads(first_reads) {}
     Status close() override {
         _closed = true;
         return Status::OK();
@@ -205,6 +208,13 @@ protected:
             return Status::IOError("Synthetic encryption fixture read exceeds file");
         }
         ++_read_count;
+        if (_read_count == 1 && _first_reads != nullptr) {
+            // A first read happens after the cache miss and before this reader can publish.
+            _first_reads->count_down();
+            if (!_first_reads->wait_for(std::chrono::seconds(5))) {
+                return Status::TimedOut("Expected overlapping footer reads");
+            }
+        }
         _max_read_size = std::max(_max_read_size, result.size);
         memcpy(result.data, _bytes.data() + offset, result.size);
         *bytes_read = result.size;
@@ -213,6 +223,7 @@ protected:
 
 private:
     std::vector<uint8_t> _bytes;
+    CountDownLatch* _first_reads;
     io::Path _path {"synthetic-encrypted.parquet"};
     bool _closed = false;
     size_t _read_count = 0;
@@ -1565,47 +1576,50 @@ TEST(ParquetEncryptionTest, FailedFooterChargeDoesNotPopulateScanCache) {
 TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata) {
     const auto bytes = encrypted_file();
     const auto info = parameters();
-    ShardedKVCache cache(1);
-    std::promise<void> start;
-    auto ready = start.get_future().share();
-    auto open = [&](bool warm) {
-        SCOPED_INIT_THREAD_CONTEXT();
-        ParquetFileContext context;
-        auto status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                                   {}, false, false, &info, nullptr, false, &cache);
-        EXPECT_TRUE(status.ok()) << status;
-        EXPECT_EQ(context.native_footer_read_calls + context.native_footer_cache_hits, 1);
-        if (warm) {
-            EXPECT_EQ(context.native_footer_cache_hits, 1);
-        }
-        auto shared = context.shared_file_context;
-        EXPECT_TRUE(context.close().ok());
-        return shared;
-    };
-    std::vector<std::future<std::shared_ptr<const ParquetSharedFileContext>>> workers;
-    for (int i = 0; i < 8; ++i) {
-        workers.push_back(std::async(std::launch::async, [&] {
-            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-            return open(false);
-        }));
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "overlap");
+    {
+        ShardedKVCache cache(1);
+        CountDownLatch first_reads(2);
+        auto open = [&](CountDownLatch* barrier) {
+            SCOPED_INIT_THREAD_CONTEXT();
+            ParquetFileContext context;
+            auto reader = std::make_shared<EncryptionMemoryReader>(bytes, barrier);
+            auto status = context.open(reader, nullptr, false, {}, false, false, &info, nullptr,
+                                       false, &cache, query);
+            EXPECT_TRUE(status.ok()) << status;
+            EXPECT_EQ(context.native_footer_read_calls, barrier ? 1 : 0);
+            EXPECT_EQ(context.native_footer_cache_hits, barrier ? 0 : 1);
+            auto shared = context.shared_file_context;
+            EXPECT_TRUE(context.close().ok());
+            return shared;
+        };
+        auto worker = std::async(std::launch::async, open, &first_reads);
+        auto first = open(&first_reads);
+        auto second = worker.get();
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        ASSERT_NE(first->metadata, nullptr);
+        ASSERT_NE(second->metadata, nullptr);
+        EXPECT_NE(first->metadata, second->metadata);
+        EXPECT_EQ(first->metadata->to_thrift().num_rows, 8);
+        EXPECT_EQ(second->metadata->to_thrift().num_rows, 8);
+        auto lru = cache.get<LRUCache>("parquet-authenticated-footers", [] { return nullptr; });
+        ASSERT_NE(lru, nullptr);
+        EXPECT_EQ(lru->get_element_count(), 1);
+        const auto both = query->consumption();
+        auto warm = open(nullptr);
+        ASSERT_NE(warm, nullptr);
+        EXPECT_TRUE(warm->metadata == first->metadata || warm->metadata == second->metadata);
+        EXPECT_NE(warm->adaptive_scan_context, first->adaptive_scan_context);
+        EXPECT_NE(warm->adaptive_scan_context, second->adaptive_scan_context);
+        EXPECT_EQ(query->consumption(), both);
+        // The replaced footer loses its last owner. The cached one remains charged.
+        first.reset();
+        second.reset();
+        EXPECT_GT(query->consumption(), 0);
+        EXPECT_LT(query->consumption(), both);
     }
-    start.set_value();
-    for (auto& worker : workers) {
-        ASSERT_EQ(worker.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    }
-    // Cold readers may parse independently. A warm lookup must reuse one published result.
-    auto warm = open(true);
-    ASSERT_NE(warm, nullptr);
-    bool reused = false;
-    for (auto& worker : workers) {
-        auto other = worker.get();
-        ASSERT_NE(other, nullptr);
-        ASSERT_NE(other->metadata, nullptr);
-        EXPECT_EQ(other->metadata->to_thrift().num_rows, 8);
-        reused |= other->metadata == warm->metadata;
-        EXPECT_NE(other->adaptive_scan_context, warm->adaptive_scan_context);
-    }
-    EXPECT_TRUE(reused);
+    EXPECT_EQ(query->consumption(), 0);
 }
 
 void verify_concurrent_file_reads(const std::vector<std::vector<uint8_t>>& files,
