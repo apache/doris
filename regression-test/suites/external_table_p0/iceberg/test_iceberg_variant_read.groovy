@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import java.util.regex.Matcher
-import java.util.regex.Pattern
 import com.amazonaws.auth.AWSStaticCredentialsProvider
 import com.amazonaws.auth.BasicAWSCredentials
 import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
@@ -1188,37 +1186,8 @@ public class AppendVariantEqualityDelete {
     }
 
     def profileAction = new ProfileAction(context)
-    def mergedProfile = { String profile ->
-        if (!profile.contains("MergedProfile:")) {
-            return profile
-        }
-        String merged = profile.substring(profile.indexOf("MergedProfile:"))
-        int end = merged.length()
-        ["DetailProfile(", "Execution Profile:", "Appendix:"].each { String sectionName ->
-            int sectionIndex = merged.indexOf(sectionName)
-            if (sectionIndex > 0) {
-                end = Math.min(end, sectionIndex)
-            }
-        }
-        return merged.substring(0, end)
-    }
     def counterSum = { String profile, String counterName ->
-        Pattern pattern = Pattern.compile("(?m)^\\s*(?:-\\s*)?" +
-                Pattern.quote(counterName) + ":\\s+([^\\n]+)")
-        Matcher matcher = pattern.matcher(mergedProfile(profile))
-        long sum = 0
-        while (matcher.find()) {
-            String valueText = matcher.group(1)
-            // Merged counters may be human-readable; the parenthesized value is the exact sum.
-            Matcher exact = Pattern.compile("\\(([0-9,]+)\\)").matcher(valueText)
-            Matcher number = Pattern.compile("([0-9,]+)").matcher(valueText)
-            if (exact.find()) {
-                sum += Long.parseLong(exact.group(1).replace(",", ""))
-            } else if (number.find()) {
-                sum += Long.parseLong(number.group(1).replace(",", ""))
-            }
-        }
-        return sum
+        ProfileAction.sumProfileCounter(profile, counterName) ?: 0L
     }
     def getProfileByToken = { String token, List<String> positiveCounters = [],
                              List<String> requiredCounters = [] ->

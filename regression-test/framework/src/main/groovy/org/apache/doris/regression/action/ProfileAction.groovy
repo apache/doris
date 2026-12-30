@@ -17,6 +17,8 @@
 
 package org.apache.doris.regression.action
 
+import java.util.regex.Pattern
+
 import groovy.json.JsonSlurper
 import groovy.transform.stc.ClosureParams
 import groovy.transform.stc.FromString
@@ -93,6 +95,25 @@ class ProfileAction implements SuiteAction {
         profileText = profileText.replace("</br>", "\n")
         profileText = profileText.replace('\u00A0' as char, ' ' as char)
         return profileText.replaceAll(" {2,}", " ")
+    }
+
+    // The merged tree may omit counters that are only present on some scanners.
+    // Use one representation only, and distinguish a missing counter from an explicit zero.
+    static Long sumProfileCounter(String profile, String name) {
+        int detail = profile.indexOf("DetailProfile(")
+        int start = detail >= 0 ? detail : Math.max(0, profile.indexOf("MergedProfile:"))
+        int end = profile.indexOf("Appendix:", start)
+        String section = profile.substring(start, end < 0 ? profile.length() : end)
+        def entries = section =~ /(?m)^\h*(?:-\h*)?${Pattern.quote(name)}:\h*(?:sum\h+)?([^\r\n]+)/
+        Long total = null
+        while (entries.find()) {
+            // For a scaled value such as 1.024K (1024), use the exact integer.
+            def value = entries.group(1) =~ /^(?:[\d.]+[KMBT]\s+\()?([\d,]+)/
+            if (value.find()) {
+                total = (total ?: 0L) + Long.parseLong(value.group(1).replace(",", ""))
+            }
+        }
+        return total
     }
 
     boolean isProfileReady(String profileText, List<String> requiredContents = []) {

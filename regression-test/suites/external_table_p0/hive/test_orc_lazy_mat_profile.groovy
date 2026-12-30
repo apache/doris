@@ -15,86 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import groovy.json.JsonSlurper
+import org.apache.doris.regression.action.ProfileAction
 
 suite("test_orc_lazy_mat_profile", "p0,external,hive,external_docker,external_docker_hive") {
-    def getProfileList = {
-        def dst = 'http://' + context.config.feHttpAddress
-        def conn = new URL(dst + "/rest/v1/query_profile").openConnection()
-        conn.setRequestMethod("GET")
-        def encoding = Base64.getEncoder().encodeToString((context.config.feHttpUser + ":" +
-                (context.config.feHttpPassword == null ? "" : context.config.feHttpPassword)).getBytes("UTF-8"))
-        conn.setRequestProperty("Authorization", "Basic ${encoding}")
-        return conn.getInputStream().getText()
+    def profiles = new ProfileAction(context)
+    def getProfileWithToken = { String token ->
+        profiles.getProfileBySql(token, ["OrcFilteredRowsByLazyRead", "EvaluatedRowGroupCount", "SelectedRowGroupCount"])
     }
 
-    def getProfile = { id ->
-        def dst = 'http://' + context.config.feHttpAddress
-        def conn = new URL(dst + "/api/profile/text/?query_id=$id").openConnection()
-        conn.setRequestMethod("GET")
-        def encoding = Base64.getEncoder().encodeToString((context.config.feHttpUser + ":" +
-                (context.config.feHttpPassword == null ? "" : context.config.feHttpPassword)).getBytes("UTF-8"))
-        conn.setRequestProperty("Authorization", "Basic ${encoding}")
-        return conn.getInputStream().getText()
-    }
-
-    def getProfileWithToken = { token ->
-        String profileId = ""
-        int attempts = 0
-        while (attempts < 10 && (profileId == null || profileId == "")) {
-            List profileData = new JsonSlurper().parseText(getProfileList()).data.rows
-            for (def profileItem in profileData) {
-                if (profileItem["Sql Statement"].toString().contains(token)) {
-                    profileId = profileItem["Profile ID"].toString()
-                    break
-                }
-            }
-            if (profileId == null || profileId == "") {
-                Thread.sleep(300)
-            }
-            attempts++
-        }
-        assertTrue(profileId != null && profileId != "")
-        Thread.sleep(800)
-        return getProfile(profileId).toString()
-    }
-
-    def extractProfileBlockMetrics = {String profileText, String blockName ->
-        List<String> lines = profileText.readLines()
-
-        Map<String, String> metrics = [:]
-        boolean inBlock = false
-        int blockIndent = -1
-
-        lines.each { line ->
-            if (!inBlock) {
-                def m = line =~ /^(\s*)-\s+${Pattern.quote(blockName)}:/
-                if (m.find()) {
-                    inBlock = true
-                    blockIndent = m.group(1).length()
-                }
-            } else {
-                // 当前行缩进
-                def indent = (line =~ /^(\s*)/)[0][1].length()
-
-                if (indent > blockIndent) {
-                    def kv = line =~ /^\s*-\s*([^:]+):\s*(.+)$/
-                    if (kv.matches()) {
-                        metrics[kv[0][1].trim()] = kv[0][2].trim()
-                    }
-                } else {
-                    // 缩进回退，block 结束
-                    inBlock = false
-                }
-            }
-        }
-
-        return metrics
-    }
-
-    def extractProfileValue =  { String profileText, String keyName -> 
-        def matcher = profileText =~ /(?m)^\s*-\s*${keyName}:\s*sum\s+(\S+),/
-        return matcher.find() ? matcher.group(1).trim() : null
+    def extractProfileValue = { String profileText, String keyName ->
+        ProfileAction.sumProfileCounter(profileText, keyName)?.toString()
     }
 
     // session vars
