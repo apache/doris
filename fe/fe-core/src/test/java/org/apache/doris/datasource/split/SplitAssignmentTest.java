@@ -99,6 +99,35 @@ public class SplitAssignmentTest {
     }
 
     @Test
+    void deferredAvroRechecksSupportAfterWaitingForEarlierScans() throws Exception {
+        Mockito.when(mockBackendPolicy.getBackends()).thenReturn(List.of(mockBackend));
+        Mockito.when(mockBackend.getConnectorCapabilities()).thenReturn(Collections.singleton("native-avro-reader"));
+        splitAssignment.start(30000);
+        splitAssignment.startEnumeration();
+        splitAssignment.requireNativeAvro();
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        splitAssignment.createScanRanges(mockBackend, List.of(mockSplit));
+        Mockito.when(mockBackend.getConnectorCapabilities()).thenReturn(Collections.emptySet());
+        UserException error = Assertions.assertThrows(UserException.class,
+                () -> splitAssignment.awaitFirstSplit(30000));
+        Assertions.assertTrue(error.getMessage().contains("native-avro-reader"));
+        splitAssignment.stop();
+    }
+
+    @Test
+    void deferredScanNeedsAvroSupportOnlyWhenItReachesAvro() throws Exception {
+        splitAssignment.start(30000);
+        splitAssignment.startEnumeration();
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        splitAssignment.createScanRanges(mockBackend, List.of(mockSplit));
+        splitAssignment.awaitFirstSplit(30000);
+        Assertions.assertThrows(UserException.class, splitAssignment::requireNativeAvro);
+        splitAssignment.stop();
+    }
+
+    @Test
     void deferredEmptyScanCannotHideLateEof() throws Exception {
         splitAssignment.start(10);
         splitAssignment.startEnumeration();

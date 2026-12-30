@@ -62,6 +62,8 @@ TEST(RuntimeProfileTest, RootHierarchySurvivesMergeAndLateRegistration) {
     source.add_counter("unique", TUnit::BYTES)->update(11);
     target.add_counter("parent", TUnit::UNIT);
     target.add_counter("leaf", TUnit::UNIT, "parent")->update(3);
+    source.add_counter("nested", TUnit::UNIT, "unique");
+    target.add_counter("nested", TUnit::UNIT);
     target.merge(&source);
     EXPECT_EQ(5, target.get_counter("leaf")->value());
     ASSERT_NE(target.get_counter("unique"), nullptr);
@@ -84,6 +86,8 @@ TEST(RuntimeProfileTest, RootHierarchySurvivesMergeAndLateRegistration) {
     const auto& tree = thrift.nodes.at(0).child_counters_map;
     const auto& roots = tree.at(RuntimeProfile::ROOT_COUNTER);
     EXPECT_TRUE(roots.contains("unique"));
+    EXPECT_TRUE(roots.contains("nested"));
+    EXPECT_TRUE(tree.at("unique").contains("nested"));
     EXPECT_TRUE(roots.contains("parent"));
     EXPECT_TRUE(roots.contains("leaf"));
     EXPECT_TRUE(roots.contains("late"));

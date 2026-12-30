@@ -585,6 +585,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // override it with the actual format carried by an individual split.
         rangeDesc.setFormatType(params.getFormatType());
         setScanParams(rangeDesc, fileSplit);
+        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_AVRO && splitAssignment != null) {
+            splitAssignment.requireNativeAvro();
+        }
         setTargetSplitSize(rangeDesc, sessionVariable,
                 !wouldRunSerialOnBe() && supportsBeSplitRefinement(fileSplit));
         rangeDesc.setFileCacheAdmission(admissionResult);

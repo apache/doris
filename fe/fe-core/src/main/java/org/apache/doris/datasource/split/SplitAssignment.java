@@ -19,6 +19,7 @@ package org.apache.doris.datasource.split;
 
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.spi.Split;
@@ -79,6 +80,7 @@ public class SplitAssignment {
     private long enumerationStartNanos;
     private long firstReadyNanos;
     private long deferredTimeoutMillis;
+    private volatile boolean requiresNativeAvro;
     private CompletableFuture<Void> firstSplitDeadline;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
@@ -330,8 +332,19 @@ public class SplitAssignment {
         }
     }
 
+    // A mixed-format stream can encounter its first Avro file before or after ordered publication.
+    public void requireNativeAvro() throws UserException {
+        if (deferredTimeoutMillis > 0 && !requiresNativeAvro) {
+            requiresNativeAvro = true;
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
+    }
+
     public void awaitFirstSplit(long timeoutMillis) throws UserException {
         awaitFirstSplit(timeoutMillis, true);
+        if (requiresNativeAvro) {
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
     }
 
     private void awaitFirstSplit(long timeoutMillis, boolean deferred) throws UserException {

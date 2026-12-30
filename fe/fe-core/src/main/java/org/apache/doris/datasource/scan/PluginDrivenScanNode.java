@@ -2450,12 +2450,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     batchSize, Config.external_scan_split_threads);
         }
         RuntimeProfile summary = summaryProfile == null ? null : summaryProfile.getExecutionSummary();
-        submit.execute(() -> {
-            // Cancellation during another scan's preparation can release our connector session.
-            if (!splitAssignment.isStop()) {
-                startSplitProducers(scanProvider, sources, summary);
-            }
-        });
+        submit.execute(() -> startSplitProducers(scanProvider, sources, summary));
     }
 
     private ConnectorScanRequest prepareBatchScan(QueryFinishCleanup queryFinishCleanup) throws UserException {
@@ -2503,6 +2498,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // Admission does no connector I/O and remains owned by the planning thread.
         int startedSources = 0;
         try {
+            // Even a cancelled scan must close prepared partition sources in finally.
+            if (splitAssignment.isStop()) {
+                return;
+            }
             splitAssignment.startEnumeration();
             Executor scheduleExecutor = connectorSession.getTaskScheduler(ConnectorTaskScheduler.Stage.SPLIT);
             for (SplitProducer.BatchSource source : sources) {
