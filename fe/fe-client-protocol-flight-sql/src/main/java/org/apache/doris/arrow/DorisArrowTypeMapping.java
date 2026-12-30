@@ -48,9 +48,10 @@ import java.util.Map;
  * {@code convert_to_arrow_type} in {@code be/src/format/arrow/arrow_row_batch.cpp}, which alone
  * decides the shape of the data on the wire; the cells known to disagree with it (a literal
  * {@code "UTC"} zone on TIMESTAMPTZ, {@code Null} for AGG_STATE) are kept deliberately until the BE
- * Arrow type layer is reworked, and are then corrected here, once, against a golden shared with BE
- * (#67577). TIMEV2 and VARBINARY already follow BE (float64 and binary): a prepared statement
- * advertises its result schema from here and is checked against the schema of the batches BE emits.
+ * Arrow type layer is reworked, and are then corrected here, once, against the sample shared with BE,
+ * {@code flight-result-types.txt} (#67577). TIMEV2 and VARBINARY already follow BE (float64 and
+ * binary): a prepared statement advertises its result schema from here and is checked against the
+ * schema of the batches BE emits.
  * {@code DorisArrowTypeMappingTest} records every cell as it stands, so a change to any of them is a
  * change to that test as well.
  */

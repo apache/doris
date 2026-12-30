@@ -77,7 +77,7 @@ public final class ProtocolGolden {
                 + " explained and intended.");
     }
 
-    private static Path resolve(String goldenName) throws IOException {
+    static Path resolve(String goldenName) throws IOException {
         Path fromModule = Paths.get(GOLDEN_DIR, goldenName);
         if (Files.isDirectory(fromModule.getParent())) {
             return fromModule;

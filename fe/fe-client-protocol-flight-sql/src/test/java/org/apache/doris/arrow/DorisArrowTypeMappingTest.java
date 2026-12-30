@@ -101,9 +101,9 @@ public class DorisArrowTypeMappingTest {
      * band where the band picks the Arrow type). This is a record of the present, not of the ideal: the
      * rows marked "kept as is" are known to disagree with what BE emits and stay that way on purpose
      * until the BE Arrow type layer is reworked, after which the whole table is corrected in one step
-     * against a golden shared with BE (tracked in #67577). Until then a change to any row is a
-     * behaviour change that every {@code GetTables} client sees, and this test is what makes it
-     * deliberate.
+     * against the sample shared with BE, {@code flight-result-types.txt} (tracked in #67577). Until
+     * then a change to any row is a behaviour change that every {@code GetTables} client sees, and this
+     * test is what makes it deliberate.
      */
     private static Stream<Arguments> mapping() {
         return Stream.of(

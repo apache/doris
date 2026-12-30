@@ -532,7 +532,7 @@ final class FlightSqlQuerySchema {
      * be/src/format/arrow/arrow_row_batch.cpp), with the {@code doris_type} markers execution adds to
      * it, at every depth ({@link FlightSqlSchemaHelper#withDorisTypeMetadata}).
      */
-    private static Field field(String name, Type type, boolean nullable, String timezone)
+    static Field field(String name, Type type, boolean nullable, String timezone)
             throws UndiscoverableSchemaException {
         return FlightSqlSchemaHelper.withDorisTypeMetadata(arrowField(name, type, nullable, timezone), type);
     }

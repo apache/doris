@@ -60,8 +60,9 @@ import java.util.List;
  * versions.
  *
  * <p>The golden file holds each ticket next to what it was made from, including the token that signs
- * it, which lets a test of the backend read the same file. Regenerate it as {@link ProtocolGolden}
- * describes.
+ * it, and a test of the backend reads the same file
+ * ({@code be/test/service/arrow_flight/flight_sql_service_test.cpp}). Regenerate it as
+ * {@link ProtocolGolden} describes.
  */
 public class FlightTicketFormatTest {
     private static final String GOLDEN_FILE = "flight-tickets.txt";

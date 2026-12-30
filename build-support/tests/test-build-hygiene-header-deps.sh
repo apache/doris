@@ -50,6 +50,12 @@ TARGETS=(
     "be/src/storage/index/inverted/common/query_info.h"
     "be/src/storage/index/ann/ann_index_writer.h"
     "be/src/storage/index/ann/ann_index_storage.h"
+    "be/src/core/block/materialize_block.h"
+    "be/src/exec/scan/file_scan_io_context.h"
+    "be/src/format/hive_text_util.h"
+    "be/src/format_v2/schema_reader.h"
+    "be/src/runtime/broker_mgr.h"
+    "be/src/udf/python/python_udf_client.h"
 )
 # Files the CLucene cases create; restore() removes them.
 PROBE_INNER="be/src/util/zz_clucene_probe_inner.h"
@@ -105,6 +111,38 @@ echo "${OUT}" | grep -q "query/spi/index_source.h must not reach storage/index/i
 echo "${OUT}" | grep -q "fix:" || fail "query-format rule lacks a fix path"
 cp "${BACKUP}/be/src/storage/index/inverted/query/spi/index_source.h" \
     "${ROOT}/be/src/storage/index/inverted/query/spi/index_source.h"
+
+# ---- RED: the layers below the Arrow Flight SQL server must not reach it ----
+# One header per layer. python_udf_client.h talks plain Arrow Flight to the Python process, which
+# stays allowed: the clean tree above is green with it.
+FLIGHT_FREE_HEADERS=(
+    "core/block/materialize_block.h"
+    "exec/scan/file_scan_io_context.h"
+    "format/hive_text_util.h"
+    "format_v2/schema_reader.h"
+    "runtime/broker_mgr.h"
+    "udf/python/python_udf_client.h"
+)
+# inject_flight <include line> <forbidden prefix>: every header above gets the line and is reported.
+inject_flight() {
+    local h
+    for h in "${FLIGHT_FREE_HEADERS[@]}"; do
+        printf '\n%s\n' "$1" >> "${ROOT}/be/src/${h}"
+    done
+    OUT="$(run_gate)"; EC=$?
+    [ "${EC}" -eq 1 ] || fail "$1 below the Flight SQL server expected exit 1, got ${EC}"
+    for h in "${FLIGHT_FREE_HEADERS[@]}"; do
+        echo "${OUT}" | grep -Fq "error: ${h} must not reach $2*" \
+            || fail "$1 in ${h} not reported"
+        cp "${BACKUP}/be/src/${h}" "${ROOT}/be/src/${h}"
+    done
+    echo "${OUT}" | grep -q "chain:" || fail "Flight SQL rule failure lacks the include chain"
+    echo "${OUT}" | grep -q "fix:" || fail "Flight SQL rule failure lacks a fix path"
+}
+inject_flight '#include "service/arrow_flight/flight_sql_service.h"' "service/arrow_flight/"
+# The library itself, in both spellings: the source tree uses both.
+inject_flight '#include <arrow/flight/sql/server.h>' "arrow/flight/sql/"
+inject_flight '#include "arrow/flight/sql/server.h"' "arrow/flight/sql/"
 
 # ---- RED: CLucene-free roots ----
 # A root header including CLucene itself (query headers must not include CLucene), in both
