@@ -62,8 +62,10 @@ public class PrunePartitionPredicate extends PlanPostProcessor {
         if (!entryOpt.isPresent()) {
             return filter;
         }
+        // Short-circuit execution re-prunes scan ranges and builds the lookup key from these predicates.
         boolean skipPrunePredicate = context.getConnectContext().getSessionVariable().skipPrunePredicate
-                || context.getStatementContext().isSkipPrunePredicate();
+                || context.getStatementContext().isSkipPrunePredicate()
+                || context.getStatementContext().isShortCircuitQuery();
         if (skipPrunePredicate) {
             return filter;
         }
