@@ -322,7 +322,9 @@ public final class StorageAdapter {
     }
 
     private boolean samePhysicalNameNode(Location expected, Location actual) {
-        if (!"hdfs".equalsIgnoreCase(expected.scheme())) {
+        boolean hdfs = "hdfs".equalsIgnoreCase(expected.scheme());
+        if (!hdfs && !"webhdfs".equalsIgnoreCase(expected.scheme())
+                && !"swebhdfs".equalsIgnoreCase(expected.scheme())) {
             return false;
         }
         URI left = URI.create(expected.uri());
@@ -331,11 +333,14 @@ public final class StorageAdapter {
                 || left.getRawUserInfo() != null || right.getRawUserInfo() != null) {
             return false;
         }
-        // Nameservice IDs are case-sensitive. Only physical HDFS endpoints have a default port.
+        // Only physical hosts can ignore case. Nameservice IDs are case-sensitive.
         for (String service : getBackendConfigProperties().getOrDefault("dfs.nameservices", "").split(",")) {
             if (service.trim().equalsIgnoreCase(left.getHost())) {
                 return false;
             }
+        }
+        if (!hdfs) {
+            return left.getPort() == right.getPort();
         }
         return (left.getPort() == -1 ? 8020 : left.getPort()) == (right.getPort() == -1 ? 8020 : right.getPort());
     }

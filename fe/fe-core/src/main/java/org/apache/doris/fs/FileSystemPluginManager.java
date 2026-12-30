@@ -365,7 +365,7 @@ public class FileSystemPluginManager {
             "fs.s3a.connection.request.timeout", "fs.s3a.connection.establish.timeout");
 
     private static final Set<String> AZURE_OPTIONS = Set.of(
-            "fs.azure.readaheadqueue.depth", "fs.azure.read.request.size");
+            "fs.azure.readaheadqueue.depth", "fs.azure.read.request.size", "fs.azure.read.readahead.blocksize");
 
     private Map<String, String> catalogInputs(StorageRegistry.Provider target, Map<String, String> properties,
             Set<StorageRegistry.Provider> matches) {

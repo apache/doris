@@ -284,13 +284,14 @@ final class HadoopUserConfigPolicy {
         }
         // The FE site may list unrelated services. A BE-local service only owns RPC addresses,
         // and never overrides an explicit list on the resource.
-        if (forStoragePolicy && !raw.containsKey("dfs.nameservices")) {
-            names.addAll(storagePolicyService(raw));
-        }
+        List<String> backendServices = forStoragePolicy && !raw.containsKey("dfs.nameservices")
+                ? storagePolicyService(raw) : List.of();
+        names.addAll(backendServices);
         for (String service : names) {
             String nodesKey = NODES + service;
             String nodes = raw.getOrDefault(nodesKey, xml.get(nodesKey));
-            if (nodes == null) {
+            // A same-named FE service can have different nodes from the receiving BE.
+            if (nodes == null && !backendServices.contains(service)) {
                 if (site == null) {
                     site = HdfsConfigBuilder.build(Map.of());
                 }

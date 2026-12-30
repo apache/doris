@@ -107,9 +107,15 @@ public class HdfsResource extends Resource {
             // supply its replacement. Otherwise let a fresh backend connect over TCP.
             boolean inlineSocket = snapshot.remove(HADOOP_SOCKET_PATH) != null;
             snapshot.putAll(StorageAdapter.hdfsStoragePolicyOverrides(snapshot));
-            if (inlineSocket && !snapshot.containsKey(HADOOP_SOCKET_PATH)
+            if (!snapshot.containsKey(HADOOP_SOCKET_PATH)
                     && !snapshot.containsKey("dfs.client.use.legacy.blockreader.local")) {
-                snapshot.put(HADOOP_SHORT_CIRCUIT, "false");
+                if (inlineSocket) {
+                    snapshot.put(HADOOP_SHORT_CIRCUIT, "false");
+                } else {
+                    // A lone true breaks fresh clients without a socket. Keep the BE's own
+                    // short-circuit configuration unless the resource explicitly disables it.
+                    snapshot.remove(HADOOP_SHORT_CIRCUIT, "true");
+                }
             }
         }
         return generateHdfsParam(snapshot);

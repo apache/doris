@@ -22,6 +22,8 @@ import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.azurebfs.AbfsConfiguration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -440,8 +442,9 @@ public class SpiBindRoutingParityTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"fs.azure.readaheadqueue.depth,8", "fs.azure.read.request.size,8388608"})
-    public void testAzureReadOptionsStayWithAzure(String key, String value) {
+    @CsvSource({"fs.azure.readaheadqueue.depth,8", "fs.azure.read.request.size,8388608",
+            "fs.azure.read.readahead.blocksize,8388608"})
+    public void testAzureReadOptionsStayWithAzure(String key, String value) throws Exception {
         Map<String, String> props = new HashMap<>(Map.of("azure.endpoint", "https://acct.blob.core.windows.net",
                 "azure.account_name", "acct", "azure.account_key", "key", key, value));
         List<FileSystemProperties> bindings = manager.bindAll(props);
@@ -450,8 +453,12 @@ public class SpiBindRoutingParityTest {
         Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
         Map<String, String> azure = bindings.get(1).toHadoopProperties().orElseThrow().toHadoopConfigurationMap();
         Assertions.assertEquals(value, azure.get(key));
-        Assertions.assertEquals(Integer.parseInt(value),
-                IcebergCatalogFactory.buildHadoopConfiguration(props, azure).getInt(key, -1));
+        Configuration conf = IcebergCatalogFactory.buildHadoopConfiguration(props, azure);
+        Assertions.assertEquals(Integer.parseInt(value), conf.getInt(key, -1));
+        if ("fs.azure.read.readahead.blocksize".equals(key)) {
+            Assertions.assertEquals(Integer.parseInt(value),
+                    new AbfsConfiguration(conf, "acct.dfs.core.windows.net").getReadAheadBlockSize());
+        }
         Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, value)));
         props.put(key, "${unresolved}");
         Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));

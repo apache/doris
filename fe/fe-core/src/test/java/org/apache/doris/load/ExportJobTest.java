@@ -264,8 +264,22 @@ public class ExportJobTest {
     @ParameterizedTest
     @ValueSource(strings = {"viewfs:///", "viewfs://cluster", "hdfs://[2001:db8::10]:8020"})
     public void testOutfileAndExportWriterRoot(String root) throws Exception {
+        assertOutfileAndExportRoot(root, Map.of("hadoop.username", "etl"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"webhdfs", "swebhdfs"})
+    public void testWebHdfsPhysicalHostCase(String scheme) throws Exception {
+        Map<String, String> inputs = Map.of("fs.defaultFS", scheme + "://nn.example.org:9870");
+        assertOutfileAndExportRoot(scheme + "://NN.EXAMPLE.ORG:9870", inputs);
+        String other = scheme + "://NN.EXAMPLE.ORG:9871";
+        IllegalArgumentException conflict = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> assertWriterRoot(other + "/data/out_", inputs, other));
+        Assertions.assertEquals("Unsupported Hadoop property: fs.defaultFS", conflict.getMessage());
+    }
+
+    private static void assertOutfileAndExportRoot(String root, Map<String, String> inputs) throws Exception {
         String path = root + (root.endsWith("/") ? "" : "/") + "data/out_";
-        Map<String, String> inputs = Map.of("hadoop.username", "etl");
         assertWriterRoot(path, inputs, root);
         ExportJob job = new ExportJob(1);
         job.setFormat("parquet");
@@ -325,6 +339,15 @@ public class ExportJobTest {
         AnalysisException conflict = Assertions.assertThrows(AnalysisException.class,
                 () -> assertWriterRoot("hdfs://NS/data/out_", logical, "hdfs://NS"));
         Assertions.assertTrue(conflict.getMessage().contains("conflicts with fs.defaultFS"));
+        for (String scheme : List.of("webhdfs", "swebhdfs")) {
+            String path = scheme + "://NS/data/out_";
+            Map<String, String> web = new HashMap<>(logical);
+            web.put("fs.defaultFS", scheme + "://ns");
+            BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, web, path);
+            IllegalArgumentException mismatch = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> desc.getFileLocationForExport(path));
+            Assertions.assertEquals("Output filesystem conflicts with fs.defaultFS", mismatch.getMessage());
+        }
     }
 
     @Test

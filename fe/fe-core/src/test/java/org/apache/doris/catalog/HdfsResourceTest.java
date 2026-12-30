@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 import org.apache.doris.policy.StoragePolicy;
 import org.apache.doris.task.PushStoragePolicyTask;
 import org.apache.doris.thrift.THdfsConf;
@@ -25,6 +26,9 @@ import org.apache.doris.thrift.THdfsParams;
 import org.apache.doris.thrift.TPushStoragePolicyReq;
 
 import com.google.common.collect.ImmutableMap;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hdfs.client.impl.DfsClientConf;
+import org.apache.hadoop.hdfs.shortcircuit.DomainSocketFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -71,6 +75,10 @@ public class HdfsResourceTest {
                 + "<property><name>dfs.client.read.shortcircuit</name><value>${test.enabled}</value></property>"
                 + socket + "</configuration>");
         Files.writeString(dir.resolve("flag.xml"), "<configuration>" + enabled + "</configuration>");
+        Files.writeString(dir.resolve("tuning.xml"), "<configuration>"
+                + "<property><name>dfs.replication</name><value>1</value></property></configuration>");
+        Files.writeString(dir.resolve("topology.xml"), "<configuration>"
+                + "<property><name>dfs.ha.namenodes.cold</name><value>nn1,nn3</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
             checkShortCircuit(ImmutableMap.of(xml, "site.xml"), "true");
@@ -99,10 +107,8 @@ public class HdfsResourceTest {
             Assertions.assertFalse(storagePolicyConf("socket.xml", null).containsKey(flag));
             Assertions.assertEquals("false", storagePolicyConf("disabled.xml", null).get(flag));
             Assertions.assertEquals("true", storagePolicyConf("disabled.xml", "true").get(flag));
-            // No FE socket in this XML: let BE use its own site configuration.
-            Map<String, String> local = storagePolicyConf("flag.xml", "true");
-            Assertions.assertFalse(local.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
-            Assertions.assertEquals("true", local.get(flag));
+            checkBackendShortCircuit(storagePolicyConf("tuning.xml", "true"));
+            checkBackendShortCircuit(storagePolicyConf("flag.xml", null));
             Assertions.assertEquals("true", storagePolicyConf("variable.xml", "true")
                     .get("dfs.client.use.legacy.blockreader.local"));
             Assertions.assertEquals("true", storagePolicyConf("legacy.xml", "true")
@@ -116,6 +122,22 @@ public class HdfsResourceTest {
         }
     }
 
+    private static void checkBackendShortCircuit(Map<String, String> sent) {
+        // A new BE without a socket must still be able to construct a TCP reader.
+        Configuration defaults = new Configuration(false);
+        sent.forEach(defaults::set);
+        DfsClientConf.ShortCircuitConf reader = new DfsClientConf.ShortCircuitConf(defaults);
+        Assertions.assertDoesNotThrow(() -> new DomainSocketFactory(reader));
+        Assertions.assertFalse(reader.isShortCircuitLocalReads());
+        Assertions.assertFalse(sent.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
+
+        Configuration local = new Configuration(false);
+        local.setBoolean(HdfsResource.HADOOP_SHORT_CIRCUIT, true);
+        local.set(HdfsResource.HADOOP_SOCKET_PATH, "/local/socket");
+        sent.forEach(local::set);
+        Assertions.assertTrue(new DfsClientConf.ShortCircuitConf(local).isShortCircuitLocalReads());
+    }
+
     private static void checkStoragePolicyAddresses(Map<String, String> resource) {
         String rpc = "dfs.namenode.rpc-address.cold.nn2";
         Map<String, String> partial = new HashMap<>(resource);
@@ -126,6 +148,7 @@ public class HdfsResourceTest {
         partial.remove("dfs.nameservices");
         Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
         for (Map<String, String> invalid : List.of(
+                Map.of(rpc, "nn2:8020", "hadoop.config.resources", "topology.xml"),
                 Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", "nn1,nn3"),
                 Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", ""),
                 Map.of(rpc, "nn2:70000"),
@@ -155,7 +178,14 @@ public class HdfsResourceTest {
         Files.writeString(dir.resolve("site.xml"), "<configuration>"
                 + "<property><name>dfs.nameservices</name><value>analytics</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
-        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+        // The FE and the receiving BE can use the same service name with different node IDs.
+        Configuration feSite = new Configuration(false);
+        feSite.set("dfs.nameservices", "cold");
+        feSite.set("dfs.ha.namenodes.cold", "nn1,nn3");
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<HdfsConfigBuilder> builder =
+                        Mockito.mockStatic(HdfsConfigBuilder.class, Mockito.CALLS_REAL_METHODS)) {
+            builder.when(() -> HdfsConfigBuilder.build(Map.of())).thenReturn(feSite);
             Env env = Mockito.mock(Env.class);
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             ResourceMgr manager = new ResourceMgr();

@@ -73,6 +73,20 @@ suite("test_hdfs_property_validation", "p0") {
         """
     }
 
+    for (String scheme : ["webhdfs", "swebhdfs"]) {
+        sql """
+            EXPLAIN SELECT 1 INTO OUTFILE "${scheme}://NN.EXAMPLE.ORG:9870/test/output/"
+            FORMAT AS CSV PROPERTIES ("fs.defaultFS" = "${scheme}://nn.example.org:9870")
+        """
+        test {
+            sql """
+                EXPLAIN SELECT 1 INTO OUTFILE "${scheme}://NN.EXAMPLE.ORG:9870/test/output/"
+                FORMAT AS CSV PROPERTIES ("fs.defaultFS" = "${scheme}://nn.example.org:9871")
+            """
+            exception "Unsupported Hadoop property: fs.defaultFS"
+        }
+    }
+
     // Exercise both the SQL default and the default OUTFILE derives from the destination.
     for (String defaultFs : ["webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871",
                              "abfss://exports@account.dfs.core.windows.net",

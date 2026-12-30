@@ -59,7 +59,7 @@ suite("test_hive_mixed_hadoop_bindings", "p0,external") {
         "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",
         "azure.endpoint" = "https://acct.blob.core.windows.net", "azure.account_name" = "acct",
         "azure.account_key" = "key", "fs.azure.readaheadqueue.depth" = "8",
-        "fs.azure.read.request.size" = "8388608"
+        "fs.azure.read.request.size" = "8388608", "fs.azure.read.readahead.blocksize" = "8388608"
     )"""
     test {
         sql """alter catalog test_hive_azure_hdfs set properties ("fs.azure.unlisted" = "unused")"""
