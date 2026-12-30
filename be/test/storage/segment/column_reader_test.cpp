@@ -991,6 +991,175 @@ private:
     bool _old_disable_storage_page_cache = false;
 };
 
+class SplitStringPageTest : public ColumnReaderTest {
+protected:
+    struct ScanSize {
+        int64_t compressed = 0;
+        int64_t decoded = 0;
+    };
+
+    Status write_column(const std::string& path, bool overflow, CompressionTypePB compression,
+                        FieldType type, ColumnMetaPB* meta, io::FileReaderSPtr* source) {
+        auto fs = io::global_local_filesystem();
+        io::FileWriterPtr file;
+        RETURN_IF_ERROR(fs->create_file(path, &file));
+        meta->set_column_id(0);
+        meta->set_unique_id(0);
+        meta->set_type(static_cast<int32_t>(type));
+        meta->set_length(512);
+        meta->set_encoding(DICT_ENCODING);
+        meta->set_compression(compression);
+        meta->set_is_nullable(false);
+        ColumnWriterOptions options;
+        options.meta = meta;
+        options.storage_format = TABLET_STORAGE_FORMAT_V3;
+        options.need_zone_map = false;
+        options.data_page_size = 1024;
+        options.dict_page_size = overflow ? 512 : 65536;
+        TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type);
+        column.set_length(512);
+        std::unique_ptr<ColumnWriter> writer;
+        RETURN_IF_ERROR(ColumnWriter::create(options, &column, file.get(), &writer));
+        RETURN_IF_ERROR(writer->init());
+        RETURN_IF_ERROR(writer->append(*_values, 0, _values->size()));
+        RETURN_IF_ERROR(writer->finish());
+        RETURN_IF_ERROR(writer->write_data());
+        RETURN_IF_ERROR(writer->write_ordinal_index());
+        RETURN_IF_ERROR(file->close());
+
+        return fs->open_file(path, source);
+    }
+
+    void verify(const IColumn& output, bool offsets_only, const std::vector<rowid_t>& rows = {}) {
+        const auto& strings = assert_cast<const ColumnString&>(output);
+        const auto& offsets = strings.get_offsets();
+        ASSERT_EQ(strings.size(), rows.empty() ? _values->size() : rows.size());
+        for (size_t i = 0; i < strings.size(); ++i) {
+            const auto expected = _values->get_data_at(rows.empty() ? i : rows[i]);
+            EXPECT_EQ(offsets[i] - offsets[i - 1], expected.size);
+            if (!offsets_only) {
+                EXPECT_EQ(strings.get_data_at(i), expected);
+            }
+        }
+    }
+
+    void scan(const ColumnMetaPB& meta, const io::FileReaderSPtr& source, bool offsets_only,
+              ScanSize* size) {
+        const auto num_rows = _values->size();
+        // Start each scan cold so both pay the same ordinal-index cost.
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        OlapReaderStatistics stats;
+        ColumnIteratorUPtr iterator;
+        ASSERT_TRUE(reader->new_iterator(&iterator, nullptr).ok());
+        iterator->set_column_name("s");
+        if (offsets_only) {
+            const TColumnAccessPaths paths {
+                    create_meta_access_path({"s", ColumnIterator::ACCESS_OFFSET})};
+            ASSERT_TRUE(iterator->set_access_paths(paths, paths).ok());
+        }
+        ASSERT_TRUE(iterator->init({.use_page_cache = false,
+                                    .file_reader = source.get(),
+                                    .stats = &stats,
+                                    .io_ctx = {}})
+                            .ok());
+        ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+        MutableColumnPtr out = ColumnString::create();
+        size_t count = num_rows;
+        auto st = iterator->next_batch(&count, out);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(count, num_rows);
+        ASSERT_EQ(out->size(), count);
+        *size = {.compressed = stats.compressed_bytes_read,
+                 .decoded = stats.uncompressed_bytes_read};
+        verify(*out, offsets_only);
+        const std::vector<rowid_t> rows {0, 2, 7, 26, 128, 255};
+        out = ColumnString::create();
+        ASSERT_TRUE(iterator->read_by_rowids(rows.data(), rows.size(), out).ok());
+        verify(*out, offsets_only, rows);
+
+        if (offsets_only) {
+            // Append two batches, then gather across both plain and dictionary pages.
+            ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+            out = ColumnInt32::create();
+            count = 23;
+            ASSERT_TRUE(iterator->next_batch(&count, out).ok());
+            ASSERT_EQ(count, 23);
+            count = num_rows - count;
+            ASSERT_TRUE(iterator->next_batch(&count, out).ok());
+            ASSERT_EQ(out->size(), num_rows);
+            const auto& lengths = assert_cast<const ColumnInt32&>(*out).get_data();
+            for (size_t i = 0; i < num_rows; ++i) {
+                EXPECT_EQ(lengths[i], _values->get_data_at(i).size);
+            }
+
+            out = ColumnInt32::create();
+            ASSERT_TRUE(iterator->read_by_rowids(rows.data(), rows.size(), out).ok());
+            ASSERT_EQ(out->size(), rows.size());
+            const auto& gathered = assert_cast<const ColumnInt32&>(*out).get_data();
+            for (size_t i = 0; i < rows.size(); ++i) {
+                EXPECT_EQ(gathered[i], _values->get_data_at(rows[i]).size);
+            }
+        }
+    }
+
+    void check(bool split, bool overflow, CompressionTypePB compression, FieldType type) {
+        const auto name =
+                fmt::format("{}_{}_{}", split ? "split" : "inline", overflow ? "overflow" : "dict",
+                            CompressionTypePB_Name(compression));
+        SCOPED_TRACE(name);
+        config::enable_split_string_pages = split;
+        ColumnMetaPB meta;
+        io::FileReaderSPtr source;
+        auto st = write_column(COLUMN_READER_FILE_TEST_DIR + "/" + name, overflow, compression,
+                               type, &meta, &source);
+        ASSERT_TRUE(st.ok()) << st;
+        // Reading is driven by the on-disk encoding, independent of the current write setting.
+        config::enable_split_string_pages = !split;
+        ScanSize lengths;
+        ScanSize full;
+        ASSERT_NO_FATAL_FAILURE(scan(meta, source, true, &lengths));
+        ASSERT_NO_FATAL_FAILURE(scan(meta, source, false, &full));
+        RecordProperty(name + "_lengths_bytes", std::to_string(lengths.compressed));
+        RecordProperty(name + "_full_bytes", std::to_string(full.compressed));
+        verify_sizes(split, lengths, full);
+    }
+
+    void verify_sizes(bool split, const ScanSize& lengths, const ScanSize& full) const {
+        // Every nonempty word is unique. The length-only scan skips exactly the
+        // character bytes in both the dictionary pool and the plain fallback.
+        if (split) {
+            EXPECT_EQ(full.decoded - lengths.decoded, _values->get_chars().size());
+            EXPECT_GT(full.compressed, lengths.compressed);
+        } else {
+            EXPECT_EQ(full.decoded, lengths.decoded);
+            EXPECT_EQ(full.compressed, lengths.compressed);
+        }
+    }
+
+    ColumnString::MutablePtr _values = ColumnString::create();
+};
+
+TEST_F(SplitStringPageTest, ReadOnlyRequestedStreams) {
+    const bool saved = config::enable_split_string_pages;
+    Defer restore {[&] { config::enable_split_string_pages = saved; }};
+    for (size_t i = 0; i < 256; ++i) {
+        // Empty strings, embedded NULs and multi-byte varints on both sides of dict overflow.
+        std::string value;
+        if (i % 7 != 0) {
+            value.assign(128 + i % 31, static_cast<char>(i));
+            value.append(1, '\0');
+        }
+        _values->insert_data(value.data(), value.size());
+    }
+
+    check(false, true, NO_COMPRESSION, FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    check(true, true, NO_COMPRESSION, FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    check(false, true, LZ4F, FieldType::OLAP_FIELD_TYPE_STRING);
+    check(true, true, LZ4F, FieldType::OLAP_FIELD_TYPE_STRING);
+    check(true, false, LZ4F, FieldType::OLAP_FIELD_TYPE_VARCHAR);
+}
+
 TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     const bool old_low_cardinality = config::enable_low_cardinality_optimize;
     Defer restore {[&] { config::enable_low_cardinality_optimize = old_low_cardinality; }};

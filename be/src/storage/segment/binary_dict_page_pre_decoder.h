@@ -57,11 +57,12 @@ struct BinaryDictPagePreDecoder : public DataPagePreDecoder {
         // Read encoding type from first 4 bytes
         auto encoding_type =
                 static_cast<EncodingTypePB>(decode_fixed32_le((const uint8_t*)page_slice->data));
-        if (encoding_type != DICT_ENCODING && encoding_type != PLAIN_ENCODING_V2 &&
-            encoding_type != PLAIN_ENCODING_V3 && encoding_type != PLAIN_ENCODING) {
+        if (encoding_type != SPLIT_BINARY_ENCODING && encoding_type != DICT_ENCODING &&
+            encoding_type != PLAIN_ENCODING_V2 && encoding_type != PLAIN_ENCODING_V3 &&
+            encoding_type != PLAIN_ENCODING) {
             return Status::Corruption(
                     "Unknown encoding type: {} in file: {}, should one of <DICT_ENCODING, "
-                    "PLAIN_ENCODING_V2, PLAIN_ENCODING_V3, PLAIN_ENCODING>",
+                    "PLAIN_ENCODING_V2, PLAIN_ENCODING_V3, PLAIN_ENCODING, SPLIT_BINARY_ENCODING>",
                     encoding_type, file_path);
         }
         if (encoding_type == DICT_ENCODING || (encoding_type == PLAIN_ENCODING && !IS_CHAR)) {
@@ -89,6 +90,12 @@ struct BinaryDictPagePreDecoder : public DataPagePreDecoder {
             BinaryPlainPageV2PreDecoder<IS_CHAR> v2_decoder;
             status = v2_decoder.decode(&decoded_page, &data_without_header, size_of_tail,
                                        _use_cache, page_type, file_path, total_prefix);
+            break;
+        }
+        case SPLIT_BINARY_ENCODING: {
+            BinaryPlainPageV3PreDecoder<false, true> split_decoder;
+            status = split_decoder.decode(&decoded_page, &data_without_header, size_of_tail,
+                                          _use_cache, page_type, file_path, total_prefix);
             break;
         }
         case PLAIN_ENCODING_V3: {

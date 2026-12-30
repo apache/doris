@@ -2139,6 +2139,46 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 || nestedFragmentSlot.getPredicateAccessPaths().get().isEmpty());
     }
 
+    @Test
+    public void testDirectStringLength() throws Exception {
+        String query = "select id, avg(length(str_col)), count(*) from str_tbl "
+                + "where str_col <> '' group by id";
+        boolean saved = connectContext.getSessionVariable().enableStringLengthSubcolumn;
+        try {
+            connectContext.getSessionVariable().enableStringLengthSubcolumn = false;
+            Assertions.assertTrue(rewrittenScan(query).getVirtualColumns().isEmpty());
+            Assertions.assertFalse(hasVirtualOnlyInput(query));
+            connectContext.getSessionVariable().enableStringLengthSubcolumn = true;
+            Assertions.assertEquals(1, rewrittenScan(query).getVirtualColumns().size());
+            Assertions.assertTrue(hasVirtualOnlyInput(query));
+            Assertions.assertEquals(1, rewrittenScan("select length(str_col) from str_tbl")
+                    .getVirtualColumns().size());
+            Assertions.assertTrue(rewrittenScan("select str_col, length(str_col) from str_tbl")
+                    .getVirtualColumns().isEmpty());
+        } finally {
+            connectContext.getSessionVariable().enableStringLengthSubcolumn = saved;
+        }
+    }
+
+    private boolean hasVirtualOnlyInput(String sql) throws Exception {
+        return executeNereidsSql(sql).planner().getScanNodes().get(0).getTupleDesc().getSlots().stream()
+                .anyMatch(SlotDescriptor::isVirtualColumnInputOnly);
+    }
+
+    private LogicalOlapScan rewrittenScan(String sql) {
+        Plan rewritePlan = PlanChecker.from(connectContext)
+                .analyze(sql)
+                .rewrite()
+                .getCascadesContext()
+                .getRewritePlan();
+
+        return rewritePlan.collect(LogicalOlapScan.class::isInstance)
+                .stream()
+                .map(p -> (LogicalOlapScan) p)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No LogicalOlapScan in plan for: " + sql));
+    }
+
     /**
       * Verify that a specific string-typed column in the rewritten LogicalOlapScan either has
       * BigIntType (offset-only optimization applied) or retains its original string type (suppressed).
@@ -2150,18 +2190,7 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
       */
     private void assertStringColumn(String sql, String columnName,
             boolean expectOptimized, List<ColumnAccessPath> expectAllPaths) {
-        Plan rewritePlan = PlanChecker.from(connectContext)
-                .analyze(sql)
-                .rewrite()
-                .getCascadesContext()
-                .getRewritePlan();
-
-        LogicalOlapScan scan = rewritePlan.collect(LogicalOlapScan.class::isInstance)
-                .stream()
-                .map(p -> (LogicalOlapScan) p)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("No LogicalOlapScan in plan for: " + sql));
-
+        LogicalOlapScan scan = rewrittenScan(sql);
         for (Slot slot : scan.getOutput()) {
             if (!slot.getName().equalsIgnoreCase(columnName)) {
                 continue;

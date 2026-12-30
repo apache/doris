@@ -163,6 +163,20 @@ struct TypeEncodingTraits<FieldType::OLAP_FIELD_TYPE_BOOL, RLE, uint8_t> {
     }
 };
 
+// Split encoding is selected when sealing V3 binary pages. It cannot be
+// requested as a top-level column encoding.
+template <FieldType type>
+struct TypeEncodingTraits<type, SPLIT_BINARY_ENCODING, Slice> {
+    static Status create_page_builder(const PageBuilderOptions&, PageBuilder**) {
+        return Status::NotSupported("Split strings require a dictionary column writer");
+    }
+    static Status create_page_decoder(const Slice& data, const PageDecoderOptions& opts,
+                                      PageDecoder** decoder) {
+        *decoder = new SplitBinaryPageDecoder(data, opts);
+        return Status::OK();
+    }
+};
+
 template <FieldType type>
 struct TypeEncodingTraits<type, DICT_ENCODING, Slice> {
     static Status create_page_builder(const PageBuilderOptions& opts, PageBuilder** builder) {
@@ -533,6 +547,8 @@ EncodingInfo::EncodingInfo(TraitsClass traits)
                     "non-Slice type {}",
                     int(TraitsClass::type)));
         }
+    } else if (_encoding == SPLIT_BINARY_ENCODING) {
+        _data_page_pre_decoder = std::make_unique<BinaryPlainPageV3PreDecoder<false, true>>();
     } else if (_encoding == PLAIN_ENCODING_V3) {
         // V3 binary plain pages store contiguous data followed by a contiguous varuint length
         // block; the predecoder rewrites that into the V1 offset-array layout downstream Slice
@@ -567,6 +583,24 @@ Status EncodingInfo::get(FieldType type, EncodingTypePB encoding_type, const Enc
     }
     return resolver->get(type, encoding_type, out);
 #endif
+}
+
+Status EncodingInfo::get_dict_page_encoding(FieldType type, EncodingTypePB encoding_type,
+                                            const EncodingInfo** out) {
+    if (encoding_type != SPLIT_BINARY_ENCODING) {
+        return get(type, encoding_type, out);
+    }
+    // Keep the split marker out of the column writer's registry. Only a DICT
+    // page can supply both the lengths and the companion page pointer.
+    if (type != FieldType::OLAP_FIELD_TYPE_VARCHAR && type != FieldType::OLAP_FIELD_TYPE_STRING) {
+        return Status::Corruption("Unexpected split dictionary for type {}", type);
+    }
+    static const EncodingInfo varchar_info {
+            EncodingTraits<FieldType::OLAP_FIELD_TYPE_VARCHAR, SPLIT_BINARY_ENCODING> {}};
+    static const EncodingInfo string_info {
+            EncodingTraits<FieldType::OLAP_FIELD_TYPE_STRING, SPLIT_BINARY_ENCODING> {}};
+    *out = type == FieldType::OLAP_FIELD_TYPE_VARCHAR ? &varchar_info : &string_info;
+    return Status::OK();
 }
 
 EncodingTypePB EncodingInfo::get_v2_default_encoding(FieldType type) {

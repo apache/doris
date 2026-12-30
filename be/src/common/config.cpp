@@ -494,6 +494,9 @@ DEFINE_mDouble(sparse_column_compaction_threshold_percent, "0.05");
 DEFINE_mBool(enable_rle_batch_put_optimization, "true");
 DEFINE_mBool(enable_experimental_dense_nullmap, "true");
 
+// Enable only after all segment readers support split string pages.
+DEFINE_mBool(enable_split_string_pages, "false");
+
 // Enable PDEP-based bit unpacking. Disable it on CPUs where PDEP is microcoded and slower than
 // the scalar implementation, such as AMD Zen+ and Zen 2.
 DEFINE_Bool(enable_bmi2_optimizations, "true");

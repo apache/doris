@@ -168,11 +168,19 @@ public:
     Status get_ordinal_index_reader(OrdinalIndexReader*& reader,
                                     OlapReaderStatistics* index_load_stats);
 
-    // read a page from file into a page handle
+    // Companion pages use their own PageCache entries. Both the dictionary
+    // and the current fallback page can hold borrowed string views.
+    struct StringPayload {
+        PageHandle handle;
+        Slice body;
+    };
+
+    // Without a payload destination, return only the indexed page.
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
                      BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead = nullptr,
-                     DenseNullBitmapView* dense_null_view = nullptr) const;
+                     DenseNullBitmapView* dense_null_view = nullptr,
+                     StringPayload* payload = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
 
@@ -653,6 +661,8 @@ private:
     // 1. The _page represents current page.
     // 2. We define an operation is one seek and following read,
     //    If new seek is issued, the _page will be reset.
+    ColumnReader::StringPayload _string_payload;
+    ColumnReader::StringPayload _dict_payload;
     ParsedPage _page;
 
     // keep dict page decoder

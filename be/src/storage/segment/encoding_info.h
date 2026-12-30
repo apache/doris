@@ -59,6 +59,10 @@ public:
     // get_*_default_encoding helpers below.
     static Status get(FieldType type, EncodingTypePB encoding_type, const EncodingInfo** encoding);
 
+    // Dictionary word pages can use an inner encoding that is never a column encoding.
+    static Status get_dict_page_encoding(FieldType type, EncodingTypePB encoding_type,
+                                         const EncodingInfo** encoding);
+
     // Default encoding for IndexedColumn writers (PK index, variant ext meta key writer)
     // that need fast value-seek via BinaryPrefixPage.
     static EncodingTypePB get_index_column_encoding(FieldType type);

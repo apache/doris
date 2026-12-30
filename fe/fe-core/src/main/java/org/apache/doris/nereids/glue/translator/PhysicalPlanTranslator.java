@@ -3052,6 +3052,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             requiredWithVirtualColumns.addAll(virtualColumnInputSlotIds);
         }
         if (scanNode instanceof OlapScanNode) {
+            // CSE can also produce virtual length slots. Only authorize direct decoding
+            // when requested and the input has no independent projection or filter use.
+            if (requiredWithVirtualColumns.size() != requiredSlotIdSet.size()
+                    && context.getSessionVariable() != null
+                    && context.getSessionVariable().enableStringLengthSubcolumn) {
+                for (SlotDescriptor slot : scanNode.getTupleDesc().getSlots()) {
+                    slot.setVirtualColumnInputOnly(requiredWithVirtualColumns.contains(slot.getId())
+                            && !requiredSlotIdSet.contains(slot.getId()));
+                }
+            }
             preserveStorageSemanticSlots((OlapScanNode) scanNode, requiredWithVirtualColumns, false);
             preserveExtraStorageKeySlots((OlapScanNode) scanNode, requiredWithVirtualColumns);
         } else if (scanNode instanceof PluginDrivenScanNode) {

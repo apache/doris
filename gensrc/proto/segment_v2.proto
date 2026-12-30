@@ -46,6 +46,8 @@ enum EncodingTypePB {
     BLOCK_FOR_ENCODING = 11; // Fixed-width FoR blocks, expanded to a plain page on read
     // Separate marker so a reader that only knows SPARSE_BOOL/NULL rejects the column.
     SPARSE_SMALLINT_ENCODING = 12; // May mix PLAIN_ENCODING pages with SPARSE_ZERO pages
+    // Inner encoding of a STRING/VARCHAR dictionary pool or a plain fallback page.
+    SPLIT_BINARY_ENCODING = 13;
 }
 
 enum CompressionTypePB {
@@ -68,6 +70,8 @@ enum PageTypePB {
     SHORT_KEY_PAGE = 4;
     PRIMARY_KEY_INDEX_PAGE = 5;
     ZONE_MAP_PAGE = 6;
+    // Raw string bytes. Only reachable through PageFooterPB.string_payload.
+    STRING_PAYLOAD_PAGE = 7;
 }
 
 message DataPageFooterPB {
@@ -145,6 +149,9 @@ message PageFooterPB {
     optional DictPageFooterPB dict_page_footer = 9;
     // present only when type == SHORT_KEY_PAGE
     optional ShortKeyFooterPB short_key_page_footer = 10;
+    // A split string page holds just lengths and the NULL/position trailer. The
+    // companion page has its own compression, checksum and cache identity.
+    optional PagePointerPB string_payload = 11;
 }
 
 // V4 binary bounds use the column's storage type. Flag bits 0 through 5

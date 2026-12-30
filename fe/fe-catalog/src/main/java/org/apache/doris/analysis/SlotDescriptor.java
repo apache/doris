@@ -57,6 +57,7 @@ public class SlotDescriptor {
     private boolean isAutoInc = false;
     private Expr virtualColumn = null;
     private List<ColumnAccessPath> allAccessPaths;
+    private boolean virtualColumnInputOnly;
     private List<ColumnAccessPath> predicateAccessPaths;
     private List<ColumnAccessPath> displayAllAccessPaths;
     private List<ColumnAccessPath> displayPredicateAccessPaths;
@@ -81,6 +82,14 @@ public class SlotDescriptor {
 
     public List<String> getSubColLables() {
         return this.subColPath;
+    }
+
+    public boolean isVirtualColumnInputOnly() {
+        return virtualColumnInputOnly;
+    }
+
+    public void setVirtualColumnInputOnly(boolean virtualColumnInputOnly) {
+        this.virtualColumnInputOnly = virtualColumnInputOnly;
     }
 
     public List<ColumnAccessPath> getAllAccessPaths() {

@@ -61,6 +61,7 @@ public:
     Status add(const uint8_t* vals, size_t* count) override;
 
     Status finish(OwnedSlice* slice) override;
+    Status finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) override;
 
     Status reset() override;
 
@@ -68,7 +69,7 @@ public:
 
     uint64_t size() const override;
 
-    Status get_dictionary_page(OwnedSlice* dictionary_page) override;
+    Status get_dictionary_page(OwnedSlice* dictionary_page, OwnedSlice* payload = nullptr) override;
 
     Status get_dictionary_page_encoding(EncodingTypePB* encoding) const override;
 

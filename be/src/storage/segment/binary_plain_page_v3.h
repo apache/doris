@@ -25,6 +25,9 @@
 // Trailer:
 //   |data_block_size(32-bit fixed)|num_elems(32-bit fixed)|
 //
+// SPLIT_BINARY_ENCODING moves Data into an independently compressed page.
+// Lengths and the trailer remain together, with the original data_block_size.
+//
 // vs V2 (which interleaves length and data per-entry), V3 lets the pre-decoder
 // memcpy the entire data block in a single shot when converting to V1 layout,
 // and walk the varint lengths once to fill the offsets array.
@@ -106,18 +109,26 @@ public:
         return Status::OK();
     }
 
-    Status finish(OwnedSlice* slice) override {
+    Status finish(OwnedSlice* slice) override { return finish_with_payload(slice, nullptr); }
+
+    Status finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) override {
         DCHECK(!_finished);
         _finished = true;
         RETURN_IF_CATCH_EXCEPTION({
             // Layout: |data...|lengths...|data_block_size(u32)|num_elems(u32)|
             const uint32_t data_block_size = cast_set<uint32_t>(_data_buffer.size());
-            // Append lengths after data.
-            _data_buffer.append(_lengths_buffer.data(), _lengths_buffer.size());
-            // Trailer: data_block_size, num_elems.
-            put_fixed32_le(&_data_buffer, data_block_size);
-            put_fixed32_le(&_data_buffer, _num_elems);
-            *slice = _data_buffer.build();
+            // Keep the logical byte count in the lengths trailer even when the
+            // characters have their own page. No companion is needed for zero bytes.
+            const bool split = payload != nullptr && data_block_size != 0;
+            if (split) {
+                *payload = _data_buffer.build();
+            } else {
+                _data_buffer.append(_lengths_buffer.data(), _lengths_buffer.size());
+            }
+            auto& body = split ? _lengths_buffer : _data_buffer;
+            put_fixed32_le(&body, data_block_size);
+            put_fixed32_le(&body, _num_elems);
+            *slice = body.build();
         });
         return Status::OK();
     }
@@ -169,6 +180,15 @@ public:
 
     BinaryPlainPageV3Decoder(Slice data, const PageDecoderOptions& options)
             : BinaryPlainPageDecoder<Type>(data, options) {}
+};
+
+// The two buffers are pinned independently. No concatenation or character
+// copy is needed to reuse the plain decoder's sequential and row-ID paths.
+class SplitBinaryPageDecoder final
+        : public BinaryPlainPageDecoder<FieldType::OLAP_FIELD_TYPE_VARCHAR> {
+public:
+    using BinaryPlainPageDecoder::BinaryPlainPageDecoder;
+    Status init() override { return init_split(); }
 };
 
 } // namespace segment_v2

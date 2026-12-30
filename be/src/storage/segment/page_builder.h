@@ -68,8 +68,14 @@ public:
     // It will return error status when memory allocated failed during finish
     virtual Status finish(OwnedSlice* owned_slice) = 0;
 
+    // Only V3 binary pages can move their characters out of the ordinal page.
+    // ID pages and pages containing only empty strings keep the original layout.
+    virtual Status finish_with_payload(OwnedSlice* page, OwnedSlice* payload) {
+        return finish(page);
+    }
+
     // Get the dictionary page for dictionary encoding mode column.
-    virtual Status get_dictionary_page(OwnedSlice* dictionary_page) {
+    virtual Status get_dictionary_page(OwnedSlice* dictionary_page, OwnedSlice* payload = nullptr) {
         return Status::NotSupported("get_dictionary_page not implemented");
     }
 

@@ -522,6 +522,61 @@ TEST_F(BinaryPlainPageV3Test, TestRawTrailerLayout) {
     EXPECT_EQ('i', page.data[8]);
 }
 
+TEST_F(BinaryPlainPageV3Test, SplitStringPageLayoutAndCorruption) {
+    auto builder = make_builder<FieldType::OLAP_FIELD_TYPE_VARCHAR>();
+    const std::string long_value(128, 'x');
+    const std::vector<Slice> slices {Slice("a"), Slice(""), Slice(long_value)};
+    size_t count = slices.size();
+    ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(slices.data()), &count).ok());
+    ASSERT_EQ(count, slices.size());
+    OwnedSlice lengths;
+    OwnedSlice payload;
+    ASSERT_TRUE(builder->finish_with_payload(&lengths, &payload).ok());
+    EXPECT_EQ(payload.slice().to_string(), "a" + long_value);
+    // 1 + 1 + 2 varint bytes and the two fixed-width trailer fields.
+    ASSERT_EQ(lengths.slice().size, 4 + 2 * sizeof(uint32_t));
+    BinaryPlainPageV3PreDecoder<false, true> pre_decoder;
+    std::unique_ptr<DataPage> decoded;
+    Slice page = lengths.slice();
+    ASSERT_TRUE(pre_decoder.decode(&decoded, &page, 0, false, DATA_PAGE, "").ok());
+    ASSERT_EQ(page.size, (count + 2) * sizeof(uint32_t));
+    PageDecoderOptions length_options;
+    length_options.only_read_offsets = true;
+    SplitBinaryPageDecoder offsets(page, length_options);
+    ASSERT_TRUE(offsets.init().ok());
+    StringRef words[3];
+    ASSERT_TRUE(offsets.get_dict_word_info(words).ok());
+    EXPECT_EQ(words[0].size, 1);
+    EXPECT_EQ(words[1].size, 0);
+    EXPECT_EQ(words[2].size, long_value.size());
+    EXPECT_EQ(words[2].data, nullptr);
+
+    SplitBinaryPageDecoder truncated(page, PageDecoderOptions {.string_payload = Slice("a")});
+    EXPECT_FALSE(truncated.init().ok());
+    // The encoded byte sum can be validated without loading the character stream.
+    Slice bad = lengths.slice();
+    bad.data[0] = 2;
+    std::unique_ptr<DataPage> ignored;
+    EXPECT_FALSE(pre_decoder.decode(&ignored, &bad, 0, false, DATA_PAGE, "").ok());
+}
+
+TEST_F(BinaryPlainPageV3Test, SplitStringPageEmptyValuesNeedNoPayload) {
+    auto builder = make_builder<FieldType::OLAP_FIELD_TYPE_VARCHAR>();
+    const Slice empty("");
+    size_t count = 1;
+    ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(&empty), &count).ok());
+    OwnedSlice lengths;
+    OwnedSlice payload;
+    ASSERT_TRUE(builder->finish_with_payload(&lengths, &payload).ok());
+    EXPECT_TRUE(payload.slice().empty());
+    Slice page = lengths.slice();
+    std::unique_ptr<DataPage> decoded;
+    ASSERT_TRUE(apply_pre_decode(page, decoded).ok());
+    BinaryPlainPageV3Decoder<FieldType::OLAP_FIELD_TYPE_VARCHAR> decoder(page);
+    ASSERT_TRUE(decoder.init().ok());
+    EXPECT_EQ(decoder.count(), 1);
+}
+
 // V3-specific: corruption rejection. Truncated trailer must be detected.
 TEST_F(BinaryPlainPageV3Test, TestCorruptionTooSmall) {
     OwnedSlice owned = build_page<FieldType::OLAP_FIELD_TYPE_VARCHAR>({Slice("x")});

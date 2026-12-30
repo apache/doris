@@ -600,6 +600,9 @@ DECLARE_mBool(enable_rle_batch_put_optimization);
 // Older BEs ignore the page flag and may silently misread dense pages.
 // Disabling this switch does not rewrite existing segments or make downgrade safe.
 DECLARE_mBool(enable_experimental_dense_nullmap);
+
+// Enable only after all segment readers support split string pages.
+DECLARE_mBool(enable_split_string_pages);
 DECLARE_Bool(enable_bmi2_optimizations);
 
 // In ordered data compaction, min segment size for input rowset

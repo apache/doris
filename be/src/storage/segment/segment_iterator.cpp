@@ -545,10 +545,10 @@ void SegmentIterator::_mark_common_expr_states(const VExprSPtr& expr, bool runti
     }
     if (expr->is_virtual_slot_ref()) {
         const auto* virtual_slot = assert_cast<const VirtualSlotRef*>(expr.get());
-        // The score of every row is prepared before the first batch is read, and Score() itself has
-        // no value, so an expression on the score reads the score column like a stored column.
-        if (_score_runtime != nullptr &&
-            cast_set<size_t>(virtual_slot->column_id()) == _score_runtime->get_dest_column_idx()) {
+        // A directly decoded length or a precomputed score is read like a stored column.
+        if (!_virtual_column_exprs.contains(cast_set<ColumnId>(virtual_slot->column_id())) ||
+            (_score_runtime != nullptr && cast_set<size_t>(virtual_slot->column_id()) ==
+                                                  _score_runtime->get_dest_column_idx())) {
             _mark_common_expr_column(cast_set<ColumnId>(virtual_slot->column_id()),
                                      runtime_generated);
             return;
@@ -2136,7 +2136,41 @@ Status SegmentIterator::_init_column_iterators() {
                 << " should be VirtualColumnIterator";
     }
 #endif
+    _bind_string_length_iterator();
     return Status::OK();
+}
+
+void SegmentIterator::_bind_string_length_iterator() {
+    if (!_enable_prune_nested_column || _virtual_column_exprs.size() != 1 ||
+        _segment->_tablet_schema->keys_type() != KeysType::DUP_KEYS ||
+        !_opts.runtime_state->query_options().enable_no_need_read_data_opt) {
+        return;
+    }
+    const auto& [dest, ctx] = *_virtual_column_exprs.begin();
+    const auto& root = ctx->root();
+    if (root->fn().name.function_name != "length" || root->children().size() != 1 ||
+        !root->get_child(0)->is_slot_ref()) {
+        return;
+    }
+    const auto src =
+            cast_set<ColumnId>(assert_cast<const VSlotRef*>(root->get_child(0).get())->column_id());
+    const auto* column = _schema->column(src);
+    const auto paths = _opts.all_access_paths.find(column->unique_id());
+    if (paths == _opts.all_access_paths.end() || paths->second.size() != 1 ||
+        !paths->second.front().virtual_column_input_only || column->is_key() ||
+        _column_states[src].has_predicate()) {
+        return;
+    }
+    auto* strings = dynamic_cast<StringFileColumnIterator*>(_column_iterators[src].get());
+    if (!strings || !strings->read_offset_only()) {
+        return;
+    }
+
+    // Keep the original slot for block layout, but no expression needs its value.
+    // The iterator reads the string's null map and writes directly into the INT slot.
+    std::swap(_column_iterators[src], _column_iterators[dest]);
+    _opts.extra_columns.insert(src);
+    _virtual_column_exprs.clear();
 }
 
 Status SegmentIterator::_init_index_iterators() {
@@ -3937,13 +3971,18 @@ bool SegmentIterator::_can_opt_limit_reads() {
     return all_true;
 }
 
-// Before get next batch. make sure all virtual columns in block has type ColumnNothing.
+// ReadSchema creates a ColumnNothing placeholder for every virtual slot.
+// A slot bound to a page decoder needs a writable column of its result type.
 void SegmentIterator::_init_virtual_columns(Block* block) {
-    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
+    for (const auto& [cid, expr_ctx] : _opts.virtual_column_exprs) {
         DCHECK_LT(cid, _schema->num_block_columns());
-        auto& col_with_type_and_name = block->get_by_position(cid);
-        col_with_type_and_name.column = ColumnNothing::create(0);
-        col_with_type_and_name.type = expr_ctx->root()->data_type();
+        auto& slot = block->get_by_position(cid);
+        slot.type = expr_ctx->root()->data_type();
+        if (_virtual_column_exprs.contains(cid)) {
+            slot.column = ColumnNothing::create(0);
+        } else if (check_and_get_column<ColumnNothing>(slot.column.get())) {
+            slot.column = slot.type->create_column();
+        }
     }
 }
 

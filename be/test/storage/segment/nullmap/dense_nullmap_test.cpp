@@ -1945,6 +1945,26 @@ TEST_F(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
     }
 }
 
+TEST_F(DenseNullMapTest, SplitStringDictionaryAndFallback) {
+    const bool saved = config::enable_split_string_pages;
+    Defer restore {[&] { config::enable_split_string_pages = saved; }};
+    config::enable_split_string_pages = true;
+    auto values = ColumnString::create();
+    auto nulls = ColumnUInt8::create();
+    for (size_t i = 0; i < 600; ++i) {
+        const std::string value = i % 13 == 0 ? "" : fmt::format("val_{:04d}_payload", i);
+        values->insert_data(value.data(), value.size());
+        nulls->insert_value(i % 2 == 0);
+    }
+    auto src = ColumnNullable::create(std::move(values), std::move(nulls));
+    for (size_t dict_bytes : {512, 65536}) {
+        ASSERT_NO_FATAL_FAILURE(verify_generic_column(
+                FieldType::OLAP_FIELD_TYPE_VARCHAR, 64, 0, 0, DICT_ENCODING,
+                TABLET_STORAGE_FORMAT_V3, *src, 8192, dict_bytes, true, true,
+                /*test_only_read_offsets=*/true, /*test_dict_column_dst=*/true));
+    }
+}
+
 TEST_F(DenseNullMapTest, VarcharDictionarySharesEmptyCodeAcrossBatches) {
     for (bool nulls_first : {false, true}) {
         auto vals = ColumnString::create();

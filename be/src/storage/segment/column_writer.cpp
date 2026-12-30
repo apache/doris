@@ -642,6 +642,13 @@ Status ScalarColumnWriter::init() {
                 _opts.meta->column_id(), get_column()->type());
     }
     const auto value_encoding = _opts.meta->encoding();
+    // V4 segments use the V3 tablet setting. Snapshot the write switch for the
+    // entire column, including its dictionary pool. CHAR needs padding removal.
+    _split_string_pages = config::enable_split_string_pages &&
+                          _opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
+                          value_encoding == DICT_ENCODING &&
+                          (_storage_type == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+                           _storage_type == FieldType::OLAP_FIELD_TYPE_STRING);
     const bool adaptive_dense = _opts.enable_dense_nullmap && is_nullable() &&
                                 supports_dense_nulls(_storage_type, value_encoding);
     RETURN_IF_ERROR(EncodingInfo::get(get_column()->type(), value_encoding, &_encoding_info));
@@ -1222,6 +1229,10 @@ size_t ScalarColumnWriter::_dense_buffer_size() const {
 
 void ScalarColumnWriter::_push_back_page(std::unique_ptr<Page> page) {
     const auto& stored = *_pages.emplace_back(std::move(page));
+    if (stored.payload_bytes != 0) {
+        _data_size +=
+                stored.string_payload.slice().size + kEstimatedPageOverhead + sizeof(PagePointer);
+    }
     for (const auto& data : stored.data) {
         _data_size += data.slice().size;
     }
@@ -1318,6 +1329,16 @@ Status ScalarColumnWriter::write_data() {
         return footer.uncompressed_size() + footer.ByteSizeLong() +
                sizeof(uint32_t) /* footer size */ + sizeof(uint32_t) /* checksum */;
     };
+    // Group payloads together before the ordinal pages. A sequential length
+    // scan (including read-ahead) then sees a contiguous run of small pages.
+    if (_split_string_pages) {
+        for (auto& page : _pages) {
+            if (page->payload_bytes != 0) {
+                RETURN_IF_ERROR(_write_string_payload(page->string_payload.slice(),
+                                                      page->payload_bytes, &page->footer));
+            }
+        }
+    }
     for (auto& page : _pages) {
         _total_uncompressed_data_pages_size += collect_uncompressed_bytes(page->footer);
         RETURN_IF_ERROR(_write_data_page(page.get()));
@@ -1326,13 +1347,26 @@ Status ScalarColumnWriter::write_data() {
     // write column dict
     if (_encoding_info->encoding() == DICT_ENCODING) {
         OwnedSlice dict_body;
-        RETURN_IF_ERROR(_page_builder->get_dictionary_page(&dict_body));
+        OwnedSlice dict_payload;
+        RETURN_IF_ERROR(_page_builder->get_dictionary_page(
+                &dict_body, _split_string_pages ? &dict_payload : nullptr));
         EncodingTypePB dict_word_page_encoding;
         RETURN_IF_ERROR(_page_builder->get_dictionary_page_encoding(&dict_word_page_encoding));
 
         PageFooterPB footer;
         footer.set_type(DICTIONARY_PAGE);
         footer.set_uncompressed_size(cast_set<uint32_t>(dict_body.slice().get_size()));
+        if (!dict_payload.slice().empty()) {
+            const auto bytes = cast_set<uint32_t>(dict_payload.slice().size);
+            OwnedSlice compressed;
+            RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec,
+                                                       _opts.compression_min_space_saving,
+                                                       {dict_payload.slice()}, &compressed));
+            RETURN_IF_ERROR(_write_string_payload(
+                    compressed.slice().empty() ? dict_payload.slice() : compressed.slice(), bytes,
+                    &footer));
+            dict_word_page_encoding = SPLIT_BINARY_ENCODING;
+        }
         footer.mutable_dict_page_footer()->set_encoding(dict_word_page_encoding);
         _total_uncompressed_data_pages_size += collect_uncompressed_bytes(footer);
 
@@ -1378,6 +1412,20 @@ Status ScalarColumnWriter::write_bloom_filter_index() {
     if (_opts.need_bloom_filter) {
         return _bloom_filter_index_builder->finish(_file_writer, _opts.meta->add_indexes());
     }
+    return Status::OK();
+}
+
+// Only the length page participates in the ordinal index. The payload is an
+// opaque page, with independent compression and CRC, addressed by its footer link.
+Status ScalarColumnWriter::_write_string_payload(const Slice& body, uint32_t raw_size,
+                                                 PageFooterPB* lengths) {
+    PageFooterPB footer;
+    footer.set_type(STRING_PAYLOAD_PAGE);
+    footer.set_uncompressed_size(raw_size);
+    PagePointer pp;
+    RETURN_IF_ERROR(PageIO::write_page(_file_writer, {body}, footer, &pp));
+    pp.to_proto(lengths->mutable_string_payload());
+    _total_uncompressed_data_pages_size += raw_size + footer.ByteSizeLong() + 2 * sizeof(uint32_t);
     return Status::OK();
 }
 
@@ -1433,7 +1481,9 @@ Status ScalarColumnWriter::finish_current_page() {
 
     // Finish the ordinary layout before choosing the position representation.
     OwnedSlice encoded_values;
-    RETURN_IF_ERROR(_page_builder->finish(&encoded_values));
+    OwnedSlice payload;
+    RETURN_IF_ERROR(_page_builder->finish_with_payload(&encoded_values,
+                                                       _split_string_pages ? &payload : nullptr));
     RETURN_IF_ERROR(_page_builder->reset());
 
     OwnedSlice nullmap;
@@ -1477,6 +1527,15 @@ Status ScalarColumnWriter::finish_current_page() {
         }
     }
 
+    if (!payload.slice().empty()) {
+        page->payload_bytes = cast_set<uint32_t>(payload.slice().size);
+        RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec,
+                                                   _opts.compression_min_space_saving,
+                                                   {payload.slice()}, &page->string_payload));
+        if (page->string_payload.slice().empty()) {
+            page->string_payload = std::move(payload);
+        }
+    }
     std::vector<Slice> body {encoded_values.slice()};
     if (!nullmap.slice().empty()) {
         body.push_back(nullmap.slice());

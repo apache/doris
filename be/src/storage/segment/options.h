@@ -23,6 +23,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "util/slice.h"
+
 namespace doris {
 namespace segment_v2 {
 
@@ -52,6 +54,8 @@ struct PageBuilderOptions {
 struct PageDecoderOptions {
     bool need_check_bitmap = true;
     bool only_read_offsets = false;
+    // Borrowed from the iterator's companion page handle. Empty for OFFSET_ONLY.
+    Slice string_payload;
 };
 
 } // namespace segment_v2

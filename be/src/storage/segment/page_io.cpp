@@ -94,6 +94,7 @@ Status PageIO::write_page(io::FileWriter* writer, const std::vector<Slice>& body
         CHECK(footer.has_short_key_page_footer());
         break;
     case ZONE_MAP_PAGE:
+    case STRING_PAYLOAD_PAGE:
         break;
     default:
         CHECK(false) << "Invalid page footer type: " << footer.type();
@@ -323,7 +324,7 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
             FieldType dict_field_type = opts.encoding_info != nullptr
                                                 ? opts.encoding_info->type()
                                                 : FieldType::OLAP_FIELD_TYPE_VARCHAR;
-            RETURN_IF_ERROR(EncodingInfo::get(
+            RETURN_IF_ERROR(EncodingInfo::get_dict_page_encoding(
                     dict_field_type, footer->dict_page_footer().encoding(), &encoding_info));
         }
         if (encoding_info &&

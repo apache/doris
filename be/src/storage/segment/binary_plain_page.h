@@ -28,8 +28,11 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "common/logging.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
@@ -42,6 +45,23 @@
 
 namespace doris {
 namespace segment_v2 {
+
+// A pushed-down length() targets an INT slot. Other OFFSET consumers still
+// expect a string column with cumulative offsets, even without its payload.
+template <typename LengthAt>
+bool append_direct_string_lengths(IColumn& dst, size_t count, LengthAt length_at) {
+    auto* column = check_and_get_column<ColumnInt32>(dst);
+    if (!column) {
+        return false;
+    }
+    auto& values = column->get_data();
+    const size_t start = values.size();
+    values.resize(start + count);
+    for (size_t i = 0; i < count; ++i) {
+        values[start + i] = cast_set<int32_t>(length_at(i));
+    }
+    return true;
+}
 
 template <FieldType Type>
 class BinaryPlainPageBuilder : public PageBuilderHelper<BinaryPlainPageBuilder<Type>> {
@@ -177,6 +197,7 @@ public:
                     ", offset_pos: {}",
                     _data.size, _num_elems, _offsets_pos);
         }
+        _offset_table = reinterpret_cast<const uint8_t*>(_data.data + _offsets_pos);
         _parsed = true;
 
         return Status::OK();
@@ -203,15 +224,16 @@ public:
         const size_t max_fetch = std::min(*n, static_cast<size_t>(_num_elems - _cur_idx));
 
         if (_options.only_read_offsets) {
-            // OFFSET_ONLY mode: read string lengths from page offset trailer
-            // without copying actual char data. This allows length() to work.
-            _offsets.resize(max_fetch);
-            for (size_t i = 0; i < max_fetch; ++i) {
-                uint32_t str_start = offset(_cur_idx + i);
-                uint32_t str_end = offset(_cur_idx + i + 1);
-                _offsets[i] = str_end - str_start;
+            auto length_at = [&](size_t i) {
+                return offset(_cur_idx + i + 1) - offset(_cur_idx + i);
+            };
+            if (!append_direct_string_lengths(*dst, max_fetch, length_at)) {
+                _offsets.resize(max_fetch);
+                for (size_t i = 0; i < max_fetch; ++i) {
+                    _offsets[i] = length_at(i);
+                }
+                dst->insert_offsets_from_lengths(_offsets.data(), max_fetch);
             }
-            dst->insert_offsets_from_lengths(_offsets.data(), max_fetch);
             _cur_idx += max_fetch;
             *n = max_fetch;
             return Status::OK();
@@ -254,23 +276,24 @@ public:
         auto total = *n;
 
         if (_options.only_read_offsets) {
-            // OFFSET_ONLY mode: read string lengths from page offset trailer
-            // without copying actual char data. This allows length() to work.
-            size_t read_count = 0;
-            PageGatherScratch<uint32_t> scratch;
-            auto* lengths =
-                    scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _offsets);
-            for (size_t i = 0; i < total; ++i) {
-                ordinal_t ord = rowids[i] - page_first_ordinal;
-                if (UNLIKELY(ord >= _num_elems)) {
-                    break;
-                }
-                uint32_t str_start = offset(ord);
-                uint32_t str_end = offset(ord + 1);
-                lengths[read_count] = str_end - str_start;
-                read_count++;
+            // Rowids are ordered and a request can span page boundaries.
+            size_t read_count = total;
+            if (rowids[total - 1] - page_first_ordinal >= _num_elems) {
+                read_count =
+                        std::lower_bound(rowids, rowids + total, page_first_ordinal + _num_elems) -
+                        rowids;
             }
-            if (read_count > 0) {
+            auto length_at = [&](size_t i) {
+                const ordinal_t ord = rowids[i] - page_first_ordinal;
+                return offset(ord + 1) - offset(ord);
+            };
+            if (read_count && !append_direct_string_lengths(*dst, read_count, length_at)) {
+                PageGatherScratch<uint32_t> scratch;
+                auto* lengths = scratch.prepare(rowids, read_count, page_first_ordinal, _num_elems,
+                                                _offsets);
+                for (size_t i = 0; i < read_count; ++i) {
+                    lengths[i] = length_at(i);
+                }
                 dst->insert_offsets_from_lengths(lengths, read_count);
             }
             *n = read_count;
@@ -316,28 +339,38 @@ public:
             return Status::OK();
         }
 
-        char* data_begin = (char*)&_data[0];
-        char* offset_ptr = (char*)&_data[_offsets_pos];
-
+        // Only the sizes are consumed for a length-only dictionary. Avoid
+        // constructing pointers outside an absent character buffer.
         for (uint32_t i = 0; i < _num_elems; ++i) {
-            uint32_t offset = decode_fixed32_le((uint8_t*)offset_ptr);
-            if (offset > _offsets_pos) {
-                return Status::Corruption(
-                        "file corruption: offsets pos beyonds data_size: {}, num_element: {}"
-                        ", offset_pos: {}, offset: {}",
-                        _data.size, _num_elems, _offsets_pos, offset);
+            const uint32_t begin = offset(i);
+            const uint32_t end = offset(i + 1);
+            if (end < begin || end > _offsets_pos) {
+                return Status::Corruption("Invalid dictionary range [{}, {}) for {} bytes", begin,
+                                          end, _offsets_pos);
             }
-            dict_word_info[i].data = data_begin + offset;
-            offset_ptr += sizeof(uint32_t);
+            dict_word_info[i].data = _options.only_read_offsets ? nullptr : _data.data + begin;
+            dict_word_info[i].size = end - begin;
         }
+        return Status::OK();
+    }
 
-        for (int i = 0; i < (int)_num_elems - 1; ++i) {
-            dict_word_info[i].size =
-                    (char*)dict_word_info[i + 1].data - (char*)dict_word_info[i].data;
+protected:
+    Status init_split() {
+        // The pre-decoder checked each varint and cached the cumulative offsets.
+        if (_data.size < 2 * SIZE_OF_INT32) {
+            return Status::Corruption("Missing split string trailer");
         }
-
-        dict_word_info[_num_elems - 1].size =
-                (data_begin + _offsets_pos) - (char*)dict_word_info[_num_elems - 1].data;
+        _offset_table = reinterpret_cast<const uint8_t*>(_data.data);
+        _num_elems = decode_fixed32_le(_offset_table + _data.size - SIZE_OF_INT32);
+        if (_data.size != (static_cast<size_t>(_num_elems) + 2) * SIZE_OF_INT32) {
+            return Status::Corruption("Invalid split string offset count {}", _num_elems);
+        }
+        _offsets_pos = guarded_offset(_num_elems);
+        _data = _options.string_payload;
+        if (!_options.only_read_offsets && _data.size != _offsets_pos) {
+            return Status::Corruption("Expected {} string bytes, got {}", _offsets_pos, _data.size);
+        }
+        _parsed = true;
         return Status::OK();
     }
 
@@ -352,9 +385,7 @@ private:
     }
 
     uint32_t guarded_offset(size_t idx) const {
-        const auto* p =
-                reinterpret_cast<const uint8_t*>(&_data[_offsets_pos + idx * SIZE_OF_INT32]);
-        return decode_fixed32_le(p);
+        return decode_fixed32_le(_offset_table + idx * SIZE_OF_INT32);
     }
 
     Slice _data;
@@ -363,6 +394,7 @@ private:
 
     uint32_t _num_elems;
     uint32_t _offsets_pos;
+    const uint8_t* _offset_table = nullptr;
 
     DorisVector<uint32_t> _offsets;
     DorisVector<StringRef> _binary_data;

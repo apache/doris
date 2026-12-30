@@ -89,6 +89,7 @@
 #include "storage/types.h" // for TypeInfo
 #include "util/bitmap.h"
 #include "util/block_compression.h"
+#include "util/coding.h"
 #include "util/concurrency_stats.h"
 #include "util/defer_op.h"
 #include "util/rle_encoding.h" // for RleDecoder
@@ -730,7 +731,7 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
                                BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead,
-                               DenseNullBitmapView* dense_null_view) const {
+                               DenseNullBitmapView* dense_null_view, StringPayload* payload) const {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().column_reader_read_page);
     iter_opts.sanity_check();
     PageReadOptions opts(iter_opts.io_ctx);
@@ -747,7 +748,49 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.dense_null_view = dense_null_view;
     opts.read_ahead = read_ahead;
 
-    return PageIO::read_and_decompress_page(opts, handle, page_body, footer);
+    RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, handle, page_body, footer));
+    // The encoding marker and footer link must agree even for length-only reads.
+    // The dictionary pre-decoder preserves the inner encoding header.
+    if (_encoding_info->encoding() == DICT_ENCODING) {
+        const bool split = footer->type() == DICTIONARY_PAGE
+                                   ? footer->dict_page_footer().encoding() == SPLIT_BINARY_ENCODING
+                                   : page_body->size >= BINARY_DICT_PAGE_HEADER_SIZE &&
+                                             decode_fixed32_le(reinterpret_cast<const uint8_t*>(
+                                                     page_body->data)) == SPLIT_BINARY_ENCODING;
+        if (split != footer->has_string_payload()) {
+            return Status::Corruption("Inconsistent split string metadata at {}", pp.offset);
+        }
+    }
+    if (!footer->has_string_payload()) {
+        return Status::OK();
+    }
+
+    // A link always points backwards to an independent, opaque page. Check
+    // the range before issuing a read so a bad link cannot allocate past EOF.
+    const PagePointer chars(footer->string_payload());
+    if (chars.offset >= pp.offset || chars.size > pp.offset - chars.offset ||
+        chars.size < 2 * sizeof(uint32_t)) {
+        return Status::Corruption("Invalid string payload {}+{} for page {}", chars.offset,
+                                  chars.size, pp.offset);
+    }
+    if (!payload || iter_opts.only_read_offsets) {
+        return Status::OK();
+    }
+
+    // The ordinal read-ahead buffer covers lengths, not the character stream.
+    // Do not run the column's dictionary pre-decoder on raw characters.
+    opts.page_pointer = chars;
+    opts.pre_decode = false;
+    opts.read_ahead = nullptr;
+    opts.allow_dense_nulls = false;
+    opts.dense_null_view = nullptr;
+    PageFooterPB payload_footer;
+    RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, &payload->handle, &payload->body,
+                                                     &payload_footer));
+    if (payload_footer.type() != STRING_PAYLOAD_PAGE || payload_footer.has_string_payload()) {
+        return Status::Corruption("Unexpected string payload page at {}", chars.offset);
+    }
+    return Status::OK();
 }
 
 Status ColumnReader::get_row_ranges_by_zone_map(
@@ -3083,14 +3126,18 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     decoder_opts.only_read_offsets = _opts.only_read_offsets;
     DenseNullBitmapView bitmap;
     auto* prepared = _reader->can_read_dense_nulls() ? &bitmap : nullptr;
-    auto read_page = [&](const ColumnIteratorOptions& options, io::ReadAheadRangeBuffer* source) {
+    auto read_page = [&](const ColumnIteratorOptions& options,
+                         io::ReadAheadRangeBuffer* source) -> Status {
         if (prepared) {
             // Retire the old page before reusing its decompression buffer.
             _page.data_decoder.reset();
             bitmap = std::move(_page.dense_null_view);
         }
-        return _reader->read_page(options, iter.page(), &handle, &page_body, &footer,
-                                  _compress_codec, source, prepared);
+        _string_payload = {};
+        RETURN_IF_ERROR(_reader->read_page(options, iter.page(), &handle, &page_body, &footer,
+                                           _compress_codec, source, prepared, &_string_payload));
+        decoder_opts.string_payload = _string_payload.body;
+        return Status::OK();
     };
     auto retry_original = [&](const Status& status) {
         if (!context.retry_on_error) {
@@ -3165,14 +3212,18 @@ Status FileColumnIterator::_read_dict_data() {
     _opts.type = INDEX_PAGE;
 
     RETURN_IF_ERROR(_reader->read_page(_opts, _reader->get_dict_page_pointer(), &_dict_page_handle,
-                                       &dict_data, &dict_footer, _compress_codec));
+                                       &dict_data, &dict_footer, _compress_codec, nullptr, nullptr,
+                                       &_dict_payload));
     const EncodingInfo* encoding_info;
     // The dict pool stores strings of the outer column's type. Using the
     // outer type (CHAR vs VARCHAR/STRING) lets the EncodingInfo pick a
     // CHAR-strip pre-decoder so the cached dict page is already unpadded.
-    RETURN_IF_ERROR(EncodingInfo::get(_reader->get_meta_type(),
-                                      dict_footer.dict_page_footer().encoding(), &encoding_info));
-    RETURN_IF_ERROR(encoding_info->create_page_decoder(dict_data, {}, _dict_decoder));
+    RETURN_IF_ERROR(EncodingInfo::get_dict_page_encoding(
+            _reader->get_meta_type(), dict_footer.dict_page_footer().encoding(), &encoding_info));
+    PageDecoderOptions dict_opts;
+    dict_opts.only_read_offsets = _opts.only_read_offsets;
+    dict_opts.string_payload = _dict_payload.body;
+    RETURN_IF_ERROR(encoding_info->create_page_decoder(dict_data, dict_opts, _dict_decoder));
     RETURN_IF_ERROR(_dict_decoder->init());
 
     _dict_word_info.reset(new StringRef[_dict_decoder->count()]);
@@ -3202,7 +3253,8 @@ Status FileColumnIterator::get_row_ranges_by_bloom_filter(
 
 Status FileColumnIterator::get_row_ranges_by_dict(const AndBlockColumnPredicate* col_predicates,
                                                   RowRanges* row_ranges) {
-    if (!_is_all_dict_encoding) {
+    // A length-only dictionary has sizes but no pointers for value predicates.
+    if (!_is_all_dict_encoding || _opts.only_read_offsets) {
         return Status::OK();
     }
 

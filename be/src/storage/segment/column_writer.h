@@ -340,6 +340,8 @@ private:
         //     3. two OwnedSlice if the page body is not compressed and has nullmap
         // use vector for easier management for lifetime of OwnedSlice
         DorisVector<OwnedSlice> data;
+        OwnedSlice string_payload;
+        uint32_t payload_bytes = 0;
         PageFooterPB footer;
     };
 
@@ -359,6 +361,8 @@ private:
     void _clear_pages();
 
     Status _write_data_page(Page* page);
+    Status _write_string_payload(const Slice& body, uint32_t raw_size, PageFooterPB* lengths);
+    bool _split_string_pages = false;
 
 private:
     io::FileWriter* _file_writer = nullptr;

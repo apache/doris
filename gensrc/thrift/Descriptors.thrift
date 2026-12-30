@@ -75,6 +75,8 @@ struct TColumnAccessPath {
   // KEYS/VALUES/* selectors plus NULL/OFFSET metadata in data_access_path. Starting from the
   // typed version, type selects the authoritative payload and META may use meta_access_path.
   4: optional i32 version
+  // The input slot is used exclusively by scan virtual columns.
+  5: optional bool virtual_column_input_only
 }
 
 struct TColumn {

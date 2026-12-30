@@ -75,7 +75,11 @@ public final class DescriptorToThriftConverter {
             tSlotDescriptor.setVirtualColumnExpr(ExprToThriftVisitor.treeToThrift(slotDesc.getVirtualColumn()));
         }
         if (slotDesc.getAllAccessPaths() != null) {
-            tSlotDescriptor.setAllAccessPaths(toThrift(slotDesc.getAllAccessPaths()));
+            List<TColumnAccessPath> paths = toThrift(slotDesc.getAllAccessPaths());
+            if (slotDesc.isVirtualColumnInputOnly()) {
+                paths.forEach(path -> path.setVirtualColumnInputOnly(true));
+            }
+            tSlotDescriptor.setAllAccessPaths(paths);
         }
         if (slotDesc.getPredicateAccessPaths() != null) {
             tSlotDescriptor.setPredicateAccessPaths(toThrift(slotDesc.getPredicateAccessPaths()));
