@@ -56,4 +56,59 @@ suite("regression_test_variant_predefine_insert_into_select", "variant_type"){
     qt_sql """insert into ${table_name}_var select k, ${variantV2Function}(v) from ${table_name}_str"""
     qt_sql """insert into ${table_name}_var select * from ${table_name}_var"""
     qt_sql """select v["a"], v["b"], v["c"], v['d'], v['e'], v['f'] from  insert_into_select_var order by k limit 215"""
+
+    // Keep empty arrays distinct from absent paths when copying a complete VARIANT.
+    def src = "${table_name}_array_src"
+    def dst = "${table_name}_array_dst"
+    sql "DROP TABLE IF EXISTS ${src}"
+    sql "DROP TABLE IF EXISTS ${dst}"
+    sql """
+        CREATE TABLE ${src} (k INT, v VARIANT<'a':ARRAY<INT>, 'x.b':ARRAY<INT>>)
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES("replication_num" = "1")
+    """
+    sql "CREATE TABLE ${dst} LIKE ${src}"
+    sql """INSERT INTO ${src} VALUES (1, JSON_PARSE('{"a":[]}'))"""
+    sql """INSERT INTO ${src} VALUES
+           (2, JSON_PARSE('{}')),
+           (3, JSON_PARSE('{"a":null}')),
+           (4, JSON_PARSE('{"a":[null],"x":{"b":[]}}')),
+           (5, JSON_PARSE('{"a":[1]}'))"""
+    sql "INSERT INTO ${dst} SELECT * FROM ${src}"
+    [src, dst].each { table ->
+        qt_empty_array """SELECT k, CAST(v AS STRING), CAST(v['a'] AS STRING),
+                                 CAST(v['x'] AS STRING) FROM ${table} ORDER BY k"""
+    }
+
+    // A dotted empty child must not displace a scalar that the values index still sees.
+    sql "SET enable_sql_cache=false"
+    sql "SET enable_query_cache=false"
+    sql "SET enable_condition_cache=false"
+    sql "SET enable_inverted_index_query_cache=false"
+    for (int limit : [0, 64]) {
+        def prefix = "${table_name}_prefix_${limit}"
+        sql "DROP TABLE IF EXISTS ${prefix}"
+        sql """CREATE TABLE ${prefix} (k INT,
+               v VARIANT<'a.b':ARRAY<INT>, PROPERTIES("variant_max_subcolumns_count"="${limit}",
+                         "variant_enable_doc_mode"="false",
+                         "variant_doc_materialization_min_rows"="0",
+                         "variant_enable_nested_group"="false")>,
+               INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="english"))
+               DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+               PROPERTIES("replication_num"="1","variant_escape_dots_in_keys"="false",
+                          "inverted_index_storage_format"="SNII")"""
+        sql """INSERT INTO ${prefix} VALUES
+               (1, parse_to_variant('{"a":"sentinel","a.b":[]}')),
+               (2, parse_to_variant('{"a.b":[]}')),
+               (3, parse_to_variant('{"a":"sentinel","a.b":[7]}')),
+               (4, parse_to_variant('{"a":"sentinel","a.b":[],"a.c":1}')),
+               (5, parse_to_variant('{"a":"sentinel"}'))"""
+        qt_prefix """SELECT k, CAST(v AS STRING), CAST(v['a'] AS STRING),
+                            CAST(v['a']['b'] AS STRING) FROM ${prefix} ORDER BY k"""
+        for (boolean indexed : [true, false]) {
+            sql "SET enable_inverted_index_query=${indexed}"
+            sql "SET enable_match_without_inverted_index=${!indexed}"
+            qt_match_prefix "SELECT k FROM ${prefix} WHERE v MATCH_ANY 'sentinel' ORDER BY k"
+        }
+    }
 }

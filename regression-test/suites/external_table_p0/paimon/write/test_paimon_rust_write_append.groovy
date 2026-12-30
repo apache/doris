@@ -51,19 +51,26 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_nested;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_nested (
             id INT, items ARRAY<STRUCT<a:INT,b:STRING>>, attrs MAP<STRING,INT>
+        ) USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_nested_index;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_nested_index (
+            id INT, items ARRAY<STRUCT<a:INT,b:STRING>>, attrs MAP<STRING,INT>
         ) USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
             'file-index.bloom-filter.columns'='id');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc (id INT, v STRING)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_float;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_float (id INT, p FLOAT)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_double;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_double (id INT, p DOUBLE)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_override;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_override (id INT, v STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc',
@@ -93,13 +100,41 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_nested;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_nested (id INT, v ARRAY<INT>)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_tracking;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_tracking (
             id BIGINT, payload STRING
         ) USING paimon TBLPROPERTIES (
             'bucket' = '-1', 'file.format' = 'parquet', 'row-tracking.enabled' = 'true');
     """
+    def formats = [avro: "'file.compression'='snappy'", row: "'file.compression'='zstd'",
+                   orc: "'orc.compress'='NONE', 'orc.create.index'='false'", parquet: "'file.compression'='snappy'"]
+    formats.each { fmt, codec ->
+        spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.part_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_write_db.part_${fmt}
+                (id INT NOT NULL, payload STRING NOT NULL, region STRING, shard INT)
+            USING paimon PARTITIONED BY (region, shard)
+            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none', ${codec},
+                'dynamic-partition-overwrite'='true', 'commit.force-compact'='false');
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.roll_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_write_db.roll_${fmt}
+                (id BIGINT, payload STRING, part INT)
+            USING paimon PARTITIONED BY (part)
+            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none', ${codec},
+                'target-file-size'='16 kb', 'target-file-row-num'='256');
+        """
+    }
+    ["avro", "row"].each { fmt ->
+        spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.evolve_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_write_db.evolve_${fmt}
+                (id INT, n INT, price DECIMAL(18,2), day_col DATE, at_time TIMESTAMP_NTZ,
+                    tags MAP<STRING,INT>, items ARRAY<STRUCT<code:INT,label:STRING>>)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none');
+        """
+    }
     sql "DROP CATALOG IF EXISTS test_paimon_rust_write_catalog"
     String catalogSql = """
         CREATE CATALOG test_paimon_rust_write_catalog PROPERTIES (
@@ -147,6 +182,199 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         sql "INSERT INTO t_append SELECT 0, 'java', 1.25, DATE '2026-01-01'"
         checkWriter("Java JNI", "rust_writer_disabled", ["NativePageMemoryPeak"])
         sql "SET enable_paimon_rust_writer = true"
+
+        def committedFiles = { name ->
+            sql("SELECT file_path, record_count FROM ${name}\$files ORDER BY file_path")
+        }
+        def snapshots = { name -> sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id") }
+        def compareRows = { name, projection, expected ->
+            def actual = sql("SELECT ${projection} FROM ${name} ORDER BY id")
+            assertEquals(expected, actual)
+            assertSparkDorisResultEquals(
+                    spark_paimon("SELECT ${projection} FROM paimon.test_paimon_rust_write_db.${name} ORDER BY id"),
+                    actual)
+        }
+        formats.keySet().each { fmt ->
+            def name = "part_${fmt}"
+            def columns = "id,payload,region,shard"
+            // Switch writers twice so a successful Rust commit must be visible to Java and vice versa.
+            sql "SET enable_paimon_rust_writer=false"
+            sql """INSERT INTO ${name} SELECT 1,'seed','east',1 UNION ALL SELECT 2,'old','east',2
+                    UNION ALL SELECT 3,'keep','west',1"""
+            checkWriter("Java JNI", "rust_writer_disabled", [])
+            sql "SET enable_paimon_rust_writer=true"
+            sql """INSERT INTO ${name} (payload,id,region,shard)
+                    SELECT '汉字',4,'north',1 UNION ALL SELECT '',5,NULL,2"""
+            checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+            def original = [[1,"seed","east",1],[2,"old","east",2],[3,"keep","west",1],
+                            [4,"汉字","north",1],[5,"",null,2]]
+            compareRows(name, columns, original)
+            def before = snapshots(name)
+            def active = committedFiles(name)
+            assertEquals([[fmt]], sql("SELECT DISTINCT file_format FROM ${name}\$files"))
+            // A failed overwrite must leave all old partitions and files visible.
+            test {
+                sql """INSERT OVERWRITE TABLE ${name}
+                        VALUES (9,'valid','east',1),(10,NULL,'west',1)"""
+                exception "Paimon Rust write failed, SDK error code=4"
+            }
+            assertEquals(before, snapshots(name))
+            assertEquals(active, committedFiles(name))
+            assertEquals(original, sql("SELECT ${columns} FROM ${name} ORDER BY id"))
+            sql """INSERT OVERWRITE TABLE ${name} SELECT 6,'six','east',1 UNION ALL SELECT 7,'seven','north',1"""
+            checkWriter("Rust FFI", "supported_overwrite", [])
+            assertEquals(before.size() + 1, snapshots(name).size())
+            assertEquals(original, sql("SELECT ${columns} FROM ${name} FOR VERSION AS OF ${before.last()[0]} ORDER BY id"))
+            compareRows(name, columns, [[2,"old","east",2],[3,"keep","west",1],[5,"",null,2],
+                                        [6,"six","east",1],[7,"seven","north",1]])
+            // A partial static spec removes both old east shards, even if the input only contains shard 3.
+            sql "INSERT OVERWRITE TABLE ${name} PARTITION(region='east') SELECT 8,'eight',3"
+            checkWriter("Rust FFI", "supported_overwrite", [])
+            assertEquals([[8,3]], sql("SELECT id,shard FROM ${name} WHERE region='east'"))
+            sql "INSERT OVERWRITE TABLE ${name} PARTITION(region='east',shard=3) SELECT 9,'empty' WHERE FALSE"
+            sql "SET enable_paimon_rust_writer=false"
+            sql "INSERT INTO ${name} SELECT 9,'java','west',2"
+            checkWriter("Java JNI", "rust_writer_disabled", [])
+            sql "SET enable_paimon_rust_writer=true"
+            compareRows(name, columns, [[3,"keep","west",1],[5,"",null,2],[7,"seven","north",1],[9,"java","west",2]])
+        }
+
+        ["avro", "row"].each { fmt ->
+            def name = "evolve_${fmt}"
+            sql """INSERT INTO ${name}
+                    SELECT 1,-7,CAST(-123.45 AS DECIMAL(18,2)),DATE '1969-12-31',
+                        CAST('1969-12-31 23:59:59.123456' AS DATETIMEV2(6)),
+                        map('a',1,'b',CAST(NULL AS INT)),
+                        array(named_struct('code',7,'label','old'),NULL)
+                    UNION ALL SELECT 2,NULL,NULL,NULL,NULL,NULL,NULL"""
+            checkWriter(fmt == "avro" ? "Java JNI" : "Rust FFI",
+                    fmt == "avro" ? "column_type:MAP" : "supported_append", [])
+            spark_paimon_multi """
+                ALTER TABLE paimon.test_paimon_rust_write_db.${name} ALTER COLUMN n TYPE BIGINT;
+                ALTER TABLE paimon.test_paimon_rust_write_db.${name} ADD COLUMN extra STRING;
+            """
+            sql "REFRESH TABLE ${name}"
+            sql """INSERT INTO ${name} (extra,n,id,tags,items)
+                    SELECT 'new',4294967297,3,map('a',3),array(named_struct('code',9,'label','new'))"""
+            checkWriter(fmt == "avro" ? "Java JNI" : "Rust FFI",
+                    fmt == "avro" ? "column_type:MAP" : "supported_append", [])
+            def evolvedProjection = """id,n,price,CAST(day_col AS STRING),CAST(at_time AS STRING),
+                    CAST(map_size(tags) AS INT),
+                    tags['a'],tags['b'],CAST(size(items) AS INT),
+                    struct_element(items[1],'code'),
+                    struct_element(items[2],'label'),extra"""
+            def expected = [[1,-7L,-123.45,"1969-12-31","1969-12-31 23:59:59.123456",2,1,null,2,7,null,null],
+                            [2,null,null,null,null,null,null,null,null,null,null,null],
+                            [3,4294967297L,null,null,null,1,3,null,1,9,null,"new"]]
+            // Raw Avro files prefer native reads even when Rust is enabled.
+            try (def point = paimonRustReaderPoint("test_paimon_rust_write_catalog")) {
+                [true, false].each { force ->
+                    assertEquals(expected, sql("""SELECT /*+ SET_VAR(force_jni_scanner=${force},
+                            enable_file_scanner_v2=true, enable_paimon_rust_reader=true) */
+                            ${evolvedProjection} FROM ${name} ORDER BY id"""))
+                    def queryId = sql("SELECT last_query_id()")[0][0].toString()
+                    profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
+                            force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
+                }
+            }
+        }
+
+        // Concurrent statements use independent JDBC connections. Disjoint key ranges make
+        // lost commits, duplicate rows and cross-query buffer reuse observable.
+        formats.keySet().each { fmt ->
+            def name = "roll_${fmt}"
+            def start = new java.util.concurrent.CyclicBarrier(2)
+            def jobs = (0..1).collect { writer ->
+                extraThread("paimon-${fmt}-${writer}") {
+                    sql "SWITCH test_paimon_rust_write_catalog"
+                    sql "USE test_paimon_rust_write_db"
+                    sql "SET enable_paimon_rust_writer=true"
+                    sql "SET enable_profile=true"
+                    sql "SET parallel_pipeline_task_num=1"
+                    sql "SET batch_size=512"
+                    start.await(60, java.util.concurrent.TimeUnit.SECONDS)
+                    sql """INSERT INTO ${name}
+                            SELECT number+${writer * 16384},
+                                   concat('payload-',cast(number+${writer * 16384} as string)),
+                                   (number+${writer * 16384})%5
+                            FROM numbers('number'='16384')"""
+                    checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+                }
+            }
+            try {
+                jobs.each { it.get(180, java.util.concurrent.TimeUnit.SECONDS) }
+            } finally {
+                jobs.findAll { !it.isDone() }.each { it.cancel(true) }
+            }
+            sql "REFRESH TABLE ${name}"
+            assertEquals(2, snapshots(name).size())
+            def rolled = committedFiles(name)
+            assertTrue(rolled.size() >= 5)
+            assertEquals(32768L, rolled.sum { it[1] as long })
+            assertEquals([[32768L,32768L,0L,32767L]], sql("SELECT count(*),count(distinct id),min(id),max(id) FROM ${name}"))
+            assertEquals([[0L]], sql("""SELECT count(*) FROM ${name}
+                    WHERE payload IS NULL OR payload != concat('payload-',cast(id as string))
+                       OR part IS NULL OR part != id%5"""))
+        }
+
+        setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1]) {
+            formats.keySet().each { fmt ->
+                def name = "roll_${fmt}"
+                def before = snapshots(name)
+                def active = committedFiles(name)
+                test {
+                    sql "INSERT OVERWRITE TABLE ${name} SELECT 40000,repeat('x',1024),0"
+                    exception "exceeds writer budget 1"
+                }
+                assertEquals(before, snapshots(name))
+                assertEquals(active, committedFiles(name))
+            }
+        }
+        formats.keySet().each { fmt ->
+            def name = "roll_${fmt}"
+            sql "INSERT INTO ${name} SELECT 40000,'recovered',0"
+            checkWriter("Rust FFI", "supported_append", [])
+            assertEquals([[32769L,32769L,40000L]], sql("SELECT count(*),count(distinct id),max(id) FROM ${name}"))
+        }
+
+        // The concurrent case can produce many files from partitions alone. Isolate
+        // rolling with one numbers() scan task, one writer and a new partition.
+        def savedBatch = sql("SELECT @@batch_size")[0][0]
+        def savedTasks = sql("SELECT @@parallel_pipeline_task_num")[0][0]
+        try {
+            sql "SET parallel_pipeline_task_num=1"
+            sql "SET batch_size=512"
+            formats.keySet().each { fmt ->
+                def name = "roll_${fmt}"
+                def before = committedFiles(name)
+                sql """INSERT INTO ${name}
+                        SELECT number+50000,concat('roll-',cast(number as string)),9
+                        FROM numbers('number'='16384')"""
+                checkWriter("Rust FFI", "supported_append", ["InputBatches"])
+                def added = committedFiles(name) - before
+                assertTrue(added.size() > 1)
+                assertEquals(16384L, added.sum { it[1] as long })
+                assertEquals([[16384L,16384L]], sql("""SELECT count(*), count(distinct id)
+                        FROM ${name} WHERE part=9 AND payload=concat('roll-',cast(id-50000 as string))"""))
+            }
+        } finally {
+            sql "SET batch_size=${savedBatch}"
+            sql "SET parallel_pipeline_task_num=${savedTasks}"
+        }
+        setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1048576]) {
+            ["avro", "row"].each { fmt ->
+                def name = "roll_${fmt}"
+                def before = snapshots(name)
+                def files = committedFiles(name)
+                test {
+                    sql "INSERT INTO ${name} SELECT 70000, repeat('x',614400), 10"
+                    exception "exceeds writer budget"
+                }
+                assertEquals(before, snapshots(name))
+                assertEquals(files, committedFiles(name))
+            }
+        }
+
         // INSERT SELECT produces a Profile; INSERT VALUES does not.
         sql """INSERT INTO t_append
             SELECT 1, 'rust', -2.50, DATE '2026-02-02'
@@ -163,7 +391,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             batches.add(batch)
             sql "INSERT INTO t_nested ${batch}"
             checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
-            checkIndex("t_nested", "id", "bloom-filter", 2 * batches.size())
+            sql "INSERT INTO t_nested_index ${batch}"
+            checkWriter("Java JNI", "table_option:file-index.bloom-filter.columns", ["NativePageMemoryPeak"])
+            checkIndex("t_nested_index", "id", "bloom-filter", 2 * batches.size())
             def source = batches.join(" UNION ALL ")
             assertEquals(sql("SELECT ${nestedProjection} FROM (${source}) src ORDER BY id"),
                     sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id"))
@@ -197,7 +427,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         def expectedRows = sql("SELECT ${projection} FROM (${replacementRows}) src ORDER BY id")
         sql "INSERT OVERWRITE TABLE t_nested ${replacementRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-        checkIndex("t_nested", "id", "bloom-filter", 2)
+        sql "INSERT OVERWRITE TABLE t_nested_index ${replacementRows}"
+        checkWriter("Java JNI", "table_option:file-index.bloom-filter.columns", ["NativePageMemoryPeak"])
+        checkIndex("t_nested_index", "id", "bloom-filter", 2)
         def replaced = sql("SELECT ${projection} FROM t_nested ORDER BY id")
         assertEquals(expectedRows, replaced)
         // Spark ANSI mode throws on items[0] for an empty array. get returns NULL like Doris.
@@ -249,7 +481,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                    CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6))
             UNION ALL
             SELECT 2, false, CAST(-1.5 AS DOUBLE), DATE '2020-02-02', CAST(NULL AS DATETIMEV2(6))"""
-        checkWriter("Java JNI", "table_option:file-index.bitmap.columns", ["NativePageMemoryPeak"])
+        checkWriter("Java JNI", "table_option:file-index.", ["NativePageMemoryPeak"])
         ["active", "ts"].each { checkIndex("t_index_types", it, "bitmap", 2) }
         ["v", "d"].each { checkIndex("t_index_types", it, "bloom-filter", 2) }
         assertEquals([[1]], sql("""SELECT id FROM t_index_types WHERE active AND v=0.5

@@ -31,7 +31,8 @@ suite("test_jdbc_native_uuid", "p0,external") {
         sql("CALL EXECUTE_STMT('jdbc_native_uuid', '" + query.replace("'", "''") + "')")
     }
     remoteExecute("DROP TABLE IF EXISTS public.native_uuid_roundtrip")
-    remoteExecute("CREATE TABLE public.native_uuid_roundtrip (id INT, u UUID, a UUID[])")
+    // The _uuid spelling reports zero declared dimensions but must round-trip as ARRAY<UUID>.
+    remoteExecute("CREATE TABLE public.native_uuid_roundtrip (id INT, u UUID, a _uuid)")
     remoteExecute("INSERT INTO public.native_uuid_roundtrip VALUES " +
             "(1, '00112233-4455-6677-8899-aabbccddeeff', " +
             "ARRAY['80000000-0000-0000-0000-000000000000'::uuid, NULL]), (2, NULL, NULL)")

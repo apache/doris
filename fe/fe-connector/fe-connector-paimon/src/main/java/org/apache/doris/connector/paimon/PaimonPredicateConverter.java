@@ -403,8 +403,8 @@ public class PaimonPredicateConverter {
                 }
                 return null;
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                // Doris truncates source nanoseconds to DATETIMEV2(6). Exact source comparisons
-                // would reject rows that become equal after that truncation, so keep them residual.
+                // TIMESTAMP_NS is evaluated after JNI applies the declared precision. Keep value
+                // predicates residual so file pruning cannot compare a different physical value.
                 if (((TimestampType) paimonType).getPrecision() > 6) {
                     return null;
                 }

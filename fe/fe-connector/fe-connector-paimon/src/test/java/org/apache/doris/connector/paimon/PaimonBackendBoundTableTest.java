@@ -111,7 +111,7 @@ public class PaimonBackendBoundTableTest {
         VersionManagedCatalog catalog = new VersionManagedCatalog(warehouse, false);
         FileStoreTable table = newTable(warehouse, catalogEnvironment(catalog), C1);
 
-        FileStoreTable catalogLess = PaimonScanPlanProvider.dropCatalogLoader(table);
+        FileStoreTable catalogLess = PaimonScanTableResolver.dropCatalogLoader(table);
 
         // The loader is the only thing the BE must not deserialize; everything a FileStoreTable is
         // defined by has to survive, or the BE reads a different table than the FE planned.
@@ -456,6 +456,63 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void reserveEncoderMemoryOnlyForEffectiveOutputs(@TempDir Path warehouse) {
+        for (boolean append : List.of(false, true)) {
+            for (boolean overwrite : List.of(false, true)) {
+                for (String producer : append ? List.of("none") : List.of("none", "input")) {
+                    Map<String, String> options = Map.of("bucket", append ? "-1" : "+1", "write-only", "true",
+                            "file.format", "PARQUET", "changelog-producer", producer, "changelog-file.format", "Row");
+                    FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                            new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                                    List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                                    0, List.of(), append ? List.of() : List.of("id"), options, null));
+                    PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                            writeHandle(overwrite, Map.of(), Set.of()), false);
+                    TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                            binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
+                    boolean log = !append && !overwrite && producer.equals("input");
+                    Assertions.assertEquals(append ? "-1" : "1", rust.options().get("bucket"));
+                    Assertions.assertEquals(append ? "-1" : "+1", table.options().get("bucket"));
+                    Assertions.assertEquals("parquet", rust.options().get("file.format"));
+                    Assertions.assertEquals(log ? "row" : null, rust.options().get("changelog-file.format"));
+                    Assertions.assertEquals(log ? "1 mb" : "8 mb", rust.options().get("write.parquet-buffer-size"));
+                    Assertions.assertEquals("Row", table.options().get("changelog-file.format"));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void rustOrcOverridePreservesIndependentChangelogCodec(@TempDir Path warehouse) {
+        for (String format : List.of("orc", "parquet")) {
+            for (String log : List.of("orc", "avro")) {
+                Map<String, String> options = Map.of("bucket", "1", "write-only", "true", "file.format", format,
+                        "metadata.stats-mode", "none", "orc.create.index", "false",
+                        "orc.compress", "NONE",
+                        "changelog-producer", "input", "changelog-file.format", log);
+                FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                        new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                                List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                                0, List.of(), List.of("id"), options, null));
+                PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                        writeHandle(false, Map.of(), Set.of()), false);
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("id"), Map.of()));
+                TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                        binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
+                CoreOptions core = CoreOptions.fromMap(rust.options());
+                Assertions.assertEquals(("avro".equals(log) ? 1L : 8L) * 1024 * 1024, core.writeBufferSize());
+                Assertions.assertEquals("avro".equals(log) ? "1 mb" : "8 mb",
+                        rust.options().get("write.parquet-buffer-size"));
+                String logCodec = rust.options().getOrDefault("changelog-file.compression", core.fileCompression());
+                Assertions.assertEquals("orc".equals(format) ? "none" : "zstd", core.fileCompression());
+                Assertions.assertEquals("orc".equals(log) ? "none" : "zstd", logCodec);
+                Assertions.assertFalse(table.options().containsKey("file.compression"));
+                Assertions.assertFalse(table.options().containsKey("changelog-file.compression"));
+            }
+        }
+    }
+
+    @Test
     public void rustPrimaryKeyBufferFlushesWithinTheDefaultBudget(@TempDir Path warehouse) {
         for (String buffer : Arrays.asList("1 mb", "256 mb")) {
             Map<String, String> options = new HashMap<>();
@@ -568,7 +625,7 @@ public class PaimonBackendBoundTableTest {
         FileStoreTable chain = new FallbackReadFileStoreTable(primaryKeyTable(warehouse, "main", env),
                 new ChainGroupReadTable(snapshot, delta), true);
 
-        FileStoreTable forBackend = PaimonScanPlanProvider.dropCatalogLoader(chain);
+        FileStoreTable forBackend = PaimonScanTableResolver.dropCatalogLoader(chain);
 
         FileStoreTable group = ((FallbackReadFileStoreTable) forBackend).other();
         Assertions.assertTrue(group instanceof ChainGroupReadTable, group.getClass().getName());
@@ -595,9 +652,9 @@ public class PaimonBackendBoundTableTest {
         branch.setPaimonTable(snapshot);
 
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                () -> provider().resolveScanTable(handle));
+                () -> provider().tables.resolveScanTable(handle));
         Assertions.assertTrue(error.getMessage().contains("Paimon chain table db.tbl"), error.getMessage());
-        Assertions.assertDoesNotThrow(() -> provider().resolveScanTable(branch));
+        Assertions.assertDoesNotThrow(() -> provider().tables.resolveScanTable(branch));
     }
 
     @Test
@@ -605,7 +662,7 @@ public class PaimonBackendBoundTableTest {
         VersionManagedCatalog catalog = new VersionManagedCatalog(warehouse, false);
         FileStoreTable table = newTable(warehouse, catalogEnvironment(catalog), C1);
 
-        Table forBackend = provider().tableForBackend(dataHandle(), table);
+        Table forBackend = provider().tables.tableForBackend(dataHandle(), table);
 
         Assertions.assertNull(((FileStoreTable) forBackend).catalogEnvironment().catalogLoader(),
                 "a plain data table must also be stripped, not only system tables");
@@ -645,7 +702,7 @@ public class PaimonBackendBoundTableTest {
         FileStoreTable planned = newTable(warehouse, catalogEnvironment(catalog), C1, C2);
         Table feWrapper = SystemTableLoader.load("audit_log", planned);
 
-        Table forBackend = provider().tableForBackend(sysHandle("audit_log", planned), feWrapper);
+        Table forBackend = provider().tables.tableForBackend(sysHandle("audit_log", planned), feWrapper);
 
         Assertions.assertEquals(feWrapper.rowType(), forBackend.rowType());
         Assertions.assertTrue(forBackend.rowType().getFieldNames().contains("c2"),
@@ -725,7 +782,7 @@ public class PaimonBackendBoundTableTest {
         Table feWrapper = SystemTableLoader.load("audit_log", planned);
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable("db", "tbl", "audit_log", true);
 
-        Assertions.assertSame(feWrapper, provider().tableForBackend(handle, feWrapper));
+        Assertions.assertSame(feWrapper, provider().tables.tableForBackend(handle, feWrapper));
     }
 
     // ==================== capturing that base in the first place ====================
@@ -835,8 +892,8 @@ public class PaimonBackendBoundTableTest {
         catalog.pointAt(onDisk, 1L);
         FileStoreTable versionManaged = withCatalogEnvironment(onDisk, catalogEnvironment(catalog));
 
-        FileStoreTable pinned = PaimonScanPlanProvider.pinCatalogSnapshot(
-                PaimonScanPlanProvider.dropCatalogLoader(versionManaged), versionManaged);
+        FileStoreTable pinned = PaimonScanTableResolver.pinCatalogSnapshot(
+                PaimonScanTableResolver.dropCatalogLoader(versionManaged), versionManaged);
 
         Assertions.assertEquals("1", pinned.options().get("scan.snapshot-id"),
                 "the BE must be pinned to the catalog's pointer, not to the newest snapshot file");
@@ -863,8 +920,8 @@ public class PaimonBackendBoundTableTest {
                 onDisk.copyWithoutTimeTravel(fallbackOptions), catalogEnvironment(fallbackCatalog));
         FileStoreTable catalogPair = new FallbackReadFileStoreTable(main, fallback, true);
 
-        FileStoreTable pinned = PaimonScanPlanProvider.pinCatalogSnapshot(
-                PaimonScanPlanProvider.dropCatalogLoader(catalogPair), catalogPair);
+        FileStoreTable pinned = PaimonScanTableResolver.pinCatalogSnapshot(
+                PaimonScanTableResolver.dropCatalogLoader(catalogPair), catalogPair);
 
         Assertions.assertTrue(pinned instanceof FallbackReadFileStoreTable);
         FallbackReadFileStoreTable pinnedPair = (FallbackReadFileStoreTable) pinned;
@@ -883,8 +940,8 @@ public class PaimonBackendBoundTableTest {
         FileStoreTable plain = withCatalogEnvironment(
                 commit(newRealTable(warehouse, "t"), 1), catalogEnvironment(catalog));
 
-        Assertions.assertNull(PaimonScanPlanProvider
-                .pinCatalogSnapshot(PaimonScanPlanProvider.dropCatalogLoader(plain), plain)
+        Assertions.assertNull(PaimonScanTableResolver
+                .pinCatalogSnapshot(PaimonScanTableResolver.dropCatalogLoader(plain), plain)
                 .options().get("scan.snapshot-id"));
     }
 
@@ -902,7 +959,7 @@ public class PaimonBackendBoundTableTest {
             catalog.pointAt(onDisk, 1L);
             FileStoreTable versionManaged = withCatalogEnvironment(onDisk, catalogEnvironment(catalog));
 
-            provider().tableForBackend(sysHandle(sysTableType, versionManaged),
+            provider().tables.tableForBackend(sysHandle(sysTableType, versionManaged),
                     SystemTableLoader.load(sysTableType, versionManaged));
 
             Assertions.assertTrue(catalog.loadSnapshotCalls > 0,
@@ -1013,7 +1070,7 @@ public class PaimonBackendBoundTableTest {
         VersionManagedCatalog catalog = new VersionManagedCatalog(warehouse, true);
         FileStoreTable versionManaged = newTable(warehouse, catalogEnvironment(catalog), C1, C2);
 
-        Table forBackend = provider().tableForBackend(sysHandle("audit_log", versionManaged),
+        Table forBackend = provider().tables.tableForBackend(sysHandle("audit_log", versionManaged),
                 SystemTableLoader.load("audit_log", versionManaged));
 
         Assertions.assertNull(forBackend.options().get("scan.snapshot-id"),
@@ -1035,7 +1092,7 @@ public class PaimonBackendBoundTableTest {
                 queryAuthEnabled(), C1);
 
         RuntimeException denied = Assertions.assertThrows(RuntimeException.class,
-                () -> provider().tableForBackend(sysHandle("files", authorized),
+                () -> provider().tables.tableForBackend(sysHandle("files", authorized),
                         SystemTableLoader.load("files", authorized)));
 
         Assertions.assertTrue(rootCauseMessage(denied).contains(
@@ -1072,7 +1129,7 @@ public class PaimonBackendBoundTableTest {
         FileStoreTable dataTable = newTable(warehouse, catalogEnvironment(catalog),
                 queryAuthEnabled(), C1);
 
-        provider().tableForBackend(sysHandle("ro", dataTable), SystemTableLoader.load("ro", dataTable));
+        provider().tables.tableForBackend(sysHandle("ro", dataTable), SystemTableLoader.load("ro", dataTable));
 
         Assertions.assertTrue(catalog.authCalls.isEmpty(),
                 "only $files and $file_indexes, which re-plan on the BE, may transfer authorization");
@@ -1089,7 +1146,7 @@ public class PaimonBackendBoundTableTest {
         // FallbackReadFileStoreTable#validateSchema.
         FileStoreTable[] captured = fallbackPairWithNewerGenerationOnDisk(warehouse, "fb_generation");
 
-        FileStoreTable forBackend = PaimonScanPlanProvider.dropCatalogLoader(
+        FileStoreTable forBackend = PaimonScanTableResolver.dropCatalogLoader(
                 new FallbackReadFileStoreTable(captured[0], captured[1], true));
 
         assertPairMatchesTheFeGeneration(forBackend, captured[0], captured[1]);
@@ -1117,7 +1174,7 @@ public class PaimonBackendBoundTableTest {
                         null, true, false),
                 fallbackOptions, C1);
 
-        PaimonScanPlanProvider.authorizeDeferredScan(
+        PaimonScanTableResolver.authorizeDeferredScan(
                 new FallbackReadFileStoreTable(main, fallback, true));
 
         Assertions.assertEquals(Arrays.asList(mainIdentifier, fallbackIdentifier), catalog.authCalls,
@@ -1138,7 +1195,7 @@ public class PaimonBackendBoundTableTest {
                 org.apache.paimon.CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "4"));
         PaimonTableHandle handle = sysHandle("ro", dataTable).withScanOptions(pinned);
 
-        Table forBackend = provider().tableForBackend(handle,
+        Table forBackend = provider().tables.tableForBackend(handle,
                 PaimonScanParams.applyOptions(SystemTableLoader.load("ro", dataTable), pinned));
 
         // $ro delegates options() to the data table it wraps, so this reads the rebuilt base.
@@ -1168,7 +1225,7 @@ public class PaimonBackendBoundTableTest {
                 Collections.singletonMap("scan.snapshot-id", "2"));
         PaimonTableHandle handle = sysHandle("ro", pair).withScanOptions(pinned);
 
-        Table forBackend = provider().tableForBackend(handle,
+        Table forBackend = provider().tables.tableForBackend(handle,
                 PaimonScanParams.applyOptions(SystemTableLoader.load("ro", pair), pinned));
 
         Field wrapped = ReadOptimizedTable.class.getDeclaredField("wrapped");
@@ -1291,7 +1348,7 @@ public class PaimonBackendBoundTableTest {
                 onDisk.snapshotManager().snapshot(1L).timeMillis() + "," + Long.MAX_VALUE);
         PaimonTableHandle handle = sysHandle("partitions", versionManaged).withScanOptions(incremental);
 
-        provider().tableForBackend(handle,
+        provider().tables.tableForBackend(handle,
                 SystemTableLoader.load("partitions", versionManaged).copy(incremental));
 
         // The range was closed here, on the catalog's snapshot, instead of inside the BE reader:
@@ -1342,7 +1399,7 @@ public class PaimonBackendBoundTableTest {
 
     private static PaimonTableHandle sysHandle(String sysTableType, FileStoreTable base) {
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable("db", "tbl", sysTableType,
-                PaimonScanParams.requiresPaimonReader(sysTableType));
+                PaimonScanParams.requiresPaimonSdkReader(sysTableType));
         handle.setSysBaseTable(base);
         return handle;
     }

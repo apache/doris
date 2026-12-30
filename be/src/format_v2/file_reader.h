@@ -200,6 +200,9 @@ struct FileScanRequest {
 
     // Ingestion rejects malformed records instead of aborting a whole file.
     bool reject_invalid_rows = false;
+    // Track per-row missing-field masks only when the consumer uses missing_fields()
+    // (flexible partial update or non-NULL source defaults).
+    bool track_missing_fields = false;
 };
 
 // Each path occurs once in file order. Separate requests are merged by the builder.

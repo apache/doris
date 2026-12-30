@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_2_1_compatibility", "p0,external,paimon") {
+suite("test_paimon_2_1_compatibility", "p0,external,paimon,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
         return
     }
@@ -38,7 +38,7 @@ suite("test_paimon_2_1_compatibility", "p0,external,paimon") {
     sql "CREATE DATABASE paimon_2_1_compatibility_db"
     sql "USE paimon_2_1_compatibility_db"
 
-    try {
+    try (def point = paimonRustReaderPoint("paimon_2_1_compatibility")) {
         sql "set enable_file_scanner_v2=true"
         sql "set enable_profile=true"
         sql "set force_jni_scanner=true"

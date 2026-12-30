@@ -32,9 +32,18 @@ class VLambdaFunctionCallExpr : public VExpr {
 
 public:
     VLambdaFunctionCallExpr(const TExprNode& node) : VExpr(node) {}
+    // prepare() binds a new function to the cloned children.
+    VLambdaFunctionCallExpr(CloneNodeTag tag, const VLambdaFunctionCallExpr& other)
+            : VExpr(tag, other), _expr_name(other._expr_name) {}
     ~VLambdaFunctionCallExpr() override = default;
 
     const std::string& expr_name() const override { return _expr_name; }
+
+    Status clone_node(VExprSPtr* cloned_expr) const override {
+        DORIS_CHECK(cloned_expr != nullptr);
+        *cloned_expr = VLambdaFunctionCallExpr::create_shared(CloneNodeTag {}, *this);
+        return Status::OK();
+    }
 
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
         RETURN_IF_ERROR_OR_PREPARED(VExpr::prepare(state, desc, context));
