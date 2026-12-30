@@ -410,10 +410,10 @@ DataTypePtr DataTypeFactory::create_data_type(const segment_v2::ColumnMetaPB& pc
     if (pcolumn.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_AGG_STATE)) {
         DataTypes data_types;
         for (const auto& child : pcolumn.children_columns()) {
-            // ARRAY/MAP serialized aggregate states append their physical offset stream after the
-            // logical argument columns. It is storage metadata, not an aggregate argument type.
+            // ARRAY/MAP states append offsets and an optional null map after the arguments.
+            // Stop at the offsets so neither physical stream becomes a function argument.
             if (child.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT)) {
-                continue;
+                break;
             }
             data_types.push_back(DataTypeFactory::instance().create_data_type(child));
         }

@@ -184,6 +184,29 @@ TEST_P(DataTypeAggStateTest, DecimalAvgResultSignature) {
     EXPECT_TRUE(legacy_table->equals(*DataTypeFactory::instance().create_data_type(forwarded)));
 }
 
+TEST(DataTypeAggStateSegmentTest, NullableArrayStateIgnoresPhysicalStreams) {
+    segment_v2::ColumnMetaPB column;
+    column.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_AGG_STATE));
+    column.set_function_name("array_agg");
+    column.set_is_nullable(true);
+    column.set_result_is_nullable(false);
+    column.set_be_exec_version(BeExecVersionManager::get_newest_version());
+    auto* item = column.add_children_columns();
+    item->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_TINYINT));
+    item->set_is_nullable(true);
+    column.add_children_columns()->set_type(
+            static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
+    column.add_children_columns()->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_TINYINT));
+
+    auto type = DataTypeFactory::instance().create_data_type(column);
+    ASSERT_TRUE(type->is_nullable());
+    const auto state = remove_nullable(type);
+    const auto& args = assert_cast<const DataTypeAggState&>(*state).get_sub_types();
+    ASSERT_EQ(args.size(), 1);
+    EXPECT_TRUE(args.front()->is_nullable());
+    EXPECT_EQ(args.front()->get_primitive_type(), TYPE_TINYINT);
+}
+
 TEST_P(DataTypeAggStateTest, LegacySegmentResultSignature) {
     segment_v2::ColumnMetaPB column;
     column.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_AGG_STATE));

@@ -29,6 +29,10 @@
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
+#include "core/column/column_nullable.h"
+#include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
@@ -36,6 +40,8 @@
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/tablet_info.h"
 #include "storage/utils.h"
+#include "testutil/column_helper.h"
+#include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 
 namespace doris {
@@ -696,6 +702,56 @@ TEST_F(TabletSchemaTest, test_remove_index_keeps_heterogeneous_survivors_findabl
 
     // The NGRAM_BF survivor must not be reported as an inverted index on its column.
     EXPECT_TRUE(schema.inverted_indexs(9002, "").empty());
+}
+
+TEST_F(TabletSchemaTest, NullableAggStateStorage) {
+    const int version = BeExecVersionManager::get_newest_version();
+    ColumnPB column;
+    column.set_unique_id(1);
+    column.set_name("s");
+    column.set_type("AGG_STATE");
+    column.set_aggregation("sum");
+    column.set_be_exec_version(version);
+    column.set_is_nullable(true);
+    column.set_result_is_nullable(true);
+    auto* arg = column.add_children_columns();
+    arg->set_unique_id(2);
+    arg->set_type("BIGINT");
+    arg->set_is_nullable(true);
+    TabletColumn tablet_column(column);
+    auto type = tablet_column.get_vec_type();
+    const auto state = remove_nullable(type);
+    const auto nested = assert_cast<const DataTypeAggState&>(*state).get_nested_function();
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0}, {1, 0});
+    const IColumn* values[] = {input.get()};
+    Arena arena;
+    auto states = state->create_column();
+    nested->streaming_agg_serialize_to_column(values, states, input->size(), arena);
+    auto stored = type->create_column();
+    stored->insert_default();
+    stored->insert_range_from(*make_nullable(states->get_ptr()), 0, states->size());
+    const IColumn* columns[] = {stored.get()};
+
+    auto fn = tablet_column.get_aggregate_function(AGG_READER_SUFFIX, version);
+    auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(place);
+    DEFER(fn->destroy(place));
+    auto result = type->create_column();
+    // SQL NULL, SUM_STATE(NULL), and SUM_STATE(0) must stay distinguishable.
+    for (size_t i = 0; i < stored->size(); ++i) {
+        fn->add(place, columns, i, arena);
+        fn->insert_result_into(place, *result);
+    }
+    fn->reset(place);
+    fn->add_batch_range(0, 0, place, columns, arena, true);
+    fn->insert_result_into(place, *result);
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_FALSE(result->is_null_at(1));
+    EXPECT_EQ(result->get_data_at(1), states->get_data_at(0));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_EQ(result->get_data_at(2), states->get_data_at(1));
+    EXPECT_TRUE(result->is_null_at(3));
 }
 
 TEST_F(TabletSchemaTest, test_runtime_variant_type_for_load_aggregation) {

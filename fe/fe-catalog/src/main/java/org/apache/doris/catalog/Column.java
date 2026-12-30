@@ -386,7 +386,6 @@ public class Column implements GsonPostProcessable {
                 c.setIsAllowNull(aggState.getSubTypeNullables().get(i));
                 addChildrenColumn(c);
             }
-            this.isAllowNull = false;
             this.aggregationType = AggregateType.GENERIC;
         }
     }
