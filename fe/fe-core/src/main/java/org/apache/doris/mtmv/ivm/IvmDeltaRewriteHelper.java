@@ -297,18 +297,19 @@ public class IvmDeltaRewriteHelper {
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
-            Slot slot = resolveInsertedColumnOutput(
+            NamedExpression liveNamed = resolveInsertedColumnOutput(
                     colName, columnMapping.get(colName), rootOutputs, output, ctx, applyTargetCoercion);
             Slot oldMvSlot = result.oldMvDeleteFallbackSlots.get(colName);
             if (oldMvSlot != null) {
+                Expression liveValue = liveNamed instanceof Alias ? ((Alias) liveNamed).child() : liveNamed;
                 DataType commonType = TypeCoercionUtils.findWiderTypeForTwo(
-                        oldMvSlot.getDataType(), slot.getDataType(), false, false)
-                        .orElse(slot.getDataType());
+                        oldMvSlot.getDataType(), liveValue.getDataType(), false, false)
+                        .orElse(liveValue.getDataType());
                 Expression deleteExpr = TypeCoercionUtils.castIfNotMatchType(oldMvSlot, commonType);
-                Expression liveExpr = TypeCoercionUtils.castIfNotMatchType(slot, commonType);
+                Expression liveExpr = TypeCoercionUtils.castIfNotMatchType(liveValue, commonType);
                 outputs.add(new Alias(new If(isDeleteRow, deleteExpr, liveExpr), colName));
             } else {
-                outputs.add(slot);
+                outputs.add(liveNamed);
             }
         }
         Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
@@ -398,27 +399,6 @@ public class IvmDeltaRewriteHelper {
             }
         }
         return findSlotByName(deltaOutputs, sourceSlot.getName());
-    }
-
-    /**
-     * When a grouped aggregate MV deletes an emptied group, its delete-sign row
-     * ({@code __DORIS_DELETE_SIGN__ = 1}) may produce NULL for non-key NOT NULL value columns
-     * (e.g., MIN/MAX/AVG or expressions over them). BE strict mode rejects NULL values for NOT NULL
-     * columns even on delete-sign rows. Guard only delete-sign rows ({@code dml_factor < 0}) on
-     * non-key NOT NULL columns whose upstream slot is nullable, leaving non-delete rows and key
-     * columns untouched so real NULL bugs are never masked.
-     */
-    private NamedExpression guardDeleteRowNotNullColumn(Slot slot, Column targetCol, Expression isDeleteRow) {
-        Preconditions.checkNotNull(targetCol, "target column not found: %s", slot.getName());
-        if (targetCol.isKey() || targetCol.isAllowNull() || !slot.nullable()) {
-            return slot;
-        }
-        Optional<Expression> placeholder = slot.getDataType().zeroValue();
-        if (!placeholder.isPresent()) {
-            return slot;
-        }
-        Expression typedPlaceholder = TypeCoercionUtils.castIfNotMatchType(placeholder.get(), slot.getDataType());
-        return new Alias(new If(new And(isDeleteRow, new IsNull(slot)), typedPlaceholder, slot), slot.getName());
     }
 
     private LogicalProject<?> attachAdapterProject(LogicalProject<?> adapterProject, LogicalProject<?> finalProject) {
