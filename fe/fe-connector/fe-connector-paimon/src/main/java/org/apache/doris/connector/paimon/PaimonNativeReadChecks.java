@@ -90,11 +90,13 @@ final class PaimonNativeReadChecks {
     }
 
     boolean canReadRawFiles(Optional<List<RawFile>> files) {
-        // System-table row kinds and nanosecond precision require a logical reader.
-        if (requiresPaimonSdkReader || projection.needsNanosecondReader) {
+        if (requiresPaimonSdkReader || !supportNativeReader(files)) {
             return false;
         }
-        if (!supportNativeReader(files)) {
+        // INT96 and ORC need an unambiguous schema dictionary to distinguish nanos from micros.
+        // Fallback branches may reuse schema IDs. Avro needs the SDK for nanosecond values.
+        if (projection.needsNanosecondReader && (fallback || !(schemaTable.get() instanceof FileStoreTable)
+                || files.get().stream().anyMatch(PaimonNativeReadChecks::isAvro))) {
             return false;
         }
         // ORC files written before the projected Variant field was added can still be read natively.

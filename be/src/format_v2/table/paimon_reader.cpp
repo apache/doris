@@ -263,12 +263,16 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
         RETURN_IF_ERROR(format::annotate_file_schema_from_history(_scan_params, _split_schema_id,
                                                                   file_schema));
     }
-    if (_format == format::FileFormat::PARQUET) {
-        // Unannotated INT96 cannot distinguish Paimon TIMESTAMP from TIMESTAMP_LTZ; the markers
-        // copied from the split's history schema decide.
+    // Both formats need container types rebuilt around annotated nanosecond leaves.
+    // Only Parquet INT96 needs the split to distinguish wall clocks from instants.
+    const bool parquet = _format == format::FileFormat::PARQUET;
+    if (parquet || (_format == format::FileFormat::ORC &&
+                    mode == format::TableColumnMappingMode::BY_FIELD_ID)) {
         for (auto& column : *file_schema) {
-            RETURN_IF_ERROR(format::apply_file_timestamp_semantics(&column));
+            RETURN_IF_ERROR(format::apply_file_timestamp_semantics(&column, parquet));
         }
+    }
+    if (parquet) {
         const bool projects_variant =
                 std::ranges::any_of(_projected_columns, contains_variant_type);
         if (projects_variant) {

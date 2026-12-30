@@ -89,6 +89,48 @@ suite("test_iceberg_timestamp_ns", "p0,external,iceberg") {
             sql """CREATE TABLE ${table}_copy PROPERTIES ("format-version"="3",
                 "write.format.default"="${format}") AS SELECT * FROM ${table}"""
             "qt_${format}_copy" "SELECT * FROM ${table}_copy ORDER BY id"
+            // Use IDs on the reference side to catch a mutation of the adjacent nanosecond.
+            String replacement = "CAST('2024-01-02 03:04:05.123456790' AS TIMESTAMP_NS)"
+            def updated = sql("""SELECT id, CAST(IF(id=1, ${replacement}, ts) AS STRING)
+                FROM ${table} ORDER BY id""")
+            sql """UPDATE ${table}_copy SET ts=${replacement}
+                WHERE ts=CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"""
+            assertEquals(updated, sql("SELECT id, CAST(ts AS STRING) FROM ${table}_copy ORDER BY id"))
+            sql """DELETE FROM ${table}_copy WHERE ts=CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"""
+            assertEquals(updated.findAll { it[0] != 2 },
+                    sql("SELECT id, CAST(ts AS STRING) FROM ${table}_copy ORDER BY id"))
+            // Switch file format across a write, then replace the snapshot using an exact boundary.
+            String otherFormat = format == "parquet" ? "orc" : "parquet"
+            String target = "${table}_other"
+            sql "DROP TABLE IF EXISTS ${target}"
+            sql """CREATE TABLE ${target} (id INT, ts TIMESTAMP_NS)
+                PROPERTIES ("format-version"="3", "write.format.default"="${otherFormat}")"""
+            sql "INSERT INTO ${target} SELECT id, ts FROM ${table}"
+            def snapshot = sql("SELECT snapshot_id FROM ${target}\$snapshots ORDER BY committed_at DESC LIMIT 1")[0][0]
+            def original = sql("SELECT id, CAST(ts AS STRING) FROM ${table} ORDER BY id")
+            assertEquals(original, sql("SELECT id, CAST(ts AS STRING) FROM ${target} ORDER BY id"))
+            def pairs = sql("""SELECT a.id, b.id FROM ${table} a JOIN ${target} b ON a.ts=b.ts ORDER BY a.id, b.id""")
+            assertEquals(original.findAll { it[1] != null }.collect { [it[0], it[0]] }, pairs)
+            sql """INSERT OVERWRITE TABLE ${target} SELECT id, ts FROM ${table}
+                WHERE ts = CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"""
+            assertEquals([original[1]], sql("SELECT id, CAST(ts AS STRING) FROM ${target} ORDER BY id"))
+            assertEquals(original, sql("""SELECT id, CAST(ts AS STRING)
+                FROM ${target} FOR VERSION AS OF ${snapshot} ORDER BY id"""))
+            sql "SET time_zone='UTC'"
+            if (otherFormat == "orc") {
+                // ORC-645 would alias this to a positive instant. The failed write must stay invisible.
+                test {
+                    sql "INSERT INTO ${target} VALUES (8, '1969-12-31 23:59:59.999999999')"
+                    exception "ORC cannot represent pre-epoch timestamp fractions"
+                }
+                assertEquals([original[1]], sql("SELECT id, CAST(ts AS STRING) FROM ${target} ORDER BY id"))
+            } else {
+                sql "INSERT INTO ${target} VALUES (8, '1969-12-31 23:59:59.999999999')"
+                def exact = sql("SELECT CAST(CAST('1969-12-31 23:59:59.999999999' AS TIMESTAMP_NS) AS STRING)")
+                assertEquals(exact, sql("SELECT CAST(ts AS STRING) FROM ${target} WHERE id=8"))
+            }
+            sql "SET time_zone='Asia/Shanghai'"
+            sql "DROP TABLE ${target}"
             // Filtered rewrites must bind a nanosecond literal without scaling it as microseconds.
             def beforeRewrite = sql("SELECT * FROM ${table} ORDER BY id")
             sql """ALTER TABLE ${table} EXECUTE rewrite_data_files("rewrite-all"="true")

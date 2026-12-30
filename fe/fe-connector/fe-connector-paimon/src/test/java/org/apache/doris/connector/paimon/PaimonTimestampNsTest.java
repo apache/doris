@@ -49,9 +49,11 @@ public class PaimonTimestampNsTest {
 
     @Test
     public void nanosecondTimestampRoundTripsWithoutTimezone() {
-        ConnectorType mapped = PaimonTypeMapping.toConnectorType(
-                new TimestampType(9), PaimonTypeMapping.Options.DEFAULT);
-        Assertions.assertEquals("TIMESTAMP_NS", mapped.getTypeName());
+        for (int precision = 7; precision <= 9; precision++) {
+            ConnectorType mapped = PaimonTypeMapping.toConnectorType(
+                    new TimestampType(precision), PaimonTypeMapping.Options.DEFAULT);
+            Assertions.assertEquals("TIMESTAMP_NS", mapped.getTypeName());
+        }
         Assertions.assertEquals(new TimestampType(9),
                 PaimonTypeMapping.toPaimonType(ConnectorType.of("TIMESTAMP_NS")));
         Assertions.assertEquals("DATETIMEV2", PaimonTypeMapping.toConnectorType(

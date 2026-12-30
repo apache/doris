@@ -21,6 +21,8 @@ package org.apache.doris.connector.paimon;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -63,6 +65,8 @@ final class PaimonRustReaderCapabilities {
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
+    private final List<DataField> nanosInputs;
+    private final boolean hasNanos;
     private final Supplier<PaimonRustReaderExpansion> expansion;
     private final Map<Long, FileSchema> fileSchemas = new ConcurrentHashMap<>();
 
@@ -82,8 +86,10 @@ final class PaimonRustReaderCapabilities {
         requiresReduction = engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
-                && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
+        hasNanos = schema != null && !hasRustCompatibleTimestamps(schema.fields());
+        nanosInputs = hasNanos ? PaimonRustReaderExpansion.mergeInputs(schema, table.coreOptions(), readFieldIds)
+                .stream().filter(field -> !hasRustCompatibleTimestamps(field.type())).toList() : List.of();
     }
 
     boolean canRead(DataSplit split) {
@@ -92,6 +98,9 @@ final class PaimonRustReaderCapabilities {
 
     boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         if (!tableCompatible) {
+            return false;
+        }
+        if (hasNanos && !canReadNanos(split)) {
             return false;
         }
         boolean merge = requiresMerge(split);
@@ -104,6 +113,56 @@ final class PaimonRustReaderCapabilities {
         // Only a split that already required merging may reuse the original merge limits.
         boolean newMerge = merge && planned != split && !requiresMerge(planned);
         return (!newMerge && withinOriginalLimits(split, merge)) || expansion.get().canRead(split, merge, audit);
+    }
+
+    private boolean canReadNanos(DataSplit split) {
+        for (DataFileMeta file : split.dataFiles()) {
+            // Stats and hidden merge inputs must have exactly the types used to decode them.
+            if (file.schemaId() != schema.id()) {
+                return false;
+            }
+            if ("row".equalsIgnoreCase(file.fileFormat())) {
+                // Row decodes all fields with checked arithmetic, including unprojected fields.
+                if (schema.fields().stream().anyMatch(f -> PaimonScanUtils.containsTimestampLtz(f.type())
+                        && !hasRustCompatibleTimestamps(f.type()))) {
+                    return false;
+                }
+                continue;
+            }
+            if (!"parquet".equalsIgnoreCase(file.fileFormat()) && !"orc".equalsIgnoreCase(file.fileFormat())) {
+                return false;
+            }
+            for (DataField field : nanosInputs) {
+                if (!field.type().is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                        || schema.partitionKeys().contains(field.name()) || !fitsArrowNanos(file, field)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean fitsArrowNanos(DataFileMeta file, DataField field) {
+        // Java timestamps cover a wider range. INT96 can wrap and ORC can yield NULL before
+        // Doris sees the Arrow array. Reserve a day for the ORC writer timezone adjustment.
+        List<String> names = file.valueStatsCols() == null ? schema.fieldNames() : file.valueStatsCols();
+        int index = names.indexOf(field.name());
+        if (index < 0 || file.valueStats() == null) {
+            return false;
+        }
+        BinaryRow min = file.valueStats().minValues();
+        BinaryRow max = file.valueStats().maxValues();
+        if (min.getFieldCount() != names.size() || max.getFieldCount() != names.size()
+                || min.isNullAt(index) || max.isNullAt(index)) {
+            return false;
+        }
+        int precision = DataTypeChecks.getPrecision(field.type());
+        Timestamp lower = min.getTimestamp(index, precision);
+        Timestamp upper = max.getTimestamp(index, precision);
+        long margin = "orc".equalsIgnoreCase(file.fileFormat()) ? 86_400_000L : 0;
+        return lower.compareTo(upper) <= 0
+                && lower.getMillisecond() >= Long.MIN_VALUE / 1_000_000L + margin
+                && upper.getMillisecond() < Long.MAX_VALUE / 1_000_000L - margin;
     }
 
     private boolean requiresMerge(DataSplit split) {
@@ -179,8 +238,7 @@ final class PaimonRustReaderCapabilities {
         DataTypeRoot root = type.getTypeRoot();
         if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
                 || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
-            // Arrow's nanosecond representation cannot cover the date range that Java Paimon
-            // supports. Keep precision 7-9 on JNI even when the file uses the current schema.
+            // Higher precision requires a per-file range check or a checked decoder.
             return DataTypeChecks.getPrecision(type) <= 6;
         }
         if (type instanceof RowType) {

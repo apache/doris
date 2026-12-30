@@ -85,6 +85,13 @@ void annotate_column_from_field(ColumnDefinition* column, const schema::external
             field.__isset.timestamp_is_adjusted_to_utc
                     ? std::make_optional(field.timestamp_is_adjusted_to_utc)
                     : std::nullopt;
+    // Paimon INT96 and ORC wall clocks carry no file-level marker for precision 7..9.
+    if (field.__isset.type && field.type.type == TPrimitiveType::TIMESTAMP_NS &&
+        column->timestamp_is_adjusted_to_utc == false && column->type &&
+        column->type->get_primitive_type() == TYPE_DATETIMEV2) {
+        column->type = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMP_NS,
+                                                                    column->type->is_nullable());
+    }
     if (!field.__isset.nestedField) {
         return;
     }
@@ -218,7 +225,7 @@ Status annotate_file_schema_from_history(const TFileScanRangeParams* params,
     return Status::OK();
 }
 
-Status apply_file_timestamp_semantics(ColumnDefinition* column) {
+Status apply_file_timestamp_semantics(ColumnDefinition* column, bool override_timezone) {
     DORIS_CHECK(column != nullptr);
     DORIS_CHECK(column->type != nullptr);
     const auto primitive = remove_nullable(column->type)->get_primitive_type();
@@ -229,7 +236,7 @@ Status apply_file_timestamp_semantics(ColumnDefinition* column) {
                                        column->type->get_name(), column->name,
                                        column->children.size());
     }
-    if (column->timestamp_is_adjusted_to_utc.has_value() &&
+    if (override_timezone && column->timestamp_is_adjusted_to_utc.has_value() &&
         (primitive == TYPE_DATETIMEV2 || primitive == TYPE_TIMESTAMPTZ)) {
         const auto target =
                 *column->timestamp_is_adjusted_to_utc ? TYPE_TIMESTAMPTZ : TYPE_DATETIMEV2;
@@ -241,7 +248,7 @@ Status apply_file_timestamp_semantics(ColumnDefinition* column) {
     std::vector<DataTypePtr> child_types;
     child_types.reserve(column->children.size());
     for (auto& child : column->children) {
-        RETURN_IF_ERROR(apply_file_timestamp_semantics(&child));
+        RETURN_IF_ERROR(apply_file_timestamp_semantics(&child, override_timezone));
         child_types.push_back(child.type);
     }
     if (primitive == TYPE_ARRAY) {

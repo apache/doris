@@ -43,6 +43,7 @@ import org.apache.paimon.types.TimestampType;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -403,10 +404,15 @@ public class PaimonPredicateConverter {
                 }
                 return null;
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                // TIMESTAMP_NS is evaluated after JNI applies the declared precision. Keep value
-                // predicates residual so file pruning cannot compare a different physical value.
-                if (((TimestampType) paimonType).getPrecision() > 6) {
-                    return null;
+                // Connector TIMESTAMP_NS literals use the canonical wall-clock string. Converting
+                // through an instant or epoch milliseconds would change the pruning boundary.
+                if (((TimestampType) paimonType).getPrecision() > 6 && value instanceof String text
+                        && "TIMESTAMP_NS".equals(literal.getType().getTypeName())) {
+                    try {
+                        return Timestamp.fromLocalDateTime(LocalDateTime.parse(text.replace(' ', 'T')));
+                    } catch (DateTimeParseException ignored) {
+                        return null;
+                    }
                 }
                 // Preserve the complete wall-clock value: narrowing it to epoch milliseconds can
                 // make Paimon prune every file matching a non-millisecond-aligned predicate.

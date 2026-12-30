@@ -391,6 +391,7 @@ struct LocalColumnIndex {
     int32_t index = -1;
     ProjectionMode mode = ProjectionMode::FULL;
     std::vector<LocalColumnIndex> children {};
+    bool timestamp_ns = false;
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
     static LocalColumnIndex top_level(LocalColumnId column_id) {
@@ -492,6 +493,7 @@ inline void keep_only_semantic_children(LocalColumnIndex* projection) {
 inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColumnIndex& source) {
     DORIS_CHECK(target != nullptr);
     DORIS_CHECK(target->index == source.index);
+    target->timestamp_ns |= source.timestamp_ns;
     if (!target->timestamp_is_adjusted_to_utc.has_value()) {
         target->timestamp_is_adjusted_to_utc = source.timestamp_is_adjusted_to_utc;
     } else if (source.timestamp_is_adjusted_to_utc.has_value() &&

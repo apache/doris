@@ -64,6 +64,6 @@ Status annotate_file_schema_from_history(const TFileScanRangeParams* params,
 // without a marker keeps its file type. For example, an INT96 leaf read as DATETIMEV2(6) and marked
 // as an instant becomes TIMESTAMPTZ(6), and an ARRAY<DATETIMEV2(6)> around it becomes
 // ARRAY<TIMESTAMPTZ(6)>.
-Status apply_file_timestamp_semantics(ColumnDefinition* column);
+Status apply_file_timestamp_semantics(ColumnDefinition* column, bool override_timezone = true);
 
 } // namespace doris::format

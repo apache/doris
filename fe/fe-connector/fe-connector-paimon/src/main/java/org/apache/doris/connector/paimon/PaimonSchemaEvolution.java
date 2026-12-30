@@ -313,10 +313,9 @@ final class PaimonSchemaEvolution {
                 break;
             }
             default:
-                // Scalar: BE reads type.type only as a nested-vs-scalar discriminator (it never inspects
-                // the specific scalar tag in the field-id path), so a single placeholder is sufficient and
-                // avoids replicating the full paimon->Doris primitive mapping.
-                columnType.setType(TPrimitiveType.STRING);
+                // INT96 and ORC timestamps share their physical type with microsecond columns.
+                columnType.setType(PaimonScanProjection.containsNanosecondTimestamp(dataType)
+                        ? TPrimitiveType.TIMESTAMP_NS : TPrimitiveType.STRING);
                 break;
         }
         field.setType(columnType);
