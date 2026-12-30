@@ -21,6 +21,7 @@
 #include <butil/iobuf.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -2664,6 +2665,29 @@ TEST(FDCacheTest, evicts_down_to_a_lowered_capacity) {
 
     fd_cache.insert_file_reader(std::make_pair(key, 5), nullptr);
     EXPECT_EQ(fd_cache.file_reader_cache_size(), 2);
+}
+
+DORIS_TEST_CONFIG(FDCacheTest, disabled_admission_does_not_wait_for_cache_lock) {
+    config::file_cache_max_file_reader_cache_size = 0;
+}
+
+TEST(FDCacheTest, disabled_admission_does_not_wait_for_cache_lock) {
+    io::FDCache fd_cache;
+    const auto key = io::BlockFileCache::hash("fd_cache_disabled_admission");
+    std::unique_lock lock(fd_cache._mtx);
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    auto admission = std::async(std::launch::async, [&] {
+        started.set_value();
+        fd_cache.insert_file_reader({key, 0}, nullptr);
+    });
+    started_future.wait();
+    // A disabled cache must not wait for an in-flight admission/eviction.
+    const auto result = admission.wait_for(std::chrono::seconds(5));
+    lock.unlock();
+    admission.get();
+    EXPECT_EQ(std::future_status::ready, result);
+    EXPECT_EQ(0, fd_cache.file_reader_cache_size());
 }
 
 // The FD cache evicts while it holds at least `capacity` readers, comparing with the capacity cast

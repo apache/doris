@@ -111,6 +111,9 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
                                  std::shared_ptr<FileReader> file_reader, bool evict_if_full) {
+    if (config::get_file_cache_max_file_reader_cache_size() <= 0) [[unlikely]] {
+        return;
+    }
     std::lock_guard wlock(_mtx);
     // Take one published capacity snapshot under the admission lock. A runtime update can
     // disable or shrink the cache while an optional file open is in progress.
