@@ -2769,14 +2769,16 @@ public class PaimonScanPlanProviderTest {
         return splits;
     }
 
-    @Test
-    public void nanosecondResidualPreservesPartitionPruning(@TempDir Path warehouse) throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc"})
+    public void nanosecondPruningUsesExactBounds(String format, @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "ns_filter");
             catalog.createTable(id, Schema.newBuilder()
                     .column("ts", DataTypes.TIMESTAMP(9)).column("pt", DataTypes.INT())
+                    .option("metadata.stats-mode", "full").option("file.format", format)
                     .partitionKeys("pt").option("bucket", "-1").build(), false);
             Table table = catalog.getTable(id);
             BatchWriteBuilder builder = table.newBatchWriteBuilder();
@@ -2807,8 +2809,9 @@ public class PaimonScanPlanProviderTest {
                 for (Split split : deserializeJniSplits(ranges)) {
                     partitions.add(((DataSplit) split).partition().getInt(0));
                 }
-                // The conjunction can prune pt=0, but the residual disjunct matches its only row.
-                Assertions.assertEquals(filter instanceof ConnectorAnd ? Set.of(1) : Set.of(0, 1), partitions);
+                // The predicate matches only pt=0. ORC can exclude pt=1 using its exact bounds.
+                Set<Integer> matching = format.equals("orc") ? Set.of() : Set.of(1);
+                Assertions.assertEquals(filter instanceof ConnectorAnd ? matching : Set.of(0, 1), partitions);
             }
         }
     }
@@ -5137,6 +5140,82 @@ public class PaimonScanPlanProviderTest {
                 "max_file_split_num floor (ceil(total/maxNum)) must raise the target above 64MB");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "row"})
+    public void nanosecondReaderSelection(String format, @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("ts", DataTypes.TIMESTAMP(9)).option("bucket", "-1")
+                    .option("metadata.stats-mode", "full").option("file.format", format).build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(1, Timestamp.fromEpochMillis(0, 1)),
+                    GenericRow.of(2, Timestamp.fromEpochMillis(0, 2)));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+            ConnectorExpression condition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("ts", type), new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001"));
+            for (boolean projected : List.of(true, false)) {
+                ConnectorScanRequest.Builder request = ConnectorScanRequest.builder(handle, List.of(
+                        projected ? new PaimonColumnHandle("ts", 1) : new PaimonColumnHandle("id", 0)));
+                if (!projected) {
+                    request.filter(Optional.of(condition));
+                }
+                ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", "false"));
+                Map<String, String> props = provider.planScan(session, request.build()).get(0).getProperties();
+                Assertions.assertEquals(format.equals("row"), props.containsKey("paimon.split"),
+                        props.keySet().toString());
+                ConnectorSession rust = sessionWithProps(Map.of("enable_paimon_rust_reader", "true"));
+                ConnectorScanRequest supported = request.backendCapabilities(
+                        Set.of(PaimonRustReadChecks.BACKEND_CAPABILITY)).build();
+                // Ordinary raw files stay native even with Rust enabled. Row requires a logical reader.
+                ConnectorScanRange normal = provider.planScan(rust, supported).get(0);
+                if (format.equals("row")) {
+                    Assertions.assertEquals("PAIMON_RUST", normal.getProperties().get("paimon.reader_type"));
+                } else {
+                    Assertions.assertTrue(normal.isNativeReadRange());
+                }
+                context.testRustReader = true;
+                Map<String, String> selected = provider.planScan(rust, supported).get(0).getProperties();
+                // The Java writer supplies ORC bounds, but unannotated INT96 has no usable bounds.
+                if (format.equals("parquet")) {
+                    Assertions.assertFalse(selected.containsKey("paimon.split"));
+                } else {
+                    Assertions.assertEquals("PAIMON_RUST", selected.get("paimon.reader_type"));
+                }
+                context.testRustReader = false;
+                ConnectorSession forced = sessionWithProps(Map.of("force_jni_scanner", "true"));
+                Assertions.assertEquals("PAIMON_JNI", provider.planScan(forced, supported).get(0)
+                        .getProperties().get("paimon.reader_type"));
+            }
+        }
+    }
+
+    @Test
+    public void rustNanosNeedCheckedBoundsOnlyForPhysicalInputs(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("ts", DataTypes.TIMESTAMP(9)).option("bucket", "-1")
+                    .option("metadata.stats-mode", "full").option("file.format", "orc").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            commitRows(table, GenericRow.of(1, Timestamp.fromLocalDateTime(
+                    java.time.LocalDateTime.of(2500, 1, 1, 0, 0))));
+            DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Assertions.assertFalse(new PaimonRustReaderCapabilities(table, Set.of(1)).canRead(split));
+            Assertions.assertTrue(new PaimonRustReaderCapabilities(table, Set.of(0)).canRead(split));
+        }
+    }
+
     @Test
     public void nanosecondColumnsRetainPhysicalMetadata(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -5163,15 +5242,20 @@ public class PaimonScanPlanProviderTest {
                         PaimonCatalogProperties.of(Collections.emptyMap()), ops);
                 PaimonTableHandle handle = new PaimonTableHandle(
                         "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
-                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Collections.emptyMap()),
-                        ConnectorScanRequest.builder(handle, Arrays.asList(
-                                new PaimonColumnHandle("event_time", 1),
-                                new PaimonColumnHandle(PAIMON_FILE_PATH_COL, -1),
-                                new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1))).build());
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Arrays.asList(
+                        new PaimonColumnHandle("event_time", 1),
+                        new PaimonColumnHandle(PAIMON_FILE_PATH_COL, -1),
+                        new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1))).build();
+                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of()), request);
                 Assertions.assertFalse(ranges.isEmpty());
                 for (ConnectorScanRange range : ranges) {
-                    Assertions.assertTrue(range.getProperties().containsKey("paimon.split"));
+                    Assertions.assertTrue(range.getPath().orElseThrow().endsWith("." + format));
+                    Assertions.assertFalse(range.getProperties().containsKey("paimon.split"));
                 }
+                ConnectorSession forced = sessionWithProps(Map.of("force_jni_scanner", "true"));
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(forced, request));
+                Assertions.assertTrue(error.getMessage().contains("actual reader is JNI"));
             }
         }
     }

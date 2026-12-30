@@ -32,6 +32,7 @@
 #include "core/field.h"
 #include "core/types.h"
 #include "core/value/decimalv2_value.h"
+#include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/vdatetime_value.h"
 #include "exprs/runtime_filter_expr.h"
@@ -609,6 +610,17 @@ PaimonRustPredicateConverter::_convert_literal(const VExprSPtr& expr,
         datum.int_val = _seconds_to_days(seconds);
         return holder;
     }
+    case TYPE_TIMESTAMP_NS: {
+        if (literal_primitive != TYPE_TIMESTAMP_NS) {
+            return std::nullopt;
+        }
+        const auto& ts = field.get<TYPE_TIMESTAMP_NS>();
+        // The FFI expects floor milliseconds plus a non-negative sub-millisecond remainder.
+        datum.tag = kTagTimestamp;
+        datum.int_val = ts.epoch_seconds() * 1000 + ts.nanosecond() / 1000000;
+        datum.int_val2 = ts.nanosecond() % 1000000;
+        return holder;
+    }
     case TYPE_DATETIME:
     case TYPE_DATETIMEV2: {
         if (!_is_datetime_type(literal_primitive)) {
@@ -814,6 +826,8 @@ bool PaimonRustPredicateConverter::_is_supported_slot_type(PrimitiveType type) {
     case TYPE_STRING:
     case TYPE_DATE:
     case TYPE_DATEV2:
+    case TYPE_TIMESTAMP_NS:
+        // The planner requires the current file schema for nanosecond Rust scans.
         return true;
     case TYPE_VARCHAR:
     case TYPE_DATETIME:

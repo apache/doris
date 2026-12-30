@@ -297,6 +297,8 @@ struct ColumnDefinition {
     // Logical timestamp semantic supplied by a table format when the physical encoding cannot
     // carry it (for example, Paimon TIMESTAMP versus TIMESTAMP_LTZ stored as INT96).
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
+    // Precision from a matched field. The file format decides whether it can override the file type.
+    bool timestamp_ns = false;
     // Partition columns are constants from split metadata and should not be matched against file
     // schema unless table-format logic explicitly asks for it.
     bool is_partition_key = false;
@@ -391,6 +393,7 @@ struct LocalColumnIndex {
     int32_t index = -1;
     ProjectionMode mode = ProjectionMode::FULL;
     std::vector<LocalColumnIndex> children {};
+    bool timestamp_ns = false;
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
     static LocalColumnIndex top_level(LocalColumnId column_id) {
@@ -492,6 +495,7 @@ inline void keep_only_semantic_children(LocalColumnIndex* projection) {
 inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColumnIndex& source) {
     DORIS_CHECK(target != nullptr);
     DORIS_CHECK(target->index == source.index);
+    target->timestamp_ns |= source.timestamp_ns;
     if (!target->timestamp_is_adjusted_to_utc.has_value()) {
         target->timestamp_is_adjusted_to_utc = source.timestamp_is_adjusted_to_utc;
     } else if (source.timestamp_is_adjusted_to_utc.has_value() &&

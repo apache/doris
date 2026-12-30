@@ -51,7 +51,9 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type_serde/parquet_timestamp.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
 #include "exec/common/endian.h"
@@ -530,6 +532,44 @@ TEST(PaimonReaderTest, AnnotatesArrayAndMapFileSchemaFromSplitHistorySchema) {
     EXPECT_EQ(file_schema[1].children[1].name_mapping, std::vector<std::string>({"score"}));
 }
 
+TEST(PaimonReaderTest, SignedInt96RemainderIsCheckedBeforeConversion) {
+    int64_t ns = 0;
+    ASSERT_TRUE(parquet_int96_timestamp_nanos({-1, 2440588}, &ns).ok());
+    EXPECT_EQ(ns, -1);
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({-1, 2440589}, &ns).ok());
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({-86400000000000LL, 2440588}, &ns).ok());
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({0, 2000000}, &ns).ok());
+}
+
+TEST(PaimonReaderTest, PreservesSplitNanosecondsInNestedTypes) {
+    auto item = external_schema_field("element", 11);
+    item.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
+    TColumnType nanos;
+    nanos.__set_type(TPrimitiveType::TIMESTAMP_NS);
+    item.field_ptr->__set_type(nanos);
+    auto times = external_array_field("times", 10, item);
+    TFileScanRangeParams params;
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(100, {times})});
+    paimon::PaimonReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader, &params).ok());
+    SplitReadOptions split;
+    split.current_range.__set_table_format_params(make_paimon_schema_table_format_desc(100));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    for (auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        reader.TEST_set_format(format);
+        const auto micros = make_nullable(std::make_shared<DataTypeDateTimeV2>(6));
+        auto array = make_file_column(0, "times", std::make_shared<DataTypeArray>(micros));
+        array.children = {make_file_column(0, "item", micros)};
+        std::vector<ColumnDefinition> schema {array};
+        ASSERT_TRUE(reader.TEST_annotate_file_schema(&schema).ok());
+        auto nested = assert_cast<const DataTypeArray&>(*schema.front().type).get_nested_type();
+        EXPECT_TRUE(nested->is_nullable());
+        EXPECT_EQ(remove_nullable(nested)->get_primitive_type(), TYPE_TIMESTAMP_NS);
+        EXPECT_TRUE(nested->equals(*schema.front().children.front().type));
+    }
+}
+
 // Paimon writes precision 7..9 TIMESTAMP and TIMESTAMP_LTZ with the same unannotated INT96
 // physical type. The historical Paimon schema must therefore preserve the per-column semantic so
 // the native reader can keep TIMESTAMP as a wall clock and decode TIMESTAMP_LTZ as an instant.
@@ -882,13 +922,20 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
     ASSERT_TRUE(builder.AppendNull().ok());
     std::shared_ptr<arrow::Array> timestamps;
     ASSERT_TRUE(builder.Finish(&timestamps).ok());
+    const auto ns = arrow::timestamp(arrow::TimeUnit::NANO);
+    arrow::TimestampBuilder ns_builder(ns, arrow::default_memory_pool());
+    ASSERT_TRUE(ns_builder.Append(-1).ok());
+    ASSERT_TRUE(ns_builder.Append(123456789).ok());
+    ASSERT_TRUE(ns_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> ns_values;
+    ASSERT_TRUE(ns_builder.Finish(&ns_values).ok());
     auto nested = arrow::StructArray::Make({timestamps}, {arrow::field("ltz", arrow_ts)});
     ASSERT_TRUE(nested.ok());
     auto table = arrow::Table::Make(
             arrow::schema({arrow::field("id", arrow::int32(), false),
                            arrow::field("wall", arrow_ts), arrow::field("instant", arrow_ts),
-                           arrow::field("nested", (*nested)->type())}),
-            {build_int32_array({1, 2, 3}), timestamps, timestamps, *nested});
+                           arrow::field("nested", (*nested)->type()), arrow::field("ns", ns)}),
+            {build_int32_array({1, 2, 3}), timestamps, timestamps, *nested, ns_values});
     auto out = arrow::io::FileOutputStream::Open(path);
     ASSERT_TRUE(out.ok());
     ::parquet::ArrowWriterProperties::Builder arrow_props;
@@ -905,6 +952,12 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
     }
     physical->Close();
 
+    auto nanos = external_schema_field("ns", 15);
+    TColumnType ns_type;
+    ns_type.__set_type(TPrimitiveType::TIMESTAMP_NS);
+    nanos.field_ptr->__set_type(ns_type);
+    nanos.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
+    const auto ns_data_type = make_nullable(std::make_shared<DataTypeTimeStampNs>());
     auto wall = external_schema_field("wall", 11);
     wall.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
     auto instant = external_schema_field("instant", 12);
@@ -935,6 +988,7 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
                 columns.push_back(make_table_column(11, "wall", datetime_type));
                 columns.push_back(make_table_column(12, "instant", instant_type));
                 columns.push_back(nested_col);
+                columns.push_back(make_table_column(15, "ns", ns_data_type));
             } else if (!mapping) {
                 // A TIMESTAMPTZ-to-DATETIME cast can leave a residual predicate for Scanner.
                 // Keep its input in the scan block, as FE does, even when SELECT omits it.
@@ -945,7 +999,7 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
             params.__set_enable_mapping_timestamp_tz(mapping);
             params.__set_current_schema_id(100);
             params.__set_history_schema_info({external_schema(
-                    100, {external_schema_field("id", 10), wall, instant, parent})});
+                    100, {external_schema_field("id", 10), wall, instant, parent, nanos})});
             RuntimeState state {TQueryOptions(), TQueryGlobals()};
             state.set_timezone("Asia/Shanghai");
             VExprContextSPtrs conjuncts;
@@ -1025,6 +1079,14 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
                     ids.push_back(id);
                     if (filter_only) {
                         continue;
+                    }
+                    const auto& ns_col = *block.get_by_position(4).column;
+                    if (id == 3) {
+                        EXPECT_TRUE(ns_col.is_null_at(row));
+                    } else {
+                        EXPECT_EQ(ns_data_type->to_string(ns_col, row),
+                                  id == 1 ? "1969-12-31 23:59:59.999999999"
+                                          : "1970-01-01 00:00:00.123456789");
                     }
                     const auto& wall_col = *block.get_by_position(1).column;
                     const auto& instant_col = *block.get_by_position(2).column;

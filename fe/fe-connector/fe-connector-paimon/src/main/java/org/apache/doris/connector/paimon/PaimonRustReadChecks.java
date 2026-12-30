@@ -36,7 +36,7 @@ import java.util.Set;
 
 /**
  * Checks whether the Rust SDK can read the table, split and storage configuration.
- * Precision 7-9 timestamps still require JNI because the Arrow nanosecond range is narrower.
+ * Precision 7-9 timestamps require a checked decoder or bounds that fit Arrow nanoseconds.
  * COUNT(*) metadata ranges bypass these checks.
  */
 final class PaimonRustReadChecks {

@@ -457,6 +457,11 @@ final class PaimonScanTableResolver {
         if (from.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR) && to.is(DataTypeRoot.VARCHAR)) {
             return DataTypeChecks.getLength(from) > DataTypeChecks.getLength(to);
         }
+        // The SDK must apply the declared precision when the file and table clocks differ.
+        if (PaimonScanProjection.containsNanosecondTimestamp(from)
+                || PaimonScanProjection.containsNanosecondTimestamp(to)) {
+            return true;
+        }
         // Same-family timestamps have dedicated precision handling, including the ORC check.
         return from.getTypeRoot() != to.getTypeRoot()
                 || !from.isAnyOf(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE, DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
