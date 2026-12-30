@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -155,5 +156,66 @@ public class PushDownFilterThroughProjectTest {
         Assertions.assertTrue(newPlan instanceof PhysicalFilter);
         Assertions.assertTrue(newPlan.child(0) instanceof PhysicalProject);
         Assertions.assertTrue(newPlan.child(0).child(0) instanceof PhysicalProject);
+    }
+
+    @Test
+    public void testNotPushFilterWithUnrelatedUserNonNullable() {
+        LogicalProperties placeHolder = Mockito.mock(LogicalProperties.class);
+        CascadesContext ctx = Mockito.mock(CascadesContext.class);
+        OlapTable t1 = PlanConstructor.newOlapTable(0, "t1", 0, KeysType.DUP_KEYS);
+        List<String> qualifier = ImmutableList.of("test");
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, true);
+        List<Slot> t1Output = ImmutableList.of(a, b);
+        LogicalProperties t1Properties = new LogicalProperties(() -> t1Output, () -> DataTrait.EMPTY_TRAIT);
+        PhysicalOlapScan scan = new PhysicalOlapScan(RelationId.createGenerator().getNextId(), t1,
+                qualifier, 0L, Collections.emptyList(), Collections.emptyList(), null,
+                PreAggStatus.on(), ImmutableList.of(), Optional.empty(), t1Properties,
+                Optional.empty(), ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty(),
+                Optional.empty(), ImmutableList.of(), Optional.empty());
+        Alias k = new Alias(a, "k");
+        Alias checked = new Alias(new NonNullable(b), "checked");
+        PhysicalProject<PhysicalOlapScan> proj = new PhysicalProject<>(
+                ImmutableList.of(k, checked), placeHolder, scan);
+        Set<Expression> conjuncts = Sets.newHashSet(new EqualTo(k.toSlot(), Literal.of(0)));
+        PhysicalFilter<PhysicalProject<PhysicalOlapScan>> filter =
+                new PhysicalFilter<>(conjuncts, placeHolder, proj);
+
+        PushDownFilterThroughProject processor = new PushDownFilterThroughProject();
+        PhysicalPlan newPlan = (PhysicalPlan) filter.accept(processor, ctx);
+        Assertions.assertTrue(newPlan instanceof PhysicalFilter);
+        Assertions.assertTrue(newPlan.child(0) instanceof PhysicalProject);
+        Assertions.assertTrue(newPlan.child(0).child(0) instanceof PhysicalOlapScan);
+    }
+
+    @Test
+    public void testPushFilterWithUnrelatedOptimizerNonNullable() {
+        LogicalProperties placeHolder = Mockito.mock(LogicalProperties.class);
+        CascadesContext ctx = Mockito.mock(CascadesContext.class);
+        OlapTable t1 = PlanConstructor.newOlapTable(0, "t1", 0, KeysType.DUP_KEYS);
+        List<String> qualifier = ImmutableList.of("test");
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, true);
+        List<Slot> t1Output = ImmutableList.of(a, b);
+        LogicalProperties t1Properties = new LogicalProperties(() -> t1Output, () -> DataTrait.EMPTY_TRAIT);
+        PhysicalOlapScan scan = new PhysicalOlapScan(RelationId.createGenerator().getNextId(), t1,
+                qualifier, 0L, Collections.emptyList(), Collections.emptyList(), null,
+                PreAggStatus.on(), ImmutableList.of(), Optional.empty(), t1Properties,
+                Optional.empty(), ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty(),
+                Optional.empty(), ImmutableList.of(), Optional.empty());
+        Alias k = new Alias(a, "k");
+        Alias checked = new Alias(NonNullable.fromOptimizer(b), "checked");
+        PhysicalProject<PhysicalOlapScan> proj = new PhysicalProject<>(
+                ImmutableList.of(k, checked), placeHolder, scan);
+        Set<Expression> conjuncts = Sets.newHashSet(new EqualTo(k.toSlot(), Literal.of(0)));
+        PhysicalFilter<PhysicalProject<PhysicalOlapScan>> filter =
+                new PhysicalFilter<>(conjuncts, placeHolder, proj);
+
+        PushDownFilterThroughProject processor = new PushDownFilterThroughProject();
+        PhysicalPlan newPlan = (PhysicalPlan) filter.accept(processor, ctx);
+        Assertions.assertTrue(newPlan instanceof PhysicalProject);
+        Assertions.assertTrue(newPlan.child(0) instanceof PhysicalFilter);
+        Assertions.assertTrue(newPlan.child(0).child(0) instanceof PhysicalOlapScan);
+        Assertions.assertEquals(a, ((PhysicalFilter<?>) newPlan.child(0)).getExpressions().get(0).child(0));
     }
 }

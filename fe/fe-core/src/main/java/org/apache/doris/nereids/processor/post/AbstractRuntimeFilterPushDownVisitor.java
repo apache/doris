@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import java.util.Map;
 import java.util.Set;
@@ -88,9 +89,7 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
         // Project output must still see those rows.
         return plan.getExpressions().stream().anyMatch(
                 expr -> expr.containsVolatileOrNoneMovableExpression()
-                        || expr.anyMatch(e -> e instanceof NonNullable
-                                && ((NonNullable) e).child().nullable()
-                                && !((NonNullable) e).isFromOptimizer()));
+                        || ExpressionUtils.containsUserNonNullableOverNullable(expr));
     }
 
     @Override

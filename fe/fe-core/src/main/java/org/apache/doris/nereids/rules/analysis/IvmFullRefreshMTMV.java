@@ -135,7 +135,7 @@ public class IvmFullRefreshMTMV extends OneRewriteRuleFactory {
                                 + oldSlot.getName() + " for table " + scan.getTable().getName());
             }
             if (child.nullable() != oldSlot.nullable()) {
-                child = oldSlot.nullable() ? new Nullable(child) : new NonNullable(child);
+                child = oldSlot.nullable() ? new Nullable(child) : NonNullable.fromOptimizer(child);
             }
             projects.add(new Alias(oldSlot.getExprId(), ImmutableList.of(child), oldSlot.getName(),
                     oldSlot.getQualifier(), false));

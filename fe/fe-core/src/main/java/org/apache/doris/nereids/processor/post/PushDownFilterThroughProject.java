@@ -43,6 +43,11 @@ public class PushDownFilterThroughProject extends PlanPostProcessor {
         }
 
         PhysicalProject<? extends Plan> project = (PhysicalProject<? extends Plan>) child;
+        // Do not push any filter below a project output with a user-written non_nullable over a
+        // nullable child, even when the filter does not reference that output.
+        if (project.getProjects().stream().anyMatch(ExpressionUtils::containsUserNonNullableOverNullable)) {
+            return filter;
+        }
         Map<Slot, Expression> childAlias = project.getAliasToProducer();
         if (filter.getInputSlots().stream().map(childAlias::get).filter(Objects::nonNull)
                 .anyMatch(expression -> expression.containsVolatileOrNoneMovableExpression()

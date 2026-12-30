@@ -68,7 +68,7 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                             child.child(i), target.getSubTypes().get(i));
                     if (newChild.nullable() != target.getSubTypeNullables().get(i)) {
                         if (newChild.nullable()) {
-                            newChild = new NonNullable(newChild);
+                            newChild = NonNullable.fromOptimizer(newChild);
                         } else {
                             newChild = new Nullable(newChild);
                         }

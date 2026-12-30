@@ -168,12 +168,25 @@ public class ExpressionUtils {
      * Whether {@code expression} contains a {@link NonNullable} over a nullable child whose
      * evaluation must not be pushed down below a filter or other row-eliminating operator in
      * {@code input}, because uncompacted NULL rows would make {@code non_nullable} fail at runtime.
+     * Currently used by {@code PushDownFilterThroughProject} (rewrite and post-process) rules;
+     * it does not cover unrelated direct filter pushdown rules (such as join, set-operation,
+     * generate, or TopN rules).
      */
     public static boolean requiresNonNullableProtection(Expression expression, Plan input) {
         return expression.anyMatch(expr -> expr instanceof NonNullable
                         && ((NonNullable) expr).child().nullable())
                 && input.anyMatch(plan -> plan instanceof Filter || plan instanceof Join || plan instanceof Limit
                         || plan instanceof Except || plan instanceof Intersect || plan instanceof Generate);
+    }
+
+    /**
+     * Whether {@code expression} contains a user-written (non-optimizer-inserted)
+     * {@link NonNullable} over a nullable child.
+     */
+    public static boolean containsUserNonNullableOverNullable(Expression expression) {
+        return expression.anyMatch(expr -> expr instanceof NonNullable
+                && ((NonNullable) expr).child().nullable()
+                && !((NonNullable) expr).isFromOptimizer());
     }
 
     private static boolean isUnsafeDateArithmetic(Expression expression) {
