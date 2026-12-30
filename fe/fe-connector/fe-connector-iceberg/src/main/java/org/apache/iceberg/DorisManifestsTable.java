@@ -28,8 +28,10 @@ import org.apache.iceberg.util.StructProjection;
 
 import org.apache.doris.connector.iceberg.IcebergAvroInputFile;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.AbstractList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
@@ -141,12 +143,21 @@ public final class DorisManifestsTable extends ManifestsTable {
     }
 
     private CloseableIterable<ManifestFile> inlineManifests(Snapshot snapshot) {
-        // SnapshotParser may have cached a dummy input on the snapshot. Rebind each path lazily
-        // so length uses the current scan's IO even after the snapshot was serialized.
-        return CloseableIterable.transform(CloseableIterable.withNoopClose(snapshot.allManifests(inlineIO)), file -> {
+        // BaseSnapshot caches the first IO, which can be SnapshotParser's dummy or a V4 resolver.
+        // Only the original V1 paths survive both cases. Read them without copying the entire snapshot.
+        String[] locations;
+        try {
+            Field paths = BaseSnapshot.class.getDeclaredField("v1ManifestLocations");
+            paths.setAccessible(true);
+            locations = (String[]) paths.get(snapshot);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot read Iceberg V1 inline manifest paths", e);
+        }
+        return CloseableIterable.transform(CloseableIterable.withNoopClose(Arrays.asList(locations)), path -> {
             checkCancelled.run();
-            return new GenericManifestFile(inlineIO.newInputFile(file.path()),
-                    file.partitionSpecId(), snapshot.snapshotId());
+            // Embedded V1 manifests always use the initial partition spec.
+            return new GenericManifestFile(inlineIO.newInputFile(path), TableMetadata.INITIAL_SPEC_ID,
+                    snapshot.snapshotId());
         });
     }
 

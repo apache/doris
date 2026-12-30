@@ -86,6 +86,13 @@ class DorisManifestsTableTest {
                 if (location != null) {
                     // Snapshot serialization seeds the SDK's inline list with its dummy FileIO.
                     TableMetadataParser.toJson(((BaseTable) view).operations().current());
+                } else {
+                    // A preceding $all_delete_files can cache a V4 input for the same embedded V1 path.
+                    try (var output = table.io().newOutputFile(table.location() + "/" + rooted).create()) {
+                        output.write(1);
+                    }
+                    Assertions.assertTrue(view.snapshots().iterator().next()
+                            .deleteManifests(view.io()).isEmpty());
                 }
                 AtomicBoolean cancelled = new AtomicBoolean();
                 IcebergScanFileIO guard = new IcebergScanFileIO(view.io(), () -> {
