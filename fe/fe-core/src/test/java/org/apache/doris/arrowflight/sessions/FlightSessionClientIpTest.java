@@ -18,6 +18,7 @@
 package org.apache.doris.arrowflight.sessions;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.qe.ConnectContext;
@@ -61,7 +62,7 @@ public class FlightSessionClientIpTest {
     @Test
     public void testProcesslistAndAuditSeeTheAuthenticatedClientIp() {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
-            ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
+            ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
             ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"));
             ctx.setRemoteIP(CLIENT_IP);
 
@@ -78,7 +79,7 @@ public class FlightSessionClientIpTest {
     @Test
     public void testFallsBackWhenTheAddressWasNotResolved() {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
-            ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
+            ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
 
             Assertions.assertEquals(UNKNOWN_IP, ctx.getRemoteHostPortString());
             ctx.setRemoteIP("");

@@ -86,8 +86,7 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertFalse(ctx.isProxy());
 
         // What only an Arrow Flight SQL session has is absent, not stubbed.
-        Assertions.assertNull(ctx.getPeerIdentity());
-        Assertions.assertThrows(IllegalStateException.class, ctx::getFlightSqlChannel);
+        Assertions.assertNull(ctx.getProtocolAdapter().sessionKey());
         Assertions.assertThrows(IllegalStateException.class, () -> FlightProtocolAdapter.of(ctx));
     }
 
@@ -280,7 +279,9 @@ public class MysqlProtocolAdapterTest {
         // The result always comes through this frontend; one left on the backends has no way to the client.
         Assertions.assertEquals(ResultDelivery.RELAYED, protocol.resultDelivery());
         BackendResult onBackends = BackendResultTestSupport.resultIn(Collections.emptyList(), Collections.emptyList());
-        Assertions.assertThrows(IllegalStateException.class, () -> protocol.acceptBackendResult(ctx, onBackends));
+        IllegalStateException refused = Assertions.assertThrows(IllegalStateException.class,
+                () -> protocol.acceptBackendResult(ctx, onBackends));
+        Assertions.assertEquals("a MYSQL connection cannot pull a result from the backends", refused.getMessage());
 
         // The FE-side path is taken for a query, not for COM_STMT_EXECUTE.
         Assertions.assertTrue(ctx.supportHandleByFe());

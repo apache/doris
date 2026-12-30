@@ -112,7 +112,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         prepare(command);
         resolveWorkloadGroupName();
 
-        ctx.setRunningQuery(query);
+        FlightProtocolAdapter.of(ctx).setRunningQuery(query);
         super.handleQuery(query);
     }
 

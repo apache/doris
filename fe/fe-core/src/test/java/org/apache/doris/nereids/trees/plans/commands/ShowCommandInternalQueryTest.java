@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.common.Status;
@@ -131,7 +132,7 @@ class ShowCommandInternalQueryTest extends TestWithFeService {
     private static Map<String, ConnectContext> clients() throws Exception {
         ConnectContext prepared = createDefaultCtx();
         prepared.setCommand(MysqlCommand.COM_STMT_EXECUTE);
-        ConnectContext flight = ConnectContext.forFlight("show-query-peer");
+        ConnectContext flight = new ConnectContext(new FlightProtocolAdapter("show-query-peer"));
         flight.setCurrentUserIdentity(UserIdentity.ROOT);
         flight.setRemoteIP("127.0.0.1");
         flight.setEnv(Env.getCurrentEnv());

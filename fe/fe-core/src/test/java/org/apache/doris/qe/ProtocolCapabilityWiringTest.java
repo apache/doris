@@ -391,7 +391,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     }
 
     private ConnectContext flightContext() {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());

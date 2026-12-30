@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
@@ -58,7 +59,7 @@ public class FEOpExecutorFlightForwardTest {
     @Test
     public void testFlightSessionForwardsWithoutMysqlChannel() throws Exception {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
-            ConnectContext context = ConnectContext.forFlight("test-peer-identity");
+            ConnectContext context = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
             prepare(context);
 
             TMasterOpRequest request = new TestFEOpExecutor(context).build();

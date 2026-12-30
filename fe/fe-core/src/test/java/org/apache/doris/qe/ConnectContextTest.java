@@ -21,6 +21,7 @@ import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.SetVar;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -379,7 +380,7 @@ public class ConnectContextTest {
             Assertions.assertEquals(columns.size(), mysqlRow.size());
             Assertions.assertEquals("MySQL", mysqlRow.get(mysqlRow.size() - 1));
 
-            List<String> flightRow = ConnectContext.forFlight("peer-identity").toThreadInfo(false)
+            List<String> flightRow = new ConnectContext(new FlightProtocolAdapter("peer-identity")).toThreadInfo(false)
                     .toRow(-1, 0, Optional.empty());
             Assertions.assertEquals(columns.size(), flightRow.size());
             Assertions.assertEquals("ArrowFlightSQL", flightRow.get(flightRow.size() - 1));

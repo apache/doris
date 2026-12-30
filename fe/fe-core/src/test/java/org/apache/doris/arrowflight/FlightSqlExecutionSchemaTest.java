@@ -55,7 +55,7 @@ class FlightSqlExecutionSchemaTest extends TestWithFeService {
         connectContext.setDatabase("execution_schema_test");
         createTable("CREATE TABLE schema_input (id INT NOT NULL, encoded STRING NULL) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
-        flightContext = ConnectContext.forFlight("schema-peer");
+        flightContext = new ConnectContext(new FlightProtocolAdapter("schema-peer"));
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setRemoteIP(connectContext.getRemoteIP());
         flightContext.setEnv(Env.getCurrentEnv());
@@ -66,7 +66,7 @@ class FlightSqlExecutionSchemaTest extends TestWithFeService {
     @Override
     protected void runAfterAll() throws Exception {
         FeConstants.runningUnitTest = previousUnitTest;
-        flightContext.getFlightSqlChannel().close();
+        FlightProtocolAdapter.of(flightContext).getChannel().close();
     }
 
     @Test

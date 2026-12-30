@@ -110,11 +110,13 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
     private FlightSqlClient sqlClient;
     private DorisFlightSqlProducer producer;
     private ConnectContext flightContext;
+    private FlightProtocolAdapter flightAdapter;
 
     @Override
     protected void runBeforeAll() throws Exception {
         allocator = new RootAllocator();
-        flightContext = ConnectContext.forFlight("parameter-peer");
+        flightAdapter = new FlightProtocolAdapter("parameter-peer");
+        flightContext = new ConnectContext(flightAdapter);
         flightContext.setEnv(connectContext.getEnv());
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setSessionVariable(VariableMgr.cloneSessionVariable(connectContext.getSessionVariable()));
@@ -145,7 +147,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         executor.setAccessible(true);
         ((ExecutorService) executor.get(producer)).shutdownNow();
         FlightProtocolAdapter.of(flightContext).tearDown();
-        AutoCloseables.close(sqlClient, server, inbound, producer, flightContext.getFlightSqlChannel()::close, allocator);
+        AutoCloseables.close(sqlClient, server, inbound, producer, flightAdapter.getChannel()::close, allocator);
     }
 
     private CommandPreparedStatementQuery prepare(String sql) throws Exception {
@@ -274,7 +276,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             root.setRowCount(1);
             CommandPreparedStatementQuery command = prepare(query);
             bind(command, root);
-            PreparedQuery prepared = flightContext.getPreparedQuery(id(command));
+            PreparedQuery prepared = flightAdapter.getPreparedQuery(id(command));
             Assertions.assertEquals(value, prepared.getParameters().get(0).getValue());
             decimal.setNull(0);
             bind(command, root);
@@ -322,7 +324,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                             private void retry(boolean success) {
                                 callbacks.add(success);
                                 try (PreparedUpload ignored = protocol.openPreparedUpload(id(command),
-                                        flightContext.getPreparedQuery(id(command)))) {
+                                        flightAdapter.getPreparedQuery(id(command)))) {
                                     Assertions.assertEquals(1, ignored.parameterCount());
                                 }
                             }
@@ -360,7 +362,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             FlightRuntimeException unavailable = Assertions.assertThrows(
                     FlightRuntimeException.class, () -> schema(command));
             Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, unavailable.status().code());
-            Assertions.assertEquals(39L, flightContext.getPreparedQuery(id(command)).getParameters().get(0).getValue());
+            Assertions.assertEquals(39L, flightAdapter.getPreparedQuery(id(command)).getParameters().get(0).getValue());
         }
     }
 
@@ -396,7 +398,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         String query = "SELECT 1 AS v FROM " + view + " WHERE x < ?";
         createView("CREATE VIEW " + view + " AS SELECT CAST('10.0.0.1' AS STRING) AS x");
         CommandPreparedStatementQuery command = prepare(query);
-        Schema advertised = flightContext.getPreparedQuery(id(command)).getParameterSchema();
+        Schema advertised = flightAdapter.getPreparedQuery(id(command)).getParameterSchema();
         try (VectorSchemaRoot root = VectorSchemaRoot.create(advertised, allocator)) {
             ((VarCharVector) root.getVector(0)).setSafe(0, "2.0.0.1".getBytes(StandardCharsets.UTF_8));
             root.setRowCount(1);
@@ -409,7 +411,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         }
         FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class, () -> schema(command));
         Assertions.assertEquals(FlightStatusCode.NOT_FOUND, failure.status().code());
-        Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
+        Assertions.assertNull(flightAdapter.getPreparedQuery(id(command)));
     }
 
     @Test
@@ -419,7 +421,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         createView("CREATE VIEW " + view + " AS SELECT CAST(9007199254740992 AS BIGINT) AS x");
         String query = "SELECT 1 AS v FROM numbers(\"number\"=\"1\") WHERE ? IN (SELECT x FROM " + view + ")";
         CommandPreparedStatementQuery command = prepare(query);
-        Schema inputs = flightContext.getPreparedQuery(id(command)).getParameterSchema();
+        Schema inputs = flightAdapter.getPreparedQuery(id(command)).getParameterSchema();
         Assertions.assertEquals(new ArrowType.Int(64, true), inputs.getFields().get(0).getType());
         try (VectorSchemaRoot root = VectorSchemaRoot.create(inputs, allocator)) {
             ((BigIntVector) root.getVector(0)).setSafe(0, 9007199254740993L);
@@ -431,7 +433,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class,
                 () -> client.getInfo(FlightDescriptor.command(Any.pack(command).toByteArray())));
         Assertions.assertEquals(FlightStatusCode.NOT_FOUND, failure.status().code());
-        Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
+        Assertions.assertNull(flightAdapter.getPreparedQuery(id(command)));
     }
 
     @Test
@@ -473,7 +475,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             Future<FlightStatusCode> result = executor.submit(() -> {
                 FlightProducer.CallContext context = Mockito.mock(FlightProducer.CallContext.class);
                 Mockito.when(context.peerIdentity()).thenReturn("parameter-peer");
-                List<Literal> values = flightContext.getPreparedQuery(id(command)).getParameters();
+                List<Literal> values = flightAdapter.getPreparedQuery(id(command)).getParameters();
                 // Pause after the last metadata read, leaving the actual execution planner unmocked.
                 try (MockedStatic<FlightSqlQuerySchema> schemas = Mockito.mockStatic(
                         FlightSqlQuerySchema.class, Mockito.CALLS_REAL_METHODS)) {
@@ -495,7 +497,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             createView("CREATE VIEW " + view + " AS SELECT " + replacement + " AS x");
             changed.countDown();
             Assertions.assertEquals(FlightStatusCode.NOT_FOUND, result.get(15, TimeUnit.SECONDS));
-            Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
+            Assertions.assertNull(flightAdapter.getPreparedQuery(id(command)));
         } finally {
             changed.countDown();
             executor.shutdownNow();
@@ -538,7 +540,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                 Assertions.assertEquals(new ArrowType.Timestamp(org.apache.arrow.vector.types.TimeUnit.NANOSECOND,
                         null), schema(command).getFields().get(0).getType());
                 String expected = value < 0 ? "1969-12-31 23:59:59.999999999" : "1970-01-01 00:00:00.000000001";
-                Assertions.assertEquals(expected, flightContext.getPreparedQuery(id(command))
+                Assertions.assertEquals(expected, flightAdapter.getPreparedQuery(id(command))
                         .getParameters().get(0).getStringValue());
             }
         }
@@ -613,10 +615,11 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                 root.setRowCount(1);
                 bind(command, root);
                 Assertions.assertEquals(new ArrowType.Int(64, true), schema(command).getFields().get(0).getType());
-                Assertions.assertEquals(expected, flightContext.getPreparedQuery(id(command)).getParameters().get(0).getValue());
+                Assertions.assertEquals(expected,
+                        flightAdapter.getPreparedQuery(id(command)).getParameters().get(0).getValue());
             }
         } finally {
-            flightContext.removePreparedQuery(id(command));
+            flightAdapter.removePreparedQuery(id(command));
         }
     }
 
@@ -634,7 +637,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             fraction.setSafe(0, 2.5);
             root.setRowCount(1);
             bind(command, root);
-            List<Literal> parameters = flightContext.getPreparedQuery(id(command)).getParameters();
+            List<Literal> parameters = flightAdapter.getPreparedQuery(id(command)).getParameters();
             Assertions.assertEquals(17L, parameters.get(0).getValue());
             Assertions.assertEquals(expected, parameters.get(1).getValue());
             Assertions.assertEquals(2.5, parameters.get(2).getValue());
@@ -644,7 +647,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                 java.lang.reflect.Field bindings = FlightSqlConnectProcessor.class.getDeclaredField("binding");
                 bindings.setAccessible(true);
                 bindings.set(processor, new FlightSqlQuerySchema.ExecutionBinding(parameters,
-                        flightContext.getPreparedQuery(id(command)).getBoundMetadata().inputs()));
+                        flightAdapter.getPreparedQuery(id(command)).getBoundMetadata().inputs()));
                 List<StatementBase> statements = processor.parseWithFallback(query, query,
                         flightContext.getSessionVariable());
                 StatementContext statement = ((LogicalPlanAdapter) statements.get(0))
@@ -661,7 +664,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             }
         } finally {
             connectContext.setThreadLocalInfo();
-            flightContext.removePreparedQuery(id(command));
+            flightAdapter.removePreparedQuery(id(command));
         }
     }
 
@@ -678,7 +681,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class,
                     () -> bind(command, root));
             Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, failure.status().code());
-            Assertions.assertNull(flightContext.getPreparedQuery(id(command)).getParameters());
+            Assertions.assertNull(flightAdapter.getPreparedQuery(id(command)).getParameters());
             Assertions.assertThrows(FlightRuntimeException.class,
                     () -> client.getInfo(FlightDescriptor.command(Any.pack(command).toByteArray())));
             root.setRowCount(1);
@@ -687,9 +690,10 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             Assertions.assertEquals(new ArrowType.Int(32, true), schema(command).getFields().get(0).getType());
             value.setNull(0);
             bind(command, root);
-            Assertions.assertTrue(flightContext.getPreparedQuery(id(command)).getParameters().get(0) instanceof NullLiteral);
+            Assertions.assertTrue(
+                    flightAdapter.getPreparedQuery(id(command)).getParameters().get(0) instanceof NullLiteral);
         } finally {
-            flightContext.removePreparedQuery(id(command));
+            flightAdapter.removePreparedQuery(id(command));
         }
         Assertions.assertNotNull(sqlClient.getExecuteSchema("SELECT 1"));
     }
@@ -729,7 +733,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
 
     @Test
     public void limitsRetainedParametersAcrossHandlesAndReleasesTheirBudget() throws Exception {
-        FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("budget-peer"));
+        FlightProtocolAdapter protocol = new FlightProtocolAdapter("budget-peer");
         List<Literal> parameters = List.of(new StringLiteral(Strings.repeat("x", 512 * 1024)));
         for (int i = 0; i < 15; i++) {
             String id = "p" + i;
@@ -877,7 +881,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                         vector.setSafe(0, value);
                         root.setRowCount(1);
                         bind(command, root);
-                        TimestampTzLiteral literal = (TimestampTzLiteral) flightContext
+                        TimestampTzLiteral literal = (TimestampTzLiteral) flightAdapter
                                 .getPreparedQuery(id(command)).getParameters().get(0);
                         Assertions.assertEquals(java.time.LocalDateTime.of(1970, 1, 1, 0, 0)
                                 .plusNanos(value * 1000), literal.toJavaDateType());
@@ -887,7 +891,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                     }
                     vector.setNull(0);
                     bind(command, root);
-                    Assertions.assertEquals(TimeStampTzType.of(6), flightContext
+                    Assertions.assertEquals(TimeStampTzType.of(6), flightAdapter
                             .getPreparedQuery(id(command)).getParameters().get(0).getDataType());
                 } finally {
                     client.doAction(new Action("ClosePreparedStatement", Any.pack(
@@ -936,15 +940,15 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class,
                     () -> bind(command, wrong));
             Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT, error.status().code());
-            Assertions.assertNull(flightContext.getPreparedQuery(id(command)).getParameters());
+            Assertions.assertNull(flightAdapter.getPreparedQuery(id(command)).getParameters());
         } finally {
-            flightContext.removePreparedQuery(id(command));
+            flightAdapter.removePreparedQuery(id(command));
         }
     }
 
     @Test
     public void sessionCloseDoesNotWaitForExecutionMonitor() throws Exception {
-        ConnectContext connection = ConnectContext.forFlight("close-peer");
+        ConnectContext connection = new ConnectContext(new FlightProtocolAdapter("close-peer"));
         FlightProtocolAdapter protocol = FlightProtocolAdapter.of(connection);
         PreparedQuery prepared = registerBinding(protocol, "p");
         long upload = protocol.beginPreparedBinding("p", prepared);
@@ -964,7 +968,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
 
     @Test
     public void closeSessionCancelsPausedRpcAndOverlappingUploadIsRejected() throws Exception {
-        ConnectContext isolated = ConnectContext.forFlight("parameter-peer");
+        ConnectContext isolated = new ConnectContext(new FlightProtocolAdapter("parameter-peer"));
         isolated.setEnv(flightContext.getEnv());
         isolated.setCurrentUserIdentity(flightContext.getCurrentUserIdentity());
         isolated.setSessionVariable(VariableMgr.cloneSessionVariable(flightContext.getSessionVariable()));
@@ -1008,7 +1012,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
 
     @Test
     public void commandWaitsAndPublicationShareUploadDeadline() throws Exception {
-        ConnectContext connection = ConnectContext.forFlight("deadline-peer");
+        ConnectContext connection = new ConnectContext(new FlightProtocolAdapter("deadline-peer"));
         FlightProtocolAdapter protocol = FlightProtocolAdapter.of(connection);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         CountDownLatch locked = new CountDownLatch(1);
@@ -1055,7 +1059,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
 
     @Test
     public void uploadAdmissionIsPerSessionAndIsReleasedOnClose() throws Exception {
-        FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("admission-peer"));
+        FlightProtocolAdapter protocol = new FlightProtocolAdapter("admission-peer");
         try {
             PreparedQuery first = registerBinding(protocol, "first");
             PreparedQuery second = registerBinding(protocol, "second");
@@ -1079,7 +1083,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             for (FlightStatusCode expected : List.of(FlightStatusCode.CANCELLED, FlightStatusCode.TIMED_OUT)) {
-                FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("reader-peer"));
+                FlightProtocolAdapter protocol = new FlightProtocolAdapter("reader-peer");
                 try (PreparedUpload upload = protocol.openPreparedUpload("p", registerBinding(protocol, "p"))) {
                     CountDownLatch ready = new CountDownLatch(1);
                     CountDownLatch pending = new CountDownLatch(1);
@@ -1111,7 +1115,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
 
     @Test
     public void supersededUploadCannotOverwriteNewerBindingOrPublishAfterClose() throws Exception {
-        FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("rebind-peer"));
+        FlightProtocolAdapter protocol = new FlightProtocolAdapter("rebind-peer");
         try {
             PreparedQuery prepared = registerBinding(protocol, "p");
             long first = protocol.beginPreparedBinding("p", prepared);

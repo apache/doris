@@ -211,10 +211,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         ConnectContext connectContext = flightSessionsManager.getConnectContext(executedPeerIdentity);
         // The result is streamed under the session's command lock: the next statement of the
         // session resets the channel, which would close the VectorSchemaRoot while it is being sent.
-        FlightProtocolAdapter.of(connectContext).runCommand(connectContext, () -> {
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+        adapter.runCommand(connectContext, () -> {
             try {
                 final FlightSqlResultCacheEntry flightSqlResultCacheEntry = Objects.requireNonNull(
-                        connectContext.getFlightSqlChannel().getResult(queryId));
+                        adapter.getChannel().getResult(queryId));
                 final VectorSchemaRoot vectorSchemaRoot = flightSqlResultCacheEntry.getVectorSchemaRoot();
                 listener.start(vectorSchemaRoot);
                 listener.putNext();
@@ -226,7 +227,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             } finally {
                 listener.completed();
                 // The result has been sent or sent failed, delete it.
-                connectContext.getFlightSqlChannel().invalidate(queryId);
+                adapter.getChannel().invalidate(queryId);
             }
         });
     }
@@ -250,8 +251,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             try {
                 String preparedStatementId = preparedStatementId(context, request.getPreparedStatementHandle());
                 ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-                FlightProtocolAdapter.of(connectContext).runCommand(connectContext,
-                        () -> connectContext.removePreparedQuery(preparedStatementId));
+                FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+                adapter.runCommand(connectContext, () -> adapter.removePreparedQuery(preparedStatementId));
             } catch (final Throwable e) {
                 listener.onError(e);
                 return;
@@ -292,7 +293,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             // open (its coordinator is kept alive across GetFlightInfo -> DoGet so the BE can fetch
             // external-table splits during DoGet, and by now that DoGet is done, #62259), and a result
             // on this frontend that no getStreamStatement took away.
-            FlightProtocolAdapter.of(connectContext).beginRequest();
+            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+            adapter.beginRequest();
             begun = true;
             try (FlightSqlConnectProcessor flightSQLConnectProcessor = new FlightSqlConnectProcessor(connectContext)) {
                 if (binding == null) {
@@ -305,24 +307,24 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 }
 
                 StmtExecutor executor = connectContext.getExecutor();
-                BackendResult backendResult = FlightProtocolAdapter.of(connectContext).getRequestResult();
+                BackendResult backendResult = adapter.getRequestResult();
                 if (backendResult == null) {
                     // set/use etc. stmt returns an OK result by default.
-                    if (connectContext.getFlightSqlChannel().resultNum() == 0) {
+                    if (adapter.getChannel().resultNum() == 0) {
                         // a random query id and add empty results
                         String queryId = UUID.randomUUID().toString();
-                        connectContext.getFlightSqlChannel().addOKResult(queryId, query);
+                        adapter.getChannel().addOKResult(queryId, query);
 
                         final ByteString handle = ByteString.copyFromUtf8(peerIdentity + ":" + queryId);
                         TicketStatementQuery ticketStatement = TicketStatementQuery.newBuilder()
                                 .setStatementHandle(handle).build();
                         return new ExecutedQuery(getFlightInfoForSchema(ticketStatement, descriptor,
-                                connectContext.getFlightSqlChannel().getResult(queryId).getVectorSchemaRoot()
-                                        .getSchema()), executor, null);
+                                adapter.getChannel().getResult(queryId).getVectorSchemaRoot().getSchema()),
+                                executor, null);
                     } else {
                         // A Flight Sql request can only contain one statement that returns result,
                         // otherwise expected thrown exception during execution.
-                        Preconditions.checkState(connectContext.getFlightSqlChannel().resultNum() == 1);
+                        Preconditions.checkState(adapter.getChannel().resultNum() == 1);
 
                         // The DoGet may come under another bearer token than this GetFlightInfo (see
                         // getStreamStatementResult), so the ticket names this session by its peer identity;
@@ -332,7 +334,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                         TicketStatementQuery ticketStatement = TicketStatementQuery.newBuilder()
                                 .setStatementHandle(handle).build();
                         return new ExecutedQuery(getFlightInfoForSchema(ticketStatement, descriptor,
-                                connectContext.getFlightSqlChannel()
+                                adapter.getChannel()
                                         .getResult(DebugUtil.printId(connectContext.queryId()))
                                         .getVectorSchemaRoot().getSchema()), executor, null);
                     }
@@ -463,7 +465,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         // A prepared execution is the session's next request even when its handle fails the checks below, so
         // what the previous request left is dropped before them, as executeQueryStatement does for a statement
         // (which then finds nothing left). Prepare and GetSchema are metadata requests and leave it.
-        FlightProtocolAdapter.of(connectContext).beginRequest();
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+        adapter.beginRequest();
         PreparedQuery prepared = preparedQuery(connectContext, preparedStatementId);
         List<Literal> parameters = prepared.getParameters();
         if (!prepared.getParameterSchema().getFields().isEmpty() && parameters == null) {
@@ -496,8 +499,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 // can narrow nullability: compare the final planner's labels and the positional types.
                 : FlightSqlQuerySchema.matchesExecutionSchema(schema, executed.info.getSchema(),
                         ((LogicalPlanAdapter) executed.executor.getParsedStmt()).getColLabels()));
-        if (!matches || connectContext.getPreparedQuery(preparedStatementId) != prepared) {
-            connectContext.removePreparedQuery(preparedStatementId);
+        if (!matches || adapter.getPreparedQuery(preparedStatementId) != prepared) {
+            adapter.removePreparedQuery(preparedStatementId);
             try {
                 if (executed.backendResult != null) {
                     executed.backendResult.cancel(
@@ -508,7 +511,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             } finally {
                 // No DoGet will pull this result: drop what the request left behind as the next request
                 // would -- a result still open on the backends and the result cached on the channel.
-                FlightProtocolAdapter.of(connectContext).beginRequest();
+                adapter.beginRequest();
             }
             throw CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
                     .toRuntimeException();
@@ -554,7 +557,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     }
 
     private static PreparedQuery preparedQuery(ConnectContext connectContext, String preparedStatementId) {
-        PreparedQuery prepared = connectContext.getPreparedQuery(preparedStatementId);
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+        PreparedQuery prepared = adapter.getPreparedQuery(preparedStatementId);
         if (prepared == null) {
             throw CallStatus.NOT_FOUND.withDescription("Prepared statement expired; prepare again")
                     .toRuntimeException();
@@ -562,7 +566,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         // A checked handle must not run its unqualified SQL in another namespace than its schema was told in.
         if ((prepared.getSchema() != null || !prepared.getParameterSchema().getFields().isEmpty())
                 && !prepared.isPreparedIn(connectContext.getDefaultCatalog(), connectContext.getDatabase())) {
-            connectContext.removePreparedQuery(preparedStatementId);
+            adapter.removePreparedQuery(preparedStatementId);
             throw CallStatus.NOT_FOUND
                     .withDescription("Prepared statement expired; prepare again in the current namespace")
                     .toRuntimeException();
@@ -596,7 +600,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     }
 
     private static FlightRuntimeException schemaChanged(ConnectContext context, String id) {
-        context.removePreparedQuery(id);
+        FlightProtocolAdapter.of(context).removePreparedQuery(id);
         return CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
                 .toRuntimeException();
     }
@@ -682,6 +686,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
 
     private void createPreparedStatement(final ActionCreatePreparedStatementRequest request, String peerIdentity,
             ConnectContext connectContext, final StreamListener<Result> listener) {
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
         String preparedStatementId = UUID.randomUUID().toString();
         try {
             final String query = request.getQuery();
@@ -695,11 +700,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             Result result = new Result(Any.pack(buildCreatePreparedStatementResult(handle,
                     schemas.inputs().schema(), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
                     .toByteArray());
-            connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schemas,
+            adapter.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schemas,
                     connectContext.getDefaultCatalog(), connectContext.getDatabase()));
             listener.onNext(result);
         } catch (final Throwable e) {
-            connectContext.removePreparedQuery(preparedStatementId);
+            adapter.removePreparedQuery(preparedStatementId);
             LOG.warn("create prepared statement failed", e);
             listener.onError(e instanceof FlightRuntimeException ? e
                     : CallStatus.INTERNAL.withDescription("Create prepared statement failed: " + e.getMessage())

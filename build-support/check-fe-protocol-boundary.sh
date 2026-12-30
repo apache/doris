@@ -107,8 +107,6 @@ nereids/trees/plans/logical/LogicalSqlCache.java org.apache.doris.mysql.FieldInf
 nereids/trees/plans/physical/PhysicalSqlCache.java org.apache.doris.mysql.FieldInfo
 qe/AuditLogHelper.java org.apache.doris.mysql.MysqlCommand
 qe/BootstrapPasswordGuard.java org.apache.doris.mysql.MysqlCommand
-qe/ConnectContext.java org.apache.doris.arrowflight.protocol.FlightProtocolAdapter
-qe/ConnectContext.java org.apache.doris.arrowflight.results.FlightSqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel

@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.FlightSqlConnectProcessor;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConnectionException;
@@ -152,8 +153,8 @@ public class AuditLogWorkloadGroupTest {
 
     @Test
     public void testFlightSqlHandleQueryResolvesWorkloadGroup() throws Exception {
-        ConnectContext ctx = withSessionWorkloadGroup(ConnectContext.forFlight("test-peer-identity"),
-                SESSION_WORKLOAD_GROUP);
+        ConnectContext ctx = withSessionWorkloadGroup(
+                new ConnectContext(new FlightProtocolAdapter("test-peer-identity")), SESSION_WORKLOAD_GROUP);
         RecordingFlightSqlProcessor processor = new RecordingFlightSqlProcessor(ctx);
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {

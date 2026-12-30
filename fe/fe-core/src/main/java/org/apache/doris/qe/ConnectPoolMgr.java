@@ -141,7 +141,7 @@ public class ConnectPoolMgr {
             conns.incrementAndGet();
             connectionMap.put(ctx.getConnectionId(), ctx);
             if (flight) {
-                peerIdentity2ConnectionId.put(ctx.getPeerIdentity(), ctx.getConnectionId());
+                peerIdentity2ConnectionId.put(ctx.getProtocolAdapter().sessionKey(), ctx.getConnectionId());
             }
         }
         return -1;
@@ -183,7 +183,7 @@ public class ConnectPoolMgr {
             }
             if (isFlight(ctx)) {
                 // Only this connection's own entry.
-                peerIdentity2ConnectionId.remove(ctx.getPeerIdentity(), ctx.getConnectionId());
+                peerIdentity2ConnectionId.remove(ctx.getProtocolAdapter().sessionKey(), ctx.getConnectionId());
                 numberFlightConnection.decrementAndGet();
             }
             numberConnection.decrementAndGet();

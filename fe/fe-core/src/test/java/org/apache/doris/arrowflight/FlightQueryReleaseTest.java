@@ -18,6 +18,7 @@
 package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
@@ -292,7 +293,7 @@ public class FlightQueryReleaseTest extends TestWithFeService {
 
     /** An Arrow Flight SQL session whose coordinators and backend rpcs the test can look at. */
     private final class Session implements AutoCloseable {
-        final ConnectContext ctx = ConnectContext.forFlight("flight-query-release-peer");
+        final ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("flight-query-release-peer"));
         // The coordinator of every attempt to run a query, in the order they were built.
         final List<Coordinator> attempts = new ArrayList<>();
         final BackendServiceProxy backends = Mockito.spy(BackendServiceProxy.getInstance());

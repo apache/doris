@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
@@ -57,7 +58,7 @@ public final class ConnectPoolTestSupport {
 
     /** An Arrow Flight SQL session of {@code user} under the bearer token {@code peerIdentity}, registrable in a pool. */
     public static ConnectContext flightSession(Env env, UserIdentity user, String peerIdentity) {
-        ConnectContext ctx = ConnectContext.forFlight(peerIdentity);
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter(peerIdentity));
         ctx.setEnv(env);
         ctx.setCurrentUserIdentity(user);
         return ctx;

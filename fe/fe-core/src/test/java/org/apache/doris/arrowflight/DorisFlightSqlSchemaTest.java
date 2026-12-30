@@ -77,6 +77,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -103,6 +104,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     private DorisFlightSqlProducer producer;
     private CallContext callContext;
     private ConnectContext flightContext;
+    private FlightProtocolAdapter flightAdapter;
     private boolean previousUnitTest;
 
     public static class SchemaCatalogProvider implements TestExternalCatalog.TestCatalogProvider {
@@ -123,7 +125,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         createCatalog("CREATE CATALOG schema_catalog PROPERTIES ('type'='test', "
                 + "'catalog_provider.class'='" + SchemaCatalogProvider.class.getName() + "')");
         // A Flight SQL session of the same user, settings and database as the test's MySQL context.
-        ConnectContext flight = ConnectContext.forFlight("schema-peer");
+        flightAdapter = Mockito.spy(new FlightProtocolAdapter("schema-peer"));
+        ConnectContext flight = new ConnectContext(flightAdapter);
         flight.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flight.setRemoteIP(connectContext.getRemoteIP());
         flight.setEnv(Env.getCurrentEnv());
@@ -141,7 +144,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     protected void runAfterAll() throws Exception {
         FeConstants.runningUnitTest = previousUnitTest;
         producer.close();
-        flightContext.getFlightSqlChannel().close();
+        flightAdapter.getChannel().close();
     }
 
     private Schema schema(String sql) {
@@ -190,7 +193,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
 
     private Schema preparedSchema(String sql) throws Exception {
         ActionCreatePreparedStatementResult result = prepare(sql);
-        flightContext.removePreparedQuery(preparedId(result));
+        flightAdapter.removePreparedQuery(preparedId(result));
         return datasetSchema(result);
     }
 
@@ -237,13 +240,13 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             FlightRuntimeException schemaFailure = Assertions.assertThrows(
                     FlightRuntimeException.class, () -> schema(sql));
             Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT, schemaFailure.status().code());
-            Mockito.clearInvocations(flightContext);
+            Mockito.clearInvocations(flightAdapter);
             ExecutionException prepareFailure = Assertions.assertThrows(ExecutionException.class,
                     () -> prepare(sql));
             Assertions.assertTrue(prepareFailure.getCause() instanceof FlightRuntimeException);
             Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT,
                     ((FlightRuntimeException) prepareFailure.getCause()).status().code());
-            Mockito.verify(flightContext, Mockito.never()).addPreparedQuery(Mockito.anyString(), Mockito.any());
+            Mockito.verify(flightAdapter, Mockito.never()).addPreparedQuery(Mockito.anyString(), Mockito.any());
             Assertions.assertEquals("id", preparedSchema("SELECT id FROM schema_input")
                     .getFields().get(0).getName());
         }
@@ -285,8 +288,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             Assertions.assertEquals("id", preparedSchema("SELECT " + i + " AS id").getFields().get(0).getName());
             Assertions.assertEquals("ResultMeta", preparedSchema("SET @v = " + i + "; SELECT @v")
                     .getFields().get(0).getName());
-            Assertions.assertEquals(0, flightContext.getFlightSqlChannel().getAllocatedMemory());
-            Assertions.assertEquals(0, flightContext.getFlightSqlChannel().resultNum());
+            Assertions.assertEquals(0, flightAdapter.getChannel().getAllocatedMemory());
+            Assertions.assertEquals(0, flightAdapter.getChannel().resultNum());
         }
     }
 
@@ -296,7 +299,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         CommandPreparedStatementQuery command = command(result);
         Assertions.assertEquals(schema("SELECT id FROM schema_input"), producer.getSchemaPreparedStatement(
                 command, callContext, FlightDescriptor.command(new byte[0])).getSchema());
-        flightContext.removePreparedQuery(preparedId(result));
+        flightAdapter.removePreparedQuery(preparedId(result));
         FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class,
                 () -> producer.getSchemaPreparedStatement(command, callContext, FlightDescriptor.command(new byte[0])));
         Assertions.assertEquals(FlightStatusCode.NOT_FOUND, failure.status().code());
@@ -340,9 +343,9 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                         ((FlightRuntimeException) closeFailure.getCause()).status().code(), handle);
             }
             // None of them touched this session's handle.
-            Assertions.assertNotNull(flightContext.getPreparedQuery(preparedId(result)));
+            Assertions.assertNotNull(flightAdapter.getPreparedQuery(preparedId(result)));
         } finally {
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -357,9 +360,9 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         try {
             Assertions.assertEquals(Collections.singletonList("ResultMeta"), datasetSchema(result).getFields()
                     .stream().map(Field::getName).collect(Collectors.toList()), sql);
-            Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)).getSchema(), sql);
+            Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(result)).getSchema(), sql);
         } finally {
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -402,9 +405,9 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                 ActionCreatePreparedStatementResult result = prepare(sql);
                 try {
                     Assertions.assertEquals(schema(sql), datasetSchema(result), sql);
-                    Assertions.assertNotNull(flightContext.getPreparedQuery(preparedId(result)).getSchema(), sql);
+                    Assertions.assertNotNull(flightAdapter.getPreparedQuery(preparedId(result)).getSchema(), sql);
                 } finally {
-                    flightContext.removePreparedQuery(preparedId(result));
+                    flightAdapter.removePreparedQuery(preparedId(result));
                 }
             }
             // Execution denies these as well: a column without the grant, and a CTE used twice, which it does not
@@ -534,12 +537,12 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         try {
             Assertions.assertEquals(Collections.singletonList("ResultMeta"), datasetSchema(result).getFields()
                     .stream().map(Field::getName).collect(Collectors.toList()), query);
-            Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)).getSchema(), query);
+            Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(result)).getSchema(), query);
             Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, Assertions.assertThrows(
                     FlightRuntimeException.class, () -> producer.getSchemaPreparedStatement(command(result),
                             callContext, FlightDescriptor.command(new byte[0]))).status().code(), query);
         } finally {
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -586,11 +589,11 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             Assertions.assertEquals("StatusResult", producer.getFlightInfoPreparedStatement(command(result),
                     callContext, FlightDescriptor.command(new byte[0])).getSchema().getFields().get(0).getName());
             Assertions.assertEquals(Collections.singletonList("DESC schema_input"), executed);
-            Assertions.assertNotNull(flightContext.getPreparedQuery(preparedId(result)));
+            Assertions.assertNotNull(flightAdapter.getPreparedQuery(preparedId(result)));
         } finally {
             flightContext.setDatabase(database);
-            flightContext.getFlightSqlChannel().reset();
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.getChannel().reset();
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -627,7 +630,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
         } finally {
             flightContext.setDatabase(database);
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -681,7 +684,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             Assertions.assertTrue(workers.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
             Mockito.doCallRealMethod().when(flightContext).setSessionVariable(Mockito.any());
             original.setQueryTimeoutS(timeout);
-            flightContext.getFlightSqlChannel().reset();
+            flightAdapter.getChannel().reset();
         }
     }
 
@@ -732,7 +735,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     }
                 });
                 Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
-                Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
+                Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(result)));
             }
         } finally {
             flightContext.getSessionVariable().setArrowFlightSqlMapAsList(original);
@@ -760,7 +763,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     }
                 });
                 Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
-                Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
+                Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(result)));
                 flightContext.getSessionVariable().setSqlMode(0);
             }
         } finally {
@@ -778,7 +781,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     command(result), callContext, FlightDescriptor.command(new byte[0])).getSchema());
         } finally {
             flightContext.getSessionVariable().setQueryTimeoutS(timeout);
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -858,7 +861,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                                     ShowResultSetMetaData.Builder header = ShowResultSetMetaData.builder();
                                     statistics.forEach(name -> header.addColumn(new Column(name, Type.STRING)));
                                     flightContext.setQueryId(new TUniqueId(48, 1));
-                                    flightContext.getFlightSqlChannel().addResult(
+                                    flightAdapter.getChannel().addResult(
                                             DebugUtil.printId(flightContext.queryId()), invocation.getArgument(0),
                                             new ShowResultSet(header.build(), Collections.emptyList()));
                                 }
@@ -869,13 +872,13 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                             FlightDescriptor.command(new byte[0])).getSchema();
                     Assertions.assertEquals(emptySource ? Collections.singletonList("StatusResult") : statistics,
                             executed.getFields().stream().map(Field::getName).collect(Collectors.toList()));
-                    Assertions.assertNotNull(flightContext.getPreparedQuery(preparedId(result)));
+                    Assertions.assertNotNull(flightAdapter.getPreparedQuery(preparedId(result)));
                 } finally {
-                    flightContext.getFlightSqlChannel().reset();
+                    flightAdapter.getChannel().reset();
                 }
             }
         } finally {
-            flightContext.removePreparedQuery(preparedId(result));
+            flightAdapter.removePreparedQuery(preparedId(result));
         }
     }
 
@@ -925,8 +928,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     }
                 } finally {
                     flightContext.setExecutor(null);
-                    flightContext.getFlightSqlChannel().reset();
-                    flightContext.removePreparedQuery(preparedId(result));
+                    flightAdapter.getChannel().reset();
+                    flightAdapter.removePreparedQuery(preparedId(result));
                 }
             }
         } finally {
@@ -1004,17 +1007,68 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                                 Mockito.eq(queryId), Mockito.any());
                     }
                     cleanupOrder.verifyNoMoreInteractions();
-                    Assertions.assertEquals(0, flightContext.getFlightSqlChannel().resultNum());
+                    Assertions.assertEquals(0, flightAdapter.getChannel().resultNum());
                     Assertions.assertNull(adapter.getRequestResult());
-                    Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
+                    Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(result)));
                 } finally {
                     adapter.beginRequest();
-                    flightContext.removePreparedQuery(preparedId(result));
+                    flightAdapter.removePreparedQuery(preparedId(result));
                 }
             }
         } finally {
             flightContext.setExecutor(previous);
         }
+    }
+
+    // CloseSession and KILL do not wait for the statement that is running, and they drop the session's prepared
+    // statements. No ticket is made out for it then: its query is stopped and released.
+    @Test
+    void statementDroppedWhileItRunsIsNotAnswered() throws Exception {
+        ActionCreatePreparedStatementResult result = prepare("SELECT id FROM schema_input");
+        Schema unchanged = datasetSchema(result);
+        StmtExecutor previous = flightContext.getExecutor();
+        StmtExecutor executor = executorWithLabels("id");
+        Query query = Mockito.mock(Query.class);
+        try (MockedConstruction<FlightSqlConnectProcessor> processors = Mockito.mockConstruction(
+                FlightSqlConnectProcessor.class, (processor, context) -> {
+                    Mockito.doAnswer(invocation -> {
+                        flightContext.getState().reset();
+                        flightAdapter.acceptBackendResult(flightContext, BackendResultTestSupport.resultOf(query,
+                                new TUniqueId(75L, 1L), new TUniqueId(75L, 2L), true));
+                        flightContext.setExecutor(executor);
+                        flightAdapter.removePreparedQuery(preparedId(result));
+                        return null;
+                    }).when(processor).handleQuery(Mockito.anyString());
+                    Mockito.when(processor.getArrowSchema()).thenReturn(unchanged);
+                })) {
+            FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class,
+                    () -> producer.getFlightInfoPreparedStatement(command(result), callContext,
+                            FlightDescriptor.command(new byte[0])));
+            Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
+            InOrder stopped = Mockito.inOrder(query);
+            stopped.verify(query).cancel(Mockito.any(Status.class));
+            stopped.verify(query).release();
+        } finally {
+            flightAdapter.beginRequest();
+            flightContext.setExecutor(previous);
+        }
+    }
+
+    // A client that is gone when Prepare answers never learns the handle, so nothing may stay under it.
+    @Test
+    @SuppressWarnings("unchecked")
+    void statementWhosePrepareCannotBeAnsweredIsDropped() {
+        StreamListener<Result> gone = Mockito.mock(StreamListener.class);
+        Mockito.doThrow(new IllegalStateException("the call is closed")).when(gone).onNext(Mockito.any());
+        Mockito.clearInvocations(flightAdapter);
+
+        producer.createPreparedStatement(ActionCreatePreparedStatementRequest.newBuilder()
+                .setQuery("SELECT id FROM schema_input").build(), callContext, gone);
+
+        Mockito.verify(gone, Mockito.timeout(30_000)).onError(Mockito.any(FlightRuntimeException.class));
+        ArgumentCaptor<String> id = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(flightAdapter).addPreparedQuery(id.capture(), Mockito.any());
+        Assertions.assertNull(flightAdapter.getPreparedQuery(id.getValue()));
     }
 
     // Sends GetSchema for the first handle and GetFlightInfo for the second, both refused by the checks a prepared
@@ -1032,7 +1086,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             BackendResult left = BackendResultTestSupport.resultOf(previous, new TUniqueId(48, 3),
                     new TUniqueId(48, 4), true);
             adapter.acceptBackendResult(flightContext, left);
-            flightContext.getFlightSqlChannel().addOKResult("previous", "SELECT 1");
+            flightAdapter.getChannel().addOKResult("previous", "SELECT 1");
             try {
                 FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class, () -> {
                     if (execute) {
@@ -1044,10 +1098,10 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     }
                 }, request);
                 Assertions.assertEquals(code, error.status().code(), request);
-                Assertions.assertEquals(handleKept, flightContext.getPreparedQuery(preparedId(handle)) != null,
+                Assertions.assertEquals(handleKept, flightAdapter.getPreparedQuery(preparedId(handle)) != null,
                         request);
                 Assertions.assertSame(execute ? null : left, adapter.getRequestResult(), request);
-                Assertions.assertEquals(execute ? 0 : 1, flightContext.getFlightSqlChannel().resultNum(), request);
+                Assertions.assertEquals(execute ? 0 : 1, flightAdapter.getChannel().resultNum(), request);
                 Mockito.verify(previous, Mockito.times(execute ? 1 : 0)).release();
             } finally {
                 adapter.beginRequest();
@@ -1073,7 +1127,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             assertRefusedBeforeExecution(handles, FlightStatusCode.NOT_FOUND, false);
         } finally {
             flightContext.setDatabase(database);
-            handles.forEach(handle -> flightContext.removePreparedQuery(preparedId(handle)));
+            handles.forEach(handle -> flightAdapter.removePreparedQuery(preparedId(handle)));
         }
     }
 
@@ -1090,7 +1144,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             assertRefusedBeforeExecution(handles, FlightStatusCode.NOT_FOUND, false);
         } finally {
             flightContext.getSessionVariable().setSqlMode(mode);
-            handles.forEach(handle -> flightContext.removePreparedQuery(preparedId(handle)));
+            handles.forEach(handle -> flightAdapter.removePreparedQuery(preparedId(handle)));
         }
     }
 
@@ -1104,7 +1158,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             dropView("DROP VIEW schema_dropped_view");
             assertRefusedBeforeExecution(handles, FlightStatusCode.INVALID_ARGUMENT, true);
         } finally {
-            handles.forEach(handle -> flightContext.removePreparedQuery(preparedId(handle)));
+            handles.forEach(handle -> flightAdapter.removePreparedQuery(preparedId(handle)));
         }
     }
 
@@ -1121,7 +1175,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             handles.add(prepare(sorted));
             handles.add(prepare(sorted));
             for (ActionCreatePreparedStatementResult handle : handles) {
-                Assertions.assertNotNull(flightContext.getPreparedQuery(preparedId(handle)).getSchema());
+                Assertions.assertNotNull(flightAdapter.getPreparedQuery(preparedId(handle)).getSchema());
             }
             // Another session narrows the grant to the column the executed plan reads. The analyzed plan is denied
             // now, so only execution can decide, and nothing is left to check the advertised schema against.
@@ -1135,10 +1189,10 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
             handles.add(again);
             Assertions.assertEquals(Collections.singletonList("ResultMeta"), datasetSchema(again).getFields()
                     .stream().map(Field::getName).collect(Collectors.toList()));
-            Assertions.assertNull(flightContext.getPreparedQuery(preparedId(again)).getSchema());
+            Assertions.assertNull(flightAdapter.getPreparedQuery(preparedId(again)).getSchema());
         } finally {
             flightContext.setCurrentUserIdentity(originalUser);
-            handles.forEach(handle -> flightContext.removePreparedQuery(preparedId(handle)));
+            handles.forEach(handle -> flightAdapter.removePreparedQuery(preparedId(handle)));
         }
     }
 }

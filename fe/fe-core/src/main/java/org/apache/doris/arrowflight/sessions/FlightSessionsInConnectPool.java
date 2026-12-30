@@ -17,6 +17,7 @@
 
 package org.apache.doris.arrowflight.sessions;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.TokenMasker;
@@ -69,7 +70,7 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
     public String openSession(AuthenticateResponse authenticated, String remoteIp) {
         Preconditions.checkArgument(authenticated.isSuccess(), "Flight session requires an authenticated identity");
         final String token = newToken();
-        ConnectContext connectContext = ConnectContext.forFlight(token);
+        ConnectContext connectContext = new ConnectContext(new FlightProtocolAdapter(token));
         ConnectContext previous = ConnectContext.get();
         boolean registered = false;
         try {

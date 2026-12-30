@@ -28,7 +28,12 @@ import org.junit.jupiter.api.Timeout;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -239,6 +244,72 @@ public class ConnectPoolMgrTest {
         pool.unregisterConnection(later);
         Assertions.assertNull(pool.getContextWithPeerIdentity("token-x"));
         Assertions.assertEquals(0, pool.getFlightConnectionNum());
+    }
+
+    // The index must not keep the token of a session that has ended: it would lead to whichever connection
+    // is given the same id later.
+    @Test
+    public void testTheTokenOfAnEndedSessionDoesNotLeadToALaterConnection() {
+        Env env = ConnectPoolTestSupport.envAllowing(100);
+        ConnectPoolMgr pool = new ConnectPoolMgr(100);
+        ConnectContext ended = registered(pool, ConnectPoolTestSupport.flightSession(env, ALICE, "token-7"), 7);
+
+        pool.unregisterConnection(ended);
+        registered(pool, ConnectPoolTestSupport.mysqlConnection(env, BOB), 7);
+
+        Assertions.assertNull(pool.getContextWithPeerIdentity("token-7"));
+    }
+
+    // KILL finds a session by its connection id, and the pool knows that id a moment before it knows the
+    // session's bearer token: a session can have ended before its login is through. However a login and the
+    // end of its session interleave, and whatever other logins do meanwhile, the token names the session
+    // while it is in the pool and nothing afterwards, and the session gives back every slot it took.
+    @Test
+    @Timeout(60)
+    public void testATokenNamesNoSessionThatEndedWhileItLoggedIn() throws Exception {
+        int clients = 4;
+        int loginsPerClient = 2000;
+        Env env = ConnectPoolTestSupport.envAllowing(clients);
+        ConnectPoolMgr pool = new ConnectPoolMgr(clients, clients);
+        AtomicInteger nextConnectionId = new AtomicInteger();
+        ExecutorService threads = Executors.newFixedThreadPool(2 * clients);
+        try {
+            List<Future<?>> running = new ArrayList<>();
+            for (int client = 0; client < clients; client++) {
+                running.add(threads.submit(() -> {
+                    for (int i = 0; i < loginsPerClient; i++) {
+                        int connectionId = nextConnectionId.incrementAndGet();
+                        String token = "token-" + connectionId;
+                        ConnectContext session = ConnectPoolTestSupport.flightSession(env, ALICE, token);
+                        session.setConnectionId(connectionId);
+                        Future<?> kill = threads.submit(() -> {
+                            ConnectContext found = null;
+                            // Interrupted only when the test has failed already.
+                            while (found == null && !Thread.interrupted()) {
+                                found = pool.getContext(connectionId);
+                            }
+                            pool.unregisterConnection(found);
+                            Assertions.assertNull(pool.getContextWithPeerIdentity(token), "after the kill");
+                        });
+                        Assertions.assertEquals(-1, pool.registerConnection(session));
+                        ConnectContext named = pool.getContextWithPeerIdentity(token);
+                        Assertions.assertTrue(named == null || named == session, "the token of another session");
+                        kill.get();
+                        Assertions.assertNull(pool.getContextWithPeerIdentity(token), "after the login and the kill");
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> client : running) {
+                client.get();
+            }
+        } finally {
+            threads.shutdownNow();
+        }
+        Assertions.assertTrue(pool.getConnectionMap().isEmpty());
+        Assertions.assertEquals(0, pool.getConnectionNum());
+        Assertions.assertEquals(0, pool.getFlightConnectionNum());
+        Assertions.assertEquals(0, pool.getUserConnectionMap().get(ALICE.getQualifiedUser()).get());
     }
 
     // qe_max_connection = 1 makes the default Flight sub-quota 0 (half, floored). No Flight session may

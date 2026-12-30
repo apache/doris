@@ -54,7 +54,7 @@ public class FlightForwardedOutcomeTest {
         savedRunningUnitTest = FeConstants.runningUnitTest;
         // ConnectContext.init() registers the session with Env unless running as a unit test.
         FeConstants.runningUnitTest = true;
-        context = ConnectContext.forFlight("test-peer-identity");
+        context = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
         adapter = FlightProtocolAdapter.of(context);
     }
 
@@ -112,7 +112,7 @@ public class FlightForwardedOutcomeTest {
         Assertions.assertTrue(adapter.finishStatement(context, executor, 0, 1));
 
         Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, context.getState().getStateType());
-        Assertions.assertEquals(0L, context.getFlightSqlChannel().resultNum());
+        Assertions.assertEquals(0L, FlightProtocolAdapter.of(context).getChannel().resultNum());
         Mockito.verify(executor, Mockito.never()).sendResultSet(Mockito.any());
     }
 

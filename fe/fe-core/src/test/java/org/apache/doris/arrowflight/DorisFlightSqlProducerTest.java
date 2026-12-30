@@ -62,6 +62,7 @@ import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightProducer.CallContext;
+import org.apache.arrow.flight.FlightProducer.ServerStreamListener;
 import org.apache.arrow.flight.FlightProducer.StreamListener;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
@@ -82,6 +83,7 @@ import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetCatalogs;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -89,6 +91,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -257,8 +260,8 @@ public class DorisFlightSqlProducerTest {
     public void createPreparedStatementDoesNotLeakChannelAllocator() throws Exception {
         // A real flight session context owns a real FlightSqlChannel (and thus a real Arrow allocator),
         // so allocator bookkeeping is exercised for real instead of mocked away.
-        ConnectContext connectContext = ConnectContext.forFlight("test-peer-identity");
-        FlightSqlChannel channel = connectContext.getFlightSqlChannel();
+        ConnectContext connectContext = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
+        FlightSqlChannel channel = FlightProtocolAdapter.of(connectContext).getChannel();
         Assertions.assertEquals(0L, channel.getAllocatedMemory(), "channel allocator should start empty");
 
         FlightSessionsManager sessionsManager = new FlightSessionsManager() {
@@ -337,7 +340,7 @@ public class DorisFlightSqlProducerTest {
     }
 
     private static ConnectContext backendResultContext() {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getClusterId()).thenReturn(42);
         Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(new TokenManager.Snapshot(
@@ -495,7 +498,7 @@ public class DorisFlightSqlProducerTest {
         for (boolean needsFrontend : new boolean[] {false, true}) {
             TUniqueId queryId = new TUniqueId(71L, 1L);
             TUniqueId resultId = new TUniqueId(71L, 2L);
-            ConnectContext ctx = ConnectContext.forFlight("token");
+            ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
             Query previous = Mockito.mock(Query.class);
             FlightProtocolAdapter.of(ctx).acceptBackendResult(ctx,
                     BackendResultTestSupport.resultOf(previous, queryId, resultId, needsFrontend));
@@ -554,7 +557,7 @@ public class DorisFlightSqlProducerTest {
 
     @Test
     public void testParameterUploadChecksPreparedHandle() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         CommandPreparedStatementQuery command = CommandPreparedStatementQuery.newBuilder()
                 .setPreparedStatementHandle(ByteString.copyFromUtf8("token:missing")).build();
         FlightStream stream = Mockito.mock(FlightStream.class);
@@ -566,7 +569,7 @@ public class DorisFlightSqlProducerTest {
                     ((FlightRuntimeException) answer.error).status().code());
             Mockito.verifyNoInteractions(stream);
         } finally {
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
         }
     }
 
@@ -586,7 +589,7 @@ public class DorisFlightSqlProducerTest {
     // per-option outcomes are inside that result, see FlightSessionOptionsTest for what they are.
     @Test
     public void testSessionOptionsAreAnsweredThroughTheListener() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
                 Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx));
         try {
@@ -619,7 +622,7 @@ public class DorisFlightSqlProducerTest {
     // session, it waits for it and then gives up with UNAVAILABLE rather than touching the context.
     @Test
     public void testSessionOptionsWaitForTheRunningCommand() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         ctx.getSessionVariable().setQueryTimeoutS(1);
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
@@ -815,7 +818,7 @@ public class DorisFlightSqlProducerTest {
     // synthesizes the status row in the session on this FE. Its endpoint follows the setting the same way.
     @Test
     public void testFrontendAnsweredStatementEndpointFollowsTheSetting() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE, sessionsOf(ctx));
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class)) {
@@ -832,7 +835,7 @@ public class DorisFlightSqlProducerTest {
                     onlyEndpoint(producer.getFlightInfoStatement(request, callOf("token"), descriptor)).getLocations());
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
         }
     }
 
@@ -841,7 +844,7 @@ public class DorisFlightSqlProducerTest {
     // endpoint follows the setting like the status row does.
     @Test
     public void testCachedShowResultEndpointFollowsTheSetting() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE, sessionsOf(ctx));
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
@@ -851,7 +854,7 @@ public class DorisFlightSqlProducerTest {
                         ShowResultSetMetaData.Builder header = ShowResultSetMetaData.builder();
                         header.addColumn(new Column("Database", Type.STRING));
                         ctx.setQueryId(new TUniqueId(48, 1));
-                        ctx.getFlightSqlChannel().addResult(DebugUtil.printId(ctx.queryId()),
+                        FlightProtocolAdapter.of(ctx).getChannel().addResult(DebugUtil.printId(ctx.queryId()),
                                 invocation.getArgument(0), new ShowResultSet(header.build(), Collections.emptyList()));
                         return null;
                     }).when(mock).handleQuery(Mockito.anyString());
@@ -867,10 +870,35 @@ public class DorisFlightSqlProducerTest {
             FlightEndpoint noLocation = onlyEndpoint(producer.getFlightInfoStatement(request, callOf("token"),
                     descriptor));
             Assertions.assertTrue(noLocation.getLocations().isEmpty(), "locations " + noLocation.getLocations());
-            Assertions.assertEquals(1, ctx.getFlightSqlChannel().resultNum(), "the SHOW result is cached, once");
+            Assertions.assertEquals(1, FlightProtocolAdapter.of(ctx).getChannel().resultNum(),
+                    "the SHOW result is cached, once");
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
+        }
+    }
+
+    // The client takes a result that this FE holds with one DoGet: the rows are sent, then dropped here.
+    @Test
+    public void testDoGetSendsAResultHeldHereAndDropsIt() throws Exception {
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
+        FlightSqlChannel channel = FlightProtocolAdapter.of(ctx).getChannel();
+        try (DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE, sessionsOf(ctx))) {
+            channel.addOKResult("query-id", "use db1");
+            VectorSchemaRoot held = channel.getResult("query-id").getVectorSchemaRoot();
+            ServerStreamListener client = Mockito.mock(ServerStreamListener.class);
+
+            producer.getStreamStatement(TicketStatementQuery.newBuilder()
+                    .setStatementHandle(ByteString.copyFromUtf8("token:query-id")).build(), callOf("token"), client);
+
+            InOrder sent = Mockito.inOrder(client);
+            sent.verify(client).start(held);
+            sent.verify(client).putNext();
+            sent.verify(client).completed();
+            sent.verifyNoMoreInteractions();
+            Assertions.assertEquals(0, channel.resultNum());
+        } finally {
+            channel.close();
         }
     }
 
@@ -907,7 +935,7 @@ public class DorisFlightSqlProducerTest {
             }
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
         }
     }
 }

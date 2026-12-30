@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
@@ -83,7 +84,7 @@ public class CoordinatorFlightEndpointsTest {
 
     private List<BackendResult.Part> resultParts(boolean parallel, ResultDelivery resultDelivery,
             int backendCount, int instancesPerBackend) throws Exception {
-        ConnectContext context = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext context = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
         context.getSessionVariable().setEnableParallelResultSink(parallel);
         CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);
         setContextField(coordinatorContext, "connectContext", context);

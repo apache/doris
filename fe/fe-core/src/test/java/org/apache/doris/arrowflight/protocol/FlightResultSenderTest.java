@@ -62,11 +62,11 @@ public class FlightResultSenderTest {
 
     @Test
     public void testResultSetIsCachedUnderTheQueryId() throws Exception {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
         TUniqueId queryId = new TUniqueId(3, 4);
         ctx.setQueryId(queryId);
-        ctx.setRunningQuery("show variables");
+        FlightProtocolAdapter.of(ctx).setRunningQuery("show variables");
         List<List<String>> rows = Lists.newArrayList();
         rows.add(Lists.newArrayList("wait_timeout", "28800"));
         rows.add(Lists.newArrayList("x", null));
@@ -91,7 +91,7 @@ public class FlightResultSenderTest {
 
     @Test
     public void testBackendResultsNeverPassThroughTheFrontend() {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
 
         Assertions.assertThrows(IllegalStateException.class, () -> ctx.getResultSender()
                 .sendFields(Lists.newArrayList("k1"), null, Lists.newArrayList(Type.INT)));

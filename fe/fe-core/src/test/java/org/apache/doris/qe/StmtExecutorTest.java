@@ -393,7 +393,7 @@ public class StmtExecutorTest extends TestWithFeService {
 
     // An Arrow Flight SQL session on which a query is about to run.
     private ConnectContext flightContext(TUniqueId queryId) throws Exception {
-        ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext flightContext = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setEnv(connectContext.getEnv());
         flightContext.setQueryId(queryId);

@@ -17,6 +17,7 @@
 
 package org.apache.doris.arrowflight;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -60,7 +61,7 @@ public class FlightSqlTableTypesTest {
     public void tableTypesAreSortedAndStableThroughFlightRpc() throws Exception {
         boolean previous = FeConstants.runningUnitTest;
         FeConstants.runningUnitTest = true;
-        ConnectContext ctx = ConnectContext.forFlight("metadata-token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("metadata-token"));
         try {
             FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
             Mockito.when(sessions.getConnectContext(Mockito.anyString())).thenReturn(ctx);
@@ -91,7 +92,7 @@ public class FlightSqlTableTypesTest {
                 Mockito.verify(sessions, Mockito.times(3)).getConnectContext(Mockito.anyString());
             }
         } finally {
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
             FeConstants.runningUnitTest = previous;
         }
     }
@@ -100,7 +101,7 @@ public class FlightSqlTableTypesTest {
         boolean previous = FeConstants.runningUnitTest;
         FeConstants.runningUnitTest = true;
         try {
-            ConnectContext ctx = ConnectContext.forFlight("metadata-token");
+            ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("metadata-token"));
             FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
             Mockito.when(sessions.getConnectContext("metadata-token")).thenReturn(ctx);
             CallContext context = Mockito.mock(CallContext.class);
@@ -142,7 +143,7 @@ public class FlightSqlTableTypesTest {
                 }
                 Mockito.verify(sessions, Mockito.times(10)).getConnectContext("metadata-token");
             } finally {
-                ctx.getFlightSqlChannel().close();
+                FlightProtocolAdapter.of(ctx).getChannel().close();
             }
         } finally {
             FeConstants.runningUnitTest = previous;

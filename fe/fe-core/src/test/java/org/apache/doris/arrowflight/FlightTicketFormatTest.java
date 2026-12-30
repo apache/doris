@@ -139,7 +139,7 @@ public class FlightTicketFormatTest {
     // The tickets that GetFlightInfo answers with for a query whose execution leaves these results on backends.
     private static List<String> ticketsFor(BackendResult.Part... results) throws Exception {
         String query = "select k from t";
-        ConnectContext ctx = ConnectContext.forFlight("token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("token"));
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getClusterId()).thenReturn(CLUSTER_ID);
         Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(tokens());
@@ -169,7 +169,7 @@ public class FlightTicketFormatTest {
             return tickets;
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
         }
     }
 }

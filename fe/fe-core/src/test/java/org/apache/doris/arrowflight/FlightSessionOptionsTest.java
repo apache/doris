@@ -75,7 +75,7 @@ public class FlightSessionOptionsTest extends TestWithFeService {
     }
 
     private ConnectContext flightSession(UserIdentity user) {
-        ConnectContext ctx = ConnectContext.forFlight("flight-session-options-peer");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("flight-session-options-peer"));
         ctx.setCurrentUserIdentity(user);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());

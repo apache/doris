@@ -135,6 +135,12 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
                 ? FlightRemoteIpServerStreamTracer.UNKNOWN_REMOTE_IP : ctx.getRemoteIP();
     }
 
+    /** The bearer token, which is the peer identity of every call of the session. */
+    @Override
+    public String sessionKey() {
+        return peerIdentity;
+    }
+
     @Override
     public TResultSinkType resultSinkType() {
         return TResultSinkType.ARROW_FLIGHT_PROTOCOL;
@@ -339,10 +345,6 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     public void closeConnection(ConnectContext ctx) {
         // Releases the channel, a result still open on the backends and the transaction of the session.
         ctx.getConnectScheduler().getConnectPoolMgr().unregisterConnection(ctx);
-    }
-
-    public String getPeerIdentity() {
-        return peerIdentity;
     }
 
     public FlightSqlChannel getChannel() {

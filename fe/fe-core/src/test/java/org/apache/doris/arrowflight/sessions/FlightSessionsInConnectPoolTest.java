@@ -89,7 +89,7 @@ public class FlightSessionsInConnectPoolTest {
 
         Assertions.assertSame(scheduler.getContextWithPeerIdentity(token), ctx);
         Assertions.assertSame(scheduler.getContext(ctx.getConnectionId()), ctx);
-        Assertions.assertEquals(token, ctx.getPeerIdentity());
+        Assertions.assertEquals(token, ctx.getProtocolAdapter().sessionKey());
         Assertions.assertEquals(ConnectType.ARROW_FLIGHT_SQL, ctx.getConnectType());
         Assertions.assertEquals(ALICE, ctx.getCurrentUserIdentity());
         Assertions.assertEquals("10.26.20.3", ctx.getRemoteIP());

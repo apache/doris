@@ -142,8 +142,7 @@ public class FlightProtocolAdapterTest {
 
         Assertions.assertEquals(ConnectType.ARROW_FLIGHT_SQL, ctx.getConnectType());
         Assertions.assertEquals(TResultSinkType.ARROW_FLIGHT_PROTOCOL, ctx.getResultSinkType());
-        Assertions.assertEquals("test-peer-identity", ctx.getPeerIdentity());
-        Assertions.assertSame(adapter.getChannel(), ctx.getFlightSqlChannel());
+        Assertions.assertEquals("test-peer-identity", adapter.sessionKey());
         Assertions.assertEquals(ResultDelivery.PULLED, adapter.resultDelivery());
         Assertions.assertNull(adapter.getRequestResult());
 
@@ -174,13 +173,13 @@ public class FlightProtocolAdapterTest {
         scheduler.submit(ctx);
         Assertions.assertEquals(-1, scheduler.getConnectPoolMgr().registerConnection(ctx));
         Assertions.assertSame(ctx, scheduler.getContext(ctx.getConnectionId()));
-        Assertions.assertSame(ctx, scheduler.getContextWithPeerIdentity(ctx.getPeerIdentity()));
+        Assertions.assertSame(ctx, scheduler.getContextWithPeerIdentity(ctx.getProtocolAdapter().sessionKey()));
 
         ctx.kill(true);
 
         Assertions.assertTrue(ctx.isKilled());
         Assertions.assertNull(scheduler.getContext(ctx.getConnectionId()));
-        Assertions.assertNull(scheduler.getContextWithPeerIdentity(ctx.getPeerIdentity()));
+        Assertions.assertNull(scheduler.getContextWithPeerIdentity(ctx.getProtocolAdapter().sessionKey()));
     }
 
     // Every Flight session teardown path meets in the pool's unregisterConnection, which asks the

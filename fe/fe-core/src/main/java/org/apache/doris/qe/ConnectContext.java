@@ -30,9 +30,6 @@ import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TimeStampNsLiteral;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
-import org.apache.doris.arrowflight.results.FlightSqlChannel;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -117,9 +114,9 @@ import javax.annotation.Nullable;
 // connect with its connection id.
 // Use `volatile` to make the reference change atomic.
 //
-// What only the wire protocol knows about (the MySQL channel and capabilities, the Arrow Flight
-// result cache and endpoints) lives in the ProtocolAdapter the context is created with. The
-// protocol-specific getters below delegate to it and keep their signatures for their callers.
+// What only the wire protocol knows about (e.g. the MySQL channel and capabilities) lives in the
+// ProtocolAdapter the context is created with. The MySQL getters below delegate to it and keep
+// their signatures for their callers.
 public class ConnectContext {
     private static final Logger LOG = LogManager.getLogger(ConnectContext.class);
 
@@ -517,11 +514,6 @@ public class ConnectContext {
      */
     public static ConnectContext forMysqlProxy(String sessionId) {
         return new ConnectContext(null, true, sessionId);
-    }
-
-    /** The context of an Arrow Flight SQL session, identified by its bearer token. */
-    public static ConnectContext forFlight(String peerIdentity) {
-        return new ConnectContext(new FlightProtocolAdapter(peerIdentity));
     }
 
     public Map<String, String> getConnectAttributes() {
@@ -945,37 +937,6 @@ public class ConnectContext {
         this.loginTime = System.currentTimeMillis();
     }
 
-    // Arrow Flight SQL only.
-    public void addPreparedQuery(String preparedStatementId, PreparedQuery preparedQuery) {
-        FlightProtocolAdapter.of(this).addPreparedQuery(preparedStatementId, preparedQuery);
-    }
-
-    public PreparedQuery getPreparedQuery(String preparedStatementId) {
-        return FlightProtocolAdapter.of(this).getPreparedQuery(preparedStatementId);
-    }
-
-    public void removePreparedQuery(String preparedStatementId) {
-        FlightProtocolAdapter.of(this).removePreparedQuery(preparedStatementId);
-    }
-
-    public void setRunningQuery(String runningQuery) {
-        FlightProtocolAdapter.of(this).setRunningQuery(runningQuery);
-    }
-
-    public String getRunningQuery() {
-        return FlightProtocolAdapter.of(this).getRunningQuery();
-    }
-
-    // The bearer token of an Arrow Flight SQL session, null for any other connection.
-    public String getPeerIdentity() {
-        return protocolAdapter instanceof FlightProtocolAdapter
-                ? ((FlightProtocolAdapter) protocolAdapter).getPeerIdentity() : null;
-    }
-
-    public FlightSqlChannel getFlightSqlChannel() {
-        return FlightProtocolAdapter.of(this).getChannel();
-    }
-
     public MysqlChannel getMysqlChannel() {
         return MysqlProtocolAdapter.of(this).getChannel();
     }
@@ -1097,10 +1058,8 @@ public class ConnectContext {
 
     /**
      * Releases what the protocol still holds for this session, when the connection leaves the pool
-     * (see {@link ConnectPoolMgr#unregisterConnection}): for Arrow Flight SQL the channel-cached
-     * results and a query the backends still need this frontend for, after which the session keeps
-     * none and runs no command (see {@code FlightProtocolAdapter.tearDown}); nothing for a MySQL
-     * connection. Idempotent.
+     * (see {@link ConnectPoolMgr#unregisterConnection} and {@link ProtocolAdapter#releaseSession}).
+     * Idempotent.
      */
     public void releaseProtocolSession() {
         protocolAdapter.releaseSession(this);

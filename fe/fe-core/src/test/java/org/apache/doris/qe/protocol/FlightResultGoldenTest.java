@@ -19,6 +19,7 @@ package org.apache.doris.qe.protocol;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.FlightSqlConnectProcessor;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.util.DebugUtil;
@@ -126,13 +127,14 @@ public class FlightResultGoldenTest extends TestWithFeService {
             return rendered.toString();
         }
         rendered.append("state: ").append(ctx.getState().getStateType()).append('\n');
-        if (ctx.getFlightSqlChannel().resultNum() == 0) {
+        if (FlightProtocolAdapter.of(ctx).getChannel().resultNum() == 0) {
             // DorisFlightSqlProducer answers such a statement with a synthesized one-row
             // StatusResult=0; nothing was cached by the frontend itself.
             rendered.append("result: none, the producer synthesizes StatusResult=0\n");
             return rendered.toString();
         }
-        FlightSqlResultCacheEntry entry = ctx.getFlightSqlChannel().getResult(DebugUtil.printId(ctx.queryId()));
+        FlightSqlResultCacheEntry entry = FlightProtocolAdapter.of(ctx).getChannel()
+                .getResult(DebugUtil.printId(ctx.queryId()));
         if (entry == null) {
             rendered.append("result: cached under an unexpected query id\n");
             return rendered.toString();
@@ -195,7 +197,7 @@ public class FlightResultGoldenTest extends TestWithFeService {
     }
 
     private ConnectContext newContext() {
-        ConnectContext ctx = ConnectContext.forFlight(PEER_IDENTITY);
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter(PEER_IDENTITY));
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());

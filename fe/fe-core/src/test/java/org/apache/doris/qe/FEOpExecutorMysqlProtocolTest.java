@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.mysql.MysqlCapability;
@@ -100,7 +101,7 @@ public class FEOpExecutorMysqlProtocolTest {
         Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            ConnectContext context = ConnectContext.forFlight("alice");
+            ConnectContext context = new ConnectContext(new FlightProtocolAdapter("alice"));
             context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"));
             context.setRemoteIP("127.0.0.1");
             TMasterOpRequest request = new TestFEOpExecutor(context).build();

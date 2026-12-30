@@ -17,6 +17,7 @@
 
 package org.apache.doris.arrowflight;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -56,7 +57,7 @@ public class FlightSqlFeResultLocationTest {
         boolean previousRunningUnitTest = FeConstants.runningUnitTest;
         boolean previousEmptyLocation = Config.arrow_flight_fe_result_empty_location;
         FeConstants.runningUnitTest = true;
-        ConnectContext ctx = ConnectContext.forFlight("metadata-token");
+        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("metadata-token"));
         try {
             FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
             Mockito.when(sessions.getConnectContext(Mockito.anyString())).thenReturn(ctx);
@@ -89,7 +90,7 @@ public class FlightSqlFeResultLocationTest {
                         readTableTypes(allocator, client, noLocation));
             }
         } finally {
-            ctx.getFlightSqlChannel().close();
+            FlightProtocolAdapter.of(ctx).getChannel().close();
             Config.arrow_flight_fe_result_empty_location = previousEmptyLocation;
             FeConstants.runningUnitTest = previousRunningUnitTest;
         }
