@@ -1425,6 +1425,10 @@ DECLARE_mBool(enable_evaluate_shadow_queue_diff);
 DECLARE_mBool(file_cache_enable_only_warm_up_idx);
 
 DECLARE_mDouble(file_cache_io_adaptor_skip_read_factor);
+// Attempt resident reads before ordinary remote bypasses; does not affect IOAdaptor probes.
+DECLARE_mBool(enable_file_cache_io_adaptor_resident_read);
+// Read the published snapshot rather than the mutable config storage in request paths.
+bool get_enable_file_cache_io_adaptor_resident_read();
 
 // async file cache write
 DECLARE_mBool(enable_async_file_cache_write);
@@ -1606,6 +1610,9 @@ DECLARE_mInt64(s3_write_buffer_size);
 DECLARE_mInt32(s3_file_writer_log_interval_second);
 // the max number of cached file handle for block segemnt
 DECLARE_mInt64(file_cache_max_file_reader_cache_size);
+int64_t get_file_cache_max_file_reader_cache_size();
+// Apply the RLIMIT_NOFILE clamp before the BE starts serving requests.
+void set_file_cache_max_file_reader_cache_size_at_startup(int64_t value);
 DECLARE_mInt64(hdfs_write_batch_buffer_size_mb);
 //enable shrink memory
 DECLARE_mBool(enable_shrink_memory);

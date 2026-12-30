@@ -104,6 +104,10 @@ FileCacheStatistics diff_file_cache_statistics(const FileCacheStatistics& curren
     SUBTRACT_FIELD(io_adaptor_lookup_time_ns);
     SUBTRACT_FIELD(io_adaptor_local_reads);
     SUBTRACT_FIELD(io_adaptor_local_time_ns);
+    SUBTRACT_FIELD(io_adaptor_resident_read_attempts);
+    SUBTRACT_FIELD(io_adaptor_resident_read_full_hits);
+    SUBTRACT_FIELD(io_adaptor_resident_read_discarded_bytes);
+    SUBTRACT_FIELD(io_adaptor_resident_read_time_ns);
     SUBTRACT_FIELD(io_adaptor_bypass_count);
     SUBTRACT_FIELD(io_adaptor_bypass_bytes);
     SUBTRACT_FIELD(io_adaptor_remote_bytes);
@@ -215,6 +219,14 @@ FileCacheProfileReporter::FileCacheProfileReporter(RuntimeProfile* profile,
                                                           TUnit::UNIT, cache_profile, 1);
     io_adaptor_local_time_ns = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "IOAdaptorLocalReadTime",
                                                             TUnit::TIME_NS, cache_profile, 1);
+    io_adaptor_resident_read_attempts = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "IOAdaptorResidentReadAttempts", TUnit::UNIT, cache_profile, 1);
+    io_adaptor_resident_read_full_hits = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "IOAdaptorResidentReadFullHits", TUnit::UNIT, cache_profile, 1);
+    io_adaptor_resident_read_discarded_bytes = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "IOAdaptorResidentReadDiscardedBytes", TUnit::BYTES, cache_profile, 1);
+    io_adaptor_resident_read_time_ns = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "IOAdaptorResidentReadTime", TUnit::TIME_NS, cache_profile, 1);
     io_adaptor_bypass_count = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "IOAdaptorBypassCount",
                                                            TUnit::UNIT, cache_profile, 1);
     io_adaptor_bypass_bytes = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "IOAdaptorBypassBytes",
@@ -373,6 +385,13 @@ void FileCacheProfileReporter::update(const FileCacheStatistics* statistics) con
     COUNTER_UPDATE(io_adaptor_lookup_time_ns, statistics->io_adaptor_lookup_time_ns);
     COUNTER_UPDATE(io_adaptor_local_reads, statistics->io_adaptor_local_reads);
     COUNTER_UPDATE(io_adaptor_local_time_ns, statistics->io_adaptor_local_time_ns);
+    COUNTER_UPDATE(io_adaptor_resident_read_attempts,
+                   statistics->io_adaptor_resident_read_attempts);
+    COUNTER_UPDATE(io_adaptor_resident_read_full_hits,
+                   statistics->io_adaptor_resident_read_full_hits);
+    COUNTER_UPDATE(io_adaptor_resident_read_discarded_bytes,
+                   statistics->io_adaptor_resident_read_discarded_bytes);
+    COUNTER_UPDATE(io_adaptor_resident_read_time_ns, statistics->io_adaptor_resident_read_time_ns);
     COUNTER_UPDATE(io_adaptor_bypass_count, statistics->io_adaptor_bypass_count);
     COUNTER_UPDATE(io_adaptor_bypass_bytes, statistics->io_adaptor_bypass_bytes);
     COUNTER_UPDATE(io_adaptor_remote_bytes, statistics->io_adaptor_remote_bytes);

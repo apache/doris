@@ -2533,6 +2533,38 @@ TEST_F(BlockFileCacheTest, fd_cache_remove) {
     }
 }
 
+TEST_F(BlockFileCacheTest, fd_cache_speculative_admission_after_resize) {
+    auto* fds = FDCache::instance();
+    const auto hash = BlockFileCache::hash("speculative_resize");
+    FileReaderSPtr reader;
+    ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &reader).ok());
+    ASSERT_EQ(fds->file_reader_cache_size(), 0);
+
+    test::set_config(config::file_cache_max_file_reader_cache_size, 2);
+    fds->insert_file_reader({hash, 0}, reader);
+    fds->insert_file_reader({hash, 1}, reader);
+    ASSERT_EQ(fds->get_file_reader({hash, 0}), reader);
+    ASSERT_EQ(fds->file_reader_cache_size(), 2);
+    test::set_config(config::file_cache_max_file_reader_cache_size, 1);
+
+    // A speculative open that raced a shrink may neither admit nor evict.
+    fds->insert_file_reader({hash, 2}, reader, /*evict_if_full=*/false);
+    EXPECT_EQ(fds->file_reader_cache_size(), 2);
+    EXPECT_FALSE(fds->contains_file_reader({hash, 2}));
+    // The existing ordinary admission still shrinks the list to the effective limit.
+    fds->insert_file_reader({hash, 2}, reader);
+    EXPECT_EQ(fds->file_reader_cache_size(), 1);
+    ASSERT_EQ(fds->get_file_reader({hash, 2}), reader);
+
+    test::set_config(config::file_cache_max_file_reader_cache_size, 0);
+    EXPECT_TRUE(fds->contains_file_reader({hash, 2}));
+    EXPECT_EQ(fds->get_file_reader({hash, 2}), nullptr);
+    fds->insert_file_reader({hash, 3}, reader, /*evict_if_full=*/false);
+    EXPECT_FALSE(fds->contains_file_reader({hash, 3}));
+    fds->remove_file_reader({hash, 2});
+    EXPECT_EQ(fds->file_reader_cache_size(), 0);
+}
+
 DORIS_TEST_CONFIG(BlockFileCacheTest, fd_cache_evict) {
     config::enable_file_cache_query_limit = true;
 }

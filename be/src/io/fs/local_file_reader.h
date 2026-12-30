@@ -55,6 +55,10 @@ public:
 
     Status close() override;
 
+    // Build/runtime libc capability only; actual filesystem support is determined by the read.
+    static bool supports_read_cached();
+    size_t try_read_cached(size_t offset, Slice result) override;
+
     const Path& path() const override { return _path; }
 
     size_t size() const override { return _file_size; }
@@ -76,6 +80,8 @@ private:
     Path _path;
     size_t _file_size;
     std::atomic<bool> _closed = false;
+    // Unsupported by this open file, not necessarily other cache files or filesystems.
+    std::atomic<bool> _nowait_unsupported {false};
     std::string _data_dir_path; // be conf's data dir path
 };
 

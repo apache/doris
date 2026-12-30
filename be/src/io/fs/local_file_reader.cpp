@@ -25,6 +25,10 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <sys/uio.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +54,16 @@
 
 namespace doris {
 namespace io {
+namespace {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+auto get_preadv2() -> decltype(&::preadv2) {
+    // preadv2 was added in glibc 2.26; Doris also supports glibc 2.17.
+    static const auto fn = reinterpret_cast<decltype(&::preadv2)>(::dlsym(RTLD_DEFAULT, "preadv2"));
+    return fn;
+}
+#endif
+} // namespace
+
 // 1: initing 2: inited 0: before init
 std::atomic_int BeConfDataDirReader::be_config_data_dir_list_state = 0;
 
@@ -196,6 +210,63 @@ Status LocalFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_
     }
     DorisMetrics::instance()->local_bytes_read_total->increment(*bytes_read);
     return Status::OK();
+}
+
+bool LocalFileReader::supports_read_cached() {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+    return SYNC_POINT_HOOK_RETURN_VALUE(get_preadv2() != nullptr,
+                                        "LocalFileReader::supports_read_cached");
+#else
+    return SYNC_POINT_HOOK_RETURN_VALUE(false, "LocalFileReader::supports_read_cached");
+#endif
+}
+
+size_t LocalFileReader::try_read_cached(size_t offset, Slice result) {
+    if (_nowait_unsupported.load(std::memory_order_relaxed) || closed() || offset > _file_size ||
+        result.size > _file_size - offset) {
+        return 0;
+    }
+    auto* t_ctx = doris::thread_context();
+    std::shared_ptr<IOThrottle> throttle;
+    if (t_ctx->is_attach_task() && t_ctx->resource_ctx()->workload_group() != nullptr) {
+        throttle = t_ctx->resource_ctx()->workload_group()->get_local_scan_io_throttle(
+                get_data_dir_path());
+    }
+    if (throttle && !throttle->try_acquire()) {
+        return 0;
+    }
+
+    // Ask the kernel not to wait for uncached data; some filesystems can still
+    // initiate readahead. Never retry a short read here: the caller owns the fallback.
+    auto read_nowait = [&]() -> ssize_t {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+        const auto preadv2_fn = get_preadv2();
+        if (!preadv2_fn) {
+            return 0; // Missing libc symbol is cached process-wide by get_preadv2().
+        }
+        struct iovec iov {
+            result.data, result.size
+        };
+        const auto n = preadv2_fn(_fd, &iov, 1, static_cast<off_t>(offset), RWF_NOWAIT);
+        return n < 0 ? -errno : n;
+#else
+        return 0;
+#endif
+    };
+    const auto res = SYNC_POINT_HOOK_RETURN_VALUE(read_nowait(), "LocalFileReader::pread_nowait",
+                                                  _fd, result.data, result.size, offset);
+    if (res <= 0) {
+        if (res == -EOPNOTSUPP || res == -ENOSYS) {
+            _nowait_unsupported.store(true, std::memory_order_relaxed);
+        }
+        return 0;
+    }
+    DorisMetrics::instance()->local_bytes_read_total->increment(res);
+    if (throttle) {
+        throttle->update_next_io_time(res);
+        t_ctx->resource_ctx()->workload_group()->update_local_scan_io(get_data_dir_path(), res);
+    }
+    return static_cast<size_t>(res);
 }
 
 Status LocalFileReader::read_at_iobuf_impl(size_t offset, size_t bytes_req, butil::IOBuf* out,

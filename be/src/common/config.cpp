@@ -1362,6 +1362,15 @@ DEFINE_Int32(file_cache_downloader_thread_num_max, "32");
 DEFINE_mDouble(file_cache_io_adaptor_skip_read_factor, "1.0");
 DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
+DEFINE_mBool(enable_file_cache_io_adaptor_resident_read, "true");
+static std::atomic<bool> atomic_enable_file_cache_io_adaptor_resident_read {true};
+DEFINE_ON_UPDATE(enable_file_cache_io_adaptor_resident_read, [](bool, bool value) {
+    atomic_enable_file_cache_io_adaptor_resident_read.store(value, std::memory_order_relaxed);
+});
+
+bool get_enable_file_cache_io_adaptor_resident_read() {
+    return atomic_enable_file_cache_io_adaptor_resident_read.load(std::memory_order_relaxed);
+}
 
 // async file cache write
 DEFINE_mBool(enable_async_file_cache_write, "true");
@@ -1578,6 +1587,20 @@ DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
 // 0 disables the FD cache. A negative capacity would never be reached, so the cache would keep
 // every reader and its open file.
 DEFINE_Validator(file_cache_max_file_reader_cache_size, [](int64_t value) { return value >= 0; });
+static std::atomic<int64_t> atomic_file_cache_max_file_reader_cache_size {1000000};
+DEFINE_ON_UPDATE(file_cache_max_file_reader_cache_size, [](int64_t, int64_t value) {
+    atomic_file_cache_max_file_reader_cache_size.store(value, std::memory_order_relaxed);
+});
+
+int64_t get_file_cache_max_file_reader_cache_size() {
+    return atomic_file_cache_max_file_reader_cache_size.load(std::memory_order_relaxed);
+}
+
+void set_file_cache_max_file_reader_cache_size_at_startup(int64_t value) {
+    file_cache_max_file_reader_cache_size = value;
+    atomic_file_cache_max_file_reader_cache_size.store(value, std::memory_order_relaxed);
+}
+
 // When file cache is enabled, the configured bytes must be divisible by
 // file_cache_each_block_size so every non-EOF HDFS cache block is canonical.
 DEFINE_mInt64(hdfs_write_batch_buffer_size_mb, "1"); // 1MB
@@ -2637,6 +2660,10 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);
+    atomic_file_cache_max_file_reader_cache_size.store(file_cache_max_file_reader_cache_size,
+                                                       std::memory_order_relaxed);
+    atomic_enable_file_cache_io_adaptor_resident_read.store(
+            enable_file_cache_io_adaptor_resident_read, std::memory_order_relaxed);
 
     // Emit a warning for every key present in the conf file that does not correspond to a
     // registered BE config field. Such keys (typos or configs removed in a newer version)

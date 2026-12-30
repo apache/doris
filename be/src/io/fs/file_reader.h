@@ -113,6 +113,10 @@ public:
     Status read_at_iobuf(size_t offset, size_t bytes_req, butil::IOBuf* out, size_t* bytes_read,
                          const IOContext* io_ctx = nullptr);
 
+    // Return the number of bytes copied by an optional resident read (0 if unavailable).
+    // On a short read the caller must retry the entire range before publishing the result.
+    virtual size_t try_read_cached(size_t offset, Slice result) { return 0; }
+
     virtual Status close() = 0;
 
     virtual const Path& path() const = 0;

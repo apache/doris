@@ -21,6 +21,7 @@
 #include <gtest/gtest-test-part.h>
 
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <ostream>
 #include <string>
@@ -28,7 +29,9 @@
 
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 using namespace config;
@@ -60,6 +63,12 @@ class ConfigTest : public testing::Test {
 
     std::map<std::string, config::Register::Field> _saved_fields;
     std::map<std::string, std::string>* _saved_conf_map = nullptr;
+
+protected:
+    // Let init() load one production field without resetting unrelated configuration.
+    void include_registered_field(const char* key) {
+        config::Register::_s_field_map->emplace(key, _saved_fields.at(key));
+    }
 };
 
 TEST_F(ConfigTest, DumpAllConfigs) {
@@ -175,6 +184,51 @@ TEST_F(ConfigTest, UpdateConfigs) {
     EXPECT_TRUE(s.to_string().find("'cfg_std_string' is not support to modify") !=
                 std::string::npos);
     EXPECT_EQ(cfg_std_string, "doris_config_test_string");
+}
+
+TEST_F(ConfigTest, ResidentReadSwitchPublishesStartupAndRuntimeValues) {
+    const char* key = "enable_file_cache_io_adaptor_resident_read";
+    include_registered_field(key);
+    test::expect_config_change(config::enable_file_cache_io_adaptor_resident_read);
+    const auto saved_path = config::get_custom_conf_path();
+    Defer restore_path {[&] { config::set_custom_conf_path(saved_path); }};
+
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
+    EXPECT_TRUE(config::get_enable_file_cache_io_adaptor_resident_read());
+
+    // Startup/custom configuration is published even though init() does not invoke the
+    // ordinary runtime callback. Only this production field is in the test registry.
+    test::ScopedTempDirectory temp("resident_read_switch");
+    const auto path = temp.path() / "be_custom.conf";
+    std::ofstream(path) << key << "=false\n";
+    ASSERT_TRUE(config::init(path.c_str(), false, true, false));
+    EXPECT_FALSE(config::get_enable_file_cache_io_adaptor_resident_read());
+
+    EXPECT_FALSE(config::set_config(key, "invalid", false).ok());
+    EXPECT_FALSE(config::get_enable_file_cache_io_adaptor_resident_read());
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
+    EXPECT_TRUE(config::get_enable_file_cache_io_adaptor_resident_read());
+}
+
+TEST_F(ConfigTest, FileReaderCacheCapacityPublishesStartupAndEffectiveLimit) {
+    const char* key = "file_cache_max_file_reader_cache_size";
+    include_registered_field(key);
+    test::expect_config_change(config::file_cache_max_file_reader_cache_size);
+    const auto saved_path = config::get_custom_conf_path();
+    Defer restore_path {[&] { config::set_custom_conf_path(saved_path); }};
+    test::ScopedTempDirectory temp("reader_cache_capacity");
+    const auto path = temp.path() / "be_custom.conf";
+    std::ofstream(path) << key << "=123\n";
+    ASSERT_TRUE(config::init(path.c_str(), false, true, false));
+    EXPECT_EQ(config::get_file_cache_max_file_reader_cache_size(), 123);
+    // ExecEnv passes the RLIMIT_NOFILE-clamped capacity to this startup setter.
+    config::set_file_cache_max_file_reader_cache_size_at_startup(17);
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, 17);
+    EXPECT_EQ(config::get_file_cache_max_file_reader_cache_size(), 17);
+    EXPECT_FALSE(config::set_config(key, "-1", false).ok());
+    EXPECT_EQ(config::get_file_cache_max_file_reader_cache_size(), 17);
+    ASSERT_TRUE(config::set_config(key, "0", false).ok());
+    EXPECT_EQ(config::get_file_cache_max_file_reader_cache_size(), 0);
 }
 
 constexpr int64_t kMiB = 1024 * 1024;

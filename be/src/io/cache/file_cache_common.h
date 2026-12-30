@@ -105,6 +105,10 @@ struct ReadStatistics {
     int64_t io_adaptor_lookup_time_ns = 0;
     int64_t io_adaptor_local_reads = 0;
     int64_t io_adaptor_local_time_ns = 0;
+    int64_t io_adaptor_resident_read_attempts = 0;
+    int64_t io_adaptor_resident_read_full_hits = 0;
+    int64_t io_adaptor_resident_read_discarded_bytes = 0;
+    int64_t io_adaptor_resident_read_time_ns = 0;
     int64_t io_adaptor_bypass_count = 0;
     int64_t io_adaptor_bypass_bytes = 0;
     int64_t io_adaptor_remote_bytes = 0;
