@@ -34,11 +34,20 @@ import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -162,28 +171,41 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         StructType requiredStruct = structOf("v", IntegerType.INSTANCE, false);
         StructType nullableStruct = structOf("v", IntegerType.INSTANCE, true);
 
-        SlotReference b0St = new SlotReference("st", nullableStruct, false);
-        SlotReference b1St = new SlotReference("st", requiredStruct, false);
-        LogicalEmptyRelation branch0 = new LogicalEmptyRelation(new RelationId(304), ImmutableList.of(b0St));
-        LogicalEmptyRelation branch1 = new LogicalEmptyRelation(new RelationId(305), ImmutableList.of(b1St));
+        SlotReference k0 = new SlotReference("k", IntegerType.INSTANCE, false);
+        SlotReference v0Nullable = new SlotReference("v", IntegerType.INSTANCE, true);
+        LogicalEmptyRelation leaf0 = new LogicalEmptyRelation(new RelationId(304), ImmutableList.of(k0, v0Nullable));
+        Alias b0StAlias = new Alias(new CreateNamedStruct(new StringLiteral("v"), v0Nullable), "st");
+        LogicalProject<?> branch0 = new LogicalProject<>(ImmutableList.of(k0, b0StAlias), leaf0);
+        // Pass stale STRUCT<v:INT NOT NULL> in regularChildrenOutputs to exercise stale child-slot refresh.
+        SlotReference staleB0St = new SlotReference(b0StAlias.getExprId(), "st", requiredStruct,
+                false, ImmutableList.of());
 
+        SlotReference k1 = new SlotReference("k", IntegerType.INSTANCE, false);
+        SlotReference b1St = new SlotReference("st", requiredStruct, false);
+        LogicalEmptyRelation branch1 = new LogicalEmptyRelation(new RelationId(305), ImmutableList.of(k1, b1St));
+
+        SlotReference unionK = new SlotReference("k", IntegerType.INSTANCE, false);
+        SlotReference unionK2 = new SlotReference("k2", IntegerType.INSTANCE, false);
         SlotReference unionOut = new SlotReference("st", requiredStruct, false);
         LogicalUnion union = new LogicalUnion(
                 Qualifier.ALL,
-                ImmutableList.of(unionOut),
-                ImmutableList.of(ImmutableList.of(b0St), ImmutableList.of(b1St)),
+                ImmutableList.of(unionK, unionK2, unionOut),
+                ImmutableList.of(ImmutableList.of(k0, k0, staleB0St), ImmutableList.of(k1, k1, b1St)),
                 ImmutableList.of(),
                 false,
                 ImmutableList.of(branch0, branch1));
 
         LogicalUnion refreshed = Assertions.assertInstanceOf(
                 LogicalUnion.class, IvmCompositeTypeRefresher.refresh(union));
-        Assertions.assertEquals(nullableStruct, refreshed.getOutput().get(0).getDataType());
-        Assertions.assertEquals(nullableStruct, refreshed.getRegularChildrenOutputs().get(0).get(0).getDataType());
-        Assertions.assertEquals(nullableStruct, refreshed.getRegularChildrenOutputs().get(1).get(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshed.getOutput().get(2).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshed.getRegularChildrenOutputs().get(0).get(2).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshed.getRegularChildrenOutputs().get(1).get(2).getDataType());
         Assertions.assertSame(branch0, refreshed.child(0));
         LogicalProject<?> wrappedBranch1 = Assertions.assertInstanceOf(LogicalProject.class, refreshed.child(1));
-        Alias castAlias = Assertions.assertInstanceOf(Alias.class, wrappedBranch1.getProjects().get(0));
+        // Duplicate k1 pass-through is deduplicated by emittedSlots: [k1, Cast(b1St) AS st].
+        Assertions.assertEquals(2, wrappedBranch1.getProjects().size());
+        Assertions.assertEquals(k1, wrappedBranch1.getProjects().get(0));
+        Alias castAlias = Assertions.assertInstanceOf(Alias.class, wrappedBranch1.getProjects().get(1));
         Cast wideningCast = Assertions.assertInstanceOf(Cast.class, castAlias.child());
         Assertions.assertEquals(nullableStruct, wideningCast.getDataType());
         Assertions.assertTrue(CheckCast.check(requiredStruct, nullableStruct, true));
@@ -241,6 +263,8 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         LogicalCTEConsumer refreshedConsumer = Assertions.assertInstanceOf(
                 LogicalCTEConsumer.class, refreshedAnchor.right());
         Assertions.assertEquals(nullableStruct, refreshedConsumer.getOutput().get(0).getDataType());
+        Assertions.assertEquals(nullableStruct,
+                refreshedConsumer.getConsumerToProducerOutputMap().values().iterator().next().getDataType());
     }
 
     @Test
@@ -266,15 +290,20 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Assertions.assertEquals(nullableArrType, filterEq.right().getDataType());
         Assertions.assertInstanceOf(Cast.class, filterEq.right());
 
-        // Join comparing widened left array against narrower right array.
+        // Join comparing widened left array against narrower right array in both hash and other conjuncts.
         LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.INNER_JOIN,
-                ImmutableList.of(new EqualTo(leftArr, rightArr)), leftRel, rightRel, null);
+                ImmutableList.of(new EqualTo(leftArr, rightArr)),
+                ImmutableList.of(new EqualTo(leftArr, narrowerArrExpr)), leftRel, rightRel, null);
         LogicalJoin<?, ?> refreshedJoin = Assertions.assertInstanceOf(
                 LogicalJoin.class, IvmCompositeTypeRefresher.refresh(join));
         EqualTo joinEq = Assertions.assertInstanceOf(EqualTo.class, refreshedJoin.getHashJoinConjuncts().get(0));
         Assertions.assertEquals(nullableArrType, joinEq.left().getDataType());
         Assertions.assertEquals(nullableArrType, joinEq.right().getDataType());
         Assertions.assertInstanceOf(Cast.class, joinEq.right());
+        EqualTo otherEq = Assertions.assertInstanceOf(EqualTo.class, refreshedJoin.getOtherJoinConjuncts().get(0));
+        Assertions.assertEquals(nullableArrType, otherEq.left().getDataType());
+        Assertions.assertEquals(nullableArrType, otherEq.right().getDataType());
+        Assertions.assertInstanceOf(Cast.class, otherEq.right());
     }
 
     @Test
@@ -298,9 +327,12 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Alias tryCastAlias = new Alias(new TryCast(widenedStruct, requiredBigIntStruct), "try_st");
         Alias mapAlias = new Alias(new CreateMap(
                 new IntegerLiteral(1), widenedStruct, new IntegerLiteral(2), constIntStruct), "map_st");
+        Alias coalesceAlias = new Alias(new Coalesce(widenedStruct, constIntStruct), "coal_st");
+        Alias nvlAlias = new Alias(new Nvl(widenedStruct, constIntStruct), "nvl_st");
 
         LogicalProject<?> project = new LogicalProject<>(
-                ImmutableList.of(ifAlias, caseAlias, arrayAlias, tryCastAlias, mapAlias), leaf);
+                ImmutableList.of(ifAlias, caseAlias, arrayAlias, tryCastAlias, mapAlias, coalesceAlias, nvlAlias),
+                leaf);
 
         LogicalProject<?> refreshed = Assertions.assertInstanceOf(
                 LogicalProject.class, IvmCompositeTypeRefresher.refresh(project));
@@ -336,6 +368,106 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Assertions.assertEquals(nullableIntStruct, refreshedMap.child(1).getDataType());
         Assertions.assertEquals(nullableIntStruct, refreshedMap.child(3).getDataType());
         Assertions.assertInstanceOf(Cast.class, refreshedMap.child(3));
+
+        Coalesce refreshedCoalesce = Assertions.assertInstanceOf(
+                Coalesce.class, ((Alias) refreshed.getProjects().get(5)).child());
+        Assertions.assertEquals(nullableIntStruct, refreshedCoalesce.getDataType());
+        Assertions.assertEquals(nullableIntStruct, refreshedCoalesce.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedCoalesce.child(1));
+
+        Nvl refreshedNvl = Assertions.assertInstanceOf(
+                Nvl.class, ((Alias) refreshed.getProjects().get(6)).child());
+        Assertions.assertEquals(nullableIntStruct, refreshedNvl.getDataType());
+        Assertions.assertEquals(nullableIntStruct, refreshedNvl.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedNvl.child(1));
+    }
+
+    @Test
+    void testAlignsAdditionalComplexFunctions() {
+        StructType nullableStruct = structOf("v", IntegerType.INSTANCE, true);
+        StructType requiredStruct = structOf("v", IntegerType.INSTANCE, false);
+        ArrayType nullableArrType = ArrayType.of(nullableStruct);
+        MapType nullableKeyMapType = MapType.of(nullableStruct, IntegerType.INSTANCE);
+
+        SlotReference nNullable = new SlotReference("n", IntegerType.INSTANCE, true);
+        SlotReference nullableMapSlot = new SlotReference("mp_n", nullableKeyMapType, false);
+        SlotReference requiredMapSlot = new SlotReference("mp_r",
+                MapType.of(requiredStruct, IntegerType.INSTANCE), false);
+        LogicalEmptyRelation leaf = new LogicalEmptyRelation(
+                new RelationId(314), ImmutableList.of(nNullable, nullableMapSlot, requiredMapSlot));
+
+        Expression widenedStruct = new CreateNamedStruct(new StringLiteral("v"), nNullable);
+        Expression constStruct = new CreateNamedStruct(new StringLiteral("v"), new IntegerLiteral(0));
+        Expression widenedArr = new Array(widenedStruct);
+        Expression constArr = new Array(constStruct);
+
+        Alias concatAlias = new Alias(new ArrayConcat(widenedArr, constArr), "cat_arr");
+        Alias nullIfAlias = new Alias(new NullIf(widenedStruct, constStruct), "ni_st");
+        Alias pushBackAlias = new Alias(new ArrayPushBack(constArr, widenedStruct), "pb_arr");
+        Alias pushFrontAlias = new Alias(new ArrayPushFront(constArr, widenedStruct), "pf_arr");
+        Alias elemAtFwdAlias = new Alias(new ElementAt(nullableMapSlot, constStruct), "ea_fwd");
+        Alias elemAtRevAlias = new Alias(new ElementAt(requiredMapSlot, widenedStruct), "ea_rev");
+
+        ArrayItemReference leftRef = new ArrayItemReference("a", widenedArr);
+        ArrayItemReference rightRef = new ArrayItemReference("b", constArr);
+        ArrayItemReference.ArrayItemSlot staleA = new ArrayItemReference.ArrayItemSlot(
+                leftRef.getExprId(), "a", requiredStruct, true);
+        Lambda mergeLambda = new Lambda(ImmutableList.of("a", "b"), staleA, ImmutableList.of(leftRef, rightRef));
+        Alias mergeAlias = new Alias(new ArraySortedMerge(mergeLambda, BooleanLiteral.TRUE), "sm_arr");
+
+        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(
+                concatAlias, nullIfAlias, pushBackAlias, pushFrontAlias, elemAtFwdAlias, elemAtRevAlias, mergeAlias),
+                leaf);
+        LogicalProject<?> refreshed = Assertions.assertInstanceOf(
+                LogicalProject.class, IvmCompositeTypeRefresher.refresh(project));
+
+        ArrayConcat refreshedConcat = Assertions.assertInstanceOf(
+                ArrayConcat.class, ((Alias) refreshed.getProjects().get(0)).child());
+        Assertions.assertEquals(nullableArrType, refreshedConcat.child(0).getDataType());
+        Assertions.assertEquals(nullableArrType, refreshedConcat.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedConcat.child(1));
+
+        NullIf refreshedNullIf = Assertions.assertInstanceOf(
+                NullIf.class, ((Alias) refreshed.getProjects().get(1)).child());
+        Assertions.assertEquals(nullableStruct, refreshedNullIf.child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedNullIf.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedNullIf.child(1));
+
+        ArrayPushBack refreshedPb = Assertions.assertInstanceOf(
+                ArrayPushBack.class, ((Alias) refreshed.getProjects().get(2)).child());
+        Assertions.assertEquals(nullableArrType, refreshedPb.child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedPb.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedPb.child(0));
+
+        ArrayPushFront refreshedPf = Assertions.assertInstanceOf(
+                ArrayPushFront.class, ((Alias) refreshed.getProjects().get(3)).child());
+        Assertions.assertEquals(nullableArrType, refreshedPf.child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedPf.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedPf.child(0));
+
+        ElementAt refreshedEaFwd = Assertions.assertInstanceOf(
+                ElementAt.class, ((Alias) refreshed.getProjects().get(4)).child());
+        Assertions.assertEquals(nullableKeyMapType, refreshedEaFwd.child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedEaFwd.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedEaFwd.child(1));
+
+        ElementAt refreshedEaRev = Assertions.assertInstanceOf(
+                ElementAt.class, ((Alias) refreshed.getProjects().get(5)).child());
+        Assertions.assertEquals(nullableKeyMapType, refreshedEaRev.child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedEaRev.child(1).getDataType());
+        Assertions.assertInstanceOf(Cast.class, refreshedEaRev.child(0));
+        Assertions.assertTrue(CheckCast.check(
+                MapType.of(requiredStruct, IntegerType.INSTANCE), nullableKeyMapType, true));
+
+        ArraySortedMerge refreshedMerge = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(6)).child());
+        Lambda refreshedMergeLambda = Assertions.assertInstanceOf(Lambda.class, refreshedMerge.child(0));
+        Assertions.assertEquals(nullableArrType,
+                ((ArrayItemReference) refreshedMergeLambda.child(1)).child(0).getDataType());
+        Assertions.assertEquals(nullableArrType,
+                ((ArrayItemReference) refreshedMergeLambda.child(2)).child(0).getDataType());
+        Assertions.assertEquals(nullableStruct, refreshedMergeLambda.getRetType());
+        Assertions.assertDoesNotThrow(refreshedMerge::checkLegalityBeforeTypeCoercion);
     }
 
     @Test
@@ -345,21 +477,27 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
 
         SlotReference kNullable = new SlotReference("k", IntegerType.INSTANCE, true);
         LogicalEmptyRelation leaf = new LogicalEmptyRelation(new RelationId(313), ImmutableList.of(kNullable));
+        Alias childArrAlias = new Alias(new Array(new CreateNamedStruct(new StringLiteral("k"), kNullable)), "src_arr");
+        LogicalProject<?> childProject = new LogicalProject<>(ImmutableList.of(childArrAlias), leaf);
 
-        Expression arrayExpr = new Array(new CreateNamedStruct(new StringLiteral("k"), kNullable));
-        ArrayItemReference itemRef = new ArrayItemReference("x", arrayExpr);
+        // Pass a stale ARRAY<STRUCT<k:INT NOT NULL>> slot into ArrayItemReference to gate ref.child(0) rewriting.
+        SlotReference staleArrSlot = new SlotReference(childArrAlias.getExprId(), "src_arr",
+                ArrayType.of(requiredStruct), false, ImmutableList.of());
+        ArrayItemReference itemRef = new ArrayItemReference("x", staleArrSlot);
         ArrayItemReference.ArrayItemSlot staleItemSlot = new ArrayItemReference.ArrayItemSlot(
                 itemRef.getExprId(), "x", requiredStruct, true);
         Lambda lambda = new Lambda(ImmutableList.of("x"), staleItemSlot, ImmutableList.of(itemRef));
         ArrayMap arrayMap = new ArrayMap(lambda);
 
-        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(new Alias(arrayMap, "arr")), leaf);
+        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(new Alias(arrayMap, "arr")), childProject);
         LogicalProject<?> refreshed = Assertions.assertInstanceOf(
                 LogicalProject.class, IvmCompositeTypeRefresher.refresh(project));
         ArrayMap refreshedMap = Assertions.assertInstanceOf(
                 ArrayMap.class, ((Alias) refreshed.getProjects().get(0)).child());
         Assertions.assertEquals(ArrayType.of(nullableStruct), refreshedMap.getDataType());
         Lambda refreshedLambda = Assertions.assertInstanceOf(Lambda.class, refreshedMap.child(0));
+        Assertions.assertEquals(ArrayType.of(nullableStruct),
+                ((ArrayItemReference) refreshedLambda.child(1)).child(0).getDataType());
         Assertions.assertEquals(nullableStruct, refreshedLambda.getRetType());
         Assertions.assertEquals(nullableStruct, refreshedLambda.getLambdaFunction().getDataType());
     }
@@ -398,11 +536,28 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Assertions.assertEquals(relaxedNested, relaxedMap.getKeyType());
         Assertions.assertEquals(relaxedNested, relaxedMap.getValueType());
 
-        // No-op Cast whose target only differed by non-null struct field is eliminated.
+        // No-op Cast whose target only differed by non-null struct field is eliminated;
+        // TryCast on a non-null child must preserve top-level nullability via Nullable(...) so
+        // enclosing named_struct fields do not turn non-null against nullable BE column writers.
         StructType nullableInt = structOf("lo", IntegerType.INSTANCE, true);
         StructType requiredInt = structOf("lo", IntegerType.INSTANCE, false);
-        SlotReference slot = new SlotReference("s", nullableInt, false);
-        Assertions.assertSame(slot, IvmCompositeTypeRefresher.relaxCompositeCasts(new Cast(slot, requiredInt)));
-        Assertions.assertSame(slot, IvmCompositeTypeRefresher.relaxCompositeCasts(new TryCast(slot, requiredInt)));
+        SlotReference nonNullSlot = new SlotReference("s", nullableInt, false);
+        SlotReference nullableSlot = new SlotReference("sn", nullableInt, true);
+        Assertions.assertSame(nonNullSlot,
+                IvmCompositeTypeRefresher.relaxCompositeCasts(new Cast(nonNullSlot, requiredInt)));
+        Expression relaxedTryCast = IvmCompositeTypeRefresher.relaxCompositeCasts(
+                new TryCast(nonNullSlot, requiredInt));
+        Nullable wrappedNullable = Assertions.assertInstanceOf(Nullable.class, relaxedTryCast);
+        Assertions.assertSame(nonNullSlot, wrappedNullable.child());
+        Assertions.assertTrue(wrappedNullable.nullable());
+        Assertions.assertSame(nullableSlot,
+                IvmCompositeTypeRefresher.relaxCompositeCasts(new TryCast(nullableSlot, requiredInt)));
+
+        // Verify enclosing CreateNamedStruct keeps field 'x' nullable when TryCast is eliminated.
+        Expression nestedStructExpr = new CreateNamedStruct(
+                new StringLiteral("x"), new TryCast(nonNullSlot, nullableInt));
+        Expression refreshedNestedStruct = IvmCompositeTypeRefresher.relaxCompositeCasts(nestedStructExpr);
+        StructType outerType = Assertions.assertInstanceOf(StructType.class, refreshedNestedStruct.getDataType());
+        Assertions.assertTrue(outerType.getField("x").isNullable());
     }
 }

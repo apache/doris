@@ -21,6 +21,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -183,11 +184,17 @@ class IvmDupDeltaRewriter extends PlanVisitor<Optional<Plan>, Void> {
     private Plan projectArmToUnionOutputs(LogicalUnion union, int armIndex, Plan armDelta) {
         List<SlotReference> childMapping = union.getRegularChildrenOutputs().get(armIndex);
         List<NamedExpression> unionOutputs = union.getOutputs();
+        Map<ExprId, Slot> armChildByExprId = new HashMap<>(armDelta.getOutput().size());
+        for (Slot slot : armDelta.getOutput()) {
+            armChildByExprId.put(slot.getExprId(), slot);
+        }
         ImmutableList.Builder<NamedExpression> projections =
                 ImmutableList.builderWithExpectedSize(unionOutputs.size());
         for (int i = 0; i < unionOutputs.size(); i++) {
             NamedExpression unionOut = unionOutputs.get(i);
-            projections.add(new Alias(unionOut.getExprId(), childMapping.get(i), unionOut.getName()));
+            SlotReference childSlot = childMapping.get(i);
+            Slot refreshedSlot = armChildByExprId.getOrDefault(childSlot.getExprId(), childSlot);
+            projections.add(new Alias(unionOut.getExprId(), refreshedSlot, unionOut.getName()));
         }
         return new LogicalProject<>(projections.build(), armDelta);
     }

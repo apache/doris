@@ -189,6 +189,7 @@ suite("test_ivm_agg_not_null_group_delete") {
     }
 
     refreshAll("COMPLETE")
+    order_qt_initial_if_struct """SELECT k, st FROM ivm_nn_if_struct"""
 
     // Step 1: Delete the current max row in group k=1 (group k=1 still has remaining rows).
     sql """DELETE FROM ivm_nn_agg_src WHERE id = 2"""
@@ -246,8 +247,14 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_after_reinsert_array_map_struct """SELECT k, arr FROM ivm_nn_array_map_struct"""
     order_qt_after_reinsert_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
 
+    // Step 4b: Insert a second row into group k=2 so ivm_nn_if_struct exercises COUNT(*) > 1 (true)
+    // alongside group k=3's COUNT(*) = 1 (false) during incremental refresh.
+    sql """INSERT INTO ivm_nn_agg_src (id, k, n, d, s) VALUES (5, 2, 55, '2026-02-03 12:34:56.789', 'second')"""
+    refreshAll("INCREMENTAL")
+    order_qt_after_multi_row_if_struct """SELECT k, st FROM ivm_nn_if_struct"""
+
     // Step 5: Delete all rows; grouped MVs become empty while scalar agg MV must still return NULL (not 0).
-    sql """DELETE FROM ivm_nn_agg_src WHERE id IN (1, 4)"""
+    sql """DELETE FROM ivm_nn_agg_src WHERE id IN (1, 4, 5)"""
     refreshAll("INCREMENTAL")
 
     order_qt_empty_max_int """SELECT k, mx FROM ivm_nn_max_int"""

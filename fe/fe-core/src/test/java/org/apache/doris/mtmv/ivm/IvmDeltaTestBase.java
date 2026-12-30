@@ -154,6 +154,29 @@ abstract class IvmDeltaTestBase {
                 ImmutableList.of("test_db"));
     }
 
+    /** Builds a scan whose second column is a non-key NOT NULL VARCHAR(20) column widened by stream scans. */
+    protected LogicalOlapScan buildScanWithNonKeyNotNullColumn(long tableId, String tableName, KeysType keysType) {
+        List<Column> schema = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, "0", ""),
+                new Column("name", ScalarType.createVarcharType(20), false, AggregateType.NONE, false, "", ""));
+        OlapTable table = (OlapTable) new OlapTableFactory().init(TableType.OLAP, false)
+                .withTableId(tableId)
+                .withTableName(tableName)
+                .withSchema(schema)
+                .withKeysType(keysType)
+                .withPartitionInfo(new SinglePartitionInfo())
+                .withDistributionInfo(new RandomDistributionInfo(1))
+                .build();
+        table.setBaseIndexId(tableId);
+        table.setIndexMeta(tableId, tableName, schema, 0, 0, (short) 0, TStorageType.COLUMN, keysType);
+        table.rebuildFullSchema();
+        addTestPartition(table);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        return new LogicalOlapScan(PlanConstructor.getNextRelationId(), table, ImmutableList.of("test_db"));
+    }
+
     /** Builds the regular post-refresh snapshot scan of a delta scan's base table. */
     protected LogicalPlan buildPostSnapshotScan(LogicalOlapTableStreamScan streamScan) {
         OlapTable baseTable = streamScan.getTable().getBaseTable();

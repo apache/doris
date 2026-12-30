@@ -22,6 +22,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.rules.rewrite.AdjustNullable;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -91,7 +92,9 @@ public class IvmDeltaRewriter {
             Preconditions.checkState(!rewriteResult.isAggMv(),
                     "an append-only detail MV holds no aggregate");
             Optional<Plan> deltaPlan = IvmDupDeltaRewriter.generateIncrRefreshPlan(sinkChild, refreshContext,
-                    rewriteContext.getIncrementalScopePartitionIds());
+                    rewriteContext.getIncrementalScopePartitionIds())
+                    .map(delta -> IvmCompositeTypeRefresher.refresh(
+                            new AdjustNullable(true).rewriteRoot(delta, null)));
             if (rewriteContext.isDryRun()) {
                 return deltaPlan.isPresent()
                         ? helper.finalizeDetailDryRunQuery(

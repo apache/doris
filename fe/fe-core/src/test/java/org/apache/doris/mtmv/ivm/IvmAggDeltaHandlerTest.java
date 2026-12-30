@@ -1479,6 +1479,10 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 .orElseThrow(() -> new AssertionError("missing deltaAgg"));
         Assertions.assertTrue(deltaAgg.getGroupByExpressions().get(0).nullable(),
                 "deltaAgg groupBy slot must be refreshed from stream scan child");
+        LogicalJoin<?, ?> applyJoin = getJoin(result);
+        Assertions.assertTrue(applyJoin.getHashJoinConjuncts().stream()
+                        .anyMatch(c -> c instanceof NullSafeEqual),
+                "apply RIGHT OUTER JOIN must use NullSafeEqual once buildDeltaSubPlan widens group key k");
         new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
     }
 

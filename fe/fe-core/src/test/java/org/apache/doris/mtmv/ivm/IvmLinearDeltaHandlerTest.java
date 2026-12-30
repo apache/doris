@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
@@ -862,5 +863,33 @@ class IvmLinearDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertNotNull(result.sequenceSlot,
                 "sequence should propagate from delta arm through Union");
         Assertions.assertEquals(Column.SEQUENCE_COL, result.sequenceSlot.getName());
+    }
+
+    @Test
+    void testRewriteUnionAndRepeatRefreshStreamWidenedChildSlots() {
+        LogicalOlapScan scanDelta = buildScanWithNonKeyNotNullColumn(910, "t_union_nn_delta", KeysType.DUP_KEYS);
+        LogicalOlapScan scanSnapshot = buildSnapshotScanForTable(911, "t_union_nn_snap");
+        Slot nonKeyName = scanDelta.getOutput().get(1);
+        Assertions.assertFalse(nonKeyName.nullable());
+
+        LogicalUnion union = buildUnionAll(scanDelta, scanSnapshot);
+        TestableIvmLinearDeltaHandler handler = new TestableIvmLinearDeltaHandler();
+        IvmDeltaRewriteResult unionResult = handler.exposeRewritePlan(union, dummyCtx());
+        LogicalProject<?> mappedProject = Assertions.assertInstanceOf(LogicalProject.class, unionResult.plan);
+        Alias mappedName = Assertions.assertInstanceOf(Alias.class, mappedProject.getProjects().get(1));
+        Assertions.assertTrue(mappedName.child().nullable(),
+                "rewriteUnion must resolve stream-widened non-key slot from deltaChild.plan.getOutput()");
+
+        Slot id = scanDelta.getOutput().get(0);
+        LogicalRepeat<LogicalOlapScan> repeat = new LogicalRepeat<>(
+                ImmutableList.of(ImmutableList.of(id), ImmutableList.of()),
+                ImmutableList.of(id, nonKeyName),
+                RepeatType.GROUPING_SETS,
+                scanDelta);
+        IvmDeltaRewriteResult repeatResult = handler.exposeRewritePlan(repeat, dummyCtx());
+        LogicalRepeat<?> rewrittenRepeat = Assertions.assertInstanceOf(
+                LogicalRepeat.class, ((LogicalProject<?>) repeatResult.plan).child());
+        Assertions.assertTrue(rewrittenRepeat.getOutputExpressions().get(1).nullable(),
+                "rewriteRepeat must refresh non-key output slot nullability from child.plan.getOutput()");
     }
 }

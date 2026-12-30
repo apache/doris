@@ -30,10 +30,17 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -453,8 +460,16 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
     }
 
     private Expression rewriteExpression(Expression expr, Map<ExprId, Slot> slotByExprId) {
+        if (expr instanceof ArraySortedMerge && expr.child(0) instanceof Lambda) {
+            Expression rewrittenLambda = rewriteLambda((Lambda) expr.child(0), slotByExprId, true);
+            Expression rewrittenAsc = rewriteExpression(expr.child(1), slotByExprId);
+            if (rewrittenLambda != expr.child(0) || rewrittenAsc != expr.child(1)) {
+                return expr.withChildren(ImmutableList.of(rewrittenLambda, rewrittenAsc));
+            }
+            return expr;
+        }
         if (expr instanceof Lambda) {
-            return rewriteLambda((Lambda) expr, slotByExprId);
+            return rewriteLambda((Lambda) expr, slotByExprId, false);
         }
         if (expr instanceof Cast) {
             Cast cast = (Cast) expr;
@@ -479,11 +494,13 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         return alignComplexSiblingArms(rebuilt);
     }
 
-    private Expression rewriteLambda(Lambda lambda, Map<ExprId, Slot> slotByExprId) {
+    private Expression rewriteLambda(
+            Lambda lambda, Map<ExprId, Slot> slotByExprId, boolean alignArrayReferences) {
         Expression[] newChildren = new Expression[lambda.arity()];
         Map<ExprId, Slot> previousBindings = new HashMap<>();
         boolean changed = false;
         try {
+            List<Integer> refIndices = new ArrayList<>();
             for (int i = 0; i < lambda.arity(); i++) {
                 Expression child = lambda.child(i);
                 if (child instanceof ArrayItemReference) {
@@ -494,18 +511,57 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                     if (newRef != ref) {
                         changed = true;
                     }
-                    if (newRef.child(0).getDataType() instanceof ArrayType) {
-                        previousBindings.put(newRef.getExprId(), slotByExprId.put(newRef.getExprId(), newRef.toSlot()));
-                    }
                     newChildren[i] = newRef;
+                    refIndices.add(i);
                 } else {
                     newChildren[i] = child;
+                }
+            }
+            DataType alignedItemType = null;
+            if (alignArrayReferences && refIndices.size() >= 2) {
+                List<DataType> itemTypes = new ArrayList<>(refIndices.size());
+                boolean allArrays = true;
+                boolean hasComplex = false;
+                for (int idx : refIndices) {
+                    Expression arrExpr = ((ArrayItemReference) newChildren[idx]).child(0);
+                    if (!(arrExpr.getDataType() instanceof ArrayType)) {
+                        allArrays = false;
+                        break;
+                    }
+                    DataType itemType = ((ArrayType) arrExpr.getDataType()).getItemType();
+                    hasComplex |= itemType.isComplexType();
+                    itemTypes.add(itemType);
+                }
+                if (allArrays && hasComplex) {
+                    Optional<DataType> commonOpt = findCommonComplexType(itemTypes);
+                    if (commonOpt.isPresent()) {
+                        alignedItemType = commonOpt.get();
+                        ArrayType commonArrType = ArrayType.of(alignedItemType);
+                        for (int idx : refIndices) {
+                            ArrayItemReference ref = (ArrayItemReference) newChildren[idx];
+                            Expression arrExpr = ref.child(0);
+                            Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, commonArrType);
+                            if (alignedArr != arrExpr) {
+                                newChildren[idx] = ref.withChildren(ImmutableList.of(alignedArr));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int idx : refIndices) {
+                ArrayItemReference ref = (ArrayItemReference) newChildren[idx];
+                if (ref.child(0).getDataType() instanceof ArrayType) {
+                    previousBindings.put(ref.getExprId(), slotByExprId.put(ref.getExprId(), ref.toSlot()));
                 }
             }
             for (int i = 0; i < newChildren.length; i++) {
                 if (!(newChildren[i] instanceof ArrayItemReference)) {
                     Expression oldBody = newChildren[i];
                     Expression newBody = rewriteExpression(oldBody, slotByExprId);
+                    if (alignedItemType != null && !newBody.getDataType().equals(alignedItemType)) {
+                        newBody = TypeCoercionUtils.castIfNotMatchType(newBody, alignedItemType);
+                    }
                     if (newBody != oldBody) {
                         changed = true;
                     }
@@ -530,7 +586,10 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         }
         DataType relaxedTarget = relaxCompositeNullability(newChild.getDataType(), cast.getDataType());
         if (relaxedTarget.equals(newChild.getDataType())) {
-            return newChild;
+            // Preserve top-level nullability when eliminating an AlwaysNullable TryCast on a
+            // non-null child; otherwise an enclosing named_struct/array/map field turns non-null
+            // while BE storage expects a nullable nested column writer.
+            return cast.nullable() && !newChild.nullable() ? new Nullable(newChild) : newChild;
         }
         if (!relaxedTarget.equals(cast.getDataType())) {
             return cast.withChildren(ImmutableList.of(newChild)).withTargetType(relaxedTarget);
@@ -545,7 +604,8 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         if (expr instanceof CaseWhen) {
             return alignCaseWhen((CaseWhen) expr);
         }
-        if (expr instanceof Array || expr instanceof Coalesce || expr instanceof Nvl
+        if (expr instanceof Array || expr instanceof ArrayConcat || expr instanceof Coalesce
+                || expr instanceof Nvl || expr instanceof NullIf
                 || expr instanceof ComparisonPredicate || expr instanceof InPredicate) {
             int arity = expr.arity();
             if (arity < 2) {
@@ -556,6 +616,12 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                 indices[i] = i;
             }
             return alignIndexedChildren(expr, indices);
+        }
+        if ((expr instanceof ArrayPushBack || expr instanceof ArrayPushFront) && expr.arity() == 2) {
+            return alignArrayAndElement(expr);
+        }
+        if (expr instanceof ElementAt && expr.arity() == 2 && expr.child(0).getDataType() instanceof MapType) {
+            return alignMapElementAt(expr);
         }
         if (expr instanceof CreateMap) {
             int arity = expr.arity();
@@ -572,6 +638,49 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
             return alignIndexedChildren(alignIndexedChildren(expr, keyIndices), valIndices);
         }
         return expr;
+    }
+
+    private static Expression alignArrayAndElement(Expression expr) {
+        Expression arrExpr = expr.child(0);
+        Expression elemExpr = expr.child(1);
+        if (!(arrExpr.getDataType() instanceof ArrayType)) {
+            return expr;
+        }
+        DataType itemType = ((ArrayType) arrExpr.getDataType()).getItemType();
+        DataType elemType = elemExpr.getDataType();
+        if (!(itemType.isComplexType() || elemType.isComplexType()) || itemType.equals(elemType)) {
+            return expr;
+        }
+        Optional<DataType> commonOpt = findCommonComplexType(ImmutableList.of(itemType, elemType));
+        if (!commonOpt.isPresent()) {
+            return expr;
+        }
+        DataType commonElem = commonOpt.get();
+        Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, ArrayType.of(commonElem));
+        Expression alignedElem = TypeCoercionUtils.castIfNotMatchType(elemExpr, commonElem);
+        return (alignedArr != arrExpr || alignedElem != elemExpr)
+                ? expr.withChildren(ImmutableList.of(alignedArr, alignedElem)) : expr;
+    }
+
+    private static Expression alignMapElementAt(Expression expr) {
+        Expression mapExpr = expr.child(0);
+        Expression keyExpr = expr.child(1);
+        MapType mapType = (MapType) mapExpr.getDataType();
+        DataType mapKeyType = mapType.getKeyType();
+        DataType keyType = keyExpr.getDataType();
+        if (!(mapKeyType.isComplexType() || keyType.isComplexType()) || mapKeyType.equals(keyType)) {
+            return expr;
+        }
+        Optional<DataType> commonOpt = findCommonComplexType(ImmutableList.of(mapKeyType, keyType));
+        if (!commonOpt.isPresent()) {
+            return expr;
+        }
+        DataType commonKey = commonOpt.get();
+        Expression alignedMap = TypeCoercionUtils.castIfNotMatchType(
+                mapExpr, MapType.of(commonKey, mapType.getValueType()));
+        Expression alignedKey = TypeCoercionUtils.castIfNotMatchType(keyExpr, commonKey);
+        return (alignedMap != mapExpr || alignedKey != keyExpr)
+                ? expr.withChildren(ImmutableList.of(alignedMap, alignedKey)) : expr;
     }
 
     private static Expression alignCaseWhen(CaseWhen caseWhen) {
