@@ -54,8 +54,18 @@ namespace io {
 namespace {
 #if defined(__linux__) && defined(RWF_NOWAIT)
 auto get_preadv2() -> decltype(&::preadv2) {
-    // preadv2 was added in glibc 2.26; Doris also supports glibc 2.17.
-    static const auto fn = reinterpret_cast<decltype(&::preadv2)>(::dlsym(RTLD_DEFAULT, "preadv2"));
+    // preadv2 was added in glibc 2.26; an ASAN interceptor alone is not sufficient.
+    static const auto fn = []() -> decltype(&::preadv2) {
+        void* libc = ::dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+        if (!libc) {
+            return nullptr;
+        }
+        const bool available = ::dlsym(libc, "preadv2") != nullptr;
+        ::dlclose(libc);
+        // Keep the sanitizer interceptor on libc versions that actually support preadv2.
+        return available ? reinterpret_cast<decltype(&::preadv2)>(::dlsym(RTLD_DEFAULT, "preadv2"))
+                         : nullptr;
+    }();
     return fn;
 }
 #endif
