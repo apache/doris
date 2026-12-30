@@ -1322,6 +1322,11 @@ TEST_F(PageFormatTest, BlockForCachedAndUncachedNullableReads) {
 // checksum. layout.txt lists the pages. Changing these bytes changes the on-disk format; regenerate
 // the goldens with DORIS_PAGE_FORMAT_GOLDEN_OUTPUT_DIR only for an intended format change.
 TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
+    // The existing V3 dictionary goldens store string lengths and bytes in the same page.
+    const bool saved = config::enable_split_string_pages;
+    Defer restore([&] { config::enable_split_string_pages = saved; });
+    config::enable_split_string_pages = false;
+
     Goldens goldens;
     for (const auto& spec : kTypeSpecs) {
         auto input = create_input(spec);

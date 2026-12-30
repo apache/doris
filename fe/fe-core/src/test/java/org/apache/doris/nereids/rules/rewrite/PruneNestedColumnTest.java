@@ -2145,16 +2145,16 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "where str_col <> '' group by id";
         boolean saved = connectContext.getSessionVariable().enableStringLengthSubcolumn;
         try {
-            connectContext.getSessionVariable().enableStringLengthSubcolumn = false;
-            Assertions.assertTrue(rewrittenScan(query).getVirtualColumns().isEmpty());
-            Assertions.assertFalse(hasVirtualOnlyInput(query));
-            connectContext.getSessionVariable().enableStringLengthSubcolumn = true;
             Assertions.assertEquals(1, rewrittenScan(query).getVirtualColumns().size());
             Assertions.assertTrue(hasVirtualOnlyInput(query));
             Assertions.assertEquals(1, rewrittenScan("select length(str_col) from str_tbl")
                     .getVirtualColumns().size());
             Assertions.assertTrue(rewrittenScan("select str_col, length(str_col) from str_tbl")
                     .getVirtualColumns().isEmpty());
+
+            connectContext.getSessionVariable().enableStringLengthSubcolumn = false;
+            Assertions.assertTrue(rewrittenScan(query).getVirtualColumns().isEmpty());
+            Assertions.assertFalse(hasVirtualOnlyInput(query));
         } finally {
             connectContext.getSessionVariable().enableStringLengthSubcolumn = saved;
         }

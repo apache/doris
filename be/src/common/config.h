@@ -601,7 +601,8 @@ DECLARE_mBool(enable_rle_batch_put_optimization);
 // Disabling this switch does not rewrite existing segments or make downgrade safe.
 DECLARE_mBool(enable_experimental_dense_nullmap);
 
-// Enable only after all segment readers support split string pages.
+// Split string pages by default on the segment V4 branch. Keep this off during
+// upgrades until all readers support split pages. Disabling it only affects new writes.
 DECLARE_mBool(enable_split_string_pages);
 DECLARE_Bool(enable_bmi2_optimizations);
 

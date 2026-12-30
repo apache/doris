@@ -28,7 +28,6 @@ suite("direct_string_length") {
           (1, null, '', 'a'), (2, '', 'abc', 'b'), (3, 'abc', '上海', 'c'),
           (4, '中文', 'abc', 'd'), (5, 'a  ', '', 'e'), (6, 'abc', 'é', 'f')
     """
-    sql "set experimental_enable_string_length_subcolumn = true"
     explain {
         verbose true
         sql "select avg(length(s)) from direct_string_length where s <> ''"
