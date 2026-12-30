@@ -1,0 +1,29 @@
+[
+  {
+    "table": {"format": "parquet", "partition": "identity", "hiveDdl": true}, "seed": 221,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "hiveInsert", "rows": [[10, 3, 4, 1]]},
+      {"op": "copyPartition", "pt": 1},
+      {"op": "insertPartition", "rows": [[8, 5, 9, 1], [9, 1, 8, 1]]},
+      {"op": "dropPartition", "pt": 1},
+      {"op": "add"},
+      {"op": "insert", "rows": [[6, null, 8, 1, 7]]},
+      {"op": "truncate"},
+      {"op": "insert", "rows": [[2, 6, null, 0, 3]]}
+    ]
+  },
+  {
+    "table": {"format": "orc", "partition": "none", "hiveDdl": true}, "seed": 222,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "hiveInsert", "rows": [[10, 3, 4, 1]]},
+      {"op": "copyPartition", "pt": 1},
+      {"op": "overwrite", "rows": [[5, 3, null, 1]]},
+      {"op": "add"},
+      {"op": "insert", "rows": [[6, null, 8, 1, 7]]},
+      {"op": "truncate"},
+      {"op": "insert", "rows": [[2, 6, null, 0, 3]]}
+    ]
+  }
+]

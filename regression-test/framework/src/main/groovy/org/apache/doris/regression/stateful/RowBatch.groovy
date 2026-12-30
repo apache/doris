@@ -93,7 +93,7 @@ class RowBatch {
         def used = live.groupBy { it[3] }.collectEntries { pt, group -> [(pt): group.collect { it[0] } as Set] }
         def existing = used.keySet().toList()
         def fresh = (0..<partitions).findAll { !used.containsKey(it) }
-        if (op == 'overwritePartition') {
+        if (op in ['overwritePartition', 'insertPartition']) {
             def pool = chance('existingPartitionRatio', 0.5) ? existing : fresh
             int target = pick(pool ?: (existing ?: fresh))
             live = live.findAll { it[3] == target }
@@ -112,7 +112,8 @@ class RowBatch {
                 def old = live[index]
                 id = old[0]
                 pt = old[3]
-                if (op == 'insert' && aggregate) {
+                // Static appends retain the existing sum just like dynamic appends.
+                if (aggregate && op in ['insert', 'insertPartition']) {
                     previous = old[1] ?: 0
                 }
                 // Sample PK updates without replacement. Two versions in one statement have no defined order.

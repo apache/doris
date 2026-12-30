@@ -347,4 +347,34 @@ class PaimonHistoryTest {
             assertThrows(IllegalArgumentException) { runner.expand(plan + [random: [steps: 1, weights: weights]]) }
         }
     }
+
+    @Test
+    void staticAppendsRespectExistingAggregationSums() {
+        def spec = plan + [table: [model:'aggregation', format:'parquet'],
+                actions: [insert([1,Integer.MAX_VALUE,2,0])],
+                random: [steps: 16, weights: [insertPartition:1], options: [
+                        partitionCount:1, existingKeyRatio:1, nullRatio:0, boundaryValueRatio:1]]]
+        def history = runner.expand(spec)
+        assert history.actions[1].rows[0][1] == Integer.MIN_VALUE
+        assert history.actions.drop(1).every { it.rows[0][0] == 1 && it.rows[0][3] == 0 }
+    }
+
+    @Test
+    void partitionWritesMergeAndMutationColumnsFollowTheSchema() {
+        def table = [model:'deduplicate',format:'parquet',bucket:4]
+        def state = new PaimonModel(table)
+        state.apply([op:'insertPartition',writer:'rust',rows:[[1,10,3,0],[2,null,8,0]]])
+        state.apply([op:'rename'])
+        state.apply([op:'merge',rows:[[1,null,7,0],[3,12,4,1]]])
+        state.apply([op:'update',predicate:'value',value:null,column:'n',set:42])
+        assert state.sorted() == [[1,null,42,0],[2,null,42,0],[3,12,4,1]]
+        assert state.query('semiJoin','t')[0].contains('b.amount IS NULL')
+        state.apply([op:'delete',predicate:'range',low:2,high:3])
+        assert state.rows == [[1,null,42,0]]
+        assertThrows(IllegalArgumentException) { new PaimonModel(table + [bucket:0]) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'merge',rows:[[1,1,1,1],[1,2,2,1]]]) }
+        assertThrows(IllegalArgumentException) {
+            state.apply([op:'insertPartition',writer:'spark',rows:[[1,1,1,0],[2,1,1,1]]])
+        }
+    }
 }

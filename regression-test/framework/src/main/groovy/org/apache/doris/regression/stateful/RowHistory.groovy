@@ -19,7 +19,8 @@ package org.apache.doris.regression.stateful
 
 /** Shared scalar multiset oracle for histories beginning with id, value, n and pt. */
 abstract class RowHistory implements HistoryModel {
-    static final List QUERIES = ['filter', 'aggregate', 'project', 'range', 'distinct', 'topN', 'point']
+    static final List QUERIES = ['filter', 'aggregate', 'project', 'range', 'distinct', 'topN', 'point',
+                                 'window', 'nullSafe', 'having', 'semiJoin', 'unionAll']
     List<List> rows = []
 
     abstract String valueColumn()
@@ -74,6 +75,31 @@ abstract class RowHistory implements HistoryModel {
                 def key = rows ? rows.last() : [0,null,null,0]
                 return ["SELECT $v,n FROM $table WHERE pt=${key[3]} AND id=${key[0]} ORDER BY $v NULLS FIRST,n NULLS FIRST",
                         sorted().findAll { it[3] == key[3] && it[0] == key[0] }.collect { [it[1],it[2]] }]
+            case 'window':
+                def counts = rows.countBy { it[3] }
+                return ["SELECT id,$v,n,pt,count(*) OVER (PARTITION BY pt) FROM $table " +
+                        "ORDER BY id,$v NULLS FIRST,n NULLS FIRST,pt",
+                        sorted().collect { it.take(4) + [counts[it[3]]] }]
+            case 'nullSafe':
+                return ["SELECT id,pt FROM $table WHERE $v <=> n ORDER BY id,pt",
+                        rows.findAll { it[1] == it[2] }.collect { [it[0],it[3]] }.sort {
+                            a, b -> a[0] <=> b[0] ?: a[1] <=> b[1]
+                        }]
+            case 'having':
+                return ["SELECT pt,count(*),count(DISTINCT id) FROM $table GROUP BY pt HAVING count(*)>1 ORDER BY pt",
+                        rows.groupBy { it[3] }.findAll { pt, group -> group.size() > 1 }.sort { a,b -> a.key <=> b.key }
+                                .collect { pt, group -> [pt,group.size(),group.collect { it[0] }.toSet().size()] }]
+            case 'semiJoin':
+                def ids = rows.findAll { it[1] == null }.collect { it[0] } as Set
+                return ["SELECT a.id,a.pt FROM $table a LEFT SEMI JOIN $table b ON a.id=b.id " +
+                        "AND b.$v IS NULL ORDER BY a.id,a.pt",
+                        rows.findAll { it[0] in ids }.collect { [it[0],it[3]] }.sort {
+                            a,b -> a[0] <=> b[0] ?: a[1] <=> b[1]
+                        }]
+            case 'unionAll':
+                return ["SELECT id,$v,n,pt FROM $table WHERE n IS NULL UNION ALL " +
+                        "SELECT id,$v,n,pt FROM $table WHERE n IS NOT NULL ORDER BY 1,2 NULLS FIRST,3 NULLS FIRST,4",
+                        sorted().collect { it.take(4) }]
             case 'full':
                 String order = (1..width()).collect { "$it NULLS FIRST" }.join(',')
                 return ["SELECT ${projection(spark)} FROM $table ORDER BY $order", sorted()]

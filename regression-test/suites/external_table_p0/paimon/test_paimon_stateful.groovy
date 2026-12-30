@@ -22,6 +22,7 @@ import org.apache.doris.regression.paimon.PaimonModel
 import org.apache.doris.regression.stateful.HistoryJournal
 import org.apache.doris.regression.stateful.HistoryRunner
 import org.apache.doris.regression.stateful.HistoryTarget
+import org.apache.doris.regression.stateful.RowPredicate
 
 suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
     def config = context.config.otherConfigs
@@ -49,7 +50,7 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             def codecs = [parquet: "'file.compression'='snappy'", orc: "'orc.compress'='NONE'",
                           avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
             String options = plan.model == "append" ? "'bucket'='-1', 'compaction.min.file-num'='2'" :
-                    "'primary-key'='pt,id', 'bucket'='2', 'merge-engine'='${plan.model}'"
+                    "'primary-key'='pt,id', 'bucket'='${plan.bucket ?: 2}', 'merge-engine'='${plan.model}'"
             if (plan.model == "aggregation") {
                 options += ", 'fields.v.aggregate-function'='sum', 'fields.n.aggregate-function'='max'"
             }
@@ -77,10 +78,11 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             switch (step.op) {
                 case "insert":
                 case "overwrite":
+                case "insertPartition":
                 case "overwritePartition":
-                    String verb = step.op == "insert" ? "INSERT INTO" : "INSERT OVERWRITE TABLE"
+                    String verb = step.op in ["insert","insertPartition"] ? "INSERT INTO" : "INSERT OVERWRITE TABLE"
                     // Keep a single profiled INSERT SELECT without building one UNION branch per row.
-                    boolean partition = step.op == "overwritePartition"
+                    boolean partition = step.op in ["insertPartition","overwritePartition"]
                     String spec = partition ? " PARTITION(pt=${step.rows[0][3]})" : ""
                     List names = state.schema.writeColumns(partition)
                     String values = step.rows.collect { state.schema.values(it, names) }.join(",")
@@ -99,23 +101,28 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     String reason = !rust ? "rust_writer_disabled" :
                             state.engine == "first-row" ? "first_row_requires_compaction" :
                             state.dv ? "table_option:deletion-vectors.enabled" :
-                            step.op != "insert" ? "supported_overwrite" : "supported_append"
+                            step.op in ["overwrite","overwritePartition"] ? "supported_overwrite" : "supported_append"
                     String backend = reason.startsWith("supported_") ? "Rust FFI" : "Java JNI"
                     profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonWriterSelectionReason: " + reason,
                             "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
                     return backend
+                case "read": break
+                case "refresh": spark "REFRESH TABLE ${table}"; break
+                case "merge":
+                    def fields = state.schema.writeColumns(false)
+                    def mergeRows = step.rows.collect { state.schema.values(it, fields) }.join(",")
+                    def v = state.valueColumn()
+                    spark """MERGE INTO ${table} t USING (SELECT * FROM VALUES ${mergeRows} AS batch_rows(${fields.join(',')})) s
+                            ON t.id=s.id AND t.pt=s.pt WHEN MATCHED THEN UPDATE SET ${v}=s.${v}, n=s.n
+                            WHEN NOT MATCHED THEN INSERT (${fields.join(',')}) VALUES (s.id,s.${v},s.n,s.pt)"""
+                    break
                 case "delete":
                 case "update":
                     String value = state.valueColumn()
-                    String predicate
-                    switch (step.predicate) {
-                        case "partition": predicate = "pt=${step.pt}"; break
-                        case "id": predicate = "id=${step.id}"; break
-                        case "value": predicate = step.value == null ? "${value} IS NULL" : "${value}=${step.value}"; break
-                        default: predicate = "id=${step.id} AND pt=${step.pt}"
-                    }
+                    String predicate = RowPredicate.sql(step, value)
+                    String column = step.column == "n" ? "n" : value
                     String stmt = step.op == "delete" ? "DELETE FROM ${table}" :
-                            "UPDATE ${table} SET ${value}=${step.set == null ? 'NULL' : step.set}"
+                            "UPDATE ${table} SET ${column}=${step.set == null ? 'NULL' : step.set}"
                     spark "${stmt} WHERE ${predicate}"
                     progress.cover("${step.op}/${step.predicate ?: 'key'}")
                     break
@@ -216,7 +223,7 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 doris "REFRESH TABLE ${name}"
                 def latest = doris("SELECT max(snapshot_id) FROM ${name}\$snapshots")[0][0]
                 journal.event([previousVersion: snapshot, currentVersion: latest])
-                if (step.writer || step.op in ["delete", "update", "truncate"]) {
+                if (step.writer || step.op in ["delete", "update", "truncate", "merge"]) {
                     assertTrue(latest != null && (snapshot == null || latest > snapshot), step.toString())
                 }
                 if (step.op == "compact") {

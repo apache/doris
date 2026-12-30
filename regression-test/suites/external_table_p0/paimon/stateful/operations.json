@@ -1,0 +1,23 @@
+[
+  {
+    "table": {"model": "deduplicate", "format": "parquet", "bucket": 4}, "seed": 411,
+    "actions": [
+      {"op": "insert", "writer": "rust", "rows": [[1,4,null,0],[2,null,3,0],[3,7,9,1]], "query": "semiJoin"},
+      {"op": "insertPartition", "writer": "jni", "rows": [[8,7,9,0],[9,null,3,0]], "query": "window"},
+      {"op": "merge", "rows": [[1,8,42,0],[11,9,5,1]], "query": "nullSafe"},
+      {"op": "update", "predicate": "value", "value": null, "column": "n", "set": 5, "query": "having"},
+      {"op": "delete", "predicate": "range", "low": 2, "high": 4, "query": "unionAll"},
+      {"op": "refresh"},
+      {"op": "read", "query": "aggregate"}
+    ]
+  },
+  {
+    "table": {"model": "append", "format": "orc"}, "seed": 412,
+    "actions": [
+      {"op": "insertPartition", "writer": "rust", "rows": [[1,null,3,0],[1,2,3,0]]},
+      {"op": "insertPartition", "writer": "spark", "rows": [[2,1,0,1]]},
+      {"op": "update", "predicate": "all", "column": "n", "set": 20},
+      {"op": "delete", "predicate": "all"}
+    ]
+  }
+]

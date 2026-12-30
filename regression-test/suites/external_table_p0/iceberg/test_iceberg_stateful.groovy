@@ -22,5 +22,5 @@ suite("test_iceberg_stateful", "p0,external,iceberg,nonConcurrent") {
     if (!"true".equalsIgnoreCase(config.get("enableHiveTest"))) {
         return
     }
-    LakeSuite.run("iceberg", context, { sql(it) }, { logger.info(it.toString()) })
+    LakeSuite.run("iceberg", context, { sql(it) }, { logger.info(it.toString()) }, { spark_iceberg(it) })
 }

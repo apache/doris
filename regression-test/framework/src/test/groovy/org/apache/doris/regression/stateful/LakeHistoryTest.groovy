@@ -86,8 +86,8 @@ class LakeHistoryTest {
             def weights = model(connector).operations().collectEntries { [(it): it == 'insert' ? 4 : 1] }
             formats.each { format ->
                 def spec = [seed: 91, table: [format: format], actions: [START], random: [
-                        [steps: 100, weights: weights, options: [batchSize: [min: 2, max: 5], boundaryValueRatio: 1]],
-                        [steps: 100, weights: weights, options: [nullRatio: 1, queries: ['point']]]]]
+                        [steps: 220, weights: weights, options: [batchSize: [min: 2, max: 5], boundaryValueRatio: 1]],
+                        [steps: 220, weights: weights, options: [nullRatio: 1, queries: ['point']]]]]
                 def plan = runner.expand(spec)
                 assert plan == runner.expand(spec)
                 assert plan == runner.expand(mapper.readValue(mapper.writeValueAsString(plan), Map))
@@ -160,5 +160,103 @@ class LakeHistoryTest {
         assert failure.suppressed*.message == ['cleanup']
         assert new File(report, 'source.json').text == input.text
         assert new File(report, 'failure.txt').text.contains('Suppressed: java.io.IOException: cleanup')
+    }
+
+    @Test
+    void versionAndLayoutConstrainTheWholeHistory() {
+        def state = new LakeHistory('iceberg', [format: 'orc', version: 1, partition: 'bucket'])
+        state.apply(START)
+        assert !state.accepts('update', [:])
+        assert !state.accepts('overwritePartition', [:])
+        assertThrows(IllegalArgumentException) { state.apply([op: 'upgrade', version: 1]) }
+        state.apply([op: 'upgrade', version: 2])
+        state.apply([op: 'update', predicate: 'partition', pt: 0, column: 'n', set: 8])
+        state.apply([op: 'createTag'])
+        state.apply([op: 'upgrade', version: 3])
+        assert !state.accepts('upgrade', [:])
+        assertThrows(IllegalArgumentException) { state.apply([op: 'upgrade', version: 2]) }
+        state.apply([op: 'merge', rows: [[1,7,0,0],[5,8,3,1]]])
+        assert state.sorted() == [[1,7,0,0],[1,7,0,0],[2,null,3,1],[5,8,3,1]]
+        state.apply([op: 'rollback'])
+        assert state.rows == [[1,2,8,0],[1,2,8,0],[2,null,3,1]]
+        assert state.layout.version == 3
+        assertThrows(IllegalArgumentException) { new LakeHistory('iceberg', [format:'orc', version:4]) }
+        assertThrows(IllegalArgumentException) { new LakeHistory('hive', [format:'orc', version:1]) }
+        assertThrows(IllegalArgumentException) { new LakeHistory('lance', [format:'lance', partition:'identity']) }
+    }
+    @Test
+    void allVersionsFormatsAndWriteLayoutsSurviveReplay() {
+        def mapper = new ObjectMapper()
+        def runner = new HistoryRunner({ new LakeHistory('iceberg', it) }, {}, {})
+        def plans = [[1,2,3], ['parquet','orc'], IcebergLayout.PARTITIONS, IcebergLayout.DISTRIBUTIONS,
+                     ['asc','desc'], ['first','last']].combinations()
+        assert plans.size() == 288
+        plans.eachWithIndex { tuple, seed ->
+            def (version, format, partition, distribution, direction, nulls) = tuple
+            def key = [column: 'v', direction: direction, nulls: nulls]
+            def table = [format: format, version: version, partition: partition, distribution: distribution,
+                         sort: [key], spark: true]
+            def plan = runner.expand([table: table, seed: seed, actions: [START], random: [
+                    [steps: 1, weights: [setSort: [weight: 1, sorts: [[],[key]]]]],
+                    [steps: 5, weights: [insert: 1, insertPartition: 2, merge: 2, setMode: 2,
+                                         setFormat: 2, setDistribution: 2, setPartition: 2]]]])
+            assert runner.expand(mapper.readValue(mapper.writeValueAsString(plan), Map)) == plan
+            if (version == 1) { assert !plan.actions*.op.intersect(['merge','setMode','setPartition']) }
+            def ddl = new IcebergLayout(table).ddl()
+            assert ddl.contains("'format-version'='$version'")
+            assert ddl.contains(IcebergLayout.render([key]))
+            assert ddl.contains('PARTITION BY') == (partition != 'none')
+        }
+    }
+
+    @Test
+    void sortChecksCatchMisorderedNullsAndTies() {
+        def v = [column:'v', direction:'desc', nulls:'first']
+        def n = [column:'n', direction:'asc', nulls:'last']
+        def layout = new IcebergLayout([format:'orc',spark:true,distribution:'hash'])
+        layout.apply([op:'setSort',sort:[v,n]])
+        assert layout.distribution == 'range'
+        layout.apply([op:'setSort',sort:[]])
+        assert layout.distribution == 'none'
+        IcebergLayout.checkOrder([v,n], [[null,3],[9,2],[9,null],[1,4]])
+        assertThrows(AssertionError) { IcebergLayout.checkOrder([v,n], [[9,2],[null,3]]) }
+        assertThrows(AssertionError) { IcebergLayout.checkOrder([v,n], [[9,null],[9,2]]) }
+        assertThrows(AssertionError) { IcebergLayout.checkOrder([v,n], [[1,2],[9,0]]) }
+        [null, [v,v], [v + [column:'other']], [v + [nulls:'middle']], [n + [direction:'up']]].each { keys ->
+            assertThrows(IllegalArgumentException) { new LakeHistory('iceberg', [format:'orc', sort:keys]) }
+        }
+        def runner = new HistoryRunner({ new LakeHistory('iceberg', it) }, { assert false }, {})
+        assertThrows(IllegalArgumentException) {
+            runner.expand([seed:1, table:[format:'orc',spark:true], actions:[START], random:[
+                    steps:2, weights:[insert:1,setSort:[weight:0, sorts:[[n,n]]]]]])
+        }
+    }
+
+    @Test
+    void predicatesPreserveMultiplicityAndReplaysDoNotEmbedPhysicalVersions() {
+        def state = model('lance')
+        state.apply(START)
+        state.apply([op:'checkpoint'])
+        state.apply([op:'update', predicate:'value', value:null, set:3])
+        assert state.query('nullSafe','t')[1] == [[2,1]]
+        assert state.query('having','t')[1] == [[0,2,1]]
+        assert state.query('window','t')[1] == [[1,2,null,0,2],[1,2,null,0,2],[2,3,3,1,1]]
+        state.apply([op:'delete', predicate:'range', low:1, high:1])
+        assert state.rows == [[2,3,3,1]]
+        state.apply([op:'restore'])
+        assert state.rows == START.rows
+        assert state.query('unionAll','t')[1] == START.rows
+        assert state.query('semiJoin','t')[1] == [[2,1]]
+        assertThrows(IllegalArgumentException) { state.apply([op:'restore']) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'delete', predicate:'range',low:3,high:1]) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'merge',rows:START.rows]) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'update',predicate:'all',column:'id',set:null]) }
+        def hive = new LakeHistory('hive', [format:'orc', hiveDdl:true])
+        hive.apply(START)
+        hive.apply([op:'copyPartition',pt:0])
+        hive.apply([op:'dropPartition',pt:1])
+        assert hive.rows.size() == 4
+        hive.apply([op:'truncate'])
+        assert !hive.rows
     }
 }

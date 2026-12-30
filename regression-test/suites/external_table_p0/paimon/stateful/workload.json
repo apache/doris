@@ -1,0 +1,37 @@
+{
+  "table": {"format": "parquet", "model": "deduplicate", "bucket": 4},
+  "seed": 602,
+  "actions": [{"op": "insert", "rows": [[1, 10, null, 0], [2, null, 3, 0], [3, 15, 0, 1], [4, 4, 4, 1]], "writer": "rust"}],
+  "random": [
+    {
+      "steps": 5,
+      "weights": {
+        "insert": 6,
+        "overwrite": 1,
+        "insertPartition": 3,
+        "overwritePartition": 1
+      },
+      "options": {"batchSize": {"min": 2, "max": 6}, "nullRatio": 0.3, "existingKeyRatio": 0.6, "partitionCount": 3, "writers": {"spark": 1, "jni": 1, "rust": 3}}
+    },
+    {
+      "steps": 10,
+      "weights": {
+        "insert": 6,
+        "overwrite": 1,
+        "read": 1,
+        "insertPartition": 3,
+        "overwritePartition": 1,
+        "delete": {"weight": 2, "predicates": {"key": 4, "id": 2, "value": 2, "partition": 1, "range": 2}},
+        "update": {"weight": 4, "predicates": {"key": 4, "id": 2, "value": 2, "partition": 1, "range": 2}, "columns": ["v", "n"]},
+        "merge": 3,
+        "compact": 1,
+        "schemaEvolution": 3,
+        "createTag": 1,
+        "readTag": 1,
+        "rollback": 1,
+        "dropTag": 1
+      },
+      "options": {"batchSize": {"min": 2, "max": 6}, "nullRatio": 0.3, "existingKeyRatio": 0.6, "partitionCount": 3, "writers": {"spark": 1, "jni": 1, "rust": 3}}
+    }
+  ]
+}

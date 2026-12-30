@@ -31,5 +31,36 @@
       "weights": {"insert": 5, "overwrite": 1, "overwritePartition": 2, "add": 1, "drop": 1, "rename": 1, "delete": 2, "update": 2},
       "options": {"batchSize": {"min": 2, "max": 5}, "existingKeyRatio": 0.5, "nullRatio": 0.3, "boundaryValueRatio": 0.25}
     }
+  },
+  {
+    "table": {"format": "parquet", "version": 1, "partition": "none"}, "seed": 113,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "upgrade", "version": 2},
+      {"op": "update", "column": "n", "predicate": "value", "value": null, "set": 9}
+    ]
+  },
+  {
+    "table": {"format": "orc", "version": 1, "partition": "bucket", "sort": [{"column": "id", "direction": "desc", "nulls": "first"}]}, "seed": 114,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]}
+    ]
+  },
+  {
+    "table": {"format": "parquet", "version": 3, "partition": "identity", "sort": [{"column": "v", "direction": "desc", "nulls": "first"}, {"column": "id", "direction": "asc", "nulls": "last"}], "distribution": "range"}, "seed": 115,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "delete", "predicate": "range", "low": 2, "high": 3},
+      {"op": "insertPartition", "rows": [[8, 5, 9, 1], [9, 1, 8, 1]]}
+    ]
+  },
+  {
+    "table": {"format": "orc", "version": 3, "partition": "truncate", "distribution": "none"}, "seed": 116,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "merge", "rows": [[1, null, 42, 0], [11, 8, 15, 1]]}
+    ]
   }
 ]

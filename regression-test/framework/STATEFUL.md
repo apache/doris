@@ -35,7 +35,7 @@ in the regression configuration to select another JSON file.
 | Suite | File property | Prerequisites | Writer |
 | --- | --- | --- | --- |
 | [test_hive_stateful](../suites/external_table_p0/hive/stateful/smoke.json) | `hiveHistoryFile` | `enableHiveTest=true`, Hive 2 HMS and HDFS | Doris |
-| [test_iceberg_stateful](../suites/external_table_p0/iceberg/stateful/smoke.json) | `icebergHistoryFile` | Same Hive fixture, Iceberg v2 via HMS | Doris |
+| [test_iceberg_stateful](../suites/external_table_p0/iceberg/stateful/smoke.json) | `icebergHistoryFile` | Same Hive fixture, Iceberg v1/v2/v3 via HMS | Doris |
 | [test_lance_stateful](../suites/external_table_p0/lance/stateful/smoke.json) | `lanceHistoryFile` | `enableIcebergTest=true`, the shared MinIO fixture and `lanceHistoryPython` | PyLance |
 | [test_paimon_stateful](../suites/external_table_p0/paimon/stateful/README.md) | `paimonHistoryFile` | `enablePaimonTest=true`, Spark and MinIO | Spark, Doris JNI or Rust |
 
@@ -45,53 +45,106 @@ executable in a test environment containing `pylance` and `pyarrow` (tested with
 The helper takes JSON on stdin and uses only the generated test dataset name.
 Each table belongs to one attempt. A history runs one operation at a time.
 
+### Configure the fixture
+
+Start with the default smoke histories. Each suite also has a `stateful/workload.json`
+with a short load phase followed by a phase mixing writes, reads and maintenance.
+The weights are relative. Only enabled operations legal at the current step participate.
+Keep an always-legal choice such as `insert` so a phase can continue after a delete.
+
+| Connector | Table fields | More examples |
+| --- | --- | --- |
+| Iceberg | `format` parquet/orc, `version` 1/2/3 (default 2), `partition` identity/none/bucket/truncate, `sort`, `distribution`, `mode`, `spark` | [Fixed](../suites/external_table_p0/iceberg/stateful/extended.json) · [Mixed](../suites/external_table_p0/iceberg/stateful/workload.json) |
+| Hive | `format` parquet/orc, `partition` identity/none, `hiveDdl` | [Fixed](../suites/external_table_p0/hive/stateful/extended.json) · [Mixed](../suites/external_table_p0/hive/stateful/workload.json) |
+| Lance | `"format":"lance"` | [Fixed](../suites/external_table_p0/lance/stateful/extended.json) · [Mixed](../suites/external_table_p0/lance/stateful/workload.json) |
+| Paimon | See the [Paimon operation reference](../suites/external_table_p0/paimon/stateful/README.md) | [Fixed](../suites/external_table_p0/paimon/stateful/operations.json) · [Mixed](../suites/external_table_p0/paimon/stateful/workload.json) |
+
 ### Hive, Iceberg and Lance operations
 
-Start with `{"format":"parquet"}` or `{"format":"orc"}` for Hive and Iceberg,
-or `{"format":"lance"}` for Lance. Rows begin as `[id,v,n,pt]` with signed INT
-values. Only `v` and `n` may be null. Hive and Iceberg partition by `pt`.
-For Lance, `pt` is an ordinary column. A key identifies **all** matching rows,
-including duplicates. The model retains duplicates.
+Rows begin as `[id,v,n,pt]` with signed INT values. Only v and n may be null.
+Hive and Iceberg default to identity partitions on pt. Lance treats pt as a
+regular column. One action may affect many rows with the same id and pt.
 
 | Operation | Parameters and effect | Supported by |
 | --- | --- | --- |
-| `insert` | Append `rows` | All three |
-| `overwrite` | Replace the partitions present in `rows` on Hive, replace the table on Iceberg and Lance | All three |
-| `overwritePartition` | All `rows` must have the same `pt`. Keep other partitions | Hive and Iceberg |
-| `refresh` | Re-read metadata and check the unchanged state | All three |
-| `update`, `delete` | Supply existing `id` and `pt`. Update also takes `set`, a new value for `v` or null | Iceberg and Lance |
-| `add`, `rename`, `drop` | Add a nullable INT `x` as the fifth cell, rename it to `y`, or drop the fifth column. Re-adding starts with nulls | Iceberg and Lance |
-| `widen` | Change `v` to BIGINT once | Iceberg and Lance |
+| `insert`, `overwrite` | Append `rows` or replace the table. Partitioned Hive overwrite replaces only partitions present in the batch | All three |
+| `insertPartition`, `overwritePartition` | Append or replace one static partition. Supply `rows` with a single pt | Hive and Iceberg identity |
+| `copyPartition` | `INSERT INTO ... SELECT` duplicates every row with the given `pt`. At most 10,000 rows before the copy | Hive and Iceberg |
+| `read`, `refresh` | Check an unchanged version with the chosen `query`. Each step already refreshes before reading | All three |
+| `update`, `delete`, `deleteAll` | Match rows as below. `deleteAll` clears the table without a predicate | Iceberg v2/v3 merge-on-read and Lance |
+| `merge` | Supply `rows` unique on (id,pt). Replace matching rows, preserving multiplicity, and insert missing keys | Iceberg v2/v3 merge-on-read and Lance |
+| `add`, `rename`, `drop`, `widen` | Add a nullable INT x as the fifth cell, rename x to y, drop the fifth column or widen v to BIGINT. Finish a saved tag or checkpoint before changing the schema | Iceberg and Lance |
+| `compact` | Request a data file rewrite (minimum two input files) or PyLance fragment compaction. Verify logical results even if the engine skips rewriting | Iceberg and Lance |
+| `checkpoint`, `restore` | Save a version then restore it after writing. Consume the checkpoint. A replay captures its own version ID | Lance |
+| `createIndex` | Build or replace a BTREE on id and verify the index through PyLance | Lance |
 
-For example, this Iceberg history exercises a duplicate key across a schema
-change and a partition overwrite, then generates 50 more operations.
+On Hive, `"hiveDdl":true` also requires the Hive 2 SQL endpoint. It enables
+`hiveInsert` (one static pt on a partitioned table), `dropPartition` (existing pt),
+`truncate` and `add` via Hive SQL. The JSON order remains id,v,n,pt,x even when
+the Hive metastore puts partition columns last.
+
+For update/delete, choose `predicate` from `key` (id and pt, default), `id`,
+`partition` (pt), `value` (value including null), `range` (inclusive low/high
+on id), or `all`. An update takes `set` and optional `column` v or n. For example,
+`{"op":"update","predicate":"range","low":1,"high":9,"column":"n","set":null}`.
+Random overrides accept `"predicates":{"key":3,"range":2,"all":1}` and
+`"columns":["v","n"]` on updates. Set `requireVector:true` on a fixed Iceberg v3
+merge-on-read update or delete to require a new PUFFIN deletion vector. A whole-file
+delete may produce none.
+
+### Iceberg versions, sorting and maintenance
+
+The default suite covers v1, v2 and v3 with both Parquet and ORC. Configure the
+initial order with `sort`, an array of distinct base columns. Each entry needs
+`column`, `direction` (asc/desc), and `nulls` (first/last). An empty array means
+unordered. The fixture checks sort IDs in new entries and reads sorted files
+by physical position to check adjacent keys. Row-level MERGE writes unsorted
+replacement files. A metadata-only upgrade keeps the pre-v3 snapshot. The
+first v3 snapshot assigns row IDs, checked for uniqueness and missing lineage.
 
 ```json
 {
-  "table": {"format":"parquet"},
-  "seed": 71,
-  "actions": [
-    {"op":"insert","rows":[[1,2,null,0],[1,2,null,0],[2,3,4,1]]},
-    {"op":"widen"},
-    {"op":"update","id":1,"pt":0,"set":4294967297,"query":"aggregate"},
-    {"op":"overwritePartition","rows":[[4,null,3,1]]}
-  ],
-  "random": {
-    "steps":50,
-    "weights":{"insert":6,"overwritePartition":2,"delete":2,"add":1,"drop":1},
-    "options":{"batchSize":{"min":2,"max":12},"partitionCount":4,
-               "existingKeyRatio":0.6,"nullRatio":0.2,"boundaryValueRatio":0.1}
-  }
+  "table":{"format":"parquet","version":1,"distribution":"range",
+           "sort":[{"column":"v","direction":"desc","nulls":"first"},
+                   {"column":"id","direction":"asc","nulls":"last"}]},
+  "seed":71,
+  "actions":[
+    {"op":"insert","rows":[[1,null,3,0],[2,7,1,0],[3,7,8,0]]},
+    {"op":"upgrade","version":2},
+    {"op":"createTag"},
+    {"op":"merge","rows":[[2,9,1,0],[4,2,5,1]]},
+    {"op":"readTag"},
+    {"op":"rollback"},
+    {"op":"dropTag"},
+    {"op":"upgrade","version":3},
+    {"op":"insert","rows":[[5,1,0,0]],"query":"window"}
+  ]
 }
 ```
 
+| Operation | Action fields and prerequisites |
+| --- | --- |
+| `upgrade` | Higher `version` through 3. V1 excludes row-level DML |
+| `setFormat`, `setDistribution` | Change `format` or `distribution` (none/hash/range, default hash). Older files keep their format |
+| `setMode`, `rejectUpdate` | For v2/v3 switch `mode` between merge-on-read (default) and copy-on-write. In copy-on-write require the specific Doris UPDATE error, unchanged snapshot and rows |
+| `createTag`, `readTag`, `rollback`, `dropTag` | Hold one snapshot, compare against frozen rows, restore its data after a write or release the tag |
+| `rewriteManifests` | Run Iceberg manifest maintenance and check rows and history |
+| `setSort` | Spark changes `sort` and sets range distribution. Use `[]` to clear the order and set distribution to none. Random override `sorts` selects among complete arrays |
+| `setPartition` | Spark adds a field to an unpartitioned v2/v3 table or drops it with `"partition":"none"`. Use identity (pt), bucket (4 buckets on id) or truncate (width 8 on id) |
+| `sparkInsert`, `sparkUpdate`, `sparkDelete` | Use the same fields as the Doris actions. Spark also exercises copy-on-write on v2/v3 |
+
+The last three rows require `"spark":true` and the Iceberg Spark ThriftServer
+with Iceberg SQL extensions and network access to the same Hive metastore
+and HDFS. They use a Spark session catalog named `history_hms`.
+
 Writes use the [same batch options as Paimon](../suites/external_table_p0/paimon/stateful/README.md),
-including `existingPartitionRatio`. The writer is fixed by the connector.
-Random updates and deletes sample an existing row's key. Updates choose between
+including `existingPartitionRatio`. The operation selects the writer.
+Random mutations sample a live row to build the predicate. Updates choose between
 null and a random INT. Set `query` on an action or `queries` (a nonempty list)
 on a phase or operation. Choices are `filter` (fixed default), `aggregate`,
-`project`, `range`, `distinct`, `point` and `topN`. Random steps sample all seven
-by default.
+`project`, `range`, `distinct`, `point`, `topN`, `window` (partition counts), `nullSafe` (v <=> n),
+`having` (partitions with multiple rows), `semiJoin` (IDs with any null value) and
+`unionAll` (recombine rows split on n nullability).
 
 After each step the suite refreshes the table, checks column order and the type
 of `v`, compares the full sorted result and a second query to the logical

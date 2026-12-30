@@ -1,0 +1,75 @@
+[
+  {
+    "table": {"format": "parquet", "version": 1, "partition": "identity", "distribution": "range", "sort": [{"column": "v", "direction": "desc", "nulls": "first"}, {"column": "id", "direction": "asc", "nulls": "last"}]}, "seed": 121,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "insertPartition", "rows": [[8, 5, 9, 1], [9, 1, 8, 1]]},
+      {"op": "upgrade", "version": 2},
+      {"op": "merge", "rows": [[1, null, 42, 0], [11, 8, 15, 1]]},
+      {"op": "update", "column": "n", "predicate": "value", "value": null, "set": 9},
+      {"op": "createTag"},
+      {"op": "delete", "predicate": "range", "low": 2, "high": 3},
+      {"op": "readTag"},
+      {"op": "rollback"},
+      {"op": "dropTag"},
+      {"op": "upgrade", "version": 3},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "delete", "predicate": "range", "low": 2, "high": 3},
+      {"op": "compact"},
+      {"op": "rewriteManifests"}
+    ]
+  },
+  {
+    "table": {"format": "orc", "version": 2, "partition": "none", "distribution": "none", "spark": true}, "seed": 122,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "setSort", "sort": [{"column": "v", "direction": "desc", "nulls": "first"}, {"column": "id", "direction": "asc", "nulls": "last"}]},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "setDistribution", "distribution": "hash"},
+      {"op": "setFormat", "format": "parquet"},
+      {"op": "setPartition", "partition": "bucket"},
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "setSort", "sort": []},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "setPartition", "partition": "none"},
+      {"op": "copyPartition", "pt": 1}
+    ]
+  },
+  {
+    "table": {"format": "parquet", "version": 3, "partition": "bucket", "mode": "copy-on-write"}, "seed": 123,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "rejectUpdate"},
+      {"op": "setMode", "mode": "merge-on-read"},
+      {"op": "update", "column": "n", "predicate": "value", "value": null, "set": 9},
+      {"op": "delete", "predicate": "range", "low": 2, "high": 3},
+      {"op": "deleteAll"},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]}
+    ]
+  },
+  {
+    "table": {"format": "orc", "version": 1, "partition": "truncate"}, "seed": 124,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "upgrade", "version": 3},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "add"},
+      {"op": "insert", "rows": [[7, 3, 8, 0, 11]]},
+      {"op": "rename"},
+      {"op": "drop"},
+      {"op": "widen"}
+    ]
+  },
+  {
+    "table": {"format": "parquet", "version": 3, "partition": "none", "spark": true, "mode": "copy-on-write"}, "seed": 125,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 0]]},
+      {"op": "sparkUpdate", "predicate": "id", "id": 1, "set": 45},
+      {"op": "sparkDelete", "predicate": "key", "id": 3, "pt": 1},
+      {"op": "sparkInsert", "rows": [[6, 11, 8, 0], [7, 40, null, 0], [8, null, 7, 0]]},
+      {"op": "setMode", "mode": "merge-on-read"},
+      {"op": "update", "predicate": "key", "id": 7, "pt": 0, "set": 8, "requireVector": true},
+      {"op": "read"}
+    ]
+  }
+]

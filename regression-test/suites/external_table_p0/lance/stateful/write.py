@@ -30,16 +30,32 @@ def write(request):
     dataset = lance.dataset(f"s3://warehouse/lance/{table}.lance")
     action = request["action"]
     op = action["op"]
-    if op in ("insert", "overwrite"):
+    if op in ("insert", "overwrite", "merge"):
         batch = pa.Table.from_arrays(list(zip(*action["rows"])), schema=dataset.schema)
+        if op == "merge":
+            (dataset.merge_insert(["id", "pt"])
+             .when_matched_update_all()
+             .when_not_matched_insert_all()
+             .execute(batch))
+            return
         lance.write_dataset(batch, dataset.uri, mode="append" if op == "insert" else "overwrite")
     elif op in ("delete", "update"):
-        predicate = f"id = {int(action['id'])} AND pt = {int(action['pt'])}"
+        predicate = action["where"]
         if op == "delete":
             dataset.delete(predicate)
         else:
             value = "NULL" if action["set"] is None else str(int(action["set"]))
-            dataset.update({"v": value}, where=predicate)
+            dataset.update({action.get("column", "v"): value}, where=predicate)
+    elif op == "deleteAll":
+        dataset.delete("true")
+    elif op == "restore":
+        dataset.checkout_version(int(action["version"])).restore()
+    elif op == "compact":
+        dataset.optimize.compact_files()
+    elif op == "createIndex":
+        dataset.create_scalar_index("id", "BTREE", replace=True)
+        if not any("id" in index["fields"] for index in dataset.list_indices()):
+            raise AssertionError("Missing scalar index")
     else:
         raise ValueError("Unexpected Lance operation")
 

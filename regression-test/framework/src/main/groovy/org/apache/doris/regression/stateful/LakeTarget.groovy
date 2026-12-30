@@ -25,61 +25,150 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
     private final String table
     private final Closure sql
     private final Closure externalWrite
-    private final String setting
     private final HistoryJournal journal
+    private final String remote
+    private final String format
+    private final Set<Long> legacySnapshots = [] as Set
     private Long version
+    private Long savedVersion
     private List previous
 
-    LakeTarget(String connector, String table, String format, HistoryJournal journal, Closure sql, Closure externalWrite) {
-        this.connector = connector
+    LakeTarget(LakeHistory initial, String table, String format, HistoryJournal journal, Closure sql, Closure externalWrite) {
+        this.connector = initial.connector
         this.table = table
+        this.format = format
         this.sql = sql
         this.journal = journal
         this.externalWrite = externalWrite
-        setting = "enable_${format}_lazy_materialization"
-        String layout = connector == 'lance' ? '' : ' PARTITION BY LIST(pt) ()'
-        if (connector == 'iceberg') {
-            layout += " PROPERTIES ('format-version'='2','write.format.default'='$format')"
-        } else if (connector == 'hive') {
-            layout += " PROPERTIES ('file_format'='$format')"
+        remote = table.substring(table.indexOf('.') + 1)
+        String ddl = initial.layout?.ddl() ?: ''
+        if (connector == 'hive') {
+            ddl = (initial.hivePartitioned ? ' PARTITION BY LIST(pt) ()' : '') + " PROPERTIES ('file_format'='$format')"
         }
-        sql("CREATE TABLE $table (id INT, v INT, n INT, pt INT) ENGINE=$connector$layout")
+        sql("CREATE TABLE $table (id INT, v INT, n INT, pt INT) ENGINE=$connector$ddl")
+    }
+
+    private void icebergChange(IcebergLayout layout, Map action) {
+        String prefix = "ALTER TABLE $table"
+        switch (action.op) {
+            case 'upgrade': sql("$prefix SET ('format-version'='${action.version}')"); break
+            case 'setFormat': sql("$prefix SET ('write.format.default'='${action.format}')"); break
+            case 'setDistribution': sql("$prefix SET ('write.distribution-mode'='${action.distribution}')"); break
+            case 'setMode': sql("$prefix SET (${IcebergLayout.modes(action.mode)})"); break
+            case 'setSort':
+            case 'setPartition':
+                String name = "history_hms.$remote"
+                externalWrite("REFRESH TABLE $name")
+                String change
+                if (action.op == 'setSort') {
+                    String order = IcebergLayout.render(action.sort)
+                    change = order ? "WRITE ORDERED BY $order" : 'WRITE UNORDERED'
+                } else {
+                    change = action.partition == 'none' ?
+                            "DROP PARTITION FIELD ${IcebergLayout.partitionField(layout.partition)}" :
+                            "ADD PARTITION FIELD ${IcebergLayout.partitionField(action.partition)}"
+                }
+                externalWrite("ALTER TABLE $name $change")
+                break
+        }
+    }
+
+    private void write(LakeHistory state, Map action) {
+        def columns = state.columns
+        if (state.hivePartitioned) { columns = (columns - 'pt') + 'pt' }
+        boolean scoped = action.op in ['insertPartition','overwritePartition'] ||
+                (action.op == 'hiveInsert' && state.hivePartitioned)
+        if (scoped) { columns = columns - 'pt' }
+        String values = action.rows.collect { row ->
+            '(' + columns.collect { key ->
+                def cell = row[state.columns.indexOf(key)]
+                cell == null ? 'NULL' : cell
+            }.join(',') + ')'
+        }.join(',')
+        if (action.op == 'merge') {
+            String updates = (columns - ['id','pt']).collect { "$it=s.$it" }.join(',')
+            String names = columns.join(',')
+            sql("MERGE INTO $table t USING (WITH src($names) AS (SELECT * FROM (VALUES $values) batch_rows) " +
+                    "SELECT * FROM src) s ON t.id=s.id AND t.pt=s.pt " +
+                    "WHEN MATCHED THEN UPDATE SET $updates WHEN NOT MATCHED THEN INSERT ($names) " +
+                    "VALUES (${columns.collect { 's.' + it }.join(',')})")
+            return
+        }
+        def verb = action.op in ['insert','insertPartition'] ? 'INSERT INTO' : 'INSERT OVERWRITE TABLE'
+        String partition = scoped ? " PARTITION(pt=${action.rows[0][3]})" : ''
+        if (action.op == 'hiveInsert') {
+            externalWrite("INSERT INTO TABLE $remote$partition VALUES $values")
+        } else if (action.op == 'sparkInsert') {
+            externalWrite("INSERT INTO history_hms.$remote VALUES $values")
+        } else {
+            sql("$verb $table$partition VALUES $values")
+        }
     }
 
     void execute(LakeHistory state, Map action, HistoryStep step) {
-        if (version != null) {
-            // Freeze the base values before UPDATE mutates them or DROP removes the optional column.
-            previous = state.sorted().collect { it.take(4) }
-        }
-        if (connector == 'lance' && action.op in ['insert', 'overwrite', 'delete', 'update']) {
-            journal.event([engine: 'pylance', table: table, op: action.op])
-            externalWrite(table.tokenize('.').last(), action, journal)
+        if (version != null) { previous = state.sorted().collect { it.take(4) } }
+        if (action.op in ['createTag','checkpoint']) { savedVersion = version }
+        if (connector == 'lance' && action.op in ['insert','overwrite','delete','update','deleteAll',
+                                                  'merge','compact','createIndex','restore']) {
+            def request = action
+            if (action.op in ['update','delete']) { request = action + [where: RowPredicate.sql(action, 'v')] }
+            if (action.op == 'restore') { request = action + [version: savedVersion] }
+            externalWrite(table.tokenize('.').last(), request, journal)
             step.cover('pylance')
             return
         }
+        if (action.op in LakeHistory.MUTATIONS) {
+            step.cover("${action.op}/${action.predicate ?: 'key'}/${action.column ?: 'v'}")
+        }
+        if (IcebergLayout.FIELDS.containsKey(action.op)) {
+            icebergChange(state.layout, action)
+            return
+        }
+        if (action.op in ['sparkInsert','sparkUpdate','sparkDelete']) {
+            externalWrite("REFRESH TABLE history_hms.$remote")
+        }
+        if (action.op in LakeHistory.WRITES) {
+            write(state, action)
+            return
+        }
         switch (action.op) {
-            case 'insert':
-            case 'overwrite':
-            case 'overwritePartition':
-                def verb = action.op == 'insert' ? 'INSERT INTO' : 'INSERT OVERWRITE TABLE'
-                boolean scoped = action.op == 'overwritePartition'
-                String partition = scoped ? " PARTITION(pt=${action.rows[0][3]})" : ''
-                String values = action.rows.collect { row ->
-                    def cells = new ArrayList(row)
-                    if (scoped) { cells.remove(3) }
-                    '(' + cells.collect { it == null ? 'NULL' : it }.join(',') + ')'
-                }.join(',')
-                sql("$verb $table$partition VALUES $values")
-                break
+            case 'copyPartition': sql("INSERT INTO $table SELECT * FROM $table WHERE pt=$action.pt"); break
+            case 'dropPartition': externalWrite("ALTER TABLE $remote DROP PARTITION (pt=$action.pt)"); break
+            case 'truncate': externalWrite("TRUNCATE TABLE $remote"); break
+            case 'deleteAll': sql("DELETE FROM $table"); break
             case 'delete':
             case 'update':
-                String dml = action.op == 'delete' ? "DELETE FROM $table" :
-                        "UPDATE $table SET v=${action.set == null ? 'NULL' : action.set}"
-                sql("$dml WHERE id=${action.id} AND pt=${action.pt}")
+            case 'sparkDelete':
+            case 'sparkUpdate':
+                boolean spark = action.op.startsWith('spark')
+                String name = spark ? "history_hms.$remote" : table
+                String dml = !(action.op in LakeHistory.UPDATES) ? "DELETE FROM $name" :
+                        "UPDATE $name SET ${action.column ?: 'v'}=${action.set == null ? 'NULL' : action.set}"
+                def executeDml = spark ? externalWrite : sql
+                executeDml("$dml WHERE ${RowPredicate.sql(action, 'v')}")
                 break
-            case 'refresh': break // verify always refreshes, including a standalone refresh step.
+            case 'rejectUpdate':
+                try {
+                    sql("UPDATE $table SET v=1 WHERE id=${state.rows.first()[0]}")
+                    Assertions.fail('Unexpected success for copy-on-write UPDATE')
+                } catch (java.sql.SQLException e) {
+                    if (!e.message.contains('does not support UPDATE on Iceberg copy-on-write')) { throw e }
+                }
+                break
+            case 'read':
+            case 'checkpoint':
+            case 'readTag':
+            case 'refresh': break
+            case 'createTag': sql("ALTER TABLE $table CREATE TAG saved_state"); break
+            case 'dropTag': sql("ALTER TABLE $table DROP TAG saved_state"); break
+            case 'rollback': sql("ALTER TABLE $table EXECUTE rollback_to_snapshot('snapshot_id'='$savedVersion')"); break
+            case 'rewriteManifests': sql("ALTER TABLE $table EXECUTE rewrite_manifests()"); break
+            case 'compact': sql("ALTER TABLE $table EXECUTE rewrite_data_files('min-input-files'='2')"); break
             case 'widen': sql("ALTER TABLE $table MODIFY COLUMN v BIGINT NULL"); break
-            case 'add': sql("ALTER TABLE $table ADD COLUMN x INT NULL"); break
+            case 'add':
+                if (connector == 'hive') { externalWrite("ALTER TABLE $remote ADD COLUMNS (x INT)") }
+                else { sql("ALTER TABLE $table ADD COLUMN x INT NULL") }
+                break
             case 'rename': sql("ALTER TABLE $table RENAME COLUMN x TO y"); break
             case 'drop': sql("ALTER TABLE $table DROP COLUMN ${state.columns.last()}"); break
             default: throw new IllegalArgumentException("Unknown operation $action.op")
@@ -109,24 +198,100 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         }
     }
 
+    private void verifyIceberg(LakeHistory state, Map action, HistoryStep step, Long latest) {
+        def layout = state.layout
+        step.stage = 'iceberg-layout'
+        step.cover("v$layout.version/$layout.format/$layout.partition/$layout.distribution/$layout.mode")
+        if (step.index == 0 || IcebergLayout.FIELDS.containsKey(action.op)) {
+            String ddl = sql("SHOW CREATE TABLE $table")[0][1].toString().toUpperCase(Locale.ROOT)
+            String order = IcebergLayout.render(layout.sort, true)
+            Assertions.assertTrue(order ? ddl.contains("ORDER BY ($order)") : !ddl.contains('ORDER BY ('), ddl)
+            def props = ['write.format.default':layout.format, 'write.distribution-mode':layout.distribution,
+                         'write.delete.mode':layout.mode, 'write.update.mode':layout.mode, 'write.merge.mode':layout.mode]
+            props.each { key, value ->
+                String expected = ('"' + key + '" = "' + value + '"').toUpperCase(Locale.ROOT)
+                Assertions.assertTrue(ddl.contains(expected), expected)
+            }
+            String field = IcebergLayout.partitionField(layout.partition)
+            String normalized = ddl.replace('`','').replace(' ','')
+            Assertions.assertTrue(field ? normalized.contains('PARTITIONBYLIST(' + field.toUpperCase(Locale.ROOT) + ')')
+                    : !normalized.contains('PARTITIONBYLIST('), ddl)
+        }
+        if (action.op == 'rejectUpdate' || action.op == 'rollback') {
+            Assertions.assertEquals(action.op == 'rollback' ? savedVersion : version, latest)
+        }
+        if (action.op in ['createTag','dropTag','readTag']) {
+            def refs = sql("SELECT snapshot_id FROM $table\$refs WHERE name='saved_state'")
+            Assertions.assertEquals(action.op == 'dropTag' ? [] : [[savedVersion]], refs)
+        }
+        // A metadata-only upgrade leaves the old snapshot untouched. The first v3
+        // manifest list assigns row IDs, and rollback can revisit a pre-upgrade snapshot.
+        if (layout.version < 3 && latest != null) { legacySnapshots.add(latest) }
+        if (layout.version == 3 && state.rows) {
+            step.stage = 'row-lineage'
+            int count = legacySnapshots.contains(latest) ? 0 : state.rows.size()
+            check(["SELECT count(DISTINCT _row_id),count(_last_updated_sequence_number) FROM $table",
+                   [[count, count]]])
+        }
+        if (action.requireVector) {
+            step.stage = 'deletion-vector'
+            def vectors = sql("SELECT count(*) FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
+                    "AND struct_element(data_file,'content')=1 AND struct_element(data_file,'file_format')='PUFFIN'")
+            Assertions.assertTrue(vectors[0][0] > 0, 'No new deletion vector in this snapshot')
+        }
+        if (!(action.op in LakeHistory.WRITES + 'copyPartition')) { return }
+        step.stage = 'write-order'
+        String order = IcebergLayout.render(layout.sort, true)
+        // Old files retain their former order and format after evolution. Inspect only this commit.
+        def added = sql("SELECT struct_element(data_file,'sort_order_id'),struct_element(data_file,'file_format')," +
+                "sequence_number,struct_element(data_file,'file_path') FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
+                "AND struct_element(data_file,'content')=0")
+        Assertions.assertFalse(added.isEmpty(), 'No new data files')
+        // Iceberg row-level sinks do not run the write sort. MERGE must label its replacements unsorted.
+        boolean ordered = layout.sort && action.op != 'merge'
+        added.each { entry ->
+            Assertions.assertEquals(layout.format, entry[1].toString().toLowerCase(Locale.ROOT))
+            Assertions.assertEquals(ordered, (entry[0] ?: 0) > 0, entry.toString())
+            Assertions.assertEquals(layout.version == 1, entry[2] == 0, entry.toString())
+        }
+        if (ordered) {
+            step.stage = 'physical-order'
+            Set paths = added.collect { it[3] } as Set
+            def columns = layout.sort*.column.join(',')
+            def files = sql("SELECT _file,_pos,$columns FROM $table ORDER BY _file,_pos")
+                    .findAll { it[0] in paths }.groupBy { it[0] }
+            Assertions.assertEquals(paths, files.keySet())
+            files.each { path, rows ->
+                IcebergLayout.checkOrder(layout.sort, rows.collect { it.drop(2) })
+            }
+        }
+        step.cover(ordered ? order : 'unordered')
+    }
+
     void verify(LakeHistory state, Map action, HistoryStep step) {
         step.stage = 'refresh'
         sql("REFRESH TABLE $table")
         step.stage = 'schema'
         List schema = sql("DESC $table")
-        Assertions.assertEquals(state.columns, schema.collect { it[0] })
+        def names = state.hivePartitioned ? (state.columns - 'pt') + 'pt' : state.columns
+        Assertions.assertEquals(names, schema.collect { it[0] })
         Assertions.assertEquals(state.wide ? 'bigint' : 'int', schema[1][1].toString().toLowerCase(Locale.ROOT))
         step.stage = 'version'
         Long latest = currentVersion()
         journal.event([previousVersion: version, currentVersion: latest])
-        if (connector != 'hive' && action.op in LakeHistory.WRITES) {
+        if (version != null && action.op in ['read','refresh','readTag','checkpoint']) {
+            Assertions.assertEquals(version, latest, 'Read-only step changed the version')
+        }
+        if (connector != 'hive' && (action.op in LakeHistory.WRITES || action.op == 'copyPartition')) {
             Assertions.assertTrue(latest != null && latest != version, 'Write did not advance version')
         }
+        if (state.layout) { verifyIceberg(state, action, step, latest) }
+        def settings = (state.layout ? ['orc','parquet'] : [format]).collect { "enable_${it}_lazy_materialization" }
         def full = state.query('full', table)
         def extra = state.query(action.query ?: 'filter', table)
         [false, true].each { enabled ->
             step.stage = "session-$enabled"
-            sql("SET $setting=$enabled")
+            settings.each { sql("SET $it=$enabled") }
             step.stage = "current-$enabled"
             check(full)
             step.stage = "query-$enabled"
@@ -136,7 +301,14 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                 check(["SELECT id,v,n,pt FROM $table FOR VERSION AS OF $version " +
                         "ORDER BY id,v NULLS FIRST,n NULLS FIRST,pt", previous])
             }
-            step.cover("$setting=$enabled")
+            if (action.op in ['createTag','readTag']) {
+                step.stage = "tag-$enabled"
+                check(["SELECT id,v,n,pt FROM $table@tag(saved_state) ORDER BY id,v NULLS FIRST,n NULLS FIRST,pt",
+                       state.saved.collect { it.take(4) }.sort { a, b ->
+                           a[0] <=> b[0] ?: a[1] <=> b[1] ?: a[2] <=> b[2] ?: a[3] <=> b[3]
+                       }])
+            }
+            settings.each { step.cover("$it=$enabled") }
         }
         version = latest
         step.cover("$connector/${action.op}")

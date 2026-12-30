@@ -61,7 +61,8 @@ actions from that state. No SQL, Groovy or expected result files are needed.
 * Choose `append` (duplicates preserved), `deduplicate` (last row), `partial-update`
   (last non-null field), `aggregation` (sum of v and max of n) or `first-row`.
   Primary keys are (pt, id). Formats are `parquet`, `orc`, `avro` and `row`.
-* Begin with `insert` or `overwrite` (replace the whole table). Supply a writer
+* Set optional `bucket` on primary-key tables (1–1024, default 2).
+  Begin with `insert`, `insertPartition` or `overwrite` (replace the whole table). Supply a writer
   and 1–10000 rows of integers in order `[id, v, n, pt]`. Only v and n can be null.
   Use separate operations for different versions of a primary key.
 * Append and deduplicate support `widen` (v to BIGINT), `rename` (v to amount),
@@ -119,8 +120,8 @@ An operation can have a numeric weight or an object with `weight` and overrides.
 Overrides replace individual phase options, including the entire writer or query
 distribution. Lists sample uniformly. Weight maps use relative integer weights
 from 0 to 10000. At least one eligible choice must have positive weight.
-All operations can override `queries`. Only insert, overwrite and overwritePartition accept
-write options. One statement uses one writer, chosen independently for each step.
+All operations can override `queries`. `insert`, `insertPartition`, `overwrite` and `overwritePartition` accept writer and batch options.
+Spark `merge` accepts batch options only. One statement uses one writer, chosen independently for each step.
 
 | Write option | Default | Meaning |
 | --- | --- | --- |
@@ -245,12 +246,20 @@ for scoped compaction. Append fixtures set the minimum file count to two.
 
 ## Change rows and revisit snapshots
 
-* `overwritePartition` writes exactly one pt per batch. Other partitions survive.
+See [fixed actions](operations.json) and the [two-phase workload](workload.json).
+
+* `read` rechecks current and previous data. `refresh` also refreshes Spark.
+* `merge` uses Spark on a deduplicate table with the four base fields. Supply
+  `rows` with unique keys and no writer. Matching keys replace v and n,
+  including NULL. Missing keys are inserted.
+* `insertPartition` appends to a static partition. `overwritePartition` replaces it.
+  Both write exactly one pt per batch. Other partitions survive.
   Random batches choose a partition first, then sample keys within it.
 * On append and deduplicate, Spark `delete` and `update` support `predicate`
-  key (id and pt, default), id (all partitions), partition (pt) or value
-  (exact v including NULL). Use the corresponding fields on a fixed action.
-  An update also needs `set`, an integer or NULL for v. Random `predicates`
+  key (id and pt, default), id (all partitions), partition (pt), value
+  (exact v including NULL), range (inclusive low/high on id) or all (no fields). Use the corresponding fields on a fixed action.
+  An update also needs `set`, an integer or NULL. Set `column` to v (default, follows renames)
+  or n. Use `"columns":["v","n"]` for random updates. Random `predicates`
   choose a live row and match all rows satisfying that predicate. Updates
   alternate a sampled value between NULL and 17. `requireVector` applies to
   key deletes on DV tables and checks the affected partition.
@@ -273,6 +282,8 @@ Each Doris mode also checks id, n and pt in the preceding snapshot and one query
 partition 1, and `aggregate` groups counts and sums by partition. `range` combines
 partition and value predicates. `point` looks up a key, `distinct` deduplicates
 partition and ID, and `topN` selects the three greatest core tuples.
+The [shared query list](../../../../framework/STATEFUL.md) also includes `window`,
+`nullSafe`, `having`, `semiJoin` and `unionAll`.
 
 Find `HISTORY_ARTIFACTS` for the [saved plan, trace and replay files](../../../../framework/STATEFUL.md#recover-a-failure).
 Find `HISTORY_STEP` in the regression log for the actual operations and
