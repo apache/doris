@@ -492,6 +492,23 @@ TEST(FileScannerV2Test, FileScanLocalStateSelectsV2ForSupportedQueriesOnly) {
     EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
 }
 
+TEST(FileScannerV2Test, WalReplayUsesV2WithoutFrontendOptIn) {
+    TQueryOptions options;
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_WAL);
+    params.__set_file_type(TFileType::FILE_STREAM);
+
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    options.__set_enable_file_scanner_v2(false);
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, true, params));
+
+    params.__set_format_type(TFileFormatType::FORMAT_JSON);
+    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+    options.__set_enable_file_scanner_v2(true);
+    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
+}
+
 TEST(FileScannerV2Test, IcebergOrcDefaultCannotHideDeferredParquetRanges) {
     TQueryOptions options;
     options.__set_enable_file_scanner_v2(false);
