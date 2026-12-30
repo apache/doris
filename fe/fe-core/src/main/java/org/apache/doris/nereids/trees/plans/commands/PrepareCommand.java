@@ -146,7 +146,8 @@ public class PrepareCommand extends Command {
                 new PreparedStatementContext(this, ctx, ctx.getStatementContext(), name,
                         auditSqlMode));
         if (ctx.getCommand().kind() == ClientRequest.Kind.PREPARE && !ctx.isProxy()) {
-            executor.sendStmtPrepareOK(Integer.parseInt(name), labels, slots);
+            ctx.getProtocolAdapter().onPrepared(ctx, Integer.parseInt(name), labels, slots);
+            ctx.getState().setNoop();
         }
     }
 

@@ -29,6 +29,7 @@ import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.protocol.MysqlBinaryParameters;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -728,8 +729,17 @@ public class MysqlConnectProcessorLongDataTest {
             byte[] bytes = new byte[] {0, (byte) 0x80, (byte) 0xff, 65};
             value.writeLenEncodedBytes(bytes);
             Assertions.assertEquals(new VarBinaryLiteral(bytes),
-                    Literal.getLiteralByMysqlType(type, false, value.toByteBuffer()));
+                    MysqlBinaryParameters.getLiteralByMysqlType(type, false, value.toByteBuffer()));
         }
+    }
+
+    @Test
+    public void testUploadedBlobIsBinaryEvenIfItHoldsText() throws Exception {
+        byte[] text = "中文".getBytes(StandardCharsets.UTF_8);
+        Harness h = new Harness(MysqlColType.MYSQL_TYPE_BLOB);
+        h.upload(7, 0, text);
+        h.execute(new byte[] {0, 0});
+        Assertions.assertEquals(new VarBinaryLiteral(text), h.bound(0));
     }
 
     @Test
@@ -762,7 +772,7 @@ public class MysqlConnectProcessorLongDataTest {
     @Test
     public void testTruncatedBlobFailsBinding() {
         Assertions.assertThrows(IllegalArgumentException.class,
-                () -> Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_BLOB, false,
+                () -> MysqlBinaryParameters.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_BLOB, false,
                         ByteBuffer.wrap(new byte[] {5, 65})));
     }
 

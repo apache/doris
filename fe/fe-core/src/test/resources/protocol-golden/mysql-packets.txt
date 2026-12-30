@@ -360,6 +360,242 @@ client capability: deprecate_eof=true multi_statements=false
     0010  6c 5f 30 0b 5f 5f 6c 69 74 65 72 61 6c 5f 30 0c  |l_0.__literal_0.|
     0020  21 00 ff 00 00 00 fc 00 00 00 00 00              |!...........|
 
+=== case com-stmt-prepare-legacy-eof ===
+client capability: deprecate_eof=false multi_statements=false
+--> COM_STMT_PREPARE select ?
+  packet seq=1 len=13 kind=OK
+    0000  00 00 00 00 80 01 00 01 00 00 00 00 01           |.............|
+  packet seq=2 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 30 02 24 30 0c 21 00  |.def....$0.$0.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=3 len=5 kind=EOF
+    0000  fe 00 00 00 00                                   |.....|
+  packet seq=4 len=44 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 0b 5f 5f 6c 69 74 65 72 61  |.def....__litera|
+    0010  6c 5f 30 0b 5f 5f 6c 69 74 65 72 61 6c 5f 30 0c  |l_0.__literal_0.|
+    0020  21 00 ff 00 00 00 fc 00 00 00 00 00              |!...........|
+  packet seq=5 len=5 kind=EOF flushed
+    0000  fe 00 00 00 00                                   |.....|
+
+=== case com-stmt-execute ===
+client capability: deprecate_eof=true multi_statements=false
+--> COM_STMT_PREPARE show databases like 'protocol_golden_db'
+  packet seq=1 len=13 kind=OK
+    0000  00 00 00 00 80 01 00 00 00 00 00 00 01           |.............|
+  packet seq=2 len=38 kind=PAYLOAD flushed
+    0000  03 64 65 66 00 00 00 08 44 61 74 61 62 61 73 65  |.def....Database|
+    0010  08 44 61 74 61 62 61 73 65 0c 21 00 ff 00 00 00  |.Database.!.....|
+    0020  fe 00 00 00 00 00                                |......|
+--> COM_STMT_EXECUTE without parameters
+  packet seq=1 len=1 kind=PAYLOAD
+    0000  01                                               |.|
+  packet seq=2 len=38 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 08 44 61 74 61 62 61 73 65  |.def....Database|
+    0010  08 44 61 74 61 62 61 73 65 0c 21 00 ff 00 00 00  |.Database.!.....|
+    0020  fe 00 00 00 00 00                                |......|
+  packet seq=3 len=21 kind=OK
+    0000  00 00 12 70 72 6f 74 6f 63 6f 6c 5f 67 6f 6c 64  |...protocol_gold|
+    0010  65 6e 5f 64 62                                   |en_db|
+  packet seq=4 len=8 kind=EOF flushed
+    0000  fe 00 00 00 00 00 00 00                          |........|
+
+=== case com-stmt-execute-legacy-eof ===
+client capability: deprecate_eof=false multi_statements=false
+--> COM_STMT_PREPARE show databases like 'protocol_golden_db'
+  packet seq=1 len=13 kind=OK
+    0000  00 00 00 00 80 01 00 00 00 00 00 00 01           |.............|
+  packet seq=2 len=38 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 08 44 61 74 61 62 61 73 65  |.def....Database|
+    0010  08 44 61 74 61 62 61 73 65 0c 21 00 ff 00 00 00  |.Database.!.....|
+    0020  fe 00 00 00 00 00                                |......|
+  packet seq=3 len=5 kind=EOF flushed
+    0000  fe 00 00 00 00                                   |.....|
+--> COM_STMT_EXECUTE without parameters
+  packet seq=1 len=1 kind=PAYLOAD
+    0000  01                                               |.|
+  packet seq=2 len=38 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 08 44 61 74 61 62 61 73 65  |.def....Database|
+    0010  08 44 61 74 61 62 61 73 65 0c 21 00 ff 00 00 00  |.Database.!.....|
+    0020  fe 00 00 00 00 00                                |......|
+  packet seq=3 len=5 kind=EOF
+    0000  fe 00 00 00 00                                   |.....|
+  packet seq=4 len=21 kind=OK
+    0000  00 00 12 70 72 6f 74 6f 63 6f 6c 5f 67 6f 6c 64  |...protocol_gold|
+    0010  65 6e 5f 64 62                                   |en_db|
+  packet seq=5 len=5 kind=EOF flushed
+    0000  fe 00 00 00 00                                   |.....|
+
+=== case com-stmt-execute-parameters ===
+client capability: deprecate_eof=true multi_statements=false
+--> COM_STMT_PREPARE set @i = ?, @u = ?, @f = ?, @n = ?, @d = ?, @dt = ?, @t = ?, @s = ?, @z = ?, @b = ?
+  packet seq=1 len=13 kind=OK
+    0000  00 00 00 00 80 00 00 0a 00 00 00 00 01           |.............|
+  packet seq=2 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 30 02 24 30 0c 21 00  |.def....$0.$0.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=3 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 31 02 24 31 0c 21 00  |.def....$1.$1.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=4 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 32 02 24 32 0c 21 00  |.def....$2.$2.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=5 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 33 02 24 33 0c 21 00  |.def....$3.$3.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=6 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 34 02 24 34 0c 21 00  |.def....$4.$4.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=7 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 35 02 24 35 0c 21 00  |.def....$5.$5.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=8 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 36 02 24 36 0c 21 00  |.def....$6.$6.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=9 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 37 02 24 37 0c 21 00  |.def....$7.$7.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=10 len=26 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 24 38 02 24 38 0c 21 00  |.def....$8.$8.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+  packet seq=11 len=26 kind=PAYLOAD flushed
+    0000  03 64 65 66 00 00 00 02 24 39 02 24 39 0c 21 00  |.def....$9.$9.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+--> COM_STMT_EXECUTE with parameters
+  packet seq=1 len=8 kind=OK flushed
+    0000  00 00 00 00 00 00 00 00                          |........|
+--> COM_QUERY select @i, @u, @f, @n, @d, @dt, @t, @s, @z, @b
+  packet seq=1 len=1 kind=PAYLOAD
+    0000  0a                                               |.|
+  packet seq=2 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 69 00 0c 21 00 0b 00  |.def....@i..!...|
+    0010  00 00 03 00 00 00 00 00                          |........|
+  packet seq=3 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 75 00 0c 21 00 14 00  |.def....@u..!...|
+    0010  00 00 08 00 00 00 00 00                          |........|
+  packet seq=4 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 66 00 0c 21 00 16 00  |.def....@f..!...|
+    0010  00 00 05 00 00 1f 00 00                          |........|
+  packet seq=5 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 6e 00 0c 21 00 06 00  |.def....@n..!...|
+    0010  00 00 f6 00 00 02 00 00                          |........|
+  packet seq=6 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 64 00 0c 21 00 0a 00  |.def....@d..!...|
+    0010  00 00 0a 00 00 00 00 00                          |........|
+  packet seq=7 len=25 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 03 40 64 74 00 0c 21 00 13  |.def....@dt..!..|
+    0010  00 00 00 0c 00 00 06 00 00                       |.........|
+  packet seq=8 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 74 00 0c 21 00 ff 00  |.def....@t..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=9 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 73 00 0c 21 00 ff 00  |.def....@s..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=10 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 7a 00 0c 21 00 ff 00  |.def....@z..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=11 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 62 00 0c 21 00 ff 00  |.def....@b..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=12 len=92 kind=PAYLOAD
+    0000  02 2d 32 0a 34 32 39 34 39 36 37 32 39 34 04 2d  |.-2.4294967294.-|
+    0010  31 2e 35 05 31 32 2e 33 30 0a 32 30 32 34 2d 30  |1.5.12.30.2024-0|
+    0020  32 2d 32 39 1a 32 30 32 34 2d 30 32 2d 32 39 20  |2-29.2024-02-29 |
+    0030  31 32 3a 33 34 3a 35 36 2e 31 32 33 34 35 36 10  |12:34:56.123456.|
+    0040  2d 32 35 3a 30 32 3a 30 33 2e 30 30 30 30 30 30  |-25:02:03.000000|
+    0050  06 e4 b8 ad e6 96 87 fb 03 61 62 63              |.........abc|
+  packet seq=13 len=8 kind=EOF flushed
+    0000  fe 00 00 00 00 00 00 00                          |........|
+--> COM_STMT_SEND_LONG_DATA for parameter 7
+  <no response packet>
+--> COM_STMT_SEND_LONG_DATA for parameter 9
+  <no response packet>
+--> COM_STMT_SEND_LONG_DATA for parameter 9
+  <no response packet>
+--> COM_STMT_EXECUTE with uploaded parameters
+  packet seq=1 len=8 kind=OK flushed
+    0000  00 00 00 00 00 00 00 00                          |........|
+--> COM_QUERY select @i, @u, @f, @n, @d, @dt, @t, @s, @z, @b
+  packet seq=1 len=1 kind=PAYLOAD
+    0000  0a                                               |.|
+  packet seq=2 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 69 00 0c 21 00 ff 00  |.def....@i..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=3 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 75 00 0c 21 00 ff 00  |.def....@u..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=4 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 66 00 0c 21 00 ff 00  |.def....@f..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=5 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 6e 00 0c 21 00 ff 00  |.def....@n..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=6 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 64 00 0c 21 00 ff 00  |.def....@d..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=7 len=25 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 03 40 64 74 00 0c 21 00 ff  |.def....@dt..!..|
+    0010  00 00 00 fe 00 00 00 00 00                       |.........|
+  packet seq=8 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 74 00 0c 21 00 ff 00  |.def....@t..!...|
+    0010  00 00 fe 00 00 00 00 00                          |........|
+  packet seq=9 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 73 00 0c 21 00 ff 00  |.def....@s..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=10 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 7a 00 0c 21 00 ff 00  |.def....@z..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=11 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 62 00 0c 21 00 ff 00  |.def....@b..!...|
+    0010  00 00 fc 00 00 00 00 00                          |........|
+  packet seq=12 len=18 kind=PAYLOAD
+    0000  fb fb fb fb fb fb fb 04 6c 6f 6e 67 01 7a 03 64  |........long.z.d|
+    0010  65 66                                            |ef|
+  packet seq=13 len=8 kind=EOF flushed
+    0000  fe 00 00 00 00 00 00 00                          |........|
+
+=== case com-stmt-execute-errors ===
+client capability: deprecate_eof=true multi_statements=false
+--> COM_STMT_EXECUTE of an unknown statement
+  packet seq=1 len=86 kind=ERR flushed
+    0000  ff db 04 23 48 59 30 30 30 55 6e 6b 6e 6f 77 6e  |...#HY000Unknown|
+    0010  20 70 72 65 70 61 72 65 64 20 73 74 61 74 65 6d  | prepared statem|
+    0020  65 6e 74 20 68 61 6e 64 6c 65 72 20 28 2d 32 31  |ent handler (-21|
+    0030  34 37 34 38 33 36 34 38 29 20 67 69 76 65 6e 20  |47483648) given |
+    0040  74 6f 20 6d 79 73 71 6c 64 5f 73 74 6d 74 5f 65  |to mysqld_stmt_e|
+    0050  78 65 63 75 74 65                                |xecute|
+--> COM_STMT_PREPARE set @a = ?
+  packet seq=1 len=13 kind=OK
+    0000  00 00 00 00 80 00 00 01 00 00 00 00 01           |.............|
+  packet seq=2 len=26 kind=PAYLOAD flushed
+    0000  03 64 65 66 00 00 00 02 24 30 02 24 30 0c 21 00  |.def....$0.$0.!.|
+    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+--> COM_STMT_EXECUTE with a DATE of five bytes
+  packet seq=1 len=72 kind=ERR flushed
+    0000  ff 51 04 23 48 59 30 30 30 41 6e 61 6c 79 73 69  |.Q.#HY000Analysi|
+    0010  73 45 78 63 65 70 74 69 6f 6e 2c 20 6d 73 67 3a  |sException, msg:|
+    0020  20 49 6e 76 61 6c 69 64 20 62 69 6e 61 72 79 20  | Invalid binary |
+    0030  44 41 54 45 20 70 61 72 61 6d 65 74 65 72 20 6c  |DATE parameter l|
+    0040  65 6e 67 74 68 3a 20 35                          |ength: 5|
+--> COM_STMT_EXECUTE with a type that is not supported
+  packet seq=1 len=60 kind=ERR flushed
+    0000  ff 51 04 23 48 59 30 30 30 41 6e 61 6c 79 73 69  |.Q.#HY000Analysi|
+    0010  73 45 78 63 65 70 74 69 6f 6e 2c 20 6d 73 67 3a  |sException, msg:|
+    0020  20 55 6e 73 75 70 70 6f 72 74 65 64 20 4d 79 53  | Unsupported MyS|
+    0030  51 4c 20 74 79 70 65 3a 20 42 49 54              |QL type: BIT|
+--> COM_STMT_EXECUTE with an INT
+  packet seq=1 len=8 kind=OK flushed
+    0000  00 00 00 00 00 00 00 00                          |........|
+--> COM_QUERY select @a
+  packet seq=1 len=1 kind=PAYLOAD
+    0000  01                                               |.|
+  packet seq=2 len=24 kind=PAYLOAD
+    0000  03 64 65 66 00 00 00 02 40 61 00 0c 21 00 0b 00  |.def....@a..!...|
+    0010  00 00 03 00 00 00 00 00                          |........|
+  packet seq=3 len=3 kind=PAYLOAD
+    0000  02 34 32                                         |.42|
+  packet seq=4 len=8 kind=EOF flushed
+    0000  fe 00 00 00 00 00 00 00                          |........|
+
 === case com-stmt-close ===
 client capability: deprecate_eof=true multi_statements=false
 --> COM_STMT_CLOSE 1

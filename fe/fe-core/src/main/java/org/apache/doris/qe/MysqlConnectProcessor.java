@@ -41,13 +41,13 @@ import org.apache.doris.mysql.MysqlServerStatusFlag;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.AuthenticationProtocol;
+import org.apache.doris.mysql.protocol.MysqlBinaryParameters;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
@@ -242,11 +242,11 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                         }
                         MysqlSerializer value = MysqlSerializer.newInstance();
                         value.writeLenEncodedBytes(longData);
-                        l = Literal.getLiteralByMysqlType(type, isUnsigned, value.toByteBuffer());
+                        l = MysqlBinaryParameters.getLiteralByMysqlType(type, isUnsigned, value.toByteBuffer());
                         forwarded.writeBytes(value.toArray());
                     } else {
                         int start = packetBuf.position();
-                        l = Literal.getLiteralByMysqlType(type, isUnsigned, packetBuf);
+                        l = MysqlBinaryParameters.getLiteralByMysqlType(type, isUnsigned, packetBuf);
                         if (forwarded != null) {
                             forwarded.writeBytes(packetBuf.array(), packetBuf.arrayOffset() + start,
                                     packetBuf.position() - start);

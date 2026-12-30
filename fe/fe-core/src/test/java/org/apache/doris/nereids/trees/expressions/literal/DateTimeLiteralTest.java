@@ -17,8 +17,6 @@
 
 package org.apache.doris.nereids.trees.expressions.literal;
 
-import org.apache.doris.catalog.MysqlColType;
-import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -39,39 +37,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 class DateTimeLiteralTest {
-    @Test
-    void testMysqlTimestampKeepsMicrosecondRange() {
-        boolean previousEnableDateConversion = Config.enable_date_conversion;
-        try {
-            Config.enable_date_conversion = true;
-            ByteBuffer data = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
-            data.put((byte) 11)
-                    .putChar((char) 3022)
-                    .put((byte) 1)
-                    .put((byte) 2)
-                    .put((byte) 3)
-                    .put((byte) 4)
-                    .put((byte) 5)
-                    .putInt(123456)
-                    .flip();
-
-            Literal literal = Literal.getLiteralByMysqlType(
-                    MysqlColType.MYSQL_TYPE_DATETIME, false, data);
-
-            DateTimeV2Literal dateTime = Assertions.assertInstanceOf(DateTimeV2Literal.class, literal);
-            Assertions.assertEquals(DateTimeV2Type.MAX, dateTime.getDataType());
-            Assertions.assertEquals("3022-01-02 03:04:05.123456", dateTime.getStringValue());
-        } finally {
-            Config.enable_date_conversion = previousEnableDateConversion;
-        }
-    }
-
     @Test
     void reject() {
         // Assertions.assertThrows(IllegalArgumentException.class, () -> {

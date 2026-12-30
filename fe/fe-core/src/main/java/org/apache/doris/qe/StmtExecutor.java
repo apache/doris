@@ -71,7 +71,6 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlanProcess;
 import org.apache.doris.nereids.StatementContext;
@@ -2195,11 +2194,6 @@ public class StmtExecutor {
                 }
             }
         }));
-    }
-
-    public void sendStmtPrepareOK(int stmtId, List<String> labels, List<Slot> output) throws IOException {
-        MysqlProtocolAdapter.of(context).resultSender(context).sendStmtPrepareOK(stmtId, labels, output);
-        context.getState().setNoop();
     }
 
     public void sendResultSet(ResultSet resultSet) throws IOException {

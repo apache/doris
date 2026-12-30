@@ -17,11 +17,13 @@
 
 package org.apache.doris.qe.protocol;
 
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TMasterOpRequest;
 
 import java.io.IOException;
+import java.util.List;
 
 /**
  * What happens on the way of a statement to the client of a connection. Called by the thread that
@@ -57,6 +59,18 @@ public interface StatementDelivery {
     default void acceptBackendResult(ConnectContext ctx, BackendResult result) {
         throw new IllegalStateException("a " + ctx.getConnectType()
                 + " connection cannot pull a result from the backends");
+    }
+
+    /**
+     * Called by {@code PrepareCommand} when a {@link ClientRequest.Kind#PREPARE} request of the client has
+     * succeeded. The protocol sends the whole answer here: the id by which the client runs the statement
+     * from now on, the names of its parameters and the columns of its result. Not called on the master when
+     * it prepares the statement of a forwarded execution again: no client waits for that answer.
+     */
+    default void onPrepared(ConnectContext ctx, int stmtId, List<String> labels, List<Slot> output)
+            throws IOException {
+        throw new IllegalStateException("a " + ctx.getConnectType()
+                + " connection cannot answer a request to prepare a statement");
     }
 
     /**

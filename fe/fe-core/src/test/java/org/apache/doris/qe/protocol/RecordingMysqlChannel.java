@@ -77,15 +77,18 @@ public class RecordingMysqlChannel extends DummyMysqlChannel {
         }
     }
 
+    private static final int REQUEST_BUFFER_SIZE = 16 * 1024;
+
     private final Deque<ByteBuffer> inbound = new ArrayDeque<>();
     private final List<RecordedPacket> outbound = new ArrayList<>();
 
     /**
      * Queue one request packet. The buffer holds the payload only (command byte first), the way
-     * fetchOnePacket() hands it to the processor after stripping the header.
+     * fetchOnePacket() hands it to the processor after stripping the header. As there, most packets
+     * do not fill it: the debug log of a COM_STMT_EXECUTE prints the array behind the packet too.
      */
     public void queueRequest(byte[] payload) {
-        inbound.addLast(ByteBuffer.wrap(payload));
+        inbound.addLast(ByteBuffer.allocate(Math.max(REQUEST_BUFFER_SIZE, payload.length)).put(payload).flip());
     }
 
     public List<RecordedPacket> getOutbound() {

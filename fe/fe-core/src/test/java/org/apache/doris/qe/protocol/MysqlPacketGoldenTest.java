@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.List;
 
 /**
@@ -46,9 +47,10 @@ import java.util.List;
  * column definition passes every other unit test and only shows up as a hung or confused client.
  *
  * <p>The statement set is deliberately limited to what a frontend can answer on its own. Anything
- * that needs a backend belongs in the regression suites, not here -- in particular
- * {@code COM_STMT_EXECUTE}, which {@link org.apache.doris.qe.ConnectContext#supportHandleByFe()}
- * always sends to one, so the cursor-fetch packet boundaries live in {@code prepared_stmt_p0}.
+ * that needs a backend belongs in the regression suites, not here -- in particular a
+ * {@code COM_STMT_EXECUTE} of a query, which
+ * {@link org.apache.doris.qe.ConnectContext#supportHandleByFe()} always sends to one, so the
+ * cursor-fetch packet boundaries live in {@code prepared_stmt_p0}.
  *
  * <p>What is covered:
  * <ul>
@@ -63,9 +65,12 @@ import java.util.List;
  *   <li>multi-statement requests with and without {@code CLIENT_MULTI_STATEMENTS}, which decides
  *       whether the intermediate result set gets a terminator at all, ending in a query, in a
  *       {@code SET} and in a {@code BEGIN};</li>
- *   <li>connection commands: {@code COM_FIELD_LIST}, {@code COM_STMT_PREPARE},
- *       {@code COM_STMT_CLOSE}, {@code COM_SET_OPTION}, {@code COM_RESET_CONNECTION},
- *       {@code COM_PING}, {@code COM_INIT_DB}, {@code COM_STATISTICS}, an unknown command, and
+ *   <li>prepared statements: {@code COM_STMT_PREPARE} and {@code COM_STMT_EXECUTE} (both EOF
+ *       flavors), parameters sent with the execution or uploaded before it by
+ *       {@code COM_STMT_SEND_LONG_DATA}, and executions that fail;</li>
+ *   <li>connection commands: {@code COM_FIELD_LIST}, {@code COM_STMT_CLOSE},
+ *       {@code COM_SET_OPTION}, {@code COM_RESET_CONNECTION}, {@code COM_PING},
+ *       {@code COM_INIT_DB}, {@code COM_STATISTICS}, an unknown command, and
  *       {@code COM_QUIT};</li>
  *   <li>every command of a session that has to set its password first, which may send only some of
  *       them.</li>
@@ -89,6 +94,9 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
             MULTI_STATEMENT_CLIENT & ~MysqlCapability.Flag.CLIENT_MULTI_STATEMENTS.getFlagBit();
     private static final int LEGACY_EOF_CLIENT =
             MODERN_CLIENT & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
+
+    // The id of the first statement that a connection prepares.
+    private static final int FIRST_STATEMENT = Integer.MIN_VALUE;
 
     @Override
     protected void runBeforeAll() throws Exception {
@@ -167,7 +175,23 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
         cases.add(new GoldenCase("com-field-list", MODERN_CLIENT)
                 .add(fieldList(TABLE_NAME)));
         cases.add(new GoldenCase("com-stmt-prepare", MODERN_CLIENT)
-                .add(command("COM_STMT_PREPARE select ?", 0x16, "select ?")));
+                .add(prepare("select ?")));
+        cases.add(new GoldenCase("com-stmt-prepare-legacy-eof", LEGACY_EOF_CLIENT)
+                .add(prepare("select ?")));
+        cases.add(new GoldenCase("com-stmt-execute", MODERN_CLIENT)
+                .add(prepare("show databases like '" + DB_NAME + "'"))
+                .add(execute("without parameters", "")));
+        cases.add(new GoldenCase("com-stmt-execute-legacy-eof", LEGACY_EOF_CLIENT)
+                .add(prepare("show databases like '" + DB_NAME + "'"))
+                .add(execute("without parameters", "")));
+        cases.add(executionsWithParameters());
+        cases.add(new GoldenCase("com-stmt-execute-errors", MODERN_CLIENT)
+                .add(execute("of an unknown statement", ""))
+                .add(prepare("set @a = ?"))
+                .add(execute("with a DATE of five bytes", "00 01 0a 00 05 e8 07 02 1d 00"))
+                .add(execute("with a type that is not supported", "00 01 10 00 01 01"))
+                .add(execute("with an INT", "00 01 03 00 2a 00 00 00"))
+                .add(query("select @a")));
         cases.add(new GoldenCase("com-stmt-close", MODERN_CLIENT)
                 .add(stmtClose(1)));
         cases.add(new GoldenCase("com-set-option", MODERN_CLIENT)
@@ -186,6 +210,39 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
                 .add(command("COM_QUIT", 0x01, "")));
         cases.add(everyCommandOfASessionThatMustSetItsPassword());
         return cases;
+    }
+
+    // SET keeps the parameters in variables, so that the next request can read back what became of them.
+    private static GoldenCase executionsWithParameters() {
+        String[][] parameters = { // type, value
+                {"03 00", "fe ff ff ff"}, // INT -2
+                {"03 80", "fe ff ff ff"}, // unsigned INT 4294967294
+                {"05 00", "00 00 00 00 00 00 f8 bf"}, // DOUBLE -1.5
+                {"f6 00", "05 31 32 2e 33 30"}, // DECIMAL 12.30
+                {"0a 00", "04 e8 07 02 1d"}, // DATE 2024-02-29
+                {"0c 00", "0b e8 07 02 1d 0c 22 38 40 e2 01 00"}, // DATETIME 2024-02-29 12:34:56.123456
+                {"0b 00", "08 01 01 00 00 00 01 02 03"}, // TIME -25:02:03
+                {"fd 00", "06 e4 b8 ad e6 96 87"}, // string, the UTF-8 bytes of two Chinese characters
+                {"fd 00", null}, // string NULL, the ninth parameter and so in the second byte of the NULL bitmap
+                {"fc 00", "03 61 62 63"}}; // BLOB abc
+        StringBuilder types = new StringBuilder();
+        StringBuilder values = new StringBuilder();
+        for (String[] parameter : parameters) {
+            types.append(' ').append(parameter[0]);
+            values.append(parameter[1] == null ? "" : " " + parameter[1]);
+        }
+        String readBack = "select @i, @u, @f, @n, @d, @dt, @t, @s, @z, @b";
+        return new GoldenCase("com-stmt-execute-parameters", MODERN_CLIENT)
+                .add(prepare("set @i = ?, @u = ?, @f = ?, @n = ?, @d = ?, @dt = ?, @t = ?, @s = ?, @z = ?, @b = ?"))
+                .add(execute("with parameters", "00 01" + " 01" + types + values))
+                .add(query(readBack))
+                // The types of the first execution still hold. Now the first seven are NULL; the string and the BLOB
+                // were uploaded, one of them in two pieces, and only the value between them is in the packet.
+                .add(sendLongData(7, "6c 6f 6e 67"))
+                .add(sendLongData(9, "64 65"))
+                .add(sendLongData(9, "66"))
+                .add(execute("with uploaded parameters", "7f 00" + " 00" + " 01 7a"))
+                .add(query(readBack));
     }
 
     private static GoldenCase everyCommandOfASessionThatMustSetItsPassword() {
@@ -277,6 +334,26 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
         payload.write(tableBytes, 0, tableBytes.length);
         payload.write(0);
         return new Command("COM_FIELD_LIST " + table, payload.toByteArray());
+    }
+
+    private static Command prepare(String sql) {
+        return command("COM_STMT_PREPARE " + sql, 0x16, sql);
+    }
+
+    // Runs the first statement of the connection, without a cursor and once. The parameters are the rest of the packet:
+    // the NULL bitmap, whether the types follow, the types, and the values that are not NULL.
+    private static Command execute(String label, String parameters) {
+        byte[] bytes = HexFormat.ofDelimiter(" ").parseHex(parameters);
+        ByteBuffer payload = ByteBuffer.allocate(10 + bytes.length).order(ByteOrder.LITTLE_ENDIAN);
+        payload.put((byte) 0x17).putInt(FIRST_STATEMENT).put((byte) 0).putInt(1).put(bytes);
+        return new Command("COM_STMT_EXECUTE " + label, payload.array());
+    }
+
+    private static Command sendLongData(int parameter, String data) {
+        byte[] bytes = HexFormat.ofDelimiter(" ").parseHex(data);
+        ByteBuffer payload = ByteBuffer.allocate(7 + bytes.length).order(ByteOrder.LITTLE_ENDIAN);
+        payload.put((byte) 0x18).putInt(FIRST_STATEMENT).putShort((short) parameter).put(bytes);
+        return new Command("COM_STMT_SEND_LONG_DATA for parameter " + parameter, payload.array());
     }
 
     private static Command stmtClose(int stmtId) {

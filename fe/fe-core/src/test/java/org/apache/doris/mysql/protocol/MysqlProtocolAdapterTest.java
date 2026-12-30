@@ -293,6 +293,22 @@ public class MysqlProtocolAdapterTest {
     }
 
     @Test
+    public void testOnlyAMysqlConnectionAnswersARequestToPrepareAStatement() throws Exception {
+        RecordingMysqlChannel channel = new RecordingMysqlChannel();
+        ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
+        ctx.getProtocolAdapter().onPrepared(ctx, 7, Collections.singletonList("p"), Collections.emptyList());
+        // statement id 7, no columns, one parameter
+        Assertions.assertArrayEquals(new byte[] {0, 7, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                channel.getOutbound().get(0).getPayload());
+
+        ConnectContext flight = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
+        IllegalStateException refused = Assertions.assertThrows(IllegalStateException.class, () -> flight
+                .getProtocolAdapter().onPrepared(flight, 7, Collections.emptyList(), Collections.emptyList()));
+        Assertions.assertEquals("a ARROW_FLIGHT_SQL connection cannot answer a request to prepare a statement",
+                refused.getMessage());
+    }
+
+    @Test
     public void testAStatementStartsFromAnEmptyChannelAndARetryNeedsOne() throws Exception {
         RecordingMysqlChannel channel = new RecordingMysqlChannel();
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));

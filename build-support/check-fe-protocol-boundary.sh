@@ -87,7 +87,6 @@ mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlHa
 mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlSerializer
 mysql/privilege/Auth.java org.apache.doris.mysql.MysqlPassword
 mysql/privilege/UserManager.java org.apache.doris.mysql.MysqlPassword
-nereids/trees/expressions/literal/Literal.java org.apache.doris.mysql.MysqlProto
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel
@@ -103,7 +102,6 @@ qe/FEOpExecutor.java org.apache.doris.mysql.MysqlProto
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlResultSetEndPacket
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlSerializer
 qe/FEOpExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 '
 

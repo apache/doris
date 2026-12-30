@@ -23,6 +23,7 @@ import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -103,6 +104,18 @@ public class MysqlPreparedStatementForwardingTest {
                 Assertions.assertEquals(!wideInteger, reprepared.command.getPlaceholders().get(1).isUnsigned());
             }
         }
+    }
+
+    @Test
+    public void testTheMasterDoesNotAnswerWhenItPreparesTheStatementAgain() throws Exception {
+        ConnectContext master = new ConnectContext(null, true);
+        master.setStatementContext(new StatementContext());
+        master.setCommand(MysqlCommand.COM_STMT_PREPARE);
+        prepare(master).command.run(master, Mockito.mock(StmtExecutor.class));
+        // The follower would pass such an answer on to the client, which asked for an execution only.
+        Assertions.assertTrue(MysqlProtocolAdapter.of(master).proxyResultPackets().isEmpty());
+        // The state is the one that the execution starts with. NOOP would mean that the client has its answer.
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, master.getState().getStateType());
     }
 
     private PreparedStatementContext prepare(ConnectContext context) throws Exception {

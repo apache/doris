@@ -34,6 +34,7 @@ import org.apache.doris.mysql.MysqlSslContext;
 import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.ConnectProcessor;
@@ -114,6 +115,12 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     @Override
     public MysqlResultSender resultSender(ConnectContext ctx) {
         return new MysqlResultSender(ctx, this);
+    }
+
+    @Override
+    public void onPrepared(ConnectContext ctx, int stmtId, List<String> labels, List<Slot> output)
+            throws IOException {
+        resultSender(ctx).sendStmtPrepareOK(stmtId, labels, output);
     }
 
     @Override
