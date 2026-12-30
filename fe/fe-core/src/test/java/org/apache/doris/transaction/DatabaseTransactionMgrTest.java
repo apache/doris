@@ -28,6 +28,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.load.DeleteInfo;
@@ -168,6 +169,29 @@ public class DatabaseTransactionMgrTest {
     }
 
     @Test
+    public void testAbortDuringCommitCallback() throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("abort_during_commit", LoadJobSourceType.FRONTEND, false);
+        TxnStateChangeCallback callback = Mockito.mock(TxnStateChangeCallback.class);
+        Mockito.when(callback.getId()).thenReturn(state.getTransactionId());
+        registerAbortCallback(state, callback);
+        Mockito.doAnswer(invocation -> {
+            abort(state, false);
+            return null;
+        }).when(callback).beforeCommitted(state);
+
+        Table table = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1)
+                .getTableOrMetaException(CatalogTestUtil.testTableId1);
+        Assertions.assertThrows(TransactionCommitFailedException.class,
+                () -> masterTransMgr.commitTransactionWithoutLock(CatalogTestUtil.testDbId1,
+                        Lists.newArrayList(table), state.getTransactionId(),
+                        GlobalTransactionMgrTest.generateTabletCommitInfos(CatalogTestUtil.testTabletId1, allBackends),
+                        null));
+        Assert.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
+        Mockito.verify(callback).afterCommitted(state, false);
+    }
+
+    @Test
     public void testRejectedAbortReleasesRoutineLoadLock() throws UserException {
         FakeEnv.setEnv(masterEnv);
         TransactionState state = beginAbortTestTransaction("routine_committed", LoadJobSourceType.ROUTINE_LOAD_TASK,
@@ -195,7 +219,8 @@ public class DatabaseTransactionMgrTest {
         Assert.assertSame(editLogFailure, failure);
         Assert.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
         Mockito.verify(job).beforeAborted(state);
-        Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(false), Mockito.anyString());
+        // The abort now completes in memory before the edit is submitted.
+        Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(true), Mockito.anyString());
         Assert.assertFalse("failed edit-log write should release the Routine Load write lock", lock.isWriteLocked());
     }
 
@@ -317,6 +342,11 @@ public class DatabaseTransactionMgrTest {
         new MockUp<EditLog>() {
             @Mock
             public void logInsertTransactionState(TransactionState transactionState) {
+                throw failure;
+            }
+
+            @Mock
+            public EditLog.EditLogItem submitEdit(short op, Writable writable) {
                 throw failure;
             }
         };
