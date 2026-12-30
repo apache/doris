@@ -36,15 +36,43 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         assertSparkDorisResultEquals(reference("select id, x, x * 2, extra from ${created} order by id"),
                 sql("select * from generated_by_doris order by id"))
 
-        sql "drop table if exists mismatched_width"
-        test {
-            sql "create table mismatched_width (x int, g bigint generated always as (x))"
-            exception "Generated expression type does not match column g"
+        sql "drop table if exists integral_generation"
+        sql """create table integral_generation (id int, x int, y bigint,
+                wide bigint generated always as (x), narrow int generated always as (y),
+                doubled bigint generated always as (x * 2))"""
+        sql """insert into integral_generation (id, x, y)
+                values (1, 10, 2147483647), (2, null, null), (3, -1, -2147483648)"""
+        sql "insert into integral_generation values (4, 5, 6, 5, 6, 10)"
+        def integralVersion = sql('select max(version) from `integral_generation$history`')
+        def oldStrict = sql("select @@enable_strict_cast")[0][0]
+        try {
+            sql "set enable_strict_cast = false"
+            test {
+                sql "insert into integral_generation (id, x, y) values (5, 1, 2147483648)"
+                exception "can't cast to INT, overflow"
+            }
+            test {
+                sql """insert into integral_generation (id, x, y)
+                       select number + 6, 1, number + 2147483647 from numbers('number'='2')"""
+                exception "out of range for type int"
+            }
+            test {
+                sql "insert into integral_generation values (6, 7, 8, 7, 9, 14)"
+                exception "Generated column mismatch"
+            }
+        } finally {
+            sql "set enable_strict_cast = ${oldStrict}"
         }
-        test {
-            sql "create table mismatched_width (x bigint, g int generated always as (x))"
-            exception "Generated expression type does not match column g"
-        }
+        assertEquals(integralVersion, sql('select max(version) from `integral_generation$history`'))
+        String integers = "delta.`${support.warehouse}/m7_generated/integral_generation`"
+        reference("alter table ${integers} add columns (extra int)")
+        reference("insert into ${integers} (id, x, y) values (7, 21, 42)")
+        sql "refresh table integral_generation"
+        // Every written row, including rows with NULL inputs, must satisfy the generation equations.
+        assertSparkDorisResultEquals(reference("""select id, cast(x as bigint), cast(y as int), cast(x as bigint) * 2
+                from ${integers} order by id"""),
+                sql("""select id, wide, narrow, doubled from integral_generation
+                       where (wide <=> x) and (narrow <=> y) and (doubled <=> x * 2) order by id"""))
 
         sql "drop table if exists generated_escapes"
         def previousMode = sql("select @@sql_mode")[0][0]

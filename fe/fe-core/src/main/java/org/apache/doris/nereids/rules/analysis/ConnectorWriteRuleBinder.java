@@ -30,7 +30,6 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
-import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -47,7 +46,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -60,7 +58,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV3Type;
-import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.SqlModeHelper;
 
@@ -117,10 +114,15 @@ public final class ConnectorWriteRuleBinder {
             if (index == null) {
                 throw new AnalysisException("Unknown generated column " + name);
             }
-            Expression resolved = resolve(entry.getValue(), ordinary);
-            Expression computed = analyze(resolved, child, context);
             DataType type = DataType.fromCatalogType(columns.get(index - offset).getType());
-            validateGenerationType(name, resolved, computed.getDataType(), type);
+            Expression parsed = parseStoredExpression(portableGenerationSql(entry.getValue(), false));
+            // The outer result cast is applied strictly below, even in a non-strict session. Never
+            // unwrap TRY_CAST, a cast to a different type or an intermediate arithmetic cast.
+            if (type.isIntegralType() && parsed.getClass() == Cast.class && type.equals(parsed.getDataType())) {
+                parsed = parsed.child(0);
+            }
+            Expression computed = analyze(resolve(parsed, ordinary), child, context);
+            validateGenerationType(name, computed.getDataType(), type);
             if (!computed.getDataType().equals(type)) {
                 // An implicit narrowing must never turn a non-null expression into a null generated value.
                 computed = new Cast(computed, type, true, true);
@@ -150,7 +152,8 @@ public final class ConnectorWriteRuleBinder {
             Map<String, Slot> row = slots(result.getOutput(), positions);
             Set<Expression> checks = new LinkedHashSet<>();
             for (var entry : rules.getChecks().entrySet()) {
-                Expression predicate = analyze(resolve(entry.getValue(), row), result, context);
+                Expression parsed = parseStoredExpression(portableGenerationSql(entry.getValue(), false));
+                Expression predicate = analyze(resolve(parsed, row), result, context);
                 if (!predicate.getDataType().isBooleanType()) {
                     throw new AnalysisException("Connector check requires a boolean expression: " + entry.getKey());
                 }
@@ -176,33 +179,18 @@ public final class ConnectorWriteRuleBinder {
     }
 
     /** Reject definitions at CREATE time that the connector writer could never bind. */
-    public static void validateGenerationType(String name, Expression resolved, DataType actual, DataType target) {
-        // Persisted SQL has no implicit sink cast. Check it before Nereids widens arithmetic operands,
-        // even when the wider Doris result happens to match the declared type.
-        if (actual.isIntegralType()) {
-            actual = integralResultType(resolved);
-        }
-        // A connector can expose CHAR and VARCHAR as STRING in the pinned write schema.
-        if (!actual.equals(target) && !(actual.isStringLikeType() && target.isStringLikeType())) {
+    public static void validateGenerationType(String name, DataType actual, DataType target) {
+        // Integral widths may differ before assignment. The result must be exactly representable
+        // in the declared column. CHAR and VARCHAR can appear as STRING in the writer schema.
+        if (!actual.equals(target) && !(actual.isIntegralType() && target.isIntegralType())
+                && !(actual.isStringLikeType() && target.isStringLikeType())) {
             throw new AnalysisException("Generated expression type does not match column " + name);
         }
     }
 
-    private static DataType integralResultType(Expression expr) {
-        if (expr instanceof BinaryArithmetic binary) {
-            return binary.getDataTypeForOthers(integralResultType(binary.left()), integralResultType(binary.right()));
-        }
-        // The supported calendar functions return INT in Spark SQL. Unsuffixed integer literals
-        // also start at INT there, whereas the Doris parser chooses the smallest fitting type.
-        if (expr instanceof UnboundFunction || expr instanceof IntegerLikeLiteral
-                && (expr.getDataType().isTinyIntType() || expr.getDataType().isSmallIntType())) {
-            return IntegerType.INSTANCE;
-        }
-        return expr.getDataType();
-    }
-
     /** Persist the validated expression in the SQL subset shared by the writers. */
-    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns) {
+    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns,
+            DataType target) {
         validate(expression);
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> portableGenerationSql(sql, true));
         if (!parseStoredExpression(stored).equals(expression)) {
@@ -213,8 +201,12 @@ public final class ConnectorWriteRuleBinder {
                 throw new AnalysisException("Cannot reference another generated column: " + ref.getName());
             }
         });
+        if (target.isIntegralType()) {
+            // Persist the declared result width instead of predicting another writer's type promotion.
+            return "CAST((" + stored + ") AS " + target.toSql() + ")";
+        }
         if (expression instanceof DecimalV3Literal decimal) {
-            // Spark otherwise infers DOUBLE for 1E0, and INT for its plain spelling 1.
+            // Preserve precision and scale across different interpretations of exponent literals.
             DecimalV3Type type = (DecimalV3Type) decimal.getDataType();
             return "CAST(" + decimal.getStringValue() + " AS DECIMAL("
                     + type.getPrecision() + "," + type.getScale() + "))";
@@ -257,8 +249,7 @@ public final class ConnectorWriteRuleBinder {
         return parsed instanceof UnboundAlias ? parsed.child(0) : parsed;
     }
 
-    private static Expression resolve(String sql, Map<String, Slot> slots) {
-        Expression parsed = parseStoredExpression(portableGenerationSql(sql, false));
+    private static Expression resolve(Expression parsed, Map<String, Slot> slots) {
         validate(parsed);
         return parsed.rewriteDownShortCircuit(node -> {
             if (!(node instanceof UnboundSlot ref)) {

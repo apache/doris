@@ -109,7 +109,7 @@ public class CreateTableInfoToConnectorRequestConverterTest {
         CreateTableInfo info = stubInfo("t", Arrays.asList(id, out), null, null, "",
                 Collections.emptyMap(), false);
         ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
-        Assertions.assertEquals(ImmutableMap.of("derived", "id"), request.getGeneratedColumns());
+        Assertions.assertEquals(ImmutableMap.of("derived", "CAST((id) AS INT)"), request.getGeneratedColumns());
         Assertions.assertNull(request.getColumns().get(1).getDefaultValueSql());
     }
 

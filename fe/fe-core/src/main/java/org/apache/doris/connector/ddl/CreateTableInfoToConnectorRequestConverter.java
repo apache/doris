@@ -99,7 +99,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
             def.getGeneratedColumnDesc().ifPresent(desc -> {
                 // CompoundPredicate.toSql() uses AND[...] and OR[...], which are not executable SQL.
                 generated.put(def.getName(), ConnectorWriteRuleBinder.generationSql(
-                        desc.getOriginalSql(), desc.getExpression(), ordinary));
+                        desc.getOriginalSql(), desc.getExpression(), ordinary, def.getType()));
             });
         }
         return generated;

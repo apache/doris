@@ -23,13 +23,12 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.trees.expressions.Multiply;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
-import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
@@ -86,17 +85,28 @@ class ConnectorWriteRuleBinderTest {
 
     @Test
     void acceptsCompatibleWriterTypesAndRejectsAnUnwritableGeneration() {
-        var n = new SlotReference("n", IntegerType.INSTANCE);
-        var s = new SlotReference("s", VarcharType.createVarcharType(10));
-        ConnectorWriteRuleBinder.validateGenerationType("s", s, s.getDataType(), StringType.INSTANCE);
-        for (var target : List.of(TinyIntType.INSTANCE, BigIntType.INSTANCE, DoubleType.INSTANCE)) {
-            Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.validateGenerationType(
-                    "f", n, n.getDataType(), target));
-        }
-        var doubled = new Multiply(n, new TinyIntLiteral((byte) 2));
-        ConnectorWriteRuleBinder.validateGenerationType("g", doubled, BigIntType.INSTANCE, IntegerType.INSTANCE);
+        ConnectorWriteRuleBinder.validateGenerationType("s", VarcharType.createVarcharType(10), StringType.INSTANCE);
+        ConnectorWriteRuleBinder.validateGenerationType("g", BigIntType.INSTANCE, IntegerType.INSTANCE);
+        ConnectorWriteRuleBinder.validateGenerationType("g", IntegerType.INSTANCE, BigIntType.INSTANCE);
         Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.validateGenerationType(
-                "g", doubled, BigIntType.INSTANCE, BigIntType.INSTANCE));
+                "f", IntegerType.INSTANCE, DoubleType.INSTANCE));
+    }
+
+    @Test
+    void enforcesDeclaredWidthForStoredAndUncastExpressions() {
+        var input = new LogicalEmptyRelation(new RelationId(1), List.of(
+                new SlotReference("operation", BigIntType.INSTANCE), new SlotReference("derived", IntegerType.INSTANCE)));
+        var columns = List.of(new Column("operation", BigIntType.INSTANCE.toCatalogDataType()), COLUMNS.get(1));
+        for (String sql : List.of("operation", "CAST((operation) AS INT)")) {
+            var rules = new ConnectorWriteRules(Map.of("derived", sql), Map.of());
+            Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input),
+                    input, columns, Set.of("operation"), false);
+            LogicalProject<?> output = Assertions.assertInstanceOf(LogicalProject.class, result);
+            Cast cast = Assertions.assertInstanceOf(Cast.class, output.getProjects().get(1).child(0));
+            Assertions.assertEquals(IntegerType.INSTANCE, cast.getDataType());
+            Assertions.assertTrue(cast.isStrict());
+            Assertions.assertEquals(input.getOutput().get(0), cast.child(0));
+        }
     }
 
     @Test
@@ -106,11 +116,13 @@ class ConnectorWriteRuleBinderTest {
         var escaped = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> parser.parseExpression(sql));
         var literal = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
                 () -> parser.parseExpression(sql));
-        Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(sql, escaped, Set.of()));
+        Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(
+                sql, escaped, Set.of(), StringType.INSTANCE));
         Assertions.assertThrows(AnalysisException.class,
-                () -> ConnectorWriteRuleBinder.generationSql(sql, literal, Set.of()));
+                () -> ConnectorWriteRuleBinder.generationSql(sql, literal, Set.of(), StringType.INSTANCE));
+        var decimal = parser.parseExpression("(1E0)");
         Assertions.assertEquals("CAST(1 AS DECIMAL(1,0))",
-                ConnectorWriteRuleBinder.generationSql("1E0", parser.parseExpression("(1E0)"), Set.of()));
+                ConnectorWriteRuleBinder.generationSql("1E0", decimal, Set.of(), decimal.getDataType()));
     }
 
     @Test
@@ -118,7 +130,8 @@ class ConnectorWriteRuleBinderTest {
         NereidsParser parser = new NereidsParser();
         String sql = "`a||b` = 'O''Brien'||(active&&`a||b` = 'a&&b')";
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () ->
-                ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql), Set.of("a||b", "active")));
+                ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql),
+                        Set.of("a||b", "active"), BooleanType.INSTANCE));
         Assertions.assertEquals("`a||b` = 'O\\'Brien' OR (active AND `a||b` = 'a&&b')", stored);
     }
 
@@ -180,7 +193,8 @@ class ConnectorWriteRuleBinderTest {
     @Test
     void rejectsUnknownReferencesNonDeterminismAndNonBooleanChecksBeforeBinding() {
         var input = input(false);
-        for (String sql : List.of("missing", "derived", "db.operation", "rand()", "remote_udf(operation)")) {
+        for (String sql : List.of("missing", "derived", "db.operation", "rand()", "remote_udf(operation)",
+                "try_cast(operation as int)", "cast(operation as bigint)", "cast(operation as int) + 1")) {
             var rules = new ConnectorWriteRules(Map.of("derived", sql), Map.of());
             Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.apply(
                     rules, MemoTestUtils.createCascadesContext(input), input, COLUMNS, Set.of(), false), sql);
