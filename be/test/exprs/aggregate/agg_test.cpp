@@ -42,6 +42,7 @@
 #include "exprs/aggregate/aggregate_function_topn.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/column_helper.h"
 
 const int agg_test_batch_size = 4096;
 
@@ -228,6 +229,57 @@ TEST(AggTest, topn_array_insert_result_into_vec_test) {
     for (auto place : places) {
         agg_function->destroy(place);
     }
+}
+
+TEST(AggTest, NullableSinglePlaceBatches) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_sum(factory);
+    auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto fn = factory.get("sum", {type}, nullptr, true, -1);
+    ASSERT_NE(fn, nullptr);
+    Arena arena;
+    auto* place = arena.alloc(fn->size_of_data());
+    fn->create(place);
+    auto result = type->create_column();
+    auto add_batch = [&](const ColumnPtr& input) {
+        const IColumn* columns[] = {input.get()};
+        fn->add_batch_single_place(input->size(), place, columns, arena);
+        fn->insert_result_into(place, *result);
+    };
+
+    auto all_null = ColumnHelper::create_nullable_column<DataTypeInt64>({10, 20}, {1, 1});
+    add_batch(all_null);
+    add_batch(ColumnHelper::create_nullable_column<DataTypeInt64>({7, 99, -3}, {0, 1, 0}));
+    add_batch(all_null);
+    fn->destroy(place);
+
+    auto expected = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 4, 4}, {1, 0, 0});
+    EXPECT_TRUE(ColumnHelper::column_equal(std::move(result), expected));
+}
+
+TEST(AggTest, NullableSinglePlaceWindowNullCount) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_sum(factory);
+    auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto fn = factory.get("sum", {type}, nullptr, true, -1,
+                          {.is_window_function = true, .column_names = {}});
+    ASSERT_NE(fn, nullptr);
+    Arena arena;
+    auto* place = arena.alloc(fn->size_of_data());
+    fn->create(place);
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({7, 9, 11}, {0, 1, 1});
+    const IColumn* columns[] = {input.get()};
+    fn->add_batch_single_place(2, place, columns, arena);
+
+    // Sliding [7, NULL] to [NULL, NULL] must count the NULL retained from the first frame.
+    UInt8 use_null_result = false;
+    UInt8 reuse = true;
+    fn->execute_function_with_incremental(0, 3, 1, 3, place, columns, arena, false, true, true,
+                                          &use_null_result, &reuse);
+    auto result = type->create_column();
+    fn->insert_result_into(place, *result);
+    fn->destroy(place);
+    EXPECT_TRUE(result->is_null_at(0));
 }
 
 TEST(AggTest, window_function_test) {
