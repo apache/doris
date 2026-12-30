@@ -76,7 +76,15 @@ public final class DorisSqlParser {
 
     /** Build a freshly configured lexer for advanced callers that want to walk tokens directly. */
     public DorisLexer newLexer(String sql) {
+        return newLexer(sql, noBackslashEscapes);
+    }
+
+    /** Create the same lexer for standalone parsing and FE callers with a session SQL mode. */
+    public static DorisLexer newLexer(String sql, boolean noBackslashEscapes) {
         DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
+        if (!CaseInsensitiveStream.isKnownAscii(lexer.getInputStream())) {
+            lexer.setInterpreter(new DorisLexerATNSimulator(lexer));
+        }
         lexer.isNoBackslashEscapes = noBackslashEscapes;
         return lexer;
     }

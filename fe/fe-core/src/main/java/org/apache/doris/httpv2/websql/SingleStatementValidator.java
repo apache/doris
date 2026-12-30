@@ -20,8 +20,8 @@ package org.apache.doris.httpv2.websql;
 import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.MultiStatementsContext;
-import org.apache.doris.nereids.parser.CaseInsensitiveStream;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.sqlparser.DorisSqlParser;
 
 import org.antlr.v4.runtime.CommonTokenStream;
 
@@ -44,8 +44,7 @@ public final class SingleStatementValidator {
         }
 
         try {
-            DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
-            lexer.isNoBackslashEscapes = noBackslashEscapes;
+            DorisLexer lexer = DorisSqlParser.newLexer(sql, noBackslashEscapes);
             CommonTokenStream tokens = new CommonTokenStream(lexer);
             MultiStatementsContext parsed = (MultiStatementsContext) NereidsParser.toAst(
                     tokens, DorisParser::multiStatements);
