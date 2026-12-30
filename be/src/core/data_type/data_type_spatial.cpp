@@ -17,6 +17,9 @@
 
 #include "core/data_type/data_type_spatial.h"
 
+#include <gen_cpp/Exprs_types.h>
+#include <gen_cpp/Types_types.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>

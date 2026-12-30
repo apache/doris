@@ -65,11 +65,10 @@ public class HiveConnectorWeightGovernanceTest {
             List<HiveFileStatus> files = connector.fileListingCacheForTest().listDataFiles("db", "t", PARTITION_DIR, fs);
             Assertions.assertEquals(files,
                     connector.fileListingCacheForTest().listDataFiles("db", "t", PARTITION_DIR, fs));
-            List<ConnectorPartitionInfo> partitions = partitions(100);
-            Assertions.assertSame(partitions, connector.partitionViewCacheForTest().get(PARTITION_VIEW_KEY,
-                    () -> partitions));
-            Assertions.assertSame(partitions, connector.partitionViewCacheForTest().get(PARTITION_VIEW_KEY,
-                    () -> partitions(100)), "an admitted partition view must be served from the cache");
+            HivePartitionView view = partitionView(100);
+            Assertions.assertSame(view, connector.partitionViewCacheForTest().get(PARTITION_VIEW_KEY, () -> view));
+            Assertions.assertSame(view, connector.partitionViewCacheForTest().get(PARTITION_VIEW_KEY,
+                    () -> partitionView(100)), "an admitted partition view must be served from the cache");
 
             long fileWeight = file.metrics().getEstimatedWeight();
             long summaryWeight = summary.metrics().getEstimatedWeight();
@@ -105,13 +104,15 @@ public class HiveConnectorWeightGovernanceTest {
         }
     }
 
-    private static List<ConnectorPartitionInfo> partitions(int count) {
+    private static HivePartitionView partitionView(int count) {
+        List<String> names = new ArrayList<>(count);
         List<ConnectorPartitionInfo> partitions = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             String value = String.valueOf(i);
+            names.add("dt=" + value);
             partitions.add(new ConnectorPartitionInfo("dt=" + value,
                     Collections.singletonMap("dt", value), Collections.emptyMap()));
         }
-        return partitions;
+        return new HivePartitionView(names, Collections.singletonList("dt"), partitions);
     }
 }

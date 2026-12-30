@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <netinet/in.h>
 
 #include <atomic>
@@ -89,29 +88,8 @@ enum class DataDirType {
     DATA_CACHE_DIR,
 };
 
-struct DataDirInfo {
-    std::string path;
-    size_t path_hash = 0;
-    int64_t disk_capacity = 1; // actual disk capacity
-    int64_t available = 0;     // available space, in bytes unit
-    int64_t local_used_capacity = 0;
-    int64_t remote_used_capacity = 0;
-    int64_t trash_used_capacity = 0;
-    bool is_used = false;                                      // whether available mark
-    TStorageMedium::type storage_medium = TStorageMedium::HDD; // Storage medium type: SSD|HDD
-    DataDirType data_dir_type = DataDirType::OLAP_DATA_DIR;
-    std::string metric_name;
-};
-
-// Sort DataDirInfo by available space.
-struct DataDirInfoLessAvailability {
-    bool operator()(const DataDirInfo& left, const DataDirInfo& right) const {
-        return left.available < right.available;
-    }
-};
-
 struct TabletInfo {
-    TabletInfo(TTabletId in_tablet_id, UniqueId in_uid)
+    TabletInfo(int64_t in_tablet_id, UniqueId in_uid)
             : tablet_id(in_tablet_id), tablet_uid(in_uid) {}
 
     bool operator<(const TabletInfo& right) const {
@@ -128,15 +106,15 @@ struct TabletInfo {
         return ss.str();
     }
 
-    TTabletId tablet_id;
+    int64_t tablet_id;
     UniqueId tablet_uid;
 };
 
 struct TabletSize {
-    TabletSize(TTabletId in_tablet_id, size_t in_tablet_size)
+    TabletSize(int64_t in_tablet_id, size_t in_tablet_size)
             : tablet_id(in_tablet_id), tablet_size(in_tablet_size) {}
 
-    TTabletId tablet_id;
+    int64_t tablet_id;
     size_t tablet_size;
 };
 

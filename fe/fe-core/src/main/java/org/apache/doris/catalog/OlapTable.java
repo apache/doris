@@ -610,7 +610,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         List<Column> newDistributionColumns = distributionInfo.getDistributionColumns()
                 .stream()
                 .map(Column::getName)
-                .map(this::getBaseColumn)
+                .map(colName -> Preconditions.checkNotNull(
+                        getBaseColumn(colName, true),
+                        "Distribution column %s not found in base schema of table %s", colName, this.name))
                 .map(Column::new)
                 .collect(Collectors.toList());
 
@@ -2583,8 +2585,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             if (!column.isVisible() && !column.isKey()) {
                 continue;
             }
-            Preconditions.checkState(!column.getType().isVariantType(),
-                    "changelog does not support VARIANT column: " + column.getName());
             Preconditions.checkState(!column.isAutoInc(),
                     "changelog does not support AUTO_INCREMENT column: " + column.getName());
             if (column.isKey()) {
@@ -2655,7 +2655,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public Column getBaseColumn(String columnName) {
-        for (Column column : getBaseSchema()) {
+        return getBaseColumn(columnName, Util.showHiddenColumns());
+    }
+
+    public Column getBaseColumn(String columnName, boolean full) {
+        for (Column column : getBaseSchema(full)) {
             if (column.getName().equalsIgnoreCase(columnName)) {
                 return column;
             }

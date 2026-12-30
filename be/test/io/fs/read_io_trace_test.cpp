@@ -17,6 +17,7 @@
 
 #include "io/fs/read_io_trace.h"
 
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 

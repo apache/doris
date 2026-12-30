@@ -15,14 +15,18 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <utility>
 #include <vector>
 
 #include "common/check.h"
 #include "common/status.h"
+#include "core/custom_allocator.h"
+#include "format_v2/parquet/selection_mask_compaction.h"
 
 namespace doris::format::parquet {
 
@@ -106,7 +110,7 @@ public:
     bool is_set() const { return _data != nullptr; }
 
     Index* data() {
-        _materialize_identity();
+        _materialize_identity(_size);
         // A mutable pointer can change indices without set_index(), so identity can no longer be
         // proven until resize() rebuilds it. This keeps the O(1) dense fast path conservative.
         _identity = false;
@@ -125,12 +129,35 @@ public:
     }
 
     void set_index(size_t idx, Index value) {
-        _materialize_identity();
+        _materialize_identity(_size);
         _data[idx] = value;
         if (value != idx) {
             _identity = false;
         }
         ++_generation;
+    }
+
+    // Append ordered bitmap words after resize(). Only the first 'kept' indices
+    // are live, so the first gap needs no identity fill for the rest of the batch.
+    size_t append_mask(size_t kept, size_t first, uint64_t mask) {
+        if (!mask) return kept;
+        DCHECK_LE(kept, first);
+        DCHECK_LE(first + std::bit_width(mask), _size);
+        if (!_data && first == kept && (mask & (mask + 1)) == 0) {
+            return kept + std::popcount(mask); // A contiguous prefix is still implicit.
+        }
+        _materialize_identity(kept);
+        _identity = false;
+        ++_generation;
+        if (mask == UINT64_MAX) {
+            std::iota(_data + kept, _data + kept + 64, static_cast<Index>(first));
+            return kept + 64;
+        }
+        do {
+            _data[kept++] = static_cast<Index>(first + std::countr_zero(mask));
+            mask &= mask - 1;
+        } while (mask);
+        return kept;
     }
 
     size_t compact_with_row_filter(const uint8_t* filter, size_t count) {
@@ -215,7 +242,7 @@ public:
     }
 
 private:
-    void _materialize_identity() {
+    void _materialize_identity(size_t prefix) {
         if (_data != nullptr) {
             return;
         }
@@ -223,7 +250,7 @@ private:
             _owned.resize(_size);
         }
         _data = _owned.data();
-        for (size_t idx = 0; idx < _size; ++idx) {
+        for (size_t idx = 0; idx < prefix; ++idx) {
             _data[idx] = static_cast<Index>(idx);
         }
     }
@@ -231,12 +258,23 @@ private:
     size_t _compact(const uint8_t* filter, size_t count, bool filter_uses_row_index) {
         DORIS_CHECK(filter != nullptr);
         DORIS_CHECK(count <= _size);
-        Index* source = _data;
-        if (_data == nullptr) {
+        const Index* source = _data;
+        if (source == nullptr) {
             if (_owned.size() < _size) {
                 _owned.resize(_size);
             }
             _data = _owned.data();
+        }
+        // A position mask is contiguous even when the selected row indices are sparse.
+        if (!filter_uses_row_index && count >= 32 && count <= std::numeric_limits<Index>::max() &&
+            detail::supports_parquet_mask_compress()) {
+            const auto result =
+                    detail::compact_parquet_selection_mask(_data, source, filter, count);
+            _identity = result.identity;
+            ++_generation;
+            return result.count;
+        }
+        if (source == nullptr) {
             // An implicit identity maps both filter coordinate systems to the same position.
             // Specialize this first compaction so split batches do not pay source/coordinate
             // branches for every row after already avoiding identity materialization.
@@ -259,7 +297,7 @@ private:
         size_t output = 0;
         bool remains_identity = true;
         for (size_t position = 0; position < count; ++position) {
-            const Index row = source == nullptr ? static_cast<Index>(position) : source[position];
+            const Index row = source[position];
             const size_t filter_position = filter_uses_row_index ? row : position;
             if (filter[filter_position] != 0) {
                 _data[output] = row;
@@ -274,13 +312,13 @@ private:
         return output;
     }
 
-    std::vector<Index> _owned;
+    DorisVector<Index> _owned;
     Index* _data = nullptr;
     size_t _size = 0;
     bool _identity = true;
     bool _mutable_data_exposed = false;
     uint64_t _generation = 0;
-    mutable std::vector<uint8_t> _filter;
+    mutable DorisVector<uint8_t> _filter;
     mutable uint64_t _filter_generation = std::numeric_limits<uint64_t>::max();
     mutable size_t _filter_count = 0;
     mutable int64_t _filter_batch_rows = -1;

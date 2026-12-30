@@ -113,7 +113,7 @@ suite("test_compaction_agg_keys") {
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
 
-            (code, out, err) = curl("GET", tablet.CompactionStatus)
+            (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
 
             assertEquals(code, 0)

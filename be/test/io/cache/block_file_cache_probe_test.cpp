@@ -24,6 +24,7 @@
 
 #include "io/cache/async_cache_write_manager.h"
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 

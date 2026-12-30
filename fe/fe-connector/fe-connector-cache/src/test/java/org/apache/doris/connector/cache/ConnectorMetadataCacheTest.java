@@ -20,8 +20,17 @@ package org.apache.doris.connector.cache;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -296,5 +305,103 @@ public class ConnectorMetadataCacheTest {
 
         String recovered = cache.get(key("db", "t", 5L, 1L), () -> "recovered");
         Assertions.assertEquals("recovered", recovered, "a failed load must not be cached");
+    }
+
+    @Test
+    public void derivedValueIsServedOnlyForTheSourceItWasDerivedFrom() {
+        AtomicInteger loads = new AtomicInteger();
+        ConnectorMetadataCache<String> cache = newCache();
+
+        // A value derived from the listing "v1", then a reader that holds the reloaded listing "v2": the cached value
+        // is replaced, and readers of "v2" share the new one. MUTATION: serving the cached value unchecked, or not
+        // caching the replacement -> red.
+        Assertions.assertEquals("view of v1", derived(cache, "v1", loads));
+        Assertions.assertEquals("view of v2", derived(cache, "v2", loads));
+        Assertions.assertEquals("view of v2", derived(cache, "v2", loads));
+        Assertions.assertEquals(2, loads.get(), "one load per source");
+
+        // A slower reader that still holds "v1" gets the value of its own source, and does not leave it to others.
+        Assertions.assertEquals("view of v1", derived(cache, "v1", loads));
+        Assertions.assertEquals("view of v2", derived(cache, "v2", loads));
+    }
+
+    @Test
+    public void valueLoadedMeanwhileFromAnotherSourceIsNotServed() {
+        // While this reader finds the cached value outdated, a reader of the listing "v3" replaces it. This reader
+        // must get the value of its own source and leave the other one cached. MUTATION: serving the second read
+        // unchecked -> "view of v3" -> red.
+        AtomicInteger loads = new AtomicInteger();
+        ConnectorMetadataCache<String> cache = newCache();
+        derived(cache, "v1", loads);
+        String served = cache.get(key("db", "t", -1L, -1L), value -> {
+            if (value.equals("view of v1")) {
+                derived(cache, "v3", loads);
+            }
+            return value.equals("view of v2");
+        }, () -> "view of v2");
+        Assertions.assertEquals("view of v2", served);
+        loads.set(0);
+        Assertions.assertEquals("view of v3", derived(cache, "v3", loads));
+        Assertions.assertEquals(0, loads.get());
+    }
+
+    @Test
+    public void readersOfTheSameNewSourceShareOneLoad() throws Exception {
+        // Every reader finds the outdated value at once; only one of them derives the new one. MUTATION: each reader
+        // loading for itself -> loads == READERS -> red.
+        int readers = 8;
+        AtomicInteger loads = new AtomicInteger();
+        ConnectorMetadataCache<String> cache = newCache();
+        derived(cache, "v1", loads);
+        loads.set(0);
+        CyclicBarrier allReadTheOutdatedValue = new CyclicBarrier(readers);
+        ExecutorService executor = Executors.newFixedThreadPool(readers);
+        try {
+            List<Future<String>> results = new ArrayList<>();
+            for (int i = 0; i < readers; i++) {
+                AtomicBoolean first = new AtomicBoolean(true);
+                results.add(executor.submit(() -> cache.get(key("db", "t", -1L, -1L), value -> {
+                    if (first.compareAndSet(true, false)) {
+                        await(allReadTheOutdatedValue);
+                    }
+                    return value.equals("view of v2");
+                }, () -> {
+                    loads.incrementAndGet();
+                    return "view of v2";
+                })));
+            }
+            for (Future<String> result : results) {
+                Assertions.assertEquals("view of v2", result.get(30, TimeUnit.SECONDS));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        Assertions.assertEquals(1, loads.get());
+    }
+
+    @Test
+    public void disabledCacheDerivesOncePerRead() {
+        AtomicInteger loads = new AtomicInteger();
+        ConnectorMetadataCache<String> cache = new ConnectorMetadataCache<>(ENGINE, "partition_view",
+                Collections.singletonMap("meta.cache." + ENGINE + ".partition_view.ttl-second", "0"));
+        Assertions.assertEquals("view of v1", derived(cache, "v1", loads));
+        Assertions.assertEquals("view of v2", derived(cache, "v2", loads));
+        Assertions.assertEquals(2, loads.get());
+    }
+
+    /** Reads the value derived from {@code source}, as a caller that holds that source. */
+    private static String derived(ConnectorMetadataCache<String> cache, String source, AtomicInteger loads) {
+        return cache.get(key("db", "t", -1L, -1L), value -> value.equals("view of " + source), () -> {
+            loads.incrementAndGet();
+            return "view of " + source;
+        });
+    }
+
+    private static void await(CyclicBarrier barrier) {
+        try {
+            barrier.await(30, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

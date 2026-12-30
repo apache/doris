@@ -235,20 +235,25 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
-        HudiTableHandle hudiHandle = (HudiTableHandle) handle;
-        ConnectorTableSchema schema = getTableSchema(session, handle);
-        List<String> partKeyNames = hudiHandle.getPartitionKeyNames();
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle));
+    }
 
+    @Override
+    public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorMvccSnapshot snapshot) {
+        // Renamed or retyped columns need the field IDs and names from the pinned schema.
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle, snapshot));
+    }
+
+    private static Map<String, ConnectorColumnHandle> columnHandlesFromSchema(
+            HudiTableHandle hudiHandle, ConnectorTableSchema schema) {
+        List<String> partitionKeys = hudiHandle.getPartitionKeyNames();
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>();
         for (ConnectorColumn col : schema.getColumns()) {
-            boolean isPartKey = partKeyNames != null
-                    && partKeyNames.contains(col.getName());
-            // Thread the Hudi InternalSchema field id (set by getSchemaFromMetaClient) onto the handle so
-            // schema-evolution reads match old files BY FIELD ID (HD-C4b). UNSET (-1) when unresolved -> the
-            // scan-level dict is gated OFF for the whole scan (per-file BY_NAME), not per-column.
-            handles.put(col.getName(),
-                    new HudiColumnHandle(col.getName(),
-                            col.getType().getTypeName(), isPartKey, col.getUniqueId()));
+            // An unresolved field ID keeps the entire scan on name-based matching.
+            handles.put(col.getName(), new HudiColumnHandle(
+                    col.getName(), col.getType().getTypeName(), partitionKeys.contains(col.getName()),
+                    col.getUniqueId()));
         }
         return handles;
     }
@@ -1410,7 +1415,10 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             // TIMESTAMPTZ literals carry UTC fields across the SPI, but partition text is session-local.
             // String equality could discard matching partitions; leave instant comparisons to typed FE/BE
             // filtering. applyFilter retains the original expression as its remaining filter.
-            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())) {
+            // UUID partition paths may use uppercase or compact text for the same typed value.
+            // Keep UUID comparisons in typed filtering rather than pruning by raw path spelling.
+            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())
+                    || "UUID".equals(column.getType().getTypeName())) {
                 return null;
             }
             return column.getColumnName();

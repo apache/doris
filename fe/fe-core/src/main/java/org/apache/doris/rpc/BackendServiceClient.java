@@ -28,6 +28,7 @@ import io.grpc.ManagedChannel;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -229,6 +230,17 @@ public class BackendServiceClient {
     public Future<InternalService.PRequestCdcClientResult> requestCdcClient(
             InternalService.PRequestCdcClientRequest request, int timeoutSec) {
         return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).requestCdcClient(request);
+    }
+
+    // Start closing before returning to the DNS listener. The gRPC callback pool can discard work
+    // under load, so neither starting nor enforcing shutdown should depend on that pool.
+    void shutdownAsync() {
+        channel.shutdown();
+        CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
+            if (!channel.isTerminated()) {
+                channel.shutdownNow();
+            }
+        });
     }
 
     public void shutdown() {

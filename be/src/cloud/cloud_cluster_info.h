@@ -41,8 +41,8 @@ class CloudClusterInfo : public ClusterInfo {
 public:
     ~CloudClusterInfo();
 
-    bool is_in_standby() const { return _is_in_standby; }
-    void set_is_in_standby(bool flag) { _is_in_standby = flag; }
+    bool is_in_standby() const { return _is_in_standby.load(std::memory_order_relaxed); }
+    void set_is_in_standby(bool flag) { _is_in_standby.store(flag, std::memory_order_relaxed); }
 
     // The FE heartbeat supplies this BE's compute group, which can change while it is running.
     std::string cloud_compute_group_id() const {
@@ -102,7 +102,7 @@ private:
     void _bg_worker_func();
     void _refresh_cluster_status();
 
-    bool _is_in_standby = false;
+    std::atomic<bool> _is_in_standby {false};
 
     mutable std::shared_mutex _mutex;
     std::string _cloud_compute_group_id;

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <gen_cpp/PlanNodes_types.h>
+
 #include <vector>
 
 #include "core/arena.h"
@@ -39,8 +41,16 @@ using MutableColumns = std::vector<MutableColumnPtr>;
 using NullMap = ColumnUInt8::Container;
 using ConstNullMapPtr = const NullMap*;
 
+// The index columns of the probe, held by value. ColumnVector keeps its constructors private and
+// befriends this non-template base, so column_vector.h does not need TJoinOp.
+struct ProcessHashTableProbeIndexes {
+    ColumnOffset32 _probe_indexs;
+    ColumnOffset32 _output_row_indexs;
+    ColumnOffset32 _build_indexs;
+};
+
 template <TJoinOp::type JoinOpType>
-struct ProcessHashTableProbe {
+struct ProcessHashTableProbe : ProcessHashTableProbeIndexes {
     ProcessHashTableProbe(HashJoinProbeLocalState* parent, int batch_size);
     ~ProcessHashTableProbe() = default;
 
@@ -100,11 +110,8 @@ struct ProcessHashTableProbe {
     const std::shared_ptr<Block>& _build_block;
     std::unique_ptr<Arena> _arena;
 
-    ColumnOffset32 _probe_indexs;
-    ColumnOffset32 _output_row_indexs;
     bool _probe_visited = false;
     bool _picking_null_keys = false;
-    ColumnOffset32 _build_indexs;
     std::vector<uint8_t> _null_flags;
 
     /// If the probe key of one row on left side is null,

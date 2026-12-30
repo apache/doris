@@ -21,7 +21,10 @@ import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.FunctionGenTable;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.scan.ExternalScanNode;
+import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.datasource.split.FileSplitter;
@@ -30,6 +33,7 @@ import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.spi.Split;
+import org.apache.doris.system.Backend;
 import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileAttributes;
@@ -294,10 +298,35 @@ public class TVFScanNodeTest {
     }
 
     @Test
+    public void avroScansCheckAllAssignmentCandidates() throws Exception {
+        TVFScanNode node = fileScanNode(new SessionVariable(), TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO,
+                splittableFile("s3://bucket/data.avro", 32));
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        java.lang.reflect.Field field = ExternalScanNode.class.getDeclaredField("backendPolicy");
+        field.setAccessible(true);
+        field.set(node, policy);
+        Backend capable = Mockito.mock(Backend.class);
+        Mockito.when(capable.getConnectorCapabilities()).thenReturn(Collections.singleton("native-avro-reader"));
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable, new Backend(2L, "127.0.0.1", 9050)));
+        Assertions.assertThrows(AnalysisException.class, node::initBackendPolicy);
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable));
+        Assertions.assertDoesNotThrow(node::initBackendPolicy);
+    }
+
+    @Test
     public void avroFineFeSizingPreservesHttpAndSerialFallbacks() throws Exception {
         SessionVariable sv = new SessionVariable();
         sv.setFileSplitSize(16 * MB);
         sv.setFileSplitSizeOnBe(64 * MB);
+        TBrokerFileStatus unknown = splittableFile("http://example.test/stream.avro", -1);
+        List<Split> ranges = fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, unknown)
+                .getSplits(2);
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(0, ranges.get(0).getStart());
+        Assertions.assertEquals(-1, ranges.get(0).getLength());
+        unknown.setSize(0);
+        Assertions.assertTrue(fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, unknown)
+                .getSplits(2).isEmpty());
         TBrokerFileStatus httpFile = splittableFile("http://example.test/large.avro", 1024 * MB);
         Assertions.assertEquals(2,
                 fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, httpFile).getSplits(2).size());

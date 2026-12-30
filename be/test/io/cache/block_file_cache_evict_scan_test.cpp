@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -314,6 +315,50 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
     ASSERT_EQ(other2.file_blocks.size(), 1);
     EXPECT_EQ(other2.file_blocks.front()->state(), FileBlock::State::DOWNLOADED);
     EXPECT_FALSE(cached_offsets(cache, disposable_key).contains(3 * kBlockSize));
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_untouched_or_hot_donor_allows_self_eviction) {
+    config::file_cache_evict_max_scan_entries = 3;
+}
+
+TEST_F(BlockFileCacheTest, evict_scan_untouched_or_hot_donor_allows_self_eviction) {
+    auto settings = disposable_and_normal_settings();
+    settings.storage = "memory";
+    BlockFileCache cache((caches_dir / "untouched_donor").string(), settings);
+    ASSERT_TRUE(cache.initialize());
+    ASSERT_TRUE(wait_until_cache_ready(cache));
+
+    auto disposable = BlockFileCache::hash("restored_disposable");
+    auto normal = BlockFileCache::hash("normal");
+    fill_disposable_and_normal(cache, disposable, normal, /*held=*/0);
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        // Restored blocks have no access time until first touched.
+        for (auto& [offset, cell] : cache._files.at(disposable)) {
+            cell.atime = 0;
+        }
+    }
+
+    auto check_reservation = [&](size_t offset) {
+        const auto before = counters(cache);
+        auto holder = insert_block(cache, BlockFileCache::hash("new_normal"), offset);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        EXPECT_EQ(holder.file_blocks.front()->state(), FileBlock::State::DOWNLOADED);
+        EXPECT_EQ(cached_offsets(cache, disposable).size(), 5);
+        EXPECT_EQ(counters(cache).scanned - before.scanned, 2);
+    };
+    check_reservation(0);
+    EXPECT_EQ(cached_offsets(cache, normal).size(), 4);
+
+    // A full donor queue of recently touched blocks must also leave room for self-LRU.
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        for (auto& [offset, cell] : cache._files.at(disposable)) {
+            cell.update_atime();
+        }
+    }
+    check_reservation(kBlockSize);
+    EXPECT_EQ(cached_offsets(cache, normal).size(), 3);
 }
 
 DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {

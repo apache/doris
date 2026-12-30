@@ -48,9 +48,6 @@ Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // This native reader only receives Hudi base-file splits that do not require merging delta
     // logs. Hudi creates a new versioned base file for updates and compaction instead of modifying
     // an existing Parquet/ORC base file in place, so missing mtime does not make its page-cache key
@@ -85,10 +82,12 @@ std::string HudiReader::parquet_int96_time_zone() const {
 
 Status HudiReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
-    if (mapping_mode() != format::TableColumnMappingMode::BY_FIELD_ID) {
-        return Status::OK();
+    const auto mode = mapping_mode();
+    if (mode == format::TableColumnMappingMode::BY_FIELD_ID) {
+        RETURN_IF_ERROR(format::annotate_file_schema_from_history(_scan_params, _split_schema_id,
+                                                                  file_schema));
     }
-    return format::annotate_file_schema_from_history(_scan_params, _split_schema_id, file_schema);
+    return Status::OK();
 }
 
 Status HudiHybridReader::init(format::TableReadOptions&& options) {
@@ -103,11 +102,9 @@ Status HudiHybridReader::prepare_split(const format::SplitReadOptions& options) 
     return _current_split_reader->prepare_split(options);
 }
 
-Status HudiHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                               std::vector<FileScanSplit>* splits,
-                                               bool* was_split) {
+Result<ScanSplitPlan> HudiHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status HudiHybridReader::refresh_conjuncts(
@@ -134,14 +131,9 @@ Status HudiHybridReader::get_block(Block* block, bool* eos) {
     return _current_split_reader->get_block(block, eos);
 }
 
-bool HudiHybridReader::current_split_pruned() const {
+bool HudiHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
-}
-
-bool HudiHybridReader::current_split_uses_metadata_count() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status HudiHybridReader::abort_split() {

@@ -56,9 +56,10 @@ public final class ConnectorStatementScopes {
 
     /**
      * Resolves {@code db.table} once per statement and shares the single value across every resolver of the
-     * statement. The key is {@code keyNamespace + ":" + catalogId + ":" + db + ":" + table + ":" + queryId}: the
-     * catalog id isolates a cross-catalog {@code MERGE}, the {@code queryId} isolates each execution of a reused
-     * prepared statement, and {@code keyNamespace} isolates value types across a heterogeneous gateway.
+     * statement. The key carries the namespace, catalog ID, database, table and query ID, with delimiters escaped
+     * within the database and table names. The catalog ID isolates a cross-catalog {@code MERGE}, and the query ID
+     * isolates each execution of a reused prepared statement. The key namespace isolates value types across
+     * a heterogeneous gateway.
      * {@code keyNamespace} MUST be a connector-owned, source-prefixed constant (see the class javadoc).
      * {@code loader} runs at most once per statement; under a {@code null} session or
      * {@link ConnectorStatementScope#NONE} (offline / no live statement) it runs on every call — byte-identical
@@ -79,6 +80,11 @@ public final class ConnectorStatementScopes {
     }
 
     private static String key(ConnectorSession session, String keyNamespace, String db, String table) {
-        return keyNamespace + ":" + session.getCatalogId() + ":" + db + ":" + table + ":" + session.getQueryId();
+        return keyNamespace + ":" + session.getCatalogId() + ":" + escapeIdentifier(db) + ":"
+                + escapeIdentifier(table) + ":" + session.getQueryId();
+    }
+
+    private static String escapeIdentifier(String identifier) {
+        return String.valueOf(identifier).replace("\\", "\\\\").replace(":", "\\:");
     }
 }

@@ -41,6 +41,7 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.hint.Hint;
+import org.apache.doris.nereids.jobs.executor.Analyzer;
 import org.apache.doris.nereids.jobs.executor.Optimizer;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.memo.Group;
@@ -482,6 +483,7 @@ public class NereidsPlanner extends Planner {
         // are taken. The preload rule above warms it too when its session variable is enabled; this call is the
         // unconditional one, so the default configuration gets the same lock scope.
         statementContext.preloadDeferredScanPartitionViewsBeforeLock(willFinalizePhysicalPlan);
+        statementContext.preloadQueryTableFunctionsBeforeLock();
         if (waitForChangeVisible) {
             waitForTimeBasedChangeVisibleBeforeLock();
         }
@@ -525,7 +527,12 @@ public class NereidsPlanner extends Planner {
             LOG.debug("Start analyze plan");
         }
         statementContext.getPlannerHooks().forEach(hook -> hook.beforeAnalyze(this));
-        keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newAnalyzer().analyze());
+        keepOrShowPlanProcess(showPlanProcess, () -> {
+            cascadesContext.newAnalyzer().analyze();
+            if (statementContext.isIvmMTMVRewrite()) {
+                Analyzer.newIvmAnalyzer(cascadesContext).analyze();
+            }
+        });
         statementContext.getPlannerHooks().forEach(hook -> hook.afterAnalyze(this));
         if (LOG.isDebugEnabled()) {
             LOG.debug("End analyze plan");
@@ -833,12 +840,12 @@ public class NereidsPlanner extends Planner {
         }
     }
 
-    protected void splitFragments(PhysicalPlan resultPlan) {
+    protected void splitFragments(PhysicalPlan resultPlan, ExplainLevel explainLevel) {
         if (resultPlan instanceof PhysicalSqlCache) {
             return;
         }
 
-        this.planTranslatorContext = new PlanTranslatorContext(cascadesContext);
+        this.planTranslatorContext = new PlanTranslatorContext(cascadesContext, explainLevel != ExplainLevel.NONE);
         PhysicalPlanTranslator physicalPlanTranslator = new PhysicalPlanTranslator(planTranslatorContext,
                 statementContext.getConnectContext().getStatsErrorEstimator());
         SessionVariable sessionVariable = cascadesContext.getConnectContext().getSessionVariable();
@@ -947,7 +954,7 @@ public class NereidsPlanner extends Planner {
             return;
         }
 
-        splitFragments(physicalPlan);
+        splitFragments(physicalPlan, explainLevel);
         doDistribute(explainLevel);
 
         addLocalExchangeAfterDistribute();

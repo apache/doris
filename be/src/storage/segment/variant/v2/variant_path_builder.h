@@ -46,6 +46,10 @@ struct VariantPathColumn {
 // Storage publication normalizes integer widths consistently for both shredded paths and
 // already-extracted leaf writers. A Nothing nested inside ARRAY cannot be published unless a
 // predefined storage type resolves it.
+// After scale promotion, use the largest precision across all chunks of a dynamic path.
+UInt32 variant_decimal_precision(const IColumn& column);
+DataTypePtr with_variant_decimal_precision(const DataTypePtr& type, UInt32 precision);
+
 DataTypePtr normalize_variant_path_integer_widths(const DataTypePtr& type);
 bool variant_path_type_contains_nothing(const DataTypePtr& type);
 

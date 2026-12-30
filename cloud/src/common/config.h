@@ -64,7 +64,12 @@ CONF_String(tls_private_key_password, "");
 CONF_String(tls_verify_mode, "verify_peer");
 CONF_String(tls_ca_certificate_path, "");
 CONF_Int32(tls_cert_refresh_interval_seconds, "3600");
+// FoundationDB peer certificate constraints, for example Check.Valid=1.
+CONF_String(tls_fdb_verify_peers, "Check.Valid=1");
 CONF_String(tls_excluded_protocols, "");
+// Comma-separated protocols for which a TLS client provider may skip hostname verification.
+// The empty default requests no exceptions.
+CONF_String(tls_client_skip_hostname_verification_protocols, "");
 CONF_String(tls_peer_cert_required_san_dns, "");
 
 CONF_String(bvar_max_dump_multi_dimension_metric_num, "5000");
@@ -402,7 +407,7 @@ CONF_Bool(enable_loopback_address_for_ms, "false");
 // delete_bitmap_lock_v2_white_list = instance1;instance2
 // 2. If all instance use v2, config should be
 // delete_bitmap_lock_v2_white_list = *
-CONF_mString(delete_bitmap_lock_v2_white_list, "");
+CONF_mString(delete_bitmap_lock_v2_white_list, "*");
 // FOR DEBUGGING
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");
 

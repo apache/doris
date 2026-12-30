@@ -50,6 +50,30 @@ update_conf_from_configmap()
     fi
 }
 
+# ms_disaggregated_prestop.sh writes its PID to this file before it stops the meta service. The
+# container ends when this script exits, and kubelet then kills a hook that is still running and
+# reports FailedPreStopHook (exit code 137), although the service stopped gracefully. stop.sh
+# notices the exit within a second, so wait for the hook, but not longer than
+# PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "${DORIS_HOME}/ms/bin/prestop.pid" 2>/dev/null) || return 0
+    [[ "${hook_pid}" =~ ^[0-9]+$ ]] || return 0
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "${hook_pid}" 2>/dev/null; do
+        if [[ $(date +%s) -ge ${deadline} ]]; then
+            echo "the preStop hook (pid ${hook_pid}) is still running, exit anyway." >&2
+            return 0
+        fi
+        sleep 0.2
+    done
+}
+
 update_conf_from_configmap
 "${DORIS_HOME}/doris-debug" --component ms
-exec "${DORIS_HOME}/ms/bin/start.sh" --console "--conf=${DORIS_HOME}/ms/conf/doris_cloud.conf" "$@"
+# Not exec: the script has to outlive the service to wait for the preStop hook.
+ms_exit_code=0
+"${DORIS_HOME}/ms/bin/start.sh" --console "--conf=${DORIS_HOME}/ms/conf/doris_cloud.conf" "$@" || ms_exit_code=$?
+wait_for_prestop_hook
+exit "${ms_exit_code}"

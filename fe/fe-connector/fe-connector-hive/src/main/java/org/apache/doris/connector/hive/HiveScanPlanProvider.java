@@ -86,8 +86,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     /** Default target split size: 256 MB. */
     private static final long DEFAULT_TARGET_SPLIT_SIZE = 256 * 1024 * 1024L;
 
-    /** Maximum number of partitions to list from HMS. */
-    private static final int MAX_PARTITIONS = 100000;
+    /**
+     * Lists every partition. The engine's partition view ({@link HiveConnectorMetadata#listPartitions}) asks for the
+     * same, so both read one cached listing instead of two that are reloaded at different times.
+     */
+    private static final int ALL_PARTITIONS = -1;
     private static final int DEFAULT_BATCH_THRESHOLD = 1024;
     private static final int DEFAULT_PARTITION_BATCH_SIZE = 16;
 
@@ -139,6 +142,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         if (request.isPartitionsPrunedToEmpty()) {
             return Collections.emptyList();
         }
+        // The reusable file plan does not encode backend capabilities or projected columns.
+        validateAvroProjection(session, request);
         if (session == null || !session.isExternalScanTaskReuseEnabled()) {
             return doPlanScan(session, request);
         }
@@ -181,8 +186,6 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         HiveFileFormat fileFormat = HiveFileFormat.detect(
                 hiveHandle.getInputFormat(), hiveHandle.getSerializationLib(),
                 readHiveJsonInOneColumn(session), hiveHandle.isFirstColumnString());
-        validateAvroProjection(session, request);
-
 
         // Typed FE pruning can leave an unfiltered handle when its full view was preloaded before planner
         // locks. Honor those names directly: do not enumerate or reselect the full partition universe here.
@@ -286,6 +289,10 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         HiveTableHandle handle = (HiveTableHandle) request.getTableHandle();
         HiveFileFormat format = HiveFileFormat.detect(handle.getInputFormat(), handle.getSerializationLib(),
                 readHiveJsonInOneColumn(session), handle.isFirstColumnString());
+        if (format == HiveFileFormat.AVRO && !request.allBackendsSupport("native-avro-reader")) {
+            throw new DorisConnectorException("Hive Avro reads require native-avro-reader support "
+                    + "on all selected backends");
+        }
         HiveAvroSchemaPolicy.validate(handle, format,
                 request.isCountStarOnly() && request.getFilter().isEmpty()
                         ? Collections.emptyList() : request.getColumns());
@@ -545,7 +552,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             if (partitionNames == null) {
                 scanContext.checkCancelled();
                 partitionNames = hmsClient.listPartitionNames(
-                        handle.getDbName(), handle.getTableName(), MAX_PARTITIONS, scanContext);
+                        handle.getDbName(), handle.getTableName(), ALL_PARTITIONS, scanContext);
+                HiveConnectorMetadata.checkPartitionKeys(handle, partitionNames);
             }
             if (nextPartition == partitionNames.size()) {
                 return false;
@@ -845,10 +853,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
 
         // No pruning: list all partitions from HMS
         List<String> partNames = hmsClient.listPartitionNames(
-                handle.getDbName(), handle.getTableName(), MAX_PARTITIONS);
+                handle.getDbName(), handle.getTableName(), ALL_PARTITIONS);
         if (partNames.isEmpty()) {
             return Collections.emptyList();
         }
+        HiveConnectorMetadata.checkPartitionKeys(handle, partNames);
         List<HmsPartitionInfo> hmsPartitions = loadPartitionsWithProfile(
                 handle.getDbName(), handle.getTableName(), partNames);
         return convertPartitions(hmsPartitions, handle, format);

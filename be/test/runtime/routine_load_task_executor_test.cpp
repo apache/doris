@@ -86,7 +86,9 @@ public:
 
 TEST_F(RoutineLoadTaskExecutorTest, LegacyTaskUsesHeartbeatToken) {
     test::set_config(config::max_routine_load_thread_pool_size, 1);
-    _env->cluster_info()->curr_auth_token = "routine-load-token";
+    TMasterInfo heartbeat;
+    heartbeat.__set_auth_token("routine-load-token");
+    _env->cluster_info()->update_auth_tokens(heartbeat);
     RoutineLoadTaskExecutor executor(_env);
     ASSERT_TRUE(executor.init(1024 * 1024).ok());
 
@@ -205,7 +207,8 @@ TEST_F(RoutineLoadTaskExecutorTest, exec_task) {
         EXPECT_EQ(ctx->kafka_info->brokers, rd_kafka_mock_cluster_bootstraps(cluster));
     }
     ASSERT_TRUE(executor.get_thread_pool().wait_for(std::chrono::seconds(10)));
-    EXPECT_TRUE(ctx->status.ok()) << ctx->status;
+    const auto status = ctx->status.status();
+    EXPECT_TRUE(status.ok()) << status;
     EXPECT_EQ(ctx->number_loaded_rows, 1);
     EXPECT_EQ(ctx->receive_bytes, record.size());
     EXPECT_TRUE(executor._task_map.empty());

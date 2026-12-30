@@ -167,7 +167,19 @@ inline std::string hide_ak(std::string debug_string) {
 
 inline constexpr char kMaskedCloudUniqueId[] = "***MASKED***";
 
+inline void clear_rotation_history(NodeInfoPB& node) {
+    node.clear_previous_cloud_unique_id();
+    node.clear_previous_cloud_unique_id_expire_at_ms();
+}
+
+inline void clear_rotation_history(ClusterPB& cluster) {
+    for (auto& node : *cluster.mutable_nodes()) {
+        clear_rotation_history(node);
+    }
+}
+
 inline void mask_cluster_cloud_unique_ids(ClusterPB& cluster) {
+    clear_rotation_history(cluster);
     for (auto& node : *cluster.mutable_nodes()) {
         if (node.has_cloud_unique_id()) {
             node.set_cloud_unique_id(kMaskedCloudUniqueId);

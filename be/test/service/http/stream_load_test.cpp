@@ -18,13 +18,19 @@
 #include "service/http/action/stream_load.h"
 
 #include <gtest/gtest.h>
+#include <rapidjson/document.h>
 
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
 #include <avro/Generic.hh>
 #include <fstream>
 #include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
 
+#include "cloud/cloud_stream_load_executor.h"
+#include "cloud/config.h"
 #include "common/config.h"
 #include "common/utils.h"
 #include "core/block/block.h"
@@ -403,9 +409,195 @@ TEST_F(StreamLoadTest, HttpStreamMalformedWalIdIsRejected) {
 
     action.on_chunk_data(&req);
 
-    EXPECT_TRUE(ctx->status.is<ErrorCode::INVALID_ARGUMENT>());
+    EXPECT_TRUE(ctx->status.status().is<ErrorCode::INVALID_ARGUMENT>());
     // ctx carries no ExecEnv, so detach it before ~HttpRequest calls free_handler_ctx()
     req.set_handler_ctx(nullptr);
     evhttp_request_free(evhttp_req);
 }
+TEST_F(StreamLoadTest, HandleSuccessDoesNotOverwriteCompletionFailure) {
+    class CompletingSink : public MessageBodySink {
+    public:
+        CompletingSink(StreamLoadAction* action, HttpRequest* req) : _action(action), _req(req) {}
+        Status append(const char*, size_t) override { return Status::OK(); }
+        Status finish() override {
+            // The fragment finishes on another thread while handle() is still in finish().
+            std::thread completion([&] {
+                _action->_on_finish(
+                        std::static_pointer_cast<StreamLoadContext>(_req->handler_ctx()), _req);
+            });
+            completion.join();
+            return Status::OK();
+        }
+
+    private:
+        StreamLoadAction* _action;
+        HttpRequest* _req;
+    };
+
+    auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
+    HttpRequest req(evhttp_req);
+    StreamLoadAction action(ExecEnv::GetInstance());
+    auto ctx = StreamLoadContext::create_shared(ExecEnv::GetInstance());
+    ctx->use_streaming = true;
+    ctx->_finish_send_reply = true; // This test exercises state publication, not HTTP I/O.
+    ctx->load_status_promise.set_value(Status::DataQualityError("invalid input row"));
+    ctx->body_sink = std::make_shared<CompletingSink>(&action, &req);
+    req.set_handler(&action);
+    req.set_handler_ctx(ctx);
+    Defer cleanup {[&] {
+        req.set_handler_ctx(nullptr);
+        evhttp_request_free(evhttp_req);
+    }};
+
+    action.handle(&req);
+    EXPECT_TRUE(ctx->status.status().is<ErrorCode::DATA_QUALITY_ERROR>());
+    EXPECT_EQ(ctx->status.status().msg(), "invalid input row");
+    rapidjson::Document document;
+    document.Parse(ctx->to_json().c_str());
+    ASSERT_FALSE(document.HasParseError());
+    EXPECT_STREQ(document["Status"].GetString(), "Fail");
+    EXPECT_NE(std::string(document["Message"].GetString()).find("invalid input row"),
+              std::string::npos);
+}
+
+class CloudStreamLoadStatusTest : public testing::Test {
+protected:
+    class FinishedSink : public MessageBodySink {
+    public:
+        Status append(const char*, size_t) override { return Status::OK(); }
+    };
+
+    void SetUp() override {
+        _saved_executor = std::move(_env->_stream_load_executor);
+        _env->set_stream_load_executor(CloudStreamLoadExecutor::create_unique(_env));
+        _sync_was_enabled = _sync->get_enable();
+        _sync->set_call_back("StreamLoadExecutor::commit_txn::result", [this](auto&& args) {
+            ASSERT_LT(_attempts, _results.size());
+            auto* result = try_any_cast<TLoadTxnCommitResult*>(args.at(0));
+            _results[_attempts++].to_thrift(&result->status);
+        });
+        _sync->enable_processing();
+        reset_context();
+    }
+
+    void TearDown() override {
+        // Do not issue a real rollback for simulated FE results, even after a fatal assertion.
+        _ctx->need_rollback = false;
+        _ctx.reset();
+        _sync->clear_call_back("StreamLoadExecutor::commit_txn::result");
+        if (!_sync_was_enabled) {
+            _sync->disable_processing();
+        }
+        _env->set_stream_load_executor(std::move(_saved_executor));
+    }
+
+    void reset_context() {
+        _ctx = StreamLoadContext::create_shared(_env);
+        _ctx->put_result.__isset.pipeline_params = true;
+        _ctx->put_result.pipeline_params.__set_is_mow_table(true);
+        _ctx->body_sink = std::make_shared<FinishedSink>();
+        _ctx->load_status_promise.set_value(Status::OK());
+        _ctx->_finish_send_reply = true;
+        _attempts = 0;
+    }
+
+    void finish_http_load(bool sql_http_stream) {
+        if (sql_http_stream) {
+            HttpStreamAction action(_env);
+            // Exercise the synchronous handler's completion path without socket I/O.
+            _ctx->status.update(action._handle(nullptr, _ctx));
+        } else {
+            StreamLoadAction action(_env);
+            // _finish_send_reply skips socket I/O after the real async completion path.
+            action._on_finish(_ctx, nullptr);
+        }
+    }
+
+    ExecEnv* _env = ExecEnv::GetInstance();
+    SyncPoint* _sync = SyncPoint::get_instance();
+    std::unique_ptr<StreamLoadExecutor> _saved_executor;
+    std::shared_ptr<StreamLoadContext> _ctx;
+    bool _sync_was_enabled = false;
+    std::vector<Status> _results;
+    size_t _attempts = 0;
+};
+
+DORIS_TEST_SUITE_CONFIG(CloudStreamLoadStatusTest) {
+    config::mow_stream_load_commit_retry_times = 2;
+}
+
+TEST_F(CloudStreamLoadStatusTest, HttpCompletionRecoversAfterCommitRetry) {
+    for (bool sql_http_stream : {false, true}) {
+        SCOPED_TRACE(sql_http_stream ? "HttpStreamAction" : "StreamLoadAction");
+        reset_context();
+        _ctx->need_rollback = true;
+        _results = {Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("retryable lock"),
+                    Status::OK()};
+
+        ASSERT_NO_FATAL_FAILURE(finish_http_load(sql_http_stream));
+
+        EXPECT_EQ(_attempts, 2);
+        EXPECT_FALSE(_ctx->need_rollback);
+        EXPECT_TRUE(_ctx->status.ok()) << _ctx->status.status();
+        rapidjson::Document document;
+        document.Parse(_ctx->to_json().c_str());
+        ASSERT_FALSE(document.HasParseError());
+        EXPECT_STREQ(document["Status"].GetString(), "Success");
+        EXPECT_STREQ(document["Message"].GetString(), "OK");
+    }
+}
+
+TEST_F(CloudStreamLoadStatusTest, HttpCompletionReportsFinalCommitFailure) {
+    for (bool sql_http_stream : {false, true}) {
+        SCOPED_TRACE(sql_http_stream ? "HttpStreamAction" : "StreamLoadAction");
+        reset_context();
+        _results = {Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("retryable lock"),
+                    Status::InternalError<false>("final commit failure")};
+
+        ASSERT_NO_FATAL_FAILURE(finish_http_load(sql_http_stream));
+
+        EXPECT_EQ(_attempts, 2);
+        const auto status = _ctx->status.status();
+        // FE results include the Thrift message decoration before they reach ctx->status.
+        const auto expected_status = Status::create<false>(_results.back().to_thrift());
+        EXPECT_EQ(status.code(), _results.back().code());
+        EXPECT_EQ(status.msg(), expected_status.msg());
+        rapidjson::Document document;
+        document.Parse(_ctx->to_json().c_str());
+        ASSERT_FALSE(document.HasParseError());
+        EXPECT_STREQ(document["Status"].GetString(), "Fail");
+        EXPECT_NE(std::string(document["Message"].GetString()).find("final commit failure"),
+                  std::string::npos);
+    }
+}
+
+TEST_F(CloudStreamLoadStatusTest, ExhaustedRetriesKeepFinalLockError) {
+    _results = {Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("first lock error"),
+                Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("final lock error")};
+    _ctx->need_rollback = true;
+
+    const auto result = _env->stream_load_executor()->commit_txn(_ctx.get());
+
+    EXPECT_EQ(_attempts, 2);
+    EXPECT_TRUE(result.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>());
+    EXPECT_TRUE(_ctx->need_rollback);
+    const auto expected_status = Status::create<false>(_results.back().to_thrift());
+    EXPECT_EQ(result.msg(), expected_status.msg());
+    EXPECT_EQ(_ctx->status.status().code(), result.code());
+    EXPECT_EQ(_ctx->status.status().msg(), expected_status.msg());
+}
+
+TEST_F(CloudStreamLoadStatusTest, CommitRetryPreservesUnrelatedTerminalFailure) {
+    _results = {Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("retryable lock"),
+                Status::OK()};
+    _ctx->status.update(Status::DataQualityError("invalid input row"));
+
+    const auto result = _env->stream_load_executor()->commit_txn(_ctx.get());
+
+    EXPECT_TRUE(result.ok()) << result;
+    EXPECT_EQ(_attempts, 2);
+    EXPECT_TRUE(_ctx->status.status().is<ErrorCode::DATA_QUALITY_ERROR>());
+    EXPECT_EQ(_ctx->status.status().msg(), "invalid input row");
+}
+
 } // namespace doris

@@ -502,7 +502,7 @@ bool AnalyticLocalState::_take_admitted_spill_batch(
         *batch = std::move(_shared_state->spill_batches.front());
         _shared_state->spill_batches.pop();
         if (_shared_state->spill_batches.empty()) {
-            _dependency->set_ready_to_write();
+            _shared_state->set_ready_to_write();
         }
         return true;
     }
@@ -510,7 +510,7 @@ bool AnalyticLocalState::_take_admitted_spill_batch(
     *eos = _shared_state->sink_eos;
     if (!*eos) {
         _dependency->block();
-        _dependency->set_ready_to_write();
+        _shared_state->set_ready_to_write();
     }
     return false;
 }
@@ -579,8 +579,8 @@ Status AnalyticSourceOperatorX::get_block_impl(RuntimeState* state, Block* outpu
                 // so have to hold mutex to set block(), avoid to sink have set eos and set ready, but here set block() by mistake
                 LockGuard lc(local_state._shared_state->sink_eos_lock);
                 if (!local_state._shared_state->sink_eos) {
-                    local_state._dependency->block();              // block self source
-                    local_state._dependency->set_ready_to_write(); // ready for sink write
+                    local_state._dependency->block();                // block self source
+                    local_state._shared_state->set_ready_to_write(); // ready for sink write
                 }
             }
         } else {

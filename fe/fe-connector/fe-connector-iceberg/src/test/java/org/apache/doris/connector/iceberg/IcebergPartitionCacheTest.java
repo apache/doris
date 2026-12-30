@@ -148,7 +148,7 @@ public class IcebergPartitionCacheTest {
             loads.incrementAndGet();
             return raws(7);
         });
-        // ttl-second=0 (the no-cache catalog) scans live every time. MUTATION: caching despite ttl<=0 ->
+        // ttl-second=0 (the no-cache catalog) scans live every time. MUTATION: caching despite ttl=0 ->
         // second.size()==3 / loads==1 -> red.
         Assertions.assertEquals(7, second.size(), "ttl-second=0 must always scan live");
         Assertions.assertEquals(2, loads.get());
@@ -157,7 +157,9 @@ public class IcebergPartitionCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergPartitionCache c = new IcebergPartitionCache(-1, 1000);
         c.getOrLoad(key("db", "t", 5L), () -> {
@@ -168,9 +170,9 @@ public class IcebergPartitionCacheTest {
             loads.incrementAndGet();
             return raws(7);
         });
-        Assertions.assertEquals(7, second.size(), "ttl-second=-1 must always scan live");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals(3, second.size(), "ttl-second=-1 keeps the cached partitions");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test

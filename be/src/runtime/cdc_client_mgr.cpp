@@ -47,12 +47,19 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "common/tls_protocol_config.h"
 #include "runtime/exec_env.h"
 #include "service/http/http_client.h"
 
 namespace doris {
 
 namespace {
+bool is_http_hostname_verification_skipped() {
+    return is_internal_http_tls_enabled() &&
+           tls_protocol_list_contains(config::tls_client_skip_hostname_verification_protocols,
+                                      "http");
+}
+
 // The identity of the cdc client this process forked, published for handle_sigchld(). A signal
 // handler may only touch lock-free atomics, so the pid and its generation live in one 64-bit word
 // rather than behind CdcClientMgr's mutex. The generation prevents a delayed handler from clearing
@@ -414,6 +421,7 @@ std::string child_exit_description(int status) {
 
 // Check CDC client health
 Status check_cdc_client_health(int retry_times, int sleep_time, std::string& health_response) {
+    // The child control endpoint is loopback-only and independent of Doris internal HTTP TLS.
     const std::string cdc_health_url =
             "http://127.0.0.1:" + std::to_string(doris::config::cdc_client_port) +
             "/actuator/health";
@@ -619,6 +627,13 @@ Status CdcClientMgr::start_cdc_client(PRequestCdcClientResult* result) {
     const std::string backend_http_port =
             "--backend.http.port=" + std::to_string(config::webserver_port);
     const std::string cluster_token = "--cluster.token=" + ExecEnv::GetInstance()->token();
+    const std::string backend_http_tls_enabled =
+            fmt::format("--backend.http.tls.enabled={}", is_internal_http_tls_enabled());
+    const std::string backend_http_skip_hostname_verification =
+            fmt::format("--backend.http.skip-hostname-verification={}",
+                        is_http_hostname_verification_skipped());
+    const std::string backend_http_tls_ca_certificate_path =
+            "--backend.http.tls.ca-certificate-path=" + config::tls_ca_certificate_path;
     const std::string java_opts = "-Dlog.path=" + std::string(log_dir);
 
     // check cdc jar exists
@@ -663,6 +678,9 @@ Status CdcClientMgr::start_cdc_client(PRequestCdcClientResult* result) {
     argv_storage.emplace_back(cdc_jar_port);
     argv_storage.emplace_back(backend_http_port);
     argv_storage.emplace_back(cluster_token);
+    argv_storage.emplace_back(backend_http_tls_enabled);
+    argv_storage.emplace_back(backend_http_skip_hostname_verification);
+    argv_storage.emplace_back(backend_http_tls_ca_certificate_path);
 
     std::vector<char*> argv;
     argv.reserve(argv_storage.size() + 1);
@@ -815,6 +833,7 @@ void CdcClientMgr::request_cdc_client_impl(const PRequestCdcClientRequest* reque
 Status CdcClientMgr::send_request_to_cdc_client(const std::string& api,
                                                 const std::string& params_body,
                                                 std::string* response) {
+    // The child control endpoint is loopback-only and independent of Doris internal HTTP TLS.
     std::string remote_url_prefix =
             fmt::format("http://127.0.0.1:{}{}", doris::config::cdc_client_port, api);
 

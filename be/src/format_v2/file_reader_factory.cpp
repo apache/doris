@@ -24,15 +24,6 @@
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
 namespace doris::format {
-FileFormatCapabilities FileReaderFactory::capabilities(FileFormat format) {
-    switch (format) {
-    case FileFormat::PARQUET:
-    case FileFormat::ORC:
-        return {.physical_splits = true};
-    default:
-        return {};
-    }
-}
 Status FileReaderFactory::create(FileFormat format, const FileReadResource& resource,
                                  const FileReadSemantics& semantics,
                                  const FileReaderServices& services,
@@ -64,8 +55,7 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
     case FileFormat::AVRO:
         *reader = std::make_unique<avro::AvroReader>(
                 properties, file, services.io_ctx, services.profile, decode.mapping_timestamp_tz,
-                true, decode.global_rowid_context, semantics.schema == SchemaInterpretation::HIVE,
-                semantics.schema == SchemaInterpretation::ICEBERG, resource.encryption,
+                true, decode.global_rowid_context, semantics.schema, resource.encryption,
                 services.encrypted_file_cache);
         return Status::OK();
     case FileFormat::CSV:

@@ -32,6 +32,17 @@
 
 namespace doris {
 
+TEST(ColumnFixedLenghtObjectTest, ReservePayloadWithoutAddingRows) {
+    auto column = ColumnFixedLengthObject::create(32);
+    constexpr size_t runs = 32767;
+    column->reserve(runs);
+    EXPECT_EQ(column->size(), 0);
+    ASSERT_GE(column->get_data().capacity(), runs * column->item_size());
+    const auto* storage = column->get_data().data();
+    column->resize(runs);
+    EXPECT_EQ(column->get_data().data(), storage);
+}
+
 TEST(ColumnFixedLenghtObjectTest, InsertRangeFrom) {
     auto column1 = ColumnFixedLengthObject::create(sizeof(size_t));
     EXPECT_EQ(sizeof(size_t), column1->item_size());

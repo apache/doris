@@ -51,6 +51,7 @@
 #include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
 #include "io/cache/block_file_cache_factory.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "storage/compaction/compaction.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
@@ -1265,9 +1266,10 @@ Result<RowsetSharedPtr> CloudTablet::pick_a_rowset_for_index_change(int schema_v
 
 std::vector<RowsetSharedPtr> CloudTablet::pick_candidate_rowsets_to_base_compaction_unlocked() {
     std::vector<RowsetSharedPtr> candidate_rowsets;
+    const int64_t cur_alter_version = alter_version();
     for (const auto& [version, rs] : _rs_version_map) {
         if (version.first != 0 && version.first < _cumulative_point &&
-            (_alter_version == -1 || version.second <= _alter_version)) {
+            (cur_alter_version == -1 || version.second <= cur_alter_version)) {
             candidate_rowsets.push_back(rs);
         }
     }
@@ -1698,6 +1700,10 @@ Status CloudTablet::sync_meta() {
             _tablet_meta->set_binlog_config(new_binlog_config);
         }
     }
+    // Reported on every refresh, not only when the TTL changed here: the registry compares with
+    // what it holds, so a policy it lost or never learned is put back by the next refresh.
+    io::TabletCachePolicyRegistry::instance()->upsert(
+            tablet_id(), {new_ttl_seconds, tablet_meta->creation_time()});
 
     last_sync_tablet_meta_time_s = ::time(nullptr);
     return Status::OK();

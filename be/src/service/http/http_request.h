@@ -94,7 +94,7 @@ public:
 
 private:
     SendReplyType _send_reply_type = REPLY_SYNC;
-    HttpMethod _method;
+    HttpMethod _method = HttpMethod::UNKNOWN;
     std::string _uri;
     std::string _raw_path;
 

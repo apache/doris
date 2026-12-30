@@ -250,25 +250,22 @@ public final class OssFileSystemProperties
 
     private Map<String, String> toBackendKv() {
         Map<String, String> kv = new HashMap<>();
+        // Select the BE OSS chain via provider=OSS without forwarding FE env credentials or
+        // forcing AWS_CREDENTIALS_PROVIDER_TYPE=ANONYMOUS when static keys are absent.
+        kv.put("provider", "OSS");
         putIfNotBlank(kv, "AWS_ENDPOINT", endpoint);
         putIfNotBlank(kv, "AWS_REGION", region);
-        putIfNotBlank(kv, "AWS_ACCESS_KEY", accessKey);
-        putIfNotBlank(kv, "AWS_SECRET_KEY", secretKey);
-        putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        if (hasStaticCredentials()) {
+            kv.put("AWS_ACCESS_KEY", accessKey);
+            kv.put("AWS_SECRET_KEY", secretKey);
+            putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        }
         putIfNotBlank(kv, "AWS_BUCKET", bucket);
-        putIfNotBlank(kv, "AWS_ROLE_ARN", roleArn);
-        putIfNotBlank(kv, "AWS_EXTERNAL_ID", externalId);
         putIfNotBlank(kv, "AWS_ROOT_PATH", rootPath);
         kv.put("AWS_MAX_CONNECTIONS", maxConnections);
         kv.put("AWS_REQUEST_TIMEOUT_MS", requestTimeoutMs);
         kv.put("AWS_CONNECTION_TIMEOUT_MS", connectionTimeoutMs);
         kv.put("use_path_style", usePathStyle);
-        // Mirror fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
-        // anonymous access (no static credentials) emits ANONYMOUS; otherwise the key is omitted so
-        // BE uses SimpleAWSCredentialsProvider. OSS never configures a provider type explicitly.
-        if (StringUtils.isBlank(accessKey) && StringUtils.isBlank(secretKey)) {
-            kv.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        }
         return Collections.unmodifiableMap(kv);
     }
 

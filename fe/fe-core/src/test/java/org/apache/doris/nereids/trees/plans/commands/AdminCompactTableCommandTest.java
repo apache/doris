@@ -47,23 +47,22 @@ public class AdminCompactTableCommandTest extends TestWithFeService {
 
     @Test
     public void testNoPartitionSpecified() {
-        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl WHERE type = 'BASE'",
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PROPERTIES ('type' = 'BASE')",
                 "No partition selected for compaction");
-        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.non_part_tbl WHERE type = 'BASE'",
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.non_part_tbl PROPERTIES ('type' = 'BASE')",
                 "No partition selected for compaction");
     }
 
     @Test
     public void testMultiplePartitions() {
-        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION (p1, p2) WHERE type = 'BASE'",
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION (p1, p2)"
+                + " PROPERTIES ('type' = 'BASE')",
                 "Only support single partition for compaction");
     }
 
     @Test
-    public void testInvalidWhereClause() {
-        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1",
-                "Compaction type must be specified in Where clause");
-        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1 WHERE type = 'xxx'",
-                "Where clause should looks like");
+    public void testInvalidCompactionType() {
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1 PROPERTIES ('type' = 'xxx')",
+                "Unknown compaction type 'xxx'");
     }
 }

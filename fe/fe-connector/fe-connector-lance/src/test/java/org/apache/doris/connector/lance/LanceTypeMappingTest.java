@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
 
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
@@ -40,6 +41,33 @@ class LanceTypeMappingTest {
 
     private static final ConnectorType UNSUPPORTED = ConnectorType.of("UNSUPPORTED");
     private static final ConnectorType NULL_TYPE = ConnectorType.of("NULL_TYPE");
+
+    @Test
+    void rejectsStoredColumnsThatWouldBeReadAsGlobalRowIds() {
+        String name = "__DORIS_GLOBAL_ROWID_COL__items";
+        Schema schema = new Schema(Collections.singletonList(Field.nullable(name, ArrowType.Utf8.INSTANCE)));
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> LanceTypeMapping.toColumns(schema));
+        Assertions.assertTrue(error.getMessage().contains(name));
+    }
+
+    @Test
+    void canonicalUuidPreservesStorageAndRequiresTheCurrentReader() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (Field field : Arrays.asList(extensionField("u", new ArrowType.FixedSizeBinary(16), "arrow.uuid"),
+                Field.nullable("u", org.apache.arrow.vector.extension.UuidType.INSTANCE))) {
+            Assertions.assertEquals(uuid, map(field));
+            Assertions.assertTrue(LanceTypeMapping.requiresCurrentBeReader(field));
+            Field array = new Field("a", FieldType.nullable(ArrowType.List.INSTANCE), List.of(field));
+            Assertions.assertEquals(ConnectorType.arrayOf(uuid), map(array));
+            Assertions.assertTrue(LanceTypeMapping.requiresCurrentBeReader(array));
+        }
+        Assertions.assertEquals(UNSUPPORTED,
+                map(extensionField("u", new ArrowType.FixedSizeBinary(15), "arrow.uuid")));
+        Assertions.assertEquals(UNSUPPORTED, map(extensionField("u", ArrowType.Binary.INSTANCE, "arrow.uuid")));
+        Assertions.assertEquals(UNSUPPORTED,
+                map(extensionField("u", org.apache.arrow.vector.extension.UuidType.INSTANCE, "arrow.json")));
+    }
 
     @Test
     void date32AndDate64MapToDate() {
@@ -227,7 +255,20 @@ class LanceTypeMappingTest {
                 new FieldType(true, ArrowType.Struct.INSTANCE, null,
                         Collections.singletonMap("ARROW:extension:name", "lance.blob.v2")),
                 Collections.emptyList());
-        Assertions.assertEquals(UNSUPPORTED, map(blobField));
+        Assertions.assertEquals(ConnectorType.of("FILE"), map(blobField));
+    }
+
+    @Test
+    void blobSupportsTopLevelStructStorageOnly() {
+        Field blob = extensionField("image", ArrowType.Struct.INSTANCE, "lance.blob.v2");
+        Assertions.assertEquals(ConnectorType.of("FILE"), map(blob));
+        Assertions.assertTrue(LanceTypeMapping.requiresCurrentBeReader(blob));
+        Assertions.assertEquals(UNSUPPORTED, map(extensionField("invalid", ArrowType.LargeBinary.INSTANCE,
+                "lance.blob.v2")));
+        Assertions.assertEquals(UNSUPPORTED, map(new Field("images", FieldType.nullable(ArrowType.List.INSTANCE),
+                Collections.singletonList(blob))));
+        Assertions.assertEquals(UNSUPPORTED, map(new Field("nested", FieldType.nullable(ArrowType.Struct.INSTANCE),
+                Collections.singletonList(blob))));
     }
 
     /** A column the engine cannot read stays visible, and only a query reading it fails. */
@@ -236,14 +277,14 @@ class LanceTypeMappingTest {
         Field commented = new Field("label",
                 new FieldType(false, ArrowType.Utf8.INSTANCE, null, Collections.singletonMap("comment", "a label")),
                 Collections.emptyList());
-        Field blob = extensionField("blob_col", ArrowType.LargeBinary.INSTANCE, "lance.blob.v2");
+        Field blob = extensionField("blob_col", ArrowType.Struct.INSTANCE, "lance.blob.v2");
         List<ConnectorColumn> columns = LanceTypeMapping.toColumns(new Schema(Arrays.asList(commented, blob)));
         Assertions.assertEquals(2, columns.size());
         Assertions.assertEquals("label", columns.get(0).getName());
         Assertions.assertEquals("a label", columns.get(0).getComment());
         Assertions.assertFalse(columns.get(0).isNullable());
         Assertions.assertFalse(columns.get(0).isKey());
-        Assertions.assertEquals(UNSUPPORTED, columns.get(1).getType());
+        Assertions.assertEquals(ConnectorType.of("FILE"), columns.get(1).getType());
         Assertions.assertTrue(columns.get(1).isNullable());
     }
 

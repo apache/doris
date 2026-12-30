@@ -153,8 +153,9 @@ Status build_container(const std::vector<Point>& points, uint32_t points_per_lea
     }
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &stats));
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats));
 
     const std::vector<uint8_t> index_bytes = index.take();
     out->image.assign(kLeadingPad, 0xA5);
@@ -163,6 +164,11 @@ Status build_container(const std::vector<Point>& points, uint32_t points_per_lea
     out->image.insert(out->image.end(), kMiddlePad, 0x5A);
     out->index_begin = out->image.size();
     out->image.insert(out->image.end(), index_bytes.begin(), index_bytes.end());
+    // Right after bkd_index, as the writer places it.
+    out->sections.has_leaf_crcs = true;
+    out->sections.leaf_crc_offset = out->image.size();
+    out->sections.leaf_crc_length = leaf_crcs.size();
+    out->image.insert(out->image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());
     out->image.insert(out->image.end(), kTrailingPad, 0xC3);
     out->index_size = index_bytes.size();
 
@@ -183,7 +189,12 @@ struct OpenedIndex {
 Status open_index(const std::vector<Point>& points, uint32_t points_per_leaf, OpenedIndex* out) {
     RETURN_IF_ERROR(build_container(points, points_per_leaf, &out->container));
     out->file = std::make_unique<CountingFileReader>(out->container.image);
-    return BkdReader::open(out->file.get(), out->container.sections, &out->reader);
+    // The row count of a segment whose last row holds the largest doc id.
+    uint32_t doc_id_end = 0;
+    for (const Point& point : points) {
+        doc_id_end = std::max(doc_id_end, point.doc_id + 1);
+    }
+    return BkdReader::open(out->file.get(), out->container.sections, doc_id_end, &out->reader);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +328,7 @@ TEST(BkdReaderTest, OpenReportsTheHeaderAndTheGlobalBounds) {
     // five leaves plus four split values cannot be free.
     EXPECT_GT(reader.memory_usage(), sizeof(BkdReader));
 
-    // Opening reads bkd_index once.
+    // One read takes bkd_index and the bkd_leaf_crc behind it.
     EXPECT_EQ(opened.file->reads(), 1U);
 }
 
@@ -330,15 +341,21 @@ TEST(BkdReaderTest, OpenRejectsSectionsThatRunPastTheEndOfTheFile) {
     BkdSections beyond = container.sections;
     beyond.index_length = container.image.size() + 1;
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, beyond, &reader);
+    const Status status = BkdReader::open(&file, beyond, 2, &reader);
     EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
     EXPECT_EQ(reader, nullptr);
 
     BkdSections data_beyond = container.sections;
     data_beyond.data_offset = container.image.size() - 1;
     data_beyond.data_length = 4;
-    const Status data_status = BkdReader::open(&file, data_beyond, &reader);
+    const Status data_status = BkdReader::open(&file, data_beyond, 2, &reader);
     EXPECT_TRUE(data_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << data_status;
+
+    BkdSections leaf_crc_beyond = container.sections;
+    leaf_crc_beyond.leaf_crc_length = container.image.size();
+    const Status leaf_crc_status = BkdReader::open(&file, leaf_crc_beyond, 2, &reader);
+    EXPECT_TRUE(leaf_crc_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << leaf_crc_status;
+    EXPECT_EQ(file.reads(), 0U);
 }
 
 TEST(BkdReaderTest, OpenRejectsATruncatedIndexSection) {
@@ -349,7 +366,7 @@ TEST(BkdReaderTest, OpenRejectsATruncatedIndexSection) {
     BkdSections truncated = container.sections;
     truncated.index_length -= 1;
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, truncated, &reader);
+    const Status status = BkdReader::open(&file, truncated, 3, &reader);
     // A damaged hot section downgrades the query; it never crashes the node.
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(reader, nullptr);
@@ -611,8 +628,9 @@ TEST(BkdReaderTest, WideAndNarrowRangesMatchBruteForceForEveryShapeOfDocIds) {
     for (uint32_t i = 0; i < 2000; ++i) {
         around_limit.push_back(kBitmapLimit + i);
     }
+    // Up to the largest doc id a segment can have: its row count is a uint32_t.
     for (uint32_t i = 2000; i > 0; --i) {
-        around_limit.push_back(std::numeric_limits<uint32_t>::max() - i + 1);
+        around_limit.push_back(std::numeric_limits<uint32_t>::max() - i);
     }
     shapes.push_back(with_values(around_limit));
 
@@ -713,7 +731,8 @@ TEST(BkdReaderTest, WideRangesBuildBothKindsOfContainer) {
     EXPECT_EQ(hits.cardinality(), points.size());
 }
 
-// A damaged leaf in the middle of one read is found like any other.
+// A damaged leaf in the middle of one read is found like any other, by its checksum or, in an index
+// without checksums, by the decoder.
 TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     std::vector<Point> points;
     for (uint32_t i = 0; i < 400; ++i) {
@@ -730,14 +749,17 @@ TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     Container damaged = opened.container;
     damaged.image[leaf_offset + leaf_length - 1] = 0xFF;
     CountingFileReader file(damaged.image);
-    std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(&file, damaged.sections, &reader).ok());
-
     const std::vector<uint8_t> lower = sortable_bigint(0);
     const std::vector<uint8_t> upper = sortable_bigint(399);
-    roaring::Roaring hits;
-    const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
-    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    for (const bool has_leaf_crcs : {true, false}) {
+        SCOPED_TRACE(has_leaf_crcs ? "with checksums" : "without checksums");
+        damaged.sections.has_leaf_crcs = has_leaf_crcs;
+        std::unique_ptr<BkdReader> reader;
+        ASSERT_TRUE(BkdReader::open(&file, damaged.sections, 400, &reader).ok());
+        roaring::Roaring hits;
+        const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +827,7 @@ TEST(BkdReaderTest, DamagedLeafBytesDowngradeToAStatusInsteadOfCrashing) {
 
     CountingFileReader file(container.image);
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(&file, container.sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(&file, container.sections, 20, &reader).ok());
 
     const std::vector<uint8_t> lower = sortable_bigint(0);
     const std::vector<uint8_t> upper = sortable_bigint(19);

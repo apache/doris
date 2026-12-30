@@ -631,6 +631,10 @@ public:
                       AggregateFunctionNullUnaryInlineV2<NestFuction, result_is_nullable>>(
                       nested_function_, arguments, is_window_function_, be_exec_version) {}
 
+    bool supports_streaming_agg_run_serialization() const override {
+        return this->nested_function->supports_streaming_agg_run_serialization();
+    }
+
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& arena) const override {
         const auto* column =
@@ -706,17 +710,23 @@ public:
                                 Arena& arena) const override {
         const auto* column =
                 assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(columns[0]);
-        bool has_null = column->has_null();
-
-        if (has_null) {
+        const IColumn* nested_column = &column->get_nested_column();
+        AggregateDataPtr nested_place = this->nested_place(place);
+        if (column->has_null()) {
+            const auto* __restrict null_map_data = column->get_null_map_data().data();
+            const bool is_window = this->is_window_function;
             for (size_t i = 0; i < batch_size; ++i) {
-                this->add(place, columns, i, arena);
+                if (!null_map_data[i]) {
+                    this->set_flag(place);
+                    this->nested_function->add(nested_place, &nested_column, i, arena);
+                } else {
+                    this->update_null_count(place, true, is_window);
+                }
             }
         } else if (batch_size > 0) {
             this->set_flag(place);
-            const IColumn* nested_column = &column->get_nested_column();
-            this->nested_function->add_batch_single_place(batch_size, this->nested_place(place),
-                                                          &nested_column, arena);
+            this->nested_function->add_batch_single_place(batch_size, nested_place, &nested_column,
+                                                          arena);
         }
     }
 

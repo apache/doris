@@ -54,8 +54,7 @@ class RecordingLakeReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         prepared_ranges.push_back(options.current_range);
-        _current_split_pruned = prune_next_split;
-        return Status::OK();
+        return prune_next_split ? Status::SplitPruned() : Status::OK();
     }
 
     Status get_block(Block* block, bool* eos) override {
@@ -880,9 +879,9 @@ TEST(FlussUnionLakeReaderTest, DoesNotReadTheTailOfAPrunedSplit) {
     SuppressionFixture fixture;
     ASSERT_TRUE(fixture.open(make_key_block({1}, {"a"})).ok());
     fixture.lake->prune_next_split = true;
-    ASSERT_TRUE(fixture.reader.prepare_split(fixture.split(":0:10:20")).ok());
+    EXPECT_TRUE(
+            fixture.reader.prepare_split(fixture.split(":0:10:20")).is<ErrorCode::SPLIT_PRUNED>());
     EXPECT_TRUE(fixture.tails_read.empty());
-    EXPECT_TRUE(fixture.reader.current_split_pruned());
 }
 
 // Every split reaches the sibling exactly as it was planned - its path, its byte extent, its paimon

@@ -54,6 +54,7 @@ protected:
         return {
                 {"PAIMON_SCANNER", plugin::PAIMON_SCANNER},
                 {"HUDI_SCANNER", plugin::HUDI_SCANNER},
+                {.symbol = "HUDI_UUID_SCANNER", .ref = plugin::HUDI_UUID_SCANNER},
                 {"ICEBERG_SYS_TABLE_SCANNER", plugin::ICEBERG_SYS_TABLE_SCANNER},
                 {"MAX_COMPUTE_SCANNER", plugin::MAX_COMPUTE_SCANNER},
                 {"MAX_COMPUTE_WRITER", plugin::MAX_COMPUTE_WRITER},

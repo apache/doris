@@ -19,7 +19,6 @@ import org.apache.kafka.clients.admin.AdminClient
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.ProducerConfig
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_routine_load","p0") {
 
@@ -1659,11 +1658,7 @@ suite("test_routine_load","p0") {
                         for (def tablet_info : tablets) {
                             logger.info("tablet: $tablet_info")
                             def compact_url = tablet_info.get("CompactionStatus")
-                            String command = "curl ${compact_url}"
-                            Process process = command.execute()
-                            def code = process.waitFor()
-                            def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-                            def out = process.getText()
+                            def (code, out, err) = opsGet(compact_url, 10, 1)
                             logger.info("code=" + code + ", out=" + out + ", err=" + err)
                         }
 

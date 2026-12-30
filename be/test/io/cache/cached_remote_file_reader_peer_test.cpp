@@ -192,7 +192,7 @@ FileBlockSPtr create_manual_peer_test_block(const fs::path& file_path, size_t of
     FileCacheKey key;
     key.hash = BlockFileCache::hash(file_path.filename().native());
     key.offset = offset;
-    key.meta = KeyMeta {.expiration_time = 0, .type = FileCacheType::NORMAL};
+    key.meta = KeyMeta {.expiration_time = 0, .lru_queue_type = FileCacheType::NORMAL};
     return std::make_shared<FileBlock>(key, size, cache, FileBlock::State::EMPTY);
 }
 
@@ -592,6 +592,8 @@ private:
 // that reads from peers, with debug points on (they inject the peer) and 4-byte cache blocks.
 void declare_peer_test_config() {
     declare_block_file_cache_test_config();
+    // Peer read tests use synchronous fills unless the suite opts into async writeback.
+    config::enable_async_file_cache_write = false;
     config::deploy_mode = "cloud";
     config::cloud_unique_id = "";
     config::enable_cache_read_from_peer = true;

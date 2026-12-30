@@ -408,6 +408,11 @@ public class Config extends ConfigBase {
             + "thrift,mysql,http,arrowflight.")
     public static String tls_excluded_protocols = "";
 
+    @ConfField(description = "Comma-separated protocols for which supporting TLS providers skip server hostname "
+            + "verification while retaining certificate chain verification. Supported protocols depend on the "
+            + "provider. The built-in FE Thrift and BRPC clients ignore this setting.")
+    public static String tls_client_skip_hostname_verification_protocols = "";
+
     @ConfField(description = "Peer certificate DNS SAN allowlist for private protocols. Syntax: "
             + "protocol=dns1,dns2;... . Currently supported protocols are thrift and brpc.")
     public static String tls_peer_cert_required_san_dns = "";
@@ -1243,6 +1248,12 @@ public class Config extends ConfigBase {
      */
     @ConfField public static boolean enable_metric_calculator = true;
 
+    @ConfField(description = "Comma-separated Kafka property names blocked on CREATE and ALTER ROUTINE LOAD, "
+            + "without the property. prefix. An explicit nonempty list replaces the defaults.")
+    public static String[] routine_load_kafka_property_blacklist = {
+            "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location"
+    };
+
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
      */
@@ -1675,6 +1686,11 @@ public class Config extends ConfigBase {
      */
     @ConfField(description = "The time without GRPC read activity before sending a keepalive ping")
     public static int grpc_keep_alive_second = 10;
+
+    @ConfField(mutable = true, minValue = "1", description = "FE to BE gRPC TCP connect timeout in milliseconds "
+            + "(positive). An address nobody answers, such as the old IP of a recreated BE Pod, otherwise holds "
+            + "every RPC on the channel for Netty's default of 30 seconds. Applies to channels created afterwards.")
+    public static volatile int grpc_connect_timeout_ms = 5000;
 
     /**
      * Whether to use gRPC directExecutor() for BackendServiceClient.
@@ -2657,8 +2673,8 @@ public class Config extends ConfigBase {
 
     /**
      * Used by TokenManager to control the number of tokens keep in memory.
-     * One token will keep alive for {token_queue_size * token_generate_period_hour} hours.
-     * By defaults, one token will keep for 3 days.
+     * Number of activated tokens to retain. A pending token may temporarily exceed this limit.
+     * Tokens are removed by rotation, not by a wall-clock expiration time.
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_queue_size = 6;
@@ -2668,6 +2684,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_generate_period_hour = 12;
+
+    // Propagation delay after a pending internal token is first persisted, before activation.
+    @ConfField(mutable = true, masterOnly = true)
+    public static int token_rotation_wait_timeout_second = 60;
 
     /**
      * The secure local path of the FE node the place the data which will be loaded in doris.
@@ -2702,6 +2722,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false)
     public static boolean skip_localhost_auth_check = false;
+
+    @ConfField(mutable = false, description = "Allow empty root and admin passwords on securely initialized "
+            + "clusters. This restores empty-password access from any host and is intended only for tests.")
+    public static boolean allow_empty_password_for_root_admin = false;
 
     @ConfField(mutable = true)
     public static boolean enable_round_robin_create_tablet = true;
@@ -3310,6 +3334,13 @@ public class Config extends ConfigBase {
     @ConfField(description = "Whether to enable proxy protocol")
     public static boolean enable_proxy_protocol = false;
 
+    @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery. IPv4-mapped IPv6 addresses are treated as IPv4, and their CIDR "
+            + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
+    public static String proxy_protocol_networks = "";
+
     @ConfField(description = "Profile async collect expire time. After the query is completed, if the profile is not "
             + "collected within the time specified by this parameter, the uncompleted profile will be " + "abandoned.")
     public static int profile_async_collect_expire_time_secs = 5;
@@ -3450,6 +3481,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static String deploy_mode = "";
 
+    @ConfField(sensitive = true,
+            description = "Operations HTTP token for node-local http_token rotation endpoints.")
+    public static volatile String http_token = "";
+
     // compatibily with elder version.
     // cloud_unique_id has higher priority than cluster_id.
     @ConfField
@@ -3540,43 +3575,6 @@ public class Config extends ConfigBase {
     // For example, a batch size of -1 moves the snapshot or tablet cursor backwards.
     @ConfField(minValue = "1")
     public static int cloud_txn_tablet_batch_size = 50;
-
-    /**
-     * Default number of waiting copy jobs for the whole cluster
-     */
-    @ConfField(mutable = true)
-    public static int cluster_max_waiting_copy_jobs = 100;
-
-    /**
-     * Default number of max file num for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_file_num_per_copy_into_job = 50;
-
-    /**
-     * Default number of max meta size for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_meta_size_per_copy_into_job = 51200;
-
-    // 0 means no limit
-    @ConfField(mutable = true)
-    public static int cloud_max_copy_job_per_table = 10000;
-
-    @ConfField(mutable = true)
-    public static int cloud_filter_copy_file_num_limit = 100;
-
-    @ConfField(mutable = true, masterOnly = true)
-    public static boolean cloud_delete_loaded_internal_stage_files = false;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_txn_conflict_error_retry_num = 5;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_into_statement_submitter_threads_num = 64;
-
-    @ConfField
-    public static int drop_user_notify_ms_max_times = 86400;
 
     @ConfField(mutable = true, masterOnly = true)
     public static long cloud_tablet_rebalancer_interval_second = 1;

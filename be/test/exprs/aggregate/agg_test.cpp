@@ -42,6 +42,8 @@
 #include "exprs/aggregate/aggregate_function_topn.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/column_helper.h"
+#include "testutil/datetime_ut_util.h"
 
 const int agg_test_batch_size = 4096;
 
@@ -230,6 +232,57 @@ TEST(AggTest, topn_array_insert_result_into_vec_test) {
     }
 }
 
+TEST(AggTest, NullableSinglePlaceBatches) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_sum(factory);
+    auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto fn = factory.get("sum", {type}, nullptr, true, -1);
+    ASSERT_NE(fn, nullptr);
+    Arena arena;
+    auto* place = arena.alloc(fn->size_of_data());
+    fn->create(place);
+    auto result = type->create_column();
+    auto add_batch = [&](const ColumnPtr& input) {
+        const IColumn* columns[] = {input.get()};
+        fn->add_batch_single_place(input->size(), place, columns, arena);
+        fn->insert_result_into(place, *result);
+    };
+
+    auto all_null = ColumnHelper::create_nullable_column<DataTypeInt64>({10, 20}, {1, 1});
+    add_batch(all_null);
+    add_batch(ColumnHelper::create_nullable_column<DataTypeInt64>({7, 99, -3}, {0, 1, 0}));
+    add_batch(all_null);
+    fn->destroy(place);
+
+    auto expected = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 4, 4}, {1, 0, 0});
+    EXPECT_TRUE(ColumnHelper::column_equal(std::move(result), expected));
+}
+
+TEST(AggTest, NullableSinglePlaceWindowNullCount) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_sum(factory);
+    auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto fn = factory.get("sum", {type}, nullptr, true, -1,
+                          {.is_window_function = true, .column_names = {}});
+    ASSERT_NE(fn, nullptr);
+    Arena arena;
+    auto* place = arena.alloc(fn->size_of_data());
+    fn->create(place);
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({7, 9, 11}, {0, 1, 1});
+    const IColumn* columns[] = {input.get()};
+    fn->add_batch_single_place(2, place, columns, arena);
+
+    // Sliding [7, NULL] to [NULL, NULL] must count the NULL retained from the first frame.
+    UInt8 use_null_result = false;
+    UInt8 reuse = true;
+    fn->execute_function_with_incremental(0, 3, 1, 3, place, columns, arena, false, true, true,
+                                          &use_null_result, &reuse);
+    auto result = type->create_column();
+    fn->insert_result_into(place, *result);
+    fn->destroy(place);
+    EXPECT_TRUE(result->is_null_at(0));
+}
+
 TEST(AggTest, window_function_test) {
     AggregateFunctionSimpleFactory factory;
     register_aggregate_function_bit(factory);
@@ -375,23 +428,12 @@ TEST(AggTest, datetime_min_max_test) {
     Arena arena;
     auto column_datetime = ColumnDateTime::create();
 
-    // Insert DateTime values (stored as Int64)
-    // Format: YYYYMMDDHHmmss as Int64
-    VecDateTimeValue tmp;
-    std::vector<VecDateTimeValue> datetime_values;
-    tmp.from_date_int64(20230101120000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20230615093000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20220315180000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20240801220000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20230301060000LL);
-    datetime_values.push_back(tmp);
-
-    for (auto val : datetime_values) {
-        column_datetime->insert_data(reinterpret_cast<const char*>(&val), sizeof(int64_t));
+    const std::vector<VecDateTimeValue> datetime_values {
+            make_datetime_v1(2023, 1, 1, 12, 0, 0), make_datetime_v1(2023, 6, 15, 9, 30, 0),
+            make_datetime_v1(2022, 3, 15, 18, 0, 0), make_datetime_v1(2024, 8, 1, 22, 0, 0),
+            make_datetime_v1(2023, 3, 1, 6, 0, 0)};
+    for (const auto& val : datetime_values) {
+        column_datetime->insert_value(val);
     }
 
     // Test MIN

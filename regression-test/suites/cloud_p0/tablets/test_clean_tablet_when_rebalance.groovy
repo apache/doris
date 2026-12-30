@@ -62,7 +62,7 @@ suite('test_clean_tablet_when_rebalance', 'docker') {
         def ret = [:]
         bes.each { be ->
             // {"msg":"OK","code":0,"data":{"host":"128.2.51.2","tablets":[{"tablet_id":10560},{"tablet_id":10554},{"tablet_id":10552}]},"count":3}
-            def data = Http.GET("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true).data
+            def data = Http.opsGet("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true).data
             def tablets = data.tablets.collect { it.tablet_id as String }
             tablets.each {
                 if (ret[it] != null) {

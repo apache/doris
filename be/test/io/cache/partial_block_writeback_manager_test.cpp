@@ -36,6 +36,7 @@
 #include "common/config.h"
 #include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
 #include "io/cache/inflight_write_buffer_index.h"
 #include "io/fs/path.h"
 #include "io/fs/read_ahead_metrics.h"

@@ -147,6 +147,10 @@ public:
     Status abort_split() override;
     Status close() override;
 
+    static Status build_read_type_json(const std::string& schema,
+                                       const std::vector<ColumnDefinition>& columns,
+                                       std::string* result);
+
 #ifdef BE_TEST
     Status TEST_validate_rust_split(const TFileRangeDesc& range) const {
         return _validate_rust_split(range);
@@ -233,11 +237,12 @@ private:
     // Enforce truncate_char_or_varchar_columns on the direct Arrow path: the
     // pinned rust reader maps paimon CHAR(n)/VARCHAR(n) to lengthless Arrow
     // Utf8, so a column narrowed by schema evolution would return untruncated
-    // historical values here while the normal (finalize_chunk) path truncates.
+    // historical values here while the normal (materialize_output) path truncates.
     // The block's own column types carry the table-side bounds (the reader
     // builds them from the FE slot types); the arrow side is always boundless,
     // so every bounded CHAR/VARCHAR column truncates to its declared length.
     Status _truncate_char_or_varchar_columns(Block* block);
+    bool _truncates_partition_strings() const override { return true; }
     // Evaluate a constant expression (VLiteral or default_expr) on a one-row
     // block and broadcast the result to `rows` as a ColumnConst.
     Status _materialize_constant_column(const VExprContextSPtr& expr, const DataTypePtr& type,

@@ -30,6 +30,7 @@ import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -372,6 +373,10 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
      * Lists partitions from the supplied handle, using the same column types that the caller publishes.
      * Both an opted-in latest pin and explicit time travel must use their retained schema here.
      * Unparseable partitions remain logged and skipped so the snapshot can fall back to scan-all.
+     *
+     * <p>A versioned listing and its columns belong to one pinned version. Without a version they come from two
+     * caches, so the values are first put in the order of the columns. That happens before the view cache is asked:
+     * its key holds the values and the column types, not the column names.</p>
      */
     private PluginDrivenPartitionView listPartitions(MetadataRead read, ConnectorMetadata metadata,
             ConnectorSession session,
@@ -385,7 +390,8 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                     read.execute(() -> metadata.listPartitions(session, handle, Optional.empty())), k.frozenTypes(),
                     k.buildSortedRanges()));
         }
-        return partitionView(read.execute(() -> metadata.listPartitions(session, handle, Optional.empty())), types);
+        return partitionView(listPartitionsInColumnOrder(
+                read, metadata, session, handle, Optional.empty(), partitionColumns), types);
     }
 
     PluginDrivenPartitionView partitionView(List<ConnectorPartitionInfo> parts, List<Type> types) {
@@ -767,17 +773,15 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * The LATEST (non-pinned) schema. For a no-cache catalog (the connector's {@code schemaCacheTtlSecondOverride}
-     * is {@code <= 0}, e.g. {@code meta.cache.paimon.table.ttl-second=0}) the schema is read FRESH via
-     * {@link #initSchema()}, bypassing the generic name-keyed schema cache.
+     * is {@code 0}) the schema is read FRESH via {@link #initSchema()}, bypassing the generic name-keyed schema
+     * cache.
      *
      * <p>Why bypass rather than rely on the cache TTL: the SPI routes the latest schema through the generic
-     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schemaId, unlike master's
-     * {@code PaimonSchemaCacheKey(nameMapping, schemaId)}), and that entry's TTL spec is frozen at first build
-     * ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a {@code ttl-second=0} cannot reliably
-     * bust it after an external schema change. Reading fresh restores master's single-knob semantics
-     * ({@code meta.cache.paimon.table.ttl-second=0} -> always-fresh schema) and is cheap at ttl=0 by definition;
-     * {@code initSchema()} reloads via the connector's live {@code catalog.getTable} (master parity). The cached
-     * catalog (override absent or {@code > 0}) keeps the cached path; {@code REFRESH TABLE} still busts it.
+     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schema id), and that entry's TTL
+     * spec is frozen at first build ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a
+     * {@code ttl-second=0} cannot reliably bust it after an external schema change. Reading fresh is cheap at
+     * ttl=0 by definition; {@code initSchema()} reloads through the connector. A catalog whose override is absent,
+     * {@code -1} or positive keeps the cached path; {@code REFRESH TABLE} still busts it.
      */
     protected Optional<SchemaCacheValue> getLatestSchemaCacheValue() {
         Connector localConnector = ((PluginDrivenExternalCatalog) catalog).getConnector();
@@ -797,16 +801,16 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * Whether the connector disables its schema cache (its {@code schemaCacheTtlSecondOverride()} is present
-     * and {@code <= 0} — the no-cache catalog, {@code meta.cache.paimon.table.ttl-second=0}). Such a catalog
-     * must serve a FRESH schema on every read, restoring master's single-knob semantics. A null/empty/positive
-     * override keeps the cached path.
+     * and {@link CacheSpec#ttlDisablesCache} holds for it: {@code 0}, the no-cache catalog). Such a catalog must
+     * serve a FRESH schema on every read. A null/empty/positive override, or {@code -1} (no expiration), keeps the
+     * cached path.
      */
     static boolean schemaCacheDisabled(Connector connector) {
         if (connector == null) {
             return false;
         }
         OptionalLong override = connector.schemaCacheTtlSecondOverride();
-        return override != null && override.isPresent() && override.getAsLong() <= 0;
+        return override != null && override.isPresent() && CacheSpec.ttlDisablesCache(override.getAsLong());
     }
 
     // ──────────────────── partition view (snapshot-aware) ────────────────────

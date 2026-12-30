@@ -401,7 +401,7 @@ public class StatisticsRepository {
             Env.getCurrentEnv().getStatisticsCache().syncColStats(data);
             AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
                     .setTblUpdateTime(objects.table.getUpdateTime())
-                    .setColName("")
+                    .setColName(colName)
                     .setRowCount((long) Double.parseDouble(rowCount))
                     .setJobColumns(Sets.newHashSet())
                     .setUserInject(true)

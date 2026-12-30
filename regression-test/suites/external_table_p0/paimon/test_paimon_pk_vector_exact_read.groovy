@@ -104,6 +104,18 @@ suite("test_paimon_pk_vector_exact_read", "p0,external,paimon") {
             "qt_${metric}_score_only" """select count(*), min(_distance), max(_distance)
                     from ${search(table, metric, query, 4, "")}"""
         }
+        // OFFSET counts eligible neighbors across batches. NULL vectors never consume a rank.
+        sql "set batch_size=1"
+        def filtered = { boolean prefilter ->
+            search("vector_nullable", "l2", "[0,0]", 2,
+                    ", 'filter'='id in (4,5,6,1001)', 'prefilter'='${prefilter}', 'offset'='1'")
+        }
+        assertEquals([[6L,36L],[1001L,1002001L]], sql("""select cast(id as bigint),cast(round(_distance) as bigint)
+                from ${filtered(true)} order by _distance,id"""))
+        assertEquals([], sql("select id from ${filtered(false)}"))
+        assertEquals([[1L,-1L],[0L,0L]], sql("""select cast(id as bigint),cast(round(_distance) as bigint)
+                from ${search("vector_dot","dot","[1,0]",2,", 'offset'='2046'")} order by _distance,id"""))
+        sql "set batch_size=4096"
         qt_nullable """select count(*), count(distinct id), min(id), max(id), sum(id)
                 from ${search("vector_nullable", "l2", "[0,0]", 2049, "")}"""
         qt_nullable_prefilter """select id from ${search("vector_nullable", "l2", "[0,0]", 20,

@@ -61,7 +61,7 @@ suite("test_row_ttl_cluster_key", "nonConcurrent") {
                 trigger_and_wait_compaction("row_ttl_cluster_key", "cumulative")
                 if (!isCloudMode()) {
                     def statusUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_cluster_key")[0].CompactionStatus
-                    def (code, out, err) = curl("GET", statusUrl)
+                    def (code, out, err) = opsGet(statusUrl)
                     assertEquals(0, code)
                     def status = parseJson(out.trim())["last cumulative status"].replace("'", "''")
                     "qt_cumulative_status_${columnsPerGroup}_${sourceColumn}"("SELECT '${status}' AS compaction_status")
@@ -71,7 +71,7 @@ suite("test_row_ttl_cluster_key", "nonConcurrent") {
                 "order_qt_full_${columnsPerGroup}_${sourceColumn}"("SELECT k, v FROM row_ttl_cluster_key ORDER BY k")
                 if (!isCloudMode()) {
                     def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_cluster_key")[0].MetaUrl
-                    def (code, out, err) = curl("GET", metaUrl)
+                    def (code, out, err) = opsGet(metaUrl)
                     assertEquals(0, code)
                     def physicalRows = parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                     "qt_physical_${columnsPerGroup}_${sourceColumn}"("SELECT ${physicalRows} AS physical_rows")

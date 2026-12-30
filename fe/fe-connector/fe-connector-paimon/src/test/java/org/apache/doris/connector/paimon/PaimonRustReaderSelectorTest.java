@@ -18,7 +18,6 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
 import org.apache.paimon.CoreOptions;
@@ -26,23 +25,32 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.time.LocalDateTime;
@@ -61,31 +69,33 @@ public class PaimonRustReaderSelectorTest {
         FileStoreTable table = table(fileLocation("compatible"), Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertTrue(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertFalse(selector(session(false, true), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(session(false, true), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertTrue(selector(session(true, false), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertTrue(selector(session(true, false), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertFalse(selector(session(true, true, true), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(session(true, true, true), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), false, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), false, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
                 true, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, true, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, true).canRead(split));
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, true).canRead(split(file("data.orc", table.schema().id(), null))));
     }
 
     @Test
-    public void nonDefaultScanModeUsesJni() throws Exception {
+    public void latestFullConsumesThePinnedSplit() throws Exception {
         FileStoreTable table = table(fileLocation("latest-full"),
                 Collections.singletonMap(CoreOptions.SCAN_MODE.key(), "latest-full"), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
     }
 
@@ -99,36 +109,54 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void ossHdfsCannotUseTheObjectStoreReader() throws Exception {
+        FileStoreTable table = table("oss://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit split = split(file("data.parquet", table.schema().id(), null));
+        for (Map<String, String> properties : Arrays.asList(
+                Map.of("fs.oss-hdfs.support", "true"), Map.of("oss.hdfs.enabled", "TRUE"),
+                Map.of("fs.oss.endpoint", "https://region.oss-dls.aliyuncs.com:443"),
+                Map.of("AWS_ENDPOINT", "region.oss-dls.aliyuncs.com"))) {
+            PaimonRustReaderSelector selector = selector(enabledSession(), true, table, properties,
+                    false, false, false);
+            Assertions.assertFalse(selector.canRead(split), properties.toString());
+            Assertions.assertFalse(selector.canPlanVectorSearch());
+        }
+        Assertions.assertTrue(selector(enabledSession(), true, table,
+                Map.of("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem",
+                        "fs.oss.endpoint", "oss-region.aliyuncs.com"), false, false, false).canRead(split));
+    }
+
+    @Test
     public void s3RequiresTranslatableCredentials() throws Exception {
         FileStoreTable table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
 
         Map<String, String> staticKeys = new HashMap<>();
         staticKeys.put("AWS_ACCESS_KEY", "access");
         staticKeys.put("AWS_SECRET_KEY", "secret");
-        Assertions.assertTrue(selector(enabledSession(), true, table, columns(), staticKeys,
+        Assertions.assertTrue(selector(enabledSession(), true, table, staticKeys,
                 false, false, false).canRead(split));
 
         Map<String, String> anonymous = Collections.singletonMap("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        Assertions.assertTrue(selector(enabledSession(), true, table, columns(), anonymous,
+        Assertions.assertTrue(selector(enabledSession(), true, table, anonymous,
                 false, false, false).canRead(split));
 
         Map<String, String> conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), conflicting,
+        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
                 false, false, false).canRead(split));
 
         conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/example");
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), conflicting,
+        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
                 false, false, false).canRead(split));
 
         conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_TOKEN", "session-token");
-        Assertions.assertFalse(selector(enabledSession(), true, table, columns(), conflicting,
+        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
                 false, false, false).canRead(split));
     }
 
@@ -148,10 +176,10 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
-    public void orcTimestampLtzAndExternalFilesUseJni() throws Exception {
+    public void orcTimestampLtzAndCrossFilesystemFilesUseJni() throws Exception {
         FileStoreTable table = table(fileLocation("timestamp-ltz"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
-        PaimonRustReaderSelector selector = selector(enabledSession(), true, table, columns(),
+        PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
                 Collections.emptyMap(), false, false, false);
 
         Assertions.assertFalse(selector.canRead(split(file("data.orc", table.schema().id(), null))));
@@ -161,25 +189,27 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
-    public void nestedProjectionUsesJni() throws Exception {
-        FileStoreTable table = table(fileLocation("nested-projection"), Collections.emptyMap(),
-                DataTypes.ROW(DataTypes.FIELD(1, "nested", DataTypes.INT())));
-        ConnectorColumnHandle projected = new PaimonColumnHandle("v", 0)
-                .withProjectedFieldIds(Collections.emptySet());
-
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.singletonList(projected),
-                Collections.emptyMap(), false, false, false)
-                .canRead(split(file("data.parquet", table.schema().id(), null))));
+    public void externalPathsMustShareTheTableFileSystem() throws Exception {
+        FileStoreTable table = table(fileLocation("external"), Collections.emptyMap(), DataTypes.INT());
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, false);
+        long id = table.schema().id();
+        DataFileMeta external = file("a.parquet", id, fileLocation("other") + "a.parquet");
+        Assertions.assertTrue(reader.canRead(split(file("data.parquet", id, null), external)));
+        for (String path : List.of("s3://other/a.parquet", "file://other/a.parquet",
+                "invalid uri", "relative/a.parquet")) {
+            Assertions.assertFalse(reader.canRead(split(external, file("b.parquet", id, path))), path);
+        }
     }
 
     @Test
     public void unsupportedMergeOptionsAreRejectedByEngine() {
         Map<String, String> options = new HashMap<>();
-        options.put("fields.v.distinct", "true");
+        options.put("fields.v.ignore-delete", "true");
         Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
                 options, CoreOptions.MergeEngine.PARTIAL_UPDATE));
         Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
-                Collections.singletonMap("ignore-delete", "true"), CoreOptions.MergeEngine.AGGREGATE));
+                Collections.singletonMap("fields.v.sequence-group", "v"), CoreOptions.MergeEngine.AGGREGATE));
         Assertions.assertFalse(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
                 Collections.singletonMap("partial-update.ignore-delete", "true"),
                 CoreOptions.MergeEngine.PARTIAL_UPDATE));
@@ -200,36 +230,411 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertEquals(year3000, Timestamp.fromLocalDateTime(year3000).toLocalDateTime());
         FileStoreTable timestamp9 = table(fileLocation("timestamp-9"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP(9));
-        Assertions.assertFalse(selector(enabledSession(), true, timestamp9, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), true, timestamp9, Collections.emptyMap(),
                 false, false, false).canRead(split(file("data.parquet", timestamp9.schema().id(), null))));
 
         FileStoreTable nestedTimestamp9 = table(fileLocation("nested-timestamp-9"), Collections.emptyMap(),
                 DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(1, "ts", DataTypes.TIMESTAMP(9)))));
-        Assertions.assertFalse(selector(enabledSession(), true, nestedTimestamp9, columns(), Collections.emptyMap(),
+        Assertions.assertFalse(selector(enabledSession(), true, nestedTimestamp9, Collections.emptyMap(),
                 false, false, false)
                 .canRead(split(file("data.parquet", nestedTimestamp9.schema().id(), null))));
 
         FileStoreTable timestamp6 = table(fileLocation("timestamp-6"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP(6));
-        Assertions.assertTrue(selector(enabledSession(), true, timestamp6, columns(), Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, timestamp6, Collections.emptyMap(),
                 false, false, false).canRead(split(file("data.parquet", timestamp6.schema().id(), null))));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "partial-update"})
+    public void ignoreDeleteRequiresZeroDeletesInEveryFile(String engine) throws Exception {
+        Path location = new Path(fileLocation("ignore-delete-" + engine));
+        LocalFileIO fileIO = LocalFileIO.create();
+        new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", engine).option(engine + ".ignore-delete", "true").build());
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, false);
+        long id = table.schema().id();
+        DataFileMeta clean = keyedFile("clean.parquet", id, 0L);
+        Assertions.assertEquals("partial-update".equals(engine), reader.canPlanVectorSearch());
+        Assertions.assertTrue(reader.canRead(split(clean)));
+        // A raw snapshot rejects retracts independently. Use a merge to isolate the ignore-delete check.
+        Assertions.assertTrue(reader.canRead(expandedSplit(keyedFile("next.parquet", id, 0L))));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("deleted.parquet", id, 1L))));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("unknown.parquet", id, null))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update"})
+    public void auditRequiresJavaForLookupReducers(String engine) throws Exception {
+        Path location = new Path(fileLocation("audit-lookup-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", engine)
+                .option("changelog-producer", "lookup").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataSplit split = expandedSplit(keyedFile("b.parquet", 0, 0L));
+        Assertions.assertTrue(reader.canRead(split));
+        // Even level-zero inputs can turn a singleton UPDATE_AFTER into INSERT in Rust audit.
+        Assertions.assertFalse(reader.canReadAudit(split));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update"})
+    public void auditRequiresKnownZeroDeletesForReducers(String engine) throws Exception {
+        Path location = new Path(fileLocation("audit-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", engine).build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
+        Assertions.assertTrue(reader.canReadAudit(split(false, false, clean)));
+        Assertions.assertFalse(reader.canReadAudit(split(true, clean)));
+        for (Long deletes : Arrays.asList(1L, null)) {
+            DataSplit change = expandedSplit(keyedFile("change.parquet", 0, deletes));
+            Assertions.assertTrue(reader.canRead(change));
+            Assertions.assertFalse(reader.canReadAudit(change));
+        }
+    }
+
     @Test
-    public void deduplicateMergeOnReadDoesNotRejectAnOtherwiseCompatibleSplit() throws Exception {
-        Path location = new Path(fileLocation("deduplicate-mor"));
+    public void normalizationPreservesFallbackBranchOnTheWire() throws Exception {
+        for (boolean fallback : List.of(false, true)) {
+            DataSplit raw = split(keyedFile("legacy.parquet", 0, null));
+            DataSplit wrapped = (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(raw, fallback);
+            DataSplit normalized = PaimonScanPlanProvider.normalizePrimaryKeySplit(wrapped);
+            DataSplit decoded = InstantiationUtil.deserializeObject(InstantiationUtil.serializeObject(normalized),
+                    getClass().getClassLoader());
+            Assertions.assertFalse(decoded.rawConvertible());
+            Assertions.assertEquals(fallback, ((FallbackReadFileStoreTable.FallbackSplit) decoded).isFallback());
+            Assertions.assertEquals(raw.dataFiles(), decoded.dataFiles());
+        }
+    }
+
+    @Test
+    public void requiredParentsNeedFullInsertsEvenWithAnotherFirstValue() throws Exception {
+        Path location = new Path(fileLocation("required-parent"));
+        LocalFileIO io = LocalFileIO.create();
+        DataType array = DataTypes.ARRAY(DataTypes.INT().notNull());
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", array.notNull()).column("w", array)
+                .primaryKey("id").option("bucket", "1").option("merge-engine", "aggregation")
+                .option("fields.w.aggregate-function", "first_value")
+                .option("deletion-vectors.enabled", "false").build());
+        PaimonRustReaderCapabilities reader =
+                new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        DataFileMeta full = aggregateInput("full.parquet", 0L, null);
+        // The later first_value cannot relax the source requirement for v.
+        for (DataFileMeta other : List.of(aggregateInput("part.parquet", 0L, List.of("id", "w")),
+                aggregateInput("delete.parquet", 1L, null), aggregateInput("unknown.parquet", null, null))) {
+            Assertions.assertFalse(reader.canRead(expandedSplit(other)));
+        }
+        Assertions.assertTrue(reader.canRead(expandedSplit(full)));
+        DataFileMeta projected = aggregateInput("projected.parquet", 0L, List.of("id", "v", "w"));
+        Assertions.assertTrue(reader.canRead(expandedSplit(projected)));
+
+        // Explicit write columns use the name at write time, even after a rename.
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.commitChanges(List.of(SchemaChange.renameColumn("v", "renamed")));
+        reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        Assertions.assertTrue(reader.canRead(expandedSplit(projected)));
+        DataFileMeta wrongName = aggregateInput("other.parquet", 0L, List.of("id", "renamed", "w"));
+        Assertions.assertFalse(reader.canRead(expandedSplit(wrongName)));
+        // Reusing the old name cannot supply a missing field ID or make a nullable source required.
+        manager.commitChanges(List.of(SchemaChange.addColumn("v", array),
+                SchemaChange.setOption("alter-column-null-to-not-null.disabled", "false")));
+        manager.commitChanges(List.of(SchemaChange.updateColumnNullability("v", false)));
+        reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        Assertions.assertFalse(reader.canRead(expandedSplit(full)));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("nullable.parquet", 2, 0L))));
+    }
+
+    private static DataSplit expandedSplit(DataFileMeta file) {
+        // Cross the file limit without changing delete statistics or the historical schema.
+        DataFileMeta[] files = new DataFileMeta[5];
+        Arrays.setAll(files, i -> aggregateInput("base-" + i + ".parquet", 0L, null));
+        files[4] = file;
+        return split(false, false, files);
+    }
+
+    private static DataFileMeta aggregateInput(String name, Long deletes, List<String> writeCols) {
+        return DataFileMeta.create(name, 1024, 1, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
+                SimpleStats.EMPTY_STATS, SimpleStats.EMPTY_STATS, 1, 1, 0, 0, deletes, null,
+                FileSource.APPEND, List.of(), null, writeCols);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fields.v.aggregate-function", "fields.default-aggregate-function"})
+    public void distinctMapEqualityKeepsSmallMergeBounds(String option) throws Exception {
+        for (boolean map : List.of(false, true)) {
+            Path location = new Path(fileLocation("distinct-" + map));
+            LocalFileIO io = LocalFileIO.create();
+            DataType child = map ? DataTypes.MAP(DataTypes.INT(), DataTypes.INT()) : DataTypes.DOUBLE();
+            DataType row = DataTypes.ROW(DataTypes.FIELD(2, "k", child));
+            new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                    .column("id", DataTypes.INT().notNull()).column("v", DataTypes.ARRAY(row)).primaryKey("id")
+                    .option("bucket", "1").option("merge-engine", "aggregation")
+                    .option(option, "collect").option("fields.v.distinct", "true")
+                    .option("deletion-vectors.enabled", "false").build());
+            PaimonRustReaderCapabilities reader =
+                    new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+            DataFileMeta[] files = new DataFileMeta[5];
+            Arrays.setAll(files, i -> keyedFile("part-" + i + ".parquet", 0, 0L, 256, 256 * 1024));
+            // Four files exactly fill both limits. A fifth may be tiny, so
+            // check file count independently from each cumulative budget.
+            Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(files, 4))));
+            files[0] = keyedFile("a.parquet", 0, 0L);
+            files[4] = keyedFile("b.parquet", 0, 0L);
+            Assertions.assertEquals(!map, reader.canRead(split(false, false, files)));
+            Assertions.assertTrue(reader.canRead(split(true, files)));
+            for (DataFileMeta large : List.of(keyedFile("rows.parquet", 0, 0L, 1024, 1),
+                    keyedFile("wide.parquet", 0, 0L, 1, 1023 * 1024 + 1))) {
+                Assertions.assertEquals(!map, reader.canRead(split(false, false, files[0], large)));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"required", "collect", "orc", "lookup"})
+    public void smallSequenceMergeKeepsHiddenChildren(String variant) throws Exception {
+        Path location = new Path(fileLocation("sequence-children"));
+        LocalFileIO io = LocalFileIO.create();
+        boolean orc = "orc".equals(variant);
+        DataType child = "required".equals(variant) ? DataTypes.INT().notNull() : DataTypes.INT();
+        DataType ordering = orc ? DataTypes.TIMESTAMP(3) : DataTypes.DOUBLE();
+        if ("lookup".equals(variant)) {
+            ordering = DataTypes.INT();
+        }
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", DataTypes.ROW(
+                        DataTypes.FIELD(3, "a", child),
+                        DataTypes.FIELD(4, "b", ordering)))
+                .primaryKey("id").option("bucket", "1").option("sequence.field", "seq")
+                .option("merge-engine", "aggregation").option("fields.v.aggregate-function", "last_value")
+                .option("deletion-vectors.enabled", "false");
+        if ("lookup".equals(variant)) {
+            schema.option("force-lookup", "true").option("write-only", "true");
+        }
+        if ("collect".equals(variant)) {
+            schema.column("w", DataTypes.ARRAY(DataTypes.INT())).option("fields.w.aggregate-function", "collect");
+        }
+        new FileSystemSchemaManager(io, location).createTable(schema.build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta[] files = new DataFileMeta[5];
+        String suffix = orc ? ".orc" : ".parquet";
+        Arrays.setAll(files, i -> keyedFile("data-" + i + suffix, 0, 0L));
+        Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(files, 2))));
+        Assertions.assertFalse(reader.canRead(split(false, false, files)));
+    }
+
+    @Test
+    public void nestedMergeDoesNotRelaxLimitsOrAdmitNewCasts() throws Exception {
+        Path location = new Path(fileLocation("nested-sequence"));
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.VARCHAR(10))
+                .column("seq", DataTypes.ROW(DataTypes.FIELD(3, "k", DataTypes.DOUBLE())))
+                .primaryKey("id").option("bucket", "1").option("sequence.field", "seq")
+                .option("deletion-vectors.enabled", "false").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta[] files = new DataFileMeta[5];
+        Arrays.setAll(files, i -> keyedFile("data-" + i + ".parquet", 0, 0L));
+        DataSplit small = split(false, false, Arrays.copyOf(files, 4));
+        Assertions.assertTrue(reader.canRead(small));
+        Assertions.assertFalse(reader.canRead(split(false, false, files)));
+        Assertions.assertFalse(reader.canRead(split(false, false, files[0],
+                keyedFile("rows.parquet", 0, 0L, 1024, 1))));
+        Assertions.assertFalse(reader.canRead(split(false, false, files[0],
+                keyedFile("bytes.parquet", 0, 0L, 1, 1024 * 1024))));
+        Assertions.assertFalse(selector(session(true, true, true), true, table, Map.of(), false, false, false)
+                .canRead(small));
+
+        // A cast admitted by the expanded path still needs compatible sequence ordering.
+        manager.commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(io, location);
+        reader = selector(enabledSession(), true, evolved, Map.of(), false, false, false);
+        Assertions.assertFalse(reader.canRead(small));
+        Assertions.assertTrue(reader.canRead(split(false, false, keyedFile("current.parquet", 1, 0L))));
+    }
+
+    @Test
+    public void fixedWidthCastsShareTheSplitBudget() throws Exception {
+        Path location = new Path(fileLocation("fixed-width"));
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.BYTES()).column("b", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false").build());
+        manager.commitChanges(List.of(SchemaChange.updateColumnType("a", DataTypes.BINARY(65536), true),
+                SchemaChange.updateColumnType("b", DataTypes.CHAR(128), true)));
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        // Both old columns need padding, including in versions superseded by the current file.
+        long remaining = 64L * 1024 * 1024 - 1000L * (65536 + 128);
+        DataFileMeta old = keyedFile("a.parquet", 0, 0L, 500, 1024);
+        DataFileMeta other = keyedFile("b.parquet", 0, 0L, 500, 1024);
+        DataFileMeta current = keyedFile("current.parquet", table.schema().id(), 0L, 500, remaining - 2048);
+        Assertions.assertTrue(reader.canRead(split(false, false, old, other, current)));
+        Assertions.assertFalse(reader.canRead(split(false, false, old, other,
+                keyedFile("larger.parquet", table.schema().id(), 0L, 500, remaining - 2047))));
+        DataFileMeta third = keyedFile("c.parquet", 0, 0L, 500, 1024);
+        Assertions.assertFalse(reader.canRead(split(false, false, old, other, third)));
+        Assertions.assertFalse(reader.canRead(split(old, other, third)));
+        Assertions.assertTrue(reader.canRead(split(old, other, current)));
+        Assertions.assertFalse(reader.canRead(split(keyedFile("large.parquet", 0, 0L, Long.MAX_VALUE, 1))));
+    }
+
+    @Test
+    public void mergeFanInAndInputBoundsDoNotApplyToDirectReads() throws Exception {
+        Path location = new Path(fileLocation("bounded-merge"));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).primaryKey("id").option("bucket", "1")
+                .option("deletion-vectors.enabled", "false").build());
+        PaimonRustReaderCapabilities reader =
+                new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        DataFileMeta[] runs = new DataFileMeta[257];
+        Arrays.setAll(runs, i -> keyedFile("run-" + i + ".parquet", 0, 0L));
+        Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(runs, 256))));
+        Assertions.assertFalse(reader.canRead(split(false, false, runs)));
+        Assertions.assertTrue(reader.canRead(split(runs)));
+        long half = 32L * 1024 * 1024;
+        DataFileMeta first = keyedFile("first.parquet", 0, 0L, 32768, half);
+        Assertions.assertTrue(reader.canRead(split(false, false, first,
+                keyedFile("last.parquet", 0, 0L, 32768, half))));
+        Assertions.assertFalse(reader.canRead(split(false, false, first,
+                keyedFile("extra-row.parquet", 0, 0L, 32769, half))));
+        Assertions.assertFalse(reader.canRead(split(false, false, first,
+                keyedFile("extra-byte.parquet", 0, 0L, 32768, half + 1))));
+        for (DataFileMeta file : List.of(keyedFile("large.parquet", 0, 0L, 65537, 1),
+                keyedFile("wide.parquet", 0, 0L, 1, 64L * 1024 * 1024 + 1))) {
+            Assertions.assertFalse(reader.canRead(split(false, false, file)));
+            Assertions.assertTrue(reader.canRead(split(file)));
+            Assertions.assertTrue(reader.canRead(split(true, file)));
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(longs = {1, 5})
+    public void onlySnapshotFilesWithKnownZeroDeletesCanStayRaw(Long deletes) {
+        DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
+        DataFileMeta other = keyedFile("other.parquet", 0, deletes);
+        for (DataSplit unchanged : List.of(split(clean), split(true, other), split(false, false, other))) {
+            Assertions.assertSame(unchanged, PaimonScanPlanProvider.normalizePrimaryKeySplit(unchanged));
+        }
+        for (DataSplit raw : List.of(split(other), split(clean, other), split(other, clean))) {
+            DataSplit planned = PaimonScanPlanProvider.normalizePrimaryKeySplit(raw);
+            Assertions.assertTrue(raw.rawConvertible());
+            Assertions.assertFalse(planned.rawConvertible());
+            Assertions.assertEquals(raw.dataFiles(), planned.dataFiles());
+            Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "first-row", "aggregation", "partial-update"})
+    public void normalizedSplitsRetainOriginalMergeDecision(String engine) throws Exception {
+        Path location = new Path(fileLocation("normalize-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("ts", DataTypes.TIMESTAMP(3))
+                .primaryKey("id").option("bucket", "1").option("merge-engine", engine)
+                .option("deletion-vectors.enabled", "false").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        // Only reducers already merged these raw splits. A new ORC merge must check timestamp range.
+        boolean reducer = "aggregation".equals(engine) || "partial-update".equals(engine);
+        for (Long deletes : Arrays.asList(null, 1L)) {
+            DataSplit original = split(keyedFile("data.orc", 0, deletes));
+            IndexedSplit indexed = new IndexedSplit(original, List.of(new Range(0, 0)), new float[] {0.5f});
+            IndexedSplit normalized = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+            Assertions.assertEquals(reducer, reader.canRead(original, normalized.dataSplit()));
+            Assertions.assertTrue(reader.canRead(normalized.dataSplit()));
+        }
+    }
+
+    @Test
+    public void indexedMergePreservesRangesScoresAndDeletionFiles() {
+        DataSplit raw = DataSplit.builder().withSnapshot(42).withPartition(BinaryRow.EMPTY_ROW)
+                .withBucket(3).withTotalBuckets(8).withBucketPath("bucket-3")
+                .withDataFiles(List.of(keyedFile("a.parquet", 0, 0L), keyedFile("b.parquet", 1, null)))
+                .withDataDeletionFiles(Arrays.asList(null, new DeletionFile("deletes.bin", 10L, 16L, 1L)))
+                .rawConvertible(true).build();
+        IndexedSplit indexed = new IndexedSplit(raw, List.of(new Range(3, 4)), new float[] {0.5f, 0.25f});
+        IndexedSplit planned = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+        Assertions.assertEquals(indexed.rowRanges(), planned.rowRanges());
+        Assertions.assertArrayEquals(indexed.scores(), planned.scores());
+        DataSplit data = planned.dataSplit();
+        Assertions.assertFalse(data.rawConvertible());
+        Assertions.assertEquals(raw.snapshotId(), data.snapshotId());
+        Assertions.assertEquals(raw.partition(), data.partition());
+        Assertions.assertEquals(raw.bucket(), data.bucket());
+        Assertions.assertEquals(raw.bucketPath(), data.bucketPath());
+        Assertions.assertEquals(raw.totalBuckets(), data.totalBuckets());
+        Assertions.assertEquals(raw.dataFiles(), data.dataFiles());
+        Assertions.assertEquals(raw.deletionFiles(), data.deletionFiles());
+        Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(longs = {1})
+    public void sparseMergeBudgetIncludesCleanFilesInAnyOrder(Long deletes) throws Exception {
+        Path location = new Path(fileLocation("sparse-merge"));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).primaryKey("id").option("bucket", "1").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta change = keyedFile("change.parquet", 0, deletes);
+        DataFileMeta boundary = keyedFile("boundary.parquet", 0, 0L, 1023, 1023 * 1024);
+        Assertions.assertTrue(reader.canRead(split(false, false, change, boundary)));
+        for (DataFileMeta large : List.of(keyedFile("rows.parquet", 0, 0L, 1024, 1024),
+                keyedFile("wide.parquet", 0, 0L, 1, 1023 * 1024 + 1))) {
+            Assertions.assertFalse(reader.canRead(split(false, false, change, large)));
+            Assertions.assertFalse(reader.canRead(split(false, false, large, change)));
+            Assertions.assertTrue(reader.canRead(split(true, change, large)));
+            Assertions.assertTrue(reader.canRead(split(false, false, large, boundary)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "aggregation", "partial-update"})
+    public void mergeOnReadRespectsSdkStreamLimit(String engine) throws Exception {
+        Path location = new Path(fileLocation(engine + "-mor"));
         LocalFileIO fileIO = LocalFileIO.create();
         new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
                 .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
                 .primaryKey("id").option("bucket", "1").option("write-only", "true")
-                .option("file.format", "parquet").option("merge-engine", "deduplicate")
+                .option("file.format", "parquet").option("merge-engine", engine)
                 .option("deletion-vectors.enabled", "true")
                 .option("deletion-vectors.merge-on-read", "true").build());
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
         PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
-                Collections.singletonList(new PaimonColumnHandle("v", 1)), Collections.emptyMap(),
+                Collections.emptyMap(),
                 false, false, false);
-        Assertions.assertTrue(selector.canRead(split(file("data.parquet", table.schema().id(), null))));
+        DataFileMeta data = file("data.parquet", table.schema().id(), null);
+        Assertions.assertTrue(selector.canRead(split(data)));
+        DataFileMeta[] files = new DataFileMeta[257];
+        Arrays.setAll(files, i -> keyedFile("run-" + i + ".parquet", table.schema().id(), 0L));
+        Assertions.assertTrue(selector.canRead(split(false, false, Arrays.copyOf(files, 255))));
+        Assertions.assertTrue(selector.canRead(split(false, false, Arrays.copyOf(files, 256))));
+        Assertions.assertFalse(selector.canRead(split(false, false, files)));
+        Assertions.assertFalse(selector.canRead(split(files)));
+        Assertions.assertTrue(selector.canRead(split(true, files)));
     }
 
     @Test
@@ -287,8 +692,14 @@ public class PaimonRustReaderSelectorTest {
                 CatalogEnvironment.empty());
     }
 
-    private static List<ConnectorColumnHandle> columns() {
-        return Collections.singletonList(new PaimonColumnHandle("v", 0));
+    private static DataFileMeta keyedFile(String name, long schemaId, Long deletes) {
+        return keyedFile(name, schemaId, deletes, 1, 1024);
+    }
+
+    private static DataFileMeta keyedFile(String name, long schemaId, Long deletes, long rows, long bytes) {
+        return DataFileMeta.create(name, bytes, rows, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
+                SimpleStats.EMPTY_STATS, SimpleStats.EMPTY_STATS, 1, 1, schemaId, 0, deletes, null,
+                FileSource.APPEND, Collections.emptyList(), null, Collections.emptyList());
     }
 
     private static DataFileMeta file(String name, long schemaId, String externalPath) {
@@ -297,22 +708,49 @@ public class PaimonRustReaderSelectorTest {
                 Collections.emptyList(), externalPath, null, Collections.emptyList());
     }
 
+    @Test
+    public void incrementalReadsUseOnlyStreamingDataSplits() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", "1,2");
+        options.put("incremental-between-scan-mode", "delta");
+        FileStoreTable table = table(fileLocation("delta"), options, DataTypes.INT());
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, true, false);
+        DataFileMeta file = file("data.parquet", table.schema().id(), null);
+        Assertions.assertTrue(reader.canRead(split(true, file)));
+        Assertions.assertFalse(reader.canRead(split(file)));
+        Assertions.assertFalse(reader.canPlanVectorSearch());
+        TableSchema schema = PaimonScanParams.withoutTimeTravelSelectors(table.schema());
+        Assertions.assertFalse(schema.options().containsKey("incremental-between"));
+        Assertions.assertFalse(schema.options().containsKey("incremental-between-scan-mode"));
+        Assertions.assertEquals("1,2", table.schema().options().get("incremental-between"));
+    }
+
     private static DataSplit split(DataFileMeta... files) {
+        return split(false, files);
+    }
+
+    private static DataSplit split(boolean streaming, DataFileMeta... files) {
+        return split(streaming, true, files);
+    }
+
+    private static DataSplit split(boolean streaming, boolean rawConvertible, DataFileMeta... files) {
         return DataSplit.builder()
                 .withSnapshot(1)
                 .withPartition(BinaryRow.EMPTY_ROW)
                 .withBucket(0)
                 .withBucketPath("bucket-0")
                 .withDataFiles(Arrays.asList(files))
-                .rawConvertible(true)
+                .isStreaming(streaming)
+                .rawConvertible(rawConvertible)
                 .build();
     }
 
     private static PaimonRustReaderSelector selector(ConnectorSession session,
-            boolean backendsSupportRust, FileStoreTable table, List<ConnectorColumnHandle> columns,
+            boolean backendsSupportRust, FileStoreTable table,
             Map<String, String> storageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
-        return new PaimonRustReaderSelector(session, backendsSupportRust, table, columns,
+        return new PaimonRustReaderSelector(session, backendsSupportRust, table,
                 storageProperties, usesFallbackRead, incrementalRead, projectedVariant);
     }
 

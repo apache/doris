@@ -35,7 +35,7 @@ public:
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
-    bool current_split_uses_metadata_count() const override { return false; }
+    bool current_split_uses_aggregate_pushdown() const override { return false; }
     Status abort_split() override;
     Status close() override;
     int64_t condition_cache_hit_count() const override { return 0; }
@@ -46,7 +46,7 @@ protected:
         return Status::OK();
     }
 
-    Status prepare_output_materializer() override;
+    Status prepare_output() override;
     Status materialize_output(Block* block, size_t rows) override;
     Status validate_file_mapping(const TableColumnMapper& mapper) const override;
     Status customize_file_scan_request(FileScanRequest* request) override;

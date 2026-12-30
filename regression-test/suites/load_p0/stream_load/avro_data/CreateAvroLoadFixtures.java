@@ -96,6 +96,42 @@ public class CreateAvroLoadFixtures {
             if (rows != 2) { throw new IllegalStateException("Expected two rows"); }
         }
         createReviewFixture(args[0]);
+        createScalarFixture(args[0]);
+    }
+
+    private static void createScalarFixture(String directory) throws Exception {
+        Schema schema = new Schema.Parser().parse("""
+                {"type":"record","name":"scalar_row","fields":[
+                  {"name":"id","type":"long"},
+                  {"name":"raw_bytes","type":["null","bytes"]},
+                  {"name":"raw_flag","type":"boolean"}
+                ]}
+                """);
+        File output = new File(directory, "scalar_views.avro");
+        byte[][] values = {{(byte) 0xab, 0}, {}, null};
+        try (DataFileWriter<GenericData.Record> writer = new DataFileWriter<>(new GenericDatumWriter<>(schema));
+                FileOutputStream stream = new FileOutputStream(output)) {
+            writer.create(schema, stream, "avro-load-scalar".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            for (int i = 0; i < values.length; i++) {
+                GenericData.Record row = new GenericData.Record(schema);
+                row.put("id", i + 1L);
+                row.put("raw_bytes", values[i] == null ? null : ByteBuffer.wrap(values[i]));
+                row.put("raw_flag", i == 0);
+                writer.append(row);
+                writer.sync();
+            }
+        }
+        try (DataFileReader<GenericData.Record> reader = new DataFileReader<>(output, new GenericDatumReader<>(schema))) {
+            for (int i = 0; i < values.length; i++) {
+                GenericData.Record row = reader.next();
+                Object bytes = row.get("raw_bytes");
+                if (!row.get("id").equals(i + 1L) || !row.get("raw_flag").equals(i == 0)
+                        || !Arrays.equals(values[i], bytes == null ? null : raw(bytes))) {
+                    throw new IllegalStateException("Scalar fixture mismatch");
+                }
+            }
+            if (reader.hasNext()) { throw new IllegalStateException("Unexpected scalar row"); }
+        }
     }
 
     private static void createReviewFixture(String directory) throws Exception {

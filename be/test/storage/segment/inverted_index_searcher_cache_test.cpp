@@ -21,17 +21,20 @@
 #include <atomic>
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
 #include "storage/index/inverted/clucene/searcher_cache_value.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/common/norm_length_sums.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
 #include "util/lru_cache.h"
@@ -320,10 +323,10 @@ TEST_F(InvertedIndexSearcherCacheTest, remove_element_only_in_table) {
     delete index_searcher_cache;
 }
 
-// The non-NULL norm length sum of a field is computed once per cached searcher, kept apart from
-// the other fields' sums, and not kept when computing it fails.
-TEST(CluceneSearcherCacheValueTest, NonNullNormLengthSumIsComputedOncePerField) {
-    CluceneSearcherCacheValue value(FulltextIndexSearcherPtr(nullptr), 0, 0);
+// The non-NULL norm length sum of a field is computed once per cached index reader, kept apart
+// from the other fields' sums, and not kept when computing it fails.
+TEST(NormLengthSumsTest, NonNullNormLengthSumIsComputedOncePerField) {
+    NormLengthSums value;
     int computed = 0;
     auto compute = [&computed](uint64_t sum) {
         return [&computed, sum](uint64_t* out) {
@@ -353,8 +356,9 @@ TEST(CluceneSearcherCacheValueTest, NonNullNormLengthSumIsComputedOncePerField) 
 
 // The norm length sum of a set of hidden rows is computed once per field and set, and a few sets
 // per field are kept, the oldest given up first.
-TEST(CluceneSearcherCacheValueTest, HiddenNormLengthSumIsComputedOncePerRowSet) {
-    CluceneSearcherCacheValue value(FulltextIndexSearcherPtr(nullptr), 0, 0);
+TEST(NormLengthSumsTest, // NOLINT(readability-function-cognitive-complexity) --
+     HiddenNormLengthSumIsComputedOncePerRowSet) { // GoogleTest assertions inflate the metric.
+    NormLengthSums value;
     int computed = 0;
     auto compute = [&computed](uint64_t sum) {
         return [&computed, sum](uint64_t* out) {
@@ -391,6 +395,158 @@ TEST(CluceneSearcherCacheValueTest, HiddenNormLengthSumIsComputedOncePerRowSet) 
     ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(6), &sum).ok());
     EXPECT_EQ(sum, 6);
     EXPECT_EQ(computed, 7);
+}
+
+// The sum of a set of hidden rows and that of a set of hidden non-NULL rows are kept apart, also of
+// the same rows, and a few sets of each are kept per field, each kind giving up its own oldest.
+TEST(NormLengthSumsTest, // NOLINT(readability-function-cognitive-complexity) --
+     HiddenAndHiddenNonNullSumsAreKeptApart) { // GoogleTest assertions inflate the metric.
+    NormLengthSums value;
+    int computed = 0;
+    auto compute = [&computed](uint64_t sum) {
+        return [&computed, sum](uint64_t* out) {
+            ++computed;
+            *out = sum;
+            return Status::OK();
+        };
+    };
+    uint64_t sum = 0;
+    const std::vector<uint32_t> rows {1, 5};
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(4), &sum).ok());
+    EXPECT_EQ(sum, 4);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(3), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 4);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    EXPECT_EQ(computed, 2);
+
+    // Four more sets of hidden rows give up the first one, not the set of hidden non-NULL rows.
+    for (const uint32_t row : {2U, 3U, 4U, 6U}) {
+        const std::vector<uint32_t> other_rows {row};
+        ASSERT_TRUE(value.hidden_norm_length_sum(L"a", other_rows, compute(1), &sum).ok());
+    }
+    EXPECT_EQ(computed, 6);
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(4), &sum).ok());
+    EXPECT_EQ(computed, 7);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    EXPECT_EQ(computed, 7);
+}
+
+// A query whose computation of a sum throws gives the sum up, as one whose computation fails does:
+// the next query computes it.
+TEST(NormLengthSumsTest, ThrowingComputationGivesUpTheSum) {
+    auto value = std::make_shared<NormLengthSums>();
+    uint64_t sum = 0;
+    auto throwing = [](uint64_t*) -> Status {
+        throw Exception(Status::InternalError("bad norms"));
+    };
+    EXPECT_THROW(static_cast<void>(value->non_null_norm_length_sum(L"a", throwing, &sum)),
+                 Exception);
+
+    // Computed on a thread of its own, so that a sum left taken fails the test rather than blocks
+    // it: the thread then waits for ever, holding `value` and the promise it shares.
+    auto retried = std::make_shared<std::promise<uint64_t>>();
+    auto retried_sum = retried->get_future();
+    std::thread([value, retried] {
+        uint64_t out = 0;
+        const Status status = value->non_null_norm_length_sum(
+                L"a",
+                [](uint64_t* computed) {
+                    *computed = 5;
+                    return Status::OK();
+                },
+                &out);
+        retried->set_value(status.ok() ? out : 0);
+    }).detach();
+    ASSERT_EQ(retried_sum.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_EQ(retried_sum.get(), 5);
+}
+
+// Queries that need a sum being computed wait for it instead of reading the same norms, while a
+// query of another set of rows goes on. When computing a sum fails, a waiting query computes it.
+TEST(NormLengthSumsTest,                 // NOLINT(readability-function-cognitive-complexity) --
+     ConcurrentQueriesComputeASumOnce) { // GoogleTest assertions inflate the metric.
+    NormLengthSums value;
+    const std::vector<uint32_t> rows {1, 5, 9};
+    const std::vector<uint32_t> other_rows {2};
+    std::atomic<int> computed = 0;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::promise<void> started;
+    auto blocking_compute = [&](uint64_t* out) {
+        ++computed;
+        started.set_value();
+        released.wait();
+        *out = 7;
+        return Status::OK();
+    };
+    auto compute = [&computed](uint64_t* out) {
+        ++computed;
+        *out = 8;
+        return Status::OK();
+    };
+
+    uint64_t first_sum = 0;
+    std::thread first([&] {
+        EXPECT_TRUE(value.hidden_norm_length_sum(L"a", rows, blocking_compute, &first_sum).ok());
+    });
+    started.get_future().wait();
+    std::vector<uint64_t> waiter_sums(4, 0);
+    std::vector<std::thread> waiters;
+    for (auto& sum : waiter_sums) {
+        waiters.emplace_back([&value, &rows, &compute, &sum] {
+            EXPECT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute, &sum).ok());
+        });
+    }
+    // Another set of rows is computed while the first one is.
+    auto other = std::async(std::launch::async, [&] {
+        uint64_t sum = 0;
+        EXPECT_TRUE(value.hidden_norm_length_sum(L"a", other_rows, compute, &sum).ok());
+        return sum;
+    });
+    // Asserted only once every thread is released: were the other set to wait for the first,
+    // asserting at once would return with the threads still blocked on `release`.
+    const bool other_went_on =
+            other.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    release.set_value();
+    first.join();
+    for (auto& waiter : waiters) {
+        waiter.join();
+    }
+    ASSERT_TRUE(other_went_on) << "the other set of rows waited for the first one";
+    EXPECT_EQ(other.get(), 8);
+    EXPECT_EQ(first_sum, 7);
+    for (const uint64_t sum : waiter_sums) {
+        EXPECT_EQ(sum, 7);
+    }
+    EXPECT_EQ(computed, 2);
+
+    std::promise<void> fail_release;
+    std::shared_future<void> fail_released = fail_release.get_future().share();
+    std::promise<void> fail_started;
+    auto failing_compute = [&](uint64_t*) {
+        fail_started.set_value();
+        fail_released.wait();
+        return Status::Corruption("bad norms");
+    };
+    std::thread failing([&] {
+        uint64_t sum = 0;
+        EXPECT_FALSE(value.non_null_norm_length_sum(L"a", failing_compute, &sum).ok());
+    });
+    fail_started.get_future().wait();
+    uint64_t retried_sum = 0;
+    std::thread retrying(
+            [&] { EXPECT_TRUE(value.non_null_norm_length_sum(L"a", compute, &retried_sum).ok()); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    fail_release.set_value();
+    failing.join();
+    retrying.join();
+    EXPECT_EQ(retried_sum, 8);
+    EXPECT_EQ(computed, 3);
 }
 
 } // namespace doris::segment_v2

@@ -110,6 +110,8 @@ option(ENABLE_HDFS_STORAGE_VAULT "Enable HDFS storage support" ON)
 if (ENABLE_HDFS_STORAGE_VAULT)
     add_compile_definitions(ENABLE_HDFS_STORAGE_VAULT)
     add_executable(hdfs_accessor_test hdfs_accessor_test.cpp)
+    add_executable(hdfs_builder_test hdfs_builder_test.cpp)
+    set_target_properties(hdfs_builder_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 endif()
 
 add_executable(stopwatch_test stopwatch_test.cpp)
@@ -120,6 +122,8 @@ add_executable(thread_name_test thread_name_test.cpp)
 target_link_libraries(thread_name_test gtest_main gtest)
 
 add_executable(network_util_test network_util_test.cpp)
+
+add_executable(client_connection_provider_test client_connection_provider_test.cpp)
 
 add_executable(cloud_server_starter_factory_test cloud_server_starter_factory_test.cpp)
 
@@ -197,6 +201,7 @@ target_link_libraries(s3_accessor_mock_test ${TEST_LINK_LIBS})
 option(ENABLE_HDFS_STORAGE_VAULT "Enable HDFS storage support" ON)
 if (ENABLE_HDFS_STORAGE_VAULT)
     target_link_libraries(hdfs_accessor_test ${TEST_LINK_LIBS})
+    target_link_libraries(hdfs_builder_test ${TEST_LINK_LIBS})
 endif()
 
 target_link_libraries(stopwatch_test ${TEST_LINK_LIBS})
@@ -204,6 +209,8 @@ target_link_libraries(stopwatch_test ${TEST_LINK_LIBS})
 target_link_libraries(util_test ${TEST_LINK_LIBS})
 
 target_link_libraries(network_util_test ${TEST_LINK_LIBS})
+
+target_link_libraries(client_connection_provider_test ${TEST_LINK_LIBS})
 
 target_link_libraries(cloud_server_starter_factory_test ${TEST_LINK_LIBS})
 

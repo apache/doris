@@ -589,7 +589,7 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
         return 4096 - 32;
     }
     int64_t block_mem_limit = config::compaction_memory_bytes_limit / way_cnt;
-    if (tablet->last_compaction_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+    if (tablet->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
         block_mem_limit /= 4;
     }
 

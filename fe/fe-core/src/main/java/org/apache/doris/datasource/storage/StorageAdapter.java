@@ -197,6 +197,17 @@ public final class StorageAdapter {
         return selected;
     }
 
+    // A registered resource can retain provider aliases that the legacy FE mode parser rejects.
+    // Resolve them on the resource snapshot only, leaving inline storage properties unchanged.
+    public static void canonicalizeS3ResourceProvider(Map<String, String> properties) {
+        if (properties.containsKey(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE)) {
+            FileSystemProperties binding = manager().bindPrimary(withHadoopConfigDir(properties));
+            binding.toBackendProperties()
+                    .map(props -> props.toMap().get(S3ResourceCompat.Env.CREDENTIALS_PROVIDER_TYPE))
+                    .ifPresent(mode -> properties.put(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE, mode));
+        }
+    }
+
     /**
      * Binds the primary provider for the raw user properties, mirroring the legacy
      * {@code StorageProperties.createPrimary}.
@@ -556,15 +567,14 @@ public final class StorageAdapter {
             // AWS_EXTERNAL_ID pass through unconditionally when set (the SPI already emits them).
             aligned.put("AWS_CREDENTIALS_PROVIDER_TYPE", s3CredentialsMode.getMode());
         } else {
-            // Non-S3 dialects never emit role keys. Preserve an explicit credential mode
-            // supplied by the filesystem plugin when no static or native credentials are present.
+            // Non-S3 dialects never emit role keys; each plugin owns its keyless
+            // AWS_CREDENTIALS_PROVIDER_TYPE (COS/OBS/MinIO/Ozone/GCS-HMAC emit ANONYMOUS,
+            // while GCS-native and OSS omit it).
             aligned.remove("AWS_ROLE_ARN");
             aligned.remove("AWS_EXTERNAL_ID");
             if (s3.hasStaticCredentials()
                     || resolveAuthentication(aligned).map(ObjectStorageAuthentication::isNative).orElse(false)) {
                 aligned.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
-            } else {
-                aligned.putIfAbsent("AWS_CREDENTIALS_PROVIDER_TYPE", AwsCredentialsProviderMode.ANONYMOUS.name());
             }
         }
         return aligned;

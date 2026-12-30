@@ -61,9 +61,11 @@ import org.apache.arrow.flight.FlightProducer.CallContext;
 import org.apache.arrow.flight.FlightProducer.StreamListener;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.GetSessionOptionsRequest;
 import org.apache.arrow.flight.GetSessionOptionsResult;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.PutResult;
 import org.apache.arrow.flight.Result;
 import org.apache.arrow.flight.SessionOptionValueFactory;
 import org.apache.arrow.flight.SetSessionOptionsRequest;
@@ -73,6 +75,7 @@ import org.apache.arrow.flight.sql.FlightSqlUtils;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementRequest;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementResult;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetCatalogs;
+import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
@@ -101,6 +104,8 @@ public class DorisFlightSqlProducerTest {
 
     private boolean prevRunningUnitTest;
     private boolean prevFeResultEmptyLocation;
+    private boolean prevEnableTls;
+    private String prevTlsExcludedProtocols;
 
     @Test
     public void testWindowNotReadyHasRetryableFlightStatusAndStableBusinessCode() {
@@ -188,14 +193,45 @@ public class DorisFlightSqlProducerTest {
         // ConnectContext.init() only reaches Env when this is false; keep it true so the
         // context can be built without a running FE.
         prevRunningUnitTest = FeConstants.runningUnitTest;
+        prevEnableTls = Config.enable_tls;
+        prevTlsExcludedProtocols = Config.tls_excluded_protocols;
         FeConstants.runningUnitTest = true;
         prevFeResultEmptyLocation = Config.arrow_flight_fe_result_empty_location;
+        Config.enable_tls = false;
+        Config.tls_excluded_protocols = "";
     }
 
     @AfterEach
     public void tearDown() {
         FeConstants.runningUnitTest = prevRunningUnitTest;
         Config.arrow_flight_fe_result_empty_location = prevFeResultEmptyLocation;
+        Config.enable_tls = prevEnableTls;
+        Config.tls_excluded_protocols = prevTlsExcludedProtocols;
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesTlsWhenArrowFlightTlsIsEnabled() {
+        Config.enable_tls = true;
+
+        Assertions.assertEquals("grpc+tls",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesPlaintextWhenTlsIsDisabled() {
+        Config.enable_tls = false;
+
+        Assertions.assertEquals("grpc+tcp",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesPlaintextWhenArrowFlightTlsIsExcluded() {
+        Config.enable_tls = true;
+        Config.tls_excluded_protocols = "arrowflight";
+
+        Assertions.assertEquals("grpc+tcp",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
     }
 
     /**
@@ -205,8 +241,7 @@ public class DorisFlightSqlProducerTest {
      * <p>Before that fix, each prepare allocated a {@link org.apache.arrow.vector.VectorSchemaRoot}
      * via {@code FlightSqlChannel.createOneOneSchemaRoot("ResultMeta", ...)} and read only its
      * {@code Schema}, never closing the root, leaking one off-heap {@code VarCharVector} buffer per
-     * prepare. Because Arrow Flight has no parameter binding, every client query triggers a fresh
-     * prepare, so the leak grows monotonically until {@code MaxDirectMemorySize} is exhausted.
+     * prepare. Clients that frequently prepare statements exhaust {@code MaxDirectMemorySize} over time.
      *
      * <p>Prepare now advertises the analyzed result schema; that {@code ResultMeta} placeholder is left
      * for a statement whose schema only running it can tell, such as a request that sets a variable
@@ -487,6 +522,24 @@ public class DorisFlightSqlProducerTest {
             Assertions.assertTrue(completed, "the action did not complete");
             Assertions.assertEquals(1, values.size(), "the action answered " + values);
             return values.get(0);
+        }
+    }
+
+    @Test
+    public void testParameterUploadChecksPreparedHandle() throws Exception {
+        ConnectContext ctx = ConnectContext.forFlight("token");
+        CommandPreparedStatementQuery command = CommandPreparedStatementQuery.newBuilder()
+                .setPreparedStatementHandle(ByteString.copyFromUtf8("token:missing")).build();
+        FlightStream stream = Mockito.mock(FlightStream.class);
+        Answer<PutResult> answer = new Answer<>();
+        try (DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
+                Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx))) {
+            producer.acceptPutPreparedStatementQuery(command, callOf("token"), stream, answer).run();
+            Assertions.assertEquals(FlightStatusCode.NOT_FOUND,
+                    ((FlightRuntimeException) answer.error).status().code());
+            Mockito.verifyNoInteractions(stream);
+        } finally {
+            ctx.getFlightSqlChannel().close();
         }
     }
 
