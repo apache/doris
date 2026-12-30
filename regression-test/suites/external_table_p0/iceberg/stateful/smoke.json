@@ -1,0 +1,35 @@
+[
+  {
+    "table": {"format": "parquet"}, "seed": 111,
+    "actions": [
+      {"op": "insert", "rows": [[1,2,null,0],[1,2,null,0],[2,null,3,1]], "query": "aggregate"},
+      {"op": "update", "id": 1, "pt": 0, "set": 8},
+      {"op": "delete", "id": 2, "pt": 1},
+      {"op": "add"},
+      {"op": "insert", "rows": [[3,null,0,1,12]]},
+      {"op": "rename"},
+      {"op": "widen"},
+      {"op": "insert", "rows": [[4,4294967297,null,2,9]], "query": "range"},
+      {"op": "drop"},
+      {"op": "overwritePartition", "rows": [[3,0,null,0]], "query": "topN"},
+      {"op": "overwrite", "rows": [[0,7,3,2]], "query": "distinct"},
+      {"op": "refresh"}
+    ],
+    "random": {
+      "steps": 4,
+      "weights": {"insert": 5, "overwrite": 1, "overwritePartition": 2, "add": 1, "drop": 1, "rename": 1, "delete": 2, "update": 2},
+      "options": {"batchSize": {"min": 2, "max": 5}, "existingKeyRatio": 0.5, "nullRatio": 0.3, "boundaryValueRatio": 0.25}
+    }
+  },
+  {
+    "table": {"format": "orc"}, "seed": 112,
+    "actions": [
+      {"op": "insert", "rows": [[1,2,null,0],[1,2,null,0],[2,null,3,1]], "query": "aggregate"}
+    ],
+    "random": {
+      "steps": 4,
+      "weights": {"insert": 5, "overwrite": 1, "overwritePartition": 2, "add": 1, "drop": 1, "rename": 1, "delete": 2, "update": 2},
+      "options": {"batchSize": {"min": 2, "max": 5}, "existingKeyRatio": 0.5, "nullRatio": 0.3, "boundaryValueRatio": 0.25}
+    }
+  }
+]

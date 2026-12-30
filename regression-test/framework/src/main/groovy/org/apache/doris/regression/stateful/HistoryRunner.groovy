@@ -26,10 +26,13 @@ import groovy.json.JsonOutput
 class HistoryRunner<M extends HistoryModel> {
     private final Closure<M> newModel
     private final Closure<HistoryTarget<M>> open
+    private final HistoryJournal journal
     private final Closure log
     private final Map coverage = [:].withDefault { 0 }
 
-    HistoryRunner(Closure<M> newModel, Closure<HistoryTarget<M>> open, Closure log) {
+    HistoryRunner(Closure<M> newModel, Closure<HistoryTarget<M>> open, Closure log,
+                  HistoryJournal journal = null) {
+        this.journal = journal
         this.newModel = newModel
         this.open = open
         this.log = log
@@ -119,12 +122,14 @@ class HistoryRunner<M extends HistoryModel> {
     }
 
     private void attempt(Map plan, HistoryStep step, boolean reducing) {
+        journal?.event([attempt: reducing ? 'reduction' : 'original', seed: plan.seed, table: plan.table])
         def model = newModel(plan.table)
         String previous = 'start'
         try (HistoryTarget target = open(plan.table)) {
             plan.actions.eachWithIndex { action, index ->
                 step.index = index
                 step.labels.clear()
+                journal?.event([step: index + 1, action: action])
                 log("HISTORY_STEP seed=${plan.seed} step=${index + 1} reducing=$reducing ${JsonOutput.toJson(action)}")
                 step.stage = 'execute'
                 target.execute(model, action, step)
@@ -156,30 +161,38 @@ class HistoryRunner<M extends HistoryModel> {
             plans.each { plan ->
                 def step = new HistoryStep()
                 try {
+                    journal?.save('plan', plan)
                     attempt(plan, step, false)
                 } catch (Exception | AssertionError failure) {
                     log("HISTORY_FAILURE seed=${plan.seed} step=${step.index + 1} stage=${step.stage}")
-                    if (step.index >= 0 && step.stage != 'close') {
-                        def failed = plan + [actions: plan.actions.take(step.index + 1)]
+                    try {
+                        boolean inStep = step.index >= 0 && step.stage != 'close'
+                        def failed = plan + [actions: inStep ? plan.actions.take(step.index + 1) : plan.actions.toList()]
                         step.resolved.each { i, action -> failed.actions[i] = action }
                         log("HISTORY_REPLAY ${JsonOutput.toJson(failed)}")
-                        try {
+                        journal?.save('replay', failed)
+                        journal?.event([failure: failure.class.name, step: step.index + 1, stage: step.stage])
+                        if (inStep) {
+                            int trial = 0
                             def reduced = reduce(failed, budget) { candidate ->
                                 def retry = new HistoryStep()
+                                trial++
                                 try {
                                     attempt(candidate, retry, true)
                                 } catch (Exception | AssertionError error) {
+                                    journal?.retryFailure(trial, candidate, retry, error)
                                     return retry.index == candidate.actions.size() - 1 && retry.stage == step.stage &&
                                             sameFailure(failure, error)
                                 }
                                 return false
                             }
                             if (reduced.actions.size() < failed.actions.size()) {
+                                journal?.save('reduced', reduced)
                                 log("HISTORY_REDUCED ${JsonOutput.toJson(reduced)}")
                             }
-                        } catch (Exception | AssertionError secondary) {
-                            failure.addSuppressed(secondary)
                         }
+                    } catch (Exception | AssertionError secondary) {
+                        failure.addSuppressed(secondary)
                     }
                     throw failure
                 }

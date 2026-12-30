@@ -17,7 +17,8 @@
 
 package org.apache.doris.regression.paimon
 
-import org.apache.doris.regression.stateful.HistoryModel
+import org.apache.doris.regression.stateful.RowBatch
+import org.apache.doris.regression.stateful.RowHistory
 
 import static org.apache.doris.regression.stateful.HistoryRunner.choose
 import static org.apache.doris.regression.stateful.HistoryRunner.fields
@@ -26,9 +27,8 @@ import static org.apache.doris.regression.stateful.HistoryRunner.require
 import static org.apache.doris.regression.stateful.HistoryRunner.validateWeights
 
 /** Logical rows only. File layout, query results and physical snapshot IDs never determine expected values. */
-class PaimonModel implements HistoryModel {
+class PaimonModel extends RowHistory {
     static final List WRITERS = ['spark', 'jni', 'rust']
-    static final List QUERIES = ['filter', 'aggregate', 'project', 'range', 'distinct', 'topN', 'point']
     static final List WRITES = ['insert', 'overwrite', 'overwritePartition']
     static final List OPS = WRITES + ['delete', 'update', 'truncate', 'compact', 'schemaEvolution',
                                      'createTag', 'readTag', 'dropTag', 'rollback'] + PaimonSchema.ALIASES.keySet()
@@ -47,7 +47,6 @@ class PaimonModel implements HistoryModel {
     private boolean changed
     private boolean pendingSchema
     List<List> tagged
-    List<List> rows = []
     private final Map<List, Integer> positions = [:]
 
     PaimonModel(Map spec) {
@@ -71,7 +70,7 @@ class PaimonModel implements HistoryModel {
 
     void validateOptions(String op, Map options) {
         List keys = ['queries']
-        if (op == null || op in WRITES) { keys += ['writers'] + PaimonBatch.OPTIONS }
+        if (op == null || op in WRITES) { keys += ['writers'] + RowBatch.OPTIONS }
         if (op == 'schemaEvolution') {
             keys += PaimonSchema.OPTIONS
             PaimonSchema.validateOptions(options)
@@ -88,7 +87,7 @@ class PaimonModel implements HistoryModel {
             }
         }
         fields(options, keys)
-        PaimonBatch.validate(options)
+        RowBatch.validate(options)
         [writers: WRITERS, queries: QUERIES].each { key, names ->
             def choices = options.getOrDefault(key, names)
             if (choices instanceof Map) {
@@ -105,7 +104,8 @@ class PaimonModel implements HistoryModel {
         }
         Map step = [op: op, query: pick(QUERIES, options.getOrDefault('queries', QUERIES))]
         if (op in WRITES) {
-            step.rows = new PaimonBatch(this, rng, options).generate(op)
+            step.rows = new RowBatch(rng, options).generate(op, rows, wide,
+                    schema.slots.drop(4).collect { schema.types[it] }, engine != 'append', engine == 'aggregation')
             step.writer = pick(WRITERS, options.getOrDefault('writers', WRITERS))
         } else if (op in ['delete', 'update']) {
             List target = rows[rng.nextInt(rows.size())]
@@ -123,13 +123,13 @@ class PaimonModel implements HistoryModel {
     private void validateWrite(Map step) {
         fields(step, ['op', 'query', 'writer', 'rows'])
         require(step.writer in WRITERS, "Invalid writer: $step.writer")
-        require(step.rows instanceof List && step.rows.size() in 1..PaimonBatch.MAX_ROWS,
-                "Expected 1..${PaimonBatch.MAX_ROWS} rows")
+        require(step.rows instanceof List && step.rows.size() in 1..RowBatch.MAX_ROWS,
+                "Expected 1..${RowBatch.MAX_ROWS} rows")
         Set seen = [] as Set
         step.rows.each { row ->
             require(row instanceof List && row.size() == schema.slots.size(), "Invalid row width: $row")
             row.eachWithIndex { value, i ->
-                require((!(i in [0,3]) && value == null) || PaimonSchema.fits(value, schema.types[schema.slots[i]]),
+                require((!(i in [0,3]) && value == null) || RowBatch.fits(value, schema.types[schema.slots[i]]),
                         "Invalid integer: $row")
             }
             // Within one distributed statement the order of two versions is unspecified.
@@ -192,7 +192,7 @@ class PaimonModel implements HistoryModel {
         fields(action, ['op', 'query', 'predicate'] + keys + (action.op == 'update' ? ['set'] : ['requireVector']))
         keys.each { k ->
             require(action.containsKey(k) && (k == 'value' ? action.value == null ||
-                    PaimonSchema.fits(action.value, schema.types[valueColumn()]) : PaimonSchema.fits(action[k], 'INT')),
+                    RowBatch.fits(action.value, schema.types[valueColumn()]) : RowBatch.fits(action[k], 'INT')),
                     "Invalid $k")
         }
         def vector = action.getOrDefault('requireVector', false)
@@ -210,7 +210,7 @@ class PaimonModel implements HistoryModel {
             reindex()
         } else {
             require(action.containsKey('set') && (action.set == null ||
-                    PaimonSchema.fits(action.set, schema.types[valueColumn()])), 'Invalid update value')
+                    RowBatch.fits(action.set, schema.types[valueColumn()])), 'Invalid update value')
             List targets = rows.findAll(matches)
             require(targets.any { it[1] != action.set }, 'Update must change at least one value')
             targets.each { row ->
@@ -310,58 +310,7 @@ class PaimonModel implements HistoryModel {
         // first-row retains the original value even when a later write supplies a non-null field.
     }
 
-    List<List> sorted() {
-        rows.toSorted { a, b ->
-            for (int i = 0; i < a.size(); i++) {
-                int order = a[i] <=> b[i]
-                if (order) {
-                    return order
-                }
-            }
-            0
-        }
-    }
+    int width() { schema.slots.size() }
 
-    // SQL and the corresponding projection of the in-memory multiset. The caller supplies the table.
-    List query(String kind, String table, boolean spark = false) {
-        String v = valueColumn()
-        switch (kind) {
-            case 'aggregate':
-                // Two BIGINT boundary values may overflow a BIGINT sum.
-                String operand = wide ? "CAST($v AS LARGEINT)" : v
-                return ["SELECT pt,count(*),count($v),sum($operand) FROM $table GROUP BY pt ORDER BY pt",
-                        rows.groupBy { it[3] }.sort { a, b -> a.key <=> b.key }.collect { pt, values ->
-                            def nonNull = values.collect { it[1] }.findAll { it != null }
-                            [pt, values.size(), nonNull.size(), nonNull ? nonNull.sum(0G) : null]
-                        }]
-            case 'filter':
-                return ["SELECT id,pt FROM $table WHERE $v IS NULL OR $v < 0 ORDER BY id,pt",
-                        sorted().findAll { it[1] == null || it[1] < 0 }.collect { [it[0],it[3]] }.sort {
-                            a, b -> a[0] <=> b[0] ?: a[1] <=> b[1]
-                        }]
-            case 'project':
-                return ["SELECT n,$v FROM $table WHERE pt=1 ORDER BY id,$v NULLS FIRST,n NULLS FIRST",
-                        sorted().findAll { it[3] == 1 }.collect { [it[2],it[1]] }]
-            case 'range':
-                return ["SELECT id,$v,n,pt FROM $table WHERE $v BETWEEN -7 AND 11 AND pt IN (0,1) " +
-                        "ORDER BY id,$v,n NULLS FIRST,pt",
-                        sorted().findAll { it[1] != null && it[1] >= -7 && it[1] <= 11 && it[3] in [0,1] }
-                                .collect { it.take(4) }]
-            case 'distinct':
-                return ["SELECT DISTINCT pt,id FROM $table ORDER BY pt,id",
-                        rows.collect { [it[3],it[0]] }.toSet().sort { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }]
-            case 'topN':
-                return ["SELECT id,$v,n,pt FROM $table ORDER BY id DESC,$v DESC NULLS LAST," +
-                        "n DESC NULLS LAST,pt DESC LIMIT 3", sorted().reverse().take(3).collect { it.take(4) }]
-            case 'point':
-                def key = rows ? rows.last() : [0,null,null,0]
-                return ["SELECT $v,n FROM $table WHERE pt=${key[3]} AND id=${key[0]} ORDER BY $v NULLS FIRST,n NULLS FIRST",
-                        sorted().findAll { it[3] == key[3] && it[0] == key[0] }.collect { [it[1],it[2]] }]
-            case 'full':
-                String order = (1..schema.slots.size()).collect { "$it NULLS FIRST" }.join(',')
-                return ["SELECT ${schema.projection(spark)} FROM $table ORDER BY $order", sorted()]
-            default:
-                throw new IllegalArgumentException("Unknown query: $kind")
-        }
-    }
+    String projection(boolean spark) { schema.projection(spark) }
 }

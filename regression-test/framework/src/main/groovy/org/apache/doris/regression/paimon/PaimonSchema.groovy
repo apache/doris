@@ -17,6 +17,8 @@
 
 package org.apache.doris.regression.paimon
 
+import org.apache.doris.regression.stateful.RowBatch
+
 import static org.apache.doris.regression.stateful.HistoryRunner.*
 
 /** JSON slots follow creation order. Physical reordering must never move a value to another field. */
@@ -27,9 +29,6 @@ class PaimonSchema {
     static final List OPTIONS = ['operations', 'executors', 'types', 'minColumns', 'maxColumns',
                                  'reuseDroppedColumnNameRatio', 'defaultValueRatio', 'nullableRatio']
     static final List TYPES = ['TINYINT', 'SMALLINT', 'INT', 'BIGINT']
-    static final Map LIMITS = [TINYINT: [Byte.MIN_VALUE, Byte.MAX_VALUE],
-            SMALLINT: [Short.MIN_VALUE, Short.MAX_VALUE], INT: [Integer.MIN_VALUE, Integer.MAX_VALUE],
-            BIGINT: [Long.MIN_VALUE, Long.MAX_VALUE]]
     private static final List EXECUTORS = ['spark', 'doris']
     private static final List NESTED = ['addNestedField', 'dropNestedField', 'renameNestedField']
 
@@ -153,10 +152,6 @@ class PaimonSchema {
         name instanceof String && (nested ? name ==~ /payload\.f[0-9]{1,4}/ : name ==~ /extra|c[0-9]{1,4}/)
     }
 
-    static boolean fits(def value, String type) {
-        integer(value) && value >= LIMITS[type][0] && value <= LIMITS[type][1]
-    }
-
     private List moved(Map c) {
         List result = order - c.column
         result.add(result.indexOf(c.after) + 1, c.column)
@@ -180,7 +175,7 @@ class PaimonSchema {
                 require(nested ? order.contains('payload') && children().size() < 8 :
                         order.size() < 32 && (struct || c.type in TYPES), 'Invalid column type or size')
                 if (c.containsKey('defaultValue')) {
-                    require(c.executor == 'doris' && fits(c.defaultValue, c.type), 'Invalid column default')
+                    require(c.executor == 'doris' && RowBatch.fits(c.defaultValue, c.type), 'Invalid column default')
                 }
                 if (c.containsKey('nullable')) {
                     require(c.executor == 'doris' && c.nullable instanceof Boolean, 'Invalid nullability')

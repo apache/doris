@@ -274,6 +274,7 @@ partition 1, and `aggregate` groups counts and sums by partition. `range` combin
 partition and value predicates. `point` looks up a key, `distinct` deduplicates
 partition and ID, and `topN` selects the three greatest core tuples.
 
+Find `HISTORY_ARTIFACTS` for the [saved plan, trace and replay files](../../../../framework/STATEFUL.md#recover-a-failure).
 Find `HISTORY_STEP` in the regression log for the actual operations and
 `HISTORY_COVERAGE` for completed checks. Copy the JSON after `HISTORY_REPLAY` to
 a file and set `paimonHistoryFile` to it. It contains the concrete failing prefix,

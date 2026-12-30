@@ -15,14 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.regression.paimon
+package org.apache.doris.regression.stateful
 
 import static org.apache.doris.regression.stateful.HistoryRunner.fields
 import static org.apache.doris.regression.stateful.HistoryRunner.integer
 import static org.apache.doris.regression.stateful.HistoryRunner.require
 
 /** Generate one statement from the pre-write keys. Never modify the model while sampling. */
-class PaimonBatch {
+class RowBatch {
     static final int MAX_ROWS = 10000
     static final List RATIOS = ['existingKeyRatio', 'existingPartitionRatio', 'nullRatio', 'boundaryValueRatio']
     static final List OPTIONS = RATIOS + ['batchSize', 'partitionCount']
@@ -43,12 +43,18 @@ class PaimonBatch {
         }
     }
 
-    private final PaimonModel model
+    static final Map LIMITS = [TINYINT: [Byte.MIN_VALUE, Byte.MAX_VALUE],
+            SMALLINT: [Short.MIN_VALUE, Short.MAX_VALUE], INT: [Integer.MIN_VALUE, Integer.MAX_VALUE],
+            BIGINT: [Long.MIN_VALUE, Long.MAX_VALUE]]
+
+    static boolean fits(def value, String type) {
+        integer(value) && value >= LIMITS[type][0] && value <= LIMITS[type][1]
+    }
+
     private final Random rng
     private final Map options
 
-    PaimonBatch(PaimonModel model, Random rng, Map options) {
-        this.model = model
+    RowBatch(Random rng, Map options) {
         this.rng = rng
         this.options = options
     }
@@ -78,12 +84,13 @@ class PaimonBatch {
         return !wide && (sum < Integer.MIN_VALUE || sum > Integer.MAX_VALUE) ? 0 : delta
     }
 
-    List generate(String op) {
+    List generate(String op, List rows, boolean wide, List extraTypes, boolean unique = false,
+                  boolean aggregate = false) {
         def size = options.getOrDefault('batchSize', [min: 1, max: 1])
         int count = size.min + rng.nextInt((size.max - size.min + 1) as int)
         int partitions = options.getOrDefault('partitionCount', 2)
-        def live = model.rows.findAll { it[3] >= 0 && it[3] < partitions }
-        def used = live.groupBy { it[3] }.collectEntries { pt, rows -> [(pt): rows.collect { it[0] } as Set] }
+        def live = rows.findAll { it[3] >= 0 && it[3] < partitions }
+        def used = live.groupBy { it[3] }.collectEntries { pt, group -> [(pt): group.collect { it[0] } as Set] }
         def existing = used.keySet().toList()
         def fresh = (0..<partitions).findAll { !used.containsKey(it) }
         if (op == 'overwritePartition') {
@@ -105,11 +112,11 @@ class PaimonBatch {
                 def old = live[index]
                 id = old[0]
                 pt = old[3]
-                if (op == 'insert' && model.engine == 'aggregation') {
+                if (op == 'insert' && aggregate) {
                     previous = old[1] ?: 0
                 }
                 // Sample PK updates without replacement. Two versions in one statement have no defined order.
-                if (model.engine != 'append') {
+                if (unique) {
                     live[index] = live.last()
                     live.removeLast()
                 }
@@ -123,13 +130,12 @@ class PaimonBatch {
                 }
                 nextId[pt] = id + 1
             }
-            def v = value(model.wide ? [-7L, 0L, 11L, 4294967297L] : [-7, 0, 11, 17], model.wide, previous)
+            def v = value(wide ? [-7L, 0L, 11L, 4294967297L] : [-7, 0, 11, 17], wide, previous)
             List row = [id, v, value([2, 8], false), pt]
-            model.schema.slots.drop(4).each { name ->
-                String type = model.schema.types[name]
+            extraTypes.each { type ->
                 def cell = value([3, -1, 0], type == 'BIGINT')
-                if (cell != null && !PaimonSchema.fits(cell, type)) {
-                    cell = PaimonSchema.LIMITS[type][cell < 0 ? 0 : 1] as int
+                if (cell != null && !fits(cell, type)) {
+                    cell = LIMITS[type][cell < 0 ? 0 : 1] as int
                 }
                 row << cell
             }
