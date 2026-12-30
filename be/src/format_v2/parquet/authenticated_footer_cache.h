@@ -15,9 +15,8 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
-#include <iterator>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,6 +25,7 @@
 
 #include "common/status.h"
 #include "util/defer_op.h"
+#include "util/lru_cache.h"
 
 namespace doris::format::parquet {
 class NativeParquetMetadata;
@@ -36,13 +36,13 @@ class AuthenticatedFooterCache {
 public:
     static constexpr size_t MAX_BYTES = 64ULL << 20;
     static constexpr size_t MAX_ENTRIES = 8;
-    struct Entry {
-        std::string identity;
-        std::shared_ptr<const NativeParquetMetadata> metadata;
-        size_t bytes;
-    };
-
     using Metadata = std::shared_ptr<const NativeParquetMetadata>;
+
+    AuthenticatedFooterCache() {
+        _cache.set_capacity(MAX_BYTES);
+        _cache.set_element_count_capacity(MAX_ENTRIES);
+    }
+
 #ifdef BE_TEST
     std::function<void()> on_pending_claim;
 #endif
@@ -91,60 +91,57 @@ public:
         return Status::OK();
     }
 
-    std::shared_ptr<const NativeParquetMetadata> put(
-            const std::string& identity, std::shared_ptr<const NativeParquetMetadata> metadata,
-            size_t bytes) {
-        // An oversized footer remains owned by its active reader, never by this retained cache.
+    Metadata put(const std::string& identity, Metadata metadata, size_t bytes) {
+        // Oversized footers can serve current waiters without evicting any retained entries.
         if (bytes > MAX_BYTES) {
             return metadata;
         }
-        // The last owner may free a large schema and its key owners. Destroy victims only
-        // after unlocking so unrelated opens do not wait for that teardown.
-        std::list<Entry> evicted;
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto found = _entries.find(identity);
-        if (found != _entries.end()) {
-            _lru.splice(_lru.begin(), _lru, found->second);
-            return found->second->metadata;
+        std::array<Metadata, MAX_ENTRIES> keep_alive;
+        std::lock_guard lock(_mutex);
+        if (auto existing = lookup(identity)) {
+            return existing;
         }
-        // Both bounds include empty/small files, whose index overhead alone can accumulate.
-        while (_entries.size() >= MAX_ENTRIES || bytes > MAX_BYTES - _bytes) {
-            _bytes -= _lru.back().bytes;
-            _entries.erase(_lru.back().identity);
-            evicted.splice(evicted.end(), _lru, std::prev(_lru.end()));
-        }
-        _lru.push_front({identity, metadata, bytes});
-        try {
-            _entries.emplace(identity, _lru.begin());
-        } catch (...) {
-            // Index allocation can fail after the list insertion; no orphan may evade the caps.
-            _lru.pop_front();
-            throw;
-        }
-        _bytes += bytes;
+        // insert() destroys victims before returning. Keep the (at most eight) owners alive
+        // until after unlocking so tearing down a large schema cannot block unrelated opens.
+        size_t count = 0;
+        _cache.for_each_entry([&](const LRUHandle* entry) {
+            keep_alive[count++] = static_cast<Value*>(entry->value)->metadata;
+        });
+        auto value = std::make_unique<Value>(metadata);
+        auto* handle = _cache.insert(identity, hash(identity), value.get(), bytes);
+        value.release();
+        _cache.release(handle);
         return metadata;
     }
 
 private:
+    struct Value final : LRUCacheValueBase {
+        explicit Value(Metadata owner) : metadata(std::move(owner)) {}
+        Metadata metadata;
+    };
+
     struct Pending {
         std::mutex mutex;
         Metadata metadata;
     };
 
-    Metadata lookup(const std::string& identity) {
-        auto found = _entries.find(identity);
-        if (found == _entries.end()) {
+    static uint32_t hash(const CacheKey& key) { return key.hash(key.data(), key.size(), 0); }
+
+    Metadata lookup(const CacheKey& key) {
+        auto* handle = _cache.lookup(key, hash(key));
+        if (!handle) {
             return nullptr;
         }
-        _lru.splice(_lru.begin(), _lru, found->second);
-        return found->second->metadata;
+        // Pinned handles cannot be evicted. Copy only the reader's shared owner and release
+        // the handle before another insert can test either capacity limit.
+        Defer release {[&] { _cache.release(handle); }};
+        return static_cast<Value*>(reinterpret_cast<LRUHandle*>(handle)->value)->metadata;
     }
 
     std::mutex _mutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;
-    std::list<Entry> _lru;
-    std::unordered_map<std::string, std::list<Entry>::iterator> _entries;
-    size_t _bytes = 0;
+    // NUMBER uses the supplied weight verbatim. The footer estimate already includes index overhead.
+    LRUCache _cache {LRUCacheType::NUMBER};
 };
 
 } // namespace doris::format::parquet

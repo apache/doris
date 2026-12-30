@@ -1295,6 +1295,29 @@ TEST(ParquetEncryptionTest, FooterByteLimitEvictsBeforeEntryLimitAndSkipsOversiz
     EXPECT_EQ(cache.get("third"), second);
 }
 
+TEST(ParquetEncryptionTest, FooterEvictionDoesNotPinCacheHandlesForActiveReaders) {
+    AuthenticatedFooterCache cache;
+    const auto bytes = AuthenticatedFooterCache::MAX_BYTES;
+    auto first = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 16);
+    auto second = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 32);
+    // Fingerprints contain binary bytes. The two identities differ only after the embedded NUL.
+    const std::string key("file\0a", 6);
+    const std::string other("file\0b", 6);
+    cache.put(key, first, bytes);
+    auto reader = cache.get(key);
+    ASSERT_EQ(reader, first);
+    EXPECT_EQ(cache.get(other), nullptr);
+    EXPECT_EQ(cache.put(key, second, 1), first);
+    std::weak_ptr<const NativeParquetMetadata> retained = first;
+    first.reset();
+    cache.put(other, second, bytes);
+    EXPECT_EQ(cache.get(key), nullptr);
+    EXPECT_EQ(cache.get(other), second);
+    EXPECT_FALSE(retained.expired());
+    reader.reset();
+    EXPECT_TRUE(retained.expired());
+}
+
 TEST(ParquetEncryptionTest, QueryChargeFollowsLastAuthenticatedFooterOwner) {
     const auto bytes = encrypted_file();
     const auto info = parameters();

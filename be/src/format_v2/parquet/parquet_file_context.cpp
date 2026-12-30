@@ -479,7 +479,7 @@ Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string
 
 size_t authenticated_footer_charge(const NativeParquetMetadata& metadata,
                                    const std::string& identity, const TFileEncryptionInfo& info) {
-    // The LRU and its index each retain the identity. Adaptive state belongs to the parent split.
+    // Keep the existing budget for the LRU key and the overlapping in-flight identity.
     return metadata.estimated_cache_bytes() + 1024 + identity.size() * 2 +
            retained_key_bytes(info, true);
 }
