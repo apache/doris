@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SinglePartitionInfo;
@@ -71,6 +72,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1592,6 +1594,58 @@ public class MTMVTest {
         List<AlterMTMV> journaled = Lists.newArrayList();
         withMockedEditLog(journaled, () -> mtmv.alignPartitionStates());
         return journaled;
+    }
+
+    @Test
+    public void testSetNameRekeysUnpartitionedPartitionStates() {
+        MTMV mtmv = buildSerializableMTMV();
+        mtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(mtmv, "name", "mv_old");
+        Map<String, Long> indexNameToId = Deencapsulation.getField(mtmv, "indexNameToId");
+        indexNameToId.put("mv_old", 10L);
+        Deencapsulation.setField(mtmv, "partitionInfo", new SinglePartitionInfo());
+
+        MTMVPartitionState cleanState = new MTMVPartitionState(1L, 1L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_old", cleanState));
+
+        // Direct rename: mv_old -> mv_new
+        mtmv.setName("mv_new");
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_old"));
+        MTMVPartitionState renamedState = mtmv.getPartitionStates().get("mv_new");
+        Assertions.assertNotNull(renamedState);
+        Assertions.assertEquals(1L, renamedState.getRefreshEpoch());
+        Assertions.assertEquals(1L, renamedState.getLatestEpoch());
+        Assertions.assertFalse(renamedState.isDirty());
+
+        // Chained rename (simulating REPLACE swap via temporary name) with unequal dirty epochs:
+        // mv_new -> mv_tmp -> mv_swapped must preserve both refreshEpoch and latestEpoch (isDirty() == true).
+        MTMVPartitionState dirtyState = new MTMVPartitionState(2L, 5L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_new", dirtyState));
+        mtmv.setName("mv_tmp");
+        mtmv.setName("mv_swapped");
+        Assertions.assertEquals(1, mtmv.getPartitionStates().size());
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_new"));
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_tmp"));
+        MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
+        Assertions.assertNotNull(swappedState);
+        Assertions.assertEquals(2L, swappedState.getRefreshEpoch());
+        Assertions.assertEquals(5L, swappedState.getLatestEpoch());
+        Assertions.assertTrue(swappedState.isDirty());
+
+        // Partitioned MTMV must leave partitionStates unchanged on setName() even when a partition
+        // happens to share the old MV name.
+        MTMV partitionedMtmv = buildSerializableMTMV();
+        partitionedMtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(partitionedMtmv, "name", "part_mv_old");
+        Map<String, Long> partIndexNameToId = Deencapsulation.getField(partitionedMtmv, "indexNameToId");
+        partIndexNameToId.put("part_mv_old", 20L);
+        Deencapsulation.setField(partitionedMtmv, "partitionInfo",
+                new RangePartitionInfo(Collections.singletonList(new Column("k1", PrimitiveType.INT))));
+        partitionedMtmv.alterPartitionStates(Collections.singletonMap("part_mv_old", cleanState));
+        partitionedMtmv.setName("part_mv_new");
+        Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
+        Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("part_mv_old"));
+        Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */

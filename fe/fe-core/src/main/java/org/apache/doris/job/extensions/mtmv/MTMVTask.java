@@ -929,8 +929,18 @@ public class MTMVTask extends AbstractTask {
         // write back. Reading them separately would leave a window between the two in which a mark lands,
         // the routing decision does not see it, and the batch that follows captures the raised requirement
         // and records it as met by a delta that cannot remove the rows that mark made unusable.
-        Map<String, MTMVPartitionState> plannedStates = mtmv.getPartitionStates();
-        Set<String> livePartitionNames = mtmv.getPartitionNames();
+        // Read partition states and live partition names together under mtmv.readLock() so a
+        // concurrent RENAME (which re-keys both under mtmv.writeLock() -> writeMvLock()) cannot
+        // interleave between them and drop a dirty epoch for the renamed partition.
+        Map<String, MTMVPartitionState> plannedStates;
+        Set<String> livePartitionNames;
+        mtmv.readLock();
+        try {
+            plannedStates = mtmv.getPartitionStates();
+            livePartitionNames = mtmv.getPartitionNames();
+        } finally {
+            mtmv.readUnlock();
+        }
         Set<String> dirtyPartitions = Sets.newLinkedHashSet();
         Map<String, Long> plannedEpochs = Maps.newHashMap();
         for (Entry<String, MTMVPartitionState> plannedState : plannedStates.entrySet()) {
