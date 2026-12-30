@@ -173,6 +173,19 @@ under the License.
                 </exclusion>
             </exclusions>
         </dependency>
+        <!-- Build the parent assembly before the scanner IT without adding its dependencies to the scanner. -->
+        <dependency>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>preload-extensions</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
     </dependencies>
 
     <build>
@@ -186,17 +199,6 @@ under the License.
                     <descriptors>
                         <descriptor>src/main/resources/package.xml</descriptor>
                     </descriptors>
-                    <archive>
-                        <!-- Hudi checks Schema's package version when copying Avro field defaults. -->
-                        <manifestSections>
-                            <manifestSection>
-                                <name>org/apache/avro/</name>
-                                <manifestEntries>
-                                    <Implementation-Version>${avro.version}</Implementation-Version>
-                                </manifestEntries>
-                            </manifestSection>
-                        </manifestSections>
-                    </archive>
                 </configuration>
                 <executions>
                     <execution>
@@ -221,6 +223,7 @@ under the License.
                 </executions>
                 <configuration>
                     <systemPropertyVariables>
+                        <preload.jar>${project.basedir}/../preload-extensions/target/preload-extensions-jar-with-dependencies.jar</preload.jar>
                         <scanner.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</scanner.jar>
                         <avro.version>${avro.version}</avro.version>
                     </systemPropertyVariables>
