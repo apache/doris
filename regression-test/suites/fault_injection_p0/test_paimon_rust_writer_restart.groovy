@@ -61,34 +61,73 @@ suite("test_paimon_rust_writer_restart", "docker") {
             assertTrue(active.find(), "Expected the baseline to use the Rust writer")
             active.group(1).toDouble()
         }
-        awaitUntil(60) { activeWriters() == 0 }
-        String block = "FfiPaimonWriteBackend.prepare.block"
-        be.enableDebugPoint(block, [timeout:180])
-        def write = extraThread("paimon-interrupted-writer") {
+        // The JDBC connection is thread-local. The same session that reconnects must
+        // also install the settings used by the assertions after each FE restart.
+        def reconnect = {
+            awaitUntil(60) {
+                try {
+                    context.connectTo(context.jdbcUrl, context.config.jdbcUser, context.config.jdbcPassword)
+                    return sql("SELECT 1")[0][0] == 1
+                } catch (SQLException ignored) {
+                    return false
+                }
+            }
+            sql "SET enable_profile=true"
             sql "SET enable_paimon_rust_writer=true"
-            try {
-                sql insert
-                return null
-            } catch (SQLException e) {
-                return e
-            }
         }
-        try {
-            awaitUntil(60) { activeWriters() > 0 }
-            assertFalse(write.isDone())
-            cluster.stopBackends(1)
+        def checkSnapshot = { expectedIds, expectedRows ->
+            sql "REFRESH TABLE restart_catalog.restart_db.events"
+            assertEquals(expectedIds, snapshots())
+            assertEquals(expectedRows, rows())
+            sql "SET force_jni_scanner=false"
+            sql "SET enable_paimon_rust_reader=true"
+            assertEquals(expectedRows, sql("SELECT id,payload FROM restart_catalog.restart_db.events ORDER BY id"))
+            String id = sql("SELECT last_query_id()")[0][0].toString()
+            new ProfileAction(context).getProfile(id, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+        }
+        String block = "FfiPaimonWriteBackend.prepare.block"
+        // Stop the worker during append, then the coordinator during overwrite.
+        // In both cases the writer is still behind the prepare barrier and cannot publish.
+        [false, true].each { coordinator ->
+            awaitUntil(60) { activeWriters() == 0 }
+            def statement = coordinator ? insert.replace("INSERT INTO", "INSERT OVERWRITE TABLE") : insert
+            cluster.getBeByIndex(1).enableDebugPoint(block, [timeout:240])
+            def write = extraThread("paimon-interrupted-writer") {
+                sql "SET enable_paimon_rust_writer=true"
+                try {
+                    sql statement
+                    return null
+                } catch (SQLException e) {
+                    return e
+                }
+            }
             try {
-                assertNotNull(write.get(90, TimeUnit.SECONDS), "Interrupted insert unexpectedly succeeded")
+                awaitUntil(60) { activeWriters() > 0 }
+                assertFalse(write.isDone())
+                if (coordinator) {
+                    cluster.restartFrontends()
+                    reconnect()
+                    assertNotNull(write.get(90, TimeUnit.SECONDS), "Interrupted overwrite unexpectedly succeeded")
+                } else {
+                    cluster.stopBackends(1)
+                    try {
+                        assertNotNull(write.get(90, TimeUnit.SECONDS), "Interrupted insert unexpectedly succeeded")
+                    } finally {
+                        cluster.startBackends(1)
+                    }
+                }
             } finally {
-                cluster.startBackends(1)
+                write.cancel(true)
+                cluster.getBeByIndex(1).disableDebugPoint(block)
             }
-        } finally {
-            write.cancel(true)
-            cluster.getBeByIndex(1).disableDebugPoint(block)
+            checkSnapshot(initial, coordinator ? [[1,"baseline"],[3,"survivor"]] : [[1,"baseline"]])
+            // A fresh BE registers the gauges on its first Rust write.
+            if (!coordinator) {
+                sql "INSERT INTO restart_catalog.restart_db.events SELECT 3,'survivor'"
+                initial = snapshots()
+                assertEquals(2, initial.size())
+            }
         }
-        sql "REFRESH TABLE restart_catalog.restart_db.events"
-        assertEquals(initial, snapshots())
-        assertEquals([[1,"baseline"]], rows())
 
         // Lose the first commit response after publication, then discard all FE caches.
         // An append table exposes a duplicate retry even if both rows have the same id.
@@ -111,19 +150,11 @@ suite("test_paimon_rust_writer_restart", "docker") {
         }
         assertEquals(previous + 1, retries())
         def published = snapshots()
-        assertEquals(2, published.size())
+        assertEquals(3, published.size())
         cluster.restartFrontends()
-        // The JDBC connection is thread-local. Reconnect on the same thread as the assertions.
-        awaitUntil(60) {
-            try {
-                context.connectTo(context.jdbcUrl, context.config.jdbcUser, context.config.jdbcPassword)
-                return sql("SELECT 1")[0][0] == 1
-            } catch (SQLException ignored) {
-                return false
-            }
-        }
-        assertEquals(published, snapshots())
-        assertEquals([[1,"baseline"],[2,"retry"]], rows())
+        reconnect()
+        checkSnapshot(published, [[1,"baseline"],[2,"retry"],[3,"survivor"]])
+        awaitUntil(60) { activeWriters() == 0 }
         sql "DROP TABLE restart_catalog.restart_db.events"
         sql "DROP DATABASE restart_catalog.restart_db"
         sql "DROP CATALOG restart_catalog"
