@@ -72,7 +72,7 @@ final class DeltaLakeTypeMapping {
             case "BIGINT" -> LongType.LONG;
             case "FLOAT" -> FloatType.FLOAT;
             case "DOUBLE" -> DoubleType.DOUBLE;
-            case "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128" -> {
+            case "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128" -> {
                 int precision = type.getPrecision();
                 int scale = type.getScale();
                 if (precision < 1 || precision > 38 || scale < 0 || scale > precision) {

@@ -84,7 +84,7 @@ suite("test_deltalake_writer_features", "p0,external") {
     qt_required_version 'select max(version) from `required_values$history`'
 
     test {
-        sql """create table unsupported_defaults (n int) properties ('delta.feature.allowColumnDefaults'='supported')"""
+        sql """create table unsupported_defaults (n int) properties ('delta.feature.allowColumnDefaults'='false')"""
         exception "allowColumnDefaults"
     }
 }

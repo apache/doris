@@ -26,14 +26,15 @@ import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
-import org.apache.doris.nereids.rules.expression.ExpressionMatchingContext;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.plans.commands.ConnectorWriteSchemaUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -61,13 +62,13 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
         return ImmutableList.of(
                 matchesType(Default.class)
-                        .thenApply(RewriteDefaultExpression::rewrite)
+                        .thenApply(ctx -> rewrite(ctx.expr, ctx.rewriteContext))
                         .toRule(ExpressionRuleType.REWRITE_DEFAULT_EXPRESSION)
         );
     }
 
-    private static Expression rewrite(ExpressionMatchingContext<Default> context) {
-        Default defaultExpr = context.expr;
+    /** Resolve a bound DEFAULT reference, including those in guarded MERGE predicates. */
+    public static Expression rewrite(Default defaultExpr, ExpressionRewriteContext context) {
         Expression child = defaultExpr.child();
 
         if (!(child instanceof SlotReference)) {
@@ -100,6 +101,7 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
             column = pinnedWriteColumn(statementContext, originalTable.get(), column)
                     .orElseThrow(() -> new AnalysisException("DEFAULT(" + slotRef.toSql()
                             + ") must reference a column of the table that this statement writes"));
+            ConnectorWriteSchemaUtils.checkDefaultReference(statementContext, originalTable.get().getId(), column);
             // The expressions around DEFAULT(column) were bound against the read column, so a default of another type
             // cannot stand in for it. The types differ when the table changed outside Doris after its read schema was
             // cached, e.g. by a type promotion.
@@ -124,7 +126,7 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
         Expression defaultValueExpr = new NereidsParser().parseExpression(defaultValueSql);
         if (defaultValueExpr instanceof UnboundFunction) {
             CascadesContext cascadesContext = context.cascadesContext;
-            LogicalPlan plan = (LogicalPlan) context.rewriteContext.plan.orElse(null);
+            LogicalPlan plan = (LogicalPlan) context.plan.orElse(null);
             defaultValueExpr = ExpressionAnalyzer.analyzeFunction(plan, cascadesContext, defaultValueExpr);
         }
 
@@ -134,8 +136,6 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
     private static Optional<Column> pinnedWriteColumn(StatementContext statementContext, TableIf table,
             Column readColumn) {
         return statementContext.getConnectorWriteSchema(table.getId())
-                .flatMap(columns -> columns.stream()
-                        .filter(column -> column.getUniqueId() == readColumn.getUniqueId())
-                        .findFirst());
+                .flatMap(columns -> ConnectorWriteSchemaUtils.findWriteColumn(columns, readColumn));
     }
 }

@@ -151,6 +151,16 @@ final class DeltaLakeWriteSchema {
         }
     }
 
+    /** Use exactly the same projected physical paths as the BE sink, including explicit stats selectors. */
+    void requireClusteringStats(List<Column> physicalColumns) {
+        for (Column key : physicalColumns) {
+            Leaf leaf = indexed.get(String.join(".", key.getNames()));
+            if (leaf == null || !leaf.physical().equals(key) || !leaf.hasBounds()) {
+                throw new DorisConnectorException("Delta statistics configuration excludes clustering column " + key);
+            }
+        }
+    }
+
     boolean materializesPartitionColumns() {
         return materialized;
     }

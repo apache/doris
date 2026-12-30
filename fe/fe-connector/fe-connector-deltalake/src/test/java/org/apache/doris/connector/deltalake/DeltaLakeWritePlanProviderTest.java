@@ -638,12 +638,49 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
+    void generatedExpressionsRequireACompletedBindingForThisStatement() throws Exception {
+        StructType schema = SCHEMA.add("extra", IntegerType.INTEGER, false,
+                FieldMetadata.builder().putString("delta.generationExpression", "ID + 1").build());
+        version(0, schema, Map.of("minReaderVersion", 1, "minWriterVersion", 4), Map.of());
+        Request bound = bind(Map.of());
+        var writes = connector.getWritePlanProvider(bound.table());
+        Assertions.assertEquals("NULL", bound.columns().get(4).getDefaultValueSql());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
+        var rules = writes.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertEquals(Map.of("extra", "ID + 1"), rules.getGeneratedColumns());
+        Assertions.assertEquals(Map.of("P", "IF(LENGTH(`P`) = 0, NULL, `P`)"), rules.getInputProjections());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
+        rules.markBound();
+        Assertions.assertDoesNotThrow(() -> writes.planWrite(session, bound));
+        var other = new TestingConnectorSession("another-statement");
+        Assertions.assertFalse(writes.getWriteRules(other, bound.table(), Optional.empty()).orElseThrow().isBound());
+    }
+
+    @Test
+    void defaultValuesAreBoundOnlyForThePinnedWriteSchema() throws Exception {
+        StructType schema = SCHEMA.add("extra", IntegerType.INTEGER, true,
+                FieldMetadata.builder().putString("CURRENT_DEFAULT", "42").build());
+        version(0, schema, Map.of("minReaderVersion", 1, "minWriterVersion", 7,
+                "writerFeatures", List.of("allowColumnDefaults")), Map.of());
+        Request bound = bind(Map.of());
+        Assertions.assertEquals("42", bound.columns().get(4).getDefaultValueSql());
+        Assertions.assertNull(metadata.getTableSchema(session, bound.table()).getColumns().get(4).getDefaultValueSql());
+        metadata.validateRowLevelDmlMode(session, bound.table(), WriteOperation.MERGE);
+        var writes = connector.getWritePlanProvider(bound.table());
+        var merge = writes.getWriteColumns(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertEquals("42", merge.get(4).getDefaultValueSql());
+        Assertions.assertEquals("NULL", merge.get(1).getDefaultValueSql());
+    }
+
+    @Test
     void rejectsUnsafeLegacyAndExplicitWriterFeatures() throws Exception {
         FieldMetadata invariant = FieldMetadata.builder().putString("delta.invariants", "legacy").build();
         version(0, SCHEMA.add("constrained", IntegerType.INTEGER, true, invariant), LEGACY, Map.of());
         Assertions.assertThrows(DorisConnectorException.class, () -> bind(Map.of()));
-        version(1, SCHEMA, Map.of("minReaderVersion", 1, "minWriterVersion", 7,
-                "writerFeatures", List.of("allowColumnDefaults")), Map.of());
+        version(1, SCHEMA.add("extra", IntegerType.INTEGER, true,
+                FieldMetadata.builder().putString("CURRENT_DEFAULT", "remote_udf()").build()),
+                Map.of("minReaderVersion", 1, "minWriterVersion", 7,
+                        "writerFeatures", List.of("allowColumnDefaults")), Map.of());
         var fresh = new TestingConnectorSession("c-d");
         var handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
         Assertions.assertThrows(DorisConnectorException.class,

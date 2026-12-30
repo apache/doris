@@ -99,8 +99,14 @@ suite("test_iceberg_on_hms_gateway_pinned_capabilities", "p0,external") {
         // Write-only defaults: DEFAULT(d) is the write-default 42 in the conditions of UPDATE and MERGE ...
         sql """update ${tableName} set c = 100 where d = DEFAULT(d)"""
         "order_qt_${tag}_update_where_default" """select id, c, d from ${tableName}"""
-        sql """merge into ${tableName} t using (select 0 as id) src on t.id = src.id and t.d = DEFAULT(t.d)
-               when matched then update set c = 300"""
+        test {
+            sql """merge into ${tableName} t using (select 0 as id, 0 as d) src on t.id = src.id
+                   when matched and DEFAULT(d) = 42 then update set c = 200"""
+            exception "d is ambiguous"
+        }
+        sql """merge into ${tableName} t using (select 0 as id, 0 as d) src
+               on t.id = src.id and t.d = DEFAULT(t.d)
+               when matched and DEFAULT(t.d) = 42 then update set c = 300"""
         "order_qt_${tag}_merge_on_default" """select id, c, d from ${tableName}"""
         // ... and it is refused where the statement writes no row.
         test {

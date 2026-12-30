@@ -29,7 +29,10 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilderAssistant;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.RewriteDefaultExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -45,6 +48,7 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
@@ -139,6 +143,24 @@ public class ExternalRowLevelMergePlanBuilder {
         return new UnboundAlias(label, BRANCH_LABEL);
     }
 
+    /** WHEN sees both sides of the join. Bind its slots before resolving only the guarded DEFAULT nodes. */
+    public static Expression bindBranchDefaults(Alias label, LogicalJoin<?, ?> join, ExpressionRewriteContext context) {
+        if (!BRANCH_LABEL.equals(label.getName())) {
+            return label;
+        }
+        // The normal bottom-up rewrite skips ShortCircuitIf children. The target is always the left
+        // input of buildMergeJoin. Check slot identity so a self-MERGE cannot borrow the source column.
+        return label.rewriteDownShortCircuit(node -> {
+            if (!(node instanceof Default value)) {
+                return node;
+            }
+            if (!join.left().getOutputSet().contains(value.child())) {
+                throw new AnalysisException("DEFAULT must reference a MERGE target column");
+            }
+            return RewriteDefaultExpression.rewrite(value, context);
+        });
+    }
+
     private static <T> Expression chooseAction(List<T> clauses, Function<T, Optional<Expression>> predicate,
             String missingPredicateError, int offset, Expression fallback) {
         Expression label = fallback;
@@ -197,6 +219,7 @@ public class ExternalRowLevelMergePlanBuilder {
                         + column.getName() + "' in table '" + getTargetTable(ctx).getName() + "' is not allowed.");
             }
             if (colNameToExpression.containsKey(column.getName())) {
+                ConnectorWriteSchemaUtils.rejectGeneratedAssignment(ctx, targetTable, column.getName());
                 Expression value = ConnectorWriteSchemaUtils.resolveExplicitDefault(
                         colNameToExpression.remove(column.getName()), column);
                 projection.add(ConnectorWriteSchemaUtils.resolveDefaultReferences(
@@ -269,6 +292,7 @@ public class ExternalRowLevelMergePlanBuilder {
             if (value == null) {
                 value = ConnectorWriteSchemaUtils.resolveDefault(column);
             } else {
+                ConnectorWriteSchemaUtils.rejectGeneratedAssignment(ctx, targetTable, column.getName());
                 value = ConnectorWriteSchemaUtils.resolveExplicitDefault(value, column);
                 value = ConnectorWriteSchemaUtils.resolveDefaultReferences(
                         value, columns, targetTable, ctx,

@@ -533,11 +533,8 @@ class DeltaLakeCheckpointWriteTest extends DeltaLakeWriteTestBase {
         try (clients; var io = vended(clients)) {
             var engine = DeltaLakeEngine.create(io);
             var pool = pool(clients);
-            var values = VectorUtils.buildColumnVector(java.util.stream.IntStream.range(0, 4096).boxed().toList(),
-                    IntegerType.INTEGER);
-            var firstBatch = new FilteredColumnarBatch(new DefaultColumnarBatch(4096, DATA,
-                    new ColumnVector[] {values}), Optional.empty());
-            var batches = Utils.toCloseableIterator(List.of(firstBatch, ints(true)).iterator());
+            // With a one-byte target, two good rows are enough to roll a file before the next batch fails.
+            var batches = Utils.toCloseableIterator(List.of(ints(false), ints(true)).iterator());
             try (var output = engine.getParquetHandler().writeParquetFiles(warehouse.resolve("files").toString(),
                     batches, List.of())) {
                 var first = output.next();

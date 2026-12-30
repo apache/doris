@@ -415,6 +415,26 @@ public class AlterTableCommandTest {
     }
 
     @Test
+    void testModifyColumnDefaultRequiresExplicitCapability() throws AnalysisException {
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        Mockito.when(table.supportsNestedColumnSchemaChange()).thenReturn(true);
+        Mockito.when(table.hasWriteOnlyDefaults()).thenReturn(true);
+        var set = parseAlter("ALTER TABLE t MODIFY COLUMN c BIGINT DEFAULT 7").getOps();
+        Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, set));
+        Mockito.when(table.supportsColumnDefaultDdl()).thenReturn(true);
+        AlterTableCommand.checkColumnOperationsSupported(table, set);
+        AlterTableCommand.checkColumnOperationsSupported(table,
+                parseAlter("ALTER TABLE t MODIFY COLUMN c BIGINT DEFAULT NULL").getOps());
+        Assertions.assertThrows(org.apache.doris.nereids.exceptions.SyntaxParseException.class,
+                () -> parseAlter("ALTER TABLE t MODIFY COLUMN st.c BIGINT DEFAULT 7"));
+        var onUpdate = parseAlter("ALTER TABLE t MODIFY COLUMN ts DATETIME DEFAULT CURRENT_TIMESTAMP "
+                + "ON UPDATE CURRENT_TIMESTAMP").getOps();
+        Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, onUpdate));
+    }
+
+    @Test
     void testNestedIcebergColumnNamesBypassTopLevelSystemPrefixes() throws Exception {
         Env env = Mockito.mock(Env.class);
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);

@@ -141,8 +141,7 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
 
     static void checkColumnOperationsSupported(TableIf table, List<AlterTableOp> alterTableOps)
             throws AnalysisException {
-        if (table instanceof PluginDrivenExternalTable
-                && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange()) {
+        if (table instanceof PluginDrivenExternalTable external && external.supportsNestedColumnSchemaChange()) {
             checkExternalCompoundColumnOperations(alterTableOps);
             for (AlterTableOp alterTableOp : alterTableOps) {
                 ColumnDefinition columnDefinition = getColumnDefinition(alterTableOp);
@@ -164,10 +163,10 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 if (properties != null && !properties.isEmpty()) {
                     throw new AnalysisException("PROPERTIES are not supported for external column operations");
                 }
-                checkExternalColumnDefinition(alterTableOp, columnDefinition);
+                checkExternalColumnDefinition(external, alterTableOp, columnDefinition);
                 if (alterTableOp instanceof AddColumnsOp) {
                     for (ColumnDefinition definition : ((AddColumnsOp) alterTableOp).getColumnDefinitions()) {
-                        checkExternalColumnDefinition(alterTableOp, definition);
+                        checkExternalColumnDefinition(external, alterTableOp, definition);
                     }
                 }
             }
@@ -248,8 +247,8 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 || alterTableOp instanceof ReorderColumnsOp;
     }
 
-    private static void checkExternalColumnDefinition(AlterTableOp alterTableOp, ColumnDefinition columnDefinition)
-            throws AnalysisException {
+    private static void checkExternalColumnDefinition(PluginDrivenExternalTable table, AlterTableOp alterTableOp,
+            ColumnDefinition columnDefinition) throws AnalysisException {
         if (columnDefinition == null) {
             return;
         }
@@ -262,8 +261,12 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         if (alterTableOp instanceof ModifyColumnOp
                 && (columnDefinition.hasDefaultValue() || columnDefinition.hasOnUpdateDefaultValue())) {
             columnDefinition.validateComplexTypeDefaultValue();
-            throw new AnalysisException("Modifying default values is not supported for external columns: "
-                    + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
+            if (columnDefinition.hasOnUpdateDefaultValue() || getNestedColumnPath(alterTableOp) != null
+                    || !table.supportsColumnDefaultDdl()) {
+                throw new AnalysisException("Modifying default values is not supported for external columns: "
+                        + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
+            }
+            columnDefinition.prepareConnectorDefault();
         }
         if ((alterTableOp instanceof AddColumnOp || alterTableOp instanceof AddColumnsOp)
                 && columnDefinition.hasOnUpdateDefaultValue()) {

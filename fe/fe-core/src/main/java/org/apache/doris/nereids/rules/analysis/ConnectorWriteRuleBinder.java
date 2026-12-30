@@ -1,0 +1,281 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.nereids.rules.analysis;
+
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.connector.spi.write.ConnectorWriteRules;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.DorisLexer;
+import org.apache.doris.nereids.analyzer.Scope;
+import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundFunction;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.Multiply;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
+import org.apache.doris.nereids.trees.expressions.Or;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeUtils;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
+import org.apache.doris.qe.SqlModeHelper;
+
+import org.antlr.v4.runtime.Token;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+/** Bind connector rules to typed output slots, independently of source aliases and MERGE routing fields. */
+public final class ConnectorWriteRuleBinder {
+    // Determinism alone does not imply purity. Some builtins with side effects inherit the default.
+    private static final Set<String> PURE_SCALARS = Set.of("if", "length", "coalesce", "nullif",
+            "year", "month", "day", "dayofmonth");
+
+    private ConnectorWriteRuleBinder() {
+    }
+
+    static Plan apply(ConnectorWriteRules rules, CascadesContext context, Plan child,
+            List<Column> columns, Set<String> supplied, boolean rowChange) {
+        int offset = rowChange ? 2 : 0;
+        if (columns.size() + offset != child.getOutput().size()) {
+            throw new AnalysisException("Connector write expressions require a full target row");
+        }
+        Map<String, Integer> positions = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).isVisible()) {
+                positions.put(columns.get(i).getName(), i + offset);
+            }
+        }
+        Expression deleted = rowChange ? new EqualTo(child.getOutput().get(0),
+                new TinyIntLiteral(MergeOperation.DELETE_OPERATION_NUMBER)) : null;
+        var generated = rules.getGeneratedColumns();
+        if (!rules.getInputProjections().isEmpty()) {
+            Map<String, Slot> original = slots(child.getOutput(), positions);
+            List<NamedExpression> normalized = new ArrayList<>(child.getOutput());
+            for (var entry : rules.getInputProjections().entrySet()) {
+                String name = entry.getKey();
+                Slot slot = original.get(name);
+                if (slot == null) {
+                    throw new AnalysisException("Unknown connector projection column " + name);
+                }
+                Expression value = bind(parseStoredExpression(entry.getValue()), original, child, context,
+                        name, slot.getDataType());
+                normalized.set(positions.get(name), new Alias(postImage(deleted, slot, value), name));
+            }
+            child = new LogicalProject<>(normalized, child);
+        }
+        List<Slot> input = child.getOutput();
+        List<NamedExpression> output = new ArrayList<>(input);
+        Set<Expression> assertions = new LinkedHashSet<>();
+        Map<String, Slot> ordinary = slots(input, positions);
+        generated.keySet().forEach(ordinary::remove);
+        for (var entry : generated.entrySet()) {
+            String name = entry.getKey();
+            Integer index = positions.get(name);
+            if (index == null) {
+                throw new AnalysisException("Unknown generated column " + name);
+            }
+            DataType type = DataType.fromCatalogType(columns.get(index - offset).getType());
+            Expression computed = bind(parseStoredExpression(entry.getValue()), ordinary, child, context, name, type);
+            if (supplied.contains(name)) {
+                Expression matches = new NullSafeEqual(input.get(index), computed);
+                assertions.add(new AssertTrue(postImage(deleted, BooleanLiteral.TRUE, matches),
+                        new VarcharLiteral("Generated column mismatch: " + name)));
+            } else {
+                output.set(index, new Alias(postImage(deleted, input.get(index), computed), name));
+            }
+        }
+        Plan result = child;
+        if (!assertions.isEmpty()) {
+            result = new LogicalFilter<>(assertions, result);
+        }
+        if (!output.equals(input)) {
+            result = new LogicalProject<>(output, result);
+        }
+        if (!rules.getAssertions().isEmpty()) {
+            Map<String, Slot> row = slots(result.getOutput(), positions);
+            Set<Expression> checks = new LinkedHashSet<>();
+            for (var assertion : rules.getAssertions()) {
+                Expression predicate = analyze(parseStoredExpression(assertion.predicateSql()), row, result, context);
+                if (!predicate.getDataType().isBooleanType()) {
+                    throw new AnalysisException("Connector assertion must be boolean: " + assertion.message());
+                }
+                checks.add(new AssertTrue(postImage(deleted, BooleanLiteral.TRUE, predicate),
+                        new VarcharLiteral(assertion.message())));
+            }
+            result = new LogicalFilter<>(checks, result);
+        }
+        rules.markBound();
+        return result;
+    }
+
+    private static Expression postImage(Expression deleted, Expression onDelete, Expression value) {
+        return deleted == null ? value : MergeUtils.selectBranch(deleted, onDelete, value);
+    }
+
+    private static Map<String, Slot> slots(List<Slot> input, Map<String, Integer> positions) {
+        Map<String, Slot> slots = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        positions.forEach((name, index) -> slots.put(name, input.get(index)));
+        return slots;
+    }
+
+    /** Reject definitions at CREATE time that the connector writer could never bind. */
+    public static void validateGeneratedColumns(List<ColumnDefinition> columns, CascadesContext context) {
+        Map<String, Slot> ordinary = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (ColumnDefinition column : columns) {
+            if (column.getGeneratedColumnDesc().isEmpty()) {
+                ordinary.put(column.getName(), new SlotReference(column.getName(), column.getType()));
+            }
+        }
+        for (ColumnDefinition column : columns) {
+            column.getGeneratedColumnDesc().ifPresent(desc -> bind(desc.getExpression(), ordinary,
+                    context.getRewritePlan(), context, column.getName(), column.getType()));
+        }
+    }
+
+    static void validateGenerationType(String name, DataType actual, DataType target) {
+        // Integral widths may differ before assignment. The result must be exactly representable
+        // in the declared column. CHAR and VARCHAR can appear as STRING in the writer schema.
+        if (!actual.equals(target) && !(actual.isIntegralType() && target.isIntegralType())
+                && !(actual.isStringLikeType() && target.isStringLikeType())) {
+            throw new AnalysisException("Generated expression type does not match column " + name);
+        }
+    }
+
+    /** Keep the original SQL for compound predicates whose toSql() is not executable SQL. */
+    public static String generationSql(String sql, Expression expression) {
+        DorisLexer lexer = (DorisLexer) NereidsParser.scan(sql);
+        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
+        StringBuilder result = new StringBuilder(sql.length());
+        for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken()) {
+            String text = token.getText();
+            if (token.getType() == DorisLexer.STRING_LITERAL) {
+                String value = SqlLiteralUtils.parseStringLiteral(text);
+                text = "'" + value.replace("\\", "\\\\").replace("'", "''") + "'";
+            } else if (token.getType() == DorisLexer.DOUBLEPIPES) {
+                if (SqlModeHelper.hasPipeAsConcat()) {
+                    throw new AnalysisException("Unsupported connector write expression: concat");
+                }
+                text = " OR ";
+            } else if (token.getType() == DorisLexer.LOGICALAND) {
+                text = " AND ";
+            }
+            result.append(text);
+        }
+        String stored = result.toString();
+        if (!parseStoredExpression(stored).equals(expression)) {
+            throw new AnalysisException("Generated expression changes meaning under the connector SQL mode");
+        }
+        return expression instanceof DecimalV3Literal decimal ? decimal.getStringValue() : stored;
+    }
+
+    private static Expression parseStoredExpression(String sql) {
+        // Stored expressions outlive the session. Force the full grammar (e.g. 1E0 is not a column name).
+        Expression parsed = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT,
+                () -> new NereidsParser().parseExpression("(" + sql + ")"));
+        return parsed instanceof UnboundAlias ? parsed.child(0) : parsed;
+    }
+
+    private static Expression bind(Expression parsed, Map<String, Slot> slots, Plan input,
+            CascadesContext context, String name, DataType target) {
+        Expression result = analyze(parsed, slots, input, context);
+        validateGenerationType(name, result.getDataType(), target);
+        return result.getDataType().equals(target) ? result : new Cast(result, target, true, true);
+    }
+
+    private static Expression analyze(Expression parsed, Map<String, Slot> slots, Plan input, CascadesContext context) {
+        return new ExpressionAnalyzer(input, new Scope(List.of()), context, false, false)
+                .analyze(resolve(parsed, slots));
+    }
+
+    // Only deterministic expressions on ordinary target columns may enter the write plan.
+    private static Expression resolve(Expression expr, Map<String, Slot> slots) {
+        if (expr instanceof Literal) {
+            return expr;
+        }
+        if (expr instanceof UnboundSlot ref && ref.getNameParts().size() == 1) {
+            Slot slot = slots.get(ref.getNameParts().get(0));
+            if (slot == null) {
+                throw new AnalysisException("Unknown or generated column in connector expression: " + ref.getName());
+            }
+            return slot;
+        }
+        if (expr instanceof UnboundFunction function && function.getDbName() == null && !function.isDistinct()) {
+            String name = function.getName().toLowerCase(Locale.ROOT);
+            if (PURE_SCALARS.contains(name)) {
+                List<Expression> args = function.children().stream().map(child -> resolve(child, slots)).toList();
+                var builders = Env.getCurrentEnv().getFunctionRegistry().tryGetBuiltinBuilders(name)
+                        .orElseThrow(() -> new AnalysisException("Missing builtin " + name)).stream()
+                        .filter(builder -> builder.canApply(args)).toList();
+                if (builders.size() == 1) {
+                    Expression call = builders.get(0).build(name, args).first;
+                    if (call instanceof ScalarFunction && call.isDeterministic()) {
+                        return call;
+                    }
+                }
+            }
+            throw new AnalysisException("Unsupported connector write expression: " + name);
+        }
+        if (expr instanceof Cast cast && !(expr instanceof TryCast)) {
+            DataType target = cast.getDataType();
+            if (target.isIntegralType() || target.isDateV2Type()
+                    || target.isDecimalV3Type() && cast.child(0) instanceof NumericLiteral) {
+                return new Cast(resolve(cast.child(0), slots), target, true, true);
+            }
+        }
+        if (expr instanceof ComparisonPredicate || expr instanceof IsNull || expr instanceof And
+                || expr instanceof Or || expr instanceof Not || expr instanceof Add || expr instanceof Subtract
+                || expr instanceof Multiply) {
+            return expr.withChildren(child -> resolve(child, slots));
+        }
+        throw new AnalysisException("Unsupported connector write expression: " + expr.getClass().getSimpleName());
+    }
+}

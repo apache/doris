@@ -39,6 +39,7 @@ import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.connector.converter.NereidsToConnectorExpressionConverter;
@@ -331,6 +332,8 @@ public class StatementContext implements Closeable {
     // Execution-scoped connector writer schemas. These are resolved before DEFAULT/omitted-column expansion,
     // intentionally separate from the cached table schema used by DESCRIBE/SHOW CREATE, and cleared together
     // with the connector statement scope when a prepared StatementContext starts its next execution.
+    private final Map<Long, ConnectorWriteRules> connectorWriteRules = new HashMap<>();
+    private final Map<Long, Set<String>> connectorGeneratedDefaults = new HashMap<>();
     private final Map<Long, List<Column>> connectorWriteSchemas = new HashMap<>();
     // The identity is captured by the same provider call chain as connectorWriteSchemas. Keeping it alongside
     // the columns prevents bind-time expressions and the later sink fence from naming different generations.
@@ -913,6 +916,22 @@ public class StatementContext implements Closeable {
         connectorWriteSchemas.put(tableId, ImmutableList.copyOf(columns));
     }
 
+    public void setConnectorWriteRules(long tableId, ConnectorWriteRules rules) {
+        connectorWriteRules.put(tableId, rules);
+    }
+
+    public void setConnectorGeneratedDefaults(long tableId, Set<String> columns) {
+        connectorGeneratedDefaults.put(tableId, Set.copyOf(columns));
+    }
+
+    public Set<String> getConnectorGeneratedDefaults(long tableId) {
+        return connectorGeneratedDefaults.getOrDefault(tableId, Set.of());
+    }
+
+    public Optional<ConnectorWriteRules> getConnectorWriteRules(long tableId) {
+        return Optional.ofNullable(connectorWriteRules.get(tableId));
+    }
+
     public Optional<List<Column>> getConnectorWriteSchema(long tableId) {
         return Optional.ofNullable(connectorWriteSchemas.get(tableId));
     }
@@ -1272,6 +1291,8 @@ public class StatementContext implements Closeable {
         this.connectorStatementScope = null;
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
+        this.connectorWriteRules.clear();
+        this.connectorGeneratedDefaults.clear();
         this.connectorWriteSchemas.clear();
         this.connectorWriteMetadataIdentities.clear();
         this.connectorDeleteTargets.clear();

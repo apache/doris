@@ -287,43 +287,43 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle handle,
             String name) {
-        throw unsupported("DROP COLUMN");
+        dropNestedColumn(session, handle, ConnectorColumnPath.of(name));
     }
 
     @Override
     public void modifyColumn(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorColumn column, ConnectorColumnPosition position) {
-        throw unsupported("MODIFY COLUMN");
+        modifyNestedColumn(session, handle, ConnectorColumnPath.of(column.getName()), column, position);
     }
 
     @Override
     public void reorderColumns(ConnectorSession session, ConnectorTableHandle handle,
             List<String> newOrder) {
-        throw unsupported("REORDER COLUMNS");
+        alter(dataTable(handle), target -> DeltaLakeAlterTable.reorderColumns(target, newOrder));
     }
 
     @Override
     public void addNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorColumnPath path, ConnectorColumn column, ConnectorColumnPosition position) {
-        throw unsupported("Nested ADD COLUMN");
+        alter(dataTable(handle), target -> DeltaLakeAlterTable.addNestedColumn(target, path, column, position));
     }
 
     @Override
     public void dropNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorColumnPath path) {
-        throw unsupported("Nested DROP COLUMN");
+        alter(dataTable(handle), target -> DeltaLakeAlterTable.dropColumn(target, path));
     }
 
     @Override
     public void renameNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorColumnPath path, String newName) {
-        throw unsupported("Nested RENAME COLUMN");
+        alter(dataTable(handle), target -> DeltaLakeAlterTable.renameColumn(target, path, newName));
     }
 
     @Override
     public void modifyNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorColumnPath path, ConnectorColumn column, ConnectorColumnPosition position) {
-        throw unsupported("Nested MODIFY COLUMN");
+        alter(dataTable(handle), target -> DeltaLakeAlterTable.modifyColumn(target, path, column, position));
     }
 
     @Override

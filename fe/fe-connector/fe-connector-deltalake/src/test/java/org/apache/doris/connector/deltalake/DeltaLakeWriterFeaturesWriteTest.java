@@ -168,6 +168,16 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void rejectsClusteredFileWithoutRequiredColumnStatistics() throws Exception {
+        create(DATA, DataLayoutSpec.clustered(List.of(new Column("id"))), Map.of());
+        var writer = txn(latest(), QUERY);
+        report(writer, QUERY, 1);
+        var error = Assertions.assertThrows(DorisConnectorException.class, writer::commit);
+        Assertions.assertTrue(error.getMessage().contains("clustering statistics"), error.getMessage());
+        Assertions.assertEquals(0, latest().getVersion());
+    }
+
+    @Test
     void clusterDomainFollowsPhysicalNamesAcrossSchemaEvolutionAndWrites() throws Exception {
         create(DATA.add("payload", StringType.STRING),
                 DataLayoutSpec.clustered(List.of(new Column("id"), new Column("payload"))),
@@ -179,11 +189,15 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         DeltaLakeAlterTable.renameColumn(runtime.engine, location, tableId, "id", "renamed");
         DeltaLakeAlterTable.addColumns(runtime.engine, location, tableId, List.of(
                 new ConnectorColumn("extra", ConnectorType.of("INT"), null, true, null)), null);
+        String id = DeltaLakePartitionValues.logKey(initial.getSchema().get("id"), true);
+        String payload = DeltaLakePartitionValues.logKey(initial.getSchema().get("payload"), true);
+        var stats = new TDeltaLakeColumnStats().setMinValues(Map.of(id, "17")).setMaxValues(Map.of(id, "17"))
+                .setNullCounts(Map.of(id, 0L, payload, 1L));
         var writer = txn(latest(), QUERY);
-        writer.addCommitData(serialize(data("ab/" + name(QUERY, 1), List.of())));
+        writer.addCommitData(serialize(data("ab/" + name(QUERY, 1), List.of()).setColumnStats(stats)));
         writer.commit();
         var replace = overwrite(latest(), DeltaLakeOverwrite.Mode.WHOLE_TABLE, Map.of());
-        replace.addCommitData(serialize(data("cd/" + name(QUERY, 2), List.of())));
+        replace.addCommitData(serialize(data("cd/" + name(QUERY, 2), List.of()).setColumnStats(stats)));
         replace.commit();
         Snapshot after = latest();
         Assertions.assertEquals(domain, after.getDomainMetadata("delta.clustering").orElseThrow());
@@ -357,7 +371,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
             "allowColumnDefaults", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
             "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
             "futureWriterFeature", "unsupportedWidening"})
-    void rejectsUnsupportedFeaturesOnAppendOverwriteAndAlterWithoutChangingStorage(String feature)
+    void requiresBoundGeneratedWritesAndRejectsUnsupportedWriterFeatures(String feature)
             throws Exception {
         StructType schema = DATA;
         Map<String, String> properties = Map.of();
@@ -373,6 +387,17 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         } else if ("checkConstraints".equals(feature)) {
             properties = Map.of("delta.constraints.positive_id", "id > 0");
             protocol = Map.of("minReaderVersion", 1, "minWriterVersion", 3);
+        } else if ("generatedColumns".equals(feature)) {
+            schema = DATA.add("derived", IntegerType.INTEGER, true, FieldMetadata.builder()
+                    .putString("delta.generationExpression", "id + 1").build());
+        } else if ("identityColumns".equals(feature)) {
+            schema = DATA.add("auto", LongType.LONG, true, FieldMetadata.builder()
+                    .putLong("delta.identity.start", 1).putLong("delta.identity.step", 1)
+                    .putBoolean("delta.identity.allowExplicitInsert", false).build());
+        } else if ("allowColumnDefaults".equals(feature)) {
+            schema = DATA.add("extra", LongType.LONG, true, FieldMetadata.builder()
+                    .putString("CURRENT_DEFAULT", "unsupported_remote_function()").build());
+            diagnostic = "CURRENT_DEFAULT";
         } else if ("unsupportedWidening".equals(feature)) {
             schema = DATA.add(new StructField("bad", StringType.STRING, true)
                     .withTypeChanges(List.of(new TypeChange(DateType.DATE, StringType.STRING))));
@@ -397,13 +422,22 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
                 Assertions.assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
             }
         }
-        var failure = Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaLakeAlterTable.addColumns(runtime.engine, location, DeltaKernelCompat.tableId(snapshot),
-                        List.of(new ConnectorColumn("additional", ConnectorType.of("INT"), null, true, null)), null));
-        Assertions.assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
-        Assertions.assertArrayEquals(original, Files.readAllBytes(version(0)));
         Assertions.assertEquals(before, entries());
-        Assertions.assertEquals(0, latest().getVersion());
+        var added = new ConnectorColumn("additional", ConnectorType.of("INT"), null, true, null);
+        String id = DeltaKernelCompat.tableId(snapshot);
+        if ("generatedColumns".equals(feature)) {
+            DeltaLakeAlterTable.addColumns(runtime.engine, location, id, List.of(added), null);
+            Assertions.assertEquals(1, latest().getVersion());
+            Assertions.assertEquals(schema.get("derived"), latest().getSchema().get("derived"));
+            Assertions.assertNotNull(latest().getSchema().get("additional"));
+        } else {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeAlterTable.addColumns(runtime.engine, location, id, List.of(added), null));
+            Assertions.assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
+            Assertions.assertEquals(before, entries());
+            Assertions.assertEquals(0, latest().getVersion());
+        }
+        Assertions.assertArrayEquals(original, Files.readAllBytes(version(0)));
     }
 
     private record WriteRequest(ConnectorTableHandle getTableHandle, String getBoundWriteMetadataIdentity,

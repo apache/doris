@@ -62,6 +62,15 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
+     * Optional row generation and validation for a full-schema writer. Called together with
+     * getWriteColumns on the same handle and branch. No change to the plan for other connectors.
+     */
+    default Optional<ConnectorWriteRules> getWriteRules(ConnectorSession session,
+            ConnectorTableHandle tableHandle, Optional<String> branchName) {
+        return Optional.empty();
+    }
+
+    /**
      * Builds the data sink for the given bound write request.
      *
      * @param session the current session

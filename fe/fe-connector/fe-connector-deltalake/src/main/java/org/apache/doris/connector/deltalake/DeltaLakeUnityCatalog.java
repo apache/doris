@@ -163,7 +163,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
                     DeltaKernelCompat.ENGINE_INFO, new UCTableIdentifier(catalog, db, table));
             var result = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), properties,
                     request.getComment(), DeltaLakeCatalogType.UC,
-                    commitSource(db, table, new DeltaLakeTableReference(path, id, true)));
+                    commitSource(db, table, new DeltaLakeTableReference(path, id, true)), spec.columnMetadata());
             return Optional.of(new Creation(db, table, new DeltaLakeTableReference(path, id, true),
                     result.id(), result.writeFingerprint()));
         }
@@ -245,7 +245,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         }
         var builder = TableManager.buildCreateTableTransaction(path, spec.schema(), DeltaKernelCompat.ENGINE_INFO);
         var created = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
-                request.getComment(), DeltaLakeCatalogType.FILESYSTEM);
+                request.getComment(), DeltaLakeCatalogType.FILESYSTEM, DeltaKernelCompat.filesystemCommitSource(path),
+                spec.columnMetadata());
         String db = request.getDbName();
         String table = request.getTableName();
         try {

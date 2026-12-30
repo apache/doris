@@ -229,6 +229,33 @@ class DeltaLakeGlueWriteTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void resolvingWriteRulesReusesTheWriterRegistration(boolean generated) throws Exception {
+        var session = new WriteSession(1);
+        try (var connector = connect(); var metadata = connector.getMetadata(session)) {
+            var create = DeltaLakeDdlTest.table("t");
+            if (generated) {
+                ConnectorType type = ConnectorType.of("INT");
+                create.columns(List.of(new ConnectorColumn("id", type, "", false, null),
+                        new ConnectorColumn("g", type, "", true, null))).generatedColumns(Map.of("g", "id + 1"));
+            }
+            metadata.createTable(null, create.build());
+            var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            var writes = connector.getWritePlanProvider(table);
+            var request = new WriteRequest(table, writes.getWriteColumns(session, table, Optional.empty())
+                    .orElseThrow(), writes.getWriteMetadataIdentity(session, table), false);
+            int reads = requests("GetTable").size();
+            var rules = writes.getWriteRules(session, table, Optional.empty());
+            Assertions.assertEquals(generated, rules.isPresent());
+            Assertions.assertEquals(reads, requests("GetTable").size());
+            // The later write fence still has to detect a changed catalog registration.
+            ((ObjectNode) tables.get("t").get("StorageDescriptor")).put("Location", uri("moved"));
+            var error = Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, request));
+            Assertions.assertTrue(error.getMessage().contains("registration location changed"), error.getMessage());
+        }
+    }
+
     @Test
     void restoreRemovesOnlyDeletedDeltaParameters() throws Exception {
         try (var connector = connect(); var metadata = connector.getMetadata(null)) {

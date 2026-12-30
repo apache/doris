@@ -67,6 +67,7 @@ public class ColumnDefinition {
     // Distinguishes an explicit NULL/NOT NULL clause from the parser's default nullability.
     private final boolean nullableSpecified;
     private Optional<DefaultValue> defaultValue;
+    private String decodedStringDefault;
     private Optional<DefaultValue> onUpdateDefaultValue = Optional.empty();
     private final String comment;
     // Distinguishes an explicit COMMENT '' clause from an omitted COMMENT clause.
@@ -207,6 +208,25 @@ public class ColumnDefinition {
 
     public boolean hasDefaultValue() {
         return defaultValue.isPresent();
+    }
+
+    /** Capture SQL mode at parse time. Connector DDL consumes values, while OLAP keeps its catalog spelling. */
+    public void setDecodedStringDefault(String decodedStringDefault) {
+        this.decodedStringDefault = decodedStringDefault.equals(getDefaultValueString()) ? null : decodedStringDefault;
+    }
+
+    boolean needsConnectorDefaultPreparation() {
+        return decodedStringDefault != null || hasOnUpdateDefaultValue();
+    }
+
+    /** Only connectors accepting literal defaults opt into this conversion before column validation. */
+    public void prepareConnectorDefault() {
+        if (hasOnUpdateDefaultValue()) {
+            throw new AnalysisException("ON UPDATE is not supported for external column " + name);
+        }
+        if (decodedStringDefault != null) {
+            defaultValue = Optional.of(new DefaultValue(decodedStringDefault));
+        }
     }
 
     public boolean hasOnUpdateDefaultValue() {

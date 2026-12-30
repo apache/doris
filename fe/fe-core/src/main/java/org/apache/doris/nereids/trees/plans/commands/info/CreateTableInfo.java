@@ -61,6 +61,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.analysis.ConnectorWriteRuleBinder;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -447,7 +448,7 @@ public class CreateTableInfo {
                 ctlName = InternalCatalog.INTERNAL_CATALOG_NAME;
             }
         }
-        resolveTargetCatalog();
+        CatalogIf<?> targetCatalog = resolveTargetCatalog();
 
         // not allow auto bucket with auto list partition
         if (partitionTableInfo != null
@@ -796,6 +797,12 @@ public class CreateTableInfo {
                 }
             }
 
+            // A capability lookup initializes the catalog. Most defaults need no conversion.
+            if (targetCatalog instanceof PluginDrivenExternalCatalog plugin
+                    && columns.stream().anyMatch(ColumnDefinition::needsConnectorDefaultPreparation)
+                    && plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_COLUMN_DEFAULT_DDL)) {
+                columns.forEach(ColumnDefinition::prepareConnectorDefault);
+            }
             for (ColumnDefinition columnDef : columns) {
                 columnDef.setIsKey(true);
             }
@@ -867,7 +874,9 @@ public class CreateTableInfo {
             }
         }
         columnToIndexesCheck();
-        generatedColumnCheck(ctx);
+        if (targetIsInternalCatalog || columns.stream().anyMatch(c -> c.getGeneratedColumnDesc().isPresent())) {
+            generatedColumnCheck(ctx, targetCatalog);
+        }
         analyzeEngine();
 
         if (targetIsInternalCatalog) {
@@ -895,7 +904,7 @@ public class CreateTableInfo {
      * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
      * bucketing and properties), which is why the engine can stop inventing one.</p>
      */
-    private void resolveTargetCatalog() {
+    private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog == null) {
@@ -930,6 +939,7 @@ public class CreateTableInfo {
         if (isTemp && !rollups.isEmpty()) {
             throw new AnalysisException("Do not support temporary table with rollup ");
         }
+        return catalog;
     }
 
     /**
@@ -1181,26 +1191,34 @@ public class CreateTableInfo {
         return properties;
     }
 
-    private void generatedColumnCommonCheck() {
+    private void generatedColumnCommonCheck(CatalogIf<?> catalog) {
+        if (!targetIsInternalCatalog && (!(catalog instanceof PluginDrivenExternalCatalog plugin)
+                || !plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS))) {
+            throw new AnalysisException("Tables can only have generated columns if the olap engine is used"
+                    + " or the catalog supports generated columns");
+        }
         for (ColumnDefinition column : columns) {
             if (keysType == KeysType.AGG_KEYS && column.getGeneratedColumnDesc().isPresent()
                     && (!column.isKey() && !GENERATED_COLUMN_ALLOW_AGG_TYPE.contains(column.getAggType()))) {
                 throw new AnalysisException("The generated columns can be key columns, "
                         + "or value columns of replace and replace_if_not_null aggregation type.");
             }
-            if (column.getGeneratedColumnDesc().isPresent() && !targetIsInternalCatalog) {
-                throw new AnalysisException("Tables can only have generated columns if the olap engine is used");
-            }
         }
     }
 
-    private void generatedColumnCheck(ConnectContext ctx) {
-        generatedColumnCommonCheck();
+    private void generatedColumnCheck(ConnectContext ctx, CatalogIf<?> catalog) {
+        generatedColumnCommonCheck(catalog);
         LogicalEmptyRelation plan = new LogicalEmptyRelation(
                 ConnectContext.get().getStatementContext().getNextRelationId(),
                 new ArrayList<>());
         CascadesContext cascadesContext = CascadesContext.initContext(ctx.getStatementContext(), plan,
                 PhysicalProperties.ANY);
+        if (!targetIsInternalCatalog) {
+            // External tables bind the same expressions at CREATE and write time. Only OLAP needs
+            // the legacy Expr translation and generated-column dependency tracking below.
+            ConnectorWriteRuleBinder.validateGeneratedColumns(columns, cascadesContext);
+            return;
+        }
         Map<String, Slot> columnToSlotReference = Maps.newHashMap();
         Map<String, ColumnDefinition> nameToColumnDefinition = Maps.newHashMap();
         Map<Slot, SlotRefAndIdx> translateMap = Maps.newHashMap();

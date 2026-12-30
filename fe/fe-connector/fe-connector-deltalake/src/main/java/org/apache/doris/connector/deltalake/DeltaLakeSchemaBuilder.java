@@ -118,12 +118,23 @@ final class DeltaLakeSchemaBuilder {
         // Nereids rejects a cast from a nullable struct child to a required child even when
         // each written value is non-null. Allow it in the expression type and enforce the actual
         // constraints per row in the BE using writeSchema().
-        return columns(snapshot, true, true, true);
+        List<ConnectorColumn> columns = columns(snapshot, true, true, true);
+        for (int i = 0; i < columns.size(); i++) {
+            StructField field = snapshot.getSchema().at(i);
+            if (field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+                // The generated value is evaluated over the coerced target row, after initial slot binding.
+                columns.set(i, columns.get(i).withDefaultValueSql("NULL"));
+            } else if (field.getMetadata().contains(DeltaLakeColumnDefaults.KEY)) {
+                columns.set(i, columns.get(i).withDefaultValueSql(DeltaLakeColumnDefaults.forWrite(field)));
+            }
+        }
+        return columns;
     }
 
     private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,
             boolean nullableStructFields) {
         List<ConnectorColumn> columns = new ArrayList<>();
+        boolean mapped = hasColumnMapping(snapshot);
         for (StructField field : snapshot.getSchema().fields()) {
             String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
             // Root names stay remote names, matching partition keys and column handles. The engine
@@ -132,6 +143,9 @@ final class DeltaLakeSchemaBuilder {
                     DeltaLakeTypeMapping.toConnectorType(field.getDataType(),
                             mapTimestampTz, mapVarbinary, nullableStructFields),
                     comment, field.isNullable(), null);
+            if (mapped) {
+                column = column.withUniqueId(Math.toIntExact(field.getMetadata().getLong(COLUMN_ID)));
+            }
             if (field.getDataType() instanceof TimestampType) {
                 column = column.withTimeZone();
             }
@@ -145,7 +159,11 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static TDeltaLakeColumnMappingMode columnMappingMode(Snapshot snapshot) {
-        String mode = snapshot.getTableProperties().getOrDefault("delta.columnMapping.mode", "none");
+        return columnMappingMode(snapshot.getTableProperties());
+    }
+
+    static TDeltaLakeColumnMappingMode columnMappingMode(Map<String, String> properties) {
+        String mode = properties.getOrDefault("delta.columnMapping.mode", "none");
         if ("none".equalsIgnoreCase(mode)) {
             return TDeltaLakeColumnMappingMode.NONE;
         }

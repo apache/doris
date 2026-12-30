@@ -48,10 +48,15 @@ import io.delta.kernel.engine.JsonHandler;
 import io.delta.kernel.internal.data.ScanStateRow;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
+import io.delta.kernel.types.ArrayType;
+import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.LongType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TypeChange;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
@@ -303,9 +308,9 @@ class DeltaLakeAlterTableTest {
         for (Map<String, String> rejected : List.of(Map.<String, String>of(), Map.of(MAX_ID, "999"),
                 Map.of("delta.inCommitTimestampEnablementVersion", "12"),
                 Map.of("delta.inCommitTimestampEnablementTimestamp", "1000"),
-                Map.of("delta.clusteringColumns", "Key"), Map.of("delta.constraints.positive", "Key > 0"),
+                Map.of("delta.clusteringColumns", "unknown"), Map.of("delta.constraints.positive", "Key > 0"),
                 Map.of("delta.feature.checkConstraints", "supported"),
-                Map.of("delta.feature.allowColumnDefaults", "supported"),
+                Map.of("delta.feature.allowColumnDefaults", "invalid"),
                 Map.of("delta.feature.geospatial", "supported"),
                 Map.of("delta.feature.futureFeature", "supported"), Collections.<String, String>singletonMap(null, "x"),
                 Collections.<String, String>singletonMap("x", null))) {
@@ -392,19 +397,329 @@ class DeltaLakeAlterTableTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"name", "id"})
+    void dropReaddAndReorderDoNotExposeOldData(String mode) throws Exception {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode), false);
+        appendPhysicalRow(latest(), 7, 11);
+        Snapshot before = latest();
+        FieldMetadata old = before.getSchema().get("Part").getMetadata();
+        ddl.dropColumn(null, handle, "part");
+        Assertions.assertEquals(before.getTableProperties().get(MAX_ID), latest().getTableProperties().get(MAX_ID));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, "key"));
+        ddl.addColumn(null, handle, column("Part"), null);
+        ddl.reorderColumns(null, handle, List.of("part", "KEY"));
+        Snapshot after = latest();
+        FieldMetadata replacement = after.getSchema().get("Part").getMetadata();
+        Assertions.assertTrue(replacement.getLong(ID) > old.getLong(ID));
+        Assertions.assertNotEquals(old.getString(PHYSICAL), replacement.getString(PHYSICAL));
+        int replacementId = Math.toIntExact(replacement.getLong(ID));
+        Assertions.assertEquals(replacementId, DeltaLakeSchemaBuilder.columns(after, true, true).get(0).getUniqueId());
+        Assertions.assertEquals(replacementId, DeltaLakeSchemaBuilder.writeColumns(after).get(0).getUniqueId());
+        assertSingleDataRow(after, null, 7);
+        assertSingleDataRow(before, 7, 11);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void modifiesOnlySpecifiedAttributesAndPreservesWideningHistory(String mode) {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("first"), new ConnectorColumn("x", INT, "original", false, null)))
+                .properties(Map.of(MODE, mode, "delta.enableTypeWidening", "true")).build());
+        ConnectorTableHandle handle = ddl.getTableHandle(null, "db", "table").orElseThrow();
+        StructField before = latest().getSchema().get("x");
+        ConnectorColumn wide = new ConnectorColumn("X", ConnectorType.of("BIGINT"), "", true, null);
+        ddl.modifyColumn(null, handle, wide, ConnectorColumnPosition.FIRST);
+        StructField first = latest().getSchema().at(0);
+        Assertions.assertEquals("x", first.getName());
+        Assertions.assertFalse(first.isNullable());
+        Assertions.assertEquals("original", first.getMetadata().getString("comment"));
+        Assertions.assertEquals(LongType.LONG, first.getDataType());
+        Assertions.assertEquals(before.getMetadata().getString(PHYSICAL), first.getMetadata().getString(PHYSICAL));
+        ConnectorColumn decimal = new ConnectorColumn("x", ConnectorType.of("DECIMALV3", 23, 3),
+                "changed", true, null).withSpecified(true, true);
+        ddl.modifyColumn(null, handle, decimal, ConnectorColumnPosition.after("FIRST"));
+        StructField last = latest().getSchema().at(1);
+        Assertions.assertTrue(last.isNullable());
+        Assertions.assertEquals("changed", last.getMetadata().getString("comment"));
+        Assertions.assertEquals(List.of(new TypeChange(IntegerType.INTEGER, LongType.LONG),
+                new TypeChange(LongType.LONG, new DecimalType(23, 3))), last.getTypeChanges());
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle, wide, null));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle,
+                new ConnectorColumn("x", decimal.getType(), "", false, null).withSpecified(true, false), null));
+        Assertions.assertEquals(2, latest().getVersion());
+    }
+
     @Test
-    void rejectsUnsupportedSchemaOperations() {
+    void rejectsDisabledWideningInvalidDecimalAndPartitionRemoval() {
+        ConnectorTableHandle handle = create(Map.of(MODE, "name"), true);
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, "Part"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle,
+                new ConnectorColumn("key", ConnectorType.of("BIGINT"), "", true, null), null));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.setTableProperties(null, handle,
+                Map.of(DeltaLakeDdl.CLUSTERING_COLUMNS, "Key")));
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle,
+                new ConnectorColumn("key", ConnectorType.of("DECIMALV3", 10, 1), "", true, null), null));
+        Assertions.assertEquals(1, latest().getVersion());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void evolvesNestedStructThroughMapAndArrayWithoutReplacingSiblings(String mode) {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode, "delta.enableTypeWidening", "true"), false);
+        ConnectorType nested = ConnectorType.mapOf(INT, ConnectorType.arrayOf(
+                ConnectorType.structOf(Collections.singletonList("A.B"), List.of(INT)), false), false);
+        ddl.addColumn(null, handle, new ConnectorColumn("outer", nested, "map", true, null), null);
+        StructField before = nestedStruct().at(0);
+        ConnectorColumnPath added = nestedPath("extra");
+        ddl.addNestedColumn(null, handle, added, column("extra"), ConnectorColumnPosition.FIRST);
+        Assertions.assertEquals(before, nestedStruct().at(1));
+        ddl.modifyColumnComment(null, handle, nestedPath("a.b"), "note");
+        ddl.modifyNestedColumn(null, handle, nestedPath("a.b"),
+                new ConnectorColumn("a.b", ConnectorType.of("BIGINT"), "", true, null),
+                ConnectorColumnPosition.FIRST);
+        StructField after = nestedStruct().at(0);
+        Assertions.assertEquals(before.getMetadata().getLong(ID), after.getMetadata().getLong(ID));
+        Assertions.assertEquals("note", after.getMetadata().getString("comment"));
+        Assertions.assertEquals(List.of(new TypeChange(IntegerType.INTEGER, LongType.LONG)), after.getTypeChanges());
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.addNestedColumn(null, handle, added, column("EXTRA"), null));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumnComment(null, handle,
+                ConnectorColumnPath.of(List.of("outer", "element", "extra")), "bad"));
+        if ("none".equals(mode)) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ddl.renameNestedColumn(null, handle, added, "renamed"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropNestedColumn(null, handle, added));
+        } else {
+            StructField extra = nestedStruct().at(1);
+            ddl.renameNestedColumn(null, handle, added, "renamed");
+            Assertions.assertEquals(extra.getMetadata(), nestedStruct().get("renamed").getMetadata());
+            ddl.dropNestedColumn(null, handle, nestedPath("renamed"));
+            Assertions.assertEquals(List.of(after), nestedStruct().fields());
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ddl.dropNestedColumn(null, handle, nestedPath("A.B")));
+        }
+    }
+
+    private static ConnectorColumnPath nestedPath(String leaf) {
+        return ConnectorColumnPath.of(List.of("OUTER", "Value", "element", leaf));
+    }
+
+    private StructType nestedStruct() {
+        MapType map = (MapType) latest().getSchema().get("outer").getDataType();
+        ArrayType array = (ArrayType) map.getValueType();
+        Assertions.assertFalse(map.isValueContainsNull());
+        Assertions.assertFalse(array.containsNull());
+        return (StructType) array.getElementType();
+    }
+
+    @Test
+    void cannotRebaseAnEditOntoAReplacementWithTheSameName() {
+        ConnectorTableHandle handle = create(Map.of(MODE, "name"), false);
+        Snapshot before = latest();
+        var target = DeltaKernelCompat.AlterTarget.filesystem(engine, table.toString(),
+                DeltaKernelCompat.tableId(before));
+        AtomicInteger attempts = new AtomicInteger();
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        ddl.dropColumn(null, handle, "Part");
+                        ddl.addColumn(null, handle, column("Part"), null);
+                    }
+                    return new StructType().add(snapshot.getSchema().get("Key"));
+                }));
+        Assertions.assertTrue(error.getMessage().contains("schema changed"), error.getMessage());
+        Assertions.assertEquals(1, attempts.get());
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertNotEquals(before.getSchema().get("Part").getMetadata().getLong(ID),
+                latest().getSchema().get("Part").getMetadata().getLong(ID));
+    }
+
+    @Test
+    void schemaChangesPreserveStatisticsOnAnExistingClusteringKey() {
+        String limit = "delta.dataSkippingNumIndexedCols";
+        ConnectorTableHandle handle = create(Map.of(DeltaLakeDdl.CLUSTERING_COLUMNS, "Key", limit, "1"), false);
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, Map.of("delta.dataSkippingStatsColumns", "Part")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.reorderColumns(null, handle, List.of("Part", "Key")));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.setTableProperties(null, handle,
+                Map.of(DeltaLakeDdl.CLUSTERING_COLUMNS, "Part")));
+        Assertions.assertEquals(0, latest().getVersion());
+        ddl.setTableProperties(null, handle, Map.of(limit, "2"));
+        ddl.reorderColumns(null, handle, List.of("Part", "Key"));
+        Assertions.assertEquals(2, latest().getVersion());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void publishesDefaultsWithTheSchemaAndPreservesHistoricalNulls(String mode) throws Exception {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("id"), new ConnectorColumn("value", INT, "old", true, "23")))
+                .properties(Map.of(MODE, mode)).build());
+        ConnectorTableHandle handle = ddl.getTableHandle(null, "db", "table").orElseThrow();
+        Snapshot created = latest();
+        Assertions.assertEquals(0, created.getVersion());
+        Assertions.assertEquals(7, created.getProtocol().getMinWriterVersion());
+        Assertions.assertTrue(created.getProtocol().getWriterFeatures().contains("allowColumnDefaults"));
+        Assertions.assertFalse(created.getTableProperties().containsKey("delta.feature.allowColumnDefaults"));
+        Assertions.assertEquals("23", created.getSchema().get("value").getMetadata().getString("CURRENT_DEFAULT"));
+        appendPhysicalRow(created, 1, 13);
+        ddl.addColumn(null, handle, column("n"), null);
+        ddl.modifyColumn(null, handle, new ConnectorColumn("n", INT, "", true, "42"), null);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("n"), "comment");
+        Snapshot after = latest();
+        Assertions.assertEquals("42", DeltaLakeSchemaBuilder.writeColumns(after).get(2).getDefaultValueSql());
+        Assertions.assertEquals("23", DeltaLakeSchemaBuilder.writeColumns(after).get(1).getDefaultValueSql());
+        assertSingleDataRow(after, 1, 13, null);
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.addColumn(null, handle,
+                new ConnectorColumn("bad", INT, "", true, "2"), null));
+        Assertions.assertEquals(4, latest().getVersion());
+        ddl.modifyColumn(null, handle, column("n").withDefaultValueSql("NULL"), null);
+        Assertions.assertFalse(latest().getSchema().get("n").getMetadata().contains("CURRENT_DEFAULT"));
+        Assertions.assertTrue(latest().getProtocol().getWriterFeatures().contains("allowColumnDefaults"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name"})
+    void firstDefaultUpgradesTheExistingTableInOneCommit(String mode) {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode), false);
+        Snapshot original = latest();
+        ddl.modifyColumn(null, handle, new ConnectorColumn("Key", INT, "", true, "7"), null);
+        Snapshot updated = latest();
+        Assertions.assertEquals(1, updated.getVersion());
+        Assertions.assertTrue(original.getProtocol().canUpgradeTo(updated.getProtocol()));
+        Assertions.assertEquals("7", updated.getSchema().get("Key").getMetadata().getString("CURRENT_DEFAULT"));
+        Assertions.assertEquals(original.getSchema().get("Key").getMetadata().getLong(ID),
+                updated.getSchema().get("Key").getMetadata().getLong(ID));
+    }
+
+    @Test
+    void generatedColumnsAndPhysicalIdsArePublishedTogether() {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("id"), column("derived"))).properties(Map.of(MODE, "name"))
+                .generatedColumns(Map.of("derived", "id + 1")).build());
+        Snapshot snapshot = latest();
+        Assertions.assertEquals(0, snapshot.getVersion());
+        StructField field = snapshot.getSchema().get("derived");
+        Assertions.assertTrue(field.getMetadata().getLong(ID) > 0);
+        Assertions.assertEquals("id + 1", field.getMetadata().getString("delta.generationExpression"));
+        Assertions.assertTrue(snapshot.getProtocol().getMinWriterVersion() >= 4);
+        Assertions.assertTrue(DeltaLakeWriteRules.required(snapshot));
+    }
+
+    private ConnectorTableHandle generatedTable(String mode) {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("id"), column("derived"), column("spare")))
+                .properties(Map.of(MODE, mode)).generatedColumns(Map.of("derived", "ID + 1")).build());
+        return ddl.getTableHandle(null, "db", "table").orElseThrow();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void generatedTablesKeepExpressionsAcrossIndependentChanges(String mode) {
+        var handle = generatedTable(mode);
+        var initial = latest();
+        String key = DeltaLakeWriteRules.GENERATION;
+        var derived = initial.getSchema().get("derived");
+        ddl.addColumn(null, handle, column("n"), null);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("id"), "input");
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("derived"), "output");
+        ddl.reorderColumns(null, handle, List.of("n", "spare", "derived", "id"));
+        ddl.modifyColumn(null, handle, new ConnectorColumn("n", INT, "", true, "42"), null);
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        if (!"none".equals(mode)) {
+            ddl.renameColumn(null, handle, "spare", "renamed");
+            ddl.dropColumn(null, handle, "renamed");
+            for (String name : List.of("id", "derived")) {
+                Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, name));
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> ddl.renameColumn(null, handle, name, "newName"));
+            }
+        }
+        for (String name : List.of("id", "derived")) {
+            var wide = new ConnectorColumn(name, ConnectorType.of("BIGINT"), "", true, null);
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle, wide, null));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle,
+                new ConnectorColumn("derived", INT, "", true, "7"), null));
+        Snapshot after = latest();
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.modifyColumn(null, handle, column("derived").withDefaultValueSql("NULL"), null));
+        Assertions.assertEquals("none".equals(mode) ? 6 : 8, latest().getVersion());
+        Assertions.assertEquals("42", after.getSchema().get("n").getMetadata().getString("CURRENT_DEFAULT"));
+        var metadata = after.getSchema().get("derived").getMetadata();
+        Assertions.assertEquals(derived.getMetadata().getLong(ID), metadata.getLong(ID));
+        Assertions.assertEquals(derived.getMetadata().getString(key), metadata.getString(key));
+        Assertions.assertEquals("output", metadata.getString("comment"));
+        Assertions.assertTrue(initial.getProtocol().canUpgradeTo(after.getProtocol()));
+        Assertions.assertTrue(after.getProtocol().getWriterFeatures().contains("generatedColumns"));
+    }
+
+    @Test
+    void generatedPropertiesUseKernelMappingAndProtocolAndRollbackInvalidChanges() {
+        var handle = generatedTable("none");
+        Snapshot before = latest();
+        ddl.setTableProperties(null, handle, Map.of(MODE, "name"));
+        var mapped = latest();
+        for (StructField field : mapped.getSchema().fields()) {
+            Assertions.assertTrue(field.getMetadata().getLong(ID) > 0);
+            Assertions.assertEquals(field.getName(), field.getMetadata().getString(PHYSICAL));
+        }
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        var upgraded = latest();
+        Assertions.assertEquals(2, upgraded.getVersion());
+        Assertions.assertTrue(before.getProtocol().canUpgradeTo(upgraded.getProtocol()));
+        Assertions.assertTrue(upgraded.getProtocol().getWriterFeatures().contains("generatedColumns"));
+        Assertions.assertTrue(upgraded.getProtocol().getWriterFeatures().contains("typeWidening"));
+        Assertions.assertEquals(mapped.getSchema(), upgraded.getSchema());
+        Assertions.assertEquals("ID + 1", upgraded.getSchema().get("derived").getMetadata()
+                .getString(DeltaLakeWriteRules.GENERATION));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.setTableProperties(null, handle,
+                Map.of("delta.checkpointInterval", "invalid")));
+        Assertions.assertEquals(upgraded.getVersion(), latest().getVersion());
+        Assertions.assertEquals(upgraded.getMetadata().getConfiguration(), latest().getMetadata().getConfiguration());
+    }
+
+    @Test
+    void generatedDependenciesAreCheckedOnEachAttempt() {
+        var handle = generatedTable("name");
+        var target = DeltaKernelCompat.AlterTarget.filesystem(engine, table.toString(),
+                DeltaKernelCompat.tableId(latest()));
+        AtomicInteger attempts = new AtomicInteger();
+        DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), ConnectorColumnPath.of("spare"));
+            if (attempts.incrementAndGet() == 1) {
+                ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "19"));
+            }
+            return new StructType().add(snapshot.getSchema().get("id")).add(snapshot.getSchema().get("derived"));
+        });
+        Assertions.assertEquals(2, attempts.get());
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertEquals("19", latest().getTableProperties().get("delta.checkpointInterval"));
+        Assertions.assertEquals(2, latest().getSchema().length());
+    }
+
+    @Test
+    void rejectsInvalidPathsAndIncompleteReordersWithoutPublishing() {
         ConnectorTableHandle handle = create(Map.of(), false);
         ConnectorColumnPath nested = ConnectorColumnPath.of(List.of("s", "field"));
         for (Executable op : List.<Executable>of(() -> ddl.dropColumn(null, handle, "Key"),
-                () -> ddl.modifyColumn(null, handle, column("key"), null),
-                () -> ddl.reorderColumns(null, handle, List.of("Part", "Key")),
+                () -> ddl.modifyColumn(null, handle, column("unknown"), null),
+                () -> ddl.modifyColumn(null, handle, column("key"), ConnectorColumnPosition.after("KEY")),
+                () -> ddl.reorderColumns(null, handle, List.of("Part")),
+                () -> ddl.reorderColumns(null, handle, List.of("Part", "part")),
+                () -> ddl.reorderColumns(null, handle, List.of("Part", "Key", "missing")),
                 () -> ddl.modifyColumnComment(null, handle, nested, "comment"),
                 () -> ddl.addNestedColumn(null, handle, nested, column("field"), null),
                 () -> ddl.dropNestedColumn(null, handle, nested),
                 () -> ddl.renameNestedColumn(null, handle, nested, "other"),
-                () -> ddl.modifyNestedColumn(null, handle, nested, column("field"), null),
-                () -> ddl.renameTable(null, handle, "other"), () -> ddl.truncateTable(null, handle, List.of()))) {
+                () -> ddl.modifyNestedColumn(null, handle, nested, column("field"), null))) {
+            Assertions.assertThrows(DorisConnectorException.class, op);
+        }
+        for (Executable op : List.<Executable>of(() -> ddl.renameTable(null, handle, "other"),
+                () -> ddl.truncateTable(null, handle, List.of()))) {
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, op);
             Assertions.assertTrue(error.getMessage().contains("is not supported for Delta Lake yet"),
                     error.getMessage());

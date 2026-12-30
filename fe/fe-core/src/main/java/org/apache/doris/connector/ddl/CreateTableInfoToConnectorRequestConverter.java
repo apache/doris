@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ddl.ConnectorSortField;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.rules.analysis.ConnectorWriteRuleBinder;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -41,7 +42,9 @@ import org.apache.doris.nereids.types.DataType;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Converts a nereids {@link CreateTableInfo} into a connector-SPI
@@ -70,6 +73,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
                 .dbName(dbName)
                 .tableName(info.getTableName())
                 .columns(convertColumns(info.getColumnDefinitions()))
+                .generatedColumns(generatedColumns(info.getColumnDefinitions()))
                 .partitionSpec(convertPartition(info.getPartitionTableInfo()))
                 .bucketSpec(convertBucket(info.getDistribution()))
                 .sortOrder(convertSortOrder(info.getSortOrderFields()))
@@ -80,6 +84,18 @@ public final class CreateTableInfoToConnectorRequestConverter {
     }
 
     // -------- columns --------
+
+    private static Map<String, String> generatedColumns(List<ColumnDefinition> defs) {
+        if (defs == null) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> generated = new LinkedHashMap<>();
+        for (ColumnDefinition def : defs) {
+            def.getGeneratedColumnDesc().ifPresent(desc -> generated.put(def.getName(),
+                    ConnectorWriteRuleBinder.generationSql(desc.getOriginalSql(), desc.getExpression())));
+        }
+        return generated;
+    }
 
     private static List<ConnectorColumn> convertColumns(
             List<ColumnDefinition> defs) {

@@ -34,6 +34,7 @@ import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePartitionField;
 import org.apache.doris.connector.spi.write.ConnectorWritePartitionSpec;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
@@ -226,10 +227,22 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
         if (scan != null && scan.operation() == WriteOperation.MERGE && scan.owns(session, table)) {
             return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot).stream()
-                    .map(column -> column.isNullable() ? column.withDefaultValueSql("NULL") : column)
+                    .map(column -> column.isNullable() && column.getDefaultValueSql() == null
+                            ? column.withDefaultValueSql("NULL") : column)
                     .toList());
         }
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
+    }
+
+    @Override
+    public Optional<ConnectorWriteRules> getWriteRules(ConnectorSession session, ConnectorTableHandle handle,
+            Optional<String> branchName) {
+        rejectBranch(branchName);
+        var table = (DeltaLakeTableHandle) handle;
+        // getWriteColumns has already checked the registration. Only read the pinned metadata here.
+        Snapshot snapshot = DeltaLakeStatementScope.pinnedDataSnapshot(session, table)
+                .orElseGet(() -> pinnedSnapshot(session, table, runtime, cache));
+        return DeltaLakeWriteRules.resolve(session, table, snapshot);
     }
 
     @Override
@@ -312,6 +325,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot base = pinnedSnapshot(session, table, runtime, cache);
         DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
+        DeltaLakeWriteRules.requireBound(session, table, base);
         boolean overwrite = isOverwrite(handle);
         if (overwrite) {
             DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
@@ -433,6 +447,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaKernelCompat.validateRowChange(base, runtime.properties.getCatalogType(), operation);
         verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
+        if (operation != WriteOperation.DELETE && handle.isWritesDataFiles()) {
+            DeltaLakeWriteRules.requireBound(session, table, base);
+        }
         var targets = scan.candidates(handle.isWritesDataFiles());
         boolean vectors = DeltaKernelCompat.writesDeletionVectors(base);
         boolean images = operation != WriteOperation.DELETE;

@@ -18,6 +18,9 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
+import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
@@ -32,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.types.VarBinaryType;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
@@ -40,6 +44,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -216,6 +222,85 @@ public class CreateTableInfoEngineCatalogTest {
             Assertions.assertTrue(ex.getMessage().contains("no longer supported"),
                     "a retired internal engine must keep its own message, got: " + ex.getMessage());
         }
+    }
+
+    private CreateTableInfo validateExternalCreate(String columns) {
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setEnableSqlCache(false);
+        ctx.setStatementContext(new StatementContext(ctx, null));
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(Env.getCurrentEnv().getAccessManager()).thenReturn(access);
+        Mockito.when(access.checkTblPriv(Mockito.same(ctx), Mockito.anyString(), Mockito.anyString(),
+                Mockito.anyString(), Mockito.eq(PrivPredicate.CREATE))).thenReturn(true);
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(ctx)) {
+            scope.call();
+            CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
+                    "CREATE TABLE lake.db.t (" + columns + ")");
+            CreateTableInfo info = create.getCreateTableInfo();
+            info.validate(ctx);
+            return info;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void columnDefaultDdlIsIndependentOfWriteOnlyDefaults(boolean optedIn) {
+        var catalog = registerExternalCatalog("lake", "test");
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS)).thenReturn(true);
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_COLUMN_DEFAULT_DDL))
+                .thenReturn(optedIn);
+        var info = validateExternalCreate("s STRING DEFAULT 'O''Brien', n INT DEFAULT NULL, b STRING DEFAULT 'a\\nb'");
+        var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+        Assertions.assertEquals(optedIn ? "O'Brien" : "O''Brien", request.getColumns().get(0).getDefaultValue());
+        Assertions.assertEquals("NULL", request.getColumns().get(1).getDefaultValueSql());
+        Assertions.assertEquals(optedIn ? "a\nb" : "a\\nb", request.getColumns().get(2).getDefaultValue());
+        Assertions.assertEquals(request.getColumns().get(0).getDefaultValue(),
+                info.getColumnDefinitions().get(0).translateToCatalogStyleForSchemaChange().getDefaultValue());
+        String clock = "ts DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)";
+        if (optedIn) {
+            var error = Assertions.assertThrows(AnalysisException.class, () -> validateExternalCreate(clock));
+            Assertions.assertTrue(error.getMessage().contains("ON UPDATE"), error.getMessage());
+        } else {
+            Assertions.assertDoesNotThrow(() -> validateExternalCreate(clock));
+        }
+        var unsupported = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternalCreate("id INT, g INT GENERATED ALWAYS AS (id + 1)"));
+        Assertions.assertTrue(unsupported.getMessage().contains("catalog supports generated columns"));
+    }
+
+    @Test
+    void connectorGenerationBindsBuiltinsWithoutLookingUpSessionFunctions() {
+        var catalog = registerExternalCatalog("lake", "test");
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)).thenReturn(true);
+        FunctionRegistry registry = Mockito.spy(new FunctionRegistry());
+        Mockito.when(Env.getCurrentEnv().getFunctionRegistry()).thenReturn(registry);
+        validateExternalCreate("d DATE, y INT GENERATED ALWAYS AS (YEAR(d)), "
+                + "m INT GENERATED ALWAYS AS (month(d)), n INT GENERATED ALWAYS AS (day(d) + dayofmonth(d))");
+        Mockito.verify(registry).tryGetBuiltinBuilders("year");
+        Mockito.verify(registry, Mockito.never()).findUdfBuilder(Mockito.any(), Mockito.anyString());
+    }
+
+    @Test
+    void connectorGenerationResolvesOnlyOrdinaryColumnsAtCreate() {
+        var catalog = registerExternalCatalog("lake", "test");
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)).thenReturn(true);
+        String columns = "`X.y` INT, g BIGINT GENERATED ALWAYS AS (`x.Y`)";
+        var info = validateExternalCreate(columns);
+        var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+        Assertions.assertEquals("`x.Y`", request.getGeneratedColumns().get("g"));
+        var error = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternalCreate(columns + ", h BIGINT GENERATED ALWAYS AS (G)"));
+        Assertions.assertTrue(error.getMessage().contains("Unknown or generated column"), error.getMessage());
+    }
+
+    @Test
+    void ordinaryDefaultsDoNotInitializeTheConnectorDuringAnalysis() {
+        var catalog = registerExternalCatalog("lake", "test");
+        validateExternalCreate("n INT DEFAULT 7, s STRING DEFAULT 'plain', t INT DEFAULT NULL");
+        var error = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternalCreate("n INT NOT NULL DEFAULT NULL"));
+        Assertions.assertTrue(error.getMessage().contains("non nullable column"), error.getMessage());
+        Mockito.verify(catalog, Mockito.never()).hasConnectorCapability(Mockito.any());
     }
 
     @Test

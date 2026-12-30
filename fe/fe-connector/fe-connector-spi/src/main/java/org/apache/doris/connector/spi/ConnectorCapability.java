@@ -329,5 +329,14 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
      * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
      */
-    SUPPORTS_WRITE_ONLY_DEFAULTS
+    SUPPORTS_WRITE_ONLY_DEFAULTS,
+
+    /**
+     * Accept SQL literal values for CREATE and top-level MODIFY COLUMN defaults, including DEFAULT NULL.
+     * ON UPDATE is not an insert default. Opt in at catalog level for CREATE and at table or catalog level
+     * for ALTER. Reading write defaults alone does not imply DDL support.
+     */
+    SUPPORTS_COLUMN_DEFAULT_DDL,
+    /** Catalog-wide opt-in to creating stored generated columns and enforcing them in the writer. */
+    SUPPORTS_GENERATED_COLUMNS
 }

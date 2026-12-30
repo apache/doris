@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
@@ -35,6 +36,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Default;
+import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -58,7 +60,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Test for InsertUtils.getFinalErrorMsg()
@@ -67,6 +71,20 @@ public class InsertUtilsTest {
 
     private static final int MAX_TOTAL_BYTES = 512;
     private static final NereidsParser PARSER = new NereidsParser();
+
+    @Test
+    void preservesGeneratedDefaultsAcrossValuesNormalization() {
+        StatementContext statement = new StatementContext(0);
+        statement.setConnectorWriteRules(1L, new ConnectorWriteRules(Map.of(), Map.of("id", "x * 2"), List.of()));
+        List<NamedExpression> omitted = List.of(new DefaultValueSlot());
+        List<NamedExpression> explicit = List.of(new UnboundAlias(new NullLiteral()));
+        InsertUtils.recordGeneratedDefaults(statement, 1L, List.of("ID"), List.of(), List.of(omitted));
+        Assertions.assertEquals(Set.of("ID"), statement.getConnectorGeneratedDefaults(1L));
+        InsertUtils.recordGeneratedDefaults(statement, 1L, List.of("id"), List.of(), List.of(explicit));
+        Assertions.assertTrue(statement.getConnectorGeneratedDefaults(1L).isEmpty());
+        Assertions.assertThrows(AnalysisException.class, () -> InsertUtils.recordGeneratedDefaults(statement,
+                1L, List.of("id"), List.of(), List.of(omitted, explicit)));
+    }
 
     @Test
     void expectedCreationIdentityRequiresAnExactBindingAndSurvivesScopeReset() {
@@ -398,6 +416,36 @@ public class InsertUtilsTest {
         // Any other insert normalizes its own plan against its own pin.
         Assertions.assertDoesNotThrow(() -> InsertUtils.checkNormalizedWriteGeneration(
                 statementContext, table, Optional.of(new PluginDrivenInsertCommandContext())));
+    }
+
+    @Test
+    void restoresDefaultMarkersOnlyAfterTheOverwriteGenerationMatches() {
+        var table = overwriteTarget();
+        var statement = new StatementContext(0);
+        var context = new PluginDrivenInsertCommandContext();
+        var schema = List.of(writeColumn("derived", 9, "NULL"));
+        statement.setConnectorWriteSchema(table.getId(), schema);
+        statement.setConnectorWriteMetadataIdentity(table.getId(), "v1");
+        statement.setConnectorGeneratedDefaults(table.getId(), Set.of("derived"));
+        InsertUtils.recordNormalizedWriteGeneration(statement, table, context);
+        for (String version : List.of("v2", "v1", "v1")) {
+            statement.resetConnectorStatementScope();
+            statement.setConnectorWriteSchema(table.getId(), schema);
+            statement.setConnectorWriteMetadataIdentity(table.getId(), version);
+            Assertions.assertTrue(statement.getConnectorGeneratedDefaults(table.getId()).isEmpty());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> InsertUtils.checkNormalizedWriteGeneration(statement, table, Optional.of(context)));
+            statement.setConnectorWriteRules(table.getId(),
+                    new ConnectorWriteRules(Map.of(), Map.of("derived", "x + 1"), List.of()));
+            if ("v2".equals(version)) {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> InsertUtils.checkNormalizedWriteGeneration(statement, table, Optional.of(context)));
+                Assertions.assertTrue(statement.getConnectorGeneratedDefaults(table.getId()).isEmpty());
+            } else {
+                InsertUtils.checkNormalizedWriteGeneration(statement, table, Optional.of(context));
+                Assertions.assertEquals(Set.of("derived"), statement.getConnectorGeneratedDefaults(table.getId()));
+            }
+        }
     }
 
     private static PluginDrivenInsertCommandContext normalizeThenRepin(StatementContext statementContext,
