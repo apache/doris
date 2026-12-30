@@ -65,7 +65,9 @@
 #include "exec/common/sip_hash.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/datetime_ut_util.h"
 #include "testutil/test_config.h"
@@ -799,6 +801,55 @@ void serialize_and_deserialize_test_array() {
         std::string s2 = pblock2.DebugString();
         EXPECT_EQ(s1, s2);
         EXPECT_GT(block.dump_data_json().size(), 1);
+    }
+}
+
+TEST(BlockTest, SnappyUsesMemoryReleasedByBitmap) {
+    for (bool already_optimized : {false, true}) {
+        SCOPED_TRACE(already_optimized);
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "snappy");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        {
+            auto bitmaps = ColumnBitmap::create();
+            BitmapValue bitmap;
+            for (uint64_t id = 0; id < 8192; ++id) {
+                bitmap.add(id);
+            }
+            if (already_optimized) {
+                bitmap.getSizeInBytes();
+            }
+            bitmaps->insert_value(std::move(bitmap));
+            auto strings = ColumnString::create();
+            // Keep the string below the column compression threshold, but make
+            // Snappy's output buffer larger than the initial headroom.
+            const std::string payload(240, 'x');
+            strings->insert_data(payload.data(), payload.size());
+            Block block;
+            block.insert({std::move(bitmaps), std::make_shared<DataTypeBitMap>(), "b"});
+            block.insert({std::move(strings), std::make_shared<DataTypeString>(), "s"});
+
+            memory.flush_untracked_mem();
+            const auto before = tracker->consumption();
+            tracker->set_limit(before + 256);
+            tracker->set_enable_check_limit(true);
+            PBlock output;
+            size_t uncompressed = 0;
+            size_t compressed = 0;
+            int64_t elapsed = 0;
+            auto status = block.serialize(BeExecVersionManager::get_newest_version(), &output,
+                                          &uncompressed, &compressed, &elapsed, segment_v2::SNAPPY);
+            memory.flush_untracked_mem();
+            if (already_optimized) {
+                EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+            } else {
+                EXPECT_LT(tracker->consumption() + 4096, before);
+                EXPECT_TRUE(status.ok()) << status;
+                EXPECT_TRUE(output.compressed());
+            }
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
     }
 }
 

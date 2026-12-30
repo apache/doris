@@ -1239,7 +1239,14 @@ private:
                 uint32_t card = 0;
                 memcpy(&card, buf + 1, sizeof(uint32_t));
                 *bytes_read = 1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t);
-                return roaring::Roaring::read(buf, false);
+                auto inner = roaring::Roaring::read(buf, false);
+                // Native flat input grows the directory incrementally. Moving it
+                // into the map would retain spare slots until the next resize.
+                auto& directory = inner.roaring.high_low_container;
+                if (directory.allocation_size > directory.size) {
+                    roaring::internal::ra_shrink_to_fit(&directory);
+                }
+                return inner;
             }
             if (tag != 2) [[unlikely]] {
                 throw std::runtime_error("invalid native roaring serialization tag");

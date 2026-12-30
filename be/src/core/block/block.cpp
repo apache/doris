@@ -1042,10 +1042,12 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
 
     // calc uncompressed size for allocation
     size_t content_uncompressed_size = 0;
+    bool has_bitmap = false;
     RETURN_IF_CATCH_EXCEPTION({
         for (const auto& c : *this) {
             PColumnMeta* pcm = pblock->add_column_metas();
             c.to_pb_column_meta(pcm);
+            has_bitmap |= pcm->type() == PGenericType::BITMAP;
             DCHECK(pcm->type() != PGenericType::UNKNOWN) << " forget to set pb type";
             // get serialized size
             content_uncompressed_size += c.type->get_uncompressed_serialized_bytes(
@@ -1086,6 +1088,11 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
         BlockCompressionCodec* codec;
         RETURN_IF_ERROR(get_block_compression_codec(compression_type, &codec));
 
+        // Bitmap sizing can release a bitset when converting it to a run.
+        // The codec buffer checks only the published query balance.
+        if (has_bitmap) {
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        }
         faststring buf_compressed;
         RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
                 codec->compress(Slice(column_values.data(), serialize_bytes), &buf_compressed));

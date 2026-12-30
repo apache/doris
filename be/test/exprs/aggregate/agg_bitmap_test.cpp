@@ -378,7 +378,9 @@ static void check_bitmap_union_buffer(AggregateFunctionSimpleFactory& factory, b
         auto& memory = *thread_context()->thread_mem_tracker_mgr;
         tracker->set_enable_check_limit(false);
         tracker->set_limit(4096);
-        ASSERT_TRUE(memory.try_reserve(tracker->limit()).ok());
+        ASSERT_TRUE(memory.try_reserve(tracker->limit(),
+                                       ThreadMemTrackerMgr::TryReserveChecker::CHECK_TASK)
+                            .ok());
         tracker->set_enable_check_limit(true);
         ++enable_thread_catch_bad_alloc;
         Defer restore([&] { --enable_thread_catch_bad_alloc; });

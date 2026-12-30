@@ -427,6 +427,45 @@ TEST(BitmapMemoryTest, FastUnionPeakBeforeMapNode) {
     });
 }
 
+TEST(BitmapMemoryTest, FlatDecodeRetainsCompactDirectory) {
+    detail::Roaring64Map source;
+    // One value per container selects the native flat encoding. The final
+    // insertion grows the directory from 1022 to 2046 slots.
+    for (uint32_t i = 0; i < 1023; ++i) {
+        source.add(i << 16);
+    }
+    std::string bytes(source.getSizeInBytes(2), '\0');
+    ASSERT_EQ(source.write(bytes.data(), 2), bytes.size());
+    ASSERT_EQ(bytes[1], 1);
+    auto decoded = detail::Roaring64Map::read(bytes.data());
+    EXPECT_EQ(decoded.cardinality(), 1023);
+    ASSERT_EQ(decoded.roarings.size(), 1);
+    const auto& directory = decoded.roarings.begin()->second.roaring.high_low_container;
+    EXPECT_EQ(directory.size, 1023);
+    EXPECT_EQ(directory.allocation_size, directory.size);
+}
+
+TEST(BitmapMemoryTest, RunOptimizeReleasesLiveStorage) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-run");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    {
+        detail::Roaring64Map map;
+        for (uint32_t i = 0; i < 8192; ++i) {
+            map.add(i);
+        }
+        memory.flush_untracked_mem();
+        const auto before = tracker->consumption();
+        EXPECT_TRUE(map.runOptimize());
+        memory.flush_untracked_mem();
+        EXPECT_GT(tracker->consumption(), 0);
+        EXPECT_LT(tracker->consumption(), before);
+        EXPECT_EQ(map.cardinality(), 8192);
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST(BitmapMemoryTest, DecodePeakBeforeMapNode) {
     detail::Roaring64Map source;
     source.add(uint32_t {1});
@@ -470,7 +509,8 @@ TEST(BitmapMemoryTest, HardLimitWithOutstandingReservation) {
         auto& memory = *thread_context()->thread_mem_tracker_mgr;
         tracker->set_enable_check_limit(false);
         tracker->set_limit(reserved + headroom);
-        ASSERT_TRUE(memory.try_reserve(reserved).ok());
+        ASSERT_TRUE(memory.try_reserve(reserved, ThreadMemTrackerMgr::TryReserveChecker::CHECK_TASK)
+                            .ok());
         tracker->set_enable_check_limit(true);
         ++enable_thread_catch_bad_alloc;
         Defer restore([&] { --enable_thread_catch_bad_alloc; });
@@ -664,7 +704,8 @@ TEST(BitmapMemoryTest, ConsumesAndReturnsReservation) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
     auto& memory = *thread_context()->thread_mem_tracker_mgr;
     constexpr int64_t budget = 256 * 1024;
-    ASSERT_TRUE(memory.try_reserve(budget).ok());
+    ASSERT_TRUE(
+            memory.try_reserve(budget, ThreadMemTrackerMgr::TryReserveChecker::CHECK_TASK).ok());
     Defer release([&] { memory.shrink_reserved(); });
     BitmapValue value;
     for (uint64_t i = 0; i < 512; ++i) {
