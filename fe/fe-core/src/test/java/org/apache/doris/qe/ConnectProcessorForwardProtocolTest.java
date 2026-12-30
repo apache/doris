@@ -22,6 +22,7 @@ import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
+import org.apache.doris.mysql.protocol.MysqlResponsePackets;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -53,7 +54,7 @@ public class ConnectProcessorForwardProtocolTest {
         state.setOk(7, 3, "label=load_1,txnId=123,status=VISIBLE");
         state.serverStatus = 2;
         MysqlSerializer serializer = MysqlSerializer.newInstance();
-        state.toResponsePacket().writeTo(serializer);
+        MysqlResponsePackets.of(state).writeTo(serializer);
         ByteBuffer packet = serializer.toByteBuffer();
         Mockito.when(executor.getOutputPacket()).thenReturn(packet);
 

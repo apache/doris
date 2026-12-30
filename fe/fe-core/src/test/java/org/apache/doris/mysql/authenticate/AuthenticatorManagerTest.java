@@ -668,7 +668,6 @@ class AuthenticatorManagerTest {
 
         QueryState state = Mockito.mock(QueryState.class);
         Mockito.when(state.getStateType()).thenReturn(QueryState.MysqlStateType.ERR);
-        Mockito.when(state.toResponsePacket()).thenReturn(Mockito.mock(org.apache.doris.mysql.MysqlPacket.class));
         ConnectContext context = mockContext(state);
 
         boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),

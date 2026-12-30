@@ -25,6 +25,7 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.protocol.MysqlResponsePackets;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.QueryState;
@@ -82,7 +83,7 @@ public class MysqlProto {
     public static void sendResponsePacket(ConnectContext context) throws IOException {
         MysqlChannel channel = context.getMysqlChannel();
         MysqlSerializer serializer = channel.getSerializer();
-        MysqlPacket packet = context.getState().toResponsePacket();
+        MysqlPacket packet = MysqlResponsePackets.of(context.getState());
 
         // send response packet to client
         serializer.reset();

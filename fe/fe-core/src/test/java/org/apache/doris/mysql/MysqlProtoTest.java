@@ -43,6 +43,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
@@ -360,7 +361,13 @@ public class MysqlProtoTest {
         Assertions.assertFalse(MysqlProto.negotiate(context));
         Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, context.getState().getErrorCode());
 
-        Mockito.verify(channel, Mockito.times(2)).sendAndFlush(Mockito.any(ByteBuffer.class));
+        // The handshake, then the error: header, code, SQL state, message.
+        ArgumentCaptor<ByteBuffer> sent = ArgumentCaptor.forClass(ByteBuffer.class);
+        Mockito.verify(channel, Mockito.times(2)).sendAndFlush(sent.capture());
+        ByteBuffer error = sent.getValue();
+        Assertions.assertEquals(0xFF, MysqlProto.readInt1(error));
+        Assertions.assertEquals(1045, MysqlProto.readInt2(error));
+        Assertions.assertEquals("#28000Authentication failed.", new String(MysqlProto.readEofString(error)));
     }
 
     @Test

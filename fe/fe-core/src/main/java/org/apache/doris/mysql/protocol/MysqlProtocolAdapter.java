@@ -335,7 +335,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
             }
             packet = new MysqlResultSetEndPacket(ctx.getState());
         } else {
-            packet = ctx.getState().toResponsePacket();
+            packet = MysqlResponsePackets.of(ctx.getState());
         }
         if (packet == null) {
             // possible two cases:

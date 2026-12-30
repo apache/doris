@@ -103,10 +103,6 @@ qe/FEOpExecutor.java org.apache.doris.mysql.MysqlProto
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlResultSetEndPacket
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlSerializer
 qe/FEOpExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/QueryState.java org.apache.doris.mysql.MysqlEofPacket
-qe/QueryState.java org.apache.doris.mysql.MysqlErrPacket
-qe/QueryState.java org.apache.doris.mysql.MysqlOkPacket
-qe/QueryState.java org.apache.doris.mysql.MysqlPacket
 qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 '
