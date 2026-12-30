@@ -23,9 +23,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <tuple>
 #include <vector>
 
+#include "format_v2/lance/lance_reader_helper.h"
 #include "runtime/blob_reader.h"
 
 struct LanceDataset;
@@ -52,18 +52,6 @@ public:
 private:
     using OutputRowsByBlobRowId = std::map<uint64_t, std::vector<size_t>>;
 
-    struct DatasetKey {
-        std::string uri;
-        int64_t version;
-        std::map<std::string, std::string> storage_options;
-
-        bool operator<(const DatasetKey& other_dataset_key) const {
-            return std::tie(uri, version, storage_options) <
-                   std::tie(other_dataset_key.uri, other_dataset_key.version,
-                            other_dataset_key.storage_options);
-        }
-    };
-
     Status _get_or_open_dataset(RuntimeState* runtime_state,
                                 const TLanceBlobResource& lance_resource,
                                 std::shared_ptr<LanceDataset>* dataset_handle);
@@ -73,7 +61,7 @@ private:
                                ColumnVarbinary* payload_column);
     std::mutex _dataset_cache_mutex;
     // URI, pinned version and access options define dataset identity, independently of the column.
-    std::map<DatasetKey, std::shared_ptr<LanceDataset>> _datasets_by_open_spec;
+    std::map<LanceDatasetKey, std::shared_ptr<LanceDataset>> _datasets_by_open_spec;
 };
 
 } // namespace doris::format::lance

@@ -272,6 +272,23 @@ TEST(LanceRuntimeFilterHelperTest, SkipsPhysicalNumericTypesUnsupportedByPinnedP
     EXPECT_EQ((std::vector<int> {25, 26, 27, 28}), result->skipped_filter_ids);
 }
 
+TEST(LanceRuntimeFilterHelperTest, PushesOnlyValuesInPhysicalUInt32Range) {
+    // Doris exposes a Lance UInt32 as BIGINT, so a join can also supply negative or larger values.
+    constexpr int64_t max_uint32 = std::numeric_limits<uint32_t>::max();
+    const VExprContextSPtrs conjuncts {
+            int64_runtime_in("id", {-1}, 1),
+            int64_runtime_in("id", {0}, 2),
+            int64_runtime_in("id", {max_uint32}, 3),
+            int64_runtime_in("id", {max_uint32 + 1}, 4),
+    };
+    const auto schema = arrow::schema({arrow::field("id", arrow::uint32())});
+    const auto result = get_or_create_lance_runtime_filter_sql(conjuncts, *schema, nullptr);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ("(`id` IN (0)) AND (`id` IN (4294967295))", result->expression);
+    EXPECT_EQ((std::vector<int> {2, 3}), result->pushable_filter_ids);
+    EXPECT_EQ((std::vector<int> {1, 4}), result->skipped_filter_ids);
+}
+
 TEST(LanceRuntimeFilterHelperTest, KeepsInt64MinFiltersResidualOnly) {
     constexpr int64_t min_value = std::numeric_limits<int64_t>::min();
     const auto decimal_type = std::make_shared<DataTypeDecimal128>(38, 0);

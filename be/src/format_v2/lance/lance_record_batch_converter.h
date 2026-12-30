@@ -20,8 +20,10 @@
 #include <cctz/time_zone.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,10 +31,10 @@
 #include "common/status.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "format_v2/column_data.h"
-#include "format_v2/lance/lance_reader_helper.h"
+#include "format_v2/lance/lance_arrow_array_normalizer.h"
+#include "format_v2/lance/lance_scan_types.h"
 
 namespace arrow {
-class Array;
 class MemoryPool;
 class RecordBatch;
 class Schema;
@@ -40,59 +42,71 @@ class Schema;
 
 namespace doris {
 class RuntimeState;
-}
+class TFileScanRangeParams;
+} // namespace doris
 
 namespace doris::format::lance {
 
-enum class SearchKind { NORMAL, VECTOR, FULL_TEXT };
-
-// Bridges one Lance Arrow record-batch stream into an existing Doris Block. It owns the stable
-// output-column metadata and lazily binds an incoming Arrow schema once, so ordinary batches only
-// perform positional conversion. Each Arrow stream has an independent schema binding.
+// The Doris projection stays fixed for the reader. When Lance returns a different Arrow
+// schema, only the mapping from Arrow columns to Block columns needs to be rebuilt.
 class LanceRecordBatchConverter {
 public:
     Status init(RuntimeState* runtime_state, const std::vector<ColumnDefinition>& projected_columns,
-                SearchKind search_kind);
+                SearchKind search_kind, const TFileScanRangeParams& scan_params);
 
-    Status convert_record_batch_to_block(
-            const std::shared_ptr<arrow::RecordBatch>& record_batch, Block* block,
-            const std::optional<GlobalRowIdContext>& global_rowid_context, size_t* rows,
-            std::unordered_map<std::string, MutableColumnPtr>* blob_columns = nullptr);
+    Status append_to_block(const arrow::RecordBatch& batch, Block* block,
+                           const std::optional<GlobalRowIdContext>& global_row_id_context,
+                           size_t* rows_appended);
 
-    bool requires_global_rowid() const { return _global_rowid_output_index.has_value(); }
     bool has_blob_columns() const { return _has_blob_columns; }
-    bool is_global_rowid_output(size_t output_index) const {
-        return _global_rowid_output_index.has_value() &&
-               *_global_rowid_output_index == output_index;
+    bool has_global_row_id_column() const { return _has_global_row_id_column; }
+    bool needs_native_row_ids() const { return _has_blob_columns || _has_global_row_id_column; }
+    bool is_global_row_id_column(size_t output_index) const {
+        return _output_columns[output_index].kind == OutputColumnKind::GLOBAL_ROW_ID;
     }
-    void reset_schema();
+    void reset_column_mapping();
 
 private:
+    enum class OutputColumnKind { REGULAR, BLOB, GLOBAL_ROW_ID };
+
     struct OutputColumn {
         std::string name;
+        OutputColumnKind kind;
         DataTypeSerDeSPtr serde;
-        bool is_blob = false;
+        uint32_t blob_source_id = 0;
+    };
+
+    struct ArrowColumnMapping {
+        int arrow_column_index;
+        size_t block_column_index;
+        LanceArrowArrayNormalizer normalizer;
     };
 
     static arrow::MemoryPool* _query_arrow_memory_pool(RuntimeState* runtime_state);
-    Status _bind_schema(const std::shared_ptr<arrow::Schema>& schema);
-    Status _append_global_row_ids(const std::shared_ptr<arrow::Array>& row_ids,
-                                  MutableColumnPtr& output_column,
-                                  const GlobalRowIdContext& context) const;
-    static Status _append_blob_column(
-            const std::string& name, size_t row_count, MutableColumnPtr& output_column,
-            std::unordered_map<std::string, MutableColumnPtr>* blob_columns);
+    Status _add_output_column(const ColumnDefinition& column,
+                              const TFileScanRangeParams& scan_params);
+    Status _add_global_row_id_column(const ColumnDefinition& column);
+    Status _add_blob_column(const std::string& column_name,
+                            const TFileScanRangeParams& scan_params);
+    Status _map_arrow_columns_to_block(const std::shared_ptr<arrow::Schema>& schema);
+    Status _get_native_row_ids(const arrow::RecordBatch& batch,
+                               std::span<const uint64_t>* row_ids) const;
+    Status _append_regular_column(const arrow::RecordBatch& batch,
+                                  const ArrowColumnMapping& mapping, IColumn& block_column) const;
 
+    // Reader projection, in Doris Block order.
     SearchKind _search_kind = SearchKind::NORMAL;
     cctz::time_zone _timezone;
     arrow::MemoryPool* _memory_pool = nullptr;
     std::vector<OutputColumn> _output_columns;
-    std::unordered_map<std::string, size_t> _output_index_by_input_name;
-    std::optional<size_t> _global_rowid_output_index;
+    std::unordered_map<std::string, size_t> _output_index_by_arrow_name;
+    bool _has_global_row_id_column = false;
     bool _has_blob_columns = false;
-    std::shared_ptr<arrow::Schema> _bound_schema;
-    std::vector<size_t> _arrow_column_to_output_index;
-    std::vector<LanceArrowArrayNormalizer> _array_normalizer_for_arrow_column;
+
+    // Only materialized columns need a mapping. FILE may also need a hidden _rowid.
+    std::shared_ptr<arrow::Schema> _mapped_schema;
+    std::vector<ArrowColumnMapping> _column_mappings;
+    int _arrow_row_id_index = -1;
 };
 
 } // namespace doris::format::lance

@@ -22,6 +22,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -816,7 +817,8 @@ Status FileScannerV2::_handle_split_error(const Status& status) {
             return status;
         }
         counter = _not_found_file_counter;
-    } else if (status.is<ErrorCode::END_OF_FILE>() && !_should_stop && !_io_ctx->should_stop) {
+    } else if (status.is<ErrorCode::END_OF_FILE>() && !_should_stop &&
+               !std::atomic_ref(_io_ctx->should_stop).load(std::memory_order_relaxed)) {
         // Readers also return EOF for interrupted IO. Only an uninterrupted EOF indicates
         // an empty split that can be counted and marked complete.
         counter = _empty_file_counter;
@@ -1254,7 +1256,8 @@ void FileScannerV2::try_stop() {
     Scanner::try_stop();
     _split_source->stop();
     if (_io_ctx) {
-        _io_ctx->should_stop = true;
+        // Readers can observe the stop signal between batches on a scanner worker.
+        std::atomic_ref(_io_ctx->should_stop).store(true, std::memory_order_relaxed);
     }
 }
 

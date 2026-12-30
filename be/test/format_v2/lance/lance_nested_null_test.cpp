@@ -31,7 +31,8 @@
 #include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
-#include "format_v2/lance/lance_reader_helper.h"
+#include "format_v2/lance/lance_arrow_array_normalizer.h"
+#include "format_v2/lance/lance_arrow_helper.h"
 #include "testutil/test_config.h"
 
 namespace doris::format::lance {
@@ -63,6 +64,21 @@ protected:
                 *column, normalized.get(), 0, normalized->length(), cctz::time_zone {}));
         *output = std::move(column);
         return Status::OK();
+    }
+
+    void expect_list_of_nulls(const std::shared_ptr<arrow::Array>& source,
+                              const NullMap& expected_null_map,
+                              const ColumnArray::Offsets64& expected_offsets) {
+        const auto type = make_nullable(std::make_shared<DataTypeArray>(null_type()));
+        MutableColumnPtr column;
+        const auto read_status = read(source, type, &column);
+        ASSERT_TRUE(read_status.ok()) << read_status.to_string();
+        ASSERT_NE(nullptr, column.get());
+        const auto& parent = assert_cast<const ColumnNullable&>(*column);
+        EXPECT_EQ(expected_null_map, parent.get_null_map_data());
+        const auto& list = assert_cast<const ColumnArray&>(parent.get_nested_column());
+        EXPECT_EQ(expected_offsets, list.get_offsets());
+        ASSERT_NO_FATAL_FAILURE(expect_nulls(list.get_data(), expected_offsets.back()));
     }
 };
 
@@ -199,8 +215,6 @@ TEST_F(LanceNestedNullTest, ReadsNullStructParents) {
 }
 
 TEST_F(LanceNestedNullTest, ReadsNullListElementsAndPreservesParentShape) {
-    const auto null = null_type();
-    const auto type = make_nullable(std::make_shared<DataTypeArray>(null));
     const auto values = std::make_shared<arrow::NullArray>(5);
     const std::vector<int32_t> offsets {0, 2, 2, 2, 5};
     const std::vector<int64_t> large_offsets {0, 2, 2, 2, 5};
@@ -214,20 +228,11 @@ TEST_F(LanceNestedNullTest, ReadsNullListElementsAndPreservesParentShape) {
                                                     arrow::Buffer::Wrap(validity), 1),
     };
     for (const auto& source : arrays) {
-        for (bool sliced : {false, true}) {
-            MutableColumnPtr column;
-            const auto read_status = read(sliced ? source->Slice(1, 3) : source, type, &column);
-            ASSERT_TRUE(read_status.ok()) << read_status.to_string();
-            ASSERT_NE(nullptr, column.get());
-            const auto& parent = assert_cast<const ColumnNullable&>(*column);
-            EXPECT_EQ((sliced ? NullMap {1, 0, 0} : NullMap {0, 1, 0, 0}),
-                      parent.get_null_map_data());
-            const auto& list = assert_cast<const ColumnArray&>(parent.get_nested_column());
-            EXPECT_EQ((sliced ? ColumnArray::Offsets64 {0, 0, 3}
-                              : ColumnArray::Offsets64 {2, 2, 2, 5}),
-                      list.get_offsets());
-            ASSERT_NO_FATAL_FAILURE(expect_nulls(list.get_data(), sliced ? 3 : 5));
-        }
+        SCOPED_TRACE(source->type()->ToString());
+        ASSERT_NO_FATAL_FAILURE(expect_list_of_nulls(source, NullMap {0, 1, 0, 0},
+                                                     ColumnArray::Offsets64 {2, 2, 2, 5}));
+        ASSERT_NO_FATAL_FAILURE(expect_list_of_nulls(source->Slice(1, 3), NullMap {1, 0, 0},
+                                                     ColumnArray::Offsets64 {0, 0, 3}));
     }
 }
 
@@ -236,16 +241,8 @@ TEST_F(LanceNestedNullTest, ReadsFixedNullLists) {
     const auto source = std::make_shared<arrow::FixedSizeListArray>(
             arrow::fixed_size_list(arrow::null(), 2), 3, std::make_shared<arrow::NullArray>(6),
             arrow::Buffer::Wrap(validity), 1);
-    const auto type = make_nullable(std::make_shared<DataTypeArray>(null_type()));
-    MutableColumnPtr column;
-    const auto read_status = read(source->Slice(1, 2), type, &column);
-    ASSERT_TRUE(read_status.ok()) << read_status.to_string();
-    ASSERT_NE(nullptr, column.get());
-    const auto& parent = assert_cast<const ColumnNullable&>(*column);
-    EXPECT_EQ((NullMap {1, 0}), parent.get_null_map_data());
-    const auto& list = assert_cast<const ColumnArray&>(parent.get_nested_column());
-    EXPECT_EQ((ColumnArray::Offsets64 {2, 4}), list.get_offsets());
-    ASSERT_NO_FATAL_FAILURE(expect_nulls(list.get_data(), 4));
+    ASSERT_NO_FATAL_FAILURE(expect_list_of_nulls(source->Slice(1, 2), NullMap {1, 0},
+                                                 ColumnArray::Offsets64 {2, 4}));
 }
 
 TEST_F(LanceNestedNullTest, ReadsNullStructFieldsInsideLists) {
