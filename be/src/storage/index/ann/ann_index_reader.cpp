@@ -381,6 +381,17 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
     return Status::OK();
 }
 
+std::unique_ptr<AnnRowScorer> AnnIndexReader::try_create_row_scorer(const float* query) const {
+    // has_called() publishes failures too. Only a successful load installs _source.
+    // Do not start or wait for a load just to score the filtered rows.
+    if (_index_type != AnnIndexType::HNSW || !_load_index_once.has_called() || !_source ||
+        _vector_index->get_num_rows_in_index() == 0) {
+        // TODO: On a cache miss, consider reading selected codes without loading the graph.
+        return nullptr;
+    }
+    return static_cast<const FaissVectorIndex&>(*_vector_index).create_hnsw_row_scorer(query);
+}
+
 size_t AnnIndexReader::get_dimension() const {
     return _dim;
 }

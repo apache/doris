@@ -147,6 +147,8 @@ public:
     // both SQL NULL and [] as an empty Float32 column, which cannot be used to search FAISS.
     bool has_missing_query_vector() const { return _query_array->size() == 0; }
 
+    const float* query_data() const { return _query_array->get_data().data(); }
+
     Status validate_query_dimension(size_t index_dimension) const;
 
     /**

@@ -442,6 +442,8 @@ Status OlapScanLocalState::_init_profile() {
             ADD_COUNTER(_segment_profile, "AnnIndexFallbackBruteForceCnt", TUnit::UNIT);
     _ann_topn_fallback_by_small_candidate_cnt =
             ADD_COUNTER(_segment_profile, "AnnIndexTopNFallbackBySmallCandidateCnt", TUnit::UNIT);
+    _ann_loaded_index_scan_rows =
+            ADD_COUNTER(_segment_profile, "AnnLoadedIndexScanRows", TUnit::UNIT);
     _ann_topn_fallback_small_candidate_rows =
             ADD_COUNTER(_segment_profile, "AnnIndexTopNFallbackSmallCandidateRows", TUnit::UNIT);
     _ann_range_fallback_by_small_candidate_cnt =

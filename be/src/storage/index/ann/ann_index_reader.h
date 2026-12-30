@@ -67,6 +67,8 @@ public:
 
     size_t get_dimension() const;
 
+    std::unique_ptr<AnnRowScorer> try_create_row_scorer(const float* query) const;
+
     Int64 get_num_rows_in_index() const;
 
 private:

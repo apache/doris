@@ -1114,13 +1114,6 @@ Status SegmentIterator::_get_row_ranges_by_column_conditions() {
     return Status::OK();
 }
 
-bool SegmentIterator::_column_has_ann_index(int32_t cid) {
-    bool has_ann_index = _index_iterators[cid] != nullptr &&
-                         _index_iterators[cid]->get_reader(AnnIndexReaderType::ANN);
-
-    return has_ann_index;
-}
-
 Status SegmentIterator::_apply_ann_topn_predicate() {
     if (_ann_topn_runtime == nullptr) {
         return Status::OK();
@@ -1144,38 +1137,23 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     IndexIterator* ann_index_iterator = _index_iterators[src_cid].get();
-    bool has_ann_index = _column_has_ann_index(src_cid);
-    if (has_ann_index) {
-        // Validate against index metadata before any scalar fallback. An all-empty
-        // segment has no non-empty data vector from which to infer the dimension.
-        auto reader = ann_index_iterator->get_reader(AnnIndexReaderType::ANN);
-        auto* ann_reader = dynamic_cast<AnnIndexReader*>(reader.get());
-        // A missing or mismatched reader cannot provide the required index dimension.
-        if (ann_reader == nullptr) {
-            return Status::InternalError(
-                    "Expected ANN index reader when validating query dimension, column id={}",
-                    src_cid);
-        }
-        RETURN_IF_ERROR(_ann_topn_runtime->validate_query_dimension(ann_reader->get_dimension()));
-    }
-    bool has_common_expr_push_down = !_common_expr_ctxs_push_down.empty();
-    bool has_predicate_column = std::ranges::any_of(
-            _column_states, [](const auto& state) { return state.has_predicate(); });
-    if (!has_ann_index || has_common_expr_push_down || has_predicate_column) {
-        VLOG_DEBUG << fmt::format(
-                "Ann topn can not be evaluated by ann index, has_ann_index: {}, "
-                "has_common_expr_push_down: {}, has_predicate_column: {}",
-                has_ann_index, has_common_expr_push_down, has_predicate_column);
-        // Disable index-only scan on ann indexed column.
+    auto index_reader =
+            ann_index_iterator ? ann_index_iterator->get_reader(AnnIndexReaderType::ANN) : nullptr;
+    if (!index_reader) {
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
         return Status::OK();
     }
+    // Validate against index metadata before any scalar fallback. An all-empty
+    // segment has no non-empty data vector from which to infer the dimension.
+    auto* ann_index_reader = dynamic_cast<AnnIndexReader*>(index_reader.get());
+    if (ann_index_reader == nullptr) {
+        return Status::InternalError(
+                "Expected ANN index reader when validating query dimension, column id={}", src_cid);
+    }
+    RETURN_IF_ERROR(_ann_topn_runtime->validate_query_dimension(ann_index_reader->get_dimension()));
 
     // Process asc & desc according to the type of metric
-    auto index_reader = ann_index_iterator->get_reader(AnnIndexReaderType::ANN);
-    auto ann_index_reader = dynamic_cast<AnnIndexReader*>(index_reader.get());
-    DCHECK(ann_index_reader != nullptr);
     if (ann_index_reader->get_metric_type() == AnnIndexMetric::IP) {
         if (_ann_topn_runtime->is_asc()) {
             VLOG_DEBUG << fmt::format(
@@ -1205,6 +1183,30 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Disable index-only scan on ann indexed column.
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
+        return Status::OK();
+    }
+
+    bool has_predicate_column = std::ranges::any_of(
+            _column_states, [](const auto& state) { return state.has_predicate(); });
+    if (!_common_expr_ctxs_push_down.empty() || has_predicate_column) {
+        // Residual filters prevent graph TopN. When only the virtual distance needs
+        // the vector, score surviving rows from a resident index after filtering.
+        _opts.stats->ann_fall_back_brute_force_cnt += 1;
+        const auto dst = cast_set<ColumnId>(_ann_topn_runtime->get_dest_column_idx());
+        auto used_by_filter = [&](ColumnId cid) {
+            return _column_states[cid].has_predicate() || _column_states[cid].has_common_expr;
+        };
+        auto& src = _column_states[src_cid];
+        if (_virtual_column_exprs.size() == 1 && _virtual_column_exprs.contains(dst) &&
+            !used_by_filter(src_cid) && !used_by_filter(dst)) {
+            // Reuse the normal read guards. A projected vector still requires the array.
+            src.need_read_data = false;
+            if (!_need_read_data(src_cid)) {
+                _ann_row_scorer =
+                        ann_index_reader->try_create_row_scorer(_ann_topn_runtime->query_data());
+            }
+        }
+        src.need_read_data = !_ann_row_scorer;
         return Status::OK();
     }
 
@@ -4030,6 +4032,23 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
         if (check_and_get_column<const ColumnNothing>(column.get())) {
             VLOG_DEBUG << fmt::format("Virtual column is doing materialization, cid {}, col idx {}",
                                       cid, materialized_pos);
+            if (_ann_row_scorer) {
+                // Predicate evaluation has finished. Translate surviving block positions to
+                // segment row IDs, preserving their order for the ordinary TopN operator.
+                auto distances = ColumnFloat32::create(_selected_size);
+                auto nulls = ColumnUInt8::create(_selected_size, 0);
+                const bool use_sel = _is_need_vec_eval || _is_need_short_eval || _is_need_expr_eval;
+                for (size_t i = 0; i < _selected_size; ++i) {
+                    auto row_id = _block_rowids[use_sel ? _sel_rowid_idx[i] : i];
+                    auto value = _ann_row_scorer->score(row_id);
+                    distances->get_data()[i] = value.value_or(0);
+                    nulls->get_data()[i] = !value.has_value();
+                }
+                block->replace_by_position(
+                        cid, ColumnNullable::create(std::move(distances), std::move(nulls)));
+                _opts.stats->ann_loaded_index_scan_rows += _selected_size;
+                continue;
+            }
             ColumnPtr result_column;
             // The first block column may still be ColumnNothing(0) for a virtual column, while
             // predicates have already reduced _selected_size. Evaluate the expression over the

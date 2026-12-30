@@ -359,6 +359,7 @@ struct OlapReaderStatistics {
     int64_t ann_index_range_cache_hits = 0;
     int64_t ann_fall_back_brute_force_cnt = 0;
     int64_t ann_topn_fallback_by_small_candidate_cnt = 0;
+    int64_t ann_loaded_index_scan_rows = 0;
     int64_t ann_topn_fallback_small_candidate_rows = 0;
     int64_t ann_range_fallback_by_small_candidate_cnt = 0;
     int64_t ann_range_fallback_small_candidate_rows = 0;
