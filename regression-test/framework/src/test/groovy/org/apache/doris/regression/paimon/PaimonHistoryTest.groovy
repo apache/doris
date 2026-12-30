@@ -115,4 +115,79 @@ class PaimonHistoryTest {
         assert reduced.actions.last() == failed.actions.last()
         assert failed.actions.size() == 4
     }
+
+    @Test
+    void weightedPhasesReuseKeysThenWriteOnlyNewPartitions() {
+        def history = plan + [table: [model: 'deduplicate', format: 'parquet'],
+                actions: [insert([1,2,3,1]), insert([2,4,5,1]), [op: 'widen'], [op: 'add']],
+                random: [
+                    [steps: 1, options: [writers: [spark: 1], queries: [aggregate: 1]],
+                     weights: [compact: 0, insert: [weight: 1, writers: [rust: 1, spark: 0],
+                                batchSize: [min: 2, max: 2], existingKeyRatio: 1, nullRatio: 1]]],
+                    [steps: 1, weights: [overwrite: [weight: 1, writers: [jni: 1], queries: [project: 1],
+                                batchSize: [min: 16, max: 16], existingKeyRatio: 0, existingPartitionRatio: 0,
+                                nullRatio: 0, boundaryValueRatio: 1]]]
+                ]]
+        def expanded = runner.expand(history)
+        def (update, overwrite) = expanded.actions.takeRight(2)
+        assert update.writer == 'rust' && update.query == 'aggregate'
+        assert update.rows.toSorted { it[0] } == [[1,null,null,1,null],[2,null,null,1,null]]
+        assert overwrite.writer == 'jni' && overwrite.query == 'project'
+        assert overwrite.rows.size() == 16 && overwrite.rows*.first().toSet().size() == 16
+        assert overwrite.rows.every { row ->
+            row[3] == 0 && row[1] in [Long.MIN_VALUE, Long.MAX_VALUE] &&
+                    [row[2], row[4]].every { it in [Integer.MIN_VALUE, Integer.MAX_VALUE] }
+        }
+        assert runner.expand(new ObjectMapper().readValue(JsonOutput.toJson(expanded), Map)) == expanded
+    }
+
+    @Test
+    void samplesWithinBoundsWithoutDuplicatingPrimaryKeys() {
+        def options = [batchSize: [min: 10000, max: 10000], partitionCount: 10, existingKeyRatio: 1,
+                       existingPartitionRatio: 1, nullRatio: 0, boundaryValueRatio: 0]
+        def expanded = runner.expand(plan + [table: plan.table + [model: 'deduplicate'],
+                random: [steps: 1, options: options, weights: [insert: 1]]])
+        def rows = expanded.actions.last().rows
+        assert rows.size() == 10000 && rows*.first().toSet().size() == 10000
+        assert rows.every { it[3] == 1 && it[1] != null && it[2] != null }
+        assert rows.count { it[0] == 1 } == 1
+    }
+
+    @Test
+    void weightsAndRatiosAffectDrawsAndAreIndependentOfMapOrdering() {
+        def options = [writers: [rust: 9, spark: 1], queries: [filter: 1, project: 9],
+                       batchSize: [min: 8, max: 12], nullRatio: 0.2, boundaryValueRatio: 0.5,
+                       existingKeyRatio: 0.7, partitionCount: 5]
+        def phases = [steps: 100, weights: [insert: 1], options: options]
+        def actions = runner.expand(plan + [random: phases]).actions.drop(1)
+        assert actions.count { it.writer == 'rust' } in 75..99
+        assert actions.count { it.query == 'project' } in 75..99
+        assert actions.every { it.rows.size() in 8..12 }
+        def rows = actions.collectMany { it.rows }
+        assert rows.count { it[1] == null } in 130..280
+        assert rows.count { it[1] in [Integer.MAX_VALUE, Integer.MIN_VALUE] } in 300..500
+        assert rows.collect { [it[0], it[3]] }.toSet().size() in 200..400
+        assert rows.collect { it[3] }.toSet() == (0..4).toSet()
+        options.writers = [spark: 1, rust: 9]
+        options.queries = [project: 9, filter: 1]
+        assert runner.expand(plan + [random: phases]).actions.drop(1) == actions
+    }
+
+    @Test
+    void rejectsInvalidOptionsEvenForUnselectedActions() {
+        def invalid = [[batchSize: [min: 0, max: 10]], [batchSize: [min: 4, max: 3]],
+                       [batchSize: [min: 1, max: 10001]], [batchSize: [max: 3]], [partitionCount: -1],
+                       [existingKeyRatio: 1.1], [existingPartitionRatio: -1], [nullRatio: '0.2'],
+                       [boundaryValueRatio: null], [writers: [jni: 0]], [queries: [typo: 1]],
+                       [writers: [rust: -1]], [writers: [rust: 0.2]], [unexpected: 0]]
+        invalid.each { bad ->
+            def phase = [steps: 1, weights: [insert: 1, overwrite: bad + [weight: 0]]]
+            assertThrows(IllegalArgumentException) { runner.expand(plan + [random: phase]) }
+        }
+        [[], [steps: 1, weights: [compact: [weight: 1, writers: ['rust']]]],
+         [steps: 1, weights: [insert: [writers: ['jni']]]],
+         [[steps: 1, weights: [insert: 1]], [steps: 499, weights: [insert: 1]]]].each { bad ->
+            assertThrows(IllegalArgumentException) { runner.expand(plan + [random: bad]) }
+        }
+    }
 }

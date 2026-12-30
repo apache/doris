@@ -33,6 +33,8 @@ class HistoryRunnerTest {
 
         boolean accepts(String op) { op == 'push' || (op == 'pop' && count > 0) }
 
+        void validateOptions(String op, Map options) { HistoryRunner.fields(options, []) }
+
         Map generate(String op, Random random, Map options) { [op: op] }
 
         void apply(Map action) {

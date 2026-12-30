@@ -62,7 +62,7 @@ actions from that state. No SQL, Groovy or expected result files are needed.
   (last non-null field), `aggregation` (sum of v and max of n) or `first-row`.
   Primary keys are (pt, id). Formats are `parquet`, `orc`, `avro` and `row`.
 * Begin with `insert` or `overwrite` (replace the whole table). Supply a writer
-  and 1–100 rows of integers in order `[id, v, n, pt]`. Only v and n can be null.
+  and 1–10000 rows of integers in order `[id, v, n, pt]`. Only v and n can be null.
   Use separate operations for different versions of a primary key.
 * Append and deduplicate support `widen` (v to BIGINT), `rename` (v to amount),
   `add` (append a nullable INT named extra to every input row) and `drop` (remove extra).
@@ -74,8 +74,73 @@ actions from that state. No SQL, Groovy or expected result files are needed.
   A whole-file delete may leave no vector.
 * Supply an integer seed even for a fixed history. Random operations are sampled
   among legal, positively weighted choices. Writers and queries default to the
-  lists above. Each random delete targets a live key. Invalid histories, empty
+  lists in the first example. Each random delete targets a live key. Invalid histories, empty
   choices and histories longer than 500 steps fail before creating the catalog.
+
+## Combine workloads
+
+`random` accepts one phase or a list. Each phase continues from the previous
+state with its own step count, operation weights and defaults. For example,
+replace the `random` value above with this array to load new partitions, run
+frequent small updates interleaved with compaction, then replace the table.
+
+```json
+[
+  {
+    "steps": 1,
+    "weights": {"insert": 1},
+    "options": {
+      "batchSize": {"min": 1000, "max": 10000},
+      "writers": {"spark": 30, "jni": 20, "rust": 50},
+      "partitionCount": 10, "existingKeyRatio": 0, "existingPartitionRatio": 0
+    }
+  },
+  {
+    "steps": 100,
+    "options": {"partitionCount": 10, "queries": {"filter": 3, "aggregate": 2, "project": 1}},
+    "weights": {
+      "insert": {
+        "weight": 6, "writers": {"spark": 30, "jni": 20, "rust": 50},
+        "batchSize": {"min": 1, "max": 20},
+        "existingKeyRatio": 0.7, "existingPartitionRatio": 1,
+        "nullRatio": 0.2, "boundaryValueRatio": 0.1
+      },
+      "compact": {"weight": 2, "queries": ["aggregate"]}
+    }
+  },
+  {
+    "steps": 1,
+    "weights": {"overwrite": {"weight": 1, "writers": ["rust"], "batchSize": {"min": 4, "max": 8}}}
+  }
+]
+```
+
+An operation can have a numeric weight or an object with `weight` and overrides.
+Overrides replace individual phase options, including the entire writer or query
+distribution. Lists sample uniformly. Weight maps use relative integer weights
+from 0 to 10000. At least one eligible choice must have positive weight.
+All operations can override `queries`. Only insert and overwrite accept write
+options. One statement uses one writer, chosen independently for each step.
+
+| Write option | Default | Meaning |
+| --- | --- | --- |
+| `writers` | Spark, JNI and Rust equally | Requested writer, subject to the checked Java fallbacks |
+| `batchSize` | 1 row | Uniform integer from min through max, both in 1–10000 |
+| `partitionCount` | 2 | Candidate partition IDs from 0 through count minus one, count in 1–10000 |
+| `existingKeyRatio` | 0.5, or 0 when only a partition ratio is set | Probability of sampling a live (pt, id) in the candidate partitions |
+| `existingPartitionRatio` | 0.5 | For a fresh key, probability of choosing a partition with visible rows |
+| `nullRatio` | 0.2 | Probability of SQL NULL per nullable cell |
+| `boundaryValueRatio` | 0 | Probability of a type minimum or maximum among non-null cells |
+
+Ratios are probabilities in [0,1]. Counts will vary. Keys and partitions refer to the
+state **before** the statement, including for overwrite. An existing key fixes
+its partition. Sampling on primary key tables is without replacement. When the
+eligible keys run out, the generator emits fresh keys. When all candidate
+partitions are occupied or all are empty, it uses the available group. To force
+new partitions, set both lookup ratios to zero and leave unused IDs in range.
+For aggregation, generated deltas keep the running sum within INT bounds.
+Large batches increase the cost of every subsequent full scan. Start small and
+increase the batch size or step count for dedicated runs.
 
 ## Check and replay
 

@@ -24,6 +24,9 @@ interface HistoryModel {
 
     boolean accepts(String op)
 
+    /** Validate phase defaults (op == null) and each operation's overrides, even if never sampled. */
+    void validateOptions(String op, Map options)
+
     /** Return a concrete JSON action using only the supplied random source and logical state. */
     Map generate(String op, Random random, Map options)
 

@@ -19,9 +19,11 @@ package org.apache.doris.regression.paimon
 
 import org.apache.doris.regression.stateful.HistoryModel
 
+import static org.apache.doris.regression.stateful.HistoryRunner.choose
 import static org.apache.doris.regression.stateful.HistoryRunner.fields
 import static org.apache.doris.regression.stateful.HistoryRunner.integer
 import static org.apache.doris.regression.stateful.HistoryRunner.require
+import static org.apache.doris.regression.stateful.HistoryRunner.validateWeights
 
 /** Logical rows only. File layout, query results and physical snapshot IDs never determine expected values. */
 class PaimonModel implements HistoryModel {
@@ -57,24 +59,30 @@ class PaimonModel implements HistoryModel {
 
     List<String> operations() { OPS }
 
-    Map generate(String op, Random rng, Map options) {
-        fields(options, ['writers', 'queries'])
-        def writers = options.getOrDefault('writers', WRITERS)
-        def queries = options.getOrDefault('queries', QUERIES)
-        require(writers instanceof List && !writers.isEmpty() && WRITERS.containsAll(writers), 'Invalid writers')
-        require(queries instanceof List && !queries.isEmpty() && QUERIES.containsAll(queries), 'Invalid queries')
-        def pick = { List choices -> choices[rng.nextInt(choices.size())] }
-        Map step = [op: op, query: pick(queries)]
-        if (op in ['insert', 'overwrite']) {
-            List row = [rng.nextInt(4), pick([null, -7, 0, 11, wide ? 4294967297L : 17]),
-                        pick([null, 2, 8]), rng.nextInt(2)]
-            if (extra) {
-                row << pick([null, 3])
+    void validateOptions(String op, Map options) {
+        boolean write = op == null || op in ['insert', 'overwrite']
+        fields(options, write ? ['writers', 'queries'] + PaimonBatch.OPTIONS : ['queries'])
+        PaimonBatch.validate(options)
+        [writers: WRITERS, queries: QUERIES].each { key, names ->
+            def choices = options.getOrDefault(key, names)
+            if (choices instanceof Map) {
+                validateWeights(choices, names)
+            } else {
+                require(choices instanceof List && choices && names.containsAll(choices), "Invalid $key")
             }
-            step.writer = pick(writers)
-            step.rows = [row]
+        }
+    }
+
+    Map generate(String op, Random rng, Map options) {
+        def pick = { names, choices ->
+            choices instanceof Map ? choose(rng, names, choices) : choices[rng.nextInt(choices.size())]
+        }
+        Map step = [op: op, query: pick(QUERIES, options.getOrDefault('queries', QUERIES))]
+        if (op in ['insert', 'overwrite']) {
+            step.rows = new PaimonBatch(this, rng, options).generate(op)
+            step.writer = pick(WRITERS, options.getOrDefault('writers', WRITERS))
         } else if (op == 'delete') {
-            List target = pick(rows)
+            List target = rows[rng.nextInt(rows.size())]
             step.id = target[0]
             step.pt = target[3]
         }
@@ -87,7 +95,8 @@ class PaimonModel implements HistoryModel {
         if (step.op in ['insert', 'overwrite']) {
             fields(step, keys + ['writer', 'rows'])
             require(step.writer in WRITERS, "Invalid writer: $step.writer")
-            require(step.rows instanceof List && step.rows.size() in 1..100, 'Expected 1..100 rows')
+            require(step.rows instanceof List && step.rows.size() in 1..PaimonBatch.MAX_ROWS,
+                    "Expected 1..${PaimonBatch.MAX_ROWS} rows")
             Set seen = [] as Set
             step.rows.each { row ->
                 require(row instanceof List && row.size() == (extra ? 5 : 4), "Invalid row width: $row")
@@ -212,7 +221,9 @@ class PaimonModel implements HistoryModel {
         String v = valueColumn()
         switch (kind) {
             case 'aggregate':
-                return ["SELECT pt,count(*),count($v),sum($v) FROM $table GROUP BY pt ORDER BY pt",
+                // Two BIGINT boundary values may overflow a BIGINT sum.
+                String operand = wide ? "CAST($v AS LARGEINT)" : v
+                return ["SELECT pt,count(*),count($v),sum($operand) FROM $table GROUP BY pt ORDER BY pt",
                         rows.groupBy { it[3] }.sort { a, b -> a.key <=> b.key }.collect { pt, values ->
                             def nonNull = values.collect { it[1] }.findAll { it != null }
                             [pt, values.size(), nonNull.size(), nonNull ? nonNull.sum(0G) : null]

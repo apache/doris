@@ -30,7 +30,8 @@ for a SQL example.
 
 1. Implement `HistoryModel`. Validate connector-specific `table` options in the
    constructor. Return a stable operation list from `operations()`. Use `accepts`
-   for state-dependent eligibility and `generate` to materialize every random choice
+   for state-dependent eligibility. Check phase defaults and per-operation overrides
+   in `validateOptions`. Use `generate` to materialize every random choice
    as JSON using the supplied RNG. Reject unknown keys, unsafe identifiers and
    invalid transitions with `IllegalArgumentException` in `apply`. Never modify
    the input action, read the target or run SQL in the model.
@@ -59,8 +60,12 @@ runner.run(plans, 4)
 The input is an object or a nonempty array. Every object contains a connector
 `table` map, integer `seed`, nonempty `actions` list and optionally `random`.
 The runner reads only `op` from an action. Other fields belong to the connector.
-`random` specifies positive `steps`, a map of operation `weights` (0 to 10000)
-and optional connector `options`. Total length is limited to 500 per history.
+`random` is one phase or an ordered list of phases sharing the model and random
+source. Each phase has positive `steps`, operation `weights` and optional connector
+`options`. A weight is an integer (0 to 10000) or an object with a `weight` and
+operation-specific overrides. The runner validates defaults and overrides even
+if the operation is never drawn, then passes their shallow merge to `generate`.
+Total length is limited to 500 per history.
 The runner expands and validates the entire file before opening a target.
 
 The log contains steps, coverage of successful transitions and connector labels,

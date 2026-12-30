@@ -47,6 +47,21 @@ class HistoryRunner<M extends HistoryModel> {
 
     static boolean integer(def n) { n instanceof Integer || n instanceof Long }
 
+    static void validateWeights(Map weights, List names) {
+        require(names.containsAll(weights.keySet()) && weights.values().every {
+            integer(it) && it >= 0 && it <= 10000
+        } && weights.values().any { it > 0 }, "Invalid weights for ${names}")
+    }
+
+    // Draw in the connector's stable order, independent of the JSON object's key order.
+    static String choose(Random rng, List names, Map weights) {
+        int ticket = rng.nextInt(names.sum { weights[it] ?: 0 } as int)
+        names.find {
+            ticket -= weights[it] ?: 0
+            ticket < 0
+        }
+    }
+
     /** Validate all histories before opening the first fixture. */
     List load(File file) {
         def input = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -72,27 +87,32 @@ class HistoryRunner<M extends HistoryModel> {
             }
         }
         spec.actions.each(append)
-        if (spec.containsKey('random')) {
-            def random = spec.random
-            require(random instanceof Map, 'Expected random options')
-            fields(random, ['steps', 'weights', 'options'])
-            def options = random.getOrDefault('options', [:])
-            require(options instanceof Map && integer(random.steps) && random.steps > 0 &&
-                    random.steps <= 500 - actions.size(), 'Expected generator options, positive steps and at most 500 total actions')
-            def weights = random.weights
-            require(weights instanceof Map && model.operations().containsAll(weights.keySet()) &&
-                    weights.values().every { integer(it) && it >= 0 && it <= 10000 }, 'Invalid operation weights')
-            Random rng = new Random(spec.seed as long)
-            random.steps.times {
-                // JSON object ordering must not influence seeded generation.
+        def phases = spec.getOrDefault('random', [])
+        require(!spec.containsKey('random') || phases != [], 'Expected at least one random phase')
+        Random rng = new Random(spec.seed as long)
+        (phases instanceof List ? phases : [phases]).each { phase ->
+            require(phase instanceof Map, 'Expected random options')
+            fields(phase, ['steps', 'weights', 'options'])
+            require(integer(phase.steps) && phase.steps > 0 && phase.steps <= 500 - actions.size(),
+                    'Expected positive steps and at most 500 total actions')
+            def defaults = phase.getOrDefault('options', [:])
+            require(defaults instanceof Map && phase.weights instanceof Map, 'Expected options and operation weights')
+            model.validateOptions(null, defaults)
+            Map weights = [:]
+            Map options = [:]
+            phase.weights.each { name, value ->
+                def config = value instanceof Map ? value : [weight: value]
+                weights[name] = config.weight
+                Map overrides = config.findAll { k, v -> k != 'weight' }
+                model.validateOptions(name, overrides)
+                options[name] = defaults + overrides
+            }
+            validateWeights(weights, model.operations())
+            phase.steps.times {
                 def legal = model.operations().findAll { model.accepts(it) && weights[it] }
                 require(!legal.isEmpty(), "No legal operation at step ${actions.size() + 1}")
-                int ticket = rng.nextInt(legal.sum { weights[it] } as int)
-                String op = legal.find {
-                    ticket -= weights[it]
-                    ticket < 0
-                }
-                append(model.generate(op, rng, options))
+                String op = choose(rng, legal, weights)
+                append(model.generate(op, rng, options[op]))
             }
         }
         [table: spec.table, seed: spec.seed, actions: actions]

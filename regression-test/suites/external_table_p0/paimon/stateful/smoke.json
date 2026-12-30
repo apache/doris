@@ -51,5 +51,35 @@
       {"op": "insert", "writer": "spark", "rows": [[1,10,null,1]]},
       {"op": "insert", "writer": "rust", "rows": [[1,-2,9,1],[2,5,9,1]], "query": "project"}
     ]
+  },
+  {
+    "table": {"model": "deduplicate", "format": "parquet"}, "seed": 71,
+    "actions": [
+      {"op": "insert", "writer": "spark", "rows": [[1,10,2,0],[2,20,3,0]]},
+      {"op": "widen"}
+    ],
+    "random": [
+      {
+        "steps": 1,
+        "weights": {"insert": 1},
+        "options": {
+          "writers": {"rust": 1}, "batchSize": {"min": 8, "max": 8},
+          "partitionCount": 2, "existingKeyRatio": 0, "existingPartitionRatio": 0,
+          "boundaryValueRatio": 1, "nullRatio": 0, "queries": {"aggregate": 1}
+        }
+      },
+      {
+        "steps": 2,
+        "weights": {
+          "insert": {"weight": 5, "writers": {"spark": 1, "jni": 2}, "existingKeyRatio": 1},
+          "compact": {"weight": 1, "queries": ["project"]}
+        },
+        "options": {"batchSize": {"min": 2, "max": 4}, "nullRatio": 0.5}
+      },
+      {
+        "steps": 1,
+        "weights": {"overwrite": {"weight": 1, "writers": ["rust"], "batchSize": {"min": 2, "max": 2}}}
+      }
+    ]
   }
 ]

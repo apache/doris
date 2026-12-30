@@ -61,12 +61,11 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             case "insert":
             case "overwrite":
                 String verb = step.op == "insert" ? "INSERT INTO" : "INSERT OVERWRITE TABLE"
-                String selects = step.rows.collect { row ->
-                    "SELECT " + row.withIndex().collect { value, i ->
-                        String type = state.wide && i == 1 ? "BIGINT" : "INT"
-                        "CAST(${value == null ? 'NULL' : value} AS ${type})"
-                    }.join(",")
-                }.join(" UNION ALL ")
+                // Keep a single profiled INSERT SELECT without building one UNION branch per row.
+                String values = step.rows.collect { row ->
+                    "(" + row.collect { it == null ? "NULL" : it }.join(",") + ")"
+                }.join(",")
+                String selects = "SELECT * FROM (VALUES ${values}) AS batch_rows"
                 String columns = state.projection()
                 if (step.writer == "spark") {
                     spark_paimon "${verb} ${table} (${columns}) ${selects}"
@@ -77,10 +76,12 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 sql "${verb} ${name} (${columns}) ${selects}"
                 progress.stage = "writer"
                 String id = sql("SELECT last_query_id()")[0][0].toString()
+                // The planner distinguishes overwrite from append even when both use Rust FFI.
                 String reason = !rust ? "rust_writer_disabled" :
                         state.engine == "first-row" ? "first_row_requires_compaction" :
-                        state.dv ? "table_option:deletion-vectors.enabled" : "supported_append"
-                String backend = reason == "supported_append" ? "Rust FFI" : "Java JNI"
+                        state.dv ? "table_option:deletion-vectors.enabled" :
+                        step.op == "overwrite" ? "supported_overwrite" : "supported_append"
+                String backend = reason.startsWith("supported_") ? "Rust FFI" : "Java JNI"
                 profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonWriterSelectionReason: " + reason,
                         "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
                 return backend
