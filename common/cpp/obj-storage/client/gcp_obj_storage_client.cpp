@@ -19,6 +19,7 @@
 
 #include <aws/core/auth/signer/AWSAuthV4Signer.h>
 #include <aws/core/client/ClientConfiguration.h>
+#include <glog/logging.h>
 
 #include "cpp/obj-storage/auth/aws/aws_credential_factory.h"
 #include "cpp/obj-storage/auth/gcp/gcp_oauth_s3_client.h"
@@ -37,18 +38,25 @@ ObjStorageClientBuildResult GcpObjStorageClient::create(const GcpObjStorageConfi
     auto options = make_s3_sdk_config(config.connection, config.region, config.retry_slow_down);
     ObjStorageEndpointInfo endpoint {.endpoint = config.connection.endpoint};
     if (auto* native = std::get_if<GcpNativeObjStorageAuth>(&config.auth)) {
-        GcpCredentialConfig credential {
-                .provider_type = native->source == GcpCredentialSource::ComputeEngine
-                                         ? GcpCredentialProviderType::ComputeEngine
-                                         : GcpCredentialProviderType::Default,
-                .impersonation_service_account =
-                        native->impersonation_service_account.value_or("")};
+        GcpCredentialConfig credential = to_gcp_credential_config(*native);
         auto ca_file = config.connection.ca_cert_file.value_or("");
         auto sdk = std::make_shared<GcpOAuthS3Client>(
                 credential, ca_file, options,
                 Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never, !config.use_path_style);
-        auto signer = make_gcs_signed_url_generator(
-                credential, endpoint.endpoint, config.signing_timeout.count(), std::move(ca_file));
+        GcpObjStorageClient::Signer signer;
+        if (credential.provider_type == GcpCredentialProviderType::AccessToken) {
+            // Bearer tokens carry no service-account identity for IAM signBlob. Keep a non-empty
+            // signer so generate_presigned_url does not fall back to S3 HMAC signing.
+            signer = [](const ObjStoragePath&, int64_t) {
+                LOG_EVERY_N(WARNING, 100)
+                        << "GCS V4 signing is not supported for ACCESS_TOKEN credentials";
+                return std::string {};
+            };
+        } else {
+            signer = make_gcs_signed_url_generator(credential, endpoint.endpoint,
+                                                   config.signing_timeout.count(),
+                                                   std::move(ca_file));
+        }
         return {.client = std::make_shared<GcpObjStorageClient>(std::move(sdk), std::move(endpoint),
                                                                 std::move(signer))};
     }

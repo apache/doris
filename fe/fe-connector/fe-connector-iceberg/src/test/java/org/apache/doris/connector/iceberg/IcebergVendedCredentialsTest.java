@@ -138,13 +138,13 @@ class IcebergVendedCredentialsTest {
         S3FileIO original = new S3FileIO();
         original.initialize(initial);
         AtomicReference<Map<String, String>> current = new AtomicReference<>(initial);
-        Method replace = VendedS3FileIO.class.getDeclaredMethod("writeReplace");
+        Method replace = VendedFileIO.class.getDeclaredMethod("writeReplace");
         replace.setAccessible(true);
         var closed = S3FileIO.class.getDeclaredField("isResourceClosed");
         closed.setAccessible(true);
         FileIO first;
         FileIO second;
-        try (FileIO io = new VendedS3FileIO(original, LOCATION, initial, current::get)) {
+        try (FileIO io = VendedFileIO.forS3(original, LOCATION, initial, current::get)) {
             first = (FileIO) replace.invoke(io);
             Assertions.assertSame(first, replace.invoke(io));
             current.set(replacement);
@@ -282,7 +282,7 @@ class IcebergVendedCredentialsTest {
 
     private void assertDetachedRead(Table table) {
         try (FileIO snapshot = SerializationUtil.deserializeFromBytes(SerializationUtil.serializeToBytes(table.io()))) {
-            Assertions.assertFalse(snapshot instanceof VendedS3FileIO);
+            Assertions.assertFalse(snapshot instanceof VendedFileIO);
             Map<String, String> session = ((SupportsStorageCredentials) snapshot).credentials().get(0).config();
             Assertions.assertFalse(session.containsKey("s3.session-token-expires-at-ms"));
             Assertions.assertEquals("renewed", session.get(TOKEN));
@@ -398,7 +398,7 @@ class IcebergVendedCredentialsTest {
         var response = new AtomicReference<>(parent.withPrefix(LOCATION + "-other"));
         try (FileIO managed = manager.wrap(io, Map.of(), metadata(), "path", true,
                 () -> List.of(response.get()))) {
-            VendedS3FileIO vended = Assertions.assertInstanceOf(VendedS3FileIO.class, managed);
+            VendedFileIO vended = Assertions.assertInstanceOf(VendedFileIO.class, managed);
             Assertions.assertThrows(IllegalStateException.class, vended::currentProperties);
             response.set(parent);
             if (declared) {
@@ -416,7 +416,7 @@ class IcebergVendedCredentialsTest {
             S3FileIO original = new S3FileIO();
             original.initialize(credentials(name, Long.MAX_VALUE));
             try (FileIO managed = manager.wrap(original, Map.of(), metadata(), "path", true, Assertions::fail)) {
-                VendedS3FileIO vended = Assertions.assertInstanceOf(VendedS3FileIO.class, managed);
+                VendedFileIO vended = Assertions.assertInstanceOf(VendedFileIO.class, managed);
                 Assertions.assertEquals(name, vended.currentProperties().get(TOKEN));
             }
         }
@@ -433,7 +433,7 @@ class IcebergVendedCredentialsTest {
         io.initialize(options);
         try (FileIO managed = manager.wrap(io, Map.of(), metadata(), "v1/table/credentials",
                 false, response::get)) {
-            VendedS3FileIO vended = Assertions.assertInstanceOf(VendedS3FileIO.class, managed);
+            VendedFileIO vended = Assertions.assertInstanceOf(VendedFileIO.class, managed);
             Assertions.assertThrows(IllegalStateException.class, vended::currentProperties);
             var valid = ImmutableCredential.builder().prefix(LOCATION).config(credentials("next", Long.MAX_VALUE))
                     .build();

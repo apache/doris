@@ -33,6 +33,7 @@ import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.http.SdkHttpMethod;
 import software.amazon.awssdk.http.SdkHttpRequest;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.Collections;
 import java.util.Date;
@@ -127,5 +128,18 @@ public class GcpAuthTest {
                     () -> interceptor.modifyHttpRequest(context, new ExecutionAttributes()));
         }
         Mockito.verifyNoInteractions(credentials);
+    }
+
+    @Test
+    public void testAccessTokenCredentialsUseSuppliedTokenAndRejectExpiry() throws Exception {
+        long futureExpiry = System.currentTimeMillis() + 60_000L;
+        GoogleCredentials valid = GcpAuth.createCredentials(new GcpCredential(
+                GcpCredentialProviderType.ACCESS_TOKEN, "", "ya29.vended-token", futureExpiry));
+        Assertions.assertEquals("Bearer ya29.vended-token",
+                valid.getRequestMetadata().get("Authorization").get(0));
+
+        GoogleCredentials expired = GcpAuth.createCredentials(new GcpCredential(
+                GcpCredentialProviderType.ACCESS_TOKEN, "", "ya29.expired-token", 1L));
+        Assertions.assertThrows(IOException.class, expired::refreshAccessToken);
     }
 }

@@ -147,12 +147,11 @@ under the License.
             <version>${iceberg.version}</version>
         </dependency>
 
-        <!-- GoogleAuthManager and GCSFileIO are loaded by name inside the connector plugin. -->
+        <!-- Direct compile dependency for VendedFileIO / GCPProperties; GoogleAuthManager is loaded by name. -->
         <dependency>
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-gcp</artifactId>
             <version>${iceberg.version}</version>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>com.google.cloud</groupId>

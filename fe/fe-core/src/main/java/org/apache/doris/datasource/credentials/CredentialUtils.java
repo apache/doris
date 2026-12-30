@@ -50,6 +50,23 @@ public class CredentialUtils {
             "gs.oauth2.token", "gs.oauth2.token-expires-at", "gcs.oauth2.token", "gcs.oauth2.token-expires-at"
     };
 
+    private static final String[] CANONICAL_GCS_OAUTH_FIELDS = {
+            "gs.oauth2.token", "gs.oauth2.token-expires-at"
+    };
+
+    public static boolean hasGcsOAuthProperties(Map<String, String> properties) {
+        if (properties == null || properties.isEmpty()) {
+            return false;
+        }
+        for (String key : CANONICAL_GCS_OAUTH_FIELDS) {
+            if (properties.containsKey(key)) {
+                return true;
+            }
+        }
+        String providerType = properties.get("gs.credential_provider_type");
+        return providerType != null && "ACCESS_TOKEN".equalsIgnoreCase(providerType.trim());
+    }
+
     public static void validateVendedCredentialPresence(Map<String, String> rawVendedCredentials) {
         // Scoped SDK configs are flattened here, so token syntax belongs to path-aware FileIO validation.
         // Reject only explicit nulls before filtering erases them; SDK scoped credentials cannot contain nulls.

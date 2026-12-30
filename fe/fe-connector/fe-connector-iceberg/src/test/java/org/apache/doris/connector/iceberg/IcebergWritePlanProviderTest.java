@@ -1581,7 +1581,7 @@ public class IcebergWritePlanProviderTest {
         ctx.vendConverter = raw -> S3FileSystemProperties.of(raw).toMap();
         S3FileIO original = new S3FileIO();
         original.initialize(options);
-        try (FileIO io = new VendedS3FileIO(original, "s3://bucket/table", options, () -> session)) {
+        try (FileIO io = VendedFileIO.forS3(original, "s3://bucket/table", options, () -> session)) {
             Table wrapped = new BaseTable(new IcebergAuthenticatedTableOperations(
                     ((HasTableOperations) table).operations(), io), table.name());
             Map<String, String> config = planSink(wrapped, ctx,

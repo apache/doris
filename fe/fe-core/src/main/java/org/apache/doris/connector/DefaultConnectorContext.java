@@ -333,6 +333,7 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         }
         // Null filtering must not turn an explicitly unusable table credential into a missing credential.
         CredentialUtils.validateVendedCredentialPresence(rawVendedCredentials);
+        boolean hasGcsOAuth = CredentialUtils.hasGcsOAuthProperties(rawVendedCredentials);
         try {
             Map<String, String> filtered = CredentialUtils.filterCloudStorageProperties(rawVendedCredentials);
             if (filtered.isEmpty()) {
@@ -342,6 +343,11 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             return vended.stream()
                     .collect(Collectors.toMap(StorageAdapter::getType, Function.identity()));
         } catch (Exception e) {
+            if (hasGcsOAuth) {
+                throw e instanceof IllegalArgumentException
+                        ? (IllegalArgumentException) e
+                        : new IllegalArgumentException("Failed to normalize vended GCS credentials", e);
+            }
             LOG.warn("Failed to normalize vended credentials", e);
             return null;
         }

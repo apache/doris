@@ -33,6 +33,10 @@ public final class GcsOAuthTokenValidator {
     private GcsOAuthTokenValidator() {
     }
 
+    public static boolean isValidToken(String token) {
+        return token != null && TOKEN.matcher(token).matches();
+    }
+
     public static void validate(Map<String, String> properties) {
         validate(properties, Collections.emptyMap());
     }
@@ -44,7 +48,7 @@ public final class GcsOAuthTokenValidator {
             boolean hasToken = properties.containsKey(tokenKey) || overrides.containsKey(tokenKey);
             if (hasToken) {
                 String token = value(properties, overrides, tokenKey);
-                if (token == null || !TOKEN.matcher(token).matches()) {
+                if (!isValidToken(token)) {
                     throw invalid(tokenKey);
                 }
             }

@@ -22,6 +22,7 @@ import org.apache.doris.filesystem.auth.GcpCredentialSpec;
 import org.apache.doris.filesystem.auth.NativeObjectStorageCredential;
 import org.apache.doris.filesystem.auth.ObjectStorageAuthentication;
 import org.apache.doris.filesystem.gcs.auth.GcpCredential;
+import org.apache.doris.filesystem.gcs.auth.GcpCredentialProviderType;
 import org.apache.doris.filesystem.gcs.auth.GcsAuthResolver;
 import org.apache.doris.filesystem.s3.S3CompatSignals;
 import org.apache.doris.filesystem.s3.S3FileSystem;
@@ -98,6 +99,10 @@ public class GcsFileSystemProvider implements FileSystemProvider<GcsFileSystemPr
                 return ObjectStorageAuthentication.hmac("GCP");
             }
             GcpCredential nativeCredential = auth.getNativeCredential().orElseThrow();
+            if (nativeCredential.getCredentialProviderType() == GcpCredentialProviderType.ACCESS_TOKEN) {
+                throw new IllegalArgumentException(
+                        "GCS access tokens cannot be persisted as resource or vault credentials");
+            }
             GcpCredentialSpec.ProviderType type = GcpCredentialSpec.ProviderType.valueOf(
                     nativeCredential.getCredentialProviderType().name());
             String principal = nativeCredential.getImpersonationServiceAccount();
@@ -157,6 +162,8 @@ public class GcsFileSystemProvider implements FileSystemProvider<GcsFileSystemPr
             // The delegate only supplies URI/connection settings. GcsObjStorage supplies OAuth.
             delegateProperties.remove(GcpCredential.CREDENTIAL_PROVIDER_TYPE);
             delegateProperties.remove(GcpCredential.IMPERSONATION_SERVICE_ACCOUNT);
+            delegateProperties.remove(GcpCredential.OAUTH2_TOKEN);
+            delegateProperties.remove(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT);
             delegateProperties.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
         }
         S3FileSystemProperties delegate = S3FileSystemProperties.of(delegateProperties);
