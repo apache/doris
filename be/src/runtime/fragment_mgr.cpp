@@ -381,6 +381,30 @@ void FragmentMgr::stop() {
 
 static void empty_function(RuntimeState*, Status*) {}
 
+static bool needs_fragment_rerun(const TPipelineFragmentParams& params) {
+    return params.__isset.need_notify_close && params.need_notify_close;
+}
+
+Status FragmentMgr::exec_plan_fragments(TPipelineFragmentParamsList&& request,
+                                        const FinishCallback& cb) {
+    // A later recursive CTE child saves the entire parent, including earlier fragments.
+    const bool can_move = !cb && std::ranges::none_of(request.params_list, [](const auto& params) {
+        return params.txn_conf.need_txn || needs_fragment_rerun(params);
+    });
+    for (auto& params : request.params_list) {
+        if (cb) {
+            RETURN_IF_ERROR(
+                    exec_plan_fragment(params, QuerySource::INTERNAL_FRONTEND, cb, request));
+        } else if (can_move) {
+            RETURN_IF_ERROR(_exec_plan_fragment(std::move(params), QuerySource::INTERNAL_FRONTEND,
+                                                empty_function, request, nullptr));
+        } else {
+            RETURN_IF_ERROR(exec_plan_fragment(params, QuerySource::INTERNAL_FRONTEND, request));
+        }
+    }
+    return Status::OK();
+}
+
 Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
                                        const QuerySource query_source,
                                        const TPipelineFragmentParamsList& parent) {
@@ -659,6 +683,14 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
                                        QuerySource query_source, const FinishCallback& cb,
                                        const TPipelineFragmentParamsList& parent,
                                        std::shared_ptr<bool> is_prepare_success) {
+    return _exec_plan_fragment(params, query_source, cb, parent, std::move(is_prepare_success));
+}
+
+template <typename Params>
+Status FragmentMgr::_exec_plan_fragment(Params&& params, QuerySource query_source,
+                                        const FinishCallback& cb,
+                                        const TPipelineFragmentParamsList& parent,
+                                        std::shared_ptr<bool> is_prepare_success) {
     VLOG_ROW << "exec_plan_fragment " << print_fragment_params_summary(params);
 
     std::shared_ptr<QueryContext> query_ctx;
@@ -669,9 +701,13 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
     query_ctx->set_single_backend_query(params.__isset.query_options &&
                                         params.query_options.__isset.single_backend_query &&
                                         params.query_options.single_backend_query);
+    const auto key = std::make_pair(params.query_id, params.fragment_id);
+    const bool wait_for_trigger =
+            params.__isset.need_wait_execution_trigger && params.need_wait_execution_trigger;
+    const auto* rerun_params = needs_fragment_rerun(params) ? &params : nullptr;
     int64_t duration_ns = 0;
-    std::shared_ptr<PipelineFragmentContext> context = std::make_shared<PipelineFragmentContext>(
-            query_ctx->query_id(), params, query_ctx, _exec_env, cb);
+    auto context = std::make_shared<PipelineFragmentContext>(
+            query_ctx->query_id(), std::forward<Params>(params), query_ctx, _exec_env, cb);
     {
         SCOPED_RAW_TIMER(&duration_ns);
         Status prepare_st = Status::OK();
@@ -693,33 +729,32 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
         increment_fragment_executing_count();
 
         // (query_id, fragment_id) is executed only on one BE, locks _pipeline_map.
-        auto res = _pipeline_map.find({params.query_id, params.fragment_id});
+        auto res = _pipeline_map.find(key);
         if (res != nullptr) {
             return Status::InternalError(
                     "exec_plan_fragment query_id({}) input duplicated fragment_id({})",
-                    print_id(params.query_id), params.fragment_id);
+                    print_id(key.first), key.second);
         }
-        _pipeline_map.insert({params.query_id, params.fragment_id}, context);
+        _pipeline_map.insert(key, context);
     }
 
     // Save params for recursive CTE child fragments so we can recreate the PFC later.
     // For recursive CTE, the child fragment needs to be destroyed and rebuilt between rounds,
     // so we save the original params here and use them in rerun_fragment(rebuild).
-    if (params.__isset.need_notify_close && params.need_notify_close) {
+    if (rerun_params) {
         std::lock_guard<std::mutex> lk(_rerunnable_params_lock);
-        _rerunnable_params_map[{params.query_id, params.fragment_id}] = {
-                .deregister_runtime_filter_ids = {},
-                .params = params,
-                .parent = parent,
-                .finish_callback = cb,
-                .query_ctx = query_ctx};
+        _rerunnable_params_map[key] = {.deregister_runtime_filter_ids = {},
+                                       .params = *rerun_params,
+                                       .parent = parent,
+                                       .finish_callback = cb,
+                                       .query_ctx = query_ctx};
     }
 
-    if (!params.__isset.need_wait_execution_trigger || !params.need_wait_execution_trigger) {
+    if (!wait_for_trigger) {
         query_ctx->set_ready_to_execute_only();
     }
 
-    query_ctx->set_pipeline_context(params.fragment_id, context);
+    query_ctx->set_pipeline_context(key.second, context);
 
     RETURN_IF_ERROR(context->submit());
     if (is_prepare_success != nullptr) {

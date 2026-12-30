@@ -145,15 +145,21 @@ PipelineFragmentContext::PipelineFragmentContext(
         TUniqueId query_id, const TPipelineFragmentParams& request,
         std::shared_ptr<QueryContext> query_ctx, ExecEnv* exec_env,
         const std::function<void(RuntimeState*, Status*)>& call_back)
+        : PipelineFragmentContext(std::move(query_id), TPipelineFragmentParams(request),
+                                  std::move(query_ctx), exec_env, call_back) {}
+
+PipelineFragmentContext::PipelineFragmentContext(
+        TUniqueId query_id, TPipelineFragmentParams&& request,
+        std::shared_ptr<QueryContext> query_ctx, ExecEnv* exec_env,
+        const std::function<void(RuntimeState*, Status*)>& call_back)
         : _query_id(std::move(query_id)),
           _fragment_id(request.fragment_id),
           _exec_env(exec_env),
           _query_ctx(std::move(query_ctx)),
           _call_back(call_back),
-          _params(request),
+          _params(std::move(request)),
           _parallel_instances(_params.__isset.parallel_instances ? _params.parallel_instances : 0),
-          _need_notify_close(request.__isset.need_notify_close ? request.need_notify_close
-                                                               : false) {
+          _need_notify_close(_params.__isset.need_notify_close && _params.need_notify_close) {
     _fragment_watcher.start();
 }
 

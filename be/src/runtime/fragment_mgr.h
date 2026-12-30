@@ -114,6 +114,9 @@ public:
 
     void stop();
 
+    // Consumes a deserialized FE request. Recursive CTE reruns need an intact parent list.
+    Status exec_plan_fragments(TPipelineFragmentParamsList&& request, const FinishCallback& cb);
+
     // execute one plan fragment
 
     Status exec_plan_fragment(const TPipelineFragmentParams& params, const QuerySource query_type,
@@ -183,6 +186,11 @@ private:
         TNetworkAddress network_address;
         std::vector<std::weak_ptr<QueryContext>> queries;
     };
+
+    template <typename Params>
+    Status _exec_plan_fragment(Params&& params, QuerySource query_source, const FinishCallback& cb,
+                               const TPipelineFragmentParamsList& parent,
+                               std::shared_ptr<bool> is_prepare_success);
 
     Status _get_or_create_query_ctx(const TPipelineFragmentParams& params,
                                     const TPipelineFragmentParamsList& parent,

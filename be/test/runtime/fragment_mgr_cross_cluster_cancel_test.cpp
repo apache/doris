@@ -18,7 +18,10 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "common/config.h"
+#include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "runtime/descriptor_helper.h"
@@ -294,6 +297,87 @@ TEST(FragmentMgrRerunnableParamsTest, StopReleasesLastQueryContextRefOutsideLock
 
     exec_env->_fragment_mgr = previous_fragment_mgr;
     delete fragment_mgr;
+}
+
+// Keep the same ownership assertions for all batches. GoogleTest macros inflate the branch count.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(FragmentMgrCrossClusterCancelTest, MovesOnlyDisposableFragmentPlans) {
+    auto* mgr = _exec_env.fragment_mgr();
+    constexpr auto skip_prepare = "fault_inject::PipelineFragmentContext::prepare.skip";
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add(skip_prepare);
+    Defer restore([&] { DebugPoints::instance()->remove(skip_prepare); });
+
+    // No tasks are built, but submit still looks up the scheduler.
+    MockTaskScheduler scheduler;
+    TNetworkAddress coord;
+    coord.hostname = "fe-fragment";
+    coord.port = 9030;
+    enum class Batch { QUERY, RECURSIVE_CTE, LOAD_CALLBACK };
+    for (auto batch : {Batch::QUERY, Batch::RECURSIVE_CTE, Batch::LOAD_CALLBACK}) {
+        const bool recursive = batch == Batch::RECURSIVE_CTE;
+        TUniqueId query_id;
+        query_id.__set_hi(707);
+        query_id.__set_lo(static_cast<int>(batch) + 1);
+        TPipelineFragmentParamsList request;
+        request.__isset.params_list = true;
+        request.params_list.resize(2);
+        for (int i = 0; i < 2; ++i) {
+            auto& params = request.params_list[i];
+            params.__set_query_id(query_id);
+            params.__set_fragment_id(i);
+            params.__set_coord(coord);
+            params.__set_current_connect_fe(coord);
+            params.__set_fragment_num_on_host(2);
+            params.__set_query_options(_make_min_query_options(789));
+            params.__set_is_simplified_param(i != 0);
+            params.__isset.fragment = true;
+            params.fragment.__isset.plan = true;
+            params.fragment.plan.nodes.emplace_back().__set_node_id(10 + i);
+        }
+        request.params_list[0].__set_desc_tbl(_make_min_desc_tbl());
+        request.params_list[1].__set_need_notify_close(recursive);
+        const auto* first_plan = request.params_list[0].fragment.plan.nodes.data();
+        const auto* second_plan = request.params_list[1].fragment.plan.nodes.data();
+
+        std::shared_ptr<QueryContext> query_ctx;
+        Defer cleanup([&] {
+            mgr->remove_pipeline_context({query_id, 0});
+            mgr->remove_pipeline_context({query_id, 1});
+            mgr->remove_query_context(query_id);
+        });
+        auto st = mgr->_get_or_create_query_ctx(request.params_list[0], request,
+                                                QuerySource::INTERNAL_FRONTEND, query_ctx);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        ASSERT_NE(query_ctx, nullptr);
+        query_ctx->_task_scheduler = &scheduler;
+        FragmentMgr::FinishCallback cb;
+        if (batch == Batch::LOAD_CALLBACK) {
+            cb = [](RuntimeState*, Status*) {};
+        }
+        st = mgr->exec_plan_fragments(std::move(request), cb);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        auto first = mgr->_pipeline_map.find({query_id, 0});
+        auto second = mgr->_pipeline_map.find({query_id, 1});
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        EXPECT_EQ(second->_need_notify_close.load(), recursive);
+        EXPECT_EQ(first->_params.fragment.plan.nodes.data() == first_plan, batch == Batch::QUERY);
+        EXPECT_EQ(second->_params.fragment.plan.nodes.data() == second_plan, batch == Batch::QUERY);
+        if (!recursive) {
+            EXPECT_TRUE(mgr->_rerunnable_params_map.empty());
+        } else {
+            auto it = mgr->_rerunnable_params_map.find({query_id, 1});
+            ASSERT_NE(it, mgr->_rerunnable_params_map.end());
+            const auto& saved = it->second.parent.params_list;
+            ASSERT_EQ(saved.size(), 2);
+            for (int i = 0; i < 2; ++i) {
+                ASSERT_EQ(saved[i].fragment.plan.nodes.size(), 1);
+                EXPECT_EQ(saved[i].fragment.plan.nodes.front().node_id, 10 + i);
+            }
+        }
+    }
 }
 
 TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount) {
