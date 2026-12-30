@@ -77,10 +77,12 @@ import java.util.Set;
 /**
  * Propagates post-{@code AdjustNullable} composite {@link DataType} updates (such as nested
  * {@link StructField} nullability widened by stream scans or aggregate merges) bottom-up across
- * an IVM delta plan, relaxes inner composite casts, and realigns mixed-nullability composite
- * sibling expressions ({@code If}, {@code CaseWhen}, {@code Array}, {@code CreateMap},
- * {@code Coalesce}, {@code Nvl}, {@code ComparisonPredicate}, {@code InPredicate}) and
- * {@code Lambda} {@code ArrayItemSlot}s.
+ * an IVM delta plan, relaxes inner composite casts (preserving top-level {@link Nullable} on
+ * eliminated {@code TryCast}), refreshes {@code Lambda} {@code ArrayItemSlot}s (including
+ * fixed-point alignment for {@code ArraySortedMerge}), and realigns mixed-nullability composite
+ * expressions ({@code If}, {@code CaseWhen}, {@code Array}, {@code ArrayConcat},
+ * {@code ArrayPushBack}, {@code ArrayPushFront}, {@code CreateMap}, {@code ElementAt(MAP)},
+ * {@code Coalesce}, {@code Nvl}, {@code NullIf}, {@code ComparisonPredicate}, {@code InPredicate}).
  */
 final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Slot>> {
     private static final IvmCompositeTypeRefresher INSTANCE = new IvmCompositeTypeRefresher();
@@ -559,6 +561,27 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                 if (!(newChildren[i] instanceof ArrayItemReference)) {
                     Expression oldBody = newChildren[i];
                     Expression newBody = rewriteExpression(oldBody, slotByExprId);
+                    while (alignedItemType != null && !newBody.getDataType().equals(alignedItemType)) {
+                        Optional<DataType> widerOpt = findCommonComplexType(
+                                ImmutableList.of(alignedItemType, newBody.getDataType()));
+                        if (!widerOpt.isPresent() || widerOpt.get().equals(alignedItemType)) {
+                            break;
+                        }
+                        alignedItemType = widerOpt.get();
+                        ArrayType commonArrType = ArrayType.of(alignedItemType);
+                        for (int idx : refIndices) {
+                            ArrayItemReference ref = (ArrayItemReference) newChildren[idx];
+                            Expression arrExpr = ref.child(0);
+                            Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, commonArrType);
+                            if (alignedArr != arrExpr) {
+                                newChildren[idx] = ref.withChildren(ImmutableList.of(alignedArr));
+                                changed = true;
+                            }
+                            ArrayItemReference updatedRef = (ArrayItemReference) newChildren[idx];
+                            slotByExprId.put(updatedRef.getExprId(), updatedRef.toSlot());
+                        }
+                        newBody = rewriteExpression(oldBody, slotByExprId);
+                    }
                     if (alignedItemType != null && !newBody.getDataType().equals(alignedItemType)) {
                         newBody = TypeCoercionUtils.castIfNotMatchType(newBody, alignedItemType);
                     }

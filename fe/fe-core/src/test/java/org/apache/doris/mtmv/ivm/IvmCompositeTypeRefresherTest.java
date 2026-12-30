@@ -467,7 +467,87 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Assertions.assertEquals(nullableArrType,
                 ((ArrayItemReference) refreshedMergeLambda.child(2)).child(0).getDataType());
         Assertions.assertEquals(nullableStruct, refreshedMergeLambda.getRetType());
-        Assertions.assertDoesNotThrow(refreshedMerge::checkLegalityBeforeTypeCoercion);
+        Assertions.assertDoesNotThrow(refreshedMerge::checkLegalityAfterRewrite);
+    }
+
+    @Test
+    void testArraySortedMergeAlignsNarrowerWiderAndOrthogonalLambdaBodies() {
+        StructType requiredV = structOf("v", IntegerType.INSTANCE, false);
+        StructType nullableV = structOf("v", IntegerType.INSTANCE, true);
+        ArrayType nullableVArr = ArrayType.of(nullableV);
+
+        SlotReference idKey = new SlotReference("id", IntegerType.INSTANCE, false);
+        SlotReference nNullable = new SlotReference("n", IntegerType.INSTANCE, true);
+        SlotReference mNullable = new SlotReference("m", IntegerType.INSTANCE, true);
+        LogicalEmptyRelation leaf = new LogicalEmptyRelation(
+                new RelationId(315), ImmutableList.of(idKey, nNullable, mNullable));
+
+        Expression widenedArr = new Array(new CreateNamedStruct(new StringLiteral("v"), nNullable));
+        Expression keyArr = new Array(new CreateNamedStruct(new StringLiteral("v"), idKey));
+        Expression constStruct = new CreateNamedStruct(new StringLiteral("v"), new IntegerLiteral(0));
+        Expression outerWidenedStruct = new CreateNamedStruct(new StringLiteral("v"), nNullable);
+
+        // Case 1: Lambda body narrower than alignedItemType (constStruct vs widenedArr) -> body cast widened.
+        ArrayItemReference c1Left = new ArrayItemReference("a", widenedArr);
+        ArrayItemReference c1Right = new ArrayItemReference("b", keyArr);
+        Lambda c1Lambda = new Lambda(ImmutableList.of("a", "b"), constStruct, ImmutableList.of(c1Left, c1Right));
+        Alias c1Alias = new Alias(new ArraySortedMerge(c1Lambda, BooleanLiteral.TRUE), "sm_narrow_body");
+
+        // Case 2: Lambda body wider than BOTH input arrays (captures outer stream-widened nNullable) ->
+        // fixed-point loop widens both input arrays and ArrayItemSlots instead of narrowing CheckCast.
+        ArrayItemReference c2Left = new ArrayItemReference("a", keyArr);
+        ArrayItemReference c2Right = new ArrayItemReference("b", keyArr);
+        Lambda c2Lambda = new Lambda(ImmutableList.of("a", "b"),
+                new If(BooleanLiteral.TRUE, outerWidenedStruct, constStruct),
+                ImmutableList.of(c2Left, c2Right));
+        Alias c2Alias = new Alias(new ArraySortedMerge(c2Lambda, BooleanLiteral.TRUE), "sm_wider_body");
+
+        // Case 3: Orthogonal fields widened (array widens field 'a', lambda body widens field 'b').
+        StructType bothNullable = new StructType(ImmutableList.of(
+                new StructField("a", IntegerType.INSTANCE, true, ""),
+                new StructField("b", IntegerType.INSTANCE, true, "")));
+        Expression arrWidensA = new Array(new CreateNamedStruct(
+                new StringLiteral("a"), nNullable, new StringLiteral("b"), idKey));
+        Expression arrNeither = new Array(new CreateNamedStruct(
+                new StringLiteral("a"), idKey, new StringLiteral("b"), idKey));
+        Expression bodyWidensB = new CreateNamedStruct(
+                new StringLiteral("a"), idKey, new StringLiteral("b"), mNullable);
+        ArrayItemReference c3Left = new ArrayItemReference("a", arrWidensA);
+        ArrayItemReference c3Right = new ArrayItemReference("b", arrNeither);
+        Lambda c3Lambda = new Lambda(ImmutableList.of("a", "b"), bodyWidensB, ImmutableList.of(c3Left, c3Right));
+        Alias c3Alias = new Alias(new ArraySortedMerge(c3Lambda, BooleanLiteral.TRUE), "sm_orthogonal");
+
+        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(c1Alias, c2Alias, c3Alias), leaf);
+        LogicalProject<?> refreshed = Assertions.assertInstanceOf(
+                LogicalProject.class, IvmCompositeTypeRefresher.refresh(project));
+
+        ArraySortedMerge m1 = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(0)).child());
+        Lambda l1 = Assertions.assertInstanceOf(Lambda.class, m1.child(0));
+        Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l1.child(1)).child(0).getDataType());
+        Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l1.child(2)).child(0).getDataType());
+        Assertions.assertEquals(nullableV, l1.getRetType());
+        Assertions.assertInstanceOf(Cast.class, l1.getLambdaFunction());
+        Assertions.assertDoesNotThrow(m1::checkLegalityAfterRewrite);
+
+        ArraySortedMerge m2 = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(1)).child());
+        Lambda l2 = Assertions.assertInstanceOf(Lambda.class, m2.child(0));
+        Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l2.child(1)).child(0).getDataType());
+        Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l2.child(2)).child(0).getDataType());
+        Assertions.assertEquals(nullableV, l2.getRetType());
+        Assertions.assertTrue(CheckCast.check(requiredV, nullableV, true));
+        Assertions.assertDoesNotThrow(m2::checkLegalityAfterRewrite);
+
+        ArraySortedMerge m3 = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(2)).child());
+        Lambda l3 = Assertions.assertInstanceOf(Lambda.class, m3.child(0));
+        Assertions.assertEquals(ArrayType.of(bothNullable),
+                ((ArrayItemReference) l3.child(1)).child(0).getDataType());
+        Assertions.assertEquals(ArrayType.of(bothNullable),
+                ((ArrayItemReference) l3.child(2)).child(0).getDataType());
+        Assertions.assertEquals(bothNullable, l3.getRetType());
+        Assertions.assertDoesNotThrow(m3::checkLegalityAfterRewrite);
     }
 
     @Test

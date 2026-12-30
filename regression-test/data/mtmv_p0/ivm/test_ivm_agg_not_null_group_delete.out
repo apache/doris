@@ -110,6 +110,7 @@
 -- !after_multi_row_if_struct --
 2	{"lo":55}
 3	{"lo":0}
+4	{"lo":0}
 
 -- !empty_max_int --
 

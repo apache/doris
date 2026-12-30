@@ -1480,9 +1480,12 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertTrue(deltaAgg.getGroupByExpressions().get(0).nullable(),
                 "deltaAgg groupBy slot must be refreshed from stream scan child");
         LogicalJoin<?, ?> applyJoin = getJoin(result);
+        Assertions.assertEquals(2, applyJoin.getHashJoinConjuncts().size());
         Assertions.assertTrue(applyJoin.getHashJoinConjuncts().stream()
+                        .filter(c -> !c.toSql().contains(Column.IVM_ROW_ID_COL))
                         .anyMatch(c -> c instanceof NullSafeEqual),
                 "apply RIGHT OUTER JOIN must use NullSafeEqual once buildDeltaSubPlan widens group key k");
+        Assertions.assertTrue(applyJoin.getHashJoinConjuncts().stream().noneMatch(EqualTo.class::isInstance));
         new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
     }
 

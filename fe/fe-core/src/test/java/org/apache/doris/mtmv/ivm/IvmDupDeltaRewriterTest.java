@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -45,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
@@ -65,6 +67,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -331,12 +334,14 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
         StructType nullableStrStruct = new StructType(ImmutableList.of(
                 new StructField("c", name.getDataType(), true, "")));
 
+        LogicalFilter<?> filter = new LogicalFilter<>(
+                ImmutableSet.of(new GreaterThan(name, new VarcharLiteral("a"))), scan);
         Alias rawStruct = new Alias(new CreateNamedStruct(new StringLiteral("c"), name), "st_raw");
         Alias ifStruct = new Alias(new If(BooleanLiteral.TRUE,
                 new CreateNamedStruct(new StringLiteral("c"), name),
                 new CreateNamedStruct(new StringLiteral("c"), new Cast(new VarcharLiteral("x"), name.getDataType()))),
                 "st_if");
-        LogicalProject<?> innerProj = new LogicalProject<>(ImmutableList.of(id, rawStruct, ifStruct), scan);
+        LogicalProject<?> innerProj = new LogicalProject<>(ImmutableList.of(id, rawStruct, ifStruct), filter);
 
         // Simulate BindSink adapter project wrapping CTAS-widened Cast(..., STRUCT<c:VARCHAR(65533) NOT NULL>).
         LogicalProject<?> sinkProj = new LogicalProject<>(ImmutableList.of(
@@ -360,7 +365,14 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
         Assertions.assertEquals(nullableStrStruct, alignedIf.child(2).getDataType());
         Assertions.assertInstanceOf(Cast.class, alignedIf.child(2));
 
-        // Verify projectArmToUnionOutputs refreshes stream-widened slots in UNION ALL arms.
+        // Verify AdjustNullable(true) on the detail path refreshed the scalar predicate slot inside LogicalFilter.
+        LogicalFilter<?> rewrittenFilter = Assertions.assertInstanceOf(LogicalFilter.class, rewrittenInner.child());
+        GreaterThan filterPred = Assertions.assertInstanceOf(
+                GreaterThan.class, rewrittenFilter.getConjuncts().iterator().next());
+        Assertions.assertTrue(filterPred.left().nullable(),
+                "AdjustNullable(true) on detail path must widen non-key predicate slot inside LogicalFilter");
+
+        // Verify projectArmToUnionOutputs refreshes stream-widened slots in UNION ALL arms even BEFORE AdjustNullable.
         LogicalOlapScan scanA = buildScanWithNonKeyNotNullColumn(717, "dup_union_a", KeysType.DUP_KEYS);
         LogicalOlapScan scanB = buildScanWithNonKeyNotNullColumn(718, "dup_union_b", KeysType.DUP_KEYS);
         Slot aId = scanA.getOutput().get(0);
@@ -380,13 +392,17 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
                 ImmutableList.of(scanA, scanB));
         MTMV unionMtmv = dupMtmvWithPendingRows(union, 717_001L,
                 ImmutableList.of(scanA.getTable(), scanB.getTable()));
-        Plan unionDelta = generateDelta(union, unionMtmv);
-        LogicalUnion rewrittenUnion = (LogicalUnion) unionDelta.collectFirst(LogicalUnion.class::isInstance)
+        IvmIncrRefreshContext rawUnionCtx = new IvmIncrRefreshContext(
+                unionMtmv, newConnectContext(), new IvmRewriteResult(), false);
+        Plan rawUnionDelta = IvmDupDeltaRewriter.generateIncrRefreshPlan(
+                union, rawUnionCtx, Collections.emptyMap())
+                .orElseThrow(() -> new AssertionError("expected non-empty raw union delta"));
+        LogicalUnion rawRewrittenUnion = (LogicalUnion) rawUnionDelta.collectFirst(LogicalUnion.class::isInstance)
                 .orElseThrow(() -> new AssertionError("missing LogicalUnion"));
-        LogicalProject<?> arm0Proj = Assertions.assertInstanceOf(LogicalProject.class, rewrittenUnion.child(0));
+        LogicalProject<?> arm0Proj = Assertions.assertInstanceOf(LogicalProject.class, rawRewrittenUnion.child(0));
         Alias arm0NameAlias = Assertions.assertInstanceOf(Alias.class, arm0Proj.getProjects().get(1));
         Assertions.assertTrue(arm0NameAlias.child().nullable(),
-                "projectArmToUnionOutputs must reference stream-widened child slot");
+                "projectArmToUnionOutputs must reference stream-widened child slot before AdjustNullable");
     }
 
     private Plan generateDelta(Plan query, MTMV mtmv) {
