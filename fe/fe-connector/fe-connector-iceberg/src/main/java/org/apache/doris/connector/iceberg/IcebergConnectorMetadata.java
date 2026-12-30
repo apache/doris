@@ -89,7 +89,6 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
@@ -2911,13 +2910,18 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
+                Optional<String> version = metadataVersion(table, iceHandle);
+                if (version.isEmpty()) {
+                    return Optional.of(buildMvccPartitionView(table, iceHandle));
+                }
                 // Spec and format changes can leave the snapshot and schema ids intact. Reserve the low bit
                 // for format support so an upgrade cannot reuse a derived view with a now-unsupported estimate.
                 boolean hasSupportedRowCountFormat =
                         iceHandle.getSnapshotId() >= 0 && IcebergPartitionUtils.supportsRangeRowCount(table);
                 long generation = 2L * table.spec().specId() + (hasSupportedRowCountFormat ? 1 : 0);
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(), generation);
+                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
+                        generation, version.get());
                 return Optional.of(mvccPartitionViewCache.get(key,
                         () -> buildMvccPartitionView(table, iceHandle)));
             });
@@ -2973,17 +2977,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private static Optional<String> metadataVersion(Table table, IcebergTableHandle handle) {
-        // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
-        if (!(table instanceof BaseTable)) {
-            return Optional.empty();
-        }
-        TableMetadata metadata = ((BaseTable) table).operations().current();
-        String location = metadata.metadataFileLocation();
-        if (location == null) {
-            return Optional.empty();
-        }
-        return Optional.of(metadata.uuid() + ":" + handle.getSnapshotId() + ":"
-                + handle.getSchemaId() + ":" + location);
+        return IcebergPartitionCache.metadataVersion(table, handle.getSnapshotId(), handle.getSchemaId());
     }
 
     @Override
@@ -3034,9 +3028,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return listPartitionsUncached(session, iceHandle);
                 }
                 Table table = resolveTableForRead(session, iceHandle);
+                Optional<String> version = metadataVersion(table, iceHandle);
+                if (version.isEmpty()) {
+                    return listPartitions(table, iceHandle);
+                }
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        table.spec().specId());
+                        table.spec().specId(), version.get());
                 // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
                 // cache generation; omitting it can retain a stale derived view for the full cache TTL.
                 return listPartitionsViewCache.get(key, () -> listPartitions(table, iceHandle));

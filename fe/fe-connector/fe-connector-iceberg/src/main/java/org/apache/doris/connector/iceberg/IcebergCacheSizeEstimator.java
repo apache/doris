@@ -154,7 +154,8 @@ final class IcebergCacheSizeEstimator {
     }
 
     static long estimatePartitionKey(Key key) {
-        return Math.max(add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id)),
+        long bytes = add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id));
+        return Math.max(add(bytes, JvmSizeUtils.stringSize(key.metadataVersion)),
                 ReflectiveObjectSizeEstimator.estimate(key));
     }
 
@@ -226,7 +227,7 @@ final class IcebergCacheSizeEstimator {
     }
 
     private static long estimateConnectorTableKey(ConnectorTableKey key) {
-        long bytes = CONNECTOR_TABLE_KEY_SHALLOW_BYTES;
+        long bytes = add(CONNECTOR_TABLE_KEY_SHALLOW_BYTES, JvmSizeUtils.stringSize(key.getMetadataVersion()));
         bytes = add(bytes, JvmSizeUtils.stringSize(key.getDb()));
         return add(bytes, JvmSizeUtils.stringSize(key.getTable()));
     }

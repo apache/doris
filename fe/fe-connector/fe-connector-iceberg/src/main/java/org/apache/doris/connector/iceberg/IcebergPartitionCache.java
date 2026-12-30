@@ -26,17 +26,21 @@ import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg table's raw partition list (PERF-02), keyed by {@code (TableIdentifier,
- * snapshotId, schemaId, specId)}. Restores the partition-info half of the legacy
+ * snapshotId, schemaId, specId, metadataVersion)}. Restores the partition-info half of the legacy
  * {@code IcebergExternalMetaCache} that the SPI
  * cutover dropped: the analysis-phase PARTITIONS metadata-table scan
  * ({@link IcebergPartitionUtils#loadRawPartitionsUncached}, which the iceberg SDK materializes by reading EVERY
@@ -62,14 +66,36 @@ import java.util.function.Supplier;
  */
 final class IcebergPartitionCache {
 
-    /** Immutable composite key: partition projection depends on the snapshot and current schema/spec metadata. */
+    // Expiring an origin snapshot changes PARTITIONS without changing the selected snapshot or default spec.
+    // Keep the shared scan and both derived views on the same publication as the FE conversion token.
+    static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId) {
+        // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
+        if (!(table instanceof BaseTable)) {
+            return Optional.empty();
+        }
+        TableMetadata metadata = ((BaseTable) table).operations().current();
+        String location = metadata.metadataFileLocation();
+        if (location == null) {
+            return Optional.empty();
+        }
+        return Optional.of(metadata.uuid() + ":" + snapshotId + ":"
+                + schemaId + ":" + location);
+    }
+
+    /** Immutable composite key for a partition projection at one metadata publication. */
     static final class Key {
         final TableIdentifier id;
         final long snapshotId;
         final int schemaId;
         final int specId;
+        final String metadataVersion;
 
         Key(TableIdentifier id, long snapshotId, int schemaId, int specId) {
+            this(id, snapshotId, schemaId, specId, null);
+        }
+
+        Key(TableIdentifier id, long snapshotId, int schemaId, int specId, String metadataVersion) {
+            this.metadataVersion = metadataVersion;
             this.id = id;
             this.snapshotId = snapshotId;
             this.schemaId = schemaId;
@@ -88,12 +114,13 @@ final class IcebergPartitionCache {
             return snapshotId == that.snapshotId
                     && schemaId == that.schemaId
                     && specId == that.specId
+                    && Objects.equals(metadataVersion, that.metadataVersion)
                     && Objects.equals(id, that.id);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, snapshotId, schemaId, specId);
+            return Objects.hash(id, snapshotId, schemaId, specId, metadataVersion);
         }
     }
 

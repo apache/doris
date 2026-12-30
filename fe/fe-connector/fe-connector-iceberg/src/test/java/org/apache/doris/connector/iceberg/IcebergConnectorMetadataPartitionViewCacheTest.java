@@ -41,6 +41,7 @@ import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -519,21 +520,73 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertSame(beforeView, md.getMvccPartitionView(before, pinned).orElseThrow());
 
         ConnectorMvccPartitionView warm = md.getMvccPartitionView(after, pinned).orElseThrow();
-        Assertions.assertSame(beforeView, warm);
-        Assertions.assertEquals(1, raw.loadCountForTest());
+        Assertions.assertNotSame(beforeView, warm);
+        Assertions.assertEquals(rowCounts(beforeView), rowCounts(warm));
+        Assertions.assertEquals(snapshotId, warm.getPartitions().get(0).getFreshnessValue());
+        Assertions.assertEquals(2, raw.loadCountForTest());
+        Assertions.assertSame(warm, md.getMvccPartitionView(after, pinned).orElseThrow());
 
+        derived.invalidateTable("db1", "t1");
+        Assertions.assertEquals(warm, md.getMvccPartitionView(after, pinned).orElseThrow());
+        Assertions.assertEquals(2, raw.loadCountForTest(), "reuse raw partitions from this publication");
         derived.invalidateTable("db1", "t1");
         raw.invalidate(id);
         ConnectorMvccPartitionView cold = md.getMvccPartitionView(after, pinned).orElseThrow();
         Assertions.assertEquals(afterVersion, md.getPartitionViewVersion(after, pinned).orElseThrow());
-        Assertions.assertEquals(mvccNames(Optional.of(warm)), mvccNames(Optional.of(cold)));
-        for (int i = 0; i < warm.getPartitions().size(); i++) {
-            ConnectorMvccPartition warmPartition = warm.getPartitions().get(i);
-            ConnectorMvccPartition coldPartition = cold.getPartitions().get(i);
-            Assertions.assertEquals(warmPartition.getLowerBound(), coldPartition.getLowerBound());
-            Assertions.assertEquals(warmPartition.getUpperBound(), coldPartition.getUpperBound());
-            Assertions.assertEquals(warmPartition.getEstimatedRowCount(), coldPartition.getEstimatedRowCount());
+        Assertions.assertEquals(warm, cold, "names, bounds, freshness and estimates must all match");
+        Assertions.assertEquals(3, raw.loadCountForTest());
+    }
+
+    @Test
+    public void expiredNullResolutionDoesNotReopenManifests() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA,
+                PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build());
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/null.parquet")
+                .withPartition(new PartitionData(table.spec().partitionType())).withRecordCount(10)
+                .withFileSizeInBytes(100).withFormat(FileFormat.PARQUET).build()).commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_month").addField(Expressions.year("ts")).commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/year.parquet", "ts_year=55")).commit();
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), null, raw, null, mvccCache(), listCache());
+        IcebergTableHandle pin = handle().withSnapshot(table.currentSnapshot().snapshotId(), null,
+                table.schema().schemaId());
+        List<ConnectorPartitionInfo> before = md.listPartitions(null, pin, Optional.empty());
+
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        List<ManifestFile> manifests = table.currentSnapshot().allManifests(table.io());
+        Assertions.assertEquals(2, manifests.size());
+        List<AtomicInteger> opens = new ArrayList<>();
+        FileIO io = table.io();
+        for (ManifestFile manifest : manifests) {
+            AtomicInteger count = new AtomicInteger();
+            opens.add(count);
+            io = withInputStreamHook(io, manifest.path(), stream -> {
+                count.incrementAndGet();
+                return stream;
+            });
         }
+        ops.table = new BaseTable(new StaticTableOperations(published, io), table.name());
+        List<ConnectorPartitionInfo> after = md.listPartitions(null, pin, Optional.empty());
+        Assertions.assertNotSame(before, after);
+        Assertions.assertSame(after, md.listPartitions(null, pin, Optional.empty()));
+        List<String> names = List.of("ts_month=null", "ts_year=55");
+        Assertions.assertEquals(names, after.stream().map(ConnectorPartitionInfo::getPartitionName).sorted().toList());
+        Assertions.assertEquals(names, md.listPartitionNames(null, pin).stream().sorted().toList());
+        Assertions.assertEquals(names, mvccNames(md.getMvccPartitionView(null, pin)));
+        Assertions.assertEquals(2, raw.loadCountForTest(), "one shared load per metadata publication");
+        Assertions.assertEquals(List.of(1, 1), opens.stream().map(AtomicInteger::get).toList());
     }
 
     @Test
@@ -568,7 +621,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table));
         Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
-        Assertions.assertEquals(1, raw.loadCountForTest());
+        Assertions.assertEquals(2, raw.loadCountForTest(), "metadata publication changed");
     }
 
     @Test
@@ -594,7 +647,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table));
         Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
-        Assertions.assertEquals(1, raw.loadCountForTest());
+        Assertions.assertEquals(2, raw.loadCountForTest(), "metadata publication changed");
     }
 
     @Test
@@ -625,7 +678,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         ConnectorMvccPartitionView v4 = md.getMvccPartitionView(newV4, pin).orElseThrow();
         Assertions.assertEquals(unknown, rowCounts(v4), "v4 must not reuse the cached v3 count");
         Assertions.assertSame(v4, md.getMvccPartitionView(newV4, pin).orElseThrow());
-        Assertions.assertEquals(1, raw.loadCountForTest(), "format gating must reuse the raw cache");
+        Assertions.assertEquals(2, raw.loadCountForTest(), "v4 reads its own metadata publication");
 
         raw.invalidate(id);
         derived.invalidateTable("db1", "t1");
@@ -634,7 +687,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(v3Version, md.getPartitionViewVersion(oldV3, pin).orElseThrow());
         Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(md.getMvccPartitionView(oldV3, pin).orElseThrow()));
-        Assertions.assertEquals(2, raw.loadCountForTest(), "v3 must also reuse the raw cache warmed by v4");
+        Assertions.assertEquals(4, raw.loadCountForTest(), "the old statement still reads the v3 publication");
     }
 
     private static List<Long> rowCounts(ConnectorMvccPartitionView view) {

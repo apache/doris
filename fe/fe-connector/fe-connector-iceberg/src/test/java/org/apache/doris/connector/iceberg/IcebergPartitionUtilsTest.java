@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
@@ -245,6 +246,137 @@ public class IcebergPartitionUtilsTest {
         Assertions.assertEquals(1, table.spec().specId());
         appendRangeFile(table, table.spec(), "ts_month=649", 5000);
         assertSingleRangeRowCount(table, 5000);
+    }
+
+    @Test
+    public void expiredMonthOverwriteCannotReuseTheEnclosedDayVersion() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        PartitionSpec month = table.spec();
+        DataFile original = rangeFile(month, "ts_month=648", 10);
+        table.newFastAppend().appendFile(rangeFile(day, "ts_day=2024-01-02", 100))
+                .appendFile(original).commit();
+        long refreshed = table.currentSnapshot().snapshotId();
+        Assertions.assertEquals(refreshed, IcebergPartitionUtils.buildMvccPartitionView(table, refreshed)
+                .getPartitions().get(0).getFreshnessValue());
+        table.newOverwrite().deleteFile(original).addFile(rangeFile(month, "ts_month=648", 30)).commit();
+        long overwrite = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, month, "ts_month=649", 1);
+        long pin = table.currentSnapshot().snapshotId();
+        table.expireSnapshots().expireSnapshotId(overwrite).cleanExpiredFiles(false).commit();
+        Assertions.assertNotNull(table.snapshot(refreshed));
+        Assertions.assertNull(table.snapshot(overwrite));
+        appendRangeFile(table, month, "ts_month=650", 7);
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, pin).getPartitions();
+        Assertions.assertEquals(2, parts.size());
+        Assertions.assertEquals("ts_month=648", parts.get(0).getName());
+        Assertions.assertEquals(130L, parts.get(0).getEstimatedRowCount());
+        Assertions.assertEquals(pin, parts.get(0).getFreshnessValue());
+    }
+
+    private static DataFile nullTimeFile(PartitionSpec spec) {
+        return DataFiles.builder(spec).withPath("s3://b/null-" + spec.specId() + ".parquet")
+                .withFileSizeInBytes(100).withRecordCount(3).withPartition(new PartitionData(spec.partitionType()))
+                .withFormat(FileFormat.PARQUET).build();
+    }
+
+    @Test
+    public void expiredNullMonthDoesNotBecomeTheFirstManifestSpec() {
+        for (boolean dropUnused : List.of(false, true)) {
+            PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+            Table table = tableWith(RELATED_SCHEMA, day);
+            table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+            table.newFastAppend().appendFile(nullTimeFile(table.spec())).commit();
+            long origin = table.currentSnapshot().snapshotId();
+            appendRangeFile(table, table.spec(), "ts_month=648", 10);
+            table.updateSpec().removeField("ts_month").addField(Expressions.year("ts")).commit();
+            appendRangeFile(table, table.spec(), "ts_year=55", 7);
+            long pin = table.currentSnapshot().snapshotId();
+            TableIdentifier id = TableIdentifier.of("db1", "t");
+            IcebergPartitionCache cache = new IcebergPartitionCache(3600, 10);
+            List<String> names = List.of("ts_month=648", "ts_month=null", "ts_year=55");
+            Assertions.assertEquals(names, IcebergPartitionUtils.listPartitionNames(table, id, cache)
+                    .stream().sorted().toList());
+
+            table.expireSnapshots().expireSnapshotId(origin).cleanExpiredMetadata(dropUnused)
+                    .cleanExpiredFiles(false).commit();
+            Assertions.assertEquals(!dropUnused, table.specs().containsKey(0));
+            Assertions.assertNull(table.snapshot(origin));
+            Assertions.assertEquals(names, IcebergPartitionUtils.listPartitionNames(table, id, cache)
+                    .stream().sorted().toList());
+            cache.invalidate(id);
+            Assertions.assertEquals(names, IcebergPartitionUtils.listPartitions(table, pin, id, cache)
+                    .stream().map(ConnectorPartitionInfo::getPartitionName).sorted().toList());
+            List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache)
+                    .getPartitions();
+            Assertions.assertEquals(names, parts.stream().map(ConnectorMvccPartition::getName).toList());
+            Assertions.assertTrue(parts.stream().allMatch(
+                    part -> part.getEstimatedRowCount() == ConnectorPartitionInfo.UNKNOWN));
+        }
+    }
+
+    @Test
+    public void expiredNullWithAmbiguousFieldsAndNoReportedSpecFailsExplicitly() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        PartitionSpec month = table.spec();
+        table.updateSpec().removeField("ts_month").addField(Expressions.year("ts")).commit();
+        table.newFastAppend().appendFile(nullTimeFile(month)).appendFile(nullTimeFile(table.spec())).commit();
+        long origin = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, table.spec(), "ts_year=55", 7);
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        Assertions.assertFalse(table.specs().containsKey(0));
+        IcebergPartitionCache cache = new IcebergPartitionCache(3600, 10);
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> IcebergPartitionUtils.listPartitionNames(table, TableIdentifier.of("db1", "t"), cache));
+        Assertions.assertTrue(failure.getMessage().contains("Cannot determine the partition spec"));
+        Assertions.assertEquals(0, cache.size());
+    }
+
+    @Test
+    public void recoveredDayOnlyChangesRangeProjection() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
+        Table table = tableWith(schema, PartitionSpec.builderFor(schema).year("dt").build());
+        table.updateSpec().removeField("dt_year").addField(Expressions.day("dt")).commit();
+        appendRangeFile(table, table.spec(), "dt_day=2024-01-02", 10);
+        long origin = table.currentSnapshot().snapshotId();
+        table.newFastAppend().appendFile(nullTimeFile(table.spec())).commit();
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        IcebergPartitionCache cache = new IcebergPartitionCache(3600, 10);
+
+        List<ConnectorMvccPartition> ranges = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache)
+                .getPartitions();
+        Assertions.assertEquals(List.of("dt_day=19724", "dt_day=null"),
+                ranges.stream().map(ConnectorMvccPartition::getName).toList());
+        Assertions.assertEquals(List.of("2024-01-02"), ranges.get(0).getLowerBound());
+        Assertions.assertEquals(List.of("2024-01-03"), ranges.get(0).getUpperBound());
+        List<ConnectorPartitionInfo> listed = IcebergPartitionUtils.listPartitions(table, pin, id, cache);
+        Assertions.assertEquals(2, listed.size());
+        for (ConnectorPartitionInfo partition : listed) {
+            Assertions.assertTrue(partition.getPartitionValues().containsKey("dt"));
+            Assertions.assertNull(partition.getPartitionValues().get("dt"));
+            Assertions.assertEquals(List.of(true), partition.getPartitionValueNullFlags());
+        }
+        Assertions.assertEquals(List.of("dt_day=null", "dt_year=null"),
+                IcebergPartitionUtils.listPartitionNames(table, id, cache).stream().sorted().toList());
+        Assertions.assertEquals(1, cache.loadCountForTest());
+
+        // Once the SDK fallback spec is gone, the actual DAY of a DATE can be rendered losslessly.
+        table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        Assertions.assertFalse(table.specs().containsKey(0));
+        ConnectorPartitionInfo day = IcebergPartitionUtils.listPartitions(table, pin, id, cache).stream()
+                .filter(part -> part.getPartitionName().equals("dt_day=19724")).findFirst().orElseThrow();
+        Assertions.assertEquals("2024-01-02", day.getPartitionValues().get("dt"));
+        Assertions.assertEquals(List.of("2024-01-02"), day.getOrderedPartitionValues());
+        Assertions.assertEquals(List.of(false), day.getPartitionValueNullFlags());
+        Assertions.assertEquals(ranges, IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache)
+                .getPartitions());
+        Assertions.assertEquals(2, cache.loadCountForTest());
     }
 
     @Test
