@@ -307,7 +307,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
             for (int j = 0; j < numCols; j++) {
                 SlotReference slot = childSlots.get(j);
                 if (colNeedsAlign[j] && !slot.getDataType().equals(commonTypes[j])) {
-                    Expression casted = TypeCoercionUtils.castIfNotMatchType(slot, commonTypes[j]);
+                    Expression casted = TypeCoercionUtils.castIfNotSameType(slot, commonTypes[j]);
                     Alias alias = new Alias(casted, slot.getName());
                     projExprs.add(alias);
                     alignedSlots.add((SlotReference) alias.toSlot());
@@ -329,7 +329,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                 NamedExpression expr = row.get(j);
                 if (colNeedsAlign[j] && !expr.getDataType().equals(commonTypes[j])) {
                     Expression inner = expr instanceof Alias ? ((Alias) expr).child() : expr;
-                    Expression casted = TypeCoercionUtils.castIfNotMatchType(inner, commonTypes[j]);
+                    Expression casted = TypeCoercionUtils.castIfNotSameType(inner, commonTypes[j]);
                     alignedRow.add(expr instanceof Alias
                             ? new Alias(expr.getExprId(), casted, expr.getName())
                             : new Alias(casted, expr.getName()));
@@ -502,6 +502,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         Map<ExprId, Slot> previousBindings = new HashMap<>();
         boolean changed = false;
         try {
+            Expression[] baseArrayExprs = new Expression[lambda.arity()];
             List<Integer> refIndices = new ArrayList<>();
             for (int i = 0; i < lambda.arity(); i++) {
                 Expression child = lambda.child(i);
@@ -513,6 +514,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                     if (newRef != ref) {
                         changed = true;
                     }
+                    baseArrayExprs[i] = newRef.child(0);
                     newChildren[i] = newRef;
                     refIndices.add(i);
                 } else {
@@ -525,7 +527,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                 boolean allArrays = true;
                 boolean hasComplex = false;
                 for (int idx : refIndices) {
-                    Expression arrExpr = ((ArrayItemReference) newChildren[idx]).child(0);
+                    Expression arrExpr = baseArrayExprs[idx];
                     if (!(arrExpr.getDataType() instanceof ArrayType)) {
                         allArrays = false;
                         break;
@@ -541,9 +543,9 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                         ArrayType commonArrType = ArrayType.of(alignedItemType);
                         for (int idx : refIndices) {
                             ArrayItemReference ref = (ArrayItemReference) newChildren[idx];
-                            Expression arrExpr = ref.child(0);
-                            Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, commonArrType);
-                            if (alignedArr != arrExpr) {
+                            Expression baseArr = baseArrayExprs[idx];
+                            Expression alignedArr = TypeCoercionUtils.castIfNotSameType(baseArr, commonArrType);
+                            if (alignedArr != ref.child(0)) {
                                 newChildren[idx] = ref.withChildren(ImmutableList.of(alignedArr));
                                 changed = true;
                             }
@@ -571,9 +573,9 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                         ArrayType commonArrType = ArrayType.of(alignedItemType);
                         for (int idx : refIndices) {
                             ArrayItemReference ref = (ArrayItemReference) newChildren[idx];
-                            Expression arrExpr = ref.child(0);
-                            Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, commonArrType);
-                            if (alignedArr != arrExpr) {
+                            Expression baseArr = baseArrayExprs[idx];
+                            Expression alignedArr = TypeCoercionUtils.castIfNotSameType(baseArr, commonArrType);
+                            if (alignedArr != ref.child(0)) {
                                 newChildren[idx] = ref.withChildren(ImmutableList.of(alignedArr));
                                 changed = true;
                             }
@@ -583,7 +585,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
                         newBody = rewriteExpression(oldBody, slotByExprId);
                     }
                     if (alignedItemType != null && !newBody.getDataType().equals(alignedItemType)) {
-                        newBody = TypeCoercionUtils.castIfNotMatchType(newBody, alignedItemType);
+                        newBody = TypeCoercionUtils.castIfNotSameType(newBody, alignedItemType);
                     }
                     if (newBody != oldBody) {
                         changed = true;
@@ -679,8 +681,8 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
             return expr;
         }
         DataType commonElem = commonOpt.get();
-        Expression alignedArr = TypeCoercionUtils.castIfNotMatchType(arrExpr, ArrayType.of(commonElem));
-        Expression alignedElem = TypeCoercionUtils.castIfNotMatchType(elemExpr, commonElem);
+        Expression alignedArr = TypeCoercionUtils.castIfNotSameType(arrExpr, ArrayType.of(commonElem));
+        Expression alignedElem = TypeCoercionUtils.castIfNotSameType(elemExpr, commonElem);
         return (alignedArr != arrExpr || alignedElem != elemExpr)
                 ? expr.withChildren(ImmutableList.of(alignedArr, alignedElem)) : expr;
     }
@@ -699,9 +701,9 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
             return expr;
         }
         DataType commonKey = commonOpt.get();
-        Expression alignedMap = TypeCoercionUtils.castIfNotMatchType(
+        Expression alignedMap = TypeCoercionUtils.castIfNotSameType(
                 mapExpr, MapType.of(commonKey, mapType.getValueType()));
-        Expression alignedKey = TypeCoercionUtils.castIfNotMatchType(keyExpr, commonKey);
+        Expression alignedKey = TypeCoercionUtils.castIfNotSameType(keyExpr, commonKey);
         return (alignedMap != mapExpr || alignedKey != keyExpr)
                 ? expr.withChildren(ImmutableList.of(alignedMap, alignedKey)) : expr;
     }
@@ -743,7 +745,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         boolean changed = false;
         if (newValue != null) {
             Expression alignedVal = operandCommon != null
-                    ? TypeCoercionUtils.castIfNotMatchType(newValue, operandCommon) : newValue;
+                    ? TypeCoercionUtils.castIfNotSameType(newValue, operandCommon) : newValue;
             changed |= alignedVal != newValue;
             newChildren.add(alignedVal);
         }
@@ -751,9 +753,9 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
             Expression op = clause.getOperand();
             Expression res = clause.getResult();
             Expression alignedOp = operandCommon != null
-                    ? TypeCoercionUtils.castIfNotMatchType(op, operandCommon) : op;
+                    ? TypeCoercionUtils.castIfNotSameType(op, operandCommon) : op;
             Expression alignedRes = resultCommon != null
-                    ? TypeCoercionUtils.castIfNotMatchType(res, resultCommon) : res;
+                    ? TypeCoercionUtils.castIfNotSameType(res, resultCommon) : res;
             if (alignedOp != op || alignedRes != res) {
                 changed = true;
                 newChildren.add(new WhenClause(alignedOp, alignedRes));
@@ -764,7 +766,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         if (defaultOpt.isPresent()) {
             Expression def = defaultOpt.get();
             Expression alignedDef = resultCommon != null
-                    ? TypeCoercionUtils.castIfNotMatchType(def, resultCommon) : def;
+                    ? TypeCoercionUtils.castIfNotSameType(def, resultCommon) : def;
             changed |= alignedDef != def;
             newChildren.add(alignedDef);
         }
@@ -788,7 +790,7 @@ final class IvmCompositeTypeRefresher extends DefaultPlanRewriter<Map<ExprId, Sl
         boolean changed = false;
         for (int idx : indices) {
             Expression child = newChildren.get(idx);
-            Expression aligned = TypeCoercionUtils.castIfNotMatchType(child, common);
+            Expression aligned = TypeCoercionUtils.castIfNotSameType(child, common);
             if (aligned != child) {
                 changed = true;
                 newChildren.set(idx, aligned);

@@ -72,6 +72,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -479,8 +480,6 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         SlotReference idKey = new SlotReference("id", IntegerType.INSTANCE, false);
         SlotReference nNullable = new SlotReference("n", IntegerType.INSTANCE, true);
         SlotReference mNullable = new SlotReference("m", IntegerType.INSTANCE, true);
-        LogicalEmptyRelation leaf = new LogicalEmptyRelation(
-                new RelationId(315), ImmutableList.of(idKey, nNullable, mNullable));
 
         Expression widenedArr = new Array(new CreateNamedStruct(new StringLiteral("v"), nNullable));
         Expression keyArr = new Array(new CreateNamedStruct(new StringLiteral("v"), idKey));
@@ -493,12 +492,15 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Lambda c1Lambda = new Lambda(ImmutableList.of("a", "b"), constStruct, ImmutableList.of(c1Left, c1Right));
         Alias c1Alias = new Alias(new ArraySortedMerge(c1Lambda, BooleanLiteral.TRUE), "sm_narrow_body");
 
-        // Case 2: Lambda body wider than BOTH input arrays (captures outer stream-widened nNullable) ->
-        // fixed-point loop widens both input arrays and ArrayItemSlots instead of narrowing CheckCast.
+        // Case 2: Lambda body wider than BOTH input arrays (captures outer stream-widened nNullable)
+        // AND references ArrayItemSlot 'a' -> fixed-point loop widens both input arrays, updates
+        // slotByExprId, and re-rewrites oldBody so 'a' refreshes to nullableV without a stale Cast.
         ArrayItemReference c2Left = new ArrayItemReference("a", keyArr);
         ArrayItemReference c2Right = new ArrayItemReference("b", keyArr);
+        ArrayItemReference.ArrayItemSlot c2StaleA = new ArrayItemReference.ArrayItemSlot(
+                c2Left.getExprId(), "a", requiredV, true);
         Lambda c2Lambda = new Lambda(ImmutableList.of("a", "b"),
-                new If(BooleanLiteral.TRUE, outerWidenedStruct, constStruct),
+                new If(BooleanLiteral.TRUE, outerWidenedStruct, c2StaleA),
                 ImmutableList.of(c2Left, c2Right));
         Alias c2Alias = new Alias(new ArraySortedMerge(c2Lambda, BooleanLiteral.TRUE), "sm_wider_body");
 
@@ -517,7 +519,32 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Lambda c3Lambda = new Lambda(ImmutableList.of("a", "b"), bodyWidensB, ImmutableList.of(c3Left, c3Right));
         Alias c3Alias = new Alias(new ArraySortedMerge(c3Lambda, BooleanLiteral.TRUE), "sm_orthogonal");
 
-        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(c1Alias, c2Alias, c3Alias), leaf);
+        // Case 4: VARCHAR(10) vs STRING inside nested ARRAY<STRUCT<id, arr:ARRAY<...>>> (array & CaseWhen body).
+        StructType varcharArrStruct = new StructType(ImmutableList.of(
+                new StructField("id", IntegerType.INSTANCE, false, ""),
+                new StructField("arr", ArrayType.of(VarcharType.createVarcharType(10)), true, "")));
+        StructType stringArrStruct = new StructType(ImmutableList.of(
+                new StructField("id", IntegerType.INSTANCE, false, ""),
+                new StructField("arr", ArrayType.of(StringType.INSTANCE), true, "")));
+        SlotReference strArrSlot = new SlotReference("str_s", stringArrStruct, false);
+        SlotReference vcArrSlot = new SlotReference("vc_s", varcharArrStruct, false);
+        LogicalEmptyRelation leafWithStrings = new LogicalEmptyRelation(
+                new RelationId(316), ImmutableList.of(idKey, nNullable, mNullable, strArrSlot, vcArrSlot));
+
+        ArrayItemReference c4Left = new ArrayItemReference("a", new Array(strArrSlot));
+        ArrayItemReference c4Right = new ArrayItemReference("b", new Array(vcArrSlot));
+        Lambda c4Lambda = new Lambda(ImmutableList.of("a", "b"), vcArrSlot, ImmutableList.of(c4Left, c4Right));
+        Alias c4Alias = new Alias(new ArraySortedMerge(c4Lambda, BooleanLiteral.TRUE), "sm_vc_vs_str");
+
+        ArrayItemReference c5Left = new ArrayItemReference("a", new Array(vcArrSlot));
+        ArrayItemReference c5Right = new ArrayItemReference("b", new Array(vcArrSlot));
+        CaseWhen caseVcStr = new CaseWhen(
+                ImmutableList.of(new WhenClause(BooleanLiteral.TRUE, vcArrSlot)), strArrSlot);
+        Lambda c5Lambda = new Lambda(ImmutableList.of("a", "b"), caseVcStr, ImmutableList.of(c5Left, c5Right));
+        Alias c5Alias = new Alias(new ArraySortedMerge(c5Lambda, BooleanLiteral.TRUE), "sm_case_vc_str");
+
+        LogicalProject<?> project = new LogicalProject<>(
+                ImmutableList.of(c1Alias, c2Alias, c3Alias, c4Alias, c5Alias), leafWithStrings);
         LogicalProject<?> refreshed = Assertions.assertInstanceOf(
                 LogicalProject.class, IvmCompositeTypeRefresher.refresh(project));
 
@@ -536,7 +563,11 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l2.child(1)).child(0).getDataType());
         Assertions.assertEquals(nullableVArr, ((ArrayItemReference) l2.child(2)).child(0).getDataType());
         Assertions.assertEquals(nullableV, l2.getRetType());
-        Assertions.assertTrue(CheckCast.check(requiredV, nullableV, true));
+        If l2If = Assertions.assertInstanceOf(If.class, l2.getLambdaFunction());
+        ArrayItemReference.ArrayItemSlot refreshedA = Assertions.assertInstanceOf(
+                ArrayItemReference.ArrayItemSlot.class, l2If.child(2));
+        Assertions.assertEquals(nullableV, refreshedA.getDataType(),
+                "fixed-point loop must refresh ArrayItemSlot 'a' inside re-rewritten lambda body");
         Assertions.assertDoesNotThrow(m2::checkLegalityAfterRewrite);
 
         ArraySortedMerge m3 = Assertions.assertInstanceOf(
@@ -544,10 +575,44 @@ class IvmCompositeTypeRefresherTest extends IvmDeltaTestBase {
         Lambda l3 = Assertions.assertInstanceOf(Lambda.class, m3.child(0));
         Assertions.assertEquals(ArrayType.of(bothNullable),
                 ((ArrayItemReference) l3.child(1)).child(0).getDataType());
-        Assertions.assertEquals(ArrayType.of(bothNullable),
-                ((ArrayItemReference) l3.child(2)).child(0).getDataType());
+        Expression l3RightArr = ((ArrayItemReference) l3.child(2)).child(0);
+        Assertions.assertEquals(ArrayType.of(bothNullable), l3RightArr.getDataType());
+        Cast l3RightCast = Assertions.assertInstanceOf(Cast.class, l3RightArr);
+        Assertions.assertFalse(l3RightCast.child() instanceof Cast,
+                "orthogonal multi-iteration widening must emit a single Cast, not Cast(Cast(...))");
         Assertions.assertEquals(bothNullable, l3.getRetType());
         Assertions.assertDoesNotThrow(m3::checkLegalityAfterRewrite);
+
+        ArraySortedMerge m4 = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(3)).child());
+        Lambda l4 = Assertions.assertInstanceOf(Lambda.class, m4.child(0));
+        Assertions.assertEquals(ArrayType.of(stringArrStruct),
+                ((ArrayItemReference) l4.child(1)).child(0).getDataType());
+        Assertions.assertEquals(ArrayType.of(stringArrStruct),
+                ((ArrayItemReference) l4.child(2)).child(0).getDataType());
+        Assertions.assertEquals(stringArrStruct, l4.getRetType());
+        Assertions.assertDoesNotThrow(m4::checkLegalityAfterRewrite);
+
+        ArraySortedMerge m5 = Assertions.assertInstanceOf(
+                ArraySortedMerge.class, ((Alias) refreshed.getProjects().get(4)).child());
+        Lambda l5 = Assertions.assertInstanceOf(Lambda.class, m5.child(0));
+        CaseWhen l5Case = Assertions.assertInstanceOf(CaseWhen.class, l5.getLambdaFunction());
+        Assertions.assertEquals(stringArrStruct, l5Case.getWhenClauses().get(0).getResult().getDataType());
+        Assertions.assertEquals(stringArrStruct, l5Case.getDataType());
+        Assertions.assertEquals(ArrayType.of(stringArrStruct),
+                ((ArrayItemReference) l5.child(1)).child(0).getDataType());
+        Assertions.assertEquals(ArrayType.of(stringArrStruct),
+                ((ArrayItemReference) l5.child(2)).child(0).getDataType());
+        Assertions.assertDoesNotThrow(m5::checkLegalityAfterRewrite);
+
+        // Validate every Cast actually emitted across m1..m5 passes FE CheckCast.
+        for (Expression mergeExpr : ImmutableList.of(m1, m2, m3, m4, m5)) {
+            for (Object castObj : mergeExpr.collect(Cast.class::isInstance)) {
+                Cast emitted = (Cast) castObj;
+                Assertions.assertTrue(CheckCast.check(emitted.child().getDataType(), emitted.getDataType(), true),
+                        "emitted cast failed CheckCast: " + emitted);
+            }
+        }
     }
 
     @Test
