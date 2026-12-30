@@ -604,7 +604,7 @@ class DeltaLakeAlterTableTest {
         Assertions.assertEquals(0, snapshot.getVersion());
         StructField field = snapshot.getSchema().get("derived");
         Assertions.assertTrue(field.getMetadata().getLong(ID) > 0);
-        Assertions.assertEquals("CAST((id + 1) AS INT)", field.getMetadata().getString("delta.generationExpression"));
+        Assertions.assertEquals("id + 1", field.getMetadata().getString("delta.generationExpression"));
         Assertions.assertTrue(snapshot.getProtocol().getMinWriterVersion() >= 4);
         Assertions.assertTrue(DeltaLakeWriteRules.required(snapshot));
     }

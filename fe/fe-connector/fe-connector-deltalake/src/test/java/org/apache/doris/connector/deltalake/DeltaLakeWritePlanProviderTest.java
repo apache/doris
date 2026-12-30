@@ -648,7 +648,7 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
         var rules = writes.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
         Assertions.assertEquals(Map.of("extra", "ID + 1"), rules.getGeneratedColumns());
-        Assertions.assertEquals(Set.of("P"), rules.getEmptyAsNullColumns());
+        Assertions.assertEquals(Map.of("P", "IF(LENGTH(`P`) = 0, NULL, `P`)"), rules.getInputProjections());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
         rules.markBound();
         Assertions.assertDoesNotThrow(() -> writes.planWrite(session, bound));

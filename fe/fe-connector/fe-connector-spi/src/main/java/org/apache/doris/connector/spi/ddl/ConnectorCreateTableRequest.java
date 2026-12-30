@@ -81,7 +81,7 @@ public final class ConnectorCreateTableRequest {
         return columns;
     }
 
-    /** Stored generated columns, by declared name, in the expression subset supported by the writer. */
+    /** Stored generated columns, by declared name, as Doris SQL in the default SQL mode. */
     public Map<String, String> getGeneratedColumns() {
         return generatedColumns;
     }

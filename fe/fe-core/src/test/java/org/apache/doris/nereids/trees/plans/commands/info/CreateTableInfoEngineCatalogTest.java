@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.datasource.CatalogIf;
@@ -271,9 +272,12 @@ public class CreateTableInfoEngineCatalogTest {
     void connectorGenerationBindsBuiltinsWithoutLookingUpSessionFunctions() {
         var catalog = registerExternalCatalog("lake", "test");
         Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)).thenReturn(true);
+        FunctionRegistry registry = Mockito.spy(new FunctionRegistry());
+        Mockito.when(Env.getCurrentEnv().getFunctionRegistry()).thenReturn(registry);
         validateExternalCreate("d DATE, y INT GENERATED ALWAYS AS (YEAR(d)), "
                 + "m INT GENERATED ALWAYS AS (month(d)), n INT GENERATED ALWAYS AS (day(d) + dayofmonth(d))");
-        Mockito.verify(Env.getCurrentEnv(), Mockito.never()).getFunctionRegistry();
+        Mockito.verify(registry).tryGetBuiltinBuilders("year");
+        Mockito.verify(registry, Mockito.never()).findUdfBuilder(Mockito.any(), Mockito.anyString());
     }
 
     @Test

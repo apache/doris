@@ -47,7 +47,7 @@ public final class ConnectorWriteSchemaUtils {
 
     private static boolean isGenerated(StatementContext statement, long tableId, String name) {
         return statement.getConnectorWriteRules(tableId)
-                .map(rules -> rules.getGeneratedColumns().keySet().stream().anyMatch(name::equalsIgnoreCase))
+                .map(rules -> rules.getGeneratedColumnNames().stream().anyMatch(name::equalsIgnoreCase))
                 .orElse(false);
     }
 

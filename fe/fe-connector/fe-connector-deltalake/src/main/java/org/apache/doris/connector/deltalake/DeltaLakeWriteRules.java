@@ -20,18 +20,20 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.write.ConnectorWriteAssertion;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
+import io.delta.kernel.types.StructType;
 
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /** Per-statement rules. A cached table schema is not proof that the required write projections were bound. */
 final class DeltaLakeWriteRules {
@@ -59,19 +61,40 @@ final class DeltaLakeWriteRules {
     }
 
     private static ConnectorWriteRules build(Snapshot snapshot) {
+        return build(snapshot.getSchema(), DeltaLakePartitionValues.fields(snapshot));
+    }
+
+    static ConnectorWriteRules build(StructType schema, List<StructField> partitions) {
         Map<String, String> generated = new LinkedHashMap<>();
-        for (StructField field : snapshot.getSchema().fields()) {
+        Map<String, String> projections = new LinkedHashMap<>();
+        List<ConnectorWriteAssertion> assertions = new ArrayList<>();
+        Map<String, StructField> definitions = new LinkedHashMap<>();
+        for (StructField field : schema.fields()) {
             if (field.getMetadata().contains(GENERATION)) {
-                generated.put(field.getName(), field.getMetadata().getString(GENERATION));
+                definitions.put(field.getName(), field);
             }
         }
-        Set<String> emptyAsNull = new HashSet<>();
-        for (StructField field : DeltaLakePartitionValues.fields(snapshot)) {
+        for (var entry : definitions.entrySet()) {
+            try {
+                generated.put(entry.getKey(), DeltaLakeGenerationExpressions.forWrite(schema, entry.getValue()));
+            } catch (DorisConnectorException e) {
+                // DELETE and delete-only MERGE pin the same schema but have no new values to compute.
+                return ConnectorWriteRules.unsupported(definitions.keySet(), e.getMessage() + " for " + entry.getKey());
+            }
+        }
+        for (StructField field : partitions) {
             if (field.getDataType() instanceof StringType || field.getDataType() instanceof BinaryType) {
-                emptyAsNull.add(field.getName());
+                String name = field.getName();
+                String ref = "`" + name.replace("`", "``") + "`";
+                projections.put(name, "IF(LENGTH(" + ref + ") = 0, NULL, " + ref + ")");
+                if (generated.containsKey(name)) {
+                    // A computed empty partition would become NULL and violate the generation equation.
+                    assertions.add(new ConnectorWriteAssertion(ref + " IS NULL OR LENGTH(" + ref + ") > 0",
+                            "Empty generated partition value: " + name));
+                }
             }
         }
-        return new ConnectorWriteRules(generated, emptyAsNull);
+        return new ConnectorWriteRules(projections, generated, assertions);
     }
 
     static void requireBound(ConnectorSession session, DeltaLakeTableHandle table, Snapshot snapshot) {

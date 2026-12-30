@@ -20,16 +20,23 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.connector.spi.write.ConnectorWriteAssertion;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
@@ -73,7 +80,7 @@ class ConnectorWriteRuleBinderTest {
     @Test
     void projectsFromCoercedTargetSlots() {
         var input = input(false);
-        var rules = new ConnectorWriteRules(Map.of("derived", "OPERATION + 1"), Set.of());
+        var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", "OPERATION + 1"), List.of());
         Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
                 COLUMNS, Set.of("operation"), false);
         LogicalProject<?> project = Assertions.assertInstanceOf(LogicalProject.class, result);
@@ -96,7 +103,7 @@ class ConnectorWriteRuleBinderTest {
                 new SlotReference("operation", BigIntType.INSTANCE), new SlotReference("derived", IntegerType.INSTANCE)));
         var columns = List.of(new Column("operation", BigIntType.INSTANCE.toCatalogDataType()), COLUMNS.get(1));
         for (String sql : List.of("operation", "CAST((operation) AS INT)")) {
-            var rules = new ConnectorWriteRules(Map.of("derived", sql), Set.of());
+            var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", sql), List.of());
             Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input),
                     input, columns, Set.of("operation"), false);
             LogicalProject<?> output = Assertions.assertInstanceOf(LogicalProject.class, result);
@@ -108,7 +115,46 @@ class ConnectorWriteRuleBinderTest {
     }
 
     @Test
-    void rejectsSessionDependentDefinitionsAndKeepsLiteralParsing() {
+    void checksEachIntegralBoundaryWithEitherSessionCastMode() {
+        var input = input(false);
+        var context = MemoTestUtils.createCascadesContext(input);
+        var rewrite = new ExpressionRewriteContext(context);
+        var session = context.getConnectContext().getSessionVariable();
+        boolean previous = session.enableStrictCast;
+        try {
+            for (boolean strict : List.of(false, true)) {
+                session.enableStrictCast = strict;
+                for (int value : List.of(1073741823, 1073741824, 1500000000, -1073741825)) {
+                    var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", "operation * 2"), List.of());
+                    var plan = (LogicalProject<?>) ConnectorWriteRuleBinder.apply(rules, context, input, COLUMNS,
+                            Set.of("operation"), false);
+                    var computed = plan.getProjects().get(1).child(0).rewriteDownShortCircuit(
+                            expr -> expr.equals(input.getOutput().get(0)) ? new IntegerLiteral(value) : expr);
+                    if (value == 1073741823) {
+                        Assertions.assertEquals(new IntegerLiteral(value * 2),
+                                FoldConstantRuleOnFE.evaluate(computed, rewrite));
+                    } else {
+                        Assertions.assertThrows(CastException.class,
+                                () -> FoldConstantRuleOnFE.evaluate(computed, rewrite));
+                    }
+                    var wide = new ConnectorWriteRules(Map.of(),
+                            Map.of("derived", "CAST(operation AS BIGINT) * 2"), List.of());
+                    var widePlan = (LogicalProject<?>) ConnectorWriteRuleBinder.apply(wide, context, input,
+                            List.of(COLUMNS.get(0), new Column("derived", BigIntType.INSTANCE.toCatalogDataType())),
+                            Set.of("operation"), false);
+                    var doubled = widePlan.getProjects().get(1).child(0).rewriteDownShortCircuit(
+                            expr -> expr.equals(input.getOutput().get(0)) ? new IntegerLiteral(value) : expr);
+                    Assertions.assertEquals(new BigIntLiteral(2L * value),
+                            FoldConstantRuleOnFE.evaluate(doubled, rewrite));
+                }
+            }
+        } finally {
+            session.enableStrictCast = previous;
+        }
+    }
+
+    @Test
+    void normalizesSessionLiteralsAndRejectsChangedMeaning() {
         String sql = "'a\\nb'";
         NereidsParser parser = new NereidsParser();
         var escaped = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> parser.parseExpression(sql));
@@ -117,6 +163,12 @@ class ConnectorWriteRuleBinderTest {
         Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(sql, escaped));
         Assertions.assertThrows(AnalysisException.class,
                 () -> ConnectorWriteRuleBinder.generationSql(sql, literal));
+        Assertions.assertEquals("'a\\\\nb'", SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
+                () -> ConnectorWriteRuleBinder.generationSql(sql, literal)));
+        String pipes = "'a' || 'b'";
+        Assertions.assertThrows(AnalysisException.class, () -> SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_PIPES_AS_CONCAT,
+                () -> ConnectorWriteRuleBinder.generationSql(pipes, parser.parseExpression(pipes))));
         var decimal = parser.parseExpression("(1E0)");
         Assertions.assertEquals("1", ConnectorWriteRuleBinder.generationSql("1E0", decimal));
         Assertions.assertEquals("`1E0`",
@@ -129,27 +181,53 @@ class ConnectorWriteRuleBinderTest {
         String sql = "`a||b` = 'O''Brien'||(active&&`a||b` = 'a&&b')";
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () ->
                 ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql)));
-        Assertions.assertEquals("`a||b` = 'O\\'Brien' OR (active AND `a||b` = 'a&&b')", stored);
+        Assertions.assertEquals("`a||b` = 'O''Brien' OR (active AND `a||b` = 'a&&b')", stored);
     }
 
     @Test
-    void rejectsAmbiguousRemoteOperatorsAndAdjacentStrings() {
+    void onlyBindsPureBuiltinsAndPlainCasts() {
         var input = input(false);
-        for (String sql : List.of("operation || operation", "operation = 'O''Brien'")) {
-            var rules = new ConnectorWriteRules(Map.of("derived", sql), Set.of());
-            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+        for (String sql : List.of("sleep(operation)", "try_cast(1 as decimal(1,0))", "try_cast(operation as date)",
+                "sum(operation)", "@session_var", "(select 1)")) {
+            var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", sql), List.of());
+            Assertions.assertThrows(AnalysisException.class,
                     () -> ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
-                            COLUMNS, Set.of("operation"), false));
-            Assertions.assertTrue(error.getMessage().contains("Unsupported connector write expression"));
+                            COLUMNS, Set.of("operation"), false), sql);
             Assertions.assertFalse(rules.isBound());
         }
+        for (String sql : List.of("cast(operation as bigint) * 2", "coalesce(operation, 1)",
+                "nullif(operation, 1)", "if(operation > 0, 1, 2)")) {
+            var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", sql), List.of());
+            ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
+                    COLUMNS, Set.of("operation"), false);
+            Assertions.assertTrue(rules.isBound());
+        }
+    }
+
+    @Test
+    void assertionsSeeFinalGeneratedSlotsAndShortCircuitDeletes() {
+        var input = input(true);
+        var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", "operation"),
+                List.of(new ConnectorWriteAssertion("derived > 0", "required")));
+        Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
+                COLUMNS, Set.of(), true);
+        LogicalFilter<?> filter = Assertions.assertInstanceOf(LogicalFilter.class, result);
+        AssertTrue check = Assertions.assertInstanceOf(AssertTrue.class, filter.getPredicate());
+        ShortCircuitIf guard = Assertions.assertInstanceOf(ShortCircuitIf.class, check.child(0));
+        Assertions.assertEquals(Set.of(filter.child().getOutput().get(3)), guard.child(2).getInputSlots());
+        var invalid = new ConnectorWriteRules(Map.of(), Map.of(),
+                List.of(new ConnectorWriteAssertion("derived", "required")));
+        Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.apply(invalid,
+                MemoTestUtils.createCascadesContext(input), input, COLUMNS, Set.of(), true));
+        Assertions.assertFalse(invalid.isBound());
     }
 
     @Test
     void bindsGenerationToTheStoredPartitionValue() {
         var input = new LogicalEmptyRelation(new RelationId(1), List.of(
                 new SlotReference("region", StringType.INSTANCE), new SlotReference("missing", BooleanType.INSTANCE)));
-        var rules = new ConnectorWriteRules(Map.of("missing", "region IS NULL"), Set.of("region"));
+        var rules = new ConnectorWriteRules(Map.of("region", "IF(LENGTH(region) = 0, NULL, region)"),
+                Map.of("missing", "region IS NULL"), List.of());
         List<Column> columns = List.of(new Column("region", StringType.INSTANCE.toCatalogDataType()),
                 new Column("missing", BooleanType.INSTANCE.toCatalogDataType()));
         Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
@@ -163,7 +241,7 @@ class ConnectorWriteRuleBinderTest {
     @Test
     void validatesAnExplicitValueWithNullSafeEquality() {
         var input = input(false);
-        var rules = new ConnectorWriteRules(Map.of("derived", "operation"), Set.of());
+        var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", "operation"), List.of());
         Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
                 COLUMNS, Set.of("operation", "derived"), false);
         LogicalFilter<?> check = Assertions.assertInstanceOf(LogicalFilter.class, result);
@@ -175,12 +253,13 @@ class ConnectorWriteRuleBinderTest {
     @Test
     void leavesDeleteImagesAndRoutingColumnsUntouched() {
         var input = input(true);
-        var rules = new ConnectorWriteRules(Map.of("derived", "operation"), Set.of());
+        var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", "operation"), List.of());
         Plan result = ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
                 COLUMNS, Set.of(), true);
         LogicalProject<?> project = Assertions.assertInstanceOf(LogicalProject.class, result);
         Assertions.assertEquals(input.getOutput().subList(0, 3), project.getOutput().subList(0, 3));
-        If guarded = Assertions.assertInstanceOf(If.class, project.getProjects().get(3).child(0));
+        ShortCircuitIf guarded = Assertions.assertInstanceOf(ShortCircuitIf.class,
+                project.getProjects().get(3).child(0));
         Assertions.assertEquals(input.getOutput().get(3), guarded.child(1));
         Assertions.assertEquals(input.getOutput().get(2), guarded.child(2));
     }
@@ -189,8 +268,8 @@ class ConnectorWriteRuleBinderTest {
     void rejectsUnknownReferencesAndNonDeterminismBeforeBinding() {
         var input = input(false);
         for (String sql : List.of("missing", "derived", "db.operation", "rand()", "remote_udf(operation)",
-                "try_cast(operation as int)", "cast(operation as bigint)", "cast(operation as int) + 1")) {
-            var rules = new ConnectorWriteRules(Map.of("derived", sql), Set.of());
+                "try_cast(operation as int)", "db.year(operation)")) {
+            var rules = new ConnectorWriteRules(Map.of(), Map.of("derived", sql), List.of());
             Assertions.assertThrows(AnalysisException.class, () -> ConnectorWriteRuleBinder.apply(
                     rules, MemoTestUtils.createCascadesContext(input), input, COLUMNS, Set.of(), false), sql);
             Assertions.assertFalse(rules.isBound());

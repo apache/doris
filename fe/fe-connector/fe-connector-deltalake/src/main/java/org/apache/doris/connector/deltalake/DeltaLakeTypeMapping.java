@@ -107,20 +107,6 @@ final class DeltaLakeTypeMapping {
         };
     }
 
-    /** Make the result width explicit in Delta metadata, independent of a writer's integer promotion rules. */
-    static String generationExpression(DataType type, String sql) {
-        if (type instanceof ByteType || type instanceof ShortType || type instanceof IntegerType
-                || type instanceof LongType) {
-            return "CAST((" + sql + ") AS " + PRIMITIVES.get(type) + ")";
-        }
-        // The same literal (e.g. 1E0) can be read as an integer or a double by another writer.
-        // Only literals need the type restored. Leave references and compound expressions intact.
-        if (type instanceof DecimalType decimal && DeltaLakeColumnDefaults.isNumericLiteral(sql)) {
-            return "CAST(" + sql + " AS DECIMAL(" + decimal.getPrecision() + "," + decimal.getScale() + "))";
-        }
-        return sql;
-    }
-
     static StructField toDeltaField(String name, ConnectorType type, boolean nullable, String comment) {
         FieldMetadata metadata = comment == null || comment.isEmpty() ? FieldMetadata.empty()
                 : FieldMetadata.builder().putString("comment", comment).build();

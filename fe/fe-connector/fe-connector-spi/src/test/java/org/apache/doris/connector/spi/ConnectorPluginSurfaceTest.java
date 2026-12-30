@@ -88,8 +88,7 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Version 75 also exposed clustering DDL and CHECK rules.
-        Assertions.assertEquals("76.0", version.getProperty("api.version"));
+        Assertions.assertEquals("79.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -121,6 +120,9 @@ public class ConnectorPluginSurfaceTest {
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
             ConnectorWritePlanProvider.class,
             org.apache.doris.connector.spi.write.ConnectorWriteRules.class,
+            org.apache.doris.connector.spi.write.ConnectorWriteAssertion.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             org.apache.doris.extension.spi.Plugin.class,
             org.apache.doris.extension.spi.PluginFactory.class,
             org.apache.doris.extension.spi.PluginContext.class,

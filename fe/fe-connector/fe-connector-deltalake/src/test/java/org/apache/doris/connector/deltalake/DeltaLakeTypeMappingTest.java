@@ -94,28 +94,6 @@ class DeltaLakeTypeMappingTest {
     }
 
     @Test
-    void persistsDecimalLiteralTypeWithoutRewritingColumnReferences() {
-        Assertions.assertEquals("CAST(1 AS DECIMAL(1,0))",
-                DeltaLakeTypeMapping.generationExpression(new DecimalType(1, 0), "1"));
-        DecimalType target = new DecimalType(4, 2);
-        Assertions.assertEquals("CAST(-12.30 AS DECIMAL(4,2))",
-                DeltaLakeTypeMapping.generationExpression(target, "-12.30"));
-        for (String sql : List.of("`1E0`", "price", "price + 1.00", "CAST(1 AS DECIMAL(4,2))")) {
-            Assertions.assertEquals(sql, DeltaLakeTypeMapping.generationExpression(target, sql));
-        }
-    }
-
-    @Test
-    void persistsIntegralGenerationWithTheDeclaredDeltaType() {
-        for (String type : List.of("TINYINT", "SMALLINT", "INT", "BIGINT")) {
-            DataType target = DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(type));
-            Assertions.assertEquals("CAST((x + 1) AS " + type + ")",
-                    DeltaLakeTypeMapping.generationExpression(target, "x + 1"));
-        }
-        Assertions.assertEquals("x IS NULL", DeltaLakeTypeMapping.generationExpression(BooleanType.BOOLEAN, "x IS NULL"));
-    }
-
-    @Test
     void preservesNestedWriteNamesCommentsAndNullability() {
         ConnectorType nested = ConnectorType.structOf(Arrays.asList("Mixed", "Optional"),
                 List.of(ConnectorType.mapOf(ConnectorType.of("STRING"),

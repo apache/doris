@@ -510,7 +510,7 @@ public class InsertUtils {
             return;
         }
         Set<String> generated = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-        generated.addAll(rules.get().getGeneratedColumns().keySet());
+        generated.addAll(rules.get().getGeneratedColumnNames());
         List<String> targets = CollectionUtils.isEmpty(names)
                 ? schema.stream().map(Column::getName).collect(Collectors.toList()) : names;
         Set<String> implicit = Sets.newHashSet();
