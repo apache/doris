@@ -72,6 +72,23 @@ TEST(DependencyTest, RejectEmptyCallbackRegardlessOfReadiness) {
     check();
 }
 
+TEST(DependencyTest, RuntimeFilterTimerWakesBlockedDependency) {
+    auto dep = Dependency::create_shared(1, 1, "timer");
+    std::promise<void> notified;
+    auto ready = notified.get_future();
+    ASSERT_TRUE(dep->is_blocked([&] { notified.set_value(); }));
+    // Keep an owner outside the queue so the worker processes this already expired timer.
+    auto timer = std::make_shared<RuntimeFilterTimer>(0, 0, dep);
+
+    // Enqueue without synchronizing with the worker's first empty check to exercise it under TSan.
+    RuntimeFilterTimerQueue queue;
+    queue.run();
+    queue.push_filter_timer({timer});
+    EXPECT_EQ(ready.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    queue.stop();
+    EXPECT_TRUE(dep->ready());
+}
+
 TEST(DependencyTest, NotifyEachWaitOnceOutsideLock) {
     auto dep = Dependency::create_shared(1, 1, "test");
     int first = 0;
