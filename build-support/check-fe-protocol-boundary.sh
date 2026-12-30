@@ -55,13 +55,14 @@ export LC_ALL=C
 # The list is meant to get shorter. When a change removes a reference, delete its line in the same
 # change; when a change adds a line, give the reason in the PR.
 KNOWN='
+DorisFE.java org.apache.doris.arrowflight.FlightSqlClientProtocol
+DorisFE.java org.apache.doris.mysql.MysqlClientProtocol
 analysis/PassVar.java org.apache.doris.mysql.MysqlPassword
 analysis/Queriable.java org.apache.doris.mysql.FieldInfo
 arrowflight/DorisFlightSqlProducer.java org.apache.doris.mysql.MysqlCommand
 arrowflight/FlightSqlConnectProcessor.java org.apache.doris.mysql.MysqlCommand
 arrowflight/FlightSqlQuerySchema.java org.apache.doris.mysql.MysqlCommand
 arrowflight/protocol/FlightResultSender.java org.apache.doris.mysql.FieldInfo
-catalog/Env.java org.apache.doris.arrowflight.DorisFlightSqlService
 load/loadv2/MysqlLoadManager.java org.apache.doris.mysql.MysqlSerializer
 mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlAuthPacket
 mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlChannel
@@ -134,8 +135,6 @@ qe/StmtExecutor.java org.apache.doris.mysql.MysqlCommand
 qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 qe/protocol/ResultSender.java org.apache.doris.mysql.FieldInfo
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
-tls/server/OssFeServerStarterProvider.java org.apache.doris.arrowflight.DorisFlightSqlService
-tls/server/OssFeServerStarterProvider.java org.apache.doris.mysql.MysqlServer
 '
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

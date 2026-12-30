@@ -17,13 +17,12 @@
 
 package org.apache.doris.tls.server;
 
-import org.apache.doris.arrowflight.DorisFlightSqlService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ThriftServer;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlServer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.protocol.ClientProtocol;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.service.FrontendServiceImpl;
@@ -55,13 +54,13 @@ public class OssFeServerStarterProvider implements FeServerStarterProvider {
     }
 
     @Override
-    public ServerStarter createMysqlServerStarter(int port, ConnectScheduler scheduler) {
-        return new OssMysqlServerStarter(port, scheduler);
-    }
-
-    @Override
-    public ServerStarter createFlightServerStarter(int port) {
-        return new OssFlightServerStarter(port);
+    public ServerStarter createClientServerStarter(ClientProtocol protocol, ConnectScheduler scheduler) {
+        ServerStarter server = protocol.createServer(scheduler);
+        return switch (protocol.type()) {
+            case MYSQL -> new OssClientServerStarter(server, TlsProtocolSet.Protocol.MYSQL, "MySQL");
+            case ARROW_FLIGHT_SQL -> new OssClientServerStarter(server, TlsProtocolSet.Protocol.ARROWFLIGHT,
+                    "Arrow Flight");
+        };
     }
 
     private static final class OssThriftServerStarter implements ServerStarter {
@@ -142,56 +141,29 @@ public class OssFeServerStarterProvider implements FeServerStarterProvider {
         }
     }
 
-    private static final class OssMysqlServerStarter implements ServerStarter {
-        private final MysqlServer mysqlServer;
+    /** The server of a client protocol. There is no TLS here for it, so it must not start where TLS is required. */
+    private static final class OssClientServerStarter implements ServerStarter {
+        private final ServerStarter server;
+        private final TlsProtocolSet.Protocol protocol;
+        private final String protocolName;
 
-        private OssMysqlServerStarter(int port, ConnectScheduler scheduler) {
-            this.mysqlServer = new MysqlServer(port, scheduler);
+        private OssClientServerStarter(ServerStarter server, TlsProtocolSet.Protocol protocol, String protocolName) {
+            this.server = server;
+            this.protocol = protocol;
+            this.protocolName = protocolName;
         }
 
         @Override
-        public void start() {
-            if (Config.enable_tls && TlsProtocolSet.isProtocolIncluded(TlsProtocolSet.Protocol.MYSQL)) {
-                throw new UnsupportedOperationException("FE MySQL TLS requires TLS module");
+        public void start() throws Exception {
+            if (Config.enable_tls && TlsProtocolSet.isProtocolIncluded(protocol)) {
+                throw new UnsupportedOperationException("FE " + protocolName + " TLS requires TLS module");
             }
-            if (!mysqlServer.start()) {
-                throw new IllegalStateException("mysql server start failed");
-            }
+            server.start();
         }
 
         @Override
-        public void stop() {
-            mysqlServer.stop();
-        }
-    }
-
-    private static final class OssFlightServerStarter implements ServerStarter {
-        private final int port;
-        private DorisFlightSqlService flightSqlService;
-
-        private OssFlightServerStarter(int port) {
-            this.port = port;
-        }
-
-        @Override
-        public void start() {
-            if (Config.enable_tls && TlsProtocolSet.isProtocolIncluded(TlsProtocolSet.Protocol.ARROWFLIGHT)) {
-                throw new UnsupportedOperationException("FE Arrow Flight TLS requires TLS module");
-            }
-            if (port == -1) {
-                return;
-            }
-            flightSqlService = new DorisFlightSqlService(port);
-            if (!flightSqlService.start()) {
-                throw new IllegalStateException("arrow flight sql server start failed");
-            }
-        }
-
-        @Override
-        public void stop() {
-            if (flightSqlService != null) {
-                flightSqlService.stop();
-            }
+        public void stop() throws Exception {
+            server.stop();
         }
     }
 }

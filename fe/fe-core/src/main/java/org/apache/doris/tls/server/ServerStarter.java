@@ -18,8 +18,10 @@
 package org.apache.doris.tls.server;
 
 public interface ServerStarter {
+    /** Starts to listen. The frontend exits when this throws. */
     void start() throws Exception;
 
+    /** Called when the frontend exits, also for a server that failed to start or was never started. */
     void stop() throws Exception;
 
     default boolean supportsPrivateFileKeys() {

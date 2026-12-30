@@ -17,10 +17,10 @@
 
 package org.apache.doris.httpv2.rest;
 
-import org.apache.doris.DorisFE;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
+import org.apache.doris.service.FrontendBootstrap;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -39,7 +39,7 @@ public class HealthAction extends RestBaseController {
     @RequestMapping(path = "/api/health", method = RequestMethod.GET)
     public Object execute(HttpServletRequest request, HttpServletResponse response) {
         // Health endpoint is public - no authentication required
-        if (!FeConstants.runningUnitTest && !DorisFE.isServerReady()) {
+        if (!FeConstants.runningUnitTest && !FrontendBootstrap.isServerReady()) {
             return ResponseEntityBuilder.serviceUnavailable("Server is not ready");
         }
 

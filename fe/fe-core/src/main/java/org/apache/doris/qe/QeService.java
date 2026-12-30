@@ -18,35 +18,33 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.qe.help.HelpModule;
-import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.qe.protocol.ClientProtocol;
+import org.apache.doris.qe.protocol.ClientProtocols;
 import org.apache.doris.tls.server.FeServerStarterFactory;
 import org.apache.doris.tls.server.ServerStarter;
 
+import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * This is the encapsulation of the entire front-end service,
- * including the creation of services that support the MySQL protocol
+ * The servers that clients connect to, one for each client protocol that has a port. They start in the order of the
+ * protocols and stop in the reverse order.
  */
 public class QeService {
     private static final Logger LOG = LogManager.getLogger(QeService.class);
 
-    private final int port;
-    private final int arrowFlightSQLPort;
-    private final ServerStarter mysqlStarter;
-    private final ServerStarter flightStarter;
+    private final List<ServerStarter> servers = new ArrayList<>();
 
-    @Deprecated
-    public QeService(int port, int arrowFlightSQLPort) {
-        this(port, arrowFlightSQLPort, ExecuteEnv.getInstance().getScheduler());
-    }
-
-    public QeService(int port, int arrowFlightSQLPort, ConnectScheduler scheduler) {
-        this.port = port;
-        this.arrowFlightSQLPort = arrowFlightSQLPort;
-        this.mysqlStarter = FeServerStarterFactory.createMysqlServerStarter(port, scheduler);
-        this.flightStarter = FeServerStarterFactory.createFlightServerStarter(arrowFlightSQLPort);
+    public QeService(ClientProtocols protocols, ConnectScheduler scheduler) {
+        for (ClientProtocol protocol : protocols.all()) {
+            if (protocol.port() != -1) {
+                servers.add(FeServerStarterFactory.createClientServerStarter(protocol, scheduler));
+            }
+        }
     }
 
     public void start() throws Exception {
@@ -59,27 +57,19 @@ public class QeService {
             // We should fix it in the future.
         }
 
-        mysqlStarter.start();
-        if (arrowFlightSQLPort != -1) {
-            flightStarter.start();
+        for (ServerStarter server : servers) {
+            server.start();
         }
         LOG.info("QE service start.");
     }
 
     public void stop() {
-        try {
-            if (flightStarter != null) {
-                flightStarter.stop();
+        for (ServerStarter server : Lists.reverse(servers)) {
+            try {
+                server.stop();
+            } catch (Exception e) {
+                LOG.warn("stop client protocol server failed", e);
             }
-        } catch (Exception e) {
-            LOG.warn("stop Arrow Flight SQL service failed", e);
-        }
-        try {
-            if (mysqlStarter != null) {
-                mysqlStarter.stop();
-            }
-        } catch (Exception e) {
-            LOG.warn("stop mysql server failed", e);
         }
     }
 }

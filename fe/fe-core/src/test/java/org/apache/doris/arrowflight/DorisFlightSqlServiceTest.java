@@ -159,19 +159,6 @@ public class DorisFlightSqlServiceTest {
         }
     }
 
-    @Test
-    public void testTicketRetentionReservesAnActiveTokenSlot() {
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(10800, 12, 6).isEmpty());
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(1, 12, 1).isPresent());
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(3600, 1, 2).isEmpty());
-        String warning = DorisFlightSqlService.ticketRetentionWarning(3601, 1, 2).orElseThrow();
-        Assertions.assertTrue(warning.contains("token_queue_size to at least 3"));
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(86400, 1, 25).isEmpty());
-        // TokenManager clamps nonpositive generation periods to one hour.
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(10800, 0, 4).isEmpty());
-        Assertions.assertTrue(DorisFlightSqlService.ticketRetentionWarning(10800, 0, 3).isPresent());
-    }
-
     // The former token cache's settings are no longer read: a fe.conf that still tunes them is told so
     // at startup, by name and value, and one that leaves them alone is not.
     @Test

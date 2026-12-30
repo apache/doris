@@ -24,6 +24,7 @@ import org.apache.doris.httpv2.HttpServer;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.qe.QeService;
+import org.apache.doris.qe.protocol.ClientProtocols;
 import org.apache.doris.service.ExecuteEnv;
 
 import com.google.common.base.Preconditions;
@@ -50,7 +51,7 @@ import java.util.List;
  * This class is mainly used to view the data in bdbje.
  * When the config "enable_bdbje_debug_mode" of FE is set to true,
  * start FE and enter debug mode.
- * In this mode, only MySQL server and http server will be started.
+ * In this mode, only the http server and the servers of the client protocols will be started.
  * After that, users can log in to Palo through the web front-end or MySQL client,
  * and then use "show proc "/bdbje"" to view the data in bdbje.
  */
@@ -69,10 +70,10 @@ public class BDBDebugger {
     /**
      * Start in BDB Debug mode.
      */
-    public void startDebugMode(String bdbHome) {
+    public void startDebugMode(String bdbHome, ClientProtocols clientProtocols) {
         try {
             initDebugEnv(bdbHome);
-            startService();
+            startService(clientProtocols);
             while (true) {
                 Thread.sleep(2000);
             }
@@ -87,17 +88,16 @@ public class BDBDebugger {
         debugEnv.init();
     }
 
-    // Only start MySQL and HttpServer
-    private void startService() throws Exception {
+    // Only start HttpServer and the servers of the client protocols
+    private void startService(ClientProtocols clientProtocols) throws Exception {
         // HTTP server
 
         HttpServer httpServer = new HttpServer();
         httpServer.setPort(Config.http_port);
         httpServer.start();
 
-        // MySQl server
-        QeService qeService = new QeService(Config.query_port, Config.arrow_flight_sql_port,
-                                            ExecuteEnv.getInstance().getScheduler());
+        // Servers of the client protocols
+        QeService qeService = new QeService(clientProtocols, ExecuteEnv.getInstance().getScheduler());
         qeService.start();
 
         ThreadPoolManager.registerAllThreadPoolMetric();

@@ -61,7 +61,7 @@ public class DNSCache {
     static final long MIN_ON_DEMAND_REFRESH_INTERVAL_MS = 1000;
 
     // FE cannot shorten the JVM's cache times: the JVM fixes them at the first lookup of the process, which Log4j
-    // makes while DorisFE is loaded, before any FE code runs. So lookups go to the JVM's name service directly.
+    // makes while FrontendBootstrap is loaded, before its code runs. So lookups go to the JVM's name service directly.
     // Null without --add-opens=java.base/java.net=ALL-UNNAMED, which start_fe.sh adds.
     private static final JvmNameService JVM_NAME_SERVICE = JvmNameService.open();
 

@@ -26,6 +26,7 @@ import org.apache.doris.thrift.TMySqlLoadAcquireTokenResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
@@ -184,6 +186,27 @@ public class TokenManager {
             tokens.add(generateToken());
             snapshot = new Snapshot(tokens, snapshot.activeSigningTokenId);
         }
+    }
+
+    @VisibleForTesting
+    static Optional<String> ticketRetentionWarning(int lifetimeSeconds, int periodHours, int queueSize) {
+        // A ticket can be signed just before rotation. Reserve one slot for the new active token
+        // and one per rotation period covered by the ticket, without relying on propagation delays.
+        long periodSeconds = TimeUnit.HOURS.toSeconds(Math.max(1, periodHours));
+        long required = 1 + (lifetimeSeconds + periodSeconds - 1) / periodSeconds;
+        if (queueSize >= required) {
+            return Optional.empty();
+        }
+        return Optional.of("Token rotation may invalidate Arrow Flight tickets before they expire. "
+                + "This FE has arrow_flight_ticket_lifetime_seconds=" + lifetimeSeconds
+                + ", token_generate_period_hour=" + periodHours + " and token_queue_size=" + queueSize
+                + ". For this rotation period, set token_queue_size to at least " + required + " on the master FE.");
+    }
+
+    /** Arrow Flight SQL signs its tickets with these tokens, so a ticket is useless once its token is rotated out. */
+    public static void warnIfTicketLifetimeExceedsTokenRetention() {
+        ticketRetentionWarning(Config.arrow_flight_ticket_lifetime_seconds, Config.token_generate_period_hour,
+                Config.token_queue_size).ifPresent(LOG::warn);
     }
 
     public String acquireToken() throws UserException {

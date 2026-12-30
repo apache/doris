@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris;
+package org.apache.doris.service;
 
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.EditLog;
@@ -30,7 +30,7 @@ import org.mockito.Mockito;
 
 import java.time.Duration;
 
-public class DorisFETest {
+public class FrontendBootstrapTest {
 
     // A frontend that can not write its edit log exits through the shutdown hook. Waiting there for running
     // queries (up to 300 seconds) would keep it serving metadata that can no longer be persisted, while every
@@ -43,7 +43,7 @@ public class DorisFETest {
         QeProcessorImpl.INSTANCE.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coordinator));
         Deencapsulation.setField(EditLog.class, "writeFailed", true);
         try {
-            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(10), DorisFE::gracefulShutdown);
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(10), FrontendBootstrap::gracefulShutdown);
         } finally {
             Deencapsulation.setField(EditLog.class, "writeFailed", false);
             QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
@@ -58,7 +58,7 @@ public class DorisFETest {
         Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
         TUniqueId queryId = new TUniqueId(10L, 21L);
         QeProcessorImpl.INSTANCE.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coordinator));
-        Thread shutdown = new Thread(DorisFE::gracefulShutdown, "graceful-shutdown");
+        Thread shutdown = new Thread(FrontendBootstrap::gracefulShutdown, "graceful-shutdown");
         try {
             shutdown.start();
             // The hook sleeps between two looks at the running queries.

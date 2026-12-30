@@ -18,8 +18,15 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.arrowflight.DorisFlightSqlService;
+import org.apache.doris.arrowflight.FlightSqlClientProtocol;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.mysql.MysqlClientProtocol;
+import org.apache.doris.qe.ConnectContext.ConnectType;
+import org.apache.doris.qe.protocol.ClientProtocol;
+import org.apache.doris.qe.protocol.ClientProtocols;
 import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.tls.server.ServerStarter;
 
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightRuntimeException;
@@ -41,6 +48,8 @@ import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -53,6 +62,10 @@ import java.util.concurrent.TimeUnit;
  */
 public class QeServiceTest {
     private boolean prevRunningUnitTest;
+    private int prevQueryPort;
+    private int prevFlightSqlPort;
+    private boolean prevEnableTls;
+    private String prevTlsExcludedProtocols;
     private int mysqlPort;
     private int flightPort;
     private QeService service;
@@ -62,15 +75,33 @@ public class QeServiceTest {
         // Lets ConnectContext.init() do without a running FE when a client connects.
         prevRunningUnitTest = FeConstants.runningUnitTest;
         FeConstants.runningUnitTest = true;
+        prevQueryPort = Config.query_port;
+        prevFlightSqlPort = Config.arrow_flight_sql_port;
+        prevEnableTls = Config.enable_tls;
+        prevTlsExcludedProtocols = Config.tls_excluded_protocols;
         mysqlPort = freePort(10000);
         flightPort = freePort(20000);
-        service = new QeService(mysqlPort, flightPort, ExecuteEnv.getInstance().getScheduler());
+        Config.query_port = mysqlPort;
+        Config.arrow_flight_sql_port = flightPort;
+        service = newService();
     }
 
     @AfterEach
     public void tearDown() {
         service.stop();
+        Config.query_port = prevQueryPort;
+        Config.arrow_flight_sql_port = prevFlightSqlPort;
+        Config.enable_tls = prevEnableTls;
+        Config.tls_excluded_protocols = prevTlsExcludedProtocols;
         FeConstants.runningUnitTest = prevRunningUnitTest;
+    }
+
+    private static QeService newService() {
+        return serviceOf(new MysqlClientProtocol(), new FlightSqlClientProtocol());
+    }
+
+    private static QeService serviceOf(ClientProtocol... protocols) {
+        return new QeService(new ClientProtocols(List.of(protocols)), ExecuteEnv.getInstance().getScheduler());
     }
 
     @Test
@@ -89,9 +120,10 @@ public class QeServiceTest {
 
     @Test
     public void testFlightSqlPortMinusOneStartsOnlyMysql() throws Exception {
-        service = new QeService(mysqlPort, -1, ExecuteEnv.getInstance().getScheduler());
+        Config.arrow_flight_sql_port = -1;
         try (MockedConstruction<DorisFlightSqlService> flightServers =
                 Mockito.mockConstruction(DorisFlightSqlService.class)) {
+            service = newService();
             service.start();
             Assertions.assertEquals(0, flightServers.constructed().size());
         }
@@ -101,7 +133,7 @@ public class QeServiceTest {
         assertClosed(mysqlPort);
     }
 
-    // DorisFE exits when start() throws.
+    // The frontend exits when start() throws.
     @Test
     public void testStartFailsWhenMysqlPortIsInUse() throws Exception {
         try (ServerSocket other = new ServerSocket(mysqlPort)) {
@@ -122,6 +154,88 @@ public class QeServiceTest {
 
         service.stop();
         assertClosed(mysqlPort);
+    }
+
+    @Test
+    public void testServersStopInReverseOrderAlsoWhenOneFailsToStop() throws Exception {
+        List<String> events = new ArrayList<>();
+        QeService fakes = serviceOf(new FakeProtocol("first", events), new FakeProtocol("second", events) {
+            @Override
+            public void stop() {
+                super.stop();
+                throw new IllegalStateException("cannot stop");
+            }
+        });
+        fakes.start();
+        fakes.stop();
+        Assertions.assertEquals(List.of("start first", "start second", "stop second", "stop first"), events);
+    }
+
+    // This build has no TLS for the two protocols. It must not serve them in plain text instead, unless
+    // the configuration excludes them from TLS.
+    @Test
+    public void testStartFailsWhenMysqlMustUseTls() throws Exception {
+        Config.enable_tls = true;
+        Config.tls_excluded_protocols = "arrowflight";
+        Exception e = Assertions.assertThrows(UnsupportedOperationException.class, service::start);
+        Assertions.assertEquals("FE MySQL TLS requires TLS module", e.getMessage());
+        assertClosed(mysqlPort);
+        assertClosed(flightPort);
+    }
+
+    @Test
+    public void testStartFailsWhenFlightSqlMustUseTls() throws Exception {
+        Config.enable_tls = true;
+        Config.tls_excluded_protocols = "mysql";
+        Exception e = Assertions.assertThrows(UnsupportedOperationException.class, service::start);
+        Assertions.assertEquals("FE Arrow Flight TLS requires TLS module", e.getMessage());
+        assertServesMysql(mysqlPort);
+        assertClosed(flightPort);
+    }
+
+    @Test
+    public void testProtocolsExcludedFromTlsAreServedInPlainText() throws Exception {
+        Config.enable_tls = true;
+        Config.tls_excluded_protocols = "mysql,arrowflight";
+        service.start();
+        assertServesMysql(mysqlPort);
+        assertServesFlightSql(flightPort);
+    }
+
+    /** A protocol that is its own server. It opens no port, and writes down when it is started and stopped. */
+    private static class FakeProtocol implements ClientProtocol, ServerStarter {
+        private final String name;
+        private final List<String> events;
+
+        FakeProtocol(String name, List<String> events) {
+            this.name = name;
+            this.events = events;
+        }
+
+        @Override
+        public ConnectType type() {
+            return ConnectType.MYSQL;
+        }
+
+        @Override
+        public int port() {
+            return 1;
+        }
+
+        @Override
+        public ServerStarter createServer(ConnectScheduler scheduler) {
+            return this;
+        }
+
+        @Override
+        public void start() {
+            events.add("start " + name);
+        }
+
+        @Override
+        public void stop() {
+            events.add("stop " + name);
+        }
     }
 
     /**

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris;
+package org.apache.doris.service;
 
 import org.apache.doris.common.Config;
 
@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.ServerSocket;
 
-class DorisFEPortTest {
+class FrontendBootstrapPortTest {
     @Test
     void occupiedPortsAreCheckedOnlyWhenTheirServicesStart() throws IOException {
         String originalJournal = Config.edit_log_type;
@@ -35,21 +35,21 @@ class DorisFEPortTest {
             Config.edit_log_port = editLog.getLocalPort();
             Config.query_port = query.getLocalPort();
             Config.edit_log_type = "local";
-            DorisFE.StartupOptions options = new DorisFE.StartupOptions();
+            FrontendBootstrap.StartupOptions options = new FrontendBootstrap.StartupOptions();
             options.enableHttpServer = false;
             options.enableQeService = false;
             options.useEphemeralRpcPort = true;
-            DorisFE.checkAllPorts(options);
+            FrontendBootstrap.checkAllPorts(options);
 
             Config.edit_log_type = "bdb";
             IOException editLogFailure = Assertions.assertThrows(IOException.class,
-                    () -> DorisFE.checkAllPorts(options));
+                    () -> FrontendBootstrap.checkAllPorts(options));
             Assertions.assertEquals("port " + editLog.getLocalPort() + " already in use", editLogFailure.getMessage());
 
             Config.edit_log_type = "local";
             options.enableQeService = true;
             IOException queryFailure = Assertions.assertThrows(IOException.class,
-                    () -> DorisFE.checkAllPorts(options));
+                    () -> FrontendBootstrap.checkAllPorts(options));
             Assertions.assertEquals("port " + query.getLocalPort() + " already in use", queryFailure.getMessage());
         } finally {
             Config.edit_log_type = originalJournal;

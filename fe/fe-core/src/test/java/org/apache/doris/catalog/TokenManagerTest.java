@@ -212,6 +212,19 @@ class TokenManagerTest {
     }
 
     @Test
+    void ticketRetentionReservesAnActiveTokenSlot() {
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(10800, 12, 6).isEmpty());
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(1, 12, 1).isPresent());
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(3600, 1, 2).isEmpty());
+        String warning = TokenManager.ticketRetentionWarning(3601, 1, 2).orElseThrow();
+        Assertions.assertTrue(warning.contains("token_queue_size to at least 3"));
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(86400, 1, 25).isEmpty());
+        // TokenManager clamps nonpositive generation periods to one hour.
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(10800, 0, 4).isEmpty());
+        Assertions.assertTrue(TokenManager.ticketRetentionWarning(10800, 0, 3).isPresent());
+    }
+
+    @Test
     void rejectsMalformedSnapshotsWithoutChangingState() {
         Snapshot previous = manager.getSnapshot();
         Assertions.assertThrows(IllegalArgumentException.class, () -> manager.replay(null, "T1"));
