@@ -782,6 +782,17 @@ TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 }
 
+// These tasks skip prepare() and have no scheduler. Count wake-ups here since only
+// the next execute() transitions a blocked task back to RUNNABLE.
+static std::shared_ptr<int> prepare_hash_join_probe_wait(PipelineTask& task,
+                                                         const DependencySPtr& filter) {
+    auto wakeups = std::make_shared<int>(0);
+    task._wake_up_callback = [wakeups] { ++*wakeups; };
+    task._execution_dependencies.push_back(filter);
+    task._exec_state = PipelineTask::State::RUNNABLE;
+    return wakeups;
+}
+
 TEST_F(HashJoinBuildSinkTest, EmptyPartitionedJoinBypassesLowerShuffleWait) {
     auto* state = _helper.runtime_state.get();
     state->set_enable_spill(true);
@@ -826,17 +837,18 @@ TEST_F(HashJoinBuildSinkTest, EmptyPartitionedJoinBypassesLowerShuffleWait) {
         state->get_local_state(op->operator_id())->register_probe_rf_dependencies({filter});
     }
     task->_read_dependencies = {{first->source_deps[0]}, {second->source_deps[0]}};
-    task->_execution_dependencies.push_back(filter);
-    task->_exec_state = PipelineTask::State::RUNNABLE;
+    auto wakeups = prepare_hash_join_probe_wait(*task, filter);
     state->get_query_ctx()->get_execution_dependency()->set_ready();
     ASSERT_TRUE(task->_wait_to_start());
     ASSERT_EQ(task->_blocked_dep, filter.get());
+    EXPECT_EQ(*wakeups, 0);
 
     Block empty;
     ASSERT_TRUE(sink->sink(state, &empty, true).ok());
     ASSERT_FALSE(second->_is_spilled);
     ASSERT_TRUE(second->_inner_shared_state->short_circuit_for_probe);
     ASSERT_TRUE(filter->always_ready());
+    EXPECT_EQ(*wakeups, 1);
     EXPECT_FALSE(task->_wait_to_start());
     EXPECT_FALSE(task->_is_blocked());
     bool eos = false;
@@ -873,23 +885,24 @@ TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {
     task->_task_profile = std::make_unique<RuntimeProfile>("probe");
     task->_operators.insert(task->_operators.begin(), std::make_shared<DummyOperator>());
     task->_read_dependencies = {{lower_build}, {shared->source_deps[0]}};
-    task->_execution_dependencies.push_back(filter);
-    task->_exec_state = PipelineTask::State::RUNNABLE;
+    auto wakeups = prepare_hash_join_probe_wait(*task, filter);
     state->get_query_ctx()->get_execution_dependency()->set_ready();
     ASSERT_TRUE(task->_wait_to_start());
     ASSERT_EQ(task->_blocked_dep, filter.get());
     auto other = std::make_shared<PipelineTask>(task->_pipeline, 1, other_state, nullptr, nullptr,
                                                 task->_shared_state_map, 1);
     other->_task_profile = std::make_unique<RuntimeProfile>("other probe");
-    other->_exec_state = PipelineTask::State::RUNNABLE;
-    other->_execution_dependencies.push_back(other_filter);
+    auto other_wakeups = prepare_hash_join_probe_wait(*other, other_filter);
     ASSERT_TRUE(other->_wait_to_start());
     ASSERT_EQ(other->_blocked_dep, other_filter.get());
+    EXPECT_EQ(*wakeups, 0);
+    EXPECT_EQ(*other_wakeups, 0);
 
     Block empty;
     ASSERT_TRUE(setup.sink_op->sink(state, &empty, true).ok());
     ASSERT_TRUE(shared->short_circuit_for_probe);
-    ASSERT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
+    ASSERT_EQ(*wakeups, 1);
+    EXPECT_EQ(*other_wakeups, 0);
     EXPECT_FALSE(task->_wait_to_start());
     ASSERT_TRUE(probe.open(state).ok());
     EXPECT_FALSE(task->_is_blocked());
@@ -901,9 +914,11 @@ TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {
     EXPECT_FALSE(other_filter->ready());
     EXPECT_FALSE(shared->source_deps[1]->ready());
     ASSERT_TRUE(setup.sink_op->close(state, Status::OK()).ok());
+    EXPECT_EQ(*other_wakeups, 0);
     ASSERT_TRUE(setup.sink_op->sink(setup.non_builder_states[0].get(), &empty, true).ok());
     EXPECT_TRUE(other_filter->ready());
-    EXPECT_EQ(other->_exec_state, PipelineTask::State::RUNNABLE);
+    EXPECT_EQ(*other_wakeups, 1);
+    EXPECT_EQ(*wakeups, 1);
     ASSERT_TRUE(setup.sink_op->close(other_state, Status::OK()).ok());
 }
 
