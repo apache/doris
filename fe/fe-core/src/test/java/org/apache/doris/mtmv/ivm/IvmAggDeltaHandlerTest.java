@@ -1107,6 +1107,23 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(ImmutableSet.of(p1Id),
                 IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(freshDeltaScanOpt.get()).get(table));
 
+        // Cloud partition with TABLE_STREAM_OFFSET_UNKNOWN and no offsetTso (e.g. newly added partition
+        // with no stored offset record): only the no-offset populated partition must be collected.
+        IvmDeltaRewriteState noOffsetState = IvmDeltaRewriteState.forUniqueKeys(
+                scan, refreshCtx, 3L, Collections.emptyMap());
+        Optional<LogicalOlapTableStreamScan> noOffsetDeltaScanOpt = noOffsetState.createDeltaScan(scan);
+        Assertions.assertTrue(noOffsetDeltaScanOpt.isPresent());
+        OlapTableStreamWrapper noOffsetWrapper = noOffsetDeltaScanOpt.get().getTable();
+        TableStreamPartitionReadStatePB p1UnknownNoOffset = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p1Id)
+                .setVisibleVersion(2L)
+                .setEndTso(100L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .build();
+        noOffsetWrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1UnknownNoOffset, p2Id, p2ConsumedEqualTso));
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(noOffsetDeltaScanOpt.get()).get(table));
+
         // Self-join on the same base table must mark hasDuplicateBaseTable = true.
         LogicalOlapScan scanCopy = new LogicalOlapScan(
                 PlanConstructor.getNextRelationId(), table, ImmutableList.of("test_db"));
@@ -1216,6 +1233,26 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(directAgg, mtmv),
                 "MV partition key directly tracing to PCT column id must pass verification");
 
+        // Outer LogicalProject path (production shape produced by explicit MV column list):
+        // direct-slot projection passes; non-PCT alias and computed expression both fail.
+        Slot aggIdSlot = directAgg.getOutput().get(0);
+        Slot aggValSlot = directAgg.getOutput().get(1);
+        Slot aggCntSlot = directAgg.getOutput().get(2);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> directProject = new LogicalProject<>(
+                ImmutableList.of(aggIdSlot, aggValSlot, aggCntSlot), directAgg);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(directProject, mtmv),
+                "outer LogicalProject forwarding PCT slot directly must pass verification");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> swappedOuterProject = new LogicalProject<>(
+                ImmutableList.of(new Alias(aggValSlot, "id"), new Alias(aggIdSlot, "src_id"), aggCntSlot),
+                directAgg);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(swappedOuterProject, mtmv),
+                "outer LogicalProject aliasing non-PCT slot as partition col must fail verification");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> exprOuterProject = new LogicalProject<>(
+                ImmutableList.of(new Alias(new Add(aggIdSlot, new IntegerLiteral(1)), "id"), aggCntSlot),
+                directAgg);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(exprOuterProject, mtmv),
+                "outer LogicalProject computing expression on PCT slot must fail verification");
+
         // Renamed MV partition column (id AS mv_k, PARTITION BY mv_k) tracing to PCT column id must also pass.
         MTMVPartitionInfo renamedInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "mv_k");
         renamedInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(table))));
@@ -1269,6 +1306,47 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 true, Optional.empty(), mismatchedSecondArmUnion);
         Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(mismatchedUnionAgg, unionMtmv),
                 "UNION ALL with second arm projecting non-PCT column must fail verification");
+
+        // Table-identity check: same column name "id" from an unregistered table B must fail both
+        // in a single-scan plan and in a UNION ALL whose pctInfos only registers table A.
+        MTMV tableAOnlyMtmv = buildMtmvFromPlan(validUnionAgg.getOutput());
+        MTMVPartitionInfo tableAOnlyPctInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "id");
+        tableAOnlyPctInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(tableA))));
+        tableAOnlyMtmv.setMvPartitionInfo(tableAOnlyPctInfo);
+        LogicalAggregate<LogicalOlapScan> tableBAgg = new LogicalAggregate<>(
+                ImmutableList.of(bId),
+                ImmutableList.of(bId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), scanB);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(tableBAgg, tableAOnlyMtmv),
+                "same column name id from unregistered table B must fail verification");
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(validUnionAgg, tableAOnlyMtmv),
+                "UNION ALL with second arm from unregistered table B must fail verification");
+
+        // LogicalJoin side selection: verify left and right PCT slots pass, while non-PCT column
+        // or unregistered table on the selected side fails.
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> abJoin = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(aId, bId)),
+                scanA, scanB, JoinReorderContext.EMPTY);
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> leftKeyJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(aId),
+                ImmutableList.of(aId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(leftKeyJoinAgg, unionMtmv),
+                "join selecting left PCT slot must pass verification");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> rightKeyJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(bId),
+                ImmutableList.of(bId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(rightKeyJoinAgg, unionMtmv),
+                "join selecting right PCT slot must pass verification");
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(rightKeyJoinAgg, tableAOnlyMtmv),
+                "join selecting right slot from unregistered table B must fail verification");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> nonPctJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(bVal),
+                ImmutableList.of(new Alias(bVal, "id"), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(nonPctJoinAgg, unionMtmv),
+                "join selecting non-PCT column aliased as partition col must fail verification");
     }
 
     @Test
