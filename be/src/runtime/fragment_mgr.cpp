@@ -982,6 +982,9 @@ void FragmentMgr::_collect_invalid_queries(
 #endif
         return Status::OK();
     });
+#ifdef BE_TEST
+    TEST_SYNC_POINT("FragmentMgr::_collect_invalid_queries::after_apply");
+#endif
 }
 
 void FragmentMgr::_check_brpc_available(const std::shared_ptr<PBackendService_Stub>& brpc_stub,

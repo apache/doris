@@ -247,11 +247,19 @@ TEST_F(FragmentMgrCrossClusterCancelTest, ExternalQueryContextLivesUntilMapUnloc
     coord.hostname = "external-fe";
     coord.port = 9030;
 
-    auto query_ctx =
-            QueryContext::create(query_id, &_exec_env, _make_min_query_options(456), coord,
-                                 /*is_nereids*/ false, coord, QuerySource::EXTERNAL_FRONTEND);
+    TPipelineFragmentParams params;
+    params.__set_query_id(query_id);
+    params.__set_coord(coord);
+    params.__set_current_connect_fe(coord);
+    params.__set_query_options(_make_min_query_options(456));
+    params.__set_desc_tbl(_make_min_desc_tbl());
+    std::shared_ptr<QueryContext> query_ctx;
+    auto status = fragment_mgr->_get_or_create_query_ctx(params, {}, QuerySource::EXTERNAL_FRONTEND,
+                                                         query_ctx);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_NE(query_ctx, nullptr);
+    ASSERT_EQ(query_ctx->get_query_source(), QuerySource::EXTERNAL_FRONTEND);
     std::weak_ptr<QueryContext> weak_query_ctx = query_ctx;
-    fragment_mgr->_query_ctx_map.insert(query_id, query_ctx);
 
     auto* sync_point = SyncPoint::get_instance();
     const bool processing_was_enabled = sync_point->get_enable();
@@ -263,8 +271,10 @@ TEST_F(FragmentMgrCrossClusterCancelTest, ExternalQueryContextLivesUntilMapUnloc
     }};
     int acquired_contexts = 0;
     int checked_locked_scans = 0;
+    int checked_unlocked_scans = 0;
     SyncPoint::CallbackGuard acquired_guard;
     SyncPoint::CallbackGuard unlock_guard;
+    SyncPoint::CallbackGuard after_apply_guard;
     sync_point->set_call_back(
             "FragmentMgr::_collect_invalid_queries::context_locked",
             [&](auto&&) {
@@ -284,6 +294,14 @@ TEST_F(FragmentMgrCrossClusterCancelTest, ExternalQueryContextLivesUntilMapUnloc
                 }
             },
             &unlock_guard);
+    sync_point->set_call_back(
+            "FragmentMgr::_collect_invalid_queries::after_apply",
+            [&](auto&&) {
+                ++checked_unlocked_scans;
+                // The map is unlocked, but the scan must still retain the context here.
+                EXPECT_FALSE(weak_query_ctx.expired());
+            },
+            &after_apply_guard);
 
     std::vector<TUniqueId> queries_lost_coordinator;
     std::vector<TUniqueId> queries_pipeline_task_leak;
@@ -292,6 +310,7 @@ TEST_F(FragmentMgrCrossClusterCancelTest, ExternalQueryContextLivesUntilMapUnloc
 
     EXPECT_EQ(acquired_contexts, 1);
     EXPECT_GT(checked_locked_scans, 0);
+    EXPECT_EQ(checked_unlocked_scans, 1);
     EXPECT_TRUE(weak_query_ctx.expired());
     EXPECT_TRUE(queries_lost_coordinator.empty());
     EXPECT_TRUE(queries_pipeline_task_leak.empty());
