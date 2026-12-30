@@ -681,6 +681,71 @@ TEST_F(LookupConnectionCacheTest, PQTestEntryLifetime) {
     EXPECT_EQ(entry.use_count(), 2) << "Cache should maintain sole ownership after scope exit";
 }
 
+TEST(PointQueryKeyTupleTest, LegacyStringsAndTypedLiteralPrecedence) {
+    TabletMetaPB meta_pb;
+    meta_pb.set_tablet_id(987655);
+    meta_pb.set_enable_unique_key_merge_on_write(true);
+    auto* schema = meta_pb.mutable_schema();
+    schema->set_keys_type(UNIQUE_KEYS);
+    auto add_key_column = [&](int id, const char* name, const char* type, int length) {
+        auto* column = schema->add_column();
+        column->set_unique_id(id);
+        column->set_name(name);
+        column->set_type(type);
+        column->set_length(length);
+        column->set_index_length(length);
+        column->set_is_key(true);
+    };
+    add_key_column(0, "k1", "CHAR", 2);
+    add_key_column(1, "k2", "INT", 4);
+    auto meta = std::make_shared<TabletMeta>();
+    meta->init_from_pb(meta_pb);
+    CloudStorageEngine engine(EngineOptions {});
+    PointQueryExecutor executor;
+    executor._tablet = std::make_shared<CloudTablet>(engine, meta);
+
+    PTabletKeyLookupRequest request;
+    auto* tuple = request.add_key_tuples();
+    tuple->add_key_column_rep(std::string("a\0b", 3));
+    tuple->add_key_column_rep("42");
+    ASSERT_TRUE(executor._init_keys(&request).ok());
+    const std::string encoded_int("\x02\x80\0\0\x2a", 5);
+    EXPECT_EQ(executor._row_read_ctxs[0]._primary_key, std::string("\002a\000b", 4) + encoded_int);
+
+    ThriftSerializer serializer(false, 128);
+    TExprNode char_node;
+    char_node.__set_node_type(TExprNodeType::STRING_LITERAL);
+    char_node.__set_type(TSlotDescriptorBuilder().string_type(2).build().slotType);
+    char_node.__set_num_children(0);
+    TStringLiteral char_literal;
+    char_literal.__set_value("ab");
+    char_node.__set_string_literal(char_literal);
+    ASSERT_TRUE(serializer.serialize(&char_node, tuple->add_key_column_literals()).ok());
+
+    // An incomplete typed tuple must not fall back to the complete string tuple.
+    auto status = executor._init_keys(&request);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>());
+    EXPECT_NE(status.to_string().find("expected=2, actual=1"), std::string::npos);
+
+    TExprNode int_node;
+    int_node.__set_node_type(TExprNodeType::INT_LITERAL);
+    int_node.__set_type(TSlotDescriptorBuilder().type(TYPE_INT).build().slotType);
+    int_node.__set_num_children(0);
+    TIntLiteral int_literal;
+    int_literal.__set_value(42);
+    int_node.__set_int_literal(int_literal);
+    ASSERT_TRUE(serializer.serialize(&int_node, tuple->add_key_column_literals()).ok());
+    PointQueryExecutor typed_executor;
+    typed_executor._tablet = executor._tablet;
+    ASSERT_TRUE(typed_executor._init_keys(&request).ok());
+    EXPECT_EQ(typed_executor._row_read_ctxs[0]._primary_key, "\002ab" + encoded_int);
+
+    tuple->clear_key_column_literals();
+    tuple->set_key_column_rep(1, "invalid");
+    status = executor._init_keys(&request);
+    EXPECT_FALSE(status.ok());
+}
+
 // Exercise the executor's key/data stages with real MoW segments. The parameters cover
 // local contiguous IDs and cloud segment-list IDs.
 class PointQuerySegmentReuseTest : public testing::TestWithParam<bool> {
