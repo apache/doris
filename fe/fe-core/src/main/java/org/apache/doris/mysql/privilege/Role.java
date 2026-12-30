@@ -139,8 +139,11 @@ public class Role implements GsonPostProcessable {
     public Role(String roleName, TablePattern tablePattern, PrivBitSet privs,
             Map<ColPrivilegeKey, Set<String>> colPrivileges) throws DdlException {
         this.roleName = roleName;
-        this.tblPatternToPrivs.put(tablePattern, privs);
-        grantPrivs(tablePattern, privs.copy());
+        //when grant col priv, privs may be empty
+        if (!privs.isEmpty()) {
+            this.tblPatternToPrivs.put(tablePattern, privs);
+            grantPrivs(tablePattern, privs.copy());
+        }
         grantCols(colPrivileges);
     }
 
