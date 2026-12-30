@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import groovy.json.JsonSlurper
+
 suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableDeltaLakeTest"))) {
         return
@@ -30,16 +32,30 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         sql "refresh table generated_by_doris"
         assertSparkDorisResultEquals(reference("select id, x, x * 2 from ${created} order by id"),
                 sql("select * from generated_by_doris order by id"))
-        reference("alter table ${created} add columns (extra int)")
+        sql "alter table generated_by_doris add column extra int null"
         sql "refresh table generated_by_doris"
         sql "insert into generated_by_doris (id, x) values (3, 11)"
         assertSparkDorisResultEquals(reference("select id, x, x * 2, extra from ${created} order by id"),
                 sql("select * from generated_by_doris order by id"))
 
+        sql "drop table if exists unsafe_generation"
+        for (String expr : ["x * 2", "cast((x * 2) as bigint)", "y * 2", "(x * 2) - x"]) {
+            test {
+                sql """create table unsafe_generation (x int, y bigint, g bigint generated always as (${expr}))"""
+                exception "unsafe integer arithmetic"
+            }
+        }
+        for (String expr : ["sleep(x)", "length(x)"]) {
+            test {
+                sql """create table unsafe_generation (x int, g int generated always as (${expr}))"""
+                exception "Unsupported connector write expression"
+            }
+        }
+
         sql "drop table if exists integral_generation"
         sql """create table integral_generation (id int, x int, y bigint,
                 wide bigint generated always as (x), narrow int generated always as (y),
-                doubled bigint generated always as (x * 2))"""
+                doubled bigint generated always as (cast(x as bigint) * 2))"""
         sql """insert into integral_generation (id, x, y)
                 values (1, 10, 2147483647), (2, null, null), (3, -1, -2147483648)"""
         sql "insert into integral_generation values (4, 5, 6, 5, 6, 10)"
@@ -65,14 +81,95 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         }
         assertEquals(integralVersion, sql('select max(version) from `integral_generation$history`'))
         String integers = "delta.`${support.warehouse}/m7_generated/integral_generation`"
-        reference("alter table ${integers} add columns (extra int)")
-        reference("insert into ${integers} (id, x, y) values (7, 21, 42)")
+        sql "alter table integral_generation add column extra int null"
+        reference("insert into ${integers} (id, x, y) values (7, 21, 42), (8, 1500000000, 1)")
         sql "refresh table integral_generation"
-        // Every written row, including rows with NULL inputs, must satisfy the generation equations.
-        assertSparkDorisResultEquals(reference("""select id, cast(x as bigint), cast(y as int), cast(x as bigint) * 2
-                from ${integers} order by id"""),
-                sql("""select id, wide, narrow, doubled from integral_generation
-                       where (wide <=> x) and (narrow <=> y) and (doubled <=> x * 2) order by id"""))
+        sql """insert into integral_generation (id, x, y) values
+               (9, 1073741823, 1), (10, 1073741824, 1), (11, 1500000000, 1),
+               (12, -1073741825, 1), (13, -2147483648, 1), (14, 2147483647, 1)"""
+        // Evaluate the actual persisted SQL. An outer BIGINT cast cannot repair INT multiplication.
+        def definition = { long version ->
+            def metadata = actions("integral_generation", version).find { it.metaData }.metaData
+            new JsonSlurper().parseText(metadata.schemaString).fields.find {
+                it.name == "doubled"
+            }.metadata["delta.generationExpression"]
+        }
+        String stored = definition(0L)
+        assertEquals(stored, definition((integralVersion[0][0] as long) + 1))
+        def previousAnsi = reference("set spark.sql.ansi.enabled")[0][1]
+        try {
+            ["true", "false"].each { ansi ->
+                reference("set spark.sql.ansi.enabled=${ansi}")
+                assertSparkDorisResultEquals(reference("""select id, cast(x as bigint), cast(y as int), ${stored}
+                        from ${integers} where doubled <=> (${stored}) order by id"""),
+                        sql("select id, wide, narrow, doubled from integral_generation order by id"))
+            }
+        } finally {
+            reference("set spark.sql.ansi.enabled=${previousAnsi}")
+        }
+        for (String strict : ["true", "false"]) {
+            try {
+                sql "set enable_strict_cast = ${strict}"
+                def version = sql('select max(version) from `generated_by_doris$history`')
+                for (String value : ["1073741824", "1500000000", "-1073741825"]) {
+                    test {
+                        sql "insert into generated_by_doris (id, x) values (4, ${value})"
+                        exception "overflow"
+                    }
+                }
+                assertEquals(version, sql('select max(version) from `generated_by_doris$history`'))
+            } finally {
+                sql "set enable_strict_cast = ${oldStrict}"
+            }
+        }
+
+        sql "drop table if exists legacy_arithmetic"
+        String legacy = "delta.`${support.warehouse}/m7_generated/legacy_arithmetic`"
+        reference("""create table ${legacy} (id int, x int,
+                    doubled bigint generated always as (cast((x * 2) as bigint))) using delta""")
+        reference("insert into ${legacy} (id, x) values (1, 3), (2, 4), (3, 5)")
+        sql "refresh catalog delta_generated"
+        sql "alter table legacy_arithmetic add column spare int null"
+        sql "alter table legacy_arithmetic set ('delta.checkpointInterval'='13')"
+        sql "delete from legacy_arithmetic where id = 1"
+        sql """merge into legacy_arithmetic t using (select 2 as id) s on t.id = s.id
+               when matched then delete"""
+        def legacyVersion = sql('select max(version) from `legacy_arithmetic$history`')
+        for (String stmt : ["insert into legacy_arithmetic (id, x) values (4, 10)",
+                            "update legacy_arithmetic set x = 10 where id = 3",
+                            """merge into legacy_arithmetic t using (select 3 as id) s on t.id = s.id
+                               when matched then update set x = 11"""]) {
+            test {
+                sql stmt
+                exception "unsafe integer arithmetic"
+            }
+        }
+        assertEquals(legacyVersion, sql('select max(version) from `legacy_arithmetic$history`'))
+        assertSparkDorisResultEquals(reference("select 3, 5, 10L"),
+                sql("select id, x, doubled from legacy_arithmetic order by id"))
+
+        // An old non-ANSI writer can have stored a wrapping cast. Never evaluate it on a DELETE branch.
+        sql "drop table if exists mixed_generation"
+        String mixed = "delta.`${support.warehouse}/m7_generated/mixed_generation`"
+        def previousShortCircuit = sql("select @@short_circuit_evaluation")[0][0]
+        try {
+            reference("set spark.sql.ansi.enabled=false")
+            reference("""create table ${mixed} (id int, y bigint,
+                       g int generated always as (cast(y as int))) using delta""")
+            reference("insert into ${mixed} (id, y) values (1, 2147483648L), (2, 3L)")
+            sql "refresh catalog delta_generated"
+            sql "set short_circuit_evaluation = false"
+            sql """merge into mixed_generation t
+                   using (select 1 as id union all select 2 union all select 3) s on t.id = s.id
+                   when matched and t.id = 1 then delete
+                   when matched then update set y = t.y + 1
+                   when not matched then insert (id, y) values (s.id, 5)"""
+            assertSparkDorisResultEquals(reference("select 2, 4L, 4 union all select 3, 5L, 5 order by 1"),
+                    sql("select * from mixed_generation order by id"))
+        } finally {
+            sql "set short_circuit_evaluation = ${previousShortCircuit}"
+            reference("set spark.sql.ansi.enabled=${previousAnsi}")
+        }
 
         sql "drop table if exists generated_escapes"
         def previousMode = sql("select @@sql_mode")[0][0]
@@ -82,6 +179,17 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
             sql "insert into generated_escapes (id) values (1)"
             sql "set sql_mode = 'NO_BACKSLASH_ESCAPES'"
             sql "insert into generated_escapes (id) values (2)"
+            sql "drop table if exists raw_escapes"
+            sql "create table raw_escapes (id int, tag string generated always as ('a\\nb'))"
+            sql "set sql_mode = 'PIPES_AS_CONCAT'"
+            sql "insert into raw_escapes (id) values (1)"
+            assertSparkDorisResultEquals(reference("select '615C6E62'"), sql("select hex(tag) from raw_escapes"))
+            sql "drop table if exists generated_pipes"
+            test {
+                sql "create table generated_pipes (s string, g string generated always as (s || 'a'))"
+                exception "Unsupported connector write expression"
+            }
+            sql "set sql_mode = 'NO_BACKSLASH_ESCAPES'"
             test {
                 sql "insert into generated_escapes values (3, 'a\\nb')"
                 exception "Generated column mismatch"
@@ -125,7 +233,7 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         sql """insert into generated_quoted_predicate (id, s, active)
                 values (1, 'O''Brien', false), (2, 'OBrien', false), (3, 'a||b', true)"""
         String quoted = "delta.`${support.warehouse}/m7_generated/generated_quoted_predicate`"
-        reference("alter table ${quoted} add columns (extra int)")
+        sql "alter table generated_quoted_predicate add column extra int null"
         reference("""insert into ${quoted} (id, s, active)
                     values (4, 'O\\'Brien', false), (5, 'OBrien', false), (6, 'a||b', true)""")
         sql "refresh table generated_quoted_predicate"
@@ -189,6 +297,14 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         assertSparkDorisResultEquals(reference("select id, region, cast(region is null as int) from ${partitions} order by id"),
                 sql("select id, region, cast(missing as int) from generated_from_partition order by id"))
 
+        sql "drop table if exists binary_generation"
+        sql """create table binary_generation (id int, p varbinary,
+                missing boolean generated always as (p is null)) partition by list(p) ()"""
+        sql """insert into binary_generation (id, p)
+               values (1, cast('' as varbinary)), (2, null), (3, cast('east' as varbinary))"""
+        assertSparkDorisResultEquals(reference("select * from values (1,1), (2,1), (3,0) as t(id,b) order by id"),
+                sql("select id, cast(missing as int) from binary_generation order by id"))
+
         sql "drop table if exists generated_partition"
         sql """create table generated_partition (id int, source_region string,
                 region string generated always as (source_region)) partition by list(region) ()"""
@@ -198,6 +314,15 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
             exception "Empty generated partition value"
         }
         assertEquals(initial, sql('select max(version) from `generated_partition$history`'))
+
+        sql "insert into generated_partition partition(region='east') values (2, 'east')"
+        sql "insert into generated_partition partition(region='') values (3, null)"
+        test {
+            sql "insert into generated_partition partition(region='east') values (4, 'west')"
+            exception "Generated column mismatch"
+        }
+        assertSparkDorisResultEquals(reference("select 2, 'east' union all select 3, cast(null as string) order by 1"),
+                sql("select id, region from generated_partition order by id"))
 
         sql "drop table if exists derived_values"
         String remote = "delta.`${support.warehouse}/m7_generated/derived_values`"

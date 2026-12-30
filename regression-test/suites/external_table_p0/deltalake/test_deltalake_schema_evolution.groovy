@@ -52,6 +52,48 @@ suite("test_deltalake_schema_evolution", "p0,external,deltalake,external_docker"
             }
         }
 
+        sql "drop table if exists evolving_generated"
+        sql """create table evolving_generated (id int, `A.B` int, spare int,
+               g bigint generated always as (cast(`a.b` as bigint) * 2))"""
+        sql "insert into evolving_generated (id, `A.B`) values (1, 1500000000)"
+        sql "alter table evolving_generated set ('delta.columnMapping.mode'='name')"
+        def field = { long version, String name ->
+            def metadata = actions("evolving_generated", version).find { it.metaData }.metaData
+            new JsonSlurper().parseText(metadata.schemaString).fields.find { it.name == name }.metadata
+        }
+        def original = field(2L, "g")
+        sql "alter table evolving_generated add column n int null"
+        sql "alter table evolving_generated modify column n int default '42'"
+        sql "alter table evolving_generated modify column `A.B` comment 'input'"
+        sql "alter table evolving_generated modify column g comment 'derived'"
+        sql "alter table evolving_generated order by (id, g, `A.B`, n, spare)"
+        sql "alter table evolving_generated rename column spare renamed"
+        sql "alter table evolving_generated drop column renamed"
+        sql "alter table evolving_generated set ('delta.enableTypeWidening'='true')"
+        def version = sql('select max(version) from `evolving_generated$history`')
+        def updated = field(version[0][0] as long, "g")
+        ["delta.columnMapping.id", "delta.columnMapping.physicalName", "delta.generationExpression"].each { key ->
+            assertNotNull(original[key])
+            assertEquals(original[key], updated[key])
+        }
+        for (String op : ["drop column `A.B`", "rename column `a.b` renamed", "modify column `A.B` bigint"]) {
+            test {
+                sql "alter table evolving_generated ${op}"
+                exception "referenced by generated column"
+            }
+        }
+        test {
+            sql "alter table evolving_generated drop column g"
+            exception "Cannot change generated"
+        }
+        assertEquals(version, sql('select max(version) from `evolving_generated$history`'))
+        sql "insert into evolving_generated (id, `A.B`) values (2, 10)"
+        String sparkGenerated = "delta.`${root}/evolving_generated`"
+        reference("insert into ${sparkGenerated} (id, `A.B`) values (3, 20)")
+        sql "refresh table evolving_generated"
+        assertSparkDorisResultEquals(reference("select * from ${sparkGenerated} order by id"),
+                sql("select * from evolving_generated order by id"))
+
         sql "drop table if exists clustered_evolution"
         sql """create table clustered_evolution (k int, region int)
                properties ('delta.clusteringColumns'='k', 'delta.dataSkippingNumIndexedCols'='1')"""
