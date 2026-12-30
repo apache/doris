@@ -32,9 +32,12 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.Aggregate;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
@@ -129,7 +132,7 @@ class GroupJoinFusionUtilsTest {
         SlotReference left = new SlotReference("left", IntegerType.INSTANCE);
         SlotReference right = new SlotReference("right", IntegerType.INSTANCE);
         Alias computed = new Alias(new Add(left, right), "computed");
-        Alias output = new Alias(new Add(computed.toSlot(), computed.toSlot()), "result");
+        Alias output = new Alias(new Add(computed.toSlot(), left), "result");
         Aggregate<?> aggregate = Mockito.mock(Aggregate.class);
         Mockito.when(aggregate.getGroupByExpressions()).thenReturn(List.of(key));
         Mockito.when(aggregate.getOutputExpressions()).thenReturn(List.of(output));
@@ -139,12 +142,49 @@ class GroupJoinFusionUtilsTest {
             return aggregate;
         });
         PhysicalProject<?> project = Mockito.mock(PhysicalProject.class);
-        Mockito.when(project.getProjects()).thenReturn(List.of(key, computed));
+        Mockito.when(project.getProjects()).thenReturn(List.of(key, left, computed));
         Assertions.assertSame(aggregate, GroupJoinFusionUtils.inlineJoinBasedProject(aggregate, project));
         Alias actual = (Alias) rewritten.get().get(0);
         Assertions.assertEquals(output.getExprId(), actual.getExprId());
-        Assertions.assertEquals(new Add(computed.child(), computed.child()), actual.child());
-        Assertions.assertEquals(List.of(left, right).size(), actual.getInputSlots().size());
+        Assertions.assertEquals(new Add(computed.child(), left), actual.child());
+        Assertions.assertEquals(Set.of(left, right), actual.getInputSlots());
+    }
+
+    @Test
+    void testRepeatedSlotInSingleAggregateKeepsProjection() {
+        SlotReference key = new SlotReference("k", IntegerType.INSTANCE);
+        Alias computed = new Alias(new Add(key, key), "computed");
+        Alias output = new Alias(new AggregateExpression(
+                new Sum(new Add(computed.toSlot(), computed.toSlot())), AggregateParam.GLOBAL_RESULT), "result");
+        Aggregate<?> aggregate = Mockito.mock(Aggregate.class);
+        Mockito.when(aggregate.getGroupByExpressions()).thenReturn(List.of(key));
+        Mockito.when(aggregate.getOutputExpressions()).thenReturn(List.of(output));
+        Mockito.doReturn(aggregate).when(aggregate).withAggOutput(Mockito.anyList());
+        PhysicalProject<?> project = Mockito.mock(PhysicalProject.class);
+        Mockito.when(project.getProjects()).thenReturn(List.of(key, computed));
+        Assertions.assertNull(GroupJoinFusionUtils.inlineJoinBasedProject(aggregate, project));
+
+        Alias literal = new Alias(computed.getExprId(), new IntegerLiteral(1), "constant");
+        Mockito.when(project.getProjects()).thenReturn(List.of(key, literal));
+        Assertions.assertSame(aggregate, GroupJoinFusionUtils.inlineJoinBasedProject(aggregate, project));
+    }
+
+    @Test
+    void testSharedCalculationAcrossAliasesBeforeProjectionCse() {
+        SlotReference left = new SlotReference("left", IntegerType.INSTANCE);
+        SlotReference right = new SlotReference("right", IntegerType.INSTANCE);
+        Alias x = new Alias(new Add(left, right), "x");
+        Alias y = new Alias(new Add(left, right), "y");
+        PhysicalEmptyRelation child = new PhysicalEmptyRelation(new RelationId(1), List.of(left, right), null);
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(left, x, y), null, child);
+        Aggregate<?> aggregate = Mockito.mock(Aggregate.class);
+        Mockito.when(aggregate.getGroupByExpressions()).thenReturn(List.of(left));
+        Mockito.when(aggregate.getOutputExpressions()).thenReturn(List.of(
+                new Alias(new AggregateExpression(new Sum(x.toSlot()), AggregateParam.GLOBAL_RESULT), "sx"),
+                new Alias(new AggregateExpression(new Sum(y.toSlot()), AggregateParam.GLOBAL_RESULT), "sy")));
+        Mockito.doReturn(aggregate).when(aggregate).withAggOutput(Mockito.anyList());
+        Assertions.assertFalse(project.hasMultiLayerProjection());
+        Assertions.assertNull(GroupJoinFusionUtils.inlineJoinBasedProject(aggregate, project));
     }
 
     @Test

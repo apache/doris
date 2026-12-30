@@ -82,6 +82,11 @@ public class PlanPostProcessors {
         if (cascadesContext.getConnectContext().getSessionVariable().enableAggregateCse) {
             builder.add(new ProjectAggregateExpressionsForCse());
         }
+        // Alignment can rebuild ancestor nodes. Finish it before attaching projection layers,
+        // Top-N bounds and runtime filters that refer to the final conjunct order.
+        if (GroupJoinFusionUtils.isEnabled(cascadesContext.getConnectContext())) {
+            builder.add(new AlignGroupJoinConjunctOrder());
+        }
         builder.add(new CommonSubExpressionOpt());
         // DO NOT replace PLAN NODE from here
         if (cascadesContext.getConnectContext().getSessionVariable().pushTopnToAgg) {
@@ -89,11 +94,6 @@ public class PlanPostProcessors {
         }
         builder.add(new TopNScanOpt());
         builder.add(new FragmentProcessor());
-        // Runtime filter expr_order indexes the join conjuncts. Align them before generating
-        // filters, only when the translator can actually use GroupJoin.
-        if (GroupJoinFusionUtils.isEnabled(cascadesContext.getConnectContext())) {
-            builder.add(new AlignGroupJoinConjunctOrder());
-        }
         if (!cascadesContext.getConnectContext().getSessionVariable().getRuntimeFilterMode()
                         .toUpperCase().equals(TRuntimeFilterMode.OFF.name())) {
             builder.add(new RegisterParent());

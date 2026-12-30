@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.util;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.processor.post.CommonSubExpressionCollector;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
@@ -330,18 +331,27 @@ public final class GroupJoinFusionUtils {
                 return null;
             }
         }
-        // Each GroupJoin evaluator computes its own arguments. Keep the Project when
-        // inlining would duplicate a computation shared by multiple aggregate outputs.
-        Set<Slot> usedComputedSlots = Sets.newHashSet();
+        // Count occurrences across all outputs, including multiple uses within one argument list.
+        Map<Expression, Integer> uses = new HashMap<>();
         List<NamedExpression> outputs = new ArrayList<>();
         for (NamedExpression output : aggregate.getOutputExpressions()) {
-            for (Slot slot : output.getInputSlots()) {
-                Expression input = replacements.getOrDefault(slot, slot);
-                if (!input.isSlot() && !input.isLiteral() && !usedComputedSlots.add(slot)) {
-                    return null;
-                }
+            outputs.add((NamedExpression) ExpressionUtils.replaceWithCounter(output, replacements, uses));
+        }
+        // GroupJoin evaluates arguments independently. Even distinct slots can share a subexpression
+        // in the Project. Alignment runs before CommonSubExpressionOpt builds its intermediate layers.
+        CommonSubExpressionCollector collector = new CommonSubExpressionCollector();
+        for (Map.Entry<Expression, Integer> entry : uses.entrySet()) {
+            Expression input = replacements.get(entry.getKey());
+            if (input.isSlot() || input.isLiteral()) {
+                continue;
             }
-            outputs.add((NamedExpression) ExpressionUtils.replace(output, replacements));
+            if (entry.getValue() > 1) {
+                return null;
+            }
+            collector.collect(input);
+            if (!collector.commonExprByDepth.isEmpty()) {
+                return null;
+            }
         }
         return aggregate.withAggOutput(outputs);
     }
