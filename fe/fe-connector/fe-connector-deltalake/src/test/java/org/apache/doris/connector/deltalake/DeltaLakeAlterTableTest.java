@@ -609,6 +609,98 @@ class DeltaLakeAlterTableTest {
         Assertions.assertTrue(DeltaLakeWriteRules.required(snapshot));
     }
 
+    private ConnectorTableHandle generatedTable(String mode) {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("id"), column("derived"), column("spare")))
+                .properties(Map.of(MODE, mode)).generatedColumns(Map.of("derived", "ID + 1")).build());
+        return ddl.getTableHandle(null, "db", "table").orElseThrow();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void generatedTablesKeepExpressionsAcrossIndependentChanges(String mode) {
+        var handle = generatedTable(mode);
+        var initial = latest();
+        String key = DeltaLakeWriteRules.GENERATION;
+        var derived = initial.getSchema().get("derived");
+        ddl.addColumn(null, handle, column("n"), null);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("id"), "input");
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("derived"), "output");
+        ddl.reorderColumns(null, handle, List.of("n", "spare", "derived", "id"));
+        ddl.modifyColumn(null, handle, new ConnectorColumn("n", INT, "", true, "42"), null);
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        if (!"none".equals(mode)) {
+            ddl.renameColumn(null, handle, "spare", "renamed");
+            ddl.dropColumn(null, handle, "renamed");
+            for (String name : List.of("id", "derived")) {
+                Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, name));
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> ddl.renameColumn(null, handle, name, "newName"));
+            }
+        }
+        for (String name : List.of("id", "derived")) {
+            var wide = new ConnectorColumn(name, ConnectorType.of("BIGINT"), "", true, null);
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle, wide, null));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle,
+                new ConnectorColumn("derived", INT, "", true, "7"), null));
+        Snapshot after = latest();
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.modifyColumn(null, handle, column("derived").withDefaultValueSql("NULL"), null));
+        Assertions.assertEquals("none".equals(mode) ? 6 : 8, latest().getVersion());
+        Assertions.assertEquals("42", after.getSchema().get("n").getMetadata().getString("CURRENT_DEFAULT"));
+        var metadata = after.getSchema().get("derived").getMetadata();
+        Assertions.assertEquals(derived.getMetadata().getLong(ID), metadata.getLong(ID));
+        Assertions.assertEquals(derived.getMetadata().getString(key), metadata.getString(key));
+        Assertions.assertEquals("output", metadata.getString("comment"));
+        Assertions.assertTrue(initial.getProtocol().canUpgradeTo(after.getProtocol()));
+        Assertions.assertTrue(after.getProtocol().getWriterFeatures().contains("generatedColumns"));
+    }
+
+    @Test
+    void generatedPropertiesUseKernelMappingAndProtocolAndRollbackInvalidChanges() {
+        var handle = generatedTable("none");
+        Snapshot before = latest();
+        ddl.setTableProperties(null, handle, Map.of(MODE, "name"));
+        var mapped = latest();
+        for (StructField field : mapped.getSchema().fields()) {
+            Assertions.assertTrue(field.getMetadata().getLong(ID) > 0);
+            Assertions.assertEquals(field.getName(), field.getMetadata().getString(PHYSICAL));
+        }
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        var upgraded = latest();
+        Assertions.assertEquals(2, upgraded.getVersion());
+        Assertions.assertTrue(before.getProtocol().canUpgradeTo(upgraded.getProtocol()));
+        Assertions.assertTrue(upgraded.getProtocol().getWriterFeatures().contains("generatedColumns"));
+        Assertions.assertTrue(upgraded.getProtocol().getWriterFeatures().contains("typeWidening"));
+        Assertions.assertEquals(mapped.getSchema(), upgraded.getSchema());
+        Assertions.assertEquals("ID + 1", upgraded.getSchema().get("derived").getMetadata()
+                .getString(DeltaLakeWriteRules.GENERATION));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.setTableProperties(null, handle,
+                Map.of("delta.checkpointInterval", "invalid")));
+        Assertions.assertEquals(upgraded.getVersion(), latest().getVersion());
+        Assertions.assertEquals(upgraded.getMetadata().getConfiguration(), latest().getMetadata().getConfiguration());
+    }
+
+    @Test
+    void generatedDependenciesAreCheckedOnEachAttempt() {
+        var handle = generatedTable("name");
+        var target = DeltaKernelCompat.AlterTarget.filesystem(engine, table.toString(),
+                DeltaKernelCompat.tableId(latest()));
+        AtomicInteger attempts = new AtomicInteger();
+        DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), ConnectorColumnPath.of("spare"));
+            if (attempts.incrementAndGet() == 1) {
+                ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "19"));
+            }
+            return new StructType().add(snapshot.getSchema().get("id")).add(snapshot.getSchema().get("derived"));
+        });
+        Assertions.assertEquals(2, attempts.get());
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertEquals("19", latest().getTableProperties().get("delta.checkpointInterval"));
+        Assertions.assertEquals(2, latest().getSchema().length());
+    }
+
     @Test
     void rejectsInvalidPathsAndIncompleteReordersWithoutPublishing() {
         ConnectorTableHandle handle = create(Map.of(), false);

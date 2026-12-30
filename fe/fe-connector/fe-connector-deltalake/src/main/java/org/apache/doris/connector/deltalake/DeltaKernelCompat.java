@@ -306,8 +306,8 @@ final class DeltaKernelCompat {
             Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
             Metadata mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true).orElse(proposed);
             if (snapshot.getProtocol().supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)
-                    || DeltaLakeColumnDefaults.present(updated)) {
-                return updateMappedDefaults((SnapshotImpl) snapshot, mapped);
+                    || DeltaLakeColumnDefaults.present(updated) || DeltaLakeWriteRules.required(snapshot)) {
+                return updateMappedSchema((SnapshotImpl) snapshot, mapped);
             }
             return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
                     .withUpdatedSchema(mapped.getSchema()).withMaxRetries(0).build(target.engine());
@@ -319,9 +319,36 @@ final class DeltaKernelCompat {
     }
 
     static void updateProperties(AlterTarget target, Map<String, String> properties) {
-        alterTable(target, false, snapshot -> (TransactionImpl) snapshot
-                .buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
-                .withTablePropertiesAdded(properties).withMaxRetries(0).build(target.engine()));
+        alterTable(target, false, snapshot -> {
+            if (!DeltaLakeWriteRules.required(snapshot)) {
+                return prepareProperties(target.engine(), snapshot, properties);
+            }
+            // Kernel rejects generated columns in the builder constructor. Only prepare properties on
+            // this view. It must still derive mapping IDs, feature upgrades and row tracking metadata.
+            String key = DeltaLakeWriteRules.GENERATION;
+            StructType schema = snapshot.getSchema();
+            StructType stripped = new StructType(schema.fields().stream().map(field ->
+                    field.getMetadata().contains(key) ? field.withNewMetadata(FieldMetadata.builder()
+                            .fromMetadata(field.getMetadata()).remove(key).build()) : field).toList());
+            Snapshot view = ddlView(target.engine(), snapshot, snapshot.getCommitter(),
+                    snapshot.getMetadata().withNewSchema(stripped));
+            TransactionImpl prepared = prepareProperties(target.engine(), view, properties);
+            Metadata metadata = preparedMetadata(prepared, null);
+            List<StructField> fields = new ArrayList<>();
+            for (StructField field : metadata.getSchema().fields()) {
+                FieldMetadata original = schema.get(field.getName()).getMetadata();
+                fields.add(original.contains(key) ? field.withNewMetadata(FieldMetadata.builder()
+                        .fromMetadata(field.getMetadata()).putString(key, original.getString(key)).build()) : field);
+            }
+            // Preserve implicit legacy features when the property change upgrades the protocol.
+            Protocol protocol = mergeRestoreProtocol(snapshot.getProtocol(), prepared.getProtocol());
+            return schemaTransaction((SnapshotImpl) snapshot, metadata.withNewSchema(new StructType(fields)), protocol);
+        });
+    }
+
+    private static TransactionImpl prepareProperties(Engine engine, Snapshot snapshot, Map<String, String> properties) {
+        return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                .withTablePropertiesAdded(properties).withMaxRetries(0).build(engine);
     }
 
     private static void validateClusteringPolicy(TransactionImpl transaction, Metadata metadata) {
@@ -403,11 +430,8 @@ final class DeltaKernelCompat {
             }
             initialSchema = snapshot.getSchema();
             validateAppend(snapshot, target.catalog());
-            if (DeltaLakeWriteRules.required(snapshot)) {
-                throw new DorisConnectorException("Delta Lake ALTER cannot change generatedColumns dependencies");
-            }
             var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
-            Snapshot wrapped = withCommitter(engine, snapshot, guard.wrap(snapshot.getCommitter()));
+            Snapshot wrapped = ddlView(engine, snapshot, guard.wrap(snapshot.getCommitter()), snapshot.getMetadata());
             TransactionImpl transaction = prepare.apply(wrapped);
             Metadata metadata = preparedMetadata(transaction, null);
             validateDdl(tablePath, transaction.getProtocol(), metadata, target.catalog());
@@ -518,9 +542,9 @@ final class DeltaKernelCompat {
         return schemaTransaction(snapshot, metadata);
     }
 
-    private static TransactionImpl updateMappedDefaults(SnapshotImpl snapshot, Metadata mapped) {
+    private static TransactionImpl updateMappedSchema(SnapshotImpl snapshot, Metadata mapped) {
         // Use the same by-ID validation and history builder as Kernel's mapped schema update.
-        // Only the default expressions are validated by Doris instead of the Iceberg-specific parser.
+        // The native writer handles column expressions on the final typed row.
         StructType schema = mapped.getSchema();
         SchemaUtils.validateSchema(DeltaLakeColumnDefaults.withoutDefaults(schema), true, false, false);
         SchemaUtils.validatePartitionColumns(schema, snapshot.getPartitionColumnNames());
@@ -543,11 +567,15 @@ final class DeltaKernelCompat {
     }
 
     private static TransactionImpl schemaTransaction(SnapshotImpl snapshot, Metadata metadata) {
+        Protocol protocol = upgradeProtocol(snapshot.getProtocol(), metadata,
+                DeltaLakeColumnDefaults.present(metadata.getSchema())).orElse(snapshot.getProtocol());
+        return schemaTransaction(snapshot, metadata, protocol);
+    }
+
+    private static TransactionImpl schemaTransaction(SnapshotImpl snapshot, Metadata metadata, Protocol protocol) {
         MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
-        Optional<Protocol> upgrade = upgradeProtocol(snapshot.getProtocol(), metadata,
-                DeltaLakeColumnDefaults.present(metadata.getSchema()));
-        TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
-                snapshot.getPath());
+        validateNativeWriter(protocol, metadata, snapshot.getPath());
+        Optional<Protocol> upgrade = Optional.of(protocol).filter(p -> !p.equals(snapshot.getProtocol()));
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
                 Operation.MANUAL_UPDATE, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
                 Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
@@ -682,12 +710,12 @@ final class DeltaKernelCompat {
         }
     }
 
-    private static Snapshot withCommitter(Engine engine, Snapshot snapshot, Committer committer) {
+    private static Snapshot ddlView(Engine engine, Snapshot snapshot, Committer committer, Metadata metadata) {
         SnapshotImpl source = (SnapshotImpl) snapshot;
         // Pure in-memory DDL view. Reuse the original lazy state, including ratified UC log segments.
         return new SnapshotImpl(source.getDataPath(), source.getVersion(), source.getLazyLogSegment(),
                 new LogReplay(engine, source.getDataPath(), source.getLazyLogSegment(),
-                        new Lazy<>(source::getCurrentCrcInfo)), source.getProtocol(), source.getMetadata(), committer,
+                        new Lazy<>(source::getCurrentCrcInfo)), source.getProtocol(), metadata, committer,
                 SnapshotQueryContext.forVersionSnapshot(source.getPath(), source.getVersion()), Optional.empty()) {
             @Override
             public Optional<CRCInfo> getCurrentCrcInfo() {
@@ -2075,6 +2103,16 @@ final class DeltaKernelCompat {
         return new WriteAttempt(pinned, mixedCdf, catalog != null);
     }
 
+    private static void validateNativeWriter(Protocol protocol, Metadata metadata, String path) {
+        TableFeatures.validateKernelCanReadTheTable(protocol, path);
+        for (TableFeature feature : protocol.getImplicitlyAndExplicitlySupportedFeatures()) {
+            if (feature != TableFeatures.GENERATED_COLUMNS_W_FEATURE
+                    && !feature.hasKernelWriteSupport(metadata)) {
+                throw new DorisConnectorException("Unsupported Delta Lake writer feature: " + feature.featureName());
+            }
+        }
+    }
+
     private static Transaction dataTransaction(Engine engine, Snapshot snapshot, int retries) {
         if (!DeltaLakeWriteRules.required(snapshot)) {
             return snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE).withMaxRetries(retries)
@@ -2083,13 +2121,7 @@ final class DeltaKernelCompat {
         // Kernel's data transform cannot compute generated columns. The engine has already bound the
         // projections for every new row. The only other actions here preserve rows or remove them.
         // Keep the snapshot, committer, protocol, OCC and all unrelated writer feature checks intact.
-        TableFeatures.validateKernelCanReadTheTable(snapshot.getProtocol(), snapshot.getPath());
-        for (TableFeature feature : snapshot.getProtocol().getImplicitlyAndExplicitlySupportedFeatures()) {
-            if (feature != TableFeatures.GENERATED_COLUMNS_W_FEATURE
-                    && !feature.hasKernelWriteSupport(snapshot.getMetadata())) {
-                throw new DorisConnectorException("Unsupported Delta Lake writer feature: " + feature.featureName());
-            }
-        }
+        validateNativeWriter(snapshot.getProtocol(), snapshot.getMetadata(), snapshot.getPath());
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of((SnapshotImpl) snapshot), ENGINE_INFO,
                 Operation.WRITE, Optional.empty(), Optional.empty(), snapshot.getCommitter(), Optional.empty(),
                 Optional.empty(), Optional.of(retries), 0, System::currentTimeMillis);

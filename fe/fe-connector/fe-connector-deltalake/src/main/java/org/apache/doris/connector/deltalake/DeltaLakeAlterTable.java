@@ -59,8 +59,10 @@ final class DeltaLakeAlterTable {
         if (!path.getLeafName().equalsIgnoreCase(column.getName())) {
             throw new DorisConnectorException("Delta Lake column name does not match path " + path);
         }
-        DeltaKernelCompat.editExistingSchema(target, snapshot -> editParent(snapshot, path,
-                parent -> add(parent, List.of(column), position)));
+        DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+            DeltaLakeColumnDependencies.checkParentShape(snapshot.getSchema(), path);
+            return editParent(snapshot, path, parent -> add(parent, List.of(column), position));
+        });
     }
 
     private static StructType add(StructType schema, List<ConnectorColumn> columns,
@@ -101,6 +103,7 @@ final class DeltaLakeAlterTable {
     static void renameColumn(DeltaKernelCompat.AlterTarget target, ConnectorColumnPath path, String newName) {
         DeltaKernelCompat.editExistingSchema(target, snapshot -> {
             requireMappedDataColumn(snapshot, path, "RENAME");
+            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), path);
             return editParent(snapshot, path, parent -> {
                 int index = columnIndex(parent, path.getLeafName());
                 if (newName.isEmpty() || parent.fieldNames().stream().anyMatch(newName::equalsIgnoreCase)) {
@@ -118,6 +121,7 @@ final class DeltaLakeAlterTable {
     static void dropColumn(DeltaKernelCompat.AlterTarget target, ConnectorColumnPath path) {
         DeltaKernelCompat.editExistingSchema(target, snapshot -> {
             requireMappedDataColumn(snapshot, path, "DROP");
+            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), path);
             if (!path.isNested() && snapshot.getSchema().length() <= snapshot.getPartitionColumnNames().size() + 1) {
                 throw new DorisConnectorException("Cannot drop the last Delta Lake data column");
             }
@@ -165,6 +169,9 @@ final class DeltaLakeAlterTable {
     static void modifyColumn(DeltaKernelCompat.AlterTarget target, ConnectorColumnPath path, ConnectorColumn column,
             ConnectorColumnPosition position) {
         DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+            if (position != null && path.isNested()) {
+                DeltaLakeColumnDependencies.checkParentShape(snapshot.getSchema(), path);
+            }
             StructField requested = DeltaLakeDdl.toField(column);
             return edit(snapshot, path, parent -> {
                 int index = columnIndex(parent, path.getLeafName());
@@ -198,6 +205,7 @@ final class DeltaLakeAlterTable {
             // Keep child identities, comments and type history when moving a complex column.
             type = current;
         } else if (!current.equals(type)) {
+            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), path);
             DeltaKernelCompat.validateWidening(snapshot, path.getFullPath(), current, type);
         }
         StructField field = new StructField(old.getName(), type, nullable, old.getMetadata())
@@ -205,6 +213,9 @@ final class DeltaLakeAlterTable {
         if (column.getDefaultValue() != null || column.getDefaultValueSql() != null) {
             if (path.isNested()) {
                 throw new DorisConnectorException("Delta Lake DEFAULT requires a top-level column: " + path);
+            }
+            if (old.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+                throw new DorisConnectorException("Cannot set DEFAULT on generated Delta Lake column " + path);
             }
             field = column.getDefaultValue() == null
                     ? field.withNewMetadata(FieldMetadata.builder().fromMetadata(field.getMetadata())
