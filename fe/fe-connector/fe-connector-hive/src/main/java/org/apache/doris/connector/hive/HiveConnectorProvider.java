@@ -94,12 +94,12 @@ public class HiveConnectorProvider implements ConnectorProvider {
     public ConnectorSecuritySurface securitySurface() {
         // Every key the HMS client may take its endpoint from: hive.metastore.uris, its documented alias
         // uri, and Hive 3's metastore.thrift.uris, which the client reads first. The engine's SSRF gate rejects
-        // an intranet target there at CREATE / ALTER CATALOG, including both DLF endpoint spellings.
+        // an intranet target there at CREATE / ALTER CATALOG, including the DLF discovery and reader endpoints.
         // Credential aliases come from the metastore binder; keytab paths are not secret values.
         return ConnectorSecuritySurface.ofSsrfEndpoints(HiveCatalogProperties.HIVE_METASTORE_URIS,
                 HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
                 // The DLF SDK accepts bare hosts and connects to them over HTTPS.
-                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint", DlfRestProperties.REST_ENDPOINT)
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 }

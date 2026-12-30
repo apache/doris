@@ -106,6 +106,35 @@ sibling uses the Hive catalog's metastore and storage settings. With
 Paimon DLF backend. Configure `warehouse` and OSS or OSS-HDFS access on the
 Hive catalog. Ordinary HMS and hybrid proxy modes keep using HMS.
 
+**DLF REST discovery.** To query Paimon and Iceberg tables registered in the
+same DLF catalog, use the DLFNext OpenAPI endpoint and the remote catalog name.
+
+```sql
+CREATE CATALOG lake PROPERTIES (
+    "type" = "hms",
+    "hive.metastore.type" = "dlf-rest",
+    "warehouse" = "<catalog-name>",
+    "dlf.endpoint" = "https://dlfnext.<region>.aliyuncs.com",
+    "dlf.region" = "<region>",
+    "dlf.access_key" = "<access-key-id>",
+    "dlf.secret_key" = "<access-key-secret>"
+);
+```
+
+The readers default to `dlf.endpoint`. For VPC access, use
+`https://dlfnext-vpc.<region>.aliyuncs.com` for `dlf.endpoint` and set
+`dlf.rest.endpoint` to `https://<region>-vpc.dlf.aliyuncs.com`. Supply
+service roots without paths. Public access requires enabling OpenAPI on
+the remote catalog. For temporary credentials include `dlf.session_token`.
+Set `oss.endpoint`
+when the Paimon reader needs a specific OSS endpoint. Enable the Jindo
+runtime for Iceberg's `DlfFileIO`. The identity needs access to the DLFNext
+catalog, database and table metadata as well as the corresponding REST
+and storage operations. Doris resolves the catalog ID with `GetCatalog`
+and selects the reader from each `GetTable` response. Paimon uses the
+service root and Iceberg uses its `/iceberg` path. Other table types fail
+explicitly on access. HMS event synchronization is unavailable in this mode.
+
 A gateway creates at most one sibling of each type per catalog, through
 `ConnectorContext.createSiblingConnector`. Keep the returned plugin in a
 `SiblingConnector`. Use `forward` or `execute` for metadata so lookup and

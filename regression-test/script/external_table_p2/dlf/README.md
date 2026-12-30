@@ -201,3 +201,16 @@ Verify latest rows and `FOR VERSION AS OF 1` for Legacy Paimon, and inspect the
 Iceberg files table. Record native metadata locations, snapshots and row/file
 readback beside the Doris suite results. Retain service policies and warehouse
 mappings in the private migration record, not in these reusable recipes.
+
+## Mixed REST discovery
+
+For `test_dlf_rest_discovery`, seed both REST fixtures above in **one** DLF
+catalog. The suite compares reads and a join against the standalone reference
+catalogs. Their existing data can stay in separate warehouses. Set
+`dlfRestDiscoveryCatalog` in the private regression config to a catalog
+property list containing `warehouse` (the mixed catalog name), `dlf.endpoint`
+(DLFNext OpenAPI), `dlf.region`, `dlf.access_key` and `dlf.secret_key`.
+For VPC access add `dlf.rest.endpoint` with the Paimon REST service root.
+The suite supplies the catalog and metastore types. It skips when this
+property list is absent. Run it with the same P2 command above using
+`-d external_table_p2/paimon -s test_dlf_rest_discovery`.

@@ -107,7 +107,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -349,13 +348,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
         // Cache raw metadata, deriving handles outside the loader so sibling resolution can use
         // its own statement memos without nesting inside this computeIfAbsent.
         HmsTableInfo tableInfo = ConnectorStatementScopes.resolveInStatement(
-                session, TABLE_INFO_NAMESPACE, dbName, tableName, () -> {
-                    if (!hmsClient.tableExists(dbName, tableName)) {
-                        // ConcurrentHashMap does not retain null: CTAS must resolve a target after creating it.
-                        return null;
-                    }
-                    return Objects.requireNonNull(hmsClient.getTable(dbName, tableName));
-                });
+                session, TABLE_INFO_NAMESPACE, dbName, tableName,
+                // Do not memoize absence. CTAS must resolve a target after creating it.
+                () -> hmsClient.getTableIfExists(dbName, tableName).orElse(null));
         if (tableInfo == null) {
             return Optional.empty();
         }

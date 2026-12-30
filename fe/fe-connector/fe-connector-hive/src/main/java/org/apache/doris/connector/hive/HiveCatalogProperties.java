@@ -173,6 +173,7 @@ public final class HiveCatalogProperties {
 
     private final Map<String, String> raw;
     private Map<String, String> hmsClientProperties;
+    private DlfRestProperties dlfRest;
 
     private HiveCatalogProperties(Map<String, String> properties) {
         this.raw = Collections.unmodifiableMap(new LinkedHashMap<>(properties));
@@ -190,7 +191,12 @@ public final class HiveCatalogProperties {
         HiveCatalogProperties p = new HiveCatalogProperties(properties);
         ConnectorPropertiesUtils.bindConnectorProperties(p, properties);
         // DLF uses signed metadata API requests instead of a Hive metastore Thrift URI.
-        if (HmsClientConfig.isDlfMetastore(properties)) {
+        if ("dlf-rest".equalsIgnoreCase(properties.get(METASTORE_TYPE))) {
+            p.dlfRest = DlfRestProperties.of(p.raw);
+            if (p.enableHmsEventsIncrementalSync) {
+                throw new IllegalArgumentException("DLF REST does not support HMS notification events");
+            }
+        } else if (HmsClientConfig.isDlfMetastore(properties)) {
             MetaStoreProviders.bindForType(HmsClientConfig.METASTORE_TYPE_HMS,
                     properties, Collections.emptyMap()).validate();
         } else {
@@ -198,7 +204,7 @@ public final class HiveCatalogProperties {
                     .require(p.metastoreUri, "HMS URI ('" + HIVE_METASTORE_URIS + "') is required")
                     .validate();
         }
-        p.hmsClientProperties = HmsClientConfig.isDlfMetastore(properties)
+        p.hmsClientProperties = p.dlfRest != null || HmsClientConfig.isDlfMetastore(properties)
                 ? p.raw : withCanonicalMetastoreUri(p.raw, p.metastoreUri);
         new HmsClientConfig(p.hmsClientProperties, p.hmsClientPoolSize);
         return p;
@@ -237,13 +243,17 @@ public final class HiveCatalogProperties {
                 FILE_LISTING_CACHE_PENDING_MAX_BYTES);
         // The embedded Iceberg connector reads these for the Iceberg views in this metastore. Dialect mode needs a
         // Hive Metastore; reading traditional Hive views is what a Hive catalog does anyway.
-        IcebergViewProperties.validate(raw, !HmsClientConfig.isDlfMetastore(raw), false);
+        IcebergViewProperties.validate(raw, dlfRest == null && !HmsClientConfig.isDlfMetastore(raw), false);
         return this;
     }
 
     /** Whether the Iceberg views in this metastore are read by dialect ({@code iceberg.view.dialect-mode}). */
     public boolean viewDialectModeEnabled() {
-        return !HmsClientConfig.isDlfMetastore(raw) && IcebergViewProperties.dialectModeEnabled(raw);
+        return dlfRest == null && !HmsClientConfig.isDlfMetastore(raw) && IcebergViewProperties.dialectModeEnabled(raw);
+    }
+
+    DlfRestProperties dlfRest() {
+        return dlfRest;
     }
 
     public long getFileListingCacheEntryMaxBytes() {
