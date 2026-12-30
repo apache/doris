@@ -160,7 +160,10 @@ bool FileScanLocalState::should_use_file_scanner_v2(const TQueryOptions& query_o
             (scan_params.__isset.hive_parquet_time_zone ||
              (scan_params.__isset.parquet_timestamp_semantics_version &&
               scan_params.parquet_timestamp_semantics_version >= 1));
-    const bool scanner_v2_requested = (query_options.__isset.enable_file_scanner_v2 &&
+    // WAL replay can be planned by an older FE that does not send the scanner option.
+    const bool is_wal_replay = scan_params.format_type == TFileFormatType::FORMAT_WAL;
+    const bool scanner_v2_requested = is_wal_replay ||
+                                      (query_options.__isset.enable_file_scanner_v2 &&
                                        query_options.enable_file_scanner_v2) ||
                                       requires_parquet_timestamp_contract;
     // Iceberg's default write format does not describe retained files, and remote splits arrive
