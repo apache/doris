@@ -2639,6 +2639,19 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void latestRangeCannotAuthorizeAlignmentWithAnIneligiblePin() throws AnalysisException {
+        Fixture f = Fixture.rangeView(ConnectorMvccPartitionView.unpartitioned());
+        Optional<MvccSnapshot> pin = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Mockito.when(f.metadata.getMvccPartitionView(f.session, f.pinnedHandle))
+                .thenReturn(Optional.of(rangeView(rangePart("p1", "2024-01-01", "2024-01-02", FRESH_555))));
+        Assertions.assertTrue(f.table.isValidRelatedTable());
+        Assertions.assertEquals(2, f.table.getNameToPartitionItems(pin).size());
+        Assertions.assertThrows(AnalysisException.class, () -> f.table.getAndCopyPartitionItems(pin));
+        Optional<MvccSnapshot> eligible = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Assertions.assertEquals(Collections.singleton("p1"), f.table.getAndCopyPartitionItems(eligible).keySet());
+    }
+
+    @Test
     public void testRangeViewAppliesSnapshotBeforeQueryingViewOnPinnedHandle() {
         // Snapshot-consistency: the query-begin pin must be threaded onto the handle (applySnapshot) BEFORE
         // getMvccPartitionView, and the view must be enumerated from that pinned handle — so the MTMV partition
