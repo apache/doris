@@ -23,12 +23,17 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 class AIExpressionVolatilityTest {
     @Test
     void aiFunctionHasVolatileIdentity() {
         AIFilter filter = new AIFilter(new StringLiteral("resource"), new StringLiteral("input"));
         Assertions.assertTrue(filter.isVolatile());
         Assertions.assertEquals(filter, filter.withChildren(filter.children()));
+        AIFilter rewritten = filter.withChildren(List.of(filter.child(0), new StringLiteral("rewritten")));
+        Assertions.assertSame(filter.getVolatileIdentity(), rewritten.getVolatileIdentity());
+        Assertions.assertNotEquals(filter, rewritten);
         Assertions.assertNotEquals(filter, new AIFilter(new StringLiteral("resource"), new StringLiteral("input")));
         Assertions.assertEquals(filter.withIgnoreUniqueId(true),
                 new AIFilter(new StringLiteral("resource"), new StringLiteral("input")).withIgnoreUniqueId(true));
@@ -40,6 +45,11 @@ class AIExpressionVolatilityTest {
         Assertions.assertTrue(agg.isVolatile());
         Assertions.assertEquals(agg, agg.withChildren(agg.children()));
         Assertions.assertEquals(agg, agg.withAlwaysNullable(agg.isAlwaysNullable()));
+        AIAgg rewritten = agg.withDistinctAndChildren(false,
+                List.of(agg.child(0), agg.child(1), new StringLiteral("rewritten")));
+        Assertions.assertSame(agg.getVolatileIdentity(), rewritten.getVolatileIdentity());
+        Assertions.assertNotEquals(agg, rewritten);
+        Assertions.assertNotEquals(agg, agg.withAlwaysNullable(!agg.isAlwaysNullable()));
         Assertions.assertNotEquals(agg,
                 new AIAgg(new StringLiteral("resource"), new StringLiteral("input"), new StringLiteral("task")));
         Assertions.assertEquals(agg.withIgnoreUniqueId(true),

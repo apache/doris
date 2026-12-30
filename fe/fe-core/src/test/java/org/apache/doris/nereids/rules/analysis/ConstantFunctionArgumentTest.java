@@ -444,16 +444,20 @@ public class ConstantFunctionArgumentTest {
         String resourceName = "concat('constant_argument_', 'ai_resource')";
         String table = " from (select 1 k, 'a' s) t";
 
+        String aiAggSql = "select ai_agg(" + resourceName + ", s, concat('ta', 'sk'))" + table;
+        String aiSummarizeSql = "select ai_summarize(" + resourceName + ", s)" + table;
+        assertFoldedByRewrite(aiSummarizeSql, AISummarize.class, 0);
+        assertFoldedByRewrite(aiAggSql, AIAgg.class, 0);
+        assertFoldedByRewrite(aiAggSql, AIAgg.class, 2);
+
         // without constant folding, the check after the rewrite evaluates the resource name and the task itself,
         // and BE reads the values it evaluates from the first row
         ConnectContext connectContext = MemoTestUtils.createConnectContext();
         connectContext.getSessionVariable().debugSkipFoldConstant = true;
-        String aiAggSql = "select ai_agg(" + resourceName + ", s, concat('ta', 'sk'))" + table;
         AIAgg aiAgg = findFunction(aiAggSql, PlanChecker.from(connectContext).analyze(aiAggSql).rewrite().getPlan(),
                 AIAgg.class);
         assertNotLiteral(aiAgg.child(0));
         assertNotLiteral(aiAgg.child(2));
-        String aiSummarizeSql = "select ai_summarize(" + resourceName + ", s)" + table;
         assertNotLiteral(findFunction(aiSummarizeSql,
                 PlanChecker.from(connectContext).analyze(aiSummarizeSql).rewrite().getPlan(), AISummarize.class)
                 .child(0));

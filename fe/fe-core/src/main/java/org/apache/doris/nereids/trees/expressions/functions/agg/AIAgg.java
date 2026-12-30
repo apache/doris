@@ -46,8 +46,6 @@ import java.util.List;
 public class AIAgg extends NullableAggregateFunction
         implements ExplicitlyCastableSignature, NotSupportAggState, NullIgnoringAggregateFunction,
         VolatileExpression {
-    private final VolatileIdentity volatileIdentity;
-
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT),
@@ -56,6 +54,8 @@ public class AIAgg extends NullableAggregateFunction
             FunctionSignature.ret(StringType.INSTANCE)
                 .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
     );
+
+    private final VolatileIdentity volatileIdentity;
 
     /**
      * constructor with 1 argument.
@@ -98,7 +98,7 @@ public class AIAgg extends NullableAggregateFunction
             return false;
         }
         AIAgg other = (AIAgg) o;
-        return volatileIdentity.equalsByIdentity(other.volatileIdentity, super.equals(o));
+        return volatileIdentity.equalsByIdentity(other.volatileIdentity, true) && super.equals(o);
     }
 
     @Override

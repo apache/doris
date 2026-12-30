@@ -83,7 +83,7 @@ public abstract class AIFunction extends ScalarFunction
             return false;
         }
         AIFunction other = (AIFunction) o;
-        return volatileIdentity.equalsByIdentity(other.volatileIdentity, super.equals(o));
+        return volatileIdentity.equalsByIdentity(other.volatileIdentity, true) && super.equals(o);
     }
 
     @Override
