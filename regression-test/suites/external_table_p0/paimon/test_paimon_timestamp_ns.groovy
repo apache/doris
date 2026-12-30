@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_timestamp_ns", "p0,external,paimon") {
+suite("test_paimon_timestamp_ns", "p0,external,paimon,nonConcurrent") {
     if (!context.config.otherConfigs.get("enablePaimonTest")?.equalsIgnoreCase("true")) {
         return
     }
@@ -185,6 +185,9 @@ suite("test_paimon_timestamp_ns", "p0,external,paimon") {
                     }
                     assertEquals(expected, actual)
                 }
+                // The timestamp is needed only by the predicate, never by the output projection.
+                assertEquals([[3]], sql("SELECT id FROM ${table} WHERE ts=${positive}"))
+                assertTrue((checkReader("rust") =~ /RustPredicatesApplied:\s*[1-9]/).find())
             }
         }
         // Round-trip a signed sub-millisecond value through Java INT96 and the native reader.
@@ -199,9 +202,90 @@ suite("test_paimon_timestamp_ns", "p0,external,paimon") {
         assertEquals(fromRow, fromParquet)
         assertEquals([fromRow[0]], sql("""SELECT id, CAST(ts AS STRING) FROM ns_int96
             WHERE ts=${negative} ORDER BY id"""))
+        // Neither Java INT96 nor ORC with statistics disabled proves the signed nanosecond
+        // bounds needed by the Rust decoder. Keep both filter-only scans on the native reader.
+        sql "SET enable_paimon_rust_reader=true"
+        sql "DROP TABLE IF EXISTS ns_no_stats"
+        sql """CREATE TABLE ns_no_stats (id INT, ts TIMESTAMP_NS) ENGINE=paimon
+            PROPERTIES ("file.format"="orc", "metadata.stats-mode"="none", "bucket"="-1")"""
+        sql "INSERT INTO ns_no_stats SELECT id, ts FROM ns_rust_orc"
+        try (def point = paimonRustReaderPoint(catalog)) {
+            assertEquals([[1]], sql("SELECT id FROM ns_int96 WHERE ts=${negative}"))
+            checkReader("parquet")
+            assertEquals([[3]], sql("SELECT id FROM ns_no_stats WHERE ts=${positive}"))
+            checkReader("orc")
+        }
+        sql "DROP TABLE ns_no_stats"
         sql "DROP TABLE ns_int96"
         sql "DROP TABLE ns_rust_row"
         sql "DROP TABLE ns_rust_orc"
+
+        // The last write wins for id 2, but id 1 keeps its earlier, higher sequence.
+        // Reading only the payload still needs all nine digits of the hidden sort key.
+        sql "SET time_zone='UTC'"
+        sql "DROP TABLE IF EXISTS ns_sequence"
+        sql """CREATE TABLE ns_sequence (id INT NOT NULL, seq TIMESTAMP_NS, payload INT)
+            ENGINE=paimon PROPERTIES ("primary-key"="id", "bucket"="1", "sequence.field"="seq",
+                "file.format"="row", "write-only"="true")"""
+        String higher = "CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"
+        String lower = "CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"
+        sql "INSERT INTO ns_sequence VALUES (1,${higher},11), (2,${lower},21)"
+        def snapshot = sql("SELECT MAX(snapshot_id) FROM ns_sequence\$snapshots")[0][0]
+        sql "INSERT INTO ns_sequence VALUES (1,${lower},12), (2,${higher},22)"
+        for (boolean force : [false, true]) {
+            sql "SET force_jni_scanner=${force}"
+            assertEquals([[1, 11], [2, 22]], sql("SELECT id, payload FROM ns_sequence ORDER BY id"))
+            checkReader(force ? "jni" : "rust")
+            assertTrue(sql("SELECT id FROM ns_sequence WHERE seq=${lower}").isEmpty())
+            assertEquals([[2, 21]], sql("""SELECT id, payload FROM ns_sequence FOR VERSION AS OF ${snapshot}
+                WHERE seq=${lower}"""))
+        }
+        sql "DROP TABLE ns_sequence"
+
+        // Adjacent keys must stay distinct across commits, even when the query omits the key.
+        sql "SET force_jni_scanner=false"
+        sql "DROP TABLE IF EXISTS ns_keys"
+        sql """CREATE TABLE ns_keys (ts TIMESTAMP_NS NOT NULL, payload INT)
+            ENGINE=paimon PROPERTIES ("primary-key"="ts", "bucket"="1", "file.format"="row", "write-only"="true")"""
+        sql "INSERT INTO ns_keys VALUES (${higher},11), (${lower},21)"
+        sql "INSERT INTO ns_keys VALUES (${higher},12), ('2024-01-02 03:04:05.123456787',22)"
+        assertEquals([[12], [21], [22]], sql("SELECT payload FROM ns_keys ORDER BY payload"))
+        checkReader("rust")
+        assertEquals([[21]], sql("SELECT payload FROM ns_keys WHERE ts=${lower}"))
+        assertEquals([[22], [21], [12]], sql("SELECT payload FROM ns_keys ORDER BY ts"))
+        sql "DROP TABLE ns_keys"
+
+        // The two instants display the same local hour at the DST fall-back. Neither the
+        // neighboring wall clocks nor the map keys may absorb the instant's offset or scale.
+        sql "SET enable_paimon_rust_reader=false"
+        String second = "CAST('1970-01-01 00:00:00.000000002' AS TIMESTAMP_NS)"
+        for (String format : ["parquet", "orc"]) {
+            sql "SET time_zone='UTC'"
+            String table = "ns_clocks_${format}"
+            sql "DROP TABLE IF EXISTS ${table}"
+            sql """CREATE TABLE ${table} (id INT, ts TIMESTAMP_NS, dt DATETIME(6), tz TIMESTAMPTZ(6),
+                    m MAP<TIMESTAMP_NS,INT>) ENGINE=paimon PROPERTIES ("file.format"="${format}", "bucket"="-1")"""
+            sql """INSERT INTO ${table} VALUES (1, ${higher}, '2024-11-03 01:30:00.123456',
+                '2024-11-03 05:30:00.123456+00:00', map(${positive},1,${second},2))"""
+            sql "ALTER TABLE ${table} ADD COLUMN extra TIMESTAMP_NS"
+            sql """INSERT INTO ${table} VALUES (2, ${lower}, '2024-11-03 01:30:00.123456',
+                '2024-11-03 06:30:00.123456+00:00', map(${positive},2,${second},1), ${higher})"""
+            sql "SET time_zone='America/New_York'"
+            String query = """SELECT id, CAST(ts AS STRING), CAST(dt AS STRING), CAST(tz AS STRING),
+                CAST(extra AS STRING), element_at(m,${second}) FROM ${table} ORDER BY id"""
+            def expected = [[1, "2024-01-02 03:04:05.123456789", "2024-11-03 01:30:00.123456",
+                             "2024-11-03 01:30:00.123456-04:00", null, 2],
+                            [2, "2024-01-02 03:04:05.123456788", "2024-11-03 01:30:00.123456",
+                             "2024-11-03 01:30:00.123456-05:00", "2024-01-02 03:04:05.123456789", 1]]
+            assertEquals(expected, sql(query))
+            checkReader(format)
+            sql "SET force_jni_scanner=true"
+            assertEquals(expected, sql(query))
+            sql "SET force_jni_scanner=false"
+            assertEquals([[1]], sql("SELECT id FROM ${table} WHERE extra IS NULL AND element_at(m,${second})=2"))
+            assertEquals([[2]], sql("SELECT id FROM ${table} WHERE ts=${lower} AND extra=${higher}"))
+            sql "DROP TABLE ${table}"
+        }
     } finally {
         saved.each { name, value -> sql "SET ${name}='${value}'" }
         sql "SET time_zone='${zone}'"

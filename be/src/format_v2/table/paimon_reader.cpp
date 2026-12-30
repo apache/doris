@@ -194,7 +194,7 @@ Status annotate_paimon_variants(const std::vector<ColumnDefinition>& table_schem
 } // namespace
 
 PaimonReader::PaimonReader()
-        : NativeTableReader(FileReadSemantics {.schema = SchemaInterpretation::PAIMON}),
+        : NativeTableReader(FileReadSemantics::paimon()),
           _blob_scan(std::make_unique<PaimonBlobScan>()) {}
 
 PaimonReader::~PaimonReader() = default;
@@ -263,16 +263,8 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
         RETURN_IF_ERROR(format::annotate_file_schema_from_history(_scan_params, _split_schema_id,
                                                                   file_schema));
     }
-    // Both formats need container types rebuilt around annotated nanosecond leaves.
-    // Only Parquet INT96 needs the split to distinguish wall clocks from instants.
-    const bool parquet = _format == format::FileFormat::PARQUET;
-    if (parquet || (_format == format::FileFormat::ORC &&
-                    mode == format::TableColumnMappingMode::BY_FIELD_ID)) {
-        for (auto& column : *file_schema) {
-            RETURN_IF_ERROR(format::apply_file_timestamp_semantics(&column, parquet));
-        }
-    }
-    if (parquet) {
+    RETURN_IF_ERROR(_file_semantics.bind_history_timestamps(_format, *file_schema));
+    if (_format == format::FileFormat::PARQUET) {
         const bool projects_variant =
                 std::ranges::any_of(_projected_columns, contains_variant_type);
         if (projects_variant) {

@@ -297,6 +297,8 @@ struct ColumnDefinition {
     // Logical timestamp semantic supplied by a table format when the physical encoding cannot
     // carry it (for example, Paimon TIMESTAMP versus TIMESTAMP_LTZ stored as INT96).
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
+    // Precision from a matched field. The file format decides whether it can override the file type.
+    bool timestamp_ns = false;
     // Partition columns are constants from split metadata and should not be matched against file
     // schema unless table-format logic explicitly asks for it.
     bool is_partition_key = false;

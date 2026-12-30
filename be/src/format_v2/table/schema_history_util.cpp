@@ -21,20 +21,11 @@
 #include <ranges>
 #include <string>
 
-#include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_factory.hpp"
-#include "core/data_type/data_type_map.h"
-#include "core/data_type/data_type_nullable.h"
-#include "core/data_type/data_type_struct.h"
 #include "core/field.h"
 #include "util/string_util.h"
 
 namespace doris::format {
 namespace {
-
-DataTypePtr nullable_like_original(const DataTypePtr& original, DataTypePtr nested) {
-    return original != nullptr && original->is_nullable() ? make_nullable(nested) : nested;
-}
 
 const schema::external::TField* find_child_field_by_name(
         const std::vector<schema::external::TFieldPtr>& fields, const std::string& name) {
@@ -85,13 +76,7 @@ void annotate_column_from_field(ColumnDefinition* column, const schema::external
             field.__isset.timestamp_is_adjusted_to_utc
                     ? std::make_optional(field.timestamp_is_adjusted_to_utc)
                     : std::nullopt;
-    // Paimon INT96 and ORC wall clocks carry no file-level marker for precision 7..9.
-    if (field.__isset.type && field.type.type == TPrimitiveType::TIMESTAMP_NS &&
-        column->timestamp_is_adjusted_to_utc == false && column->type &&
-        column->type->get_primitive_type() == TYPE_DATETIMEV2) {
-        column->type = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMP_NS,
-                                                                    column->type->is_nullable());
-    }
+    column->timestamp_ns = field.__isset.type && field.type.type == TPrimitiveType::TIMESTAMP_NS;
     if (!field.__isset.nestedField) {
         return;
     }
@@ -221,51 +206,6 @@ Status annotate_file_schema_from_history(const TFileScanRangeParams* params,
         if (field != nullptr) {
             annotate_column_from_field(&column, *field);
         }
-    }
-    return Status::OK();
-}
-
-Status apply_file_timestamp_semantics(ColumnDefinition* column, bool override_timezone) {
-    DORIS_CHECK(column != nullptr);
-    DORIS_CHECK(column->type != nullptr);
-    const auto primitive = remove_nullable(column->type)->get_primitive_type();
-    // Validate before changing children: silently skipping a malformed parent leaves stale types.
-    if ((primitive == TYPE_ARRAY && column->children.size() != 1) ||
-        (primitive == TYPE_MAP && column->children.size() != 2)) {
-        return Status::InvalidArgument("Invalid {} column '{}': {} children",
-                                       column->type->get_name(), column->name,
-                                       column->children.size());
-    }
-    if (override_timezone && column->timestamp_is_adjusted_to_utc.has_value() &&
-        (primitive == TYPE_DATETIMEV2 || primitive == TYPE_TIMESTAMPTZ)) {
-        const auto target =
-                *column->timestamp_is_adjusted_to_utc ? TYPE_TIMESTAMPTZ : TYPE_DATETIMEV2;
-        column->type = DataTypeFactory::instance().create_data_type(
-                target, column->type->is_nullable(), 0, column->type->get_scale());
-        return Status::OK();
-    }
-
-    std::vector<DataTypePtr> child_types;
-    child_types.reserve(column->children.size());
-    for (auto& child : column->children) {
-        RETURN_IF_ERROR(apply_file_timestamp_semantics(&child, override_timezone));
-        child_types.push_back(child.type);
-    }
-    if (primitive == TYPE_ARRAY) {
-        column->type = nullable_like_original(column->type,
-                                              std::make_shared<DataTypeArray>(child_types.front()));
-    } else if (primitive == TYPE_MAP) {
-        column->type = nullable_like_original(
-                column->type, std::make_shared<DataTypeMap>(make_nullable(child_types[0]),
-                                                            make_nullable(child_types[1])));
-    } else if (primitive == TYPE_STRUCT) {
-        Strings child_names;
-        child_names.reserve(column->children.size());
-        for (const auto& child : column->children) {
-            child_names.push_back(child.name);
-        }
-        column->type = nullable_like_original(
-                column->type, std::make_shared<DataTypeStruct>(child_types, child_names));
     }
     return Status::OK();
 }

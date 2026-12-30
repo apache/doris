@@ -199,6 +199,72 @@ suite("test_iceberg_timestamp_ns", "p0,external,iceberg") {
                 }
             }
         }
+
+        // Reusing the old name creates a different field ID. Scan both file formats in one
+        // snapshot so a name-based lookup or leaked timestamp annotation changes the answer.
+        sql "SET time_zone='UTC'"
+        sql "DROP TABLE IF EXISTS ns_mixed"
+        sql """CREATE TABLE ns_mixed (id INT, original TIMESTAMP_NS, dt DATETIME(6), tz TIMESTAMPTZ(6),
+            items ARRAY<TIMESTAMP_NS>, m MAP<TIMESTAMP_NS,INT>)
+            PROPERTIES ("format-version"="3", "write.format.default"="parquet")"""
+        String high = "CAST('2024-11-03 01:30:00.123456789' AS TIMESTAMP_NS)"
+        String low = "CAST('2024-11-03 01:30:00.123456788' AS TIMESTAMP_NS)"
+        String one = "CAST('1970-01-01 00:00:00.000000001' AS TIMESTAMP_NS)"
+        String two = "CAST('1970-01-01 00:00:00.000000002' AS TIMESTAMP_NS)"
+        sql """INSERT INTO ns_mixed VALUES (1,${high},'2024-11-03 01:30:00.123456',
+            '2024-11-03 05:30:00.123456+00:00',array(${one}),map(${one},1,${two},2))"""
+        sql "ALTER TABLE ns_mixed RENAME COLUMN original TO ts"
+        sql "ALTER TABLE ns_mixed ADD COLUMN original TIMESTAMP_NS"
+        sql "ALTER TABLE ns_mixed SET ('write.format.default'='orc')"
+        sql """INSERT INTO ns_mixed VALUES (2,${low},'2024-11-03 01:30:00.123456',
+            '2024-11-03 06:30:00.123456+00:00',array(${two}),map(${one},2,${two},1),${high})"""
+        assertEquals([["ORC"], ["PARQUET"]], sql("""SELECT DISTINCT file_format
+            FROM ns_mixed\$files WHERE content=0 ORDER BY file_format"""))
+        sql "SET time_zone='America/New_York'"
+        def beforeMerge = sql("SELECT snapshot_id FROM ns_mixed\$snapshots ORDER BY committed_at DESC LIMIT 1")[0][0]
+        String fields = """id, CAST(ts AS STRING), CAST(dt AS STRING), CAST(tz AS STRING),
+            CAST(original AS STRING), element_at(m,${two}), CAST(items[1] AS STRING)"""
+        def rows = [[1, "2024-11-03 01:30:00.123456789", "2024-11-03 01:30:00.123456",
+                     "2024-11-03 01:30:00.123456-04:00", null, 2, "1970-01-01 00:00:00.000000001"],
+                    [2, "2024-11-03 01:30:00.123456788", "2024-11-03 01:30:00.123456",
+                     "2024-11-03 01:30:00.123456-05:00", "2024-11-03 01:30:00.123456789", 1,
+                     "1970-01-01 00:00:00.000000002"]]
+        assertEquals(rows, sql("SELECT ${fields} FROM ns_mixed ORDER BY id"))
+        assertEquals([[1]], sql("SELECT id FROM ns_mixed WHERE ts=${high} AND original IS NULL"))
+        assertEquals([[2]], sql("SELECT id FROM ns_mixed WHERE original=${high} AND ts=${low}"))
+        assertEquals([[1]], sql("SELECT id FROM ns_mixed WHERE items[1]=${one} AND element_at(m,${two})=2"))
+
+        // The adjacent new key takes the INSERT branch. Only the exact match may be updated.
+        sql """MERGE INTO ns_mixed t USING (
+                SELECT 3 AS id, ${high} AS ts UNION ALL
+                SELECT 4, CAST('2024-11-03 01:30:00.123456790' AS TIMESTAMP_NS)
+            ) s ON t.ts=s.ts WHEN MATCHED THEN UPDATE SET id=s.id
+            WHEN NOT MATCHED THEN INSERT (id,ts) VALUES (s.id,s.ts)"""
+        assertEquals([[2, "2024-11-03 01:30:00.123456788"], [3, "2024-11-03 01:30:00.123456789"],
+                      [4, "2024-11-03 01:30:00.123456790"]],
+                sql("SELECT id, CAST(ts AS STRING) FROM ns_mixed ORDER BY ts"))
+        assertEquals(rows, sql("SELECT ${fields} FROM ns_mixed FOR VERSION AS OF ${beforeMerge} ORDER BY id"))
+        sql "DROP TABLE ns_mixed"
+
+        // Invalid v2 schema changes must leave both the name and existing data usable.
+        sql "DROP TABLE IF EXISTS ns_upgrade"
+        test {
+            sql """CREATE TABLE ns_upgrade (id INT, ts TIMESTAMP_NS) PROPERTIES ("format-version"="2")"""
+            exception "timestamp_ns is not supported until v3"
+        }
+        sql """CREATE TABLE ns_upgrade (id INT) PROPERTIES ("format-version"="2")"""
+        sql "INSERT INTO ns_upgrade VALUES (1)"
+        test {
+            sql "ALTER TABLE ns_upgrade ADD COLUMN ts TIMESTAMP_NS"
+            exception "timestamp_ns is not supported until v3"
+        }
+        assertEquals([[1]], sql("SELECT * FROM ns_upgrade"))
+        sql "ALTER TABLE ns_upgrade SET ('format-version'='3')"
+        sql "ALTER TABLE ns_upgrade ADD COLUMN ts TIMESTAMP_NS"
+        sql "INSERT INTO ns_upgrade VALUES (2,${one})"
+        assertEquals([[1, null], [2, "1970-01-01 00:00:00.000000001"]],
+                sql("SELECT id, CAST(ts AS STRING) FROM ns_upgrade ORDER BY id"))
+        sql "DROP TABLE ns_upgrade"
     } finally {
         sql "SET time_zone='${zone}'"
         sql "SET enable_file_scanner_v2=${scanner}"

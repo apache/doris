@@ -56,14 +56,4 @@ Status annotate_file_schema_from_history(const TFileScanRangeParams* params,
                                          int64_t split_schema_id,
                                          std::vector<ColumnDefinition>* file_schema);
 
-// Parquet INT96 carries no instant annotation, so the same physical column can hold a wall clock
-// (Paimon TIMESTAMP) or an instant (Paimon TIMESTAMP_LTZ, an Iceberg timestamptz written by Spark
-// or Hive). Rewrite each DATETIMEV2/TIMESTAMPTZ leaf that carries the table schema's marker
-// (`timestamp_is_adjusted_to_utc`) to TIMESTAMPTZ or DATETIMEV2, then rebuild its containers so a
-// parent type agrees with its children. Precision and nullability are preserved, and a leaf
-// without a marker keeps its file type. For example, an INT96 leaf read as DATETIMEV2(6) and marked
-// as an instant becomes TIMESTAMPTZ(6), and an ARRAY<DATETIMEV2(6)> around it becomes
-// ARRAY<TIMESTAMPTZ(6)>.
-Status apply_file_timestamp_semantics(ColumnDefinition* column, bool override_timezone = true);
-
 } // namespace doris::format

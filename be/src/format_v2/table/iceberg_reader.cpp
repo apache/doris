@@ -480,7 +480,7 @@ Status IcebergTableReader::_apply_table_timestamp_semantics(
         if (annotate_matched_file_leaves(table_column, file_column, mode,
                                          allow_idless_complex_wrapper_projection,
                                          annotate_timestamp)) {
-            RETURN_IF_ERROR(format::apply_file_timestamp_semantics(file_column));
+            RETURN_IF_ERROR(format::FileReadSemantics::bind_table_timestamps(*file_column));
         }
     }
     return Status::OK();
