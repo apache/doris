@@ -55,6 +55,9 @@ public class CaseWhenToIf implements ExpressionPatternRuleFactory {
             WhenClause whenClause = caseWhen.getWhenClauses().get(0);
             Expression operand = whenClause.getOperand();
             Expression result = whenClause.getResult();
+            // SELECT CASE WHEN k=1 THEN 1 END FROM t becomes IF(k=1,1,NULL).
+            // Remember that NULL was implicit. Freezing CAST(NULL AS TINYINT) would widen
+            // the result of IF(k=1,0.25,NULL) when the caller changes the THEN value.
             Expression otherwise = caseWhen.getDefaultValue().orElseGet(() ->
                     TypeCoercionUtils.castForCommonTypeWithExactTarget(NullLiteral.INSTANCE, result.getDataType()));
             expr = new If(operand, result, otherwise);

@@ -89,6 +89,8 @@ public class PushDownJoinOnAssertNumRows extends OneRewriteRuleFactory {
         // 1. right is LogicalAssertNumRows or LogicalProject->LogicalAssertNumRows
         // 2. left is join or project->join
         // 3. only one join condition.
+        // SELECT m FROM a JOIN b ON a.k=b.k CROSS MARK JOIN ASSERT_ROWS (SELECT v FROM c WHERE k=1) u
+        // MARK_SLOT m must compute m for the joined rows. Keep the mark on that input.
         if (!topJoin.getJoinType().isInnerOrCrossJoin() || topJoin.isMarkJoin()) {
             return false;
         }
@@ -106,12 +108,15 @@ public class PushDownJoinOnAssertNumRows extends OneRewriteRuleFactory {
             return false;
         }
 
-        // Reassociation can empty the CROSS MARK build and manufacture a false-mark row.
+        // In a CROSS MARK JOIN b MARK_SLOT m JOIN ASSERT_ROWS (SELECT v FROM c WHERE k=1) u ON b.k=u.v,
+        // joining b to u first can empty the build and manufacture a row with m=FALSE.
         if (!bottomJoin.getJoinType().isInnerOrCrossJoin() || bottomJoin.isMarkJoin()) {
             return false;
         }
 
-        // Reassociation changes the inputs named by both distribution hints.
+        // a JOIN [shuffle] b ON a.k=b.k JOIN ASSERT_ROWS (SELECT v FROM c WHERE k=1) u ON a.k<u.v
+        // must shuffle a with b. Joining a to u first changes the inputs. The same applies
+        // when the hint is on the upper join, e.g. JOIN [broadcast] ASSERT_ROWS (SELECT v FROM c WHERE k=1) u.
         if (topJoin.hasDistributeHint() || bottomJoin.hasDistributeHint() || joinOnAssertOneRowEq(bottomJoin)) {
             return false;
         }

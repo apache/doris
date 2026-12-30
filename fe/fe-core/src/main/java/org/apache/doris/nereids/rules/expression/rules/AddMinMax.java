@@ -215,6 +215,8 @@ public class AddMinMax implements ExpressionPatternRuleFactory, ValueDescVisitor
         Expression replaceOriginExpr = replaceCmpMinMax(expr, Sets.newHashSet(addExprs));
 
         addExprs.add(0, replaceOriginExpr);
+        // WHERE (k=1 AND v=2) OR (k=3 AND v=4) implies k BETWEEN 1 AND 3.
+        // Fold the combined bounds locally when the statistics copy has no planner context.
         Expression combined = ExpressionUtils.and(addExprs);
         Expression result = context == null ? FoldConstantRuleOnFE.evaluateWithoutContext(combined)
                 : FoldConstantRuleOnFE.evaluate(combined, context);

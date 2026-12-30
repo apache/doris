@@ -564,7 +564,8 @@ public class NormalizeAggregate implements RewriteRuleFactory, NormalizeToSlot {
         }
         Map<Slot, Expression> slotToLiteral = new HashMap<>();
         for (Map.Entry<Expression, NormalizeToSlotTriplet> entry : replaceMap.entrySet()) {
-            // A parameterized grouping expression still needs its marker for replay.
+            // SELECT k, COUNT(*) FROM t GROUP BY k, ABS(2) can drop a fixed ABS(2).
+            // Keep a parameterized key so its argument survives for binding at replay.
             if (entry.getKey().containsType(SpmConstVar.class, SpmConstList.class)) {
                 continue;
             }

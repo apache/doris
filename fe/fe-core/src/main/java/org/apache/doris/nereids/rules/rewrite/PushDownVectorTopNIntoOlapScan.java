@@ -127,6 +127,8 @@ public class PushDownVectorTopNIntoOlapScan implements RewriteRuleFactory {
         }
 
         // ANN evaluates the indexed slot directly; surviving casts must stay on the scalar path.
+        // ORDER BY L2_DISTANCE_APPROXIMATE(vec,[1.0,2.0]) LIMIT 5 needs a concrete ANN probe.
+        // A parameterized vector can change on replay. Defer scan pushdown for both distance functions.
         if (!(left instanceof SlotReference) || !ExpressionUtils.isUnparameterizedConstant(orderKeyExpr.child(1))) {
             return null;
         }

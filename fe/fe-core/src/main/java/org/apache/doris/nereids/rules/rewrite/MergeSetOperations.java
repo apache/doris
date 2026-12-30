@@ -66,6 +66,8 @@ public class MergeSetOperations implements RewriteRuleFactory {
         return ImmutableList.of(
                 RuleType.MERGE_SET_OPERATION.build(
                         logicalIntersect(any(), any())
+                            // For SELECT k FROM a INTERSECT (SELECT k FROM b INTERSECT SELECT k FROM c),
+                            // test the right child too. Either child can supply a compatible nested INTERSECT.
                             .when(parent -> canMerge(parent, parent.child(0)) || canMerge(parent, parent.child(1)))
                             .then(MergeSetOperations::mergeIntersect)
                 ),

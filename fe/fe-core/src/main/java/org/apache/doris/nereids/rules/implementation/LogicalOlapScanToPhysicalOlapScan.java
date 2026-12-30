@@ -73,6 +73,8 @@ public class LogicalOlapScanToPhysicalOlapScan extends OneImplementationRuleFact
                         olapScan.getTableAlias(),
                         olapScan.getPartitionPrunablePredicates(),
                         olapScan.getScanParams(),
+                        // SELECT k FROM t PARTITION(p1) and SELECT k FROM t TABLET(123) restrict the scan.
+                        // Save user choices separately from partitions pruned for the creation values.
                         olapScan.getManuallySpecifiedTabletIds(),
                         olapScan.getManuallySpecifiedPartitions())
         ).toRule(RuleType.LOGICAL_OLAP_SCAN_TO_PHYSICAL_OLAP_SCAN_RULE);

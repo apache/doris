@@ -72,11 +72,14 @@ public final class EliminateAggCaseWhen extends OneRewriteRuleFactory {
                     If anIf = (If) aggFun.getArgument(0);
                     Expression otherwise = anIf.getFalseValue();
                     if (SPMOptimizer.isCaptureInProgress()) {
+                        // SELECT SUM(IF(RAND()>0.5,v,NULL)) FROM t must keep its random test
+                        // in the aggregate argument when moving it would change where it runs.
                         if (anIf.containsVolatileOrNoneMovableExpression()) {
                             return null;
                         }
-                        // CASE without ELSE has a protected coercion of bare NULL. An explicit
-                        // CAST or a user placeholder must still be present when the plan is replayed.
+                        // SELECT SUM(CASE WHEN k>1 THEN v END) FROM t can use SUM(v) WHERE k>1.
+                        // Look through the implicit cast of the omitted ELSE only. Removing a written
+                        // ELSE CAST(NULL AS INT) could change the type of the value passed to SUM.
                         if (otherwise instanceof Cast && ((Cast) otherwise).isSpmImplicitCoercion()) {
                             otherwise = ((Cast) otherwise).getSpmCoercionOperand();
                         }

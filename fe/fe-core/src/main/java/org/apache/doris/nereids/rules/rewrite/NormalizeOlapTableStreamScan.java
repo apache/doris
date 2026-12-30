@@ -80,6 +80,8 @@ import java.util.stream.Collectors;
 public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
+        // For SELECT * FROM changes@snapshot(), register the scan under the upper-case
+        // name used by disable_nereids_rules so the session can identify this rewrite.
         return logicalOlapTableStreamScan()
                 .thenApply(ctx -> normalize(ctx.root, ctx.cascadesContext))
                 .toRule(RuleType.NORMALIZE_OLAP_TABLE_STREAM_SCAN);

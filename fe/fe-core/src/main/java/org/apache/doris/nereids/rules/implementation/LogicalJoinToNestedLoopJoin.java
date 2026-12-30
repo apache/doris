@@ -32,8 +32,9 @@ public class LogicalJoinToNestedLoopJoin extends OneImplementationRuleFactory {
         return logicalJoin()
                 .when(JoinUtils::shouldNestedLoopJoin)
                 .then(join -> {
-                    // The nested-loop build-side finalizer has no MARK output.
-                    // Probe the preserved input instead (the hash path is unchanged).
+                    // SELECT b.k,m FROM a RIGHT SEMI MARK JOIN b MARK_SLOT m ON a.k<b.k
+                    // The inequality needs a nested loop. Probe b as the left input so every b row
+                    // gets its mark, including FALSE when a is empty. The build finalizer cannot emit m.
                     boolean swap = join.isMarkJoin() && join.getJoinType() == JoinType.RIGHT_SEMI_JOIN;
                     return new PhysicalNestedLoopJoin<>(
                             swap ? JoinType.LEFT_SEMI_JOIN : join.getJoinType(),

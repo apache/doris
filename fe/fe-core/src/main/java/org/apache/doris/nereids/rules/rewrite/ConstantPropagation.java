@@ -110,6 +110,8 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         // a present current tree means this plan is the body of a CTE producer, see RewriteCteChildren
         Optional<CTEId> cteId = context.getCurrentTree();
         exprIdRewriter = new ExprIdRewriter(new ExprIdRewriter.ReplaceRule(replacedExprIds, true), jobContext);
+        // WHERE k=1 AND k=2 can be contradictory for the creation values and satisfiable later.
+        // During capture propagate only proven constant grouping keys and keep both filters.
         Plan rewrittenPlan = SPMOptimizer.isCaptureInProgress()
                 ? plan.rewriteUp(this::propagateGroupKeys) : plan.accept(this, context);
         if (cteId.isPresent() && !replacedExprIds.isEmpty()) {
@@ -218,7 +220,9 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
                 childEqualTrait.first, childEqualTrait.second));
     }
 
-    // Capture cannot evaluate placeholders or derive contradictions from their creation values.
+    // SELECT k,g,SUM(v) FROM t WHERE k=1 GROUP BY k,g has a single INT k per group.
+    // Drop k from the grouping keys and project the bound parameter with its INT cast.
+    // Update references above the aggregate when that replacement needs a new expression ID.
     private Plan propagateGroupKeys(Plan plan) {
         if (!replacedExprIds.isEmpty()) {
             plan = exprIdRewriter.rewriteExpr(plan, replacedExprIds);
@@ -235,6 +239,8 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         List<Expression> oldGroupByExprs = aggregate.getGroupByExpressions();
         List<Expression> newGroupByExprs = Lists.newArrayListWithExpectedSize(oldGroupByExprs.size());
         for (Expression expr : oldGroupByExprs) {
+            // For GROUP BY k,g with k=1, both paths can group by g alone. Keep one key
+            // for GROUP BY k so empty input still produces zero groups.
             Expression newExpr = replace.apply(expr);
             if (!newExpr.isConstant()) {
                 newGroupByExprs.add(newExpr);
@@ -272,6 +278,8 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         for (NamedExpression expr : oldOutputExprs) {
             // ColumnPruning will also add all group by expression into output expressions
             // agg output need contains group by expression
+            // SELECT k,g FROM t WHERE k=1 GROUP BY k,g still owes the caller an INT k.
+            // Use the same replacement as for the key when rebuilding the output projection.
             Expression replacedExpr = replace.apply(expr);
             Expression newOutputExpr = newGroupByExprSet.contains(expr) ? expr : replacedExpr;
             if (newOutputExpr instanceof NamedExpression) {

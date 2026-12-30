@@ -68,6 +68,8 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
 
     /** simplifyCast */
     public static Expression simplifyCast(Cast cast) {
+        // In SELECT 1e40 < LENGTH(CAST(PI() AS STRING)), the implicit DOUBLE cast records
+        // the INT source of the comparison. The decompiler needs that source for rebinding.
         if (cast.isSpmProtectedCast()) {
             return cast;
         }
@@ -77,11 +79,8 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
         // CAST(value as type), value is type
         if (cast.getDataType().equals(child.getDataType())) {
             if (cast.isExplicitType() && SPMOptimizer.isCaptureInProgress()) {
-                // Capture-time types cannot justify removing a user-declared conversion:
-                // CAST(1 AS TINYINT) is redundant for 1, but a caller may substitute 128.
-                // This also applies when the value reaches the cast through a derived slot.
-                // Ordinary implicit casts can be simplified; protected coercions that
-                // carry a source operand are protected independently above.
+                // SELECT CAST(x AS TINYINT) FROM (SELECT 1 AS x) t looks redundant at capture.
+                // With 128 as the input the conversion matters, even through the derived slot x.
                 return cast;
             }
             return child;

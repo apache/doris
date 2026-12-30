@@ -172,6 +172,9 @@ public class PushDownAggregation extends DefaultPlanRewriter<JobContext> impleme
                         AggregateFunction aggTrue = (AggregateFunction) aggFunction.withChildren(body.getTrueValue());
                         aggFunctions.add(aggTrue);
                         funcs.add(aggTrue);
+                        // SUM(CASE WHEN d.y=2001 THEN f.v ELSE NULL END) needs only SUM(f.v)
+                        // below the join. A fixed NULL parameter contributes nothing on the false branch,
+                        // whereas ELSE 0 still needs its own aggregate for replay.
                         if (!(body.getFalseValue() instanceof NullLiteral)
                                 && !SpmConstVar.isFixedNull(body.getFalseValue())) {
                             AggregateFunction aggFalse =

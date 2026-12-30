@@ -45,6 +45,8 @@ public class LikeToEqualRewrite implements ExpressionPatternRuleFactory {
 
     /** Convert a literal pattern without wildcards into an equality. */
     public static Expression rewriteLikeToEqual(Like like) {
+        // Cost WHERE s LIKE 'abc' as s='abc' on the restored copy. The stored LIKE
+        // can still accept a wildcard pattern such as 'ab%' on replay.
         Expression left = like.child(0);
         Expression right = like.child(1);
         if (!(right instanceof VarcharLiteral)) {

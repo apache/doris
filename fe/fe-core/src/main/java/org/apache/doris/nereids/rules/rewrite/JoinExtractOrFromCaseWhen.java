@@ -160,6 +160,9 @@ public class JoinExtractOrFromCaseWhen implements RewriteRuleFactory {
             AtomicReference<Pair<Expression, Integer>> leastOrExpandCondRef) {
         Set<Slot> leftSlots = join.left().getOutputSet();
         Set<Slot> rightSlots = join.right().getOutputSet();
+        // ON CASE WHEN b.k>2 THEN a.k ELSE a.v END=3 implies a.k=3 OR a.v=3 for INT branches.
+        // With ELSE '0' END > '10', the CASE compares strings. Testing a.k>10 separately
+        // would discard a.k=2 even though '2' sorts after '10'. Keep the original ON alone.
         if (!isConditionNeedRewrite(expr, leftSlots, rightSlots)
                 || (SPMOptimizer.isCaptureInProgress() && !SPMCaptureRules.canExtractJoinBranches(join, expr))) {
             return;

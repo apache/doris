@@ -81,6 +81,8 @@ public class PushDownFilterThroughSetOperation extends OneRewriteRuleFactory {
                 Set<Expression> pushableConjuncts;
                 Set<Expression> keptAboveConjuncts;
                 boolean allConjunctsPushable;
+                // SELECT * FROM (SELECT k FROM a UNION ALL SELECT k FROM b) u WHERE k>1
+                // can filter both stable INT keys. During capture check even UNION ALL before copying filters.
                 boolean freeze = SPMOptimizer.isCaptureInProgress();
                 if (canPushVolatileExpr && !freeze) {
                     pushableConjuncts = origFilter.getConjuncts();
@@ -90,6 +92,9 @@ public class PushDownFilterThroughSetOperation extends OneRewriteRuleFactory {
                     pushableConjuncts = new LinkedHashSet<>();
                     Set<Expression> kept = new LinkedHashSet<>();
                     for (Expression c : origFilter.getConjuncts()) {
+                        // SELECT * FROM (SELECT k AS x FROM a UNION ALL SELECT s FROM b) u WHERE x='01'
+                        // compares strings for INT k and STRING s. Pushing x='01' to INT k without
+                        // the set conversion would incorrectly match 1 because 1='01' but '1'<>'01'.
                         if (c.containsVolatileOrNoneMovableExpression()
                                 || (freeze && !SPMCaptureRules.canPushThroughSetOperation(c, setOperation))) {
                             kept.add(c);

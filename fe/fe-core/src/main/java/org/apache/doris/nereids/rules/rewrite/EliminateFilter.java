@@ -56,6 +56,8 @@ public class EliminateFilter implements RewriteRuleFactory {
                     for (Expression expression : filter.getConjuncts()) {
                         expression = FoldConstantRule.evaluate(expression, context);
                         if (expression == BooleanLiteral.FALSE || expression.isNullLiteral()) {
+                            // SELECT 1 FROM t WHERE FALSE still has a result type. An empty relation
+                            // could pin it to TINYINT even when the caller projects 0.25.
                             if (SPMOptimizer.isCaptureInProgress()) {
                                 newConjuncts.add(expression);
                                 continue;
@@ -85,7 +87,8 @@ public class EliminateFilter implements RewriteRuleFactory {
     public static LogicalPlan eliminateFilterOnOneRowRelation(
             LogicalFilter<LogicalOneRowRelation> filter, CascadesContext cascadesContext) {
         if (SPMOptimizer.isCaptureInProgress()) {
-            // Substitution could eliminate a predicate that must be rebound with the caller's row.
+            // SELECT x FROM (SELECT 1 AS x) s WHERE x>0 must test the caller's x.
+            // Only drop a literal TRUE here. Substituting the one row could erase the test.
             if (!filter.getConjuncts().contains(BooleanLiteral.TRUE)) {
                 return filter;
             }

@@ -133,8 +133,10 @@ public class EliminateNotNull implements RewriteRuleFactory {
 
         ImmutableSet.Builder<Expression> keepIsNotNull
                 = ImmutableSet.builderWithExpectedSize(slotsFromIsNotNull.size());
-        // Rebinding can make a derived slot nullable. During capture, only another
-        // null-rejecting predicate can make an explicit IS NOT NULL redundant.
+        // SELECT x FROM (SELECT CAST(COALESCE(v,1,k) AS TINYINT) AS x FROM t ORDER BY k LIMIT 2) s
+        // WHERE x IS NOT NULL looks redundant for TINYINT v and non-null TINYINT k.
+        // With 200 in place of 1, v=NULL can yield x=NULL in non-strict mode. Keep the test
+        // unless another predicate such as x>0 already rejects NULL for every binding.
         boolean freezing = SPMOptimizer.isCaptureInProgress();
         for (Slot slot : slotsFromIsNotNull) {
             if ((freezing || slot.nullable()) && !inferNonNotSlots.contains(slot)) {

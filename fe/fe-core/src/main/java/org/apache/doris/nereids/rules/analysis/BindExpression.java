@@ -969,10 +969,9 @@ public class BindExpression implements AnalysisRuleFactory {
                 otherJoinConjuncts.add(conjunct);
             }
         }
-        // MARK join conjuncts (the three-valued IN / NOT IN key of a SEMI/ANTI MARK join)
-        // must be bound and preserved here. Without them an authored
-        // "SEMI/ANTI MARK JOIN ... MARK_CONDITION(k) ... MARK_SLOT m" would silently drop
-        // its mark key during analysis and degrade to a 2-valued EXISTS mark.
+        // SELECT m FROM a LEFT SEMI MARK JOIN b MARK_CONDITION(a.k=b.k) MARK_SLOT m ON a.g=b.g
+        // Bind the IN key separately from the group filter. For a.k=1 and a single matching b.k=NULL,
+        // m must be UNKNOWN. Testing only a.g=b.g would give TRUE as for EXISTS.
         Builder<Expression> markJoinConjuncts = ImmutableList.builderWithExpectedSize(
                 join.getMarkJoinConjuncts().size());
         for (Expression markJoinConjunct : join.getMarkJoinConjuncts()) {
@@ -1026,6 +1025,7 @@ public class BindExpression implements AnalysisRuleFactory {
                         Joiner.on(",").join(otherConjuncts)));
             }
         }
+        // Pass the bound MARK_CONDITION(a.k=b.k) through the rebuild along with ON a.g=b.g.
         return new LogicalJoin<>(join.getJoinType(),
                 hashConjuncts, otherConjuncts, markConjuncts,
                 join.getDistributeHint(), join.getMarkJoinSlotReference(),

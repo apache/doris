@@ -90,8 +90,8 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
             return plan;
         }
         if (SPMOptimizer.isCaptureInProgress()) {
-            // Pull up existing facts only. Replacing equal keys is safe across executions,
-            // but transitive range inference and deleting original filters can depend on a bound's type.
+            // For a JOIN b ON a.k=b.k WHERE a.k>1 AND a.k>5, pull up both bounds.
+            // Replacing them with just a.k>5 loses the first parameter, which could become 7.
             pullUpAllPredicates = new PullUpPredicates(UnaryOperator.identity(), jobContext.getCascadesContext());
             return plan.rewriteUp(node -> node instanceof LogicalJoin
                     ? inferStableJoin((LogicalJoin<?, ?>) node) : node);
@@ -107,9 +107,13 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
     }
 
     private Plan inferStableJoin(LogicalJoin<?, ?> join) {
+        // In SELECT a.k IN (SELECT b.k FROM b) FROM a, filtering the MARK build can
+        // remove the NULL that distinguishes UNKNOWN from FALSE. Skip this inference path.
         if (join.isMarkJoin() || join.getJoinType().isAsofJoin() || join.getJoinType().isCrossJoin()) {
             return join;
         }
+        // ON a.k=b.k can transfer a.k>1 to b.k when both are stable INT keys.
+        // A derived key such as SELECT 1 AS k may rebind as DECIMAL even if the types agree now.
         Set<Expression> equalities = SPMCaptureRules.stableJoinEqualities(join);
         if (equalities.isEmpty()) {
             return join;
@@ -117,7 +121,7 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
         Set<Expression> inputs = new LinkedHashSet<>();
         for (Plan child : join.children()) {
             for (Expression input : pullUpAllPredicates(child)) {
-                // Normalize both sides before deduplication, leaving the source filters intact.
+                // Normalize 1<a.k to a.k>1 for lookup and deduplication. Keep the original filter in place.
                 if (input instanceof ComparisonPredicate && input.child(0).isConstant()) {
                     input = ((ComparisonPredicate) input).commute();
                 }
@@ -141,6 +145,8 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
         } else {
             expressions = getAllExpressions(left, right, join.getOnClauseCondition());
         }
+        // For a LEFT JOIN b ON a.k=b.k WHERE a.k>1, both inference paths can restrict b.
+        // Ordinary inference also simplifies redundant null tests before adding the filters.
         return inferJoinInputs(join, child -> join.getJoinType().isCrossJoin()
                 ? inferNewPredicate(child, expressions)
                 : inferNewPredicateRemoveUselessIsNull(child, expressions, join, context.getCascadesContext()));
@@ -156,17 +162,20 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
             case ASOF_RIGHT_INNER_JOIN:
             case LEFT_SEMI_JOIN:
             case RIGHT_SEMI_JOIN:
+                // a JOIN b ON a.k=b.k can use k>1 from either side to filter the other.
                 left = infer.apply(left);
                 right = infer.apply(right);
                 break;
             case LEFT_OUTER_JOIN:
             case ASOF_LEFT_OUTER_JOIN:
             case LEFT_ANTI_JOIN:
+                // a LEFT JOIN b ON a.k=b.k must keep an unmatched a.k=1 even if b requires k>1.
                 right = infer.apply(right);
                 break;
             case RIGHT_OUTER_JOIN:
             case ASOF_RIGHT_OUTER_JOIN:
             case RIGHT_ANTI_JOIN:
+                // a RIGHT JOIN b ON a.k=b.k likewise preserves b, so infer only on a.
                 left = infer.apply(left);
                 break;
             default:

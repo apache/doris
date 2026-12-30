@@ -182,6 +182,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
 
     private static Expression replace(
             Expression root, Map<String, Expression> constMap, Map<String, Expression> resultMap) {
+        // For SELECT ABS(2), stop BE result substitution at the parameter even if another
+        // constant subtree was folded. Its captured value must remain available for replay.
         if (root instanceof SpmConstVar || root instanceof SpmConstList) {
             return root;
         }
@@ -217,7 +219,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
 
     private static void collectConst(Expression expr, Map<String, Expression> constMap,
             Map<String, TExpr> tExprMap, IdGenerator<ExprId> idGenerator) {
-        // Do not descend into a marker's captured payload when collecting constant subtrees.
+        // WHERE k IN (1,2) stores one list parameter. Its children are the creation values,
+        // so collecting them as separate BE expressions would bypass the parameter boundary.
         if (expr instanceof SpmConstVar || expr instanceof SpmConstList) {
             return;
         }
@@ -252,6 +255,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         if (expr.getDataType().toCatalogDataType().typeContainsSpatialType()) {
             return true;
         }
+        // SELECT IF(k>0,FROM_UNIXTIME(0),NULL) FROM t needs both arms and their type alignment.
+        // Leave protected casts and session-dependent calls for binding in the caller's session.
         if (SPMOptimizer.shouldPreserveConditionalStructure(expr)
                 || (expr instanceof Cast && ((Cast) expr).isSpmProtectedCast())
                 || SPMContextFunctions.shouldPreserve(expr)) {
@@ -261,7 +266,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         if (containsUuid(expr.getDataType())) {
             return true;
         }
-        // Also protect parents of markers from being sent to the BE as a single constant.
+        // SELECT ABS(-2) is constant across rows. Folding the whole call to 2 would lose
+        // the parameter, even if collection never descends into the parameter itself.
         if (expr instanceof SpmConstVar || expr instanceof SpmConstList) {
             return true;
         }

@@ -48,6 +48,8 @@ public class ReduceAggregateChildOutputRows extends OneRewriteRuleFactory {
         return logicalAggregate().then(agg -> {
             Set<AggregateFunction> aggFunctions = agg.getAggregateFunctions();
             // check whether we have aggregate(constant) in all aggregateFunctions
+            // SELECT MAX(1) FROM (SELECT k FROM t LIMIT 1) s has at most one input row.
+            // Only apply the fixed-value shortcut when the argument is independent of replay parameters.
             if (!(agg.child() instanceof LogicalLimit && ((LogicalLimit) agg.child()).getLimit() == 1)
                     || aggFunctions.isEmpty() || !aggFunctions.stream().allMatch(
                         f -> (f instanceof Min || f instanceof Max)

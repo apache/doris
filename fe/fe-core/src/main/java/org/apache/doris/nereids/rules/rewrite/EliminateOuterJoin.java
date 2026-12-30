@@ -50,6 +50,8 @@ public class EliminateOuterJoin extends OneRewriteRuleFactory {
         ).thenApply(ctx -> {
             LogicalJoin<Plan, Plan> join = ctx.root.child();
 
+            // a LEFT JOIN b ON a.k=b.k WHERE ABS(b.v)>1 rejects every NULL-extended row.
+            // WHERE COALESCE(b.v,2)>1 can keep it, so the latter cannot justify an inner join.
             Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(ctx.root.getConjuncts(),
                     join.getNullableSideOutput(), ctx.cascadesContext);
             boolean canFilterLeftNull = Utils.isIntersecting(join.left().getOutputSet(), notNullSlots);

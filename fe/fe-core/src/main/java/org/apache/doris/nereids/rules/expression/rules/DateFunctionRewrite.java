@@ -53,12 +53,15 @@ public class DateFunctionRewrite implements ExpressionPatternRuleFactory {
 
     @Override
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
+        // Route DATE(ts) = DATE '2024-01-01' and inequalities through the same entry used by statistics.
         return ImmutableList.of(matchesType(ComparisonPredicate.class).then(DateFunctionRewrite::rewrite)
                 .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE));
     }
 
     /** Apply the same date boundary rules to a bound comparison or its selectivity estimate. */
     public static Expression rewrite(ComparisonPredicate comparison) {
+        // For WHERE DATE(ts) = DATE '2024-01-01', cost the full day on the DATETIME column ts.
+        // Only the estimate uses those literal bounds during capture. Replay can supply a different day.
         if (!(comparison.left() instanceof Date)) {
             return comparison;
         }

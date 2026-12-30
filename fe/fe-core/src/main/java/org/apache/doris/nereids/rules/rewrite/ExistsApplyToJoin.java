@@ -81,12 +81,11 @@ public class ExistsApplyToJoin extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
         return logicalApply().when(LogicalApply::isExist).then(apply -> {
-            // apply.isCorrelated() only check if correlated slot exits
-            // but correlation filter may be eliminated by SimplifyConflictCompound rule
-            // so we need check both correlated slot and correlation filter exists before creating LogicalJoin node
-            // An uncorrelated EXISTS filter normally caps a cross join input at one row.
-            // During capture a semi/anti join expresses the same test without introducing
-            // a LIMIT absent from the caller. A projected mark still needs its own lowering.
+            // WHERE EXISTS (SELECT 1 FROM b WHERE b.k=a.k OR TRUE) may lose its correlation filter.
+            // Check for a surviving filter because the recorded outer slots can outlive it.
+            // SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b) needs at most one match per a row.
+            // Capture a semi join without a synthetic LIMIT 1, which would look like an extra
+            // pagination requirement on replay. A projected EXISTS still needs its mark.
             if ((apply.isCorrelated() && apply.getCorrelationFilter().isPresent())
                     || (SPMOptimizer.isCaptureInProgress() && !apply.isMarkJoin())) {
                 return semiOrAntiJoin(apply);
@@ -97,6 +96,8 @@ public class ExistsApplyToJoin extends OneRewriteRuleFactory {
     }
 
     private Plan semiOrAntiJoin(LogicalApply<?, ?> apply) {
+        // WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k=a.k) uses an anti join on the keys.
+        // Without the WHERE in the subquery the same join tests whether b is empty.
         Optional<Expression> correlationFilter = apply.getCorrelationFilter();
         if (apply.isNot()) {
             return new LogicalJoin<>(JoinType.LEFT_ANTI_JOIN, ExpressionUtils.EMPTY_CONDITION,

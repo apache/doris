@@ -93,6 +93,7 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
 
     /** Without a planner context (statistics only), evaluate constants locally on the FE. */
     public static Expression simplify(ComparisonPredicate comparison, @Nullable ExpressionRewriteContext context) {
+        // For WHERE k+2<10 the estimate can use k<8. Keep the original operands in the frozen SQL.
         if (!couldRearrange(comparison)) {
             return comparison;
         }
@@ -139,6 +140,7 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
         if (!left.child(1).isConstant()) {
             throw new RuntimeException(String.format("Expected literal when arranging children for Expr %s", left));
         }
+        // For WHERE k+(1+2)<10, obtain the offset 3 locally when costing without a planner.
         ComparableLiteral leftLiteral = (ComparableLiteral) (context == null
                 ? FoldConstantRuleOnFE.evaluateWithoutContext(left.child(1))
                 : FoldConstantRule.evaluate(left.child(1), context));
@@ -153,6 +155,8 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
             // become d < days_add(MAX, 1). Check the inverse on FE before accepting the rewrite.
             // NULL and expressions that cannot fold are not valid date boundaries. This also
             // excludes a boundary supplied by a column, which can contain MAX at execution time.
+            // For DAYS_ADD(d,1)<DATE '2024-01-02', the estimate also needs a bound and folded
+            // DAYS_SUB(DATE '2024-01-02',1) before it can use d<DATE '2024-01-01'.
             newChild = TypeCoercionUtils.processBoundFunction((BoundFunction) newChild);
             newChild = context == null ? FoldConstantRuleOnFE.evaluateWithoutContext(newChild)
                     : FoldConstantRuleOnFE.evaluate(newChild, context);

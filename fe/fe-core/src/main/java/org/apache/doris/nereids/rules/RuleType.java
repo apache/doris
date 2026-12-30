@@ -431,7 +431,8 @@ public enum RuleType {
     DECOMPOSE_REPEAT(RuleTypeClass.REWRITE),
     DISTINCT_AGGREGATE_SPLIT(RuleTypeClass.REWRITE),
     PROCESS_SCALAR_AGG_MUST_USE_MULTI_DISTINCT(RuleTypeClass.REWRITE),
-    // table stream scan rewrite
+    // SET disable_nereids_rules='NORMALIZE_OLAP_TABLE_STREAM_SCAN' requires an upper-case enum name.
+    // SessionVariable uppercases the value before calling RuleType.valueOf.
     NORMALIZE_OLAP_TABLE_STREAM_SCAN(RuleTypeClass.REWRITE),
 
     // exploration rules
@@ -628,6 +629,8 @@ public enum RuleType {
      * @return true when the rule is a materialized view rewrite rule
      */
     public boolean isMaterializedViewRule() {
+        // SELECT k,SUM(v) FROM t GROUP BY k may use an MV today. Exclude the entire family
+        // during capture so replay can still read t after the MV is dropped.
         return ruleTypeClass == RuleTypeClass.MATERIALIZE_VIEW;
     }
 

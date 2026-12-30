@@ -47,8 +47,8 @@ public class PushFilterInsideJoin extends OneRewriteRuleFactory {
         return logicalFilter(logicalJoin())
                 // TODO: current just handle cross/inner join.
                 .when(filter -> filter.child().getJoinType().isInnerOrCrossJoin())
-                // A CROSS MARK JOIN emits a null-extended row when its build is empty.
-                // WHERE predicates must not become join conditions.
+                // SELECT m FROM a CROSS MARK JOIN b MARK_SLOT m WHERE a.k=b.k rejects
+                // the NULL-extended row on empty b. Moving WHERE into ON would preserve that row.
                 .when(filter -> !filter.child().isMarkJoin() || !filter.child().getJoinType().isCrossJoin())
                 .then(filter -> {
                     LogicalJoin<Plan, Plan> join = filter.child();

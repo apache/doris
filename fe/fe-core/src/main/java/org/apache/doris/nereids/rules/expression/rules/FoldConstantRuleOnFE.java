@@ -388,6 +388,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitDatabase(Database database, ExpressionRewriteContext context) {
+        // Keep SELECT DATABASE() to resolve the current database in the replay session.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(database)) {
             return database;
@@ -425,6 +426,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCurrentUser(CurrentUser currentUser, ExpressionRewriteContext context) {
+        // Keep SELECT CURRENT_USER() to report the account matched for the caller, even on a shared baseline.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(currentUser)) {
             return currentUser;
@@ -435,6 +437,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCurrentCatalog(CurrentCatalog currentCatalog, ExpressionRewriteContext context) {
+        // Keep SELECT CURRENT_CATALOG() to read the catalog selected by the caller.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(currentCatalog)) {
             return currentCatalog;
@@ -445,6 +448,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitUser(User user, ExpressionRewriteContext context) {
+        // Keep SELECT USER() to preserve the login identity of the executing connection.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(user)) {
             return user;
@@ -455,6 +459,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitSessionUser(SessionUser user, ExpressionRewriteContext context) {
+        // Keep SELECT SESSION_USER() to resolve the user on the connection executing the query.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(user)) {
             return user;
@@ -465,6 +470,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitLastQueryId(LastQueryId queryId, ExpressionRewriteContext context) {
+        // Keep SELECT LAST_QUERY_ID() to read the caller's preceding query ID.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(queryId)) {
             return queryId;
@@ -479,6 +485,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitConnectionId(ConnectionId connectionId, ExpressionRewriteContext context) {
+        // Keep SELECT CONNECTION_ID() to read the ID of the connection that hits the baseline.
         if (!foldContextDependentExpressions
                 || SPMContextFunctions.shouldPreserve(connectionId)) {
             return connectionId;
@@ -580,10 +587,14 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
+        // SELECT CAST(CAST('2020-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATETIME)
+        // depends on the session time zone even when both casts have concrete inputs.
         if (SPMContextFunctions.shouldPreserve(cast)) {
             return cast;
         }
         cast = rewriteChildren(cast, context);
+        // In SELECT 1e40 < LENGTH(CAST(PI() AS STRING)), LENGTH may fold to INT 17.
+        // Keep the implicit DOUBLE cast separate so replay can compare the original INT with a DECIMAL.
         if (cast.isSpmProtectedCast()) {
             return cast;
         }
@@ -649,10 +660,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
+        // SELECT DAYNAME(DATE '2024-01-01') can be Monday or lundi. Even a fixed date
+        // must be formatted with the caller's lc_time_names.
         if (SPMContextFunctions.shouldPreserve(boundFunction)) {
             return boundFunction;
         }
         boundFunction = rewriteChildren(boundFunction, context);
+        // SELECT COALESCE(1,2.50) needs both operands for common type inference on replay.
         if (SPMOptimizer.shouldPreserveConditionalStructure(boundFunction)) {
             return boundFunction;
         }
@@ -677,6 +691,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitCaseWhen(CaseWhen caseWhen, ExpressionRewriteContext context) {
         CaseWhen originCaseWhen = caseWhen;
         caseWhen = rewriteChildren(caseWhen, context);
+        // SELECT CASE WHEN 1=1 THEN 2 ELSE 3 END can take the other arm after substitution.
+        // Keep the condition and both result types available for binding.
         if (SPMOptimizer.shouldPreserveConditionalStructure(caseWhen)) {
             return caseWhen;
         }
@@ -727,6 +743,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitIf(If ifExpr, ExpressionRewriteContext context) {
         If originIf = ifExpr;
         ifExpr = rewriteChildren(ifExpr, context);
+        // SELECT IF(1<2,3,4.5) must retain the false arm even when the creation condition is TRUE.
         if (SPMOptimizer.shouldPreserveConditionalStructure(ifExpr)) {
             return ifExpr;
         }
@@ -774,7 +791,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
             condition = condition.accept(this, context);
         }
         if (SPMOptimizer.isCaptureInProgress()) {
-            // Do not evaluate an unreachable branch just to preserve the function.
+            // For SELECT IF(TRUE,1,CAST('bad' AS INT)), visiting the unused arm can raise
+            // a conversion error. Keep both arms untouched until the condition is known at execution.
             return ifExpr.withChildren(ImmutableList.of(
                     condition, ifExpr.getTrueValue(), ifExpr.getFalseValue()));
         }
@@ -873,6 +891,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitVersion(Version version, ExpressionRewriteContext context) {
+        // Keep SELECT VERSION() to read the running server version even after an upgrade.
         if (SPMContextFunctions.shouldPreserve(version)) {
             return version;
         }
@@ -883,6 +902,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitNvl(Nvl nvl, ExpressionRewriteContext context) {
         Nvl originNvl = nvl;
         nvl = rewriteChildren(nvl, context);
+        // SELECT NVL(1,2.50) uses the second argument for type inference even when 1 wins.
         if (SPMOptimizer.shouldPreserveConditionalStructure(nvl)) {
             return nvl;
         }
@@ -962,6 +982,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!expression.foldable()) {
             return Optional.of(expression);
         }
+        // SELECT ABS(NULL) returns NULL. Share this proof with null rejection in WHERE ABS(v)>0.
         if (ExpressionUtils.hasNullLiteral(expression.getArguments())
                 && ExpressionUtils.propagatesNullLiteral(expression)) {
             return Optional.of(new NullLiteral(expression.getDataType()));

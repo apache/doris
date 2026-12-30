@@ -119,14 +119,16 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
                 return new LogicalProject<>(ImmutableList.copyOf(apply.getOutput()), join);
             }
 
-            //in-predicate to equal
+            // WHERE k NOT IN (SELECT CAST(COALESCE(v,1) AS TINYINT) FROM b) can encounter
+            // NULL after 1 becomes 200. Keep NULL-aware semantics even if v and 1 fit at capture.
             // An implicit conversion may make the predicate nullable after substitution.
             boolean capture = SPMOptimizer.isCaptureInProgress();
             Expression left = apply.getCompareExpr().get();
             // TODO: trick here, because when deep copy logical plan the apply right child
             //  is not same with query plan in subquery expr, since the scan node copy twice
             Expression right = apply.getSubqueryOutput();
-            // A projected IN needs one probe value per outer row even for a volatile expression.
+            // SELECT RAND() IN (SELECT v FROM b) FROM a must draw just once per a row.
+            // Materialize the probe before joining so repeated comparisons see the same value.
             Plan probeInput = apply.left();
             boolean materializeProbe = apply.isMarkJoin() && left.containsVolatileExpression();
             if (materializeProbe) {
@@ -141,6 +143,8 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
                 List<Expression> joinConjuncts = apply.getCorrelationFilter().isPresent()
                         ? ExpressionUtils.extractConjunction(apply.getCorrelationFilter().get())
                         : Lists.newArrayList();
+                // SELECT k IN (SELECT v FROM b) FROM a must distinguish a miss with b.v=NULL
+                // from FALSE. Keep the comparison in MARK when the distinction is observable.
                 List<Expression> markConjuncts = Lists.newArrayList(comparison);
                 if (!mayBeNull || (apply.isMarkJoinSlotNotNull() && !apply.isNot())) {
                     // we can merge mark conjuncts with hash conjuncts in 2 scenarios
@@ -156,16 +160,18 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
                         Lists.newArrayList(), joinConjuncts, markConjuncts,
                         new DistributeHint(DistributeType.NONE), apply.getMarkJoinSlotReference(),
                         probeInput, apply.right(), null);
+                // SELECT RAND() IN (SELECT v FROM b) exposes only the mark. Hide the extra probe slot.
                 return materializeProbe ? new LogicalProject<>(ImmutableList.copyOf(apply.getOutput()), join) : join;
             } else {
                 Expression predicate = comparison;
-                // Folding a correlation filter to TRUE can leave stale correlation slots.
-                // Use the effective correlation for both the predicate and the anti join type.
+                // WHERE a.k NOT IN (SELECT b.k FROM b WHERE b.g=a.g OR TRUE) can lose its filter
+                // but retain the correlation slot. Decide both predicate and join type from the surviving filter.
                 boolean effectivelyCorrelated = apply.isCorrelated() && apply.getCorrelationFilter().isPresent();
                 if (effectivelyCorrelated) {
                     if (apply.isNot()) {
-                        // Replay may change the comparison's common type. Preserve UNKNOWN without
-                        // freezing separate null tests on its implicitly cast operands.
+                        // For a.k NOT IN (SELECT b.k FROM b WHERE b.g=a.g), a same-group NULL must
+                        // block a.k. Test whether the rebound equality is anything other than FALSE,
+                        // so a NULL introduced by the caller's implicit conversion also blocks it.
                         predicate = capture
                                 ? new Not(new NullSafeEqual(comparison, BooleanLiteral.FALSE))
                                 : ExpressionUtils.or(comparison, new IsNull(left), new IsNull(right));
@@ -175,6 +181,8 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
 
                 List<Expression> conjuncts = ExpressionUtils.extractConjunction(predicate);
                 if (apply.isNot()) {
+                    // For WHERE k NOT IN (SELECT v FROM b), one NULL in b can disqualify every
+                    // unmatched k. An ordinary anti join would return those rows.
                     return new LogicalJoin<>(
                             mayBeNull && !effectivelyCorrelated
                                     ? JoinType.NULL_AWARE_LEFT_ANTI_JOIN

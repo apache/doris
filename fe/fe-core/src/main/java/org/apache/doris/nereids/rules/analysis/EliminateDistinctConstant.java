@@ -40,6 +40,8 @@ public class EliminateDistinctConstant extends OneAnalysisRuleFactory {
         return RuleType.ELIMINATE_DISTINCT_CONSTANT.build(
                 logicalProject()
                         .when(LogicalProject::isDistinct)
+                        // SELECT DISTINCT 1 FROM t can use LIMIT 1. For an SPM parameter, keep DISTINCT
+                        // so replay sees the projection without a synthetic row limit.
                         .when(project -> project.getProjects().stream()
                                 .allMatch(ExpressionUtils::isUnparameterizedConstant))
                         .then(project -> new LogicalProject(project.getProjects(), new LogicalLimit<>(1, 0,

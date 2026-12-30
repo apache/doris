@@ -73,6 +73,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteHour(ExpressionMatchingContext<Hour> ctx) {
         Hour hour = ctx.expr;
         Expression nestedChild = removeCast(hour.child());
+        // SELECT HOUR(FROM_UNIXTIME(0)) gives 0 in UTC and 8 at +08:00.
+        // Keep a concrete inner call available for evaluation in the caller's time zone.
         if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
                 || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return hour;
@@ -91,6 +93,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteMinute(ExpressionMatchingContext<Minute> ctx) {
         Minute minute = ctx.expr;
         Expression nestedChild = removeCast(minute.child());
+        // SELECT MINUTE(FROM_UNIXTIME(0)) changes from 0 to 30 at +05:30 relative to UTC.
+        // Keep the protected inner call through capture.
         if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
                 || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return minute;
@@ -109,6 +113,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteSecond(ExpressionMatchingContext<Second> ctx) {
         Second second = ctx.expr;
         Expression nestedChild = removeCast(second.child());
+        // For SELECT SECOND(FROM_UNIXTIME(61)), keep the protected call intact.
+        // Replacing it with SECOND_FROM_UNIXTIME would hide it from context-function tracking.
         if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
                 || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return second;
@@ -127,6 +133,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteMicrosecond(ExpressionMatchingContext<Microsecond> ctx) {
         Microsecond microsecond = ctx.expr;
         Expression nestedChild = removeCast(microsecond.child());
+        // For SELECT MICROSECOND(FROM_UNIXTIME(1)), preserve the inner call during capture
+        // before this rewrite adds its own DECIMAL(18,6) conversion.
         if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
                 || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return microsecond;

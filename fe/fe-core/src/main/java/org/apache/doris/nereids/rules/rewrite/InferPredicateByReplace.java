@@ -104,6 +104,7 @@ public class InferPredicateByReplace {
             if (!validComparisonPredicate(comparisonPredicate)) {
                 return null;
             }
+            // For 1<a.k, the capture caller supplies a.k>1 so the replaceable slot is on the left.
             for (Expression expr : getAllSubExpressions(comparisonPredicate.child(0))) {
                 context.computeIfAbsent(expr, k -> new LinkedHashSet<>()).add(comparisonPredicate);
             }
@@ -124,6 +125,8 @@ public class InferPredicateByReplace {
 
         @Override
         public Void visitLike(Like like, Map<Expression, Set<Expression>> context) {
+            // Given a.s=b.s, copy a.s LIKE 'ab%' to b.s with its pattern parameter intact.
+            // A pattern drawn from another column would introduce another input dependency.
             if (!like.child(1).isConstant()) {
                 return null;
             }
@@ -142,13 +145,14 @@ public class InferPredicateByReplace {
         }
 
         private boolean validComparisonPredicate(ComparisonPredicate comparisonPredicate) {
+            // For a.k=b.k AND a.k>1+2, the bound can be copied to b.k without evaluating 1+2.
             return comparisonPredicate.right().isConstant();
         }
 
         private boolean validInPredicate(InPredicate inPredicate) {
             if (inPredicate.arity() == 2) {
-                // A list marker is a single option during binding. Copy the whole predicate,
-                // including its casts, without treating the marker as a scalar constant.
+                // For a.k=b.k AND a.k IN (1,2), copy the entire IN to b.k. The single list
+                // parameter, possibly under a cast, can expand to (3,4,5) on replay.
                 Expression option = inPredicate.child(1);
                 while (option instanceof Cast) {
                     option = option.child(0);
@@ -157,6 +161,7 @@ public class InferPredicateByReplace {
                     return true;
                 }
             }
+            // For k IN (1,ABS(2)), each option must be row independent before copying the predicate.
             return inPredicate.getOptions().stream().allMatch(Expression::isConstant);
         }
     }
@@ -180,8 +185,8 @@ public class InferPredicateByReplace {
                     continue;
                 }
                 Expression newPredicates = ExpressionUtils.replace(predicate, replaceMap);
-                // Swapping slots of the same type leaves the bound expression valid. Reanalyzing
-                // an already widened arithmetic operand can widen it again on every propagation.
+                // For a.k=b.k AND a.k+1>3 with INT keys, reuse the bound addition for b.k+1.
+                // Binding the already widened arithmetic again can widen it on every inference pass.
                 if (equals instanceof Slot && replaceToThis instanceof Slot
                         && equals.getDataType().equals(replaceToThis.getDataType())) {
                     res.add(newPredicates.withInferred(true));
@@ -251,10 +256,13 @@ public class InferPredicateByReplace {
     /** This is the exposed interface. Inputs are the input predicates for derivation.
      * The return value is the derived predicates*/
     public static Set<Expression> infer(Set<Expression> inputs) {
+        // Ordinary inference can find a.k=b.k and the bound a.k>1 in one predicate set.
         return infer(inputs, inputs);
     }
 
     static Set<Expression> infer(Set<Expression> inputs, Set<Expression> equalities) {
+        // For a JOIN b ON a.k=b.k WHERE a.k>1, capture supplies a.k>1 as input and
+        // a.k=b.k separately as a type-stable equality. A child filter cannot add a new join key.
         ImmutableEqualSet<Expression> hasCastEqualSet = findEqual(equalities);
         Set<Expression> targetExprs = hasCastEqualSet.getAllItemSet();
         if (targetExprs.isEmpty()) {

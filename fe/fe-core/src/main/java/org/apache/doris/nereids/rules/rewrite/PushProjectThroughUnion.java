@@ -72,9 +72,10 @@ public class PushProjectThroughUnion extends OneRewriteRuleFactory {
             if (project instanceof SlotReference) {
                 input = project;
             } else if (SPMOptimizer.isCaptureInProgress() && project.child(0) instanceof Cast) {
-                // Both the rewrite rule and LogicalSetOperation's ProjectProcessor use
-                // this predicate. Keep a result conversion above the set's common type:
-                // pushing it into branches would let decompilation strip that intermediate cast.
+                // SELECT CAST(x AS STRING) FROM (SELECT 1 AS x UNION ALL SELECT 2.50) u
+                // converts 1 to DECIMAL first. Moving the result cast below UNION and stripping
+                // the implicit conversion could produce '1' instead of '1.00'. Keep both pushdown
+                // callers on this check so the set chooses its common type before the outer cast.
                 return false;
             } else if (isAll) {
                 input = ExpressionUtils.getExpressionCoveredByCast(project.child(0));

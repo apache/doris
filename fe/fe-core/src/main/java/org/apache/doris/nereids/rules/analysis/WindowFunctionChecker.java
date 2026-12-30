@@ -318,8 +318,9 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
      */
     @Override
     public FirstOrLastValue visitFirstValue(FirstValue firstValue, Void ctx) {
+        // For FIRST_VALUE(v,FALSE) OVER (ORDER BY k), check FALSE on a copy. A caller can
+        // request TRUE to skip NULLs, so keep both the flag and the original frame.
         FirstOrLastValue.checkSecondParameter((FirstOrLastValue) SPMOptimizer.forPostRewriteCheck(firstValue));
-        // Defer flag-dependent frame normalization and removal of FALSE until the caller rebinds.
         if (firstValue.arity() == 2 && firstValue.child(1).containsType(SpmConstVar.class)) {
             return firstValue;
         }
@@ -358,6 +359,8 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
     @Override
     public FirstOrLastValue visitLastValue(LastValue lastValue, Void ctx) {
+        // LAST_VALUE(v,FALSE) OVER (ORDER BY k) validates the flag as a literal.
+        // Only a fixed FALSE can be omitted. A parameter must survive for replay.
         FirstOrLastValue.checkSecondParameter((FirstOrLastValue) SPMOptimizer.forPostRewriteCheck(lastValue));
         if (2 == lastValue.arity() && lastValue.child(1).equals(BooleanLiteral.FALSE)) {
             lastValue = (LastValue) lastValue.withChildren(lastValue.child(0));
@@ -441,6 +444,8 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
     @Override
     public NthValue visitNthValue(NthValue nthValue, Void ctx) {
+        // For NTH_VALUE(v,2) OVER (ORDER BY k), validate the folded offset on a copy
+        // so the caller can still request a different row.
         NthValue.checkSecondParameter((NthValue) SPMOptimizer.forPostRewriteCheck(nthValue));
         return nthValue;
     }

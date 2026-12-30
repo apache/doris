@@ -51,6 +51,8 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             for (SelectHint hint : selectHintPlan.getHints()) {
                 String hintName = hint.getHintName();
                 if (hintName.equalsIgnoreCase("SET_VAR")) {
+                    // SELECT /*+ SET_VAR(query_timeout=30) */ k FROM t can reach analysis on a replay tree.
+                    // Apply the statement assignment here and respect any capture overrides for individual keys.
                     ((SelectHintSetVar) hint).applyToStatement(ctx.statementContext);
                 } else if (hintName.equalsIgnoreCase("ORDERED")) {
                     if (!ctx.cascadesContext.getConnectContext().getSessionVariable()

@@ -75,6 +75,8 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                         ImmutableList.Builder<Expression> nonLiteralPartitionKeys =
                                 ImmutableList.builderWithExpectedSize(windowExpression.getPartitionKeys().size());
                         for (Expression partitionKey : windowExpression.getPartitionKeys()) {
+                            // ROW_NUMBER() OVER (PARTITION BY ABS(2) ORDER BY k) has one partition.
+                            // Keep a parameterized key so the argument survives until replay.
                             if (!ExpressionUtils.isUnparameterizedConstant(partitionKey)) {
                                 nonLiteralPartitionKeys.add(partitionKey);
                             }
@@ -83,6 +85,8 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                         ImmutableList.Builder<OrderExpression> nonLiteralOrderExpressions =
                                 ImmutableList.builderWithExpectedSize(windowExpression.getOrderKeys().size());
                         for (OrderExpression orderExpr : windowExpression.getOrderKeys()) {
+                            // For RANK() OVER (ORDER BY ABS(2),k), dropping the first key would
+                            // also drop its parameter from the captured window.
                             if (!ExpressionUtils.isUnparameterizedConstant(orderExpr.getOrderKey().getExpr())) {
                                 nonLiteralOrderExpressions.add(orderExpr);
                             }
@@ -173,8 +177,9 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                     return Stream.concat(
                             collects.stream().flatMap(windowExpression ->
                                     windowExpression.getExpressionsInWindowSpec().stream()
-                                    // Keep constant LAG/NTILE arguments in the function. Parameterized
-                                    // partition and order keys still need their input projections.
+                                    // LAG(v,2) OVER (PARTITION BY ABS(3) ORDER BY k) needs 2 as a function
+                                    // argument. Project the parameterized partition key separately so the offset
+                                    // does not become a slot where the window checker expects a constant.
                                     .filter(expr -> windowExpression.getFunction().children().contains(expr)
                                             ? !expr.isConstant() : !ExpressionUtils.isUnparameterizedConstant(expr))
                             ),

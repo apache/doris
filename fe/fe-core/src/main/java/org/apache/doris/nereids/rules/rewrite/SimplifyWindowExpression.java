@@ -85,6 +85,9 @@ public class SimplifyWindowExpression extends OneRewriteRuleFactory {
             // after normalize window, partition key must be slot
             List<Slot> partitionSlots = (List<Slot>) (List) windowExpression.getPartitionKeys();
             Set<Slot> partitionSlotSet = new HashSet<>(partitionSlots);
+            // SELECT k,RANK() OVER (PARTITION BY k ORDER BY SUM(v)) FROM t GROUP BY k
+            // has one row per partition for every binding. Only fold ranks when grouping proves
+            // that property, since uniqueness inferred from the creation filters may change.
             Expression function = windowExpression.getFunction();
             if (SPMOptimizer.isCaptureInProgress()
                     && (!(function instanceof BoundFunction)

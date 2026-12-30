@@ -53,6 +53,8 @@ public class CollectJoinConstraint implements RewriteRuleFactory {
                 LeadingHint leading = (LeadingHint) ctx.cascadesContext
                             .getHintMap().get("Leading");
                 LogicalJoin join = ctx.root;
+                // SELECT /*+ LEADING(a b) */ m FROM a LEFT SEMI MARK JOIN b MARK_SLOT m ON a.k=b.k
+                // Keep the original join since rebuilding it in LEADING order would lose the projected m.
                 if (join.isMarkJoin()) {
                     // LEADING reconstructs joins without mark slots or mark conjuncts.
                     leading.setStatus(Hint.HintStatus.UNUSED);

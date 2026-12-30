@@ -125,6 +125,8 @@ public class CaseWhenToCompoundPredicate implements ExpressionPatternRuleFactory
 
     /** Only valid where UNKNOWN and FALSE both reject a row. */
     public static Expression rewriteIfInCondition(If newIf) {
+        // WHERE IF(k>0,v>1,NULL) accepts exactly the rows satisfying k>0 AND v>1.
+        // The statistics copy can use that conjunction even though SELECT IF(...) must preserve UNKNOWN.
         Expression newCondition = newIf.getCondition();
         Expression newTrueValue = newIf.getTrueValue();
         Expression newFalseValue = newIf.getFalseValue();
@@ -161,6 +163,7 @@ public class CaseWhenToCompoundPredicate implements ExpressionPatternRuleFactory
         @Override
         public Expression visitIf(If ifExpr, Boolean isInsideCondition) {
             If newIf = (If) super.visitIf(ifExpr, isInsideCondition);
+            // SELECT IF(k>0,v>1,FALSE) returns FALSE for k=NULL, whereas NULL AND TRUE is NULL.
             return isInsideCondition ? rewriteIfInCondition(newIf) : newIf;
         }
     }

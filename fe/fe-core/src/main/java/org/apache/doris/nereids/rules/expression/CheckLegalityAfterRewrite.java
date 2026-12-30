@@ -27,6 +27,8 @@ public class CheckLegalityAfterRewrite extends AbstractExpressionRewriteRule {
     @Override
     public Expression visit(Expression expr, ExpressionRewriteContext context) {
         expr = super.visit(expr, context);
+        // LAG(v,2) OVER (ORDER BY k) needs a literal offset here. Fold the restored
+        // argument for validation only, leaving the parameter in the window expression.
         SPMOptimizer.forPostRewriteCheck(expr).checkLegalityAfterRewrite();
         return expr;
     }

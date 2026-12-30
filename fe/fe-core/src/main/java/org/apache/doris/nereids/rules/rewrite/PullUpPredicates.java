@@ -83,6 +83,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
     private static final ImmutableSet<Class<? extends Expression>> supportAggFunctions = ImmutableSet.of(
             Max.class, Min.class, AnyValue.class);
     Map<Plan, ImmutableSet<Expression>> cache = new IdentityHashMap<>();
+    // For WHERE k>1 AND k>5, ordinary callers can request range inference. Capture can
+    // request the input predicates unchanged so both parameters reach join inference.
     private final UnaryOperator<Set<Expression>> inference;
     private final ExpressionRewriteContext rewriteContext;
 
@@ -155,6 +157,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         return cacheOrElse(r, () -> {
             Set<Expression> predicates = new LinkedHashSet<>();
             for (NamedExpression expr : r.getProjects()) {
+                // SELECT 1+2 AS x yields x=1+2 even when the parameters cannot be folded yet.
                 if (expr instanceof Alias && isComparableConstant(expr.child(0))) {
                     predicates.add(generateEqual(expr));
                 }
@@ -318,6 +321,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
                 }
             }
             for (NamedExpression expr : project.getProjects()) {
+                // SELECT k,ABS(2) AS x FROM t also gives a row-independent fact about x.
                 if (expr instanceof Alias && isComparableConstant(expr.child(0))) {
                     allPredicates.add(generateEqual(expr));
                 }
@@ -326,8 +330,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         });
     }
 
-    // MAX, MIN and ANY_VALUE select an input value. A scalar aggregate can also
-    // return NULL on empty input, even if every input value satisfies the predicate.
+    // SELECT MAX(k) AS m FROM t WHERE k>1 implies m>1 OR m IS NULL.
+    // Without GROUP BY an empty input still produces one row with a NULL maximum.
     @Override
     public ImmutableSet<Expression> visitLogicalAggregate(LogicalAggregate<? extends Plan> aggregate, Void context) {
         return cacheOrElse(aggregate, () -> {
@@ -346,6 +350,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
             for (Expression childPredicate : childPredicates) {
                 if (childPredicate instanceof ComparisonPredicate) {
                     ComparisonPredicate cmp = (ComparisonPredicate) childPredicate;
+                    // For SELECT g,MAX(k) FROM t WHERE k>1+2 GROUP BY g, carry the whole bound
+                    // to MAX(k). Re-evaluating a volatile bound could give a different filter.
                     if (cmp.left() instanceof SlotReference && isMovableConstant(cmp.right())
                             && expressionSlotMap.containsKey(cmp.left())) {
                         for (Slot slot : expressionSlotMap.get(cmp.left())) {
@@ -381,6 +387,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         if (predicates.isEmpty()) {
             return ImmutableSet.of();
         }
+        // For x=y AND x>1, the supplied policy decides whether to derive y>1 here
+        // or leave the substitution to a join with proven type-stable keys.
         Set<Expression> inferPredicates = inference.apply(predicates);
         Set<Expression> newPredicates = new LinkedHashSet<>(inferPredicates.size());
         Set<Slot> outputSet = plan.getOutputSet();
@@ -395,6 +403,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
 
     /** These aggregates return one of the input values, or NULL on empty input. */
     public static boolean supportPullUpAgg(Expression expr) {
+        // MIN(k) can inherit k>1 from its input. SUM(k) need not inherit k<10.
         return supportAggFunctions.contains(expr.getClass());
     }
 
@@ -455,6 +464,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
             Expression compareExpr = union.getOutput().get(col);
             Set<Expression> options = new LinkedHashSet<>();
             for (List<NamedExpression> constExpr : constExprs) {
+                // SELECT 1+2 AS x UNION ALL SELECT 4 can supply x IN (1+2,4).
+                // All rows must contribute a comparable option or the inferred set could omit a row.
                 if (constExpr.get(col) instanceof Alias
                         && isComparableConstant(((Alias) constExpr.get(col)).child())) {
                     options.add(((Alias) constExpr.get(col)).child());
@@ -463,8 +474,9 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
                     break;
                 }
             }
-            // A constant expression may evaluate to NULL only after substitution. Keep it in
-            // the option list and admit NULL rows as well. Only a known NULL can be removed.
+            // SELECT CAST('1' AS INT) AS x UNION ALL SELECT 2 can yield NULL after '1'
+            // becomes 'bad' in non-strict mode. Keep the expression in IN and allow x IS NULL.
+            // Only a literal NULL can be removed from the options unconditionally.
             boolean hasNull = options.stream().anyMatch(Expression::nullable);
             options.removeIf(option -> option instanceof NullLiteral);
             Expression predicate = null;
@@ -486,10 +498,13 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
     }
 
     private static boolean isMovableConstant(Expression value) {
+        // A copied bound such as k>ABS(2) must be repeatable. WHERE k>RAND() is not.
         return value.isConstant() && !value.containsVolatileOrNoneMovableExpression();
     }
 
     private static boolean isComparableConstant(Expression value) {
+        // SELECT ABS(2) AS x permits x=ABS(2). A computed bitmap such as TO_BITMAP(2)
+        // cannot supply an ordinary equality predicate.
         return value instanceof Literal || (isMovableConstant(value)
                 && TypeCoercionUtils.supportCompare(value.getDataType(), false));
     }
@@ -499,6 +514,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         if (expr.child(0) instanceof NullLiteral) {
             return new IsNull(expr.toSlot());
         }
+        // For SELECT CAST('bad' AS INT) AS x, x=NULL would reject the row.
+        // Use x <=> CAST('bad' AS INT) when the expression may return NULL.
         return expr.child(0).nullable() ? new NullSafeEqual(expr.toSlot(), expr.child(0))
                 : new EqualTo(expr.toSlot(), expr.child(0));
     }

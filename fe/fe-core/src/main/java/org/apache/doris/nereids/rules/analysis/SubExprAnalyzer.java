@@ -185,8 +185,8 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
         if (analyzedResult.getLogicalPlan() instanceof LogicalOneRowRelation) {
             LogicalOneRowRelation oneRowRelation = (LogicalOneRowRelation) analyzedResult.getLogicalPlan();
             if (oneRowRelation.getProjects().size() == 1 && oneRowRelation.getProjects().get(0) instanceof Alias) {
-                // if scalar subquery is like select '2024-02-02 00:00:00'
-                // we can just return the constant expr '2024-02-02 00:00:00'
+                // For SELECT k FROM t WHERE k=(SELECT 1), inline a fixed value only.
+                // Keep the scalar subquery when its projection carries a replay parameter.
                 Alias alias = (Alias) oneRowRelation.getProjects().get(0);
                 if (ExpressionUtils.isUnparameterizedConstant(alias)) {
                     return alias.child();
@@ -197,8 +197,8 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
             if (project.child() instanceof LogicalOneRowRelation
                     && project.getProjects().size() == 1
                     && project.getProjects().get(0) instanceof Alias) {
-                // if scalar subquery is like select '2024-02-02 00:00:00'
-                // we can just return the constant expr '2024-02-02 00:00:00'
+                // SELECT (SELECT 1 FROM (SELECT 2) s) has a project over one row.
+                // Apply the same parameter check before replacing the subquery by its projection.
                 Alias alias = (Alias) project.getProjects().get(0);
                 if (ExpressionUtils.isUnparameterizedConstant(alias)) {
                     return alias.child();

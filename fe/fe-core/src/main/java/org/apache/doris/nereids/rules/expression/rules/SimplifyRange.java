@@ -212,7 +212,8 @@ public class SimplifyRange implements ExpressionPatternRuleFactory, ValueDescVis
             }
         }
         Expression result = isAnd ? ExpressionUtils.and(sourceExprs) : ExpressionUtils.or(sourceExprs);
-        // Statistics can request range inference without a planner or connection context.
+        // WHERE k>1 AND k>5 reduces to k>5 for costing. Fold locally on the restored copy
+        // since a caller changing 1 to 7 would make the first bound tighter.
         return context == null ? FoldConstantRuleOnFE.evaluateWithoutContext(result)
                 : FoldConstantRuleOnFE.evaluate(result, context);
     }

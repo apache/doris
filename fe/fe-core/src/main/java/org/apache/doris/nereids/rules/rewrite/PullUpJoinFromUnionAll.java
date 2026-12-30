@@ -512,7 +512,9 @@ public class PullUpJoinFromUnionAll extends OneRewriteRuleFactory {
         HashMap<Plan, List<Pair<LogicalJoin<?, ?>, Plan>>> planCount = new HashMap<>();
         for (Plan child : union.children()) {
             LogicalJoin<? extends Plan, ? extends Plan> join = tryToGetJoin(child);
-            // Each hint describes a particular pair of inputs, even if all branches use the same strategy.
+            // SELECT a.k FROM a JOIN [broadcast] b ON a.k=b.k UNION ALL
+            // SELECT c.k FROM c JOIN [broadcast] b ON c.k=b.k
+            // Keep each hint on its own join. Factoring out b would attach it to a different input pair.
             if (join == null || join.hasDistributeHint()) {
                 return null;
             }

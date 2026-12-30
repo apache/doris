@@ -56,6 +56,8 @@ public class CountLiteralRewrite extends OneRewriteRuleFactory {
                     Builder<NamedExpression> aggFuncsBuilder
                             = ImmutableList.builderWithExpectedSize(newExprs.size());
                     for (NamedExpression newExpr : newExprs) {
+                        // In SELECT COUNT(NULL),1,SUM(v) FROM t, a rewritten count can move up as 0.
+                        // Keep the separate parameter for 1 in the aggregate output during capture.
                         if (ExpressionUtils.isUnparameterizedConstant(newExpr)) {
                             projectFuncs.add(newExpr);
                         } else {

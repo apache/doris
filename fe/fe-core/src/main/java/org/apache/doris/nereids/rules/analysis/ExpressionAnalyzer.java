@@ -221,6 +221,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         expr = expr.prepareBeforeTypeCoercion();
         // An unbound Flight parameter carries a type but has no value to validate during Prepare.
         if (!FlightSqlPlaceholder.hasUnboundValue(expr)) {
+            // For NGRAM_SEARCH(s,'abc',2), validate the positive gram size on a copy.
+            // The bound call must keep its parameter so a caller can use 3.
             SPMOptimizer.forLegalityCheck(expr).checkLegalityBeforeTypeCoercion();
         }
         // this cannot be removed, because some function already construct in parser.
@@ -768,6 +770,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (newChild == null) {
                 newChild = child;
             }
+            // SELECT k=1 OR NULL FROM t needs a BOOLEAN operand. Coerce the fixed NULL parameter
+            // through the usual cast path so replay can recover its original NULL.
             newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
 
             if (!child.equals(newChild)) {
@@ -792,6 +796,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (newChild == null) {
                 newChild = child;
             }
+            // SELECT k=1 AND NULL FROM t must also retain the NULL parameter through BOOLEAN coercion.
             newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
 
             if (!child.equals(newChild)) {
@@ -1094,6 +1099,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     throw new AnalysisException("VARIANT root column supports only MATCH, MATCH_ANY, and MATCH_ALL. "
                             + "Please query a subcolumn for " + match);
                 }
+                // WHERE doc MATCH_ANY 'red' on a VARIANT root with a values index needs a concrete query.
+                // A parameter is constant across rows but does not fix the search text for replay.
                 if (!ExpressionUtils.isUnparameterizedConstant(right)) {
                     throw new AnalysisException("VARIANT root MATCH requires a constant query expression: "
                             + right.toSql());

@@ -38,6 +38,8 @@ public class EliminateOrderByConstant extends OneRewriteRuleFactory {
             ImmutableList.Builder<OrderKey> orderKeysWithoutConstBuilder
                     = ImmutableList.builderWithExpectedSize(orderKeys.size());
             for (OrderKey orderKey : orderKeys) {
+                // SELECT k FROM t ORDER BY ABS(2),k has a row-independent first key.
+                // Keep it during capture so replay can bind the argument before removing the key.
                 if (!ExpressionUtils.isUnparameterizedConstant(orderKey.getExpr())) {
                     orderKeysWithoutConstBuilder.add(orderKey);
                 }

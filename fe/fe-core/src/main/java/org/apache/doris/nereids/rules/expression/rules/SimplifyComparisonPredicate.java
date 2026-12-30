@@ -99,12 +99,14 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
 
     /** simplify */
     public static Expression simplify(ComparisonPredicate cp) {
-        // This entry is also called directly by predicate inference.
+        // Predicate inference can call this directly. For INT k, simplifying WHERE k>1.5
+        // to k>1 in the captured tree would discard the parameter that supplied the fraction.
         return SPMOptimizer.isCaptureInProgress() ? cp : simplifyForEstimation(cp);
     }
 
     /** Also used on restored literals for costing. Never install that result in the capture plan. */
     public static Expression simplifyForEstimation(ComparisonPredicate cp) {
+        // The estimate for k>1.5 can use the integer boundary 1 after restoring the creation value.
         if (cp.left() instanceof Literal && !(cp.right() instanceof Literal)) {
             cp = cp.commute();
         }

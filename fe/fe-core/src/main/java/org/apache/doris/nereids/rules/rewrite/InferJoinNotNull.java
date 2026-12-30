@@ -55,6 +55,8 @@ public class InferJoinNotNull extends OneRewriteRuleFactory {
                 Set<Expression> conjuncts = new LinkedHashSet<>();
                 conjuncts.addAll(join.getHashJoinConjuncts());
                 conjuncts.addAll(join.getOtherJoinConjuncts());
+                // For a JOIN b ON a.k=b.k, neither NULL key can match. Infer both input filters
+                // from the equality. A MARK join must still distinguish UNKNOWN from FALSE.
                 Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(conjuncts, ctx.cascadesContext);
 
                 Plan left = join.left();
