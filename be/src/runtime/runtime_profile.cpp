@@ -102,7 +102,9 @@ void RuntimeProfile::merge(const RuntimeProfile* other) {
             dst_iter = _counter_map.find(src_iter->first);
 
             if (dst_iter == _counter_map.end()) {
-                _counter_map[src_iter->first] = _pool->add(src_iter->second->clone());
+                dst_iter =
+                        _counter_map.emplace(src_iter->first, _pool->add(src_iter->second->clone()))
+                                .first;
             } else {
                 DCHECK(dst_iter->second->type() == src_iter->second->type());
 
@@ -114,14 +116,11 @@ void RuntimeProfile::merge(const RuntimeProfile* other) {
                     dst_iter->second->update(src_iter->second->value());
                 }
             }
+            dst_iter->second->_is_root |= src_iter->second->_is_root;
         }
 
-        ChildCounterMap::const_iterator child_counter_src_itr;
-
-        for (child_counter_src_itr = other->_child_counter_map.begin();
-             child_counter_src_itr != other->_child_counter_map.end(); ++child_counter_src_itr) {
-            _child_counter_map[child_counter_src_itr->first].insert(
-                    child_counter_src_itr->second.begin(), child_counter_src_itr->second.end());
+        for (const auto& [parent, children] : other->_child_counter_map) {
+            _child_counter_map[parent].insert(children.begin(), children.end());
         }
     }
 
@@ -148,6 +147,18 @@ void RuntimeProfile::merge(const RuntimeProfile* other) {
             }
 
             child->merge(other_child);
+        }
+    }
+}
+
+void RuntimeProfile::_merge_counter_links(const std::string& parent, const auto& children) {
+    if (parent != ROOT_COUNTER) {
+        _child_counter_map[parent].insert(children.begin(), children.end());
+        return;
+    }
+    for (const auto& name : children) {
+        if (auto it = _counter_map.find(name); it != _counter_map.end()) {
+            it->second->_is_root = true;
         }
     }
 }
@@ -189,12 +200,8 @@ void RuntimeProfile::update(const std::vector<TRuntimeProfileNode>& nodes, int* 
             }
         }
 
-        ChildCounterMap::const_iterator child_counter_src_itr;
-
-        for (child_counter_src_itr = node.child_counters_map.begin();
-             child_counter_src_itr != node.child_counters_map.end(); ++child_counter_src_itr) {
-            _child_counter_map[child_counter_src_itr->first].insert(
-                    child_counter_src_itr->second.begin(), child_counter_src_itr->second.end());
+        for (const auto& [parent, children] : node.child_counters_map) {
+            _merge_counter_links(parent, children);
         }
     }
 
@@ -270,9 +277,7 @@ void RuntimeProfile::update(const google::protobuf::RepeatedPtrField<PRuntimePro
         }
 
         for (const auto& kv : node.child_counters_map()) {
-            for (const auto& child_name : kv.second.child_counters()) {
-                _child_counter_map[kv.first].insert(child_name);
-            }
+            _merge_counter_links(kv.first, kv.second.child_counters());
         }
     }
 
@@ -498,7 +503,7 @@ RuntimeProfile::HighWaterMarkCounter* RuntimeProfile::AddHighWaterMarkCounter(
     RuntimeProfile::HighWaterMarkCounter* counter =
             _pool->add(new RuntimeProfile::HighWaterMarkCounter(unit, level, parent_counter_name));
     _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter);
     return counter;
 }
 
@@ -507,8 +512,9 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
                                                      int64_t level) {
     std::lock_guard<std::mutex> l(_counter_map_lock);
 
-    if (_counter_map.find(name) != _counter_map.end()) {
-        return _counter_map[name];
+    auto it = _counter_map.lower_bound(name);
+    if (it != _counter_map.end() && it->first == name) {
+        return it->second;
     }
 
     // Parent counter must already exist.
@@ -516,9 +522,18 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
            _counter_map.find(parent_counter_name) != _counter_map.end());
 
     Counter* counter = _pool->add(new Counter(type, 0, level));
-    _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _counter_map.emplace_hint(it, name, counter);
+    _link_counter(name, parent_counter_name, counter);
     return counter;
+}
+
+void RuntimeProfile::_link_counter(const std::string& name, const std::string& parent,
+                                   Counter* counter) {
+    if (parent == ROOT_COUNTER) {
+        counter->_is_root = true;
+    } else {
+        _child_counter_map[parent].insert(name);
+    }
 }
 
 std::shared_ptr<RuntimeProfile::Counter> RuntimeProfile::add_shared_counter(
@@ -539,7 +554,7 @@ std::shared_ptr<RuntimeProfile::Counter> RuntimeProfile::add_shared_counter(
     auto counter = std::make_shared<Counter>(type, 0, level);
     _shared_counter_pool.emplace(name, counter);
     _counter_map[name] = counter.get();
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter.get());
     return counter;
 }
 
@@ -556,7 +571,7 @@ RuntimeProfile::NonZeroCounter* RuntimeProfile::add_nonzero_counter(
            _counter_map.find(parent_counter_name) != _counter_map.end());
     NonZeroCounter* counter = _pool->add(new NonZeroCounter(type, level, parent_counter_name));
     _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter);
     return counter;
 }
 
@@ -571,7 +586,7 @@ RuntimeProfile::DerivedCounter* RuntimeProfile::add_derived_counter(
 
     DerivedCounter* counter = _pool->add(new DerivedCounter(type, counter_fn));
     _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter);
     return counter;
 }
 
@@ -579,8 +594,10 @@ void RuntimeProfile::add_description(const std::string& name, const std::string&
                                      std::string parent_counter_name) {
     std::lock_guard<std::mutex> l(_counter_map_lock);
 
+    bool was_root = false;
     if (_counter_map.find(name) != _counter_map.end()) {
         Counter* counter = _counter_map[name];
+        was_root = counter->_is_root;
         if (dynamic_cast<DescriptionEntry*>(counter) != nullptr) {
             // Do replace instead of update to avoid data race.
             _counter_map.erase(name);
@@ -594,8 +611,9 @@ void RuntimeProfile::add_description(const std::string& name, const std::string&
     DCHECK(parent_counter_name == ROOT_COUNTER ||
            _counter_map.find(parent_counter_name) != _counter_map.end());
     DescriptionEntry* counter = _pool->add(new DescriptionEntry(name, description));
+    counter->_is_root = was_root;
     _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter);
 }
 
 RuntimeProfile::ConditionCounter* RuntimeProfile::add_conditition_counter(
@@ -617,7 +635,7 @@ RuntimeProfile::ConditionCounter* RuntimeProfile::add_conditition_counter(
 
     ConditionCounter* counter = _pool->add(new ConditionCounter(type, counter_fn, level));
     _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _link_counter(name, parent_counter_name, counter);
     return counter;
 }
 
@@ -654,25 +672,20 @@ void RuntimeProfile::pretty_print(std::ostream* s, const std::string& prefix,
                                   int64_t profile_level) const {
     std::ostream& stream = *s;
 
-    // create copy of _counter_map and _child_counter_map so we don't need to hold lock
-    // while we call value() on the counters
-    CounterMap counter_map;
-    ChildCounterMap child_counter_map;
+    // Snapshot the hierarchy under the lock, then read counter values without it.
+    RuntimeProfileCounterTreeNode tree;
     {
         std::lock_guard<std::mutex> l(_counter_map_lock);
-        counter_map = _counter_map;
-        child_counter_map = _child_counter_map;
+        tree = RuntimeProfileCounterTreeNode::from_map(_counter_map, _child_counter_map,
+                                                       ROOT_COUNTER);
     }
-
-    std::map<std::string, Counter*>::const_iterator total_time = counter_map.find("TotalTime");
-    DCHECK(total_time != counter_map.end());
 
     stream.flags(std::ios::fixed);
     stream << prefix << _name << ":";
 
-    if (total_time->second->value() != 0) {
+    if (_counter_total_time.value() != 0) {
         stream << "(Active: "
-               << PrettyPrinter::print(total_time->second->value(), total_time->second->type())
+               << PrettyPrinter::print(_counter_total_time.value(), _counter_total_time.type())
                << ", non-child: " << std::setprecision(2) << _local_time_percent << "%)";
     }
 
@@ -686,7 +699,7 @@ void RuntimeProfile::pretty_print(std::ostream* s, const std::string& prefix,
         }
     }
 
-    RuntimeProfile::print_child_counters(prefix, ROOT_COUNTER, counter_map, child_counter_map, s);
+    tree.print_child_counters(s, prefix);
 
     // create copy of _children so we don't need to hold lock while we call
     // pretty_print() on the children
@@ -749,7 +762,8 @@ void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t 
         std::lock_guard<std::mutex> l(_counter_map_lock);
         RuntimeProfileCounterTreeNode conter_tree = RuntimeProfileCounterTreeNode::from_map(
                 _counter_map, _child_counter_map, ROOT_COUNTER);
-        conter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(conter_tree, profile_level);
+        conter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(std::move(conter_tree),
+                                                                    profile_level);
         conter_tree.to_thrift(node.counters, node.child_counters_map);
     }
 
@@ -795,7 +809,8 @@ void RuntimeProfile::to_proto(google::protobuf::RepeatedPtrField<PRuntimeProfile
         std::lock_guard<std::mutex> l(_counter_map_lock);
         RuntimeProfileCounterTreeNode counter_tree = RuntimeProfileCounterTreeNode::from_map(
                 _counter_map, _child_counter_map, ROOT_COUNTER);
-        counter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(counter_tree, profile_level);
+        counter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(std::move(counter_tree),
+                                                                     profile_level);
         counter_tree.to_proto(node->mutable_counters(), node->mutable_child_counters_map());
     }
 
@@ -846,25 +861,6 @@ int64_t RuntimeProfile::counter_sum(const std::vector<Counter*>* counters) {
     }
 
     return value;
-}
-
-void RuntimeProfile::print_child_counters(const std::string& prefix,
-                                          const std::string& counter_name,
-                                          const CounterMap& counter_map,
-                                          const ChildCounterMap& child_counter_map,
-                                          std::ostream* s) {
-    auto itr = child_counter_map.find(counter_name);
-
-    if (itr != child_counter_map.end()) {
-        const std::set<std::string>& child_counters = itr->second;
-        for (const std::string& child_counter : child_counters) {
-            auto iter = counter_map.find(child_counter);
-            DCHECK(iter != counter_map.end());
-            iter->second->pretty_print(s, prefix, iter->first);
-            RuntimeProfile::print_child_counters(prefix + "  ", child_counter, counter_map,
-                                                 child_counter_map, s);
-        }
-    }
 }
 
 } // namespace doris

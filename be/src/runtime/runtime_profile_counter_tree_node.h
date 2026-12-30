@@ -30,15 +30,13 @@ public:
     using ChildCounterMap = std::map<std::string, std::set<std::string>>;
 
     RuntimeProfileCounterTreeNode() = default;
-    ~RuntimeProfileCounterTreeNode() {
-        // counter is not owned by this class
-        counter = nullptr;
-    };
 
     // Create a tree node from a counter map and a child counter map.
     static RuntimeProfileCounterTreeNode from_map(const CounterMap& counterMap,
                                                   const ChildCounterMap& childCounterMap,
                                                   const std::string& rootName);
+
+    void print_child_counters(std::ostream* out, const std::string& prefix) const;
 
     // Prune the tree by:
     // 1. Remove all leaf nodes whose level is greater than the given level.
