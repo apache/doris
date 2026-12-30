@@ -46,6 +46,7 @@ public class IvmRewriteResult {
     private IvmPlanSignature planSignature;
     private boolean normalizeRewritten;
     private boolean incrRefreshRewritten;
+    private boolean canPruneApplyMvPartitions;
     private List<Slot> identityKeySlots;
     private final Map<ExprId, ExprId> identityKeyOriginByExprId = new HashMap<>();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
@@ -122,6 +123,14 @@ public class IvmRewriteResult {
 
     public void setIncrRefreshRewritten(boolean incrRefreshRewritten) {
         this.incrRefreshRewritten = incrRefreshRewritten;
+    }
+
+    public boolean canPruneApplyMvPartitions() {
+        return canPruneApplyMvPartitions;
+    }
+
+    public void setCanPruneApplyMvPartitions(boolean canPruneApplyMvPartitions) {
+        this.canPruneApplyMvPartitions = canPruneApplyMvPartitions;
     }
 
     /** Returns the identity key slots computed during normalization, or null if not computed. */
