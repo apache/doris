@@ -21,6 +21,7 @@ import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.common.Config;
@@ -28,6 +29,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TGetTabletReplicaInfosRequest;
 import org.apache.doris.thrift.TGetTabletReplicaInfosResult;
+import org.apache.doris.thrift.TStatusCode;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -67,4 +69,29 @@ public class FrontendServiceImplCloudTest {
         }
     }
 
+    @Test
+    public void testGetTabletReplicaInfosNullJobReturnsCancelledWithoutNpe() {
+        String saved = Config.cloud_unique_id;
+        Config.cloud_unique_id = "gettabletreplicainfostest";
+        try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class)) {
+            CloudEnv cloudEnv = Mockito.mock(CloudEnv.class);
+            envMock.when(Env::getCurrentEnv).thenReturn(cloudEnv);
+            CacheHotspotManager cacheHotspotManager = Mockito.mock(CacheHotspotManager.class);
+            Mockito.when(cloudEnv.getCacheHotspotMgr()).thenReturn(cacheHotspotManager);
+            // The warm-up job has already been removed, but the BE still asks about it.
+            Mockito.when(cacheHotspotManager.getCloudWarmUpJob(123456L)).thenReturn(null);
+
+            FrontendServiceImpl frontendService = new FrontendServiceImpl(Mockito.mock(ExecuteEnv.class));
+            TGetTabletReplicaInfosRequest request = new TGetTabletReplicaInfosRequest();
+            request.setTabletIds(Collections.singletonList(789L));
+            request.setWarmUpJobId(123456L);
+
+            TGetTabletReplicaInfosResult result = Assertions.assertDoesNotThrow(
+                    () -> frontendService.getTabletReplicaInfos(request));
+            Assertions.assertNotNull(result.getStatus());
+            Assertions.assertEquals(TStatusCode.CANCELLED, result.getStatus().getStatusCode());
+        } finally {
+            Config.cloud_unique_id = saved;
+        }
+    }
 }
