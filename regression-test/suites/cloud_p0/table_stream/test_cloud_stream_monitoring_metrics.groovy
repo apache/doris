@@ -20,7 +20,7 @@ import org.awaitility.Awaitility
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
-suite("test_cloud_stream_monitoring_metrics", "nonConcurrent") {
+suite("test_cloud_stream_monitoring_metrics") {
     if (!isCloudMode()) {
         return
     }

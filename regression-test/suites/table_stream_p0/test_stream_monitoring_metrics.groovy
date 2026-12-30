@@ -20,7 +20,7 @@ import org.awaitility.Awaitility
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
-suite("test_stream_monitoring_metrics", "nonConcurrent") {
+suite("test_stream_monitoring_metrics") {
     // Cloud mode monitoring is covered by cloud_p0/table_stream/test_cloud_stream_monitoring_metrics.groovy.
     if (isCloudMode()) {
         return
