@@ -30,23 +30,29 @@ RuntimeProfileCounterTreeNode RuntimeProfileCounterTreeNode::from_map(
         const std::string& rootName) {
     RuntimeProfileCounterTreeNode rootNode;
     rootNode.name = rootName;
-    if (childCounterMap.empty() || childCounterMap.empty()) {
-        return rootNode;
-    }
-    // ROOT_COUNTER is a special case, it does not have any counter.
+    auto add_children = [&](RuntimeProfileCounterTreeNode& node) {
+        auto it = childCounterMap.find(node.name);
+        if (it != childCounterMap.end()) {
+            node.children.reserve(it->second.size());
+            for (const auto& child : it->second) {
+                node.children.emplace_back(from_map(counterMap, childCounterMap, child));
+            }
+        }
+    };
     if (rootName == RuntimeProfile::ROOT_COUNTER) {
-        rootNode.counter = nullptr;
-    } else {
+        // CounterMap already provides the top-level names in sorted order.
+        for (const auto& [name, counter] : counterMap) {
+            if (counter->_is_root) {
+                auto& child = rootNode.children.emplace_back();
+                child.name = name;
+                child.counter = counter;
+                add_children(child);
+            }
+        }
+    } else if (!counterMap.empty()) {
         rootNode.counter = counterMap.at(rootName);
     }
-
-    auto it = childCounterMap.find(rootName);
-    if (it != childCounterMap.end()) {
-        for (const auto& childName : it->second) {
-            rootNode.children.emplace_back(from_map(counterMap, childCounterMap, childName));
-        }
-    }
-
+    add_children(rootNode);
     return rootNode;
 }
 
@@ -55,15 +61,12 @@ RuntimeProfileCounterTreeNode RuntimeProfileCounterTreeNode::from_map(
 // 2. Remove all nodes whose children are all pruned.
 RuntimeProfileCounterTreeNode RuntimeProfileCounterTreeNode::prune_the_tree(
         RuntimeProfileCounterTreeNode node, int64_t level) {
-    // Iterate through the children and prune them recursively
-    for (auto it = node.children.begin(); it != node.children.end();) {
-        *it = prune_the_tree(*it, level);
-        if (it->children.empty() && it->counter->level() > level) {
-            it = node.children.erase(it);
-        } else {
-            ++it;
-        }
+    for (auto& child : node.children) {
+        child = prune_the_tree(std::move(child), level);
     }
+    std::erase_if(node.children, [level](const auto& child) {
+        return child.children.empty() && child.counter->level() > level;
+    });
     return node;
 }
 
@@ -93,7 +96,8 @@ void RuntimeProfileCounterTreeNode::to_thrift(
 
     for (const auto& child : children) {
         // insert before child doing to_thrift, so that we can remove it if it is zero.
-        (child_counter_map)[name].insert(child.name);
+        auto& names = child_counter_map[name];
+        names.emplace_hint(names.end(), child.name);
         child.to_thrift(tcounter, child_counter_map);
     }
 }
