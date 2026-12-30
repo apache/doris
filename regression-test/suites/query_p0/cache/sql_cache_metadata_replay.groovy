@@ -54,8 +54,10 @@ suite("sql_cache_metadata_replay") {
                     time 120
                 }
                 order_qt_after_drop "SELECT * FROM sql_cache_replay_table ORDER BY id"
-                sql "ALTER TABLE sql_cache_replay_table SET ('light_schema_change'='true')"
-                sql "SYNC"
+                if (!isCloudMode()) {
+                    sql "ALTER TABLE sql_cache_replay_table SET ('light_schema_change'='true')"
+                    sql "SYNC"
+                }
                 order_qt_before_rename "SELECT value FROM sql_cache_replay_table ORDER BY id"
                 retryUntilHasSqlCache("SELECT value FROM sql_cache_replay_table ORDER BY id")
                 explain {
