@@ -241,6 +241,11 @@ class IvmAggDeltaHandler {
         Plan newAggChild = childResult.plan;
         Slot dmlFactorSlot = childResult.dmlFactorSlot;
 
+        Map<ExprId, Slot> childSlotByExprId = new HashMap<>(newAggChild.getOutput().size());
+        for (Slot childSlot : newAggChild.getOutput()) {
+            childSlotByExprId.put(childSlot.getExprId(), childSlot);
+        }
+        List<Expression> refreshedGroupBy = new ArrayList<>(normalizedAgg.getGroupByExpressions().size());
         List<NamedExpression> deltaAggOutputs = new ArrayList<>();
         int groupKeySize = aggMeta.getGroupKeySlots().size();
         for (Expression groupByExpr : normalizedAgg.getGroupByExpressions()) {
@@ -249,7 +254,11 @@ class IvmAggDeltaHandler {
                         "IVM agg delta rewrite requires slot-like group key, but got: "
                         + groupByExpr);
             }
-            deltaAggOutputs.add((NamedExpression) groupByExpr);
+            NamedExpression refreshed = groupByExpr instanceof Slot
+                    ? childSlotByExprId.getOrDefault(((Slot) groupByExpr).getExprId(), (Slot) groupByExpr)
+                    : (NamedExpression) groupByExpr;
+            refreshedGroupBy.add(refreshed);
+            deltaAggOutputs.add(refreshed);
         }
 
         Alias deltaGroupCount = new Alias(new Sum(dmlFactorSlot), Column.IVM_DELTA_GROUP_COUNT_COL);
@@ -265,7 +274,8 @@ class IvmAggDeltaHandler {
                     target, dmlFactorSlot, deltaAggOutputs, aggExpressionBuilder, emittedDeltaNames);
         }
 
-        LogicalAggregate<?> deltaAgg = withDeltaAggregateOutput(normalizedAgg, deltaAggOutputs, newAggChild);
+        LogicalAggregate<?> deltaAgg = withDeltaAggregateOutput(
+                normalizedAgg, refreshedGroupBy, deltaAggOutputs, newAggChild);
         List<NamedExpression> topOutputs = new ArrayList<>();
         Alias rowIdAlias = new Alias(
                 IvmUtil.buildRowIdHash(deltaAgg.getOutput().subList(0, groupKeySize)), Column.IVM_ROW_ID_COL);
@@ -756,8 +766,9 @@ class IvmAggDeltaHandler {
     }
 
     private LogicalAggregate<?> withDeltaAggregateOutput(LogicalAggregate<?> normalizedAgg,
-            List<NamedExpression> deltaAggOutputs, Plan newAggChild) {
-        LogicalAggregate<?> newAgg = normalizedAgg.withAggOutputChild(deltaAggOutputs, newAggChild);
+            List<Expression> refreshedGroupBy, List<NamedExpression> deltaAggOutputs, Plan newAggChild) {
+        LogicalAggregate<?> newAgg = normalizedAgg.withAggOutputChild(deltaAggOutputs, newAggChild)
+                .withGroupBy(refreshedGroupBy);
         if (!normalizedAgg.getSourceRepeat().isPresent()) {
             return newAgg;
         }
