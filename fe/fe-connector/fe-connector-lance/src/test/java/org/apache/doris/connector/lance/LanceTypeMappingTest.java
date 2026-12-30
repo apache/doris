@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
 
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
@@ -40,6 +41,15 @@ class LanceTypeMappingTest {
 
     private static final ConnectorType UNSUPPORTED = ConnectorType.of("UNSUPPORTED");
     private static final ConnectorType NULL_TYPE = ConnectorType.of("NULL_TYPE");
+
+    @Test
+    void rejectsStoredColumnsThatWouldBeReadAsGlobalRowIds() {
+        String name = "__DORIS_GLOBAL_ROWID_COL__items";
+        Schema schema = new Schema(Collections.singletonList(Field.nullable(name, ArrowType.Utf8.INSTANCE)));
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> LanceTypeMapping.toColumns(schema));
+        Assertions.assertTrue(error.getMessage().contains(name));
+    }
 
     @Test
     void canonicalUuidPreservesStorageAndRequiresTheCurrentReader() {

@@ -24,6 +24,8 @@
 #include <cstring>
 #include <string_view>
 
+#include "core/column/column_executor.h"
+#include "core/column/prepared_view.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/define_primitive_type.h"
 #include "exprs/function/simple_function_factory.h"
@@ -234,8 +236,45 @@ using FunctionSecToTime = FunctionCurrentDateOrDateTime<SecToTimeImpl>;
 using FunctionMicroSecToDateTime = TimestampToDateTime<MicroSec>;
 using FunctionMilliSecToDateTime = TimestampToDateTime<MilliSec>;
 using FunctionSecToDateTime = TimestampToDateTime<Sec>;
-using FunctionPeriodAdd = FunctionNeedsToHandleNull<PeriodAddImpl, PrimitiveType::TYPE_BIGINT>;
-using FunctionPeriodDiff = FunctionNeedsToHandleNull<PeriodDiffImpl, PrimitiveType::TYPE_BIGINT>;
+template <bool IsDiff>
+class FunctionPeriod : public IFunction {
+public:
+    static constexpr auto name = IsDiff ? "period_diff" : "period_add";
+    static FunctionPtr create() { return std::make_shared<FunctionPeriod>(); }
+    String get_name() const override { return name; }
+    size_t get_number_of_arguments() const override { return 2; }
+    bool use_default_implementation_for_nulls() const override { return false; }
+
+    DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        auto type = std::make_shared<DataTypeInt64>();
+        return arguments[0]->is_nullable() || arguments[1]->is_nullable() ? make_nullable(type)
+                                                                          : type;
+    }
+
+    Status execute_impl(FunctionContext*, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t rows) const override {
+        auto to_month = [](Int64 period) {
+            return PeriodHelper::check_and_convert_period_to_month(period);
+        };
+        auto left = make_prepared_view(
+                ColumnView<TYPE_BIGINT>::create(block.get_by_position(arguments[0]).column),
+                to_month);
+        auto right = ColumnView<TYPE_BIGINT>::create(block.get_by_position(arguments[1]).column);
+        if constexpr (IsDiff) {
+            auto other = make_prepared_view(right, to_month);
+            return ColumnExecutor::execute_binary<TYPE_BIGINT>(
+                    block, result, rows, left, other, [](Int64 a, Int64 b) { return a - b; });
+        } else {
+            return ColumnExecutor::execute_binary<TYPE_BIGINT>(
+                    block, result, rows, left, right, [](Int64 month, Int64 delta) {
+                        return PeriodHelper::convert_month_to_period(month + delta);
+                    });
+        }
+    }
+};
+
+using FunctionPeriodAdd = FunctionPeriod<false>;
+using FunctionPeriodDiff = FunctionPeriod<true>;
 
 // V2 function type aliases for DATEV2 and DATETIMEV2
 using FunctionAddDays = FunctionDateOrDateTimeComputation<AddDaysImpl<TYPE_DATEV2>>;

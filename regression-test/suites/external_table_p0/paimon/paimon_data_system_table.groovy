@@ -39,7 +39,8 @@ suite("paimon_data_system_table", "p0,external") {
                 "s3.access_key" = "admin",
                 "s3.secret_key" = "password",
                 "s3.endpoint" = "http://${externalEnvIp}:${minioPort}",
-                "s3.region" = "us-east-1"
+                "s3.region" = "us-east-1",
+                "use_path_style" = "true"
             );"""
 
         logger.info("catalog " + catalogName + " created")

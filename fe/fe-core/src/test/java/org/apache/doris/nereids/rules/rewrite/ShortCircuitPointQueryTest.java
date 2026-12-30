@@ -17,10 +17,12 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
@@ -41,8 +43,11 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * Regression test:
@@ -270,6 +275,27 @@ class ShortCircuitPointQueryTest extends TestWithFeService
         Assertions.assertTrue(remoteTable.storeRowColumn());
         Assertions.assertFalse(new LogicalResultSinkToShortCircuitPointQuery()
                 .scanMatchShortCircuitCondition(scan));
+    }
+
+    @Test
+    void testTableWithHiddenKeyColumnDoesNotUseShortCircuit() throws Exception {
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("tbl_point_query");
+        LogicalResultSinkToShortCircuitPointQuery rule = new LogicalResultSinkToShortCircuitPointQuery();
+        Assertions.assertTrue(rule.scanMatchShortCircuitCondition(
+                new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table)));
+
+        // Unique-key IVM MVs carry hidden key columns such as __DORIS_IVM_ROW_ID_COL__, which the
+        // point query executor cannot fill from the visible key predicates.
+        Column hiddenKey = new Column(Column.IVM_ROW_ID_COL, Type.BIGINT);
+        hiddenKey.setIsKey(true);
+        hiddenKey.setIsVisible(false);
+        List<Column> schemaWithHiddenKey = new ArrayList<>(table.getBaseSchema(true));
+        schemaWithHiddenKey.add(1, hiddenKey);
+        OlapTable tableWithHiddenKey = Mockito.spy(table);
+        Mockito.doReturn(schemaWithHiddenKey).when(tableWithHiddenKey).getBaseSchema(true);
+        Assertions.assertFalse(rule.scanMatchShortCircuitCondition(
+                new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), tableWithHiddenKey)));
     }
 
     @Test

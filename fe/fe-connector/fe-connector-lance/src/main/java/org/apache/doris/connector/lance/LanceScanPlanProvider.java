@@ -217,10 +217,12 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 (key, value) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, value));
         source.storageOptions(tableHandle, metadata).forEach(
                 (key, value) -> props.put(PROP_STORAGE_OPTION_PREFIX + key, value));
-        // A column read by row id after a search's merge is read by the backend that ran the search too.
+        // The same backend reads both phases. Include deferred columns in type checks and BLOB bindings.
         Collection<String> readColumns = columnNames(columns);
         if (tableHandle instanceof LanceSearchTableHandle) {
             readColumns.addAll(((LanceSearchTableHandle) tableHandle).getLazyColumns());
+        } else if (tableHandle instanceof LanceTableHandle) {
+            readColumns.addAll(((LanceTableHandle) tableHandle).getLazyColumns());
         }
         if (projectsCurrentReaderType(metadata, readColumns)) {
             props.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, ADDITIONAL_TYPES_SEMANTICS);

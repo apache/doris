@@ -25,13 +25,13 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
 
 import com.google.common.collect.Maps;
 
-import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -294,17 +294,19 @@ public abstract class ExternalCatalogMetaCache implements ExternalMetaCache {
             builder.loader(loader);
         }
         if (SchemaCacheValue.class.isAssignableFrom(entryDef.getValueType())) {
-            // A sibling may disable caching for its own tables. Keep explicit catalog schema TTLs
-            // ahead of positive sibling TTLs, as for a standalone connector.
-            builder.retainIf(value -> ((SchemaCacheValue) value).schemaCacheTtlSecondOverride().orElse(1) > 0);
+            // A sibling may disable caching for its own tables (TTL 0). Otherwise its TTL applies to its tables
+            // unless the catalog sets an explicit schema TTL, as for a standalone connector; a TTL of -1 keeps the
+            // schema without expiry or refresh.
+            builder.retainIf(value -> !CacheSpec.ttlDisablesCache(
+                    ((SchemaCacheValue) value).schemaCacheTtlSecondOverride().orElse(1)));
             if (!catalogProperties.containsKey(metaCacheTtlKey(entryDef.getName()))) {
                 builder.accessTtlSeconds(value -> ((SchemaCacheValue) value).schemaCacheTtlSecondOverride()
                         .orElse(cacheSpec.getTtlSecond()));
             }
         }
+        // A TTL of -1 (catalog-wide or per value) turns the refresh off inside the cache itself.
         if (entryDef.isAutoRefresh() && Config.external_cache_refresh_time_minutes > 0) {
-            builder.refreshAfterWrite(
-                    Duration.ofMinutes(Config.external_cache_refresh_time_minutes), refreshExecutor);
+            builder.refreshAfterWrite(ExternalMetaCacheMgr.refreshInterval(), refreshExecutor);
         }
         return group.owner().create(builder.build());
     }

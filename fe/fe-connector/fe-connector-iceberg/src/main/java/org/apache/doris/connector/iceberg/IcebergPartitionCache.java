@@ -56,8 +56,9 @@ import java.util.function.Supplier;
  * with manual miss-load, so the scan runs OUTSIDE Caffeine's compute lock and its exception (e.g. the
  * dropped-partition-source-column {@link org.apache.iceberg.exceptions.ValidationException} that
  * {@code listPartitions} degrades on) propagates verbatim and a failed scan is not cached. TTL is
- * {@code meta.cache.iceberg.table.ttl-second}; {@code <= 0} disables (read live). Lives on the long-lived
- * per-catalog {@link IcebergConnector}; a REFRESH CATALOG rebuilds the connector and thus the cache.
+ * {@code meta.cache.iceberg.table.ttl-second}; {@code 0} disables (read live), {@code -1} never expires.
+ * Lives on the long-lived per-catalog {@link IcebergConnector}; a REFRESH CATALOG rebuilds the connector and
+ * thus the cache.
  */
 final class IcebergPartitionCache {
 
@@ -120,7 +121,7 @@ final class IcebergPartitionCache {
     }
 
     IcebergPartitionCache(CatalogMetaCache owner, long ttlSeconds, int maxSize) {
-        this(owner, CacheSpec.ofConnectorTtl(ttlSeconds, maxSize));
+        this(owner, CacheSpec.of(true, ttlSeconds, maxSize));
     }
 
     IcebergPartitionCache(CatalogMetaCache owner, CacheSpec spec) {
@@ -131,7 +132,7 @@ final class IcebergPartitionCache {
                 .build());
     }
 
-    /** Caching is on only when the TTL is positive; ttl-second &lt;= 0 means "always scan live". */
+    /** Caching is off only for ttl-second = 0 (or a disabled entry), meaning "always scan live". */
     boolean isEnabled() {
         return entry.isEnabled();
     }

@@ -34,6 +34,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/column/column_dispatcher.h"
 #include "core/column/column_nothing.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
@@ -1170,53 +1171,29 @@ Status VExpr::execute_filter(VExprContext* context, const Block* block,
                              bool* can_filter_all) const {
     ColumnPtr filter_column;
     RETURN_IF_ERROR(execute_column(context, block, nullptr, rows, filter_column));
-    if (const auto* const_column = check_and_get_column<ColumnConst>(*filter_column)) {
-        // const(nullable) or const(bool)
-        const bool result = accept_null
-                                    ? (const_column->is_null_at(0) || const_column->get_bool(0))
-                                    : (!const_column->is_null_at(0) && const_column->get_bool(0));
-        if (!result) {
-            // filter all
-            *can_filter_all = true;
-            memset(result_filter_data, 0, rows);
-            return Status::OK();
-        }
-    } else if (const auto* nullable_column = check_and_get_column<ColumnNullable>(*filter_column)) {
-        // nullable(bool)
-        const ColumnPtr& nested_column = nullable_column->get_nested_column_ptr();
-        const IColumn::Filter& filter = assert_cast<const ColumnUInt8&>(*nested_column).get_data();
-        const auto* __restrict filter_data = filter.data();
-        const auto* __restrict null_map_data = nullable_column->get_null_map_data().data();
-
-        if (accept_null) {
-            for (size_t i = 0; i < rows; ++i) {
-                result_filter_data[i] &= (null_map_data[i]) || filter_data[i];
+    ColumnDispatcher::dispatch_column<TYPE_BOOLEAN>(filter_column, [=]<typename View>(View filter) {
+        if constexpr (View::is_const) {
+            if (rows != 0 && !(filter.is_null_at(0) ? accept_null : filter.value_at(0))) {
+                *can_filter_all = true;
+                memset(result_filter_data, 0, rows);
             }
         } else {
-            for (size_t i = 0; i < rows; ++i) {
-                result_filter_data[i] &= (!null_map_data[i]) & filter_data[i];
+            // Keep the mask pointer and loop bounds independent of writes through the byte mask.
+            auto* __restrict output = result_filter_data;
+            const bool keep_null = accept_null;
+            for (size_t i = 0; i < filter.size(); ++i) {
+                auto value = filter.value_at(i);
+                if constexpr (View::is_nullable) {
+                    const UInt8 is_null = filter.is_null_at(i);
+                    value = keep_null ? (is_null | (value != 0)) : ((!is_null) & value);
+                }
+                output[i] &= value;
+            }
+            if (!simd::contain_one(output, filter.size())) {
+                *can_filter_all = true;
             }
         }
-
-        if (!simd::contain_one(result_filter_data, rows)) {
-            *can_filter_all = true;
-            return Status::OK();
-        }
-    } else {
-        // bool
-        const IColumn::Filter& filter = assert_cast<const ColumnUInt8&>(*filter_column).get_data();
-        const auto* __restrict filter_data = filter.data();
-
-        for (size_t i = 0; i < rows; ++i) {
-            result_filter_data[i] &= filter_data[i];
-        }
-
-        if (!simd::contain_one(result_filter_data, rows)) {
-            *can_filter_all = true;
-            return Status::OK();
-        }
-    }
-
+    });
     return Status::OK();
 }
 

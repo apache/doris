@@ -25,10 +25,10 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheRemovalReason;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
 import org.apache.doris.connector.cache.ScopePath;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 
 import com.github.benmanes.caffeine.cache.RemovalListener;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -168,8 +168,7 @@ public class FeMetaCacheEntry<K, V> {
                     removalListener.onRemoval(key, value, toCaffeineRemovalCause(reason)));
         }
         if (autoRefresh && Config.external_cache_refresh_time_minutes > 0) {
-            builder.refreshAfterWrite(
-                    Duration.ofMinutes(Config.external_cache_refresh_time_minutes), refreshExecutor);
+            builder.refreshAfterWrite(ExternalMetaCacheMgr.refreshInterval(), refreshExecutor);
         }
         data = owner.create(builder.build());
     }
