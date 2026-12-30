@@ -19,11 +19,8 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.FlightSqlConnectProcessor;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
-import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.mysql.privilege.Auth;
@@ -151,27 +148,6 @@ public class AuditLogWorkloadGroupTest {
         verifyDispatchResolvesForCommand(pkt);
     }
 
-    @Test
-    public void testFlightSqlHandleQueryResolvesWorkloadGroup() throws Exception {
-        ConnectContext ctx = withSessionWorkloadGroup(
-                new ConnectContext(new FlightProtocolAdapter("test-peer-identity")), SESSION_WORKLOAD_GROUP);
-        RecordingFlightSqlProcessor processor = new RecordingFlightSqlProcessor(ctx);
-
-        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
-            mockEnvAuth(mockedEnv, null);
-            try {
-                processor.handleQuery("select 1");
-            } catch (ConnectionException ignored) {
-                // ignored — this unit test does not run a real query pipeline.
-            } catch (RuntimeException ignored) {
-                // ignored
-            }
-        }
-
-        Assertions.assertTrue(processor.resolvedBeforeHandleQuery, "resolveWorkloadGroupName must be called before super.handleQuery");
-        Assertions.assertEquals(SESSION_WORKLOAD_GROUP, ctx.getWorkloadGroupName());
-    }
-
     // ---------- Multi-statement per-iteration re-resolve ---------- //
 
     /**
@@ -262,10 +238,7 @@ public class AuditLogWorkloadGroupTest {
     }
 
     private ConnectContext newContextWithSessionWorkloadGroup(String wg) {
-        return withSessionWorkloadGroup(new ConnectContext(), wg);
-    }
-
-    private ConnectContext withSessionWorkloadGroup(ConnectContext ctx, String wg) {
+        ConnectContext ctx = new ConnectContext();
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.getSessionVariable().setWorkloadGroup(wg);
         ctx.setThreadLocalInfo();
@@ -361,31 +334,6 @@ public class AuditLogWorkloadGroupTest {
         }
 
         // processOnce is not used here; dispatch() is invoked directly via reflection.
-    }
-
-    /**
-     * Records that resolveWorkloadGroupName() was invoked before super.handleQuery()
-     * is called inside FlightSqlConnectProcessor.handleQuery.
-     */
-    private static final class RecordingFlightSqlProcessor extends FlightSqlConnectProcessor {
-        boolean resolveCalled;
-        boolean resolvedBeforeHandleQuery;
-
-        RecordingFlightSqlProcessor(ConnectContext ctx) {
-            super(ctx);
-        }
-
-        @Override
-        protected void resolveWorkloadGroupName() {
-            resolveCalled = true;
-            super.resolveWorkloadGroupName();
-        }
-
-        @Override
-        public void executeQuery(String originStmt) {
-            // Record that resolve ran before the query pipeline starts.
-            resolvedBeforeHandleQuery = resolveCalled;
-        }
     }
 
     /**

@@ -1,0 +1,155 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# The top-level classes of fe-core that this module uses, see KernelClassesUsedTest.
+org.apache.doris.analysis.StatementBase
+org.apache.doris.analysis.StmtType
+org.apache.doris.analysis.UserIdentity
+org.apache.doris.catalog.DatabaseIf
+org.apache.doris.catalog.Env
+org.apache.doris.catalog.TableIf
+org.apache.doris.catalog.TokenManager
+org.apache.doris.common.ErrorReport
+org.apache.doris.common.FeConstants
+org.apache.doris.common.FeNameFormat
+org.apache.doris.common.IncrWindowNotReadyException
+org.apache.doris.common.Status
+org.apache.doris.common.ThreadPoolManager
+org.apache.doris.common.util.DebugUtil
+org.apache.doris.common.util.TimeUtils
+org.apache.doris.common.util.TokenMasker
+org.apache.doris.common.util.Util
+org.apache.doris.datasource.CatalogIf
+org.apache.doris.datasource.CatalogMgr
+org.apache.doris.datasource.InternalCatalog
+org.apache.doris.mysql.authenticate.AuthenticateRequest
+org.apache.doris.mysql.authenticate.AuthenticateResponse
+org.apache.doris.mysql.authenticate.AuthenticationFailureSummary
+org.apache.doris.mysql.authenticate.AuthenticatorManager
+org.apache.doris.mysql.authenticate.password.ClearPassword
+org.apache.doris.mysql.authenticate.password.Password
+org.apache.doris.mysql.privilege.AccessControllerManager
+org.apache.doris.mysql.privilege.Auth
+org.apache.doris.mysql.privilege.PrivPredicate
+org.apache.doris.nereids.CascadesContext
+org.apache.doris.nereids.NereidsPlanner
+org.apache.doris.nereids.PlannerHook
+org.apache.doris.nereids.StatementContext
+org.apache.doris.nereids.glue.LogicalPlanAdapter
+org.apache.doris.nereids.jobs.JobContext
+org.apache.doris.nereids.parser.NereidsParser
+org.apache.doris.nereids.parser.SqlDialectHelper
+org.apache.doris.nereids.rules.rewrite.CTEInline
+org.apache.doris.nereids.rules.rewrite.CheckPrivileges
+org.apache.doris.nereids.rules.rewrite.PullUpCteAnchor
+org.apache.doris.nereids.trees.TreeNode
+org.apache.doris.nereids.trees.expressions.Cast
+org.apache.doris.nereids.trees.expressions.Expression
+org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder
+org.apache.doris.nereids.trees.expressions.Placeholder
+org.apache.doris.nereids.trees.expressions.Slot
+org.apache.doris.nereids.trees.expressions.SubqueryExpr
+org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral
+org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral
+org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal
+org.apache.doris.nereids.trees.expressions.literal.DateV2Literal
+org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal
+org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral
+org.apache.doris.nereids.trees.expressions.literal.FloatLiteral
+org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral
+org.apache.doris.nereids.trees.expressions.literal.Literal
+org.apache.doris.nereids.trees.expressions.literal.NullLiteral
+org.apache.doris.nereids.trees.expressions.literal.Result
+org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral
+org.apache.doris.nereids.trees.expressions.literal.StringLiteral
+org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral
+org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral
+org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral
+org.apache.doris.nereids.trees.plans.PlaceholderId
+org.apache.doris.nereids.trees.plans.Plan
+org.apache.doris.nereids.trees.plans.PrepareCommandPlanner
+org.apache.doris.nereids.trees.plans.commands.Command
+org.apache.doris.nereids.trees.plans.commands.DeleteFromCommand
+org.apache.doris.nereids.trees.plans.commands.DescribeCommand
+org.apache.doris.nereids.trees.plans.commands.ExplainCommand
+org.apache.doris.nereids.trees.plans.commands.HelpCommand
+org.apache.doris.nereids.trees.plans.commands.KillCommand
+org.apache.doris.nereids.trees.plans.commands.ShowCreateTableCommand
+org.apache.doris.nereids.trees.plans.commands.ShowDataCommand
+org.apache.doris.nereids.trees.plans.commands.ShowPartitionsCommand
+org.apache.doris.nereids.trees.plans.commands.ShowProcCommand
+org.apache.doris.nereids.trees.plans.commands.ShowPythonPackagesCommand
+org.apache.doris.nereids.trees.plans.commands.ShowQueryStatsCommand
+org.apache.doris.nereids.trees.plans.commands.ShowSnapshotCommand
+org.apache.doris.nereids.trees.plans.commands.ShowTableCommand
+org.apache.doris.nereids.trees.plans.commands.TransactionCommand
+org.apache.doris.nereids.trees.plans.commands.UpdateCommand
+org.apache.doris.nereids.trees.plans.commands.insert.BatchInsertIntoTableCommand
+org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTVFCommand
+org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand
+org.apache.doris.nereids.trees.plans.commands.insert.InsertOverwriteTableCommand
+org.apache.doris.nereids.trees.plans.commands.insert.WarmupSelectCommand
+org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand
+org.apache.doris.nereids.trees.plans.commands.use.SwitchCommand
+org.apache.doris.nereids.trees.plans.commands.use.UseCommand
+org.apache.doris.nereids.trees.plans.logical.LogicalCTE
+org.apache.doris.nereids.trees.plans.logical.LogicalPlan
+org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias
+org.apache.doris.nereids.types.BigIntType
+org.apache.doris.nereids.types.BooleanType
+org.apache.doris.nereids.types.DataType
+org.apache.doris.nereids.types.DateTimeV2Type
+org.apache.doris.nereids.types.DateV2Type
+org.apache.doris.nereids.types.DecimalV3Type
+org.apache.doris.nereids.types.DoubleType
+org.apache.doris.nereids.types.FloatType
+org.apache.doris.nereids.types.IntegerType
+org.apache.doris.nereids.types.NullType
+org.apache.doris.nereids.types.SmallIntType
+org.apache.doris.nereids.types.StringType
+org.apache.doris.nereids.types.TimeStampNsType
+org.apache.doris.nereids.types.TimeStampTzType
+org.apache.doris.nereids.types.TinyIntType
+org.apache.doris.nereids.util.SqlLiteralUtils
+org.apache.doris.qe.ConnectContext
+org.apache.doris.qe.ConnectPoolMgr
+org.apache.doris.qe.ConnectProcessor
+org.apache.doris.qe.ConnectScheduler
+org.apache.doris.qe.QueryState
+org.apache.doris.qe.ResultSet
+org.apache.doris.qe.ResultSetMetaData
+org.apache.doris.qe.SessionVariable
+org.apache.doris.qe.ShowResultSet
+org.apache.doris.qe.ShowResultSetMetaData
+org.apache.doris.qe.SqlModeHelper
+org.apache.doris.qe.StmtExecutor
+org.apache.doris.qe.VariableMgr
+org.apache.doris.qe.protocol.BackendResult
+org.apache.doris.qe.protocol.ClientProtocol
+org.apache.doris.qe.protocol.ClientRequest
+org.apache.doris.qe.protocol.ProtocolAdapter
+org.apache.doris.qe.protocol.ResultColumn
+org.apache.doris.qe.protocol.ResultDelivery
+org.apache.doris.qe.protocol.ResultSender
+org.apache.doris.rpc.BackendServiceProxy
+org.apache.doris.rpc.RpcException
+org.apache.doris.service.ExecuteEnv
+org.apache.doris.service.FrontendOptions
+org.apache.doris.service.FrontendServiceImpl
+org.apache.doris.system.Backend
+org.apache.doris.tls.server.ServerStarter
+org.apache.doris.tls.server.TlsProtocolSet

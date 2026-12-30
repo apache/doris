@@ -132,6 +132,8 @@ clean_gensrc() {
     rm -rf "${DORIS_HOME}/fe/fe-thrift/target"
     rm -rf "${DORIS_HOME}/fe/fe-common/target"
     rm -rf "${DORIS_HOME}/fe/fe-core/target"
+    rm -rf "${DORIS_HOME}/fe/fe-client-protocol-flight-sql/target"
+    rm -rf "${DORIS_HOME}/fe/fe-server/target"
     popd
 }
 
@@ -821,6 +823,9 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     modules+=("fe-extension-spi")
     modules+=("fe-extension-loader")
     modules+=("fe-core")
+    # The client protocols, and the entry point of the FE, which depends on them
+    modules+=("fe-client-protocol-flight-sql")
+    modules+=("fe-server")
     # Filesystem API and SPI plugin modules (loaded at runtime as plugins)
     modules+=("fe-filesystem/fe-filesystem-api")
     modules+=("fe-filesystem/fe-filesystem-spi")
@@ -1273,6 +1278,10 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     rm -rf "${DORIS_OUTPUT}/fe/minidump"
     unzip -q -o "${DORIS_HOME}/fe/fe-core/target/doris-fe-lib.zip" -d "${DORIS_OUTPUT}/fe/lib"
     cp -r -p "${DORIS_HOME}/fe/fe-core/target/doris-fe.jar" "${DORIS_OUTPUT}/fe/lib"/
+    # These modules bring no third-party jars of their own: all of them are in doris-fe-lib.zip.
+    cp -r -p "${DORIS_HOME}/fe/fe-client-protocol-flight-sql/target/doris-fe-client-protocol-flight-sql.jar" \
+        "${DORIS_OUTPUT}/fe/lib"/
+    cp -r -p "${DORIS_HOME}/fe/fe-server/target/doris-fe-server.jar" "${DORIS_OUTPUT}/fe/lib"/
     for extra_module_path in "${FE_EXTRA_MODULE_PATHS[@]}"; do
         module_target="${DORIS_HOME}/fe/${extra_module_path}/target"
         if [[ -d "${module_target}/lib" ]]; then

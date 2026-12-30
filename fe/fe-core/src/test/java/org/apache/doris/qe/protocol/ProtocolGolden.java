@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Assertions;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -76,14 +77,22 @@ public final class ProtocolGolden {
                 + " explained and intended.");
     }
 
-    private static Path resolve(String goldenName) {
+    private static Path resolve(String goldenName) throws IOException {
         Path fromModule = Paths.get(GOLDEN_DIR, goldenName);
         if (Files.isDirectory(fromModule.getParent())) {
             return fromModule;
         }
         // Surefire runs with the module directory as the working directory, but an IDE may use the
         // repository root instead.
-        return Paths.get("fe/fe-core", GOLDEN_DIR, goldenName);
+        try (DirectoryStream<Path> modules = Files.newDirectoryStream(Paths.get("fe"), "fe-*")) {
+            for (Path module : modules) {
+                Path golden = module.resolve(fromModule);
+                if (Files.exists(golden)) {
+                    return golden;
+                }
+            }
+        }
+        return fromModule;
     }
 
     private static String firstDifference(String expected, String actual) {

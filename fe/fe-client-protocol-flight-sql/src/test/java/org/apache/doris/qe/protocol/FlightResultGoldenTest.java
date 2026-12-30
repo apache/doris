@@ -59,8 +59,8 @@ import java.util.List;
  * and typing those results is a later step of the same work.
  *
  * <p>Regenerate from the {@code fe} directory with:
- * {@code mvn test -pl fe-common,fe-core -am -Dtest=FlightResultGoldenTest
- * -Ddoris.protocol.golden.regenerate=true} -- {@code -am} is required, the reactor does not
+ * {@code mvn test -pl fe-client-protocol-flight-sql -am -Dtest=FlightResultGoldenTest
+ * -DfailIfNoTests=false -Ddoris.protocol.golden.regenerate=true} -- {@code -am} is required, the reactor does not
  * resolve {@code ${revision}} without it.
  */
 public class FlightResultGoldenTest extends TestWithFeService {

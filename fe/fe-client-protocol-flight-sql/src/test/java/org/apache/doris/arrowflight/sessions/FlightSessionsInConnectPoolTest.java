@@ -216,6 +216,36 @@ public class FlightSessionsInConnectPoolTest {
         Assertions.assertSame(scheduler.getContextWithPeerIdentity(first), sessions.getConnectContext(first));
     }
 
+    // An Arrow Flight SQL session is a connection of the one pool: refused at the pool's limit, the
+    // user's limit or the Flight sub-quota, in the words a MySQL client is refused in, as the
+    // RESOURCE_EXHAUSTED status of the handshake that would have opened it - and no bearer token
+    // is issued for it, since there is no session it could name.
+    @Test
+    public void testFlightSessionConnectionExceed() {
+        // A pool of 1000 with a Flight sub-quota of 2
+        ConnectScheduler scheduler = new ConnectScheduler(1000, 2);
+        // Two Flight sessions fill the sub-quota, next to a MySQL connection of the same user: the
+        // refusal has to tell the Flight usage from the pool's count.
+        ConnectContext mysql = ConnectPoolTestSupport.mysqlConnection(env, ALICE);
+        Assertions.assertTrue(scheduler.submit(mysql));
+        Assertions.assertEquals(-1, scheduler.getConnectPoolMgr().registerConnection(mysql));
+        FlightSessionsInConnectPool manager = new FlightSessionsInConnectPool(scheduler);
+        for (int i = 0; i < 2; i++) {
+            String token = manager.openSession(ALICE_AUTH, "127.0.0.1");
+            Assertions.assertSame(scheduler.getContextWithPeerIdentity(token), manager.getConnectContext(token));
+        }
+        Assertions.assertEquals(2, scheduler.getConnectPoolMgr().getFlightConnectionNum());
+
+        FlightRuntimeException refused = Assertions.assertThrows(FlightRuntimeException.class,
+                () -> manager.openSession(ALICE_AUTH, "127.0.0.1"));
+        Assertions.assertEquals(FlightStatusCode.RESOURCE_EXHAUSTED, refused.status().code());
+        Assertions.assertEquals(
+                "Reach limit of connections. Total: 1000, User: 100, Current: 3, Arrow Flight SQL: 2 (current: 2)",
+                refused.status().description());
+        Assertions.assertEquals(3, scheduler.getConnectionNum());
+        Assertions.assertEquals(2, scheduler.getConnectPoolMgr().getFlightConnectionNum());
+    }
+
     @Test
     public void testTokensAreLongRandomBase32Strings() {
         FlightSessionsInConnectPool sessions = new FlightSessionsInConnectPool(new ConnectScheduler(10, 5));

@@ -23,6 +23,9 @@
 #   ./fast-compile.sh --test                 # Auto-detect changed test sources and compile
 #   ./fast-compile.sh --test FooTest.java    # Compile specified test sources
 #
+# It compiles fe-core only. The modules built on fe-core, fe-client-protocol-* and fe-server, have
+# jars of their own: after a change there run ./build.sh --fe.
+#
 # Dependencies: javac, jar (JDK 8+), mvn (needed for initial classpath generation)
 
 set -euo pipefail
@@ -426,9 +429,21 @@ update_jar() {
     popd > /dev/null
 }
 
+# ─── Changes that this script does not compile ────────────────────────────────
+warn_about_dependent_modules() {
+    local module_dir jar
+    for module_dir in "$DORIS_HOME"/fe/fe-client-protocol-*/ "$DORIS_HOME/fe/fe-server/"; do
+        jar="$DORIS_HOME/output/fe/lib/doris-$(basename "$module_dir").jar"
+        if [[ ! -f "$jar" || -n "$(find "$module_dir/src/main" -name '*.java' -newer "$jar")" ]]; then
+            warn "$(basename "$jar") is missing or out of date, and this script does not build it: run ./build.sh --fe"
+        fi
+    done
+}
+
 # ─── Main workflow ────────────────────────────────────────────────────────────
 main() {
     check_env
+    warn_about_dependent_modules
     update_version_if_commit_changed
 
     # ── Test mode: --test [files...] ──────────────────────────────────────────

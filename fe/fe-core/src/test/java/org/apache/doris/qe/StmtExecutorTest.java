@@ -21,7 +21,6 @@ import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -90,6 +89,7 @@ import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
@@ -393,7 +393,7 @@ public class StmtExecutorTest extends TestWithFeService {
 
     // An Arrow Flight SQL session on which a query is about to run.
     private ConnectContext flightContext(TUniqueId queryId) throws Exception {
-        ConnectContext flightContext = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
+        ConnectContext flightContext = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setEnv(connectContext.getEnv());
         flightContext.setQueryId(queryId);
@@ -423,7 +423,8 @@ public class StmtExecutorTest extends TestWithFeService {
         executor.updateProfile(false);
         executor.handOverBackendResult();
         BackendResult result = executor.getBackendResult();
-        Assertions.assertSame(result, FlightProtocolAdapter.of(executor.getContext()).getRequestResult());
+        Assertions.assertSame(result,
+                ((FakeFlightProtocolAdapter) executor.getContext().getProtocolAdapter()).getRequestResult());
         Assertions.assertTrue(result.needsFrontend());
         return result;
     }
@@ -930,7 +931,7 @@ public class StmtExecutorTest extends TestWithFeService {
         session.cloudCluster = "profile-replan-test";
         ConnectContext context = Mockito.spy(connectContext);
         boolean flight = outcome.startsWith("FLIGHT_");
-        FlightProtocolAdapter flightAdapter = flight ? new FlightProtocolAdapter("profile-replan-test") : null;
+        FakeFlightProtocolAdapter flightAdapter = flight ? new FakeFlightProtocolAdapter("profile-replan-test") : null;
         if (flight) {
             Mockito.doReturn(flightAdapter).when(context).getProtocolAdapter();
         }

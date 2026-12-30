@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -48,6 +47,7 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -340,7 +340,7 @@ class ShortCircuitPointQueryTest extends TestWithFeService
         // the BE that a client could be sent to, so GetFlightInfo used to fail
         // with "fetch arrow flight schema failed, no FlightSqlEndpointsLocations" and drop the row.
         // An Arrow Flight SQL connection has to plan the normal execution path. See #67368.
-        ConnectContext flightContext = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
+        ConnectContext flightContext = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setRemoteIP(connectContext.getRemoteIP());
         flightContext.setEnv(Env.getCurrentEnv());

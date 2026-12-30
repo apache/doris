@@ -873,11 +873,6 @@ under the License.
             <artifactId>grpc-core</artifactId>
         </dependency>
         <dependency>
-            <groupId>org.apache.arrow</groupId>
-            <artifactId>flight-sql-jdbc-driver</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
             <groupId>io.grpc</groupId>
             <artifactId>grpc-context</artifactId>
         </dependency>
@@ -1025,6 +1020,22 @@ under the License.
                         </manifestEntries>
                     </archive>
                 </configuration>
+                <executions>
+                    <!-- The tests of the client protocol modules and of fe-server use the test utilities of this module.
+                         The jar is built as soon as they are compiled, so "mvn test" has it too. It is even built,
+                         empty, when maven.test.skip leaves them out, because without it Maven cannot resolve the
+                         dependencies of those modules. -->
+                    <execution>
+                        <id>prepare-test-jar</id>
+                        <phase>test-compile</phase>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                        <configuration>
+                            <skip>false</skip>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <!--antlr-->
             <plugin>
@@ -1190,9 +1201,9 @@ under the License.
               error. See build-support/check-fe-core-metadata-funnel.sh
               (self-test build-support/tests/test-fe-core-metadata-funnel.sh).
 
-              Arch gate: no new references to the client protocols. The MySQL and Arrow Flight SQL
-              code is to move into modules that depend on fe-core, so the rest of fe-core must not
-              reference it. See build-support/check-fe-protocol-boundary.sh
+              Arch gate: no new references to the MySQL protocol. Its code is to move into a module
+              that depends on fe-core, so the rest of fe-core must not reference it.
+              See build-support/check-fe-protocol-boundary.sh
               (self-test build-support/tests/test-fe-protocol-boundary.sh).
             -->
             <plugin>
@@ -1221,9 +1232,6 @@ under the License.
                         </goals>
                         <configuration>
                             <executable>${project.basedir}/../../build-support/check-fe-protocol-boundary.sh</executable>
-                            <arguments>
-                                <argument>${project.basedir}</argument>
-                            </arguments>
                         </configuration>
                     </execution>
                 </executions>

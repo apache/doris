@@ -25,7 +25,6 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.ConnectPoolTestSupport;
@@ -37,8 +36,10 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.qe.protocol.ResultDelivery;
+import org.apache.doris.qe.protocol.ResultTraits;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TMasterOpRequest;
@@ -61,6 +62,7 @@ import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -96,8 +98,8 @@ public class FlightProtocolAdapterTest {
     private static ConnectContext flightSession() {
         // Registrable in the one pool: the pool files a session under its user and asks its Env
         // for the user's connection limit.
-        ConnectContext ctx = ConnectPoolTestSupport.flightSession(ConnectPoolTestSupport.envAllowing(100),
-                UserIdentity.ROOT, "test-peer-identity");
+        ConnectContext ctx = ConnectPoolTestSupport.connection(ConnectPoolTestSupport.envAllowing(100),
+                UserIdentity.ROOT, new FlightProtocolAdapter("test-peer-identity"));
         Mockito.when(ctx.getEnv().getTokenManager()).thenReturn(new TokenManager());
         return ctx;
     }
@@ -149,7 +151,25 @@ public class FlightProtocolAdapterTest {
         // There is no MySQL side to such a session.
         Assertions.assertThrows(IllegalStateException.class, ctx::getMysqlChannel);
         Assertions.assertThrows(IllegalStateException.class, ctx::getCapability);
-        Assertions.assertThrows(IllegalStateException.class, () -> MysqlProtocolAdapter.of(ctx));
+        // And a MySQL session has no Arrow Flight SQL side.
+        Assertions.assertThrows(IllegalStateException.class, () -> FlightProtocolAdapter.of(new ConnectContext()));
+    }
+
+    // The tests of the kernel cannot see this adapter and use the stand-in, so the two have to agree.
+    @Test
+    public void testTheStandInOfTheKernelTestsAnswersLikeThisAdapter() throws Exception {
+        ConnectContext ctx = flightSession();
+        ctx.setRemoteIP("10.1.2.3");
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
+        FakeFlightProtocolAdapter standIn = new FakeFlightProtocolAdapter(adapter.sessionKey());
+
+        Assertions.assertEquals(adapter.type(), standIn.type());
+        Assertions.assertEquals(adapter.sessionKey(), standIn.sessionKey());
+        Assertions.assertEquals(adapter.remoteHostPortString(ctx), standIn.remoteHostPortString(ctx));
+        Assertions.assertEquals(adapter.canRetryQuery(ctx), standIn.canRetryQuery(ctx));
+        for (Method trait : ResultTraits.class.getMethods()) {
+            Assertions.assertEquals(trait.invoke(adapter), trait.invoke(standIn), trait.getName());
+        }
     }
 
     @Test

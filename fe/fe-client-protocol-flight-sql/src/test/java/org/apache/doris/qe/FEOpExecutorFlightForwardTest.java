@@ -22,7 +22,6 @@ import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -70,32 +69,15 @@ public class FEOpExecutorFlightForwardTest {
     }
 
     @Test
-    public void testMysqlSessionKeepsCarryingDeprecatedEof() throws Exception {
+    public void testArrowForwardRequestDoesNotAccessMysqlChannel() throws Exception {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
-            ConnectContext context = new ConnectContext();
+            ConnectContext context = new ConnectContext(new FlightProtocolAdapter("alice"));
             prepare(context);
-            context.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
-            context.getMysqlChannel().setClientDeprecatedEOF();
 
             TMasterOpRequest request = new TestFEOpExecutor(context).build();
 
-            Assertions.assertTrue(request.isSetClientDeprecatedEOF());
-            Assertions.assertTrue(request.isClientDeprecatedEOF());
-        }
-    }
-
-    @Test
-    public void testMysqlSessionWithoutDeprecatedEof() throws Exception {
-        try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
-            ConnectContext context = new ConnectContext();
-            prepare(context);
-            context.setCapability(new MysqlCapability(MysqlCapability.DEFAULT_CAPABILITY.getFlags()
-                    & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit()));
-
-            TMasterOpRequest request = new TestFEOpExecutor(context).build();
-
-            Assertions.assertTrue(request.isSetClientDeprecatedEOF());
-            Assertions.assertFalse(request.isClientDeprecatedEOF());
+            Assertions.assertFalse(request.isSetClientDeprecatedEOF());
+            Assertions.assertFalse(request.isSetMysqlCapability());
         }
     }
 

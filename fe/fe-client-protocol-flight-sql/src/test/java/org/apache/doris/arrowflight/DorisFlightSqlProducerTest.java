@@ -667,8 +667,8 @@ public class DorisFlightSqlProducerTest {
     // statement runs, all start wait_timeout over.
     @Test
     public void testSessionOptionActionsKeepTheSessionAlive() throws Exception {
-        ConnectContext ctx = ConnectPoolTestSupport.flightSession(ConnectPoolTestSupport.envAllowing(100),
-                UserIdentity.ROOT, "token");
+        ConnectContext ctx = ConnectPoolTestSupport.connection(ConnectPoolTestSupport.envAllowing(100),
+                UserIdentity.ROOT, new FlightProtocolAdapter("token"));
         ConnectScheduler scheduler = new ConnectScheduler(10, 10);
         ctx.setConnectScheduler(scheduler);
         scheduler.submit(ctx);

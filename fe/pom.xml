@@ -82,6 +82,32 @@ under the License.
                             </rules>
                         </configuration>
                     </execution>
+                    <!-- A client protocol depends on the kernel, and neither the kernel nor another protocol depends on
+                         it. fe-server puts them together, so it turns this execution off. Every module checks its own
+                         dependencies, so the direct ones are enough. -->
+                    <execution>
+                        <id>enforce-only-fe-server-has-client-protocols</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <searchTransitive>false</searchTransitive>
+                                    <excludes>
+                                        <exclude>org.apache.doris:fe-client-protocol-*</exclude>
+                                        <exclude>org.apache.doris:fe-server</exclude>
+                                    </excludes>
+                                    <message>
+                                        Only fe-server may depend on the client protocol modules, and nothing may
+                                        depend on fe-server. Code that a protocol shares with another module belongs
+                                        in fe-core, for example behind org.apache.doris.qe.protocol.ProtocolAdapter.
+                                    </message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <plugin>
@@ -239,6 +265,8 @@ under the License.
         <module>fe-extension-loader</module>
         <module>fe-sql-parser</module>
         <module>fe-core</module>
+        <module>fe-client-protocol-flight-sql</module>
+        <module>fe-server</module>
         <module>hive-udf</module>
         <module>be-java-extensions</module>
         <module>fe-authentication</module>

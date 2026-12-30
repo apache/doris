@@ -62,6 +62,18 @@ under the License.
         </plugins>
     </input>
     <executionControl>
+        <reconcile>
+            <plugins>
+                <!-- With maven.test.skip the test jar of fe-core is empty. The checksum of a module does not cover that
+                     property, so without this rule a later build that compiles the tests would get the empty jar from
+                     the cache. -->
+                <plugin artifactId="maven-compiler-plugin" goal="testCompile">
+                    <reconciles>
+                        <reconcile propertyName="skip" skipValue="true" defaultValue="false"/>
+                    </reconciles>
+                </plugin>
+            </plugins>
+        </reconcile>
         <runAlways>
             <executions>
                 <!-- Checkstyle is a quality gate that must always execute; never use a cached result. -->

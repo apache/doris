@@ -18,7 +18,6 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.mysql.MysqlCapability;
@@ -80,6 +79,33 @@ public class FEOpExecutorMysqlProtocolTest {
     }
 
     @Test
+    public void testMysqlSessionKeepsCarryingDeprecatedEof() throws Exception {
+        try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
+            ConnectContext context = createContext();
+            context.getMysqlChannel().setClientDeprecatedEOF();
+
+            TMasterOpRequest request = new TestFEOpExecutor(context).build();
+
+            Assertions.assertTrue(request.isSetClientDeprecatedEOF());
+            Assertions.assertTrue(request.isClientDeprecatedEOF());
+        }
+    }
+
+    @Test
+    public void testMysqlSessionWithoutDeprecatedEof() throws Exception {
+        try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
+            ConnectContext context = createContext();
+            context.setCapability(new MysqlCapability(MysqlCapability.DEFAULT_CAPABILITY.getFlags()
+                    & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit()));
+
+            TMasterOpRequest request = new TestFEOpExecutor(context).build();
+
+            Assertions.assertTrue(request.isSetClientDeprecatedEOF());
+            Assertions.assertFalse(request.isClientDeprecatedEOF());
+        }
+    }
+
+    @Test
     public void testForwardResponseRequiresExplicitProtocolConfirmation() {
         TestFEOpExecutor executor = new TestFEOpExecutor(createContext());
         executor.setResult(new TMasterOpResult());
@@ -93,21 +119,6 @@ public class FEOpExecutorMysqlProtocolTest {
         executor.setResult(confirmed);
         Assertions.assertTrue(executor.isClientDeprecatedEofApplied());
         Assertions.assertTrue(executor.hasQueryResultPackets());
-    }
-
-    @Test
-    public void testArrowForwardRequestDoesNotAccessMysqlChannel() throws Exception {
-        Env env = Mockito.mock(Env.class);
-        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
-        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
-            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            ConnectContext context = new ConnectContext(new FlightProtocolAdapter("alice"));
-            context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"));
-            context.setRemoteIP("127.0.0.1");
-            TMasterOpRequest request = new TestFEOpExecutor(context).build();
-            Assertions.assertFalse(request.isSetClientDeprecatedEOF());
-            Assertions.assertFalse(request.isSetMysqlCapability());
-        }
     }
 
     @Test
@@ -206,6 +217,14 @@ public class FEOpExecutorMysqlProtocolTest {
             executor.prepareQueryResultForClient();
             Assertions.assertEquals(packet, executor.getOutputPacket());
         }
+    }
+
+    private static MockedStatic<Env> mockSelfNode() {
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+        MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+        mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+        return mockedEnv;
     }
 
     private ConnectContext createContext() {

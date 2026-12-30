@@ -17,20 +17,18 @@
 # specific language governing permissions and limitations
 # under the License.
 #
-# Arch gate: no new references from fe-core to the client protocols.
+# Arch gate: no new references to the MySQL client protocol.
 #
-# The two protocols that clients speak to the FE, MySQL and Arrow Flight SQL, are to move out of
-# fe-core into two Maven modules, which will depend on fe-core and not on each other. A reference
-# from the rest of fe-core back to a protocol is then a cycle, which Maven cannot build. Until the
-# move all of this code sits in fe-core, where such a reference compiles, so this gate fails the
-# build on it.
+# Each of the two protocols that clients speak to the FE gets a Maven module, which depends on
+# fe-core and not on the other protocol. Arrow Flight SQL has its module,
+# fe-client-protocol-flight-sql. The MySQL code is still in fe-core, where a reference to it compiles,
+# both from the rest of fe-core and from the Arrow Flight SQL module. Once the code has moved, the
+# first is a cycle, which Maven cannot build, and the second a class that is not there, so this gate
+# fails the build on both.
 #
-# Protocol code:
-#   MySQL             org.apache.doris.mysql, without its subpackages privilege and authenticate;
-#                     org.apache.doris.qe.MysqlConnectProcessor; the XNIO library (org.xnio)
-#   Arrow Flight SQL  org.apache.doris.arrowflight; org.apache.doris.arrow
-# Nothing else in fe-core may reference protocol code, and neither protocol may reference the other.
-# KNOWN below lists the references that are still there.
+# MySQL protocol code is org.apache.doris.mysql, without its subpackages privilege and authenticate;
+# org.apache.doris.qe.MysqlConnectProcessor; and the XNIO library (org.xnio). Nothing else in the two
+# modules may reference it. KNOWN below lists the references that are still there.
 #
 # The gate looks for names in the source text, without comments and literals: imports, qualified
 # names, and the bare name MysqlConnectProcessor, which its own package uses without an import. A
@@ -40,13 +38,13 @@
 # Self-test: build-support/tests/test-fe-protocol-boundary.sh.
 #
 # Usage:
-#   build-support/check-fe-protocol-boundary.sh                # default root fe/fe-core
-#   build-support/check-fe-protocol-boundary.sh <fe-core-dir>  # supplied root
+#   build-support/check-fe-protocol-boundary.sh            # the fe directory of this repository
+#   build-support/check-fe-protocol-boundary.sh <fe-dir>   # supplied fe directory
 #
 # Exit code:
 #   0 — the references are exactly the known ones
 #   1 — a reference is not in KNOWN, or one in KNOWN is gone
-#   2 — protocol code is not where this script expects it
+#   2 — the code is not where this script expects it
 
 set -euo pipefail
 export LC_ALL=C
@@ -55,8 +53,6 @@ export LC_ALL=C
 # The list is meant to get shorter. When a change removes a reference, delete its line in the same
 # change; when a change adds a line, give the reason in the PR.
 KNOWN='
-DorisFE.java org.apache.doris.arrowflight.FlightSqlClientProtocol
-DorisFE.java org.apache.doris.mysql.MysqlClientProtocol
 analysis/PassVar.java org.apache.doris.mysql.MysqlPassword
 load/loadv2/MysqlLoadManager.java org.apache.doris.mysql.MysqlSerializer
 mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlAuthPacket
@@ -115,35 +111,31 @@ qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 '
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="${1:-${SCRIPT_DIR}/../fe/fe-core}/src/main/java/org/apache/doris"
+cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../fe}"
+CORE=fe-core/src/main/java/org/apache/doris
+FLIGHT=fe-client-protocol-flight-sql/src/main/java/org/apache/doris
 
-# Once protocol code has moved away, the rules for it would pass without checking anything.
-for owned in mysql/MysqlServer.java qe/MysqlConnectProcessor.java \
-        arrowflight/DorisFlightSqlService.java arrow/DorisArrowTypeMapping.java; do
-    if [[ ! -f "${SRC}/${owned}" ]]; then
-        echo "check-fe-protocol-boundary: not found: ${SRC}/${owned}" >&2
-        echo "If this protocol code was moved or renamed, update the rules and this list of files in" >&2
+# Once the code has moved away, the gate would pass without checking anything.
+for expected in "${CORE}/mysql/MysqlServer.java" "${CORE}/qe/MysqlConnectProcessor.java" \
+        "${FLIGHT}/arrowflight/DorisFlightSqlService.java"; do
+    if [[ ! -f "${expected}" ]]; then
+        echo "check-fe-protocol-boundary: not found: ${PWD}/${expected}" >&2
+        echo "If this code was moved or renamed, update the rules and this list of files in" >&2
         echo "build-support/check-fe-protocol-boundary.sh." >&2
         exit 2
     fi
 done
-cd "${SRC}"
 
-# What a name of protocol code contains. The function protocol below decides.
-NAMES='org[.]apache[.]doris[.](mysql|arrowflight|arrow)[.]|org[.]xnio[.]|MysqlConnectProcessor'
-FILES=$(grep -rlE --include='*.java' "${NAMES}" . | sed 's#^\./##' | sort)
+# What a name of protocol code contains. The function is_protocol below decides.
+NAMES='org[.]apache[.]doris[.]mysql[.]|org[.]xnio[.]|MysqlConnectProcessor'
+FILES=$(grep -rlE --include='*.java' "${NAMES}" "${CORE}" "${FLIGHT}" | sort)
 
 # Reads KNOWN, then the files. Prints "new <file>:<line> <class>" and "gone <file> <class>".
 # shellcheck disable=SC2016,SC2086
 REPORT=$(printf '%s\n' "${KNOWN}" | awk -v names="${NAMES}" '
-    # The protocol that a class belongs to, or "" for any other code.
-    function protocol(class) {
-        if (class ~ /^org\.apache\.doris\.mysql\.(privilege|authenticate)(\.|$)/) return ""
-        if (class ~ /^org\.(apache\.doris\.mysql|xnio)\./) return "MySQL"
-        if (class == "org.apache.doris.qe.MysqlConnectProcessor") return "MySQL"
-        if (class ~ /^org\.apache\.doris\.(arrowflight|arrow)\./) return "Arrow Flight SQL"
-        return ""
+    function is_protocol(class) {
+        if (class ~ /^org\.apache\.doris\.mysql\.(privilege|authenticate)(\.|$)/) return 0
+        return class ~ /^org\.(apache\.doris\.mysql|xnio)\./ || class == "org.apache.doris.qe.MysqlConnectProcessor"
     }
 
     # The top-level class in a dotted name, which can go on to a nested class or a member.
@@ -186,18 +178,21 @@ REPORT=$(printf '%s\n' "${KNOWN}" | awk -v names="${NAMES}" '
     }
     FNR == 1 {
         closer = ""
-        own = "org/apache/doris/" FILENAME
+        file = own = FILENAME
+        sub(/^.*\/org\/apache\/doris\//, "", file)
+        sub(/^.*\/src\/main\/java\//, "", own)
         sub(/\.java$/, "", own)
         gsub("/", ".", own)
-        own = protocol(own)
+        exempt = is_protocol(own)
     }
+    exempt { next }
     {
         text = code($0)
         while (match(text, "[A-Za-z0-9_$.]*(" names ")[A-Za-z0-9_$.*]*")) {
             class = top_level(substr(text, RSTART, RLENGTH))
             text = substr(text, RSTART + RLENGTH)
-            if (protocol(class) == "" || protocol(class) == own) continue
-            pair = FILENAME " " class
+            if (!is_protocol(class)) continue
+            pair = file " " class
             if (!(pair in known) && !(pair in seen)) print "new " FILENAME ":" FNR " " class
             seen[pair] = 1
         }
@@ -211,19 +206,20 @@ NEW=$(sed -n 's/^new /  /p' <<< "${REPORT}")
 GONE=$(sed -n 's/^gone /  /p' <<< "${REPORT}")
 
 if [[ -n "${NEW}" ]]; then
-    echo "NEW references to client protocol code in ${PWD}:" >&2
+    echo "NEW references to MySQL protocol code in ${PWD}:" >&2
     echo "${NEW}" >&2
     echo "" >&2
-    echo "The MySQL and Arrow Flight SQL code is to move into two modules that depend on fe-core and not on" >&2
-    echo "each other. A reference from fe-core back to one of them is then a cycle, which Maven cannot build." >&2
-    echo "To fix it, move the code into the protocol's package, call it through an interface that fe-core" >&2
-    echo "owns, such as org.apache.doris.qe.protocol.ProtocolAdapter, or move a type that both sides need" >&2
-    echo "out of the protocol's package. If the reference has to stay for now, add a line with the file and" >&2
-    echo "the class to KNOWN in build-support/check-fe-protocol-boundary.sh and give the reason in the PR." >&2
+    echo "This code is to move out of fe-core into a module that depends on fe-core. A reference from fe-core" >&2
+    echo "is then a cycle, which Maven cannot build, and the Arrow Flight SQL module cannot see the code." >&2
+    echo "To fix it, move the referring code into the protocol's package, call the protocol through an" >&2
+    echo "interface that fe-core owns, such as org.apache.doris.qe.protocol.ProtocolAdapter, or move a type" >&2
+    echo "that both sides need out of the protocol's package. If the reference has to stay for now, add a" >&2
+    echo "line with the file and the class to KNOWN in build-support/check-fe-protocol-boundary.sh and give" >&2
+    echo "the reason in the PR." >&2
 fi
 if [[ -n "${GONE}" ]]; then
     [[ -z "${NEW}" ]] || echo "" >&2
-    echo "References to client protocol code that are GONE from ${PWD}:" >&2
+    echo "References to MySQL protocol code that are GONE from ${PWD}:" >&2
     echo "${GONE}" >&2
     echo "" >&2
     echo "KNOWN in build-support/check-fe-protocol-boundary.sh still lists them, so they could come back" >&2

@@ -25,7 +25,7 @@
 #   - new references: a line that the gate must report ends in "// RED <class>"; it must report
 #     all of these lines and no other
 #   - a known reference that is gone, although a comment still names it
-#   - protocol code that is no longer where the gate expects it
+#   - code that is no longer where the gate expects it
 #
 # Usage:  bash build-support/tests/test-fe-protocol-boundary.sh   # exit 0 = pass, 1 = fail
 
@@ -36,7 +36,8 @@ GATE="${SCRIPT_DIR}/../check-fe-protocol-boundary.sh"
 
 FX="$(mktemp -d)"
 trap 'rm -rf "${FX}"' EXIT
-SRC="${FX}/src/main/java/org/apache/doris"
+SRC="${FX}/fe-core/src/main/java/org/apache/doris"
+FLIGHT="${FX}/fe-client-protocol-flight-sql/src/main/java/org/apache/doris/arrowflight"
 
 FAILED=0
 
@@ -63,17 +64,15 @@ done << EOF
 ${KNOWN}
 mysql/MysqlServer.java org.apache.doris.mysql.MysqlChannel
 qe/MysqlConnectProcessor.java org.apache.doris.mysql.MysqlChannel
-arrowflight/DorisFlightSqlService.java org.apache.doris.arrow.DorisArrowTypeMapping
-arrow/DorisArrowTypeMapping.java java.util.List
 EOF
+mkdir -p "${FLIGHT}"
+echo 'import org.apache.doris.mysql.authenticate.Authenticator;' > "${FLIGHT}/DorisFlightSqlService.java"
 check "clean fixture" 0 "" ""
 
 # ---- new references ----
 cat > "${SRC}/qe/Seeded.java" << 'EOF'
 package org.apache.doris.qe;
 
-import org.apache.doris.arrow.DorisArrowTypeMapping; // RED org.apache.doris.arrow.DorisArrowTypeMapping
-import org.apache.doris.arrowflight.DorisFlightSqlService; // RED org.apache.doris.arrowflight.DorisFlightSqlService
 import org.apache.doris.mysql.authenticate.Authenticator;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.protocol.*; // RED org.apache.doris.mysql.protocol.*
@@ -101,20 +100,18 @@ EOF
 # The packages below org.apache.doris.mysql that are not protocol code.
 echo 'import org.apache.doris.mysql.MysqlAuthPacket; // RED org.apache.doris.mysql.MysqlAuthPacket' \
     | tee "${SRC}/mysql/privilege/Seeded.java" > "${SRC}/mysql/authenticate/Seeded.java"
-# From one protocol to the other.
+# From the other protocol, in its own module.
 echo 'import org.apache.doris.mysql.MysqlChannel; // RED org.apache.doris.mysql.MysqlChannel' \
-    > "${SRC}/arrowflight/Seeded.java"
-echo 'import org.apache.doris.arrowflight.FlightSeeded; // RED org.apache.doris.arrowflight.FlightSeeded' \
-    > "${SRC}/mysql/Seeded.java"
+    > "${FLIGHT}/Seeded.java"
 # KNOWN lists pairs, so a file in it cannot take on another class.
 read -r FILE CLASS <<< "${KNOWN}"
 cp "${SRC}/${FILE}" "${FX}/known"
 echo 'import org.apache.doris.mysql.MysqlSeeded; // RED org.apache.doris.mysql.MysqlSeeded' >> "${SRC}/${FILE}"
 
-EXPECTED="$(cd "${SRC}" && grep -rn '// RED ' . | sed -E 's#^\./([^:]+:[0-9]+):.*// RED (.*)$#  \1 \2#' | LC_ALL=C sort)"
-check "new references" 1 "add a line with the file and" "${EXPECTED}"
+EXPECTED="$(cd "${FX}" && grep -rn '// RED ' fe-* | sed -E 's#^([^:]+:[0-9]+):.*// RED (.*)$#  \1 \2#' | LC_ALL=C sort)"
+check "new references" 1 "line with the file and the class to KNOWN" "${EXPECTED}"
 
-find "${SRC}" -name Seeded.java -exec rm {} +
+find "${FX}" -name Seeded.java -exec rm {} +
 cp "${FX}/known" "${SRC}/${FILE}"
 check "new references removed" 0 "" ""
 
@@ -124,14 +121,14 @@ check "known reference gone" 1 "Delete these lines there" "  ${FILE} ${CLASS}"
 cp "${FX}/known" "${SRC}/${FILE}"
 check "known reference restored" 0 "" ""
 
-# ---- protocol code that has moved ----
-for owned in mysql/MysqlServer.java qe/MysqlConnectProcessor.java \
-        arrowflight/DorisFlightSqlService.java arrow/DorisArrowTypeMapping.java; do
-    mv "${SRC}/${owned}" "${FX}/moved"
-    check "${owned} moved" 2 "not found: ${SRC}/${owned}" ""
-    mv "${FX}/moved" "${SRC}/${owned}"
+# ---- code that has moved ----
+for expected in "${SRC}/mysql/MysqlServer.java" "${SRC}/qe/MysqlConnectProcessor.java" \
+        "${FLIGHT}/DorisFlightSqlService.java"; do
+    mv "${expected}" "${FX}/moved"
+    check "${expected} moved" 2 "not found: ${expected}" ""
+    mv "${FX}/moved" "${expected}"
 done
-check "protocol code restored" 0 "" ""
+check "code restored" 0 "" ""
 
 if [[ "${FAILED}" -eq 0 ]]; then
     echo "PASS: the gate reports each new and each gone reference, and stays silent on comments, literals and the code that is not protocol code."

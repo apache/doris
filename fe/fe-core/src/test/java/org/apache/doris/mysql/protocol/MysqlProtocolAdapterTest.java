@@ -17,7 +17,6 @@
 
 package org.apache.doris.mysql.protocol;
 
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.DebugUtil;
@@ -37,6 +36,7 @@ import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
@@ -87,7 +87,9 @@ public class MysqlProtocolAdapterTest {
 
         // What only an Arrow Flight SQL session has is absent, not stubbed.
         Assertions.assertNull(ctx.getProtocolAdapter().sessionKey());
-        Assertions.assertThrows(IllegalStateException.class, () -> FlightProtocolAdapter.of(ctx));
+        // And such a session has no MySQL side.
+        ConnectContext flight = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
+        Assertions.assertThrows(IllegalStateException.class, () -> MysqlProtocolAdapter.of(flight));
     }
 
     @Test

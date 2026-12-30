@@ -18,118 +18,43 @@
 package org.apache.doris.authentication;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.auth2.FlightCredentialValidator;
-import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
-import org.apache.doris.authentication.handler.AuthenticationPluginManager;
-import org.apache.doris.authentication.spi.AuthenticationPlugin;
-import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.io.Text;
-import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.MysqlPassword;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
-import org.apache.doris.mysql.authenticate.AuthenticatorManager;
 import org.apache.doris.mysql.authenticate.integration.AuthenticationIntegrationAuthenticator;
 import org.apache.doris.mysql.authenticate.ldap.LdapAuthenticator;
 import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.mysql.authenticate.password.ClearPassword;
-import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.AuthenticationProtocol;
-import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.mysql.privilege.User;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.CreateUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowCreateUserCommand;
 import org.apache.doris.persist.AlterUserOperationLog;
-import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.PrivInfo;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SqlModeHelper;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import org.apache.arrow.flight.FlightRuntimeException;
-import org.apache.arrow.flight.FlightStatusCode;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Locale;
 
-class UserAuthenticationBindingTest {
-    private Env env;
-    private Auth auth;
-    private EditLog editLog;
-    private AuthenticationIntegrationMgr integrations;
-    private AuthenticationIntegrationRuntime runtime;
-    private ConnectContext context;
-    private MockedStatic<Env> envStatic;
-    private MockedStatic<MetricRepo> metrics;
-
-    @BeforeEach
-    void setUp() throws Exception {
-        env = Mockito.mock(Env.class);
-        envStatic = Mockito.mockStatic(Env.class);
-        envStatic.when(Env::getCurrentEnv).thenReturn(env);
-        metrics = Mockito.mockStatic(MetricRepo.class);
-        editLog = Mockito.mock(EditLog.class);
-        Mockito.when(env.getEditLog()).thenReturn(editLog);
-        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
-        Mockito.when(catalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
-        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
-        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
-        Mockito.when(env.getAccessManager()).thenReturn(access);
-        Mockito.when(access.checkGlobalPriv(Mockito.any(ConnectContext.class), Mockito.eq(PrivPredicate.GRANT)))
-                .thenReturn(true);
-        Mockito.when(access.checkGlobalPriv(Mockito.any(UserIdentity.class), Mockito.eq(PrivPredicate.GRANT)))
-                .thenReturn(true);
-        auth = new Auth();
-        Mockito.when(env.getAuth()).thenReturn(auth);
-        Mockito.when(access.getAuth()).thenReturn(auth);
-        integrations = new AuthenticationIntegrationMgr();
-        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(integrations);
-        Mockito.when(env.getRoleMappingMgr()).thenReturn(new RoleMappingMgr());
-        AuthenticationPluginManager plugins = new AuthenticationPluginManager();
-        plugins.registerFactory(new BindingFactory());
-        runtime = new AuthenticationIntegrationRuntime(plugins);
-        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(runtime);
-        integrations.createAuthenticationIntegration("bound", false,
-                Collections.singletonMap("type", "binding_test"), "", "root");
-        integrations.createAuthenticationIntegration("required", false,
-                Collections.singletonMap("type", "binding_test"), "", "root");
-        context = new ConnectContext();
-        context.setEnv(env);
-        context.setCurrentUserIdentity(UserIdentity.ROOT);
-        context.setThreadLocalInfo();
-    }
-
-    @AfterEach
-    void tearDown() {
-        ConnectContext.remove();
-        envStatic.close();
-        metrics.close();
-    }
-
+class UserAuthenticationBindingTest extends AuthenticationBindingTestBase {
     @Test
     void testSyntaxAndNonReservedNames() throws Exception {
         CreateUserCommand create = (CreateUserCommand) new NereidsParser().parseSingle(
@@ -186,45 +111,6 @@ class UserAuthenticationBindingTest {
                         AuthenticationProtocol.MYSQL));
         Assertions.assertThrows(DdlException.class,
                 () -> auth.setPassword(user("alice").getUserIdentity(), MysqlPassword.makeScrambledPassword("new")));
-        FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
-        FlightCredentialValidator flight = new FlightCredentialValidator(new AuthenticatorManager("default"), sessions);
-        FlightRuntimeException refusal = Assertions.assertThrows(FlightRuntimeException.class,
-                () -> flight.validate("alice", "external"));
-        Assertions.assertEquals(FlightStatusCode.UNAUTHENTICATED, refusal.status().code());
-        Assertions.assertTrue(refusal.status().description().contains("secure transport"));
-        Mockito.verifyNoInteractions(sessions);
-    }
-
-    @Test
-    void testFlightUsesLocalPasswordBeforeConfiguredChainAndPreservesJitIdentity() throws Exception {
-        execute("CREATE USER 'alice' IDENTIFIED BY 'local-secret'");
-        java.util.Map<String, String> properties = new java.util.HashMap<>();
-        properties.put("type", "binding_test");
-        properties.put("enable_jit_user", "true");
-        integrations.createAuthenticationIntegration("jit", false, properties, "", "root");
-        FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
-        FlightCredentialValidator flight = new FlightCredentialValidator(new AuthenticatorManager("default"), sessions);
-
-        String savedChain = Config.authentication_chain;
-        Config.authentication_chain = "jit";
-        try {
-            flight.validate("alice", "local-secret");
-            flight.validate("alice", "external");
-            flight.validate("new_user", "external");
-        } finally {
-            Config.authentication_chain = savedChain;
-        }
-
-        ArgumentCaptor<AuthenticateResponse> result = ArgumentCaptor.forClass(AuthenticateResponse.class);
-        Mockito.verify(sessions, Mockito.times(3)).openSession(result.capture(), Mockito.anyString());
-        java.util.List<AuthenticateResponse> responses = result.getAllValues();
-        Assertions.assertEquals(user("alice").getUserIdentity(), responses.get(0).getUserIdentity());
-        Assertions.assertNull(responses.get(0).getPrincipal());
-        Assertions.assertEquals(user("alice").getUserIdentity(), responses.get(1).getUserIdentity());
-        Assertions.assertEquals("external", responses.get(1).getPrincipal().getExternalPrincipal().orElseThrow());
-        Assertions.assertTrue(responses.get(2).isTemp());
-        Assertions.assertEquals("new_user", responses.get(2).getUserIdentity().getQualifiedUser());
-        Assertions.assertSame(context, ConnectContext.get());
     }
 
     @Test
@@ -622,16 +508,6 @@ class UserAuthenticationBindingTest {
         return loaded;
     }
 
-    private void execute(String sql) throws Exception {
-        context.getState().reset();
-        Command command = (Command) new NereidsParser().parseSingle(sql);
-        command.run(context, null);
-    }
-
-    private User user(String name) {
-        return auth.getUserManager().getUserByUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(name, "%"));
-    }
-
     private AuthenticateRequest request(String name, String external) {
         return new AuthenticateRequest(name, new ClearPassword(external), "10.1.2.3");
     }
@@ -645,58 +521,6 @@ class UserAuthenticationBindingTest {
             object.entrySet().forEach(entry -> removeBindingFields(entry.getValue()));
         } else if (element.isJsonArray()) {
             element.getAsJsonArray().forEach(this::removeBindingFields);
-        }
-    }
-
-    private static class BindingFactory implements AuthenticationPluginFactory {
-        @Override
-        public String name() {
-            return "binding_test";
-        }
-
-        @Override
-        public AuthenticationPlugin create() {
-            return new AuthenticationPlugin() {
-                private boolean required;
-
-                @Override
-                public String name() {
-                    return "binding_test";
-                }
-
-                @Override
-                public void initialize(AuthenticationIntegration integration) {
-                    required = "required".equals(integration.getName());
-                }
-
-                @Override
-                public boolean supports(AuthenticationRequest request) {
-                    return CredentialType.CLEAR_TEXT_PASSWORD.equals(request.getCredentialType());
-                }
-
-                @Override
-                public boolean requiresClearPassword() {
-                    return true;
-                }
-
-                @Override
-                public boolean requiresBoundIdentity() {
-                    return required;
-                }
-
-                @Override
-                public String normalizeBoundIdentity(String identity) {
-                    return identity == null ? null : identity.trim().toLowerCase(Locale.ROOT);
-                }
-
-                @Override
-                public AuthenticationResult authenticate(AuthenticationRequest request,
-                        AuthenticationIntegration integration) {
-                    return AuthenticationResult.success(BasicPrincipal.builder().name(request.getUsername())
-                            .authenticator(name()).externalPrincipal(
-                                    new String(request.getCredential(), StandardCharsets.UTF_8)).build());
-                }
-            };
         }
     }
 }

@@ -29,7 +29,9 @@
 #   3. If compilation fails   → fall back to run-fe-ut.sh --run <test_spec>
 #
 # Limitations:
-#   - EXTRA_FE_MODULES triggers automatic fallback (fast-compile-fe.sh only handles fe-core)
+#   - EXTRA_FE_MODULES triggers automatic fallback (fast-compile-fe.sh only handles fe-core),
+#     and so does a test of the modules built on fe-core (fe-client-protocol-*, fe-server).
+#     Without a test spec, the tests of those modules are not run
 #   - Compilation failure triggers automatic fallback
 #   - fast-compile-fe.sh does NOT recompile generated sources (antlr, Nereids
 #     annotation processor output like GeneratedPlanPatterns).  After changing
@@ -185,6 +187,18 @@ if [[ -n "${EXTRA_FE_MODULES}" ]]; then
     warn "EXTRA_FE_MODULES is set, fast-compile-fe.sh cannot refresh those modules"
     fallback
 fi
+
+# The same goes for the modules built on fe-core. Without the fallback surefire would find no such
+# test in fe-core and succeed.
+IFS=',' read -r -a TEST_CLASSES <<<"${TEST_SPEC}"
+for test_class in "${TEST_CLASSES[@]}"; do
+    test_class="$(trim_whitespace "${test_class%%#*}")"
+    if [[ -n "$(find "${DORIS_HOME}"/fe/fe-client-protocol-*/src/test "${DORIS_HOME}/fe/fe-server/src/test" \
+            -name "${test_class##*.}.java")" ]]; then
+        warn "${test_class} is not a test of fe-core, fast-compile-fe.sh cannot refresh its module"
+        fallback
+    fi
+done
 
 echo "**************************************"
 echo "  Fast DorisFe Unittest (incremental) "
