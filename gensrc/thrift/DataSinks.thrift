@@ -474,6 +474,10 @@ struct TIcebergCommitData {
     // In partition_values order. Distinguishes SQL NULL from the literal string "null".
     // Unset means the sender uses the legacy "null" token for SQL NULL.
     16: optional list<bool> partition_values_is_null
+    // MERGE-only rows affected by standalone DELETE actions, excluding the internal delete half
+    // of an UPDATE. Emitted once per BE sink instance so FE can add these rows without counting
+    // UPDATE's delete/insert pair twice.
+    17: optional i64 delete_only_rows
 }
 
 struct TSortField {
