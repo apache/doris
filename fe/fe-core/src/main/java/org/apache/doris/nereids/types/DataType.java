@@ -823,9 +823,6 @@ public abstract class DataType {
             return aggStateType.getSubTypes().stream().anyMatch(t -> t.anySubTypeMatch(predicate))
                     || (aggStateType.getResultType() != null
                             && aggStateType.getResultType().anySubTypeMatch(predicate));
-        } else if (this instanceof VariantType) {
-            return ((VariantType) this).getPredefinedFields().stream()
-                    .anyMatch(field -> field.getDataType().anySubTypeMatch(predicate));
         }
         return false;
     }
@@ -855,24 +852,18 @@ public abstract class DataType {
         return anySubTypeMatch(t -> t.isObjectType() || t.isAggStateType());
     }
 
-    /** Whether this type or a nested VARIANT declares a predefined field that Variant cannot store. */
-    public boolean hasUnsupportedVariantTemplate() {
-        return anySubTypeMatch(t -> t instanceof VariantType
-                && !((VariantType) t).getPredefinedFields().isEmpty()
-                && hasInvalidCatalogVariantTemplate((VariantType) t));
-    }
-
-    private static boolean hasInvalidCatalogVariantTemplate(VariantType variantType) {
-        for (VariantField field : variantType.getPredefinedFields()) {
-            DataType fieldType = field.getDataType();
-            if (fieldType.anySubTypeMatch(sub -> sub instanceof UnsupportedType
-                    || sub instanceof org.apache.doris.nereids.types.coercion.AnyDataType
-                    || sub instanceof org.apache.doris.nereids.types.coercion.FollowToAnyDataType
-                    || sub instanceof org.apache.doris.nereids.types.coercion.FollowToArgumentType)) {
-                return true;
-            }
+    /** Validate explicit VARIANT<...> predefined field templates using the standard DDL whitelist. */
+    public void validateVariantTemplates() {
+        if (this instanceof VariantType && !((VariantType) this).getPredefinedFields().isEmpty()) {
+            validateDataType();
+        } else if (this instanceof ArrayType) {
+            ((ArrayType) this).getItemType().validateVariantTemplates();
+        } else if (this instanceof MapType) {
+            ((MapType) this).getKeyType().validateVariantTemplates();
+            ((MapType) this).getValueType().validateVariantTemplates();
+        } else if (this instanceof StructType) {
+            ((StructType) this).getFields().forEach(field -> field.getDataType().validateVariantTemplates());
         }
-        return variantType.toCatalogDataType().hasUnsupportedVariantTemplate();
     }
 
     public boolean isFileType() {

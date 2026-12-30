@@ -299,11 +299,6 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowToComplexType(allowedTypes);
         allowedTypes.add(UuidType.class);
         allowedTypes.remove(JsonType.class);
-        allowedTypes.remove(TimeV2Type.class);
-        allowedTypes.remove(BitmapType.class);
-        allowedTypes.remove(HllType.class);
-        allowedTypes.remove(QuantileStateType.class);
-        allowedTypes.remove(AggStateType.class);
         strictCastWhiteList.put(VariantType.class, allowedTypes);
 
         /*------------------------------FOR UN-STRICT CAST--------------------------------------*/
@@ -384,12 +379,12 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         return cast;
     }
 
-    private static boolean isSupportedVariantCastEndpoint(DataType dataType) {
-        return !dataType.typeContainsTime()
-                && !dataType.typeContainsFile()
-                && !dataType.typeContainsSpatialType()
-                && !dataType.typeContainsVarbinary()
-                && !dataType.typeContainsObjectOrAggState();
+    private static boolean isSupportedVariantCastSource(DataType sourceType) {
+        return !sourceType.typeContainsTime()
+                && !sourceType.typeContainsFile()
+                && !sourceType.typeContainsSpatialType()
+                && !sourceType.typeContainsVarbinary()
+                && !sourceType.typeContainsObjectOrAggState();
     }
 
     public static boolean checkWithLooseAggState(DataType originalType, DataType targetType, boolean isStrictMode) {
@@ -408,14 +403,10 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (originalType.typeContainsFile() || targetType.typeContainsFile()) {
             return false;
         }
-        if (originalType.hasUnsupportedVariantTemplate() || targetType.hasUnsupportedVariantTemplate()) {
-            return false;
-        }
-        // Variant cannot carry or materialize non-persistable or aggregate-state types
-        // (TIME, FILE, GEOMETRY/GEOGRAPHY, VARBINARY, BITMAP, HLL, QUANTILE_STATE, AGG_STATE),
-        // either directly or as leaves of ARRAY/MAP/STRUCT.
-        if ((targetType.isVariantType() && !isSupportedVariantCastEndpoint(originalType))
-                || (originalType.isVariantType() && !isSupportedVariantCastEndpoint(targetType))) {
+        // Variant cannot store non-persistable or aggregate-state types (directly or as container leaves),
+        // and spatial leaves must not cast in either direction.
+        if ((targetType.isVariantType() && !isSupportedVariantCastSource(originalType))
+                || (originalType.isVariantType() && targetType.typeContainsSpatialType())) {
             return false;
         }
         if (originalType instanceof ConnectorComputeVariantType && targetType.isVariantType()) {

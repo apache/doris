@@ -932,11 +932,6 @@ public class SchemaChangeHandler extends AlterHandler {
     private boolean processModifyColumn(ModifyColumnOp modifyColumnOp, OlapTable olapTable,
                                         Map<Long, LinkedList<Column>> indexSchemaMap) throws DdlException {
         Column modColumn = modifyColumnOp.getColumn();
-        Optional<String> unsupportedModReason =
-                modColumn.getType().getUnsupportedOlapStorageReason(modColumn.getName());
-        if (unsupportedModReason.isPresent()) {
-            throw new DdlException(unsupportedModReason.get());
-        }
         boolean lightSchemaChange = false;
 
         // Defensive guard: no type conversions to VARIANT are allowed today, but legacy metadata
@@ -1402,10 +1397,8 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        Optional<String> unsupportedAddReason =
-                newColumn.getType().getUnsupportedOlapStorageReason(newColumn.getName());
-        if (unsupportedAddReason.isPresent()) {
-            throw new DdlException(unsupportedAddReason.get());
+        if (newColumn.getType().isTimeV2()) {
+            throw new DdlException("Time type is not supported for olap table");
         }
 
         // hll must be used in agg_keys

@@ -495,7 +495,7 @@ public class CreateTableInfo {
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
             // External catalogs validate VARBINARY support in their connectors.
-            if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
+            if (targetIsInternalCatalog && columnDef.getType().typeContainsVarbinary()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             columnDef.setAllowNestedVarbinary(allowNestedVarbinary);

@@ -115,7 +115,7 @@ suite("test_cast") {
     check_fold_consistency "cast(cast('11:11:11' as time) as varchar);"
     test {
         sql "select cast(cast('11:11:11' as time) as variant)"
-        exception "Conversion from TimeV2(0) to Variant V2 is not supported"
+        exception "cannot cast TIMEV2(0) to variant"
     }
 
     qt_sql8 "select cast('-01:00:00' as time);"

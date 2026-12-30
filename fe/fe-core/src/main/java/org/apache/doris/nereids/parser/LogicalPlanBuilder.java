@@ -3663,7 +3663,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public DataType visitCastDataType(CastDataTypeContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             if (ctx.dataType() != null) {
-                return ((DataType) typedVisit(ctx.dataType())).conversion();
+                DataType dataType = ((DataType) typedVisit(ctx.dataType())).conversion();
+                dataType.validateVariantTemplates();
+                return dataType;
             } else if (ctx.UNSIGNED() != null) {
                 return LargeIntType.UNSIGNED;
             } else {

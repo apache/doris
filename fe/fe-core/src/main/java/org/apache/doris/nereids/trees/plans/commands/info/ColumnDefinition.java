@@ -403,7 +403,7 @@ public class ColumnDefinition {
     }
 
     private static boolean containsSpatialType(DataType dataType) {
-        return dataType.toCatalogDataType().typeContainsSpatialType();
+        return dataType.typeContainsSpatialType();
     }
 
     /** Persist the source column's effective signature in the new table, including for a legacy source. */
@@ -476,20 +476,17 @@ public class ColumnDefinition {
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
         analyzeType();
-        if (isOlap && containsSpatialType(type)) {
-            throw new AnalysisException("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
-        }
-        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
-        if (type.typeContainsFile()) {
-            throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
-                    + "': FILE and types containing FILE cannot be used as table columns");
-        }
         if (isOlap) {
             Optional<String> unsupportedOlapReason =
                     type.toCatalogDataType().getUnsupportedOlapStorageReason(name);
             if (unsupportedOlapReason.isPresent()) {
                 throw new AnalysisException(unsupportedOlapReason.get());
             }
+        }
+        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
+        if (!isOlap && type.typeContainsFile()) {
+            throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
+                    + "': FILE and types containing FILE cannot be used as table columns");
         }
         type = updateCharacterTypeLength(type);
         if (!isSystemGeneratedTable && isOlap && keysType != KeysType.AGG_KEYS && isAggregateTableOnlyType()
@@ -690,9 +687,6 @@ public class ColumnDefinition {
             }
         }
 
-        if (type.typeContainsTime()) {
-            throw new AnalysisException("Time type is not supported for olap table");
-        }
         validateGeneratedColumnInfo();
     }
 

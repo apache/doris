@@ -66,7 +66,7 @@ import java.util.List;
 
 public class CheckCastTest {
     @Test
-    public void testVariantRejectsNonPersistableTypesAndInvalidTemplates() {
+    public void testVariantRejectsNonPersistableSources() {
         org.apache.doris.nereids.types.FileType fileType = org.apache.doris.nereids.types.FileType.INSTANCE;
         AggStateType aggStateType = new AggStateType("max",
                 Collections.singletonList(IntegerType.INSTANCE),
@@ -88,31 +88,9 @@ public class CheckCastTest {
                 for (boolean strict : List.of(false, true)) {
                     Assertions.assertFalse(CheckCast.check(candidate, VariantType.INSTANCE, strict),
                             candidate.toSql());
-                    Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, candidate, strict),
-                            candidate.toSql());
                     Assertions.assertFalse(CheckCast.check(candidate, ConnectorComputeVariantType.INSTANCE, strict),
                             candidate.toSql());
                 }
-            }
-        }
-        for (DataType badFieldType : List.of(
-                TimeV2Type.SYSTEM_DEFAULT,
-                ArrayType.of(TimeV2Type.MAX),
-                fileType,
-                ArrayType.of(fileType),
-                VarBinaryType.INSTANCE,
-                ArrayType.of(VarBinaryType.INSTANCE),
-                new GeometryType("OGC:CRS84"),
-                BitmapType.INSTANCE)) {
-            VariantType invalidTemplate = new VariantType(List.of(
-                    new org.apache.doris.nereids.types.VariantField("p", badFieldType, "")));
-            for (boolean strict : List.of(false, true)) {
-                Assertions.assertFalse(CheckCast.check(StringType.INSTANCE, invalidTemplate, strict),
-                        invalidTemplate.toSql());
-                Assertions.assertFalse(CheckCast.check(JsonType.INSTANCE, invalidTemplate, strict),
-                        invalidTemplate.toSql());
-                Assertions.assertFalse(CheckCast.check(StringType.INSTANCE, ArrayType.of(invalidTemplate), strict),
-                        invalidTemplate.toSql());
             }
         }
         Assertions.assertFalse(CheckCast.check(

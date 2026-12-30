@@ -508,8 +508,8 @@ public abstract class Type {
     }
 
     /**
-     * Whether this type or any nested type inside ARRAY, MAP, STRUCT, AGG_STATE,
-     * or VARIANT predefined fields matches {@code predicate}.
+     * Whether this type or any nested type inside ARRAY, MAP, STRUCT, or AGG_STATE
+     * matches {@code predicate}.
      */
     public boolean anySubTypeMatch(Predicate<Type> predicate) {
         if (predicate.test(this)) {
@@ -529,9 +529,6 @@ public abstract class Type {
             return aggStateType.getSubTypes().stream().anyMatch(t -> t.anySubTypeMatch(predicate))
                     || (aggStateType.getResultType() != null
                             && aggStateType.getResultType().anySubTypeMatch(predicate));
-        } else if (this instanceof VariantType) {
-            return ((VariantType) this).getPredefinedFields().stream()
-                    .anyMatch(field -> field.getType().anySubTypeMatch(predicate));
         }
         return false;
     }
@@ -557,53 +554,15 @@ public abstract class Type {
         return anySubTypeMatch(Type::isVarbinaryType);
     }
 
-    /** Whether this type or a nested complex type contains BITMAP, HLL, QUANTILE_STATE, or AGG_STATE. */
-    public boolean typeContainsObjectOrAggState() {
-        return anySubTypeMatch(t -> t.isObjectStored() || t.isAggStateType());
-    }
-
     /** Whether this type or a nested complex type contains Variant. */
     public boolean typeContainsVariant() {
         return anySubTypeMatch(Type::isVariantType);
     }
 
-    /** Whether this type or a nested VARIANT declares a predefined field that Variant cannot store. */
-    public boolean hasUnsupportedVariantTemplate() {
-        return anySubTypeMatch(t -> t instanceof VariantType
-                && ((VariantType) t).getPredefinedFields().stream()
-                        .anyMatch(field -> !isSupportedVariantTemplateField((VariantType) t, field.getType())));
-    }
-
-    private static boolean isSupportedVariantTemplateField(VariantType parent, Type fieldType) {
-        if (fieldType.isNull()) {
-            return false;
-        }
-        // Preserve legacy tables that persisted TIMESTAMPTZ predefined paths before TIMESTAMPTZ
-        // was removed from Type.variantSubTypes (see Type.variantSubTypes comment).
-        if (fieldType.getPrimitiveType() == PrimitiveType.TIMESTAMPTZ) {
-            return true;
-        }
-        if (fieldType.isArrayType()
-                && ((ArrayType) fieldType).getItemType().getPrimitiveType() == PrimitiveType.TIMESTAMPTZ) {
-            return true;
-        }
-        return parent.supportSubType(fieldType);
-    }
-
-    private static boolean isInvalidOlapStoragePrimitive(Type type) {
-        PrimitiveType primitive = type.getPrimitiveType();
-        return primitive == PrimitiveType.INVALID_TYPE
-                || primitive == PrimitiveType.UNSUPPORTED
-                || primitive == PrimitiveType.NULL_TYPE
-                || primitive == PrimitiveType.BINARY
-                || primitive == PrimitiveType.LAMBDA_FUNCTION
-                || primitive == PrimitiveType.TEMPLATE;
-    }
-
     /**
-     * Single source of truth for whether a column type (including nested containers,
-     * AGG_STATE signatures, and VARIANT predefined fields) can be persisted in a Doris
-     * internal OLAP table or materialized view.
+     * Single source of truth for whether a column type (including nested containers
+     * and AGG_STATE signatures) can be persisted in a Doris internal OLAP table or
+     * synchronous materialized view.
      */
     public Optional<String> getUnsupportedOlapStorageReason(String columnName) {
         if (typeContainsSpatialType()) {
@@ -618,12 +577,6 @@ public abstract class Type {
         }
         if (typeContainsVarbinary()) {
             return Optional.of("doris do not support varbinary create table, could use it by catalog");
-        }
-        if (!isSupported() || anySubTypeMatch(Type::isInvalidOlapStoragePrimitive)) {
-            return Optional.of("Unsupported data type: " + toSql());
-        }
-        if (hasUnsupportedVariantTemplate()) {
-            return Optional.of("Unsupported data type: " + toSql());
         }
         return Optional.empty();
     }

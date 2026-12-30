@@ -1300,6 +1300,14 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertTrue(syncMvEx.getMessage().contains("Time type is not supported for olap table"),
                 "Unexpected sync MV message: " + syncMvEx.getMessage());
 
+        Exception syncMvVariantCastEx = Assertions.assertThrows(
+                Exception.class,
+                () -> createMv("create materialized view mv_time_var as "
+                        + "select k1 as k, cast(sec_to_time(k1) as variant) as v "
+                        + "from test.tbl_time_base order by k1"));
+        Assertions.assertTrue(syncMvVariantCastEx.getMessage().contains("cannot cast"),
+                "Unexpected sync MV variant cast message: " + syncMvVariantCastEx.getMessage());
+
         Exception mtmvEx = Assertions.assertThrows(
                 Exception.class,
                 () -> createMvByNereids("create materialized view mtmv_time build deferred refresh complete on manual "
@@ -1308,14 +1316,8 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertTrue(mtmvEx.getMessage().contains("Time type is not supported for olap table"),
                 "Unexpected MTMV message: " + mtmvEx.getMessage());
 
-        // Runtime expressions using TIME inside complex types must remain valid.
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "select k1, cast(v_str as time), cast(v_str as array<time>), "
-                        + "cast(v_str as map<string, time>), cast(v_str as struct<t:time>) "
-                        + "from test.tbl_time_base").rewrite());
-
-        // VARIANT schema templates cannot declare TIME, FILE, VARBINARY, or spatial types.
-        String[] invalidVariantTemplates = new String[] {
+        // VARIANT schema templates cannot declare non-whitelisted types in DDL or explicit CAST/TRY_CAST.
+        String[] invalidVariantTemplateSqls = new String[] {
             "create table test.tbl_var_tpl_time (k1 int, v variant<'a' : time>) duplicate key(k1) "
                     + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
             "create table test.tbl_var_tpl_time_arr (k1 int, v variant<'a' : array<time>>) duplicate key(k1) "
@@ -1327,13 +1329,23 @@ public class CreateTableCommandTest extends TestWithFeService {
             "create table test.tbl_var_tpl_vb (k1 int, v variant<'a' : varbinary>) duplicate key(k1) "
                     + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
             "create table test.tbl_var_tpl_geo (k1 int, v variant<'a' : geometry>) duplicate key(k1) "
-                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')"
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "select cast('{\"a\":\"12:34:56\"}' as variant<'a' : time>)",
+            "select try_cast('{\"a\":\"12:34:56\"}' as variant<'a' : array<time>>)",
+            "select cast('{\"a\":\"x\"}' as variant<'a' : file>)"
         };
-        for (String sql : invalidVariantTemplates) {
+        for (String sql : invalidVariantTemplateSqls) {
             AnalysisException ex = Assertions.assertThrows(
-                    AnalysisException.class, () -> createTable(sql), "Expected failure for SQL: " + sql);
-            Assertions.assertTrue(ex.getMessage().contains("unsupported sub-type")
-                    || ex.getMessage().contains("not supported"),
+                    AnalysisException.class,
+                    () -> {
+                        if (sql.startsWith("create")) {
+                            createTable(sql);
+                        } else {
+                            PlanChecker.from(connectContext).analyze(sql);
+                        }
+                    },
+                    "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("VARIANT unsupported sub-type"),
                     "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
         }
 
@@ -1343,6 +1355,7 @@ public class CreateTableCommandTest extends TestWithFeService {
                     + "aggregate key(k1) distributed by hash(k1) buckets 1 "
                     + "properties('replication_num' = '1')",
             "alter table test.tbl_time_base add column c_vb varbinary",
+            "alter table test.tbl_time_base add column c_vb_arr array<varbinary>",
             "alter table test.tbl_time_base modify column v_str varbinary"
         };
         for (String sql : invalidVarbinaryOlapSqls) {
@@ -1367,20 +1380,25 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertTrue(syncMvVbEx.getMessage().contains("doris do not support varbinary"),
                 "Unexpected sync MV varbinary message: " + syncMvVbEx.getMessage());
 
-        // Runtime CAST of TIME / VARBINARY (or containers holding them) to VARIANT and writing into a VARIANT
-        // table column must be rejected during FE analysis.
+        // Runtime CAST of TIME / VARBINARY (or containers holding them) into VARIANT and writing into a VARIANT
+        // table column must be rejected during FE analysis, while non-VARIANT TIME expressions and reading
+        // VARIANT as TIME remain valid in FE analysis.
         createTable("create table test.tbl_variant_sink (k1 int, v variant) duplicate key(k1) "
                 + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')");
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "select k1, cast(v_str as time), cast(v_str as array<time>), "
+                        + "cast(v_str as map<string, time>), cast(v_str as struct<t:time>) "
+                        + "from test.tbl_time_base").rewrite());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "select cast(v as time), cast(v as array<time>) from test.tbl_variant_sink").rewrite());
+
         String[] invalidVariantCastsAndInserts = new String[] {
             "select cast(cast('12:34:56' as time) as variant)",
             "select cast(cast(v_str as array<time>) as variant) from test.tbl_time_base",
             "select cast(map('t', cast('12:34:56' as time)) as variant)",
             "select cast(named_struct('t', cast('12:34:56' as time)) as variant)",
-            "select cast('{\"a\":\"12:34:56\"}' as variant<'a' : time>)",
             "select cast(X'ABCD' as variant)",
             "select cast(array(X'ABCD') as variant)",
-            "select cast(v as time) from test.tbl_variant_sink",
-            "select cast(v as array<time>) from test.tbl_variant_sink",
             "insert into test.tbl_variant_sink select k1, cast('12:34:56' as time) from test.tbl_time_base",
             "insert into test.tbl_variant_sink select k1, cast(v_str as array<time>) from test.tbl_time_base"
         };
