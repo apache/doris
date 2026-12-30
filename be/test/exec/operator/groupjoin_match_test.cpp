@@ -165,7 +165,7 @@ TEST(GroupJoinMatchTest, ProbeContextSharesOnlyTableAndPreservesDirectBounds) {
     EXPECT_EQ(probe_method._max_key, 9);
     prepare_join_probe(probe_method, {keys.get()}, 4, nullptr);
     EXPECT_NE(probe_method.bucket_nums.data(), build_method.bucket_nums.data());
-    EXPECT_EQ(static_cast<const void*>(build_method.hash_table->get_build_keys()),
+    EXPECT_EQ(static_cast<const void*>(build_method.hash_table->build_keys),
               static_cast<const void*>(keys->get_data().data()));
 }
 
