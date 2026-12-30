@@ -61,6 +61,27 @@ public class StreamingJobUtilsTest {
     }
 
     @Test
+    public void testRejectsUnsafeUrlBeforeJdbcClientCreation() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mariadb://localhost/test?initSql=SELECT(1)");
+        try (MockedStatic<JdbcClient> factory = Mockito.mockStatic(JdbcClient.class)) {
+            IllegalArgumentException error = Assert.assertThrows(IllegalArgumentException.class,
+                    () -> StreamingJobUtils.getJdbcClient(DataSourceType.POSTGRES, properties));
+            Assert.assertTrue(error.getMessage().contains("initSql"));
+            factory.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testRejectsUnsafeUrlInCdcTvfJob() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(DataSourceConfigKeys.TYPE, "mysql");
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost/test?allowLoadLocalInfile=true");
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> StreamingJobUtils.validateTvfSource("cdc_stream", properties, "1"));
+    }
+
+    @Test
     public void testCdcDriverPrivilege() {
         Env env = Mockito.mock(Env.class);
         ConnectContext ctx = Mockito.mock(ConnectContext.class);

@@ -419,6 +419,7 @@ public class NereidsPlanner extends Planner {
                         preloadResult.getCandidateTableCount());
             }
         }
+        statementContext.preloadQueryTableFunctionsBeforeLock();
         if (statementContext.getConnectContext().getExecutor() != null) {
             // Track only the actual lock() call here so the dedicated preload stage is not double counted.
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
@@ -607,12 +608,13 @@ public class NereidsPlanner extends Planner {
         }
     }
 
-    protected void splitFragments(PhysicalPlan resultPlan) {
+    protected void splitFragments(PhysicalPlan resultPlan, ExplainLevel explainLevel) {
         if (resultPlan instanceof PhysicalSqlCache) {
             return;
         }
 
-        PlanTranslatorContext planTranslatorContext = new PlanTranslatorContext(cascadesContext);
+        PlanTranslatorContext planTranslatorContext = new PlanTranslatorContext(
+                cascadesContext, explainLevel != ExplainLevel.NONE);
         PhysicalPlanTranslator physicalPlanTranslator = new PhysicalPlanTranslator(planTranslatorContext,
                 statementContext.getConnectContext().getStatsErrorEstimator());
         SessionVariable sessionVariable = cascadesContext.getConnectContext().getSessionVariable();
@@ -716,7 +718,7 @@ public class NereidsPlanner extends Planner {
             return;
         }
 
-        splitFragments(physicalPlan);
+        splitFragments(physicalPlan, explainLevel);
         doDistribute(canUseNereidsDistributePlanner, explainLevel);
     }
 

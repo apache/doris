@@ -42,6 +42,10 @@ POD_INDEX=$(hostname | awk -F '-' '{print $NF}')
 
 # probe interval: 2 seconds
 PROBE_INTERVAL=2
+# timeout for fqdn ready check.
+DNS_READY_TIMEOUT=${DNS_READY_TIMEOUT:-120}
+# interval for fqdn ready check.
+DNS_READY_INTERVAL=${DNS_READY_INTERVAL:-2}
 ## timeout for probe master: 60 seconds
 PROBE_MASTER_POD0_TIMEOUT=30 # at most 30 attempts, no less than the times needed for an election
 # no-0 ordinal pod timeout for probe master: 90 times
@@ -53,10 +57,13 @@ DB_ADMIN_PASSWD=$PASSWD
 # myself as IP or FQDN
 MYSELF=
 
+# doris mtat storage path
+DORIS_META_DIR=
+
 #specify enable tls or not.
 ENABLE_TLS=
 
-#tls_certificate_path specify the path of public crt. 
+#tls_certificate_path specify the path of public crt.
 TLS_CERTIFICATE_PATH=
 
 #tls_private_key_path specify the public secert key.
@@ -64,6 +71,9 @@ TLS_PRIVATE_KEY_PATH=
 
 # tls_ca_certificate_path specify the root ca cert.
 TLS_CA_CERTIFICATE_PATH=
+
+# shellcheck source=fe_registration.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fe_registration.sh" || exit 1
 
 function log_stderr()
 {
@@ -74,9 +84,18 @@ function log_stderr()
 parse_confval_from_fe_conf()
 {
     # a naive script to grep given confkey from fe conf file
-    # assume conf format: ^\s*<key>\s*=\s*<value>\s*$
     local confkey=$1
-    local confvalue=`grep "\<$confkey\>" $FE_CONFFILE | grep -v '^\s*#' | sed 's|^\s*'$confkey'\s*=\s*\(.*\)\s*$|\1|g'`
+
+    esc_key=$(printf '%s\n' "$confkey" | sed 's/[[\.*^$()+?{|]/\\&/g')
+    local confvalue=$(
+        grep -v '^[[:space:]]*#' "$FE_CONFFILE" |
+        grep -E "^[[:space:]]*${esc_key}[[:space:]]*=" |
+        tail -n1 |
+        sed -E 's/^[[:space:]]*[^=]+[[:space:]]*=[[:space:]]*//' |
+        sed -E 's/[[:space:]]*#.*$//' |
+        sed -E 's/^[[:space:]]+|[[:space:]]+$//g'
+    )
+    log_stderr "[info] read 'fe.conf' config [ $confkey: $confvalue]"
     echo "$confvalue"
 }
 
@@ -112,44 +131,40 @@ collect_env_info()
     if [[ "x$query_port" != "x" ]] ; then
         QUERY_PORT=$query_port
     fi
+
+    # parse meta_dir
+    local doris_meta_path=`parse_confval_from_fe_conf "meta_dir"`
+    if [[ "x$doris_meta_path" == "x" ]] ; then
+        doris_meta_path="/opt/apache-doris/fe/doris-meta"
+    fi
+    DORIS_META_DIR=$doris_meta_path
 }
 
-show_frontends()
+wait_for_fqdn_ready()
 {
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_frontends_with_tls $1
-    else
-        show_frontends_with_no_tls $1
+    if [[ "x$START_TYPE" != "xtrue" ]] ; then
+        return 0
     fi
-}
 
-# get all registered fe in cluster.
-function show_frontends_with_no_tls()
-{
-    local addr=$1
-    # fist start use root and no password check. avoid use pre setted username and password.
-    frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result '$frontends'"
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        log_stderr "[info] use username and password that configured show frontends."
-        frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;' 2>&1`
-    fi
-   echo "$frontends"
+    local fqdn=$POD_FQDN
+    local start=`date +%s`
+    while true
+    do
+        if getent hosts "$fqdn" >/dev/null 2>&1 || nslookup "$fqdn" >/dev/null 2>&1 ; then
+            log_stderr "[info] fqdn $fqdn is ready."
+            return 0
+        fi
 
-}
+        local now=`date +%s`
+        let "expire=start+DNS_READY_TIMEOUT"
+        if [[ $expire -le $now ]] ; then
+            log_stderr "[error] timeout waiting fqdn ready: $fqdn"
+            return 1
+        fi
 
-#get all registered fe with tls in cluster.
-show_frontends_with_tls()
-{
-    local addr=$1
-    #first start use root and not password check. avoid use pre setted username and password.
-    frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result '$frontends'"
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        log_stderr "[info] use username and password that configured show frontends."
-        frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;' 2>&1`
-    fi
-   echo "$frontends"
+        log_stderr "[info] fqdn $fqdn not ready, sleep ${DNS_READY_INTERVAL}s ..."
+        sleep $DNS_READY_INTERVAL
+    done
 }
 
 add_self_follower_with_tls()
@@ -158,7 +173,7 @@ add_self_follower_with_tls()
     log_stderr "[info] use root no password to add follower result '$add_result'"
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured to add self as follower."
-        mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
+        management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -168,7 +183,7 @@ add_self_follower_with_no_tls()
     log_stderr "[info] use root no password to add follower result '$add_result'"
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured to add self as follower."
-        mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
+        management_mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -188,7 +203,7 @@ add_self_observer_with_tls()
     log_stderr "[info] use root no password to add self as observer result '$add_result'."
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configed to add self as observer."
-        mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
+        management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -198,7 +213,7 @@ add_self_observer_with_no_tls()
     log_stderr "[info] use root no password to add self as observer result '$add_result'."
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configed to add self as observer."
-        mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
+        management_mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -233,7 +248,8 @@ function start_fe_no_meta()
                 add_self_observer
             fi
                # if successfully exit circulate register logic and start fe.
-            if show_frontends $addr | grep -q -w "$MYSELF" &>/dev/null ; then
+            member_list=$(show_frontends "$FE_MASTER") || return 1
+            if grep -Fqw -- "$MYSELF" <<< "$member_list"; then
                 break;
             fi
 
@@ -271,7 +287,7 @@ probe_master_for_pod()
     local memlist=
     while true
     do
-        memlist=`show_frontends $svc`
+        memlist=$(show_frontends "$svc") || return 1
         # find master by column `IsMaster`
         local pos=`echo "$memlist" | grep '\<IsMaster\>' | awk -F '\t' '{for(i=1;i<NF;i++) {if ($i == "IsMaster") print i}}'`
         local master=`echo "$memlist" | grep '\<FOLLOWER\>' | awk -v p="$pos" -F '\t' '{if ($p=="true") print $2}'`
@@ -303,7 +319,7 @@ probe_master_for_pod()
         # no master yet, check if needs timeout and quit
         log_stderr "[info] master is not elected, has_member: $has_member, this may be first start or master changing, wait $PROBE_INTERVAL s to next probe..."
         local timeout=$PROBE_MASTER_POD0_TIMEOUT
-        if  "$has_member" -eq "true" || [ "$POD_INDEX" -ne "0" ] ; then
+        if [[ $has_member == true || $POD_INDEX -ne 0 ]]; then
             # set timeout to the same as PODX since there are other members
             timeout=$PROBE_MASTER_PODX_TIMEOUT
         fi
@@ -311,7 +327,11 @@ probe_master_for_pod()
         local now=`date +%s`
         let "expire=start+timeout"
         if [[ $expire -le $now ]] ; then
-            log_stderr "[info]  exit probe master for probing timeout, if it is the first pod will start as master. .."
+            if [[ $has_member == true ]]; then
+                log_stderr "[error] Found existing FE members but no elected master. Refusing to initialize a new cluster."
+                return 1
+            fi
+            log_stderr "[info] Timed out probing for a master on $svc."
             # empty FE_MASTER
             FE_MASTER=""
             return 0
@@ -327,6 +347,7 @@ probe_master()
     local svc=$1
     # resolve svc as array.
     local addArr=${svc//,/ }
+    local probe_failed=false
     for addr in ${addArr[@]}
     do
         # if have master break for register or check.
@@ -335,11 +356,14 @@ probe_master()
         fi
 
         # find master under current service and set to FE_MASTER
-        probe_master_for_pod $addr
+        probe_master_for_pod "$addr" || probe_failed=true
     done
 
     # if first pod assume first start should as master. others first start have not master exit.
     if [[ "x$FE_MASTER" == "x" ]]; then
+        if [[ $probe_failed == true ]]; then
+            return 1
+        fi
         if [[ "$POD_INDEX" -eq 0 ]]; then
             return 0
         else
@@ -354,6 +378,7 @@ function check_and_modify_fqdn_config()
     local enable_fqdn=`parse_confval_from_fe_conf "enable_fqdn_mode"`
     log_stderr "enable_fqdn is : $enable_fqdn"
     if [[ "x$enable_fqdn" == "xfalse" ]] ; then
+        log_stderr "[warn] fe.conf sets enable_fqdn_mode = false, so FE identifies itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
         return 0
     fi
     if [[ "x$enable_fqdn" != "xtrue" ]] ; then
@@ -364,31 +389,32 @@ function check_and_modify_fqdn_config()
 
 function add_cluster_info_to_conf()
 {
-    echo "meta_service_endpoint=$MS_ENDPOINT" >> ${DORIS_HOME}/conf/fe.conf
-    echo "cluster_id=$CLUSTER_ID" >> ${DORIS_HOME}/conf/fe.conf
-    echo "deploy_mode=cloud" >> ${DORIS_HOME}/conf/fe.conf
+    local config="${DORIS_HOME}/conf/fe.conf"
+    # Apply the cloud assignments to the effective file, including on restart.
+    sed -i -E '/^[[:space:]]*(meta_service_endpoint|cluster_id|deploy_mode)[[:space:]]*=/d; /^########## doris-operator automatically adds ##########$/d' "${config}" || return 1
+    if [[ -n "$(tail -c 1 -- "${config}")" ]]; then
+        printf '\n' >> "${config}"
+    fi
+    printf '########## doris-operator automatically adds ##########\nmeta_service_endpoint=%s\ncluster_id=%s\ndeploy_mode=cloud\n' \
+        "${MS_ENDPOINT:-}" "${CLUSTER_ID}" >> "${config}"
 }
 
 function link_config_files()
 {
-    if [[ -d $CONFIGMAP_MOUNT_PATH ]]; then
-        #backup files want to replace
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ -f $DORIS_HOME/conf/$file ]]; then
-                mv $DORIS_HOME/conf/$file $DORIS_HOME/conf/$file.bak
+    if [[ -d "${CONFIGMAP_MOUNT_PATH:-}" ]]; then
+        local source target file
+        for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+            [[ -e "${source}" ]] || continue
+            file=${source##*/}
+            target="${DORIS_HOME}/conf/${file}"
+            if [[ -e "${target}" || -L "${target}" ]]; then
+                mv -fT -- "${target}" "${target}.bak" || return 1
             fi
-        done
-
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ "$file" == "fe.conf" ]]; then
-                cp $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
-                add_cluster_info_to_conf
-                continue
+            if [[ "${file}" == fe.conf ]]; then
+                cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+            else
+                ln -sfT -- "${source}" "${target}" || return 1
             fi
-
-            ln -sfT $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
         done
     fi
 }
@@ -429,9 +455,8 @@ create_account_with_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "tls the 'root' account have set paasword! not need auto create management account."
+    if ! users=$(timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
 
@@ -456,9 +481,8 @@ create_account_with_no_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set paasword! not need auto create management account."
+    if ! users=$(timeout 15 mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
 
@@ -473,11 +497,34 @@ create_account_with_no_tls()
 
 create_account()
 {
+    [[ $DB_ADMIN_USER != root ]] || return 0
     if [[ "$ENABLE_TLS" == "true" ]]; then
         create_account_with_tls
     else
         create_account_with_no_tls
     fi
+}
+
+# fe_disaggregated_prestop.sh writes its PID to this file before it stops the FE. The container
+# ends when this script exits, and kubelet then kills a hook that is still running and reports
+# FailedPreStopHook (exit code 137), although the FE stopped gracefully. stop_fe.sh notices the
+# exit within 2 seconds, so wait for the hook, but not longer than PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "$DORIS_HOME/bin/prestop.pid" 2>/dev/null)
+    if [[ ! "$hook_pid" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "$hook_pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+            log_stderr "[warn] the preStop hook (pid $hook_pid) is still running, exit anyway."
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_stderr "[info] the preStop hook (pid $hook_pid) has finished."
 }
 
 fe_addrs=$1
@@ -486,23 +533,35 @@ if [[ "x$fe_addrs" == "x" ]]; then
     exit
 fi
 
-add_cluster_info_to_conf
-check_and_modify_fqdn_config
-link_config_files
+link_config_files || exit 1
+add_cluster_info_to_conf || exit 1
+check_and_modify_fqdn_config || exit 1
 # resolve password for root to manage nodes in doris.
 resolve_password_from_secret
 #parse tls connection config
 parse_tls_connection_variables
 
-if [[ -f "$DORIS_HOME/doris-meta/image/ROLE" ]]; then
+collect_env_info
+wait_for_fqdn_ready || exit 1
+doris_meta_dir=$(eval "echo \"$DORIS_META_DIR\"")
+if [[ -f "$doris_meta_dir/image/ROLE" ]]; then
     log_stderr "start fe with exist meta."
     ./doris-debug --component fe
     start_fe_with_meta
 else
     log_stderr "first start fe with meta not exist."
-    collect_env_info
-    probe_master $fe_addrs
-    #create account about node management
-    create_account
+    probe_master "$fe_addrs" || exit 1
+    if [[ -z $FE_MASTER ]]; then
+        if ! prepare_initial_root_password "$FE_CONFFILE"; then
+            log_stderr "[error] Cannot prepare initial root password"
+            exit 1
+        fi
+    else
+        create_account
+    fi
     start_fe_no_meta
 fi
+fe_exit_code=$?
+wait_for_prestop_hook
+log_stderr "[info] start_fe.sh exited with code $fe_exit_code."
+exit $fe_exit_code

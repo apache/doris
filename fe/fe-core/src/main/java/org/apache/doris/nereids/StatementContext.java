@@ -30,14 +30,18 @@ import org.apache.doris.catalog.View;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergWriteSchemaContext;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
+import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -49,9 +53,11 @@ import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Query;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -92,6 +98,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -100,7 +107,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.Stack;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -203,8 +209,8 @@ public class StatementContext implements Closeable {
     private final Set<SlotReference> keySlots = Sets.newHashSet();
     private BitSet disableRules;
 
-    // table locks
-    private final Stack<CloseableResource> plannerResources = new Stack<>();
+    // table locks and other planner-scoped resources
+    private final PlannerResourceGuard plannerResources = new PlannerResourceGuard();
     // Resources that must outlive planning and remain valid until the statement itself finishes.
     // Keep these separate from plannerResources: NereidsPlanner releases planner resources as soon as
     // physical planning completes, while external split planning can still use statement-scoped objects.
@@ -242,6 +248,10 @@ public class StatementContext implements Closeable {
     private final Set<MaterializedIndexMeta> candidateMVs = Sets.newHashSet();
     // insert into target tables
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
+    private final Set<Properties> queryTableFunctions = new LinkedHashSet<>();
+    // Keep the JDBC client and its connection pool out of Gson journal serialization.
+    private transient Map<JdbcExternalCatalog, Pair<JdbcClient, Map<String, List<Column>>>> querySchemas;
+    private boolean preloadingQuerySchemas;
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
     // save insert into schema to avoid schema changed between two read locks
@@ -489,6 +499,64 @@ public class StatementContext implements Closeable {
         });
     }
 
+    public void registerQueryTableFunction(Properties properties) {
+        queryTableFunctions.add(properties);
+    }
+
+    /** Resolve query() after collecting all relations, including insert targets and tables in later join inputs. */
+    public void preloadQueryTableFunctionsBeforeLock() {
+        if (queryTableFunctions.isEmpty() || !needLockTables || !hasAnyPlanReadLockTable()) {
+            return;
+        }
+        // JDBC prepares the remote SQL to discover its columns. Warm the schema through the normal
+        // privilege-checked path so a slow prepare cannot block partition writers during binding.
+        querySchemas = new IdentityHashMap<>();
+        preloadingQuerySchemas = true;
+        try {
+            for (Properties properties : queryTableFunctions) {
+                new Query(properties).getTable();
+            }
+        } finally {
+            preloadingQuerySchemas = false;
+        }
+    }
+
+    /** Share only the current plan's schema, never columns from another catalog or execution. */
+    public List<Column> getQueryTableColumns(JdbcExternalCatalog catalog, String query) {
+        if (querySchemas == null) {
+            return catalog.getColumnsFromQuery(query);
+        }
+        if (preloadingQuerySchemas) {
+            return querySchemas.computeIfAbsent(catalog, key -> {
+                key.makeSureInitialized();
+                // A reset can clear the client after initialization. Two resets must never
+                // make two missing client references look like a stable binding.
+                JdbcClient client = key.getJdbcClient();
+                if (client == null) {
+                    throw new AnalysisException("JDBC query catalog changed during planning, please retry");
+                }
+                return Pair.of(client, new HashMap<>());
+            }).second.computeIfAbsent(query, catalog::getColumnsFromQuery);
+        }
+        synchronized (catalog) {
+            validateQueryBinding(catalog, query);
+            return querySchemas.get(catalog).second.get(query);
+        }
+    }
+
+    /** Call under the catalog monitor so reset cannot retire the client during binding or scan setup. */
+    public void validateQueryBinding(JdbcExternalCatalog catalog, String query) {
+        if (querySchemas == null) {
+            return;
+        }
+        // DROP/CREATE can replace the catalog and ALTER can replace just its client. Never
+        // prepare a cache miss under the planner's table locks or reuse the old client's columns.
+        Pair<JdbcClient, Map<String, List<Column>>> cached = querySchemas.get(catalog);
+        if (cached == null || cached.first != catalog.getJdbcClient() || !cached.second.containsKey(query)) {
+            throw new AnalysisException("JDBC query catalog changed during planning, please retry");
+        }
+    }
+
     public Map<List<String>, TableIf> getInsertTargetTables() {
         return insertTargetTables;
     }
@@ -539,8 +607,59 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        return tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        return tables.computeIfAbsent(tableQualifier, k -> {
+            // Register exact metadata revision cells before resolving the table so concurrent
+            // invalidations (including cold external refreshes) hit an existing cell without
+            // needing any global counter or cross-table fence.
+            boolean watchSqlCache = tableFrom != TableFrom.INSERT_TARGET && shouldWatchSqlCacheMetadata();
+            if (watchSqlCache) {
+                watchTableNameBeforeResolve(k);
+            }
+            TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+            if (watchSqlCache) {
+                watchResolvedTable(k, table);
+            }
+            return table;
+        });
+    }
+
+    private boolean shouldWatchSqlCacheMetadata() {
+        if (sqlCacheContext == null || isInsert) {
+            return false;
+        }
+        if (connectContext != null) {
+            MysqlCommand command = connectContext.getCommand();
+            if (command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Pre-watch a resolved table or candidate MTMV before acquiring table read locks. */
+    public void watchTableMetadata(TableIf table) {
+        if (table != null && shouldWatchSqlCacheMetadata()) {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchResolvedTable(List<String> tableQualifier, TableIf table) {
+        if (table == null || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        if (tableQualifier != null && tableQualifier.size() == 3) {
+            sqlCacheContext.watchTable(table, tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
+        } else {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchTableNameBeforeResolve(List<String> tableQualifier) {
+        if (tableQualifier == null || tableQualifier.size() != 3 || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        sqlCacheContext.watchTableNameBeforeResolve(
+                tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -969,6 +1088,7 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
+        String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
         while (!tableIfs.isEmpty()) {
             TableIf tableIf = tableIfs.poll();
             if (!tableIf.needReadLockWhenPlan()) {
@@ -978,30 +1098,15 @@ public class StatementContext implements Closeable {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, tableIf::readUnlock));
+            plannerResources.add(tableIf::readUnlock, tableIf.getNameWithFullQualifiers(), queryId);
         }
     }
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
-        Throwable throwable = null;
-        while (!plannerResources.isEmpty()) {
-            try {
-                plannerResources.pop().close();
-            } catch (Throwable t) {
-                if (throwable == null) {
-                    throwable = t;
-                }
-            }
-        }
-        if (throwable != null) {
-            Throwables.throwIfInstanceOf(throwable, RuntimeException.class);
-            throw new IllegalStateException("Release resource failed", throwable);
-        }
+        queryTableFunctions.clear();
+        querySchemas = null;
+        plannerResources.releaseAll();
     }
 
     /**
@@ -1049,17 +1154,6 @@ public class StatementContext implements Closeable {
         }
     }
 
-    // CHECKSTYLE OFF
-    @Override
-    protected void finalize() throws Throwable {
-        if (!plannerResources.isEmpty() || !statementResources.isEmpty()) {
-            String msg = "Resources leak: planner=" + plannerResources + ", statement=" + statementResources;
-            LOG.error(msg);
-            throw new IllegalStateException(msg);
-        }
-    }
-    // CHECKSTYLE ON
-
     @Override
     public void close() {
         clearExternalScanTasks();
@@ -1067,6 +1161,12 @@ public class StatementContext implements Closeable {
             releaseStatementResources();
         } finally {
             releasePlannerResources();
+            // Always release temporary pre-lookup watches at statement end. Remote Arrow Flight
+            // queries (!isReturnResultFromLocal()) only defer coordinator/scan cleanup for DoGet
+            // and never publish SQL cache entries after execute() returns.
+            if (sqlCacheContext != null) {
+                sqlCacheContext.clearWatchedMetadataVersions();
+            }
         }
     }
 

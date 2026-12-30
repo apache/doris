@@ -136,6 +136,9 @@ public class DataSourceConfigValidator {
         }
 
         validateOceanBaseSource(input, dataSourceType);
+        if (input.containsKey(DataSourceConfigKeys.JDBC_URL)) {
+            StreamingJdbcUrlNormalizer.validate(input.get(DataSourceConfigKeys.JDBC_URL));
+        }
         validateSslVerifyCaPair(input);
         validateServerIdConfig(input);
     }

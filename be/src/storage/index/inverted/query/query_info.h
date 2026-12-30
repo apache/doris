@@ -49,13 +49,18 @@ public:
     // for test
     bool use_mock_iter = false;
 
+    // A term may contain digits and spaces, so its length marks where it ends.
     std::string generate_tokens_key() const {
         std::string key;
         for (const auto& token : term_infos) {
-            key += token.get_single_term() + std::to_string(token.position) + " ";
-        }
-        if (!key.empty()) {
-            key.pop_back();
+            const auto& term = token.get_single_term();
+            if (!key.empty()) {
+                key += ' ';
+            }
+            key += std::to_string(term.size());
+            key += ':';
+            key += term;
+            key += std::to_string(token.position);
         }
         return key;
     }

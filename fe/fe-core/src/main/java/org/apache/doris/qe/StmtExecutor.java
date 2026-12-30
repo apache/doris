@@ -736,7 +736,9 @@ public class StmtExecutor {
         Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
                 "Nereids only process LogicalPlanAdapter, but parsedStmt is " + parsedStmt.getClass().getName());
         context.getState().setNereids(true);
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
+        LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {
@@ -749,7 +751,8 @@ public class StmtExecutor {
             // But context.statementContext is created in LogicalPlanBuilder.
             List<Placeholder> placeholders = context == null
                     ? statementContext.getPlaceholders() : context.getStatementContext().getPlaceholders();
-            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt);
+            long sqlMode = parsedPlan.getParsingSqlMode(context.getSessionVariable().getSqlMode());
+            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt, sqlMode);
         }
         // when we in transaction mode, we only support insert into command and transaction command
         if (context.isTxnModel()) {
@@ -1498,7 +1501,8 @@ public class StmtExecutor {
             ShortCircuitQueryContext shortCircuitQueryContext =
                         statementContext.getShortCircuitQueryContext() != null
                                 ? statementContext.getShortCircuitQueryContext()
-                                : new ShortCircuitQueryContext(planner, (Queriable) parsedStmt);
+                                : new ShortCircuitQueryContext(planner, (Queriable) parsedStmt,
+                                        context.getSessionVariable().getLcTimeNames());
             coordBase = new PointQueryExecutor(shortCircuitQueryContext,
                         context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
             context.getState().setIsQuery(true);
@@ -1886,7 +1890,11 @@ public class StmtExecutor {
                     Column column = slotReference.getOriginalColumn().get();
                     DatabaseIf database = table.getDatabase();
                     String dbName = database == null ? "" : database.getFullName();
-                    serializer.writeField(dbName, table.getName(), column, false);
+                    // Read the table name once in case it is renamed after planning.
+                    String tableName = table.getName();
+                    FieldInfo fieldInfo = new FieldInfo(dbName, tableName, tableName,
+                            slot.getName(), column.getName());
+                    serializer.writeField(fieldInfo, column.getType());
                 } else {
                     serializer.writeField(slot.getName(), slot.getDataType().toCatalogDataType());
                 }

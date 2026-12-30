@@ -186,6 +186,10 @@ public class JdbcOracleClient extends JdbcClient {
             case "NUMBER":
                 int precision = fieldSchema.getColumnSize().orElse(0);
                 int scale = fieldSchema.getDecimalDigits().orElse(0);
+                // Unknown precision does not guarantee that the value fits an integer type.
+                if (precision == 0 && scale == 0) {
+                    return ScalarType.createStringType();
+                }
                 if (scale <= 0) {
                     precision -= scale;
                     if (precision < 3) {

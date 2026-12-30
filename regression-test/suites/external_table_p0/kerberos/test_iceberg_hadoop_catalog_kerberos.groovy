@@ -28,6 +28,7 @@ suite("test_iceberg_hadoop_catalog_kerberos", "p0,external,kerberos,external_doc
     sql """
             drop catalog if exists ${catalog_name}
         """
+    // Snapshot expiration also runs maintenance workers outside the write transaction adapter.
     sql """
             CREATE CATALOG IF NOT EXISTS ${catalog_name}
             PROPERTIES ( 

@@ -21,6 +21,7 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalCatalog;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalTable;
+import org.apache.doris.datasource.trinoconnector.TrinoSchemaCacheValue;
 import org.apache.doris.thrift.TFileAttributes;
 
 import io.trino.Session;
@@ -39,18 +40,18 @@ public class TrinoConnectorSource {
     private final Session trinoSession;
     private final Connector connector;
     private final ConnectorName connectorName;
-    private ConnectorTransactionHandle connectorTransactionHandle;
+    private final TrinoSchemaCacheValue schema;
     private ConnectorTableHandle trinoConnectorTableHandle;
-    private ConnectorMetadata connectorMetadata;
 
     public TrinoConnectorSource(TupleDescriptor desc) {
         this.desc = desc;
         this.trinoConnectorExtTable = (TrinoConnectorExternalTable) desc.getTable();
         this.trinoConnectorExternalCatalog = (TrinoConnectorExternalCatalog) trinoConnectorExtTable.getCatalog();
         this.catalogHandle = trinoConnectorExternalCatalog.getTrinoCatalogHandle();
-        this.trinoConnectorTableHandle = trinoConnectorExtTable.getConnectorTableHandle();
-        this.connectorMetadata = trinoConnectorExtTable.getConnectorMetadata();
-        this.connectorTransactionHandle = trinoConnectorExtTable.getConnectorTransactionHandle();
+        // A cache refresh can replace the entry between lookups. The handle, metadata and
+        // column mappings must belong to the transaction used to enumerate this scan's splits.
+        this.schema = trinoConnectorExtTable.getSchemaForScan();
+        this.trinoConnectorTableHandle = schema.getConnectorTableHandle().get();
         this.trinoSession = trinoConnectorExternalCatalog.getTrinoSession();
         this.connector = trinoConnectorExternalCatalog.getConnector();
         this.connectorName = trinoConnectorExternalCatalog.getConnectorName();
@@ -92,8 +93,12 @@ public class TrinoConnectorSource {
         return connectorName;
     }
 
+    public TrinoSchemaCacheValue getSchema() {
+        return schema;
+    }
+
     public ConnectorMetadata getConnectorMetadata() {
-        return connectorMetadata;
+        return schema.getConnectorMetadata();
     }
 
     public void setTrinoConnectorTableHandle(ConnectorTableHandle trinoConnectorExtTableHandle) {
@@ -101,6 +106,6 @@ public class TrinoConnectorSource {
     }
 
     public ConnectorTransactionHandle getConnectorTransactionHandle() {
-        return connectorTransactionHandle;
+        return schema.getConnectorTransactionHandle();
     }
 }

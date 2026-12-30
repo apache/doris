@@ -23,3 +23,6 @@ DORIS_CLOUD_ENDPOINT=cos.ap-hongkong.myqcloud.com
 DORIS_CLOUD_EXTERNAL_ENDPOINT=cos.ap-hongkong.myqcloud.com
 DORIS_CLOUD_REGION=ap-hongkong
 DORIS_CLOUD_PROVIDER=COS
+
+# Optional parent directory for the default cloud storage of each cluster.
+DORIS_CLOUD_PREFIX=

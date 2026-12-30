@@ -20,6 +20,7 @@ package org.apache.doris.datasource.jdbc.client;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.jdbc.util.JdbcFieldSchema;
 
 import org.junit.Assert;
@@ -28,7 +29,9 @@ import org.mockito.Mockito;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.Types;
 import java.util.List;
 import java.util.Optional;
@@ -90,6 +93,36 @@ public class JdbcClientTest {
             Assert.assertEquals(typeName, withZone ? ScalarType.createTimeStampTzType(6)
                     : ScalarType.createDatetimeV2Type(6), client.jdbcTypeToDoris(field));
         }
+    }
+
+    @Test
+    public void testOracleQueryNumberMapping() throws Exception {
+        JdbcOracleClient client = Mockito.mock(JdbcOracleClient.class, Mockito.CALLS_REAL_METHODS);
+        Connection connection = Mockito.mock(Connection.class);
+        PreparedStatement statement = Mockito.mock(PreparedStatement.class);
+        ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        String query = "SELECT COUNT(*) AS CNT, CAST(99 AS NUMBER(2, 0)) AS SMALL_VALUE, "
+                + "CAST(COUNT(*) AS NUMBER(38, 0)) AS WIDE_CNT FROM orders";
+        Mockito.doReturn(connection).when(client).getConnection();
+        Mockito.when(connection.prepareStatement(query)).thenReturn(statement);
+        Mockito.when(statement.getMetaData()).thenReturn(metadata);
+        Mockito.when(metadata.getColumnCount()).thenReturn(3);
+        Mockito.when(metadata.getColumnType(Mockito.anyInt())).thenReturn(Types.NUMERIC);
+        Mockito.when(metadata.getColumnTypeName(Mockito.anyInt())).thenReturn("NUMBER");
+        Mockito.when(metadata.getColumnLabel(1)).thenReturn("CNT");
+        Mockito.when(metadata.getColumnLabel(2)).thenReturn("SMALL_VALUE");
+        Mockito.when(metadata.getColumnLabel(3)).thenReturn("WIDE_CNT");
+        Mockito.when(metadata.getPrecision(1)).thenReturn(0);
+        Mockito.when(metadata.getPrecision(2)).thenReturn(2);
+        Mockito.when(metadata.getPrecision(3)).thenReturn(38);
+        Mockito.when(metadata.getScale(Mockito.anyInt())).thenReturn(0);
+
+        List<Column> columns = client.getColumnsFromQuery(query);
+
+        Assert.assertEquals(3, columns.size());
+        Assert.assertEquals(ScalarType.createStringType(), columns.get(0).getType());
+        Assert.assertEquals(Type.TINYINT, columns.get(1).getType());
+        Assert.assertEquals(Type.LARGEINT, columns.get(2).getType());
     }
 
     @Test

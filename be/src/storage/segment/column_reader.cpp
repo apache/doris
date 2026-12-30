@@ -2037,6 +2037,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
         } else {
             RETURN_IF_ERROR(_page.data_decoder->read_by_rowids(
                     &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, dst));
+            _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;
         }

@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.property.metastore;
 
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 
 import org.apache.iceberg.CatalogProperties;
@@ -25,6 +26,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -58,6 +61,20 @@ public class AbstractIcebergPropertiesTest {
         Map<String, String> getCapturedCatalogProps() {
             return capturedCatalogProps;
         }
+    }
+
+    @Test
+    void testDefaultAuthenticatorDoesNotRetainCatalogProperties() throws Exception {
+        AbstractIcebergProperties first = new IcebergRestProperties(Collections.emptyMap());
+        AbstractIcebergProperties second = new IcebergRestProperties(Collections.emptyMap());
+        ExecutionAuthenticator authenticator = first.getExecutionAuthenticator();
+        // Cached FileIO bindings must not retain a retired REST catalog through an enclosing instance.
+        Assertions.assertSame(authenticator, second.getExecutionAuthenticator());
+        for (Field field : authenticator.getClass().getDeclaredFields()) {
+            Assertions.assertTrue(Modifier.isStatic(field.getModifiers()),
+                    "Default authenticator must not retain instance state: " + field.getName());
+        }
+        Assertions.assertEquals("result", authenticator.execute(() -> "result"));
     }
 
     @Test

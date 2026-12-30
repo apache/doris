@@ -345,6 +345,12 @@ DECLARE_mInt32(download_binlog_meta_timeout_ms);
 // the interval time(seconds) for agent report index policy to FE
 DECLARE_mInt32(report_index_policy_interval_seconds);
 
+// DNS cache: seconds between two background lookups of every cached hostname. A hostname
+// whose connections start failing is also looked up again right away (at most once per
+// second), so this only bounds how long an IP that nobody has failed to reach yet can stay
+// stale. A new value takes effect after the current interval ends.
+DECLARE_mInt32(dns_cache_refresh_interval_seconds);
+
 // deprecated, use env var LOG_DIR in be.conf
 DECLARE_String(sys_log_dir);
 // for udf

@@ -36,11 +36,27 @@ TLS_CERTIFICATE_PATH=
 #tls_ca_certificate_path specify the path of root ca.
 TLS_CA_CERTIFICATE_PATH=
 
+log_stderr()
+{
+    echo "[`date`] $@" >&2
+}
+
 function parse_config_file_with_key()
 {
-    local key=$1
-    local value=`grep "^\s*$key\s*=" $CONFIG_FILE | sed "s|^\s*$key\s*=\s*\(.*\)\s*$|\1|g"`
-    echo $value
+    local confkey=$1
+
+    esc_key=$(printf '%s\n' "$confkey" | sed 's/[[\.*^$()+?{|]/\\&/g')
+    local confvalue=$(
+        grep -v '^[[:space:]]*#' "$CONFIG_FILE" |
+        grep -E "^[[:space:]]*${esc_key}[[:space:]]*=" |
+        tail -n1 |
+        sed -E 's/^[[:space:]]*[^=]+[[:space:]]*=[[:space:]]*//' |
+        sed -E 's/[[:space:]]*#.*$//' |
+        sed -E 's/^[[:space:]]+|[[:space:]]+$//g'
+    )
+    log_stderr "[info] read 'be.conf' config [ $confkey: $confvalue]"
+    echo "$confvalue"
+
 }
 
 
@@ -69,29 +85,55 @@ ready_probe_with_tls()
     local webserver_port=$(parse_config_file_with_key "webserver_port")
     webserver_port=${webserver_port:=$DEFAULT_WEBSERVER_PORT}
     local fqdn=`hostname -f`
-    local url="https://${fqdn}:${webserver_port}/api/health"
-    local res=$(curl --tlsv1.2 --cert $TLS_CERTIFICATE_PATH --cacert $TLS_CA_CERTIFICATE_PATH --key $TLS_PRIVATE_KEY_PATH -s $url)
-    local status=$(jq -r ".status" <<< $res)
-    if [[ "x$status" == "xOK" ]]; then
-        exit 0
-    else
+    if ! getent hosts "$fqdn" >/dev/null 2>&1 && ! nslookup "$fqdn" >/dev/null 2>&1; then
         exit 1
     fi
+    local url="https://${fqdn}:${webserver_port}/api/health"
+    local response=$(curl --tlsv1.2 --cert $TLS_CERTIFICATE_PATH --cacert $TLS_CA_CERTIFICATE_PATH --key $TLS_PRIVATE_KEY_PATH -s -w "\n%{http_code}" $url)
+    local http_code=$(echo "$response" | tail -n1)
+
+    if [[ "$http_code" != "200" ]]; then
+        exit 1
+    else
+        exit 0
+    fi
+#
+#    local res=$(echo "$response" | sed '$d')
+#    local status=$(jq -r ".status" <<< $res)
+#    if [[ "x$status" == "xOK" ]]; then
+#        exit 0
+#    else
+#        exit 1
+#    fi
 }
 
 ready_probe_with_no_tls()
 {
     local webserver_port=$(parse_config_file_with_key "webserver_port")
     webserver_port=${webserver_port:=$DEFAULT_WEBSERVER_PORT}
-    local ip=`hostname -i | awk '{print $1}'`
-    local url="http://${ip}:${webserver_port}/api/health"
-    local res=$(curl -s $url)
-    local status=$(jq -r ".status" <<< $res)
-    if [[ "x$status" == "xOK" ]]; then
-        exit 0
-    else
+    local host=`hostname -f`
+    if ! getent hosts "$host" >/dev/null 2>&1 && ! nslookup "$host" >/dev/null 2>&1; then
         exit 1
     fi
+    local url="http://${host}:${webserver_port}/api/health"
+
+    local response=$(curl -s -w "\n%{http_code}" $url)
+    local http_code=$(echo "$response" | tail -n1)
+
+    if [[ "$http_code" != "200" ]]; then
+        exit 1
+    else
+        exit 0
+    fi
+#    fi
+#
+#    local res=$(echo "$response" | sed '$d')
+#    local status=$(jq -r ".status" <<< $res)
+#    if [[ "x$status" == "xOK" ]]; then
+#        exit 0
+#    else
+#        exit 1
+#    fi
 }
 
 function ready_probe()

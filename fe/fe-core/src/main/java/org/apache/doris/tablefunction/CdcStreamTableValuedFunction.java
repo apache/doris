@@ -166,6 +166,7 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
                     DataSourceConfigKeys.SSL_MODE, sslMode));
         }
         try {
+            StreamingJdbcUrlNormalizer.validate(properties.get(DataSourceConfigKeys.JDBC_URL));
             DataSourceConfigValidator.validateSslVerifyCaPair(properties);
         } catch (IllegalArgumentException e) {
             throw new AnalysisException(e.getMessage());

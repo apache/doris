@@ -323,7 +323,7 @@ class StreamLoadAction implements SuiteAction {
 
             log.info("Stream load elapsed ${endTime - startTime} ms, is http stream: ${isHttpStream}, " +
                     " response: ${responseText}" + ex.toString())
-            checkResult(isHttpStream, responseText, ex, startTime, System.currentTimeMillis())
+            checkResult(isHttpStream, responseText, ex, startTime, endTime)
         } finally {
             // the multiple frontends environment may not see the newest data, so we should sync after stream load
             try {

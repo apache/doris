@@ -23,6 +23,10 @@ fi
 
 . /mnt/scripts/hive-module-lib.sh
 
+if [[ ${HIVE_PREBAKE_BUILD:-0} == 1 ]]; then
+    touch "$HIVE_STATE_DIR/source-hashes-v1"
+fi
+
 hadoop fs -mkdir -p /user/doris/
 hadoop fs -mkdir -p /user/doris/suites/
 

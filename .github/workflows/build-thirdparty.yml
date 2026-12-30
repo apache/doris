@@ -46,7 +46,7 @@ jobs:
       focused_test_changes: ${{ steps.filter.outputs.focused_test_changes }}
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           submodules: recursive
@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Test download-thirdparty.sh
         run: |
@@ -88,7 +88,8 @@ jobs:
     steps:
       - name: Checkout easimon/maximize-build-space
         run: |
-          git clone -b v7 https://github.com/easimon/maximize-build-space
+          git clone https://github.com/easimon/maximize-build-space
+          git -C maximize-build-space checkout 67afc2d7662c9d296547435e7605cc57a1df46f3 # v7
 
       #- name: Maximize build space
       #  uses: ./maximize-build-space
@@ -103,7 +104,7 @@ jobs:
       #      remove-docker-images: 'true'
 
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download
         run: |
@@ -186,7 +187,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download
         run: |
@@ -251,7 +252,7 @@ jobs:
     runs-on: macos-14
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download
         run: |

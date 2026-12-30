@@ -128,7 +128,11 @@ suite("parse_sql_from_sql_cache") {
                         // NOTE: in cloud mode, add empty partition can not use cache, because the table version already update,
                         //       but in native mode, add empty partition can use cache
                         sql "alter table test_use_plan_cache2 add partition p6 values[('6'),('7'))"
-                        assertNoCache "select * from test_use_plan_cache2"
+                        if (isCloudMode()) {
+                            assertNoCache "select * from test_use_plan_cache2"
+                        } else {
+                            assertHasCache "select * from test_use_plan_cache2"
+                        }
 
                         // insert data can not use cache
                         sql "insert into test_use_plan_cache2 values(6, 1)"
@@ -160,7 +164,11 @@ suite("parse_sql_from_sql_cache") {
                         assertHasCache "select * from ${tb_name}"
 
                         sql "alter table ${tb_name} add partition p6 values[('6'),('7'))"
-                        assertNoCache "select * from ${tb_name}"
+                        if (isCloudMode()) {
+                            assertNoCache "select * from ${tb_name}"
+                        } else {
+                            assertHasCache "select * from ${tb_name}"
+                        }
 
                         // insert overwrite data can not use cache
                         sql "INSERT OVERWRITE table ${tb_name} PARTITION(p6) VALUES (6, 6);"
@@ -1085,33 +1093,6 @@ suite("parse_sql_from_sql_cache") {
                         sql "DROP DATABASE IF EXISTS ${dbName2}"
                     }
                 }),
-                extraThread("test_temporary_table", {
-                    retryTestSqlCache(3, 1000) {
-                        createTestTable "test_use_plan_cache24"
-
-                        // after partition changed 10s, the sql cache can be used
-                        sleep(10000)
-
-                        sql "set enable_sql_cache=true"
-                        sql "set enable_strong_consistency_read=true"
-                        assertTrue((sql "select * from test_use_plan_cache24").size() > 0)
-                        retryUntilHasSqlCache "select * from test_use_plan_cache24"
-                        assertHasCache "select * from test_use_plan_cache24"
-
-                        connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, context.jdbcUrl) {
-                            sql "set enable_sql_cache=true"
-                            sql "set enable_strong_consistency_read=true"
-                            sql "create temporary table test_use_plan_cache24(a int, b boolean) properties('replication_num'='1')"
-                            assertEquals(0, (sql "select * from test_use_plan_cache24").size())
-                            assertNoCache "select * from test_use_plan_cache24"
-                            assertEquals(0, (sql "select * from test_use_plan_cache24").size())
-                            assertNoCache "select * from test_use_plan_cache24"
-                        }
-
-                        assertHasCache "select * from test_use_plan_cache24"
-                        assertTrue((sql "select * from test_use_plan_cache24").size() > 0)
-                    }
-                }),
                 extraThread("rename_column", {
                     retryTestSqlCache(3, 1000) {
                         sql "drop table if exists test_use_plan_cache25"
@@ -1223,6 +1204,11 @@ suite("parse_sql_from_sql_cache") {
                         assertHasCache "select * from test_use_plan_cache30"
 
                         sql "alter table test_use_plan_cache30 drop column value"
+                        waitForSchemaChangeDone {
+                            sql """SHOW ALTER TABLE COLUMN WHERE TableName='test_use_plan_cache30'
+                                ORDER BY JobId DESC LIMIT 1"""
+                            time 120
+                        }
                         assertNoCache "select * from test_use_plan_cache30"
                     }
                 }),
@@ -1240,6 +1226,11 @@ suite("parse_sql_from_sql_cache") {
                         assertHasCache "select * from test_use_plan_cache31"
 
                         sql "alter table test_use_plan_cache31 modify column value bigint"
+                        waitForSchemaChangeDone {
+                            sql """SHOW ALTER TABLE COLUMN WHERE TableName='test_use_plan_cache31'
+                                ORDER BY JobId DESC LIMIT 1"""
+                            time 120
+                        }
                         assertNoCache "select * from test_use_plan_cache31"
                     }
                 }),

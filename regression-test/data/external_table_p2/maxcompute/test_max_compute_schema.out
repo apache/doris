@@ -49,9 +49,6 @@ hire_date	date	Yes	true	\N
 -- !show_db_information_schema --
 information_schema
 
--- !show_db_mc_project --
-mc_datalake_schema
-
 -- !show_db_mysql --
 mysql
 

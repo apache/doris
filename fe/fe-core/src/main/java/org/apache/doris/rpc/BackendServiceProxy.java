@@ -19,6 +19,7 @@ package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.metric.MetricRepo;
@@ -48,6 +49,7 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TCompactProtocol;
 
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -111,14 +113,52 @@ public class BackendServiceProxy {
         } finally {
             lock.unlock();
         }
+        // The RPC failed, and the BE may have come back under a new IP: let the next channel dial the current one.
+        refreshAddressAsync(address.hostname);
 
         if (serviceClientExtIp != null) {
             serviceClientExtIp.client.shutdown();
         }
     }
 
+    /** Retire only channels still dialing the old IP. A query may already have installed a replacement. */
+    public static void removeChannels(String hostname, String oldIp) {
+        int removed = 0;
+        for (BackendServiceProxy proxy : Holder.proxies) {
+            removed += proxy.removeChannelsTo(hostname, oldIp);
+        }
+        if (removed > 0) {
+            LOG.info("Removed stale channels, host={}, oldIp={}, count={}", hostname, oldIp, removed);
+        }
+    }
+
+    private int removeChannelsTo(String hostname, String oldIp) {
+        List<BackendServiceClient> removed = new ArrayList<>();
+        lock.lock();
+        try {
+            serviceMap.entrySet().removeIf(entry -> {
+                if (!entry.getKey().hostname.equals(hostname) || !entry.getValue().realIp.equals(oldIp)) {
+                    return false;
+                }
+                removed.add(entry.getValue().client);
+                return true;
+            });
+        } finally {
+            lock.unlock();
+        }
+        removed.forEach(BackendServiceClient::shutdownAsync);
+        return removed.size();
+    }
+
+    private static void refreshAddressAsync(String hostname) {
+        if (Config.enable_fqdn_mode) {
+            Env.getCurrentEnv().getDnsCache().refreshAsync(hostname);
+        }
+    }
+
     private BackendServiceClient getProxy(TNetworkAddress address) throws UnknownHostException {
-        String realIp = Env.getCurrentEnv().getDnsCache().get(address.hostname);
+        DNSCache dnsCache = Env.getCurrentEnv().getDnsCache();
+        String realIp = dnsCache.get(address.hostname);
 
         // Check if DNS resolution failed (returns empty string)
         if (realIp.isEmpty() && Config.enable_fqdn_mode) {
@@ -139,6 +179,9 @@ public class BackendServiceProxy {
         BackendServiceClient removedClient = null;
         lock.lock();
         try {
+            // The IP may have changed while waiting for the shard lock. The first get populated
+            // the cache, so this read never resolves a name under the lock.
+            realIp = dnsCache.get(address.hostname);
             serviceClientExtIp = serviceMap.get(address);
             if (serviceClientExtIp != null && !serviceClientExtIp.realIp.equals(realIp)) {
                 LOG.warn("Cached ip changed, before ip: {}, curIp: {}", serviceClientExtIp.realIp, realIp);
@@ -156,6 +199,7 @@ public class BackendServiceProxy {
                 // At this point we cannot judge the progress of reconnecting the underlying channel.
                 // In the worst case, it may take two minutes. But we can't stand the connection refused
                 // for two minutes, so rebuild the channel directly.
+                refreshAddressAsync(address.hostname);
                 serviceMap.remove(address);
                 removedClient = serviceClientExtIp.client;
                 serviceClientExtIp = null;

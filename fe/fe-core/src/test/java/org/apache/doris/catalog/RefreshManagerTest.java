@@ -189,6 +189,33 @@ public class RefreshManagerTest {
     }
 
     @Test
+    void testColdLanceTableRefreshFencesRowCountBeforeRetiringAccess() throws Exception {
+        LanceExternalCatalog catalog = Mockito.mock(LanceExternalCatalog.class);
+        ExternalDatabase<?> db = Mockito.mock(ExternalDatabase.class);
+        Mockito.when(catalog.getId()).thenReturn(54L);
+        Mockito.doReturn(db).when(catalog).getDbNullable("db1");
+        Mockito.when(db.getFullName()).thenReturn("db1");
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(Optional.empty()).when(db).getTableForReplay("tbl1");
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        Mockito.doReturn(catalog).when(catalogMgr).getCatalog("lance");
+        ExternalMetaCacheMgr cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Mockito.when(env.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            new RefreshManager().handleRefreshTable("lance", "db1", "tbl1");
+        }
+
+        InOrder order = Mockito.inOrder(cacheMgr, catalog);
+        order.verify(cacheMgr).invalidateRowCountCache(54L, "db1", "tbl1");
+        order.verify(catalog).invalidateTableAccessCache();
+    }
+
+    @Test
     void testLanceTableReplayFencesRowCountBeforeRetiringAccess() {
         long catalogId = 54L;
         long dbId = 55L;

@@ -211,6 +211,34 @@ ColumnMap::MutablePtr legacy_int_map(
 
 } // namespace
 
+TEST(BlockVariantWireFormatTest, WritesVariantForLegacyExchangeReceiver) {
+    auto variant = std::make_shared<DataTypeVariant>();
+    auto v = variant->create_column();
+    v->insert_many_defaults(2);
+    auto tail = ColumnInt64::create();
+    tail->insert_value(42);
+    tail->insert_value(7);
+    Block source({{std::move(v), variant, "v"},
+                  {std::move(tail), std::make_shared<DataTypeInt64>(), "tail"}});
+
+    for (int version : {8, 9, 10}) {
+        SCOPED_TRACE(version);
+        auto wire = serialize_wire(source, segment_v2::NO_COMPRESSION, version);
+        EXPECT_EQ(wire.column_metas(0).has_variant_enable_doc_mode(), version >= 10);
+        // Old readers always stop after sparse, regardless of the metadata.
+        if (version < 10) {
+            wire.mutable_column_metas(0)->clear_variant_enable_doc_mode();
+        }
+        Block result;
+        const auto status = decode_wire(wire, result);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& decoded = result.get_by_position(1).column;
+        ASSERT_EQ(decoded->size(), 2);
+        EXPECT_EQ(decoded->get_int(0), 42);
+        EXPECT_EQ(decoded->get_int(1), 7);
+    }
+}
+
 TEST(BlockVariantWireFormatTest, ReadsPreDocValueVariantInsideStruct) {
     constexpr int version = 8;
     auto variant = std::make_shared<DataTypeVariant>();
@@ -259,6 +287,9 @@ TEST(BlockVariantWireFormatTest, ReadsPreDocValueVariantInsideStruct) {
     EXPECT_EQ(variant->to_string(decoded.get_column(0), 1), "{}");
     EXPECT_EQ(number->to_string(decoded.get_column(1), 0), "42");
     EXPECT_EQ(number->to_string(decoded.get_column(1), 1), "7");
+
+    const auto forwarded = serialize_wire(result, segment_v2::NO_COMPRESSION, version);
+    EXPECT_FALSE(forwarded.column_metas(0).children(0).has_variant_enable_doc_mode());
 }
 
 TEST(BlockVariantWireFormatTest, RoundTripsSupportedV1AndV2) {

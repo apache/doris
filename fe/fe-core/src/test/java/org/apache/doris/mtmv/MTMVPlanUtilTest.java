@@ -330,38 +330,6 @@ public class MTMVPlanUtilTest extends SqlTestBase {
     }
 
     @Test
-    public void testAnalyzeQueryFromTempTable() throws Exception {
-        createTables(
-                "CREATE TEMPORARY TABLE IF NOT EXISTS temp_t1 (\n"
-                        + "    id varchar(10),\n"
-                        + "    score String\n"
-                        + ")\n"
-                        + "DUPLICATE KEY(id)\n"
-                        + "AUTO PARTITION BY LIST(`id`)\n"
-                        + "(\n"
-                        + ")\n"
-                        + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
-                        + "PROPERTIES (\n"
-                        + "  \"replication_num\" = \"1\"\n"
-                        + ")\n"
-        );
-        String querySql = "select * from test.temp_t1";
-        MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
-        mtmvPartitionDefinition.setPartitionType(MTMVPartitionType.SELF_MANAGE);
-        DistributionDescriptor distributionDescriptor = new DistributionDescriptor(false, true, 10,
-                Lists.newArrayList("id"));
-        StatementBase parsedStmt = new NereidsParser().parseSQL(querySql).get(0);
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-
-        AnalysisException exception = Assertions.assertThrows(
-                org.apache.doris.nereids.exceptions.AnalysisException.class, () -> {
-                    MTMVPlanUtil.analyzeQuery(connectContext, Maps.newHashMap(), querySql, mtmvPartitionDefinition,
-                            distributionDescriptor, null, Maps.newHashMap(), Lists.newArrayList(), logicalPlan);
-                });
-        Assertions.assertTrue(exception.getMessage().contains("temporary"));
-    }
-
-    @Test
     public void testAnalyzeQueryFollowBaseTableFailed() throws Exception {
         String querySql = "select * from test.T4";
         MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();

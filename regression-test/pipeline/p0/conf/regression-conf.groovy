@@ -288,8 +288,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
         // Historical injected repository adapter rejected the runtime bucket; not a proven upstream framework defect.
         "test_schema_change_ck",
         // Historical injected repository adapter rejected the runtime bucket; not a proven upstream framework defect.
-        "test_temp_table",
-        // Historical injected repository adapter rejected the runtime bucket; not a proven upstream framework defect.
         "test_unique_backup_restore",
         // Historical injected TVF rewriter left repeated-TVF SQL using original public locations; original framework cause not established.
         "test_uuid_csv_schema",

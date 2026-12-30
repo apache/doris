@@ -17,15 +17,33 @@
 
 package org.apache.doris.job.extensions.insert;
 
+import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 public class InsertTaskTest {
     @Test
     public void testMakeConnection() {
         ConnectContext ctx = InsertTask.makeConnectContext(null, null);
-        Assert.assertTrue(ctx.getState().isNereids());
+        Assertions.assertTrue(ctx.getState().isNereids());
+        ConnectContext.remove();
+    }
+
+    @Test
+    public void testBeforePreservesOriginStatement() throws Exception {
+        String sql = "insert into target_table select 1";
+        InsertTask task = new InsertTask("label", "test_db", sql, UserIdentity.ROOT);
+        task.setJobId(1L);
+        try {
+            task.before();
+            StatementContext context = ConnectContext.get().getStatementContext();
+            Assertions.assertEquals(sql, context.getOriginStatement().originStmt);
+            Assertions.assertSame(context.getOriginStatement(), context.getParsedStatement().getOrigStmt());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 }

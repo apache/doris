@@ -324,12 +324,13 @@ public class ExecuteCommandTest {
         Mockito.when(scanNode.getOlapTable()).thenReturn(table);
         Mockito.when(scanNode.getConjuncts()).thenReturn(Collections.emptyList());
         Mockito.when(planner.getScanNodes()).thenReturn(Collections.singletonList(scanNode));
-        ShortCircuitQueryContext cachedPlan = new ShortCircuitQueryContext(planner, Mockito.mock(Queriable.class));
+        SessionVariable sessionVariable = new SessionVariable();
+        ShortCircuitQueryContext cachedPlan = new ShortCircuitQueryContext(planner, Mockito.mock(Queriable.class),
+                sessionVariable.getLcTimeNames());
         preparedStatement.shortCircuitQueryContext = Optional.of(cachedPlan);
 
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.enableGroupCommitFullPrepare = false;
         Mockito.when(connectContext.getSessionVariable()).thenReturn(sessionVariable);
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);

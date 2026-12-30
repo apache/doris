@@ -15,11 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <set>
 #include <shared_mutex>
 
 #include "common/config.h"
@@ -46,7 +49,9 @@ public:
 
     static void init_doris_cgroup_path();
 
-    static Status delete_unused_cgroup_path(std::set<uint64_t>& used_wg_ids);
+    // Removes the workload group directories under the query path whose id is not in
+    // cgroup_ids_in_use.
+    static Status delete_unused_cgroup_path(const std::set<uint64_t>& cgroup_ids_in_use);
 
     static std::shared_ptr<CgroupCpuCtl> create_cgroup_cpu_ctl(uint64_t wg_id);
 
