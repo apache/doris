@@ -27,6 +27,7 @@ import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.BoundStar;
@@ -65,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ExpressionAnalyzerTest {
 
@@ -217,6 +219,24 @@ public class ExpressionAnalyzerTest {
                 new SlotReference(new ExprId(2), "c2", BigIntType.INSTANCE, true, ImmutableList.of())
         );
         Assertions.assertEquals(expectedResult, result);
+    }
+
+    @Test
+    void testNestedNotBindsSlotOnce() {
+        SlotReference slot = new SlotReference("c", BigIntType.INSTANCE);
+        AtomicInteger visits = new AtomicInteger();
+        ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(slot)),
+                null, true, true) {
+            @Override
+            public Expression visitUnboundSlot(UnboundSlot unboundSlot, ExpressionRewriteContext context) {
+                visits.incrementAndGet();
+                return super.visitUnboundSlot(unboundSlot, context);
+            }
+        };
+
+        Expression result = analyzer.analyze(new Not(new Not(new Not(new UnboundSlot("c")))));
+        Assertions.assertEquals(1, visits.get());
+        Assertions.assertEquals(new Not(new Not(new Not(new Cast(slot, BooleanType.INSTANCE)))), result);
     }
 
     @Test

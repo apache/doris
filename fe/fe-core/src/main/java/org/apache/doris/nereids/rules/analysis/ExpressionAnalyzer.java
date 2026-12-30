@@ -824,12 +824,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitNot(Not not, ExpressionRewriteContext context) {
-        // maybe is `not subquery`, we should bind it first
+        // Let the subquery analyzer handle NOT EXISTS and NOT IN first.
         Expression expr = super.visitNot(not, context);
-
-        // expression is not subquery
         if (expr instanceof Not) {
-            Expression child = not.child().accept(this, context);
+            // Revisiting the original child would double the work at each nested NOT.
+            Expression child = expr.child(0);
             Expression newChild = TypeCoercionUtils.castIfNotSameType(child, BooleanType.INSTANCE);
             if (child != newChild) {
                 return expr.withChildren(newChild);
