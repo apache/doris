@@ -235,6 +235,17 @@ under the License.
                             <descriptors>
                             <descriptor>src/main/resources/package-deps.xml</descriptor>
                             </descriptors>
+                            <!-- Hudi reads Schema's package version from the BE's parent class loader. -->
+                            <archive>
+                                <manifestSections>
+                                    <manifestSection>
+                                        <name>org/apache/avro/</name>
+                                        <manifestEntries>
+                                            <Implementation-Version>${avro.version}</Implementation-Version>
+                                        </manifestEntries>
+                                    </manifestSection>
+                                </manifestSections>
+                            </archive>
                         </configuration>
                     </execution>
                 </executions>

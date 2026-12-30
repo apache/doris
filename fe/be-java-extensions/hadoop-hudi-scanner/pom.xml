@@ -173,6 +173,19 @@ under the License.
                 </exclusion>
             </exclusions>
         </dependency>
+        <!-- Build the parent assembly before the scanner IT without adding its dependencies to the scanner. -->
+        <dependency>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>preload-extensions</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
     </dependencies>
 
     <build>
@@ -221,6 +234,7 @@ under the License.
                 </executions>
                 <configuration>
                     <systemPropertyVariables>
+                        <preload.jar>${project.basedir}/../preload-extensions/target/preload-extensions-jar-with-dependencies.jar</preload.jar>
                         <scanner.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</scanner.jar>
                         <avro.version>${avro.version}</avro.version>
                     </systemPropertyVariables>
