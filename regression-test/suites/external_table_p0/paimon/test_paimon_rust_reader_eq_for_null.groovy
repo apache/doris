@@ -218,11 +218,11 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         }
         useJniReader()
         // Declared VARCHAR(3) bounds and decimal scale must both survive schema evolution.
-        assertEquals([[1, "abc", "1.23"], [2, "xyz", "2.35"]].toString(),
-                sql("select id,v,cast(amount as string) from t_narrowed order by id").toString())
         checkPaimonReaders { check ->
-            check("select id,v from t_narrowed order by id", [[1,"abc"],[2,"xyz"]], ["jni"], ["jni"])
-            check("select id from t_narrowed where v='abc'", [[1]], ["jni"], ["jni"])
+            check("select id,v,cast(amount as string) from t_narrowed order by id",
+                    [[1,"abc","1.23"],[2,"xyz","2.35"]], ["jni"], ["rust"])
+            check("select id,v from t_narrowed order by id", [[1,"abc"],[2,"xyz"]], ["jni"], ["rust"])
+            check("select id from t_narrowed where v='abc'", [[1]], ["jni"], ["rust"])
             check("select id from t_narrowed where v <=> 'xyz'", [[2]])
             check("select id from t_narrowed where v in ('abc','xyz') order by id", [[1],[2]])
             check("select id from t_narrowed where v like 'ab%' and id=1", [[1]])
@@ -426,8 +426,7 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         // Keep both partial-update files uncompacted to exercise Rust's delete handling.
         assertTrue(profileTextOf(testQueries[10]).contains("PaimonRustReader"),
                 "partial-update.remove-record-on-delete must use Rust for this bounded merge")
-        // Append-only inputs keep nested reconciliation independent of the multi-file
-        // primary-key merge fallback; this leg must still exercise the Rust reader.
+        // Append-only files isolate nested reconciliation from primary-key merging.
         def rustNestedEvoProfile = profileTextOf(testQueries[11])
         assertTrue(rustNestedEvoProfile.contains("PaimonRustReader"),
                 "nested-evolution leg must use the rust reader (profile timer missing)")
@@ -440,10 +439,6 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             assertEquals(expectedResults[i].toString(), rustResults[i].toString())
         }
 
-        // Historical narrowing rejects Rust. Check the probe by itself: the
-        // join's Rust-capable dimension would otherwise hide an incorrect probe route.
-        assertFalse(profileTextOf("select id,v,amount from t_narrowed order by id", false)
-                .contains("PaimonRustReader"))
         // Runtime filters are built from current-domain values. Historical file
         // values/statistics must not reject them before schema reconciliation.
         def lossyJoins = [

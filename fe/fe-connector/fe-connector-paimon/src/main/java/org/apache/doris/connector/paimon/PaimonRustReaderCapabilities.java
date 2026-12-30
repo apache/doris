@@ -18,6 +18,7 @@
 package org.apache.doris.connector.paimon;
 
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.io.DataFileMeta;
@@ -42,6 +43,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 
 /** Compatibility checks for the pinned paimon-rust reader, beyond storage capabilities. */
 final class PaimonRustReaderCapabilities {
@@ -50,20 +53,28 @@ final class PaimonRustReaderCapabilities {
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
             "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
             "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
-    // Sort-merge holds input batches while an output batch is incomplete. Bound the entire
-    // merge, including a repeated key spanning batches, independently of read.batch-size.
-    private static final int MAX_MERGE_FILES = 4;
-    private static final int MAX_MERGE_ROWS = 1024;
-    private static final long MAX_MERGE_BYTES = 1024 * 1024;
+    // Established merge limits also bound expansions with deletes or quadratic key comparisons.
+    static final int MAX_MERGE_FILES = 4;
+    static final int MAX_MERGE_ROWS = 1024;
+    static final long MAX_MERGE_BYTES = 1024 * 1024;
     private final boolean requiresReduction;
     private final boolean deletionVectors;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
-    private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
+    private final Supplier<PaimonRustReaderExpansion> expansion;
+    private final Map<Long, FileSchema> fileSchemas = new ConcurrentHashMap<>();
+
+    private record FileSchema(TableSchema schema, boolean compatible) {
+    }
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
+        this(table, Set.of());
+    }
+
+    PaimonRustReaderCapabilities(FileStoreTable table, Set<Integer> readFieldIds) {
         this.table = table;
+        expansion = Suppliers.memoize(() -> new PaimonRustReaderExpansion(table, readFieldIds, this::fileSchema));
         this.schema = table.schema();
         CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
         deletionVectors = table.coreOptions().deletionVectorsEnabled();
@@ -75,15 +86,33 @@ final class PaimonRustReaderCapabilities {
     }
 
     boolean canRead(DataSplit split) {
+        return canRead(split, split, false);
+    }
+
+    boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         if (!tableCompatible) {
             return false;
         }
-        boolean primaryKey = !schema.primaryKeys().isEmpty();
-        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
-        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
-        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
+        boolean merge = requiresMerge(split);
+        // Neither direct reads nor physical row counts can discard tombstones.
+        if (!schema.primaryKeys().isEmpty() && !merge && !split.isStreaming() && split.dataFiles().stream()
+                .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
+            return false;
+        }
+        // Normalization can turn a previously ineligible raw snapshot into a small merge.
+        // Only a split that already required merging may reuse the original merge limits.
+        boolean newMerge = merge && planned != split && !requiresMerge(planned);
+        return (!newMerge && withinOriginalLimits(split, merge)) || expansion.get().canRead(split, merge, audit);
+    }
+
+    private boolean requiresMerge(DataSplit split) {
+        // Mirror TableRead::read_pk. Streaming and materialized DV splits bypass sort-merge.
+        return !schema.primaryKeys().isEmpty() && !split.isStreaming() && (deletionVectors
                 ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
+    }
+
+    private boolean withinOriginalLimits(DataSplit split, boolean merge) {
         if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
         }
@@ -98,29 +127,29 @@ final class PaimonRustReaderCapabilities {
                 remainingRows -= file.rowCount();
                 remainingBytes -= file.fileSize();
             }
-            // A raw snapshot cannot discard tombstones. A streaming read must return
-            // the events themselves, and a bounded KV merge reconciles them by key.
-            if (primaryKey && !merge && !split.isStreaming() && file.deleteRowCount().orElse(-1L) != 0L) {
-                return false;
-            }
-            if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
-                    file.schemaId(), this::hasCompatibleFileSchema)) {
+            if (file.schemaId() != schema.id() && !fileSchemas.computeIfAbsent(
+                    file.schemaId(), this::loadFileSchema).compatible()) {
                 return false;
             }
         }
         return true;
     }
 
-    private boolean hasCompatibleFileSchema(long id) {
+    private TableSchema fileSchema(long id) {
+        return id == schema.id() ? schema : fileSchemas.computeIfAbsent(id, this::loadFileSchema).schema();
+    }
+
+    private FileSchema loadFileSchema(long id) {
         try {
-            TableSchema fileSchema = table.schemaManager().schema(id);
-            // Match historical types by ID: renames and added fields do not require value casts.
-            return fileSchema != null && hasCompatibleSchemaVersion(fileSchema)
-                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields());
+            TableSchema source = table.schemaManager().schema(id);
+            if (source != null && hasCompatibleSchemaVersion(source)) {
+                return new FileSchema(source, !hasIncompatibleEvolution(
+                        source.fields(), schema.fields(), false, PaimonRustReaderCapabilities::unsupportedCast));
+            }
         } catch (RuntimeException e) {
-            // Failure to establish compatibility must not opt a historical file into Rust.
-            return false;
+            // A missing historical schema cannot establish compatibility for either path.
         }
+        return new FileSchema(null, false);
     }
 
     private static boolean hasCompatibleSchemaVersion(TableSchema schema) {
@@ -132,7 +161,7 @@ final class PaimonRustReaderCapabilities {
         return fields.stream().allMatch(field -> hasRustCompatibleTimestamps(field.type()));
     }
 
-    private static boolean hasRustCompatibleTimestamps(DataType type) {
+    static boolean hasRustCompatibleTimestamps(DataType type) {
         DataTypeRoot root = type.getTypeRoot();
         if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
                 || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
@@ -157,37 +186,47 @@ final class PaimonRustReaderCapabilities {
         return true;
     }
 
-    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
+    static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type())) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), repeated, unsupported)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType,
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
-            return hasIncompatibleEvolution(((RowType) oldType).getFields(), ((RowType) newType).getFields());
+            return hasIncompatibleEvolution(((RowType) oldType).getFields(),
+                    ((RowType) newType).getFields(), repeated, unsupported);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType());
+                    ((ArrayType) newType).getElementType(), true, unsupported);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), true, unsupported)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), true, unsupported);
         }
+        // Rust pads every element before filtering or merging. File rows do not bound the
+        // number of elements inside an array or map, even through intermediate ROW fields.
+        return (repeated && newType.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.BINARY))
+                || unsupported.test(oldType, newType);
+    }
+
+    private static boolean unsupportedCast(DataType oldType, DataType newType) {
         DataTypeRoot oldRoot = oldType.getTypeRoot();
         DataTypeRoot newRoot = newType.getTypeRoot();
         int oldWidth = integerWidth(oldRoot);

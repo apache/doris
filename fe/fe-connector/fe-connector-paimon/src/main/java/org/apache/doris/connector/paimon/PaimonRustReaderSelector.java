@@ -73,6 +73,13 @@ final class PaimonRustReaderSelector {
             FileStoreTable table,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
+        this(session, backendsSupportRust, table, backendStorageProperties, usesFallbackRead,
+                incrementalRead, projectedVariant, Set.of());
+    }
+
+    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
+            FileStoreTable table, Map<String, String> backendStorageProperties, boolean usesFallbackRead,
+            boolean incrementalRead, boolean projectedVariant, Set<Integer> readFieldIds) {
         this.table = table;
         this.incrementalRead = incrementalRead;
         this.projectedVariant = projectedVariant;
@@ -112,14 +119,26 @@ final class PaimonRustReaderSelector {
                 && (!isHdfsLocationScheme(location)
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
-        capabilities = new PaimonRustReaderCapabilities(table);
+        capabilities = new PaimonRustReaderCapabilities(table, readFieldIds);
     }
 
     boolean canPlanVectorSearch() {
         return scanCompatible && !incrementalRead && !projectedVariant && !deduplicateIgnoreDelete;
     }
 
+    boolean canReadAudit(DataSplit split) {
+        return !split.isStreaming() && canRead(split, split, true);
+    }
+
     boolean canRead(DataSplit split) {
+        return canRead(split, split);
+    }
+
+    boolean canRead(DataSplit planned, DataSplit split) {
+        return canRead(planned, split, false);
+    }
+
+    private boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         // Delta and changelog scans pin streaming files. Diff scans need both snapshots.
         if (!scanCompatible || (incrementalRead && !split.isStreaming()) || !canOpenFiles(split)) {
             return false;
@@ -138,7 +157,7 @@ final class PaimonRustReaderSelector {
                 && !isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
-        return capabilities.canRead(split);
+        return capabilities.canRead(planned, split, audit);
     }
 
     static boolean isRustVerifiedLocationScheme(String location) {

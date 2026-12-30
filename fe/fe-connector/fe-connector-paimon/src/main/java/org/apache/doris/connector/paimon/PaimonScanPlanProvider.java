@@ -1116,15 +1116,27 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
         FileStoreTable source = backendsSupportRust && !requiresMetadataColumns && !hasBlobProjection
                 ? rustSource(session, table, paimonHandle) : null;
+        Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         PaimonRustReaderSelector rustReaderSelector = source != null
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
                         source, rustStorageProperties(),
-                        usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
+                        usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection,
+                        // Audit and read-optimized views preserve physical field IDs
+                        // even when synthetic columns change their positions.
+                        projected.length > 0 ? readFieldIds : Set.of())
                 : null;
 
-        if (!table.primaryKeys().isEmpty() && paimonSplits.stream().anyMatch(split -> indexedRowSplit(split)
+        // An append-only main branch can fall back to a primary-key branch. Use the
+        // branch that produced the split for both delete statistics and Row layout.
+        Table keySource = usesFallbackRead(table, paimonHandle)
+                ? withSchemaHistoryAuthentication(() -> resolveTimestampHistoryTable(table, paimonHandle)) : null;
+        java.util.function.Function<Split, Table> splitSource = split -> keySource instanceof FileStoreTable pair
+                ? legacyOrcSplitTable(pair, split) : table;
+        if (paimonSplits.stream().anyMatch(split -> indexedRowSplit(split)
+                && !splitSource.apply(split).primaryKeys().isEmpty()
                 && (audit || !(split instanceof IndexedSplit indexed) || rustReaderSelector == null
-                        || !rustReaderSelector.canRead(indexed.dataSplit())))) {
+                        || !rustReaderSelector.canRead(indexed.dataSplit(),
+                                normalizePrimaryKeySplit(indexed.dataSplit()))))) {
             // Rust can consume exact positions. Java needs a KV scan instead. Preserve the
             // statement schema even when an ALTER is newer than the pinned data snapshot.
             stashScanProfile(session, table, paimonHandle, metricRegistry);
@@ -1178,7 +1190,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         long weightDenominator = resolveSplitWeightDenominator(session);
 
         // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
-        for (Split split : nonDataSplits) {
+        for (Split planned : nonDataSplits) {
             if (ignoreJni) {
                 // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
                 continue;
@@ -1186,10 +1198,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (requiresMetadataColumns) {
                 validateMetadataColumnReader(true, false);
             }
-            if (!audit && split instanceof IndexedSplit && rustReaderSelector != null) {
+            Table sourceTable = splitSource.apply(planned);
+            Split split = !audit && !sourceTable.primaryKeys().isEmpty() ? normalizePrimaryKeySplit(planned) : planned;
+            if (!audit && planned instanceof IndexedSplit original && rustReaderSelector != null) {
                 IndexedSplit indexed = (IndexedSplit) split;
                 DataSplit data = indexed.dataSplit();
-                if (rustReaderSelector.canRead(data)) {
+                if (rustReaderSelector.canRead(original.dataSplit(), data)) {
                     // Serializing just the underlying files would discard the index's row selection.
                     ranges.add(buildRustScanRange(data, defaultFileFormat,
                             getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
@@ -1197,7 +1211,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
             }
-            ranges.add(buildJniScanRange(jniWrappedSplit(table, split), defaultFileFormat,
+            ranges.add(buildJniScanRange(jniWrappedSplit(sourceTable, split), defaultFileFormat,
                     Collections.emptyMap(), false, weightDenominator));
         }
 
@@ -1232,7 +1246,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ? null : paimonHandle;
         Map<FileStoreTable, NativeCastChecks> branchChecks = new java.util.IdentityHashMap<>();
         Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new java.util.IdentityHashMap<>();
-        Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
         boolean readsTimestamp = containsTimestampType(scanReadType);
@@ -1254,7 +1267,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
         // Process DataSplits
-        for (DataSplit dataSplit : dataSplits) {
+        for (DataSplit planned : dataSplits) {
+            // Count and dispatch use the corrected split. Keep the plan for the Rust eligibility check.
+            DataSplit dataSplit = !audit && !splitSource.apply(planned).primaryKeys().isEmpty()
+                    ? normalizePrimaryKeySplit(planned) : planned;
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
                 countSum += dataSplit.mergedRowCount().getAsLong();
                 if (countRepresentative == null) {
@@ -1302,8 +1318,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (hasBlobProjection && nativeEligible) {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
-            boolean rustEligible = rustReaderSelector != null && !(audit && dataSplit.isStreaming())
-                    && rustReaderSelector.canRead(dataSplit);
+            boolean rustEligible = rustReaderSelector != null
+                    && (audit ? rustReaderSelector.canReadAudit(dataSplit)
+                            : rustReaderSelector.canRead(planned, dataSplit));
             boolean needsSdkCast = false;
             if (nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown)
                     && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
@@ -1370,7 +1387,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:483).
                     continue;
                 }
-                DataSplit jniSplit = jniDataSplit(table, dataSplit);
+                DataSplit jniSplit = jniDataSplit(splitSource.apply(dataSplit), dataSplit);
                 if (requiresMetadataColumns && jniSplit != dataSplit && needsNanosecondReader
                         && legacyOrcSchemaTable.get() instanceof FileStoreTable sourceTable) {
                     // All-null projections of newly added fields need no physical Row offsets.
@@ -1426,7 +1443,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private void validateRowLayouts(Table table, PaimonTableHandle handle, List<? extends Split> splits) {
-        if (table.primaryKeys().isEmpty() && !handle.isSystemTable()) {
+        if (table.primaryKeys().isEmpty() && !handle.isSystemTable() && !usesFallbackRead(table, handle)) {
             return;
         }
         // A thin file omits the key prefix. Both SDKs can interpret a value as a key.
@@ -1449,11 +1466,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 continue;
             }
             for (DataFileMeta file : files) {
-                if (!"row".equalsIgnoreCase(file.fileFormat()) || !(source.get() instanceof FileStoreTable base)
-                        || base.primaryKeys().isEmpty()) {
+                if (!"row".equalsIgnoreCase(file.fileFormat()) || !(source.get() instanceof FileStoreTable base)) {
                     continue;
                 }
                 FileStoreTable branch = legacyOrcSplitTable(base, split);
+                if (branch.primaryKeys().isEmpty()) {
+                    continue;
+                }
                 withSchemaHistoryAuthentication(() -> {
                     TableSchema schema = schemas.computeIfAbsent(branch, ignored -> new HashMap<>())
                             .computeIfAbsent(file.schemaId(), id -> id == branch.schema().id()
@@ -1510,6 +1529,43 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
         // Paimon 2.1 projects Row by position. Its raw reader skips the key-value
         // schema and can return the internal sequence number as a user column.
+        return keyValueSplit(split);
+    }
+
+    static Split normalizePrimaryKeySplit(Split split) {
+        if (split instanceof IndexedSplit indexed) {
+            DataSplit data = normalizePrimaryKeySplit(indexed.dataSplit());
+            return data == indexed.dataSplit() ? indexed
+                    : new IndexedSplit(data, indexed.rowRanges(), indexed.scores());
+        }
+        // FallbackDataSplit wraps itself. Handle it before descending into other branch wrappers.
+        if (split instanceof DataSplit data) {
+            return normalizePrimaryKeySplit(data);
+        }
+        if (split instanceof QueryAuthSplit auth) {
+            Split inner = normalizePrimaryKeySplit(auth.split());
+            return inner == auth.split() ? auth : new QueryAuthSplit(inner, auth.authResult());
+        }
+        if (split instanceof FallbackReadFileStoreTable.FallbackSplit fallback) {
+            Split inner = normalizePrimaryKeySplit(fallback.wrapped());
+            return inner == fallback.wrapped() ? fallback
+                    : FallbackReadFileStoreTable.toFallbackSplit(inner, fallback.isFallback());
+        }
+        return split;
+    }
+
+    // Both SDKs trust the raw flag when delete counts are present, even if positive.
+    // Require proof of zero deletes before COUNT, native file splitting or SDK dispatch.
+    static DataSplit normalizePrimaryKeySplit(DataSplit split) {
+        if (split.isStreaming() || !split.rawConvertible()
+                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().orElse(-1L) == 0L)) {
+            return split;
+        }
+        return keyValueSplit(split);
+    }
+
+    // Row layout and delete reconciliation must preserve the same branch and DV metadata.
+    private static DataSplit keyValueSplit(DataSplit split) {
         DataSplit.Builder builder = DataSplit.builder()
                 .withSnapshot(split.snapshotId()).withPartition(split.partition())
                 .withBucket(split.bucket()).withBucketPath(split.bucketPath()).withTotalBuckets(split.totalBuckets())
