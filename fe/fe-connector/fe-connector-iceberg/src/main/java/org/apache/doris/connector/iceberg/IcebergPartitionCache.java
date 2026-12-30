@@ -26,7 +26,12 @@ import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -66,9 +71,19 @@ import java.util.function.Supplier;
  */
 final class IcebergPartitionCache {
 
-    // Expiring an origin snapshot changes PARTITIONS without changing the selected snapshot or default spec.
-    // Keep the shared scan and both derived views on the same publication as the FE conversion token.
+    // Weak identity keys share the digest across the token, derived and raw lookups without retaining history.
+    private static final Cache<List<Snapshot>, String> HISTORY_VERSIONS = Caffeine.newBuilder().weakKeys().build();
+
     static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId) {
+        return metadataVersion(table, snapshotId, schemaId, true);
+    }
+
+    static Optional<String> sqlCacheVersion(Table table, long snapshotId, long schemaId) {
+        return metadataVersion(table, snapshotId, schemaId, false);
+    }
+
+    private static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId,
+            boolean includePartitionHistory) {
         // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
         if (!(table instanceof BaseTable)) {
             return Optional.empty();
@@ -78,8 +93,22 @@ final class IcebergPartitionCache {
         if (location == null) {
             return Optional.empty();
         }
-        return Optional.of(metadata.uuid() + ":" + snapshotId + ":"
-                + schemaId + ":" + location);
+        String publication = metadata.uuid() + ":" + snapshotId + ":" + schemaId + ":" + location;
+        if (!includePartitionHistory || metadata.spec().isUnpartitioned()) {
+            return Optional.of(publication);
+        }
+        // REST REFS may resolve the same publication's history before or after an origin expires.
+        // Resolve it on the statement's metadata before any cache lookup. No partitions are enumerated.
+        List<Snapshot> history = metadata.snapshots();
+        return Optional.of(publication + ":" + HISTORY_VERSIONS.get(history, IcebergPartitionCache::historyVersion));
+    }
+
+    private static String historyVersion(List<Snapshot> history) {
+        Hasher hasher = Hashing.sha256().newHasher();
+        for (Snapshot snapshot : history) {
+            hasher.putLong(snapshot.snapshotId()).putLong(snapshot.timestampMillis());
+        }
+        return hasher.hash().toString();
     }
 
     /** Immutable composite key for a partition projection at one metadata publication. */

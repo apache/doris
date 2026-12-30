@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
@@ -280,6 +282,66 @@ public class IcebergPartitionUtilsTest {
         return DataFiles.builder(spec).withPath("s3://b/null-" + spec.specId() + ".parquet")
                 .withFileSizeInBytes(100).withRecordCount(3).withPartition(new PartitionData(spec.partitionType()))
                 .withFormat(FileFormat.PARQUET).build();
+    }
+
+    @Test
+    public void expiredNullFromDroppedSourceKeepsReportedProjection() {
+        assertDroppedSourceProjection(true);
+    }
+
+    @Test
+    public void expiredNonNullFromDroppedSourceDoesNotShadowCurrentNull() {
+        assertDroppedSourceProjection(false);
+    }
+
+    private static void assertDroppedSourceProjection(boolean oldNull) {
+        Schema schema = new Schema(Types.NestedField.optional(1, "cur_dt", Types.DateType.get()),
+                Types.NestedField.optional(2, "old_dt", Types.DateType.get()));
+        Table table = tableWith(schema, PartitionSpec.builderFor(schema).year("cur_dt").build());
+        table.updateSpec().removeField("cur_dt_year").addField(Expressions.day("old_dt")).commit();
+        table.newFastAppend().appendFile(oldNull ? nullTimeFile(table.spec())
+                : rangeFile(table.spec(), "old_dt_day=2024-01-02", 10)).commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("old_dt_day").addField(Expressions.day("cur_dt")).commit();
+        table.newFastAppend().appendFile(oldNull ? rangeFile(table.spec(), "cur_dt_day=2024-01-02", 7)
+                : nullTimeFile(table.spec())).commit();
+        table.updateSchema().deleteColumn("old_dt").commit();
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredMetadata(false).cleanExpiredFiles(false).commit();
+
+        // The expired partition projects no field. Keep the SDK display instead of guessing a NULL.
+        List<String> names = List.of(oldNull ? "cur_dt_day=19724" : "cur_dt_day=null", "cur_dt_year=null");
+        Assertions.assertEquals(names, IcebergPartitionUtils.listPartitionNames(table).stream().sorted().toList());
+        Assertions.assertEquals(names, IcebergPartitionUtils.listPartitions(table).stream()
+                .map(ConnectorPartitionInfo::getPartitionName).sorted().toList());
+    }
+
+    @Test
+    public void rawCacheCountsRecoveredNameOutsideTheReflectiveSample() {
+        Table table = tableWith(RELATED_SCHEMA, PartitionSpec.builderFor(RELATED_SCHEMA).year("ts").build());
+        String longName = "d".repeat(16384);
+        table.updateSpec().removeField("ts_year").addField(longName, Expressions.day("ts")).commit();
+        PartitionData day = new PartitionData(table.spec().partitionType());
+        day.set(0, 19728);
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/short.parquet")
+                .withFileSizeInBytes(100).withRecordCount(1).withFormat(FileFormat.PARQUET).withPartition(day).build())
+                .commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField(longName).addField(Expressions.year("ts")).commit();
+        // With six rows the reflective estimator skips index 4, the recovered day in this fixture.
+        table.newFastAppend().appendFile(rangeFile(table.spec(), "ts_year=3", 1))
+                .appendFile(rangeFile(table.spec(), "ts_year=12", 1))
+                .appendFile(rangeFile(table.spec(), "ts_year=1", 1))
+                .appendFile(rangeFile(table.spec(), "ts_year=10", 1))
+                .appendFile(rangeFile(table.spec(), "ts_year=5", 1)).commit();
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            CacheSpec budget = CacheSpec.ofWeight(true, 100L, 1000L, 8192L);
+            IcebergPartitionCache cache = new IcebergPartitionCache(owner, budget);
+            List<String> names = IcebergPartitionUtils.listPartitionNames(table, TableIdentifier.of("db1", "t"), cache);
+            Assertions.assertEquals(6, names.size());
+            Assertions.assertTrue(names.contains("ts_year=null"));
+            Assertions.assertEquals(0, cache.size(), "the recovered range name alone exceeds the cache budget");
+        }
     }
 
     @Test

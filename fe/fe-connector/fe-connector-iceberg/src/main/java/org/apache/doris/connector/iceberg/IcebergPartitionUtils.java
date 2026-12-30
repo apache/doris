@@ -1030,7 +1030,7 @@ final class IcebergPartitionUtils {
             Map<Integer, PartitionSpec> specs = table.specs();
             ActiveTimeSpecs timeSpecs = scanSnapshot.manifestListLocation() == null
                     ? ActiveTimeSpecs.NONE
-                    : activeTimeSpecs(specs, scanSnapshot.allManifests(partitionsTable.io()));
+                    : activeTimeSpecs(specs, scanSnapshot.allManifests(partitionsTable.io()), partitionFieldOrdinals);
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {
@@ -1092,9 +1092,11 @@ final class IcebergPartitionUtils {
         }
     }
 
-    private static ActiveTimeSpecs activeTimeSpecs(Map<Integer, PartitionSpec> specs, List<ManifestFile> manifests) {
+    private static ActiveTimeSpecs activeTimeSpecs(Map<Integer, PartitionSpec> specs, List<ManifestFile> manifests,
+            Map<Integer, Integer> ordinals) {
         Map<Integer, PartitionSpec> byField = new LinkedHashMap<>();
         Set<Integer> nullCandidates = new HashSet<>();
+        boolean completeProjection = true;
         Set<String> names = new HashSet<>();
         for (ManifestFile manifest : manifests) {
             // A v1 manifest carried into v2 can have a synthetic spec ID.
@@ -1117,13 +1119,19 @@ final class IcebergPartitionUtils {
             }
             // Check every data and delete manifest, even when we have already seen this spec. Summaries
             // include deleted entries, so only a negative summary can rule out a candidate.
-            List<ManifestFile.PartitionFieldSummary> summaries = manifest.partitions();
-            if ((manifest.hasAddedFiles() || manifest.hasExistingFiles())
-                    && (summaries == null || summaries.isEmpty() || summaries.get(0).containsNull())) {
-                nullCandidates.add(field.fieldId());
+            if (manifest.hasAddedFiles() || manifest.hasExistingFiles()) {
+                // Dropping a source column projects even its non-null values to an all-null row.
+                // Such a row cannot be distinguished from a true NULL in another spec.
+                if (!ordinals.containsKey(field.fieldId())) {
+                    completeProjection = false;
+                }
+                List<ManifestFile.PartitionFieldSummary> summaries = manifest.partitions();
+                if (summaries == null || summaries.isEmpty() || summaries.get(0).containsNull()) {
+                    nullCandidates.add(field.fieldId());
+                }
             }
         }
-        return new ActiveTimeSpecs(byField, nullCandidates);
+        return new ActiveTimeSpecs(byField, completeProjection ? nullCandidates : Collections.emptySet());
     }
 
     private static PartitionSpec partitionSpecForRow(PartitionSpec reported, StructLike row,
@@ -1404,10 +1412,10 @@ final class IcebergPartitionUtils {
     }
 
     /** Only allocated for a non-null time field recovered after its origin snapshot expired. */
-    private static final class RecoveredRange {
-        private final String name;
-        private final String value;
-        private final String transform;
+    static final class RecoveredRange {
+        final String name;
+        final String value;
+        final String transform;
 
         private RecoveredRange(PartitionField field, int ordinal) {
             value = Integer.toString(ordinal);
@@ -1454,6 +1462,10 @@ final class IcebergPartitionUtils {
             this.lastUpdateTime = lastUpdateTime;
             this.lastSnapshotId = lastSnapshotId;
             this.rowCount = rowCount;
+        }
+
+        RecoveredRange recoveredRangeForWeight() {
+            return recoveredRange;
         }
 
         String nameForWeight() {

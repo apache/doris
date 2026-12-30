@@ -25,6 +25,7 @@ import org.apache.doris.connector.iceberg.IcebergLatestSnapshotCache.CachedSnaps
 import org.apache.doris.connector.iceberg.IcebergPartitionCache.CachedPartitions;
 import org.apache.doris.connector.iceberg.IcebergPartitionCache.Key;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
+import org.apache.doris.connector.iceberg.IcebergPartitionUtils.RecoveredRange;
 import org.apache.doris.connector.iceberg.IcebergTableCache.TableOwner;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
@@ -81,6 +82,7 @@ final class IcebergCacheSizeEstimator {
     private static final long PARTITION_KEY_SHALLOW_BYTES = JvmSizeUtils.instanceSize(Key.class);
     private static final long CACHED_PARTITIONS_SHALLOW_BYTES = JvmSizeUtils.instanceSize(CachedPartitions.class);
     private static final long RAW_PARTITION_SHALLOW_BYTES = JvmSizeUtils.instanceSize(IcebergRawPartition.class);
+    private static final long RECOVERED_RANGE_SHALLOW_BYTES = JvmSizeUtils.instanceSize(RecoveredRange.class);
     private static final long CONNECTOR_TABLE_KEY_SHALLOW_BYTES = JvmSizeUtils.instanceSize(ConnectorTableKey.class);
     private static final long CONNECTOR_PARTITION_SHALLOW_BYTES =
             JvmSizeUtils.instanceSize(ConnectorPartitionInfo.class);
@@ -170,6 +172,13 @@ final class IcebergCacheSizeEstimator {
             bytes = add(bytes, estimateStringList(partition.columnNamesForWeight()));
             bytes = add(bytes, estimateStringList(partition.valuesForWeight()));
             bytes = add(bytes, estimateStringList(partition.transformsForWeight()));
+            RecoveredRange range = partition.recoveredRangeForWeight();
+            if (range != null) {
+                bytes = add(bytes, RECOVERED_RANGE_SHALLOW_BYTES);
+                bytes = add(bytes, JvmSizeUtils.stringSize(range.name));
+                bytes = add(bytes, JvmSizeUtils.stringSize(range.value));
+                bytes = add(bytes, JvmSizeUtils.stringSize(range.transform));
+            }
         }
         return Math.max(bytes, ReflectiveObjectSizeEstimator.estimate(partitions));
     }

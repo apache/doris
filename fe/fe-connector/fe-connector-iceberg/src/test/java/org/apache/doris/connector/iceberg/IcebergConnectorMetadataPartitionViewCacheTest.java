@@ -417,8 +417,8 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         IcebergTableHandle pin = handle().withSnapshot(f.s2, null, f.schemaId);
         IcebergStatementScopeTest.ScopeSession session = new IcebergStatementScopeTest.ScopeSession(
                 1L, "refs", new TestStatementScope());
-        String version = md.getPartitionViewVersion(session, pin).orElseThrow();
-        Assertions.assertEquals(0, historyLoads.get(), "version lookup must work with history still deferred");
+        md.getSqlCacheVersion(session, pin).orElseThrow();
+        Assertions.assertEquals(0, historyLoads.get(), "SQL result cache tokens do not need partition history");
         Assertions.assertEquals(0, opens.get());
 
         ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, f.s2);
@@ -427,11 +427,13 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(1, opens.get(), "use the list already read by PARTITIONS");
         Assertions.assertEquals(List.of(1L, 1L), rowCounts(view));
 
+        String version = md.getPartitionViewVersion(session, pin).orElseThrow();
         ConnectorMvccPartitionView cached = md.getMvccPartitionView(session, pin).orElseThrow();
         int opensAfterLoad = opens.get();
         Assertions.assertEquals(rowCounts(view), rowCounts(cached));
         TableMetadata freshRefs = refsOnlyMetadata(published, () -> {
-            throw new AssertionError("a cache hit must not load the deferred history");
+            historyLoads.incrementAndGet();
+            return allSnapshots;
         });
         ops.table = new BaseTable(new StaticTableOperations(freshRefs, io), f.table.name());
         IcebergStatementScopeTest.ScopeSession next = new IcebergStatementScopeTest.ScopeSession(
@@ -440,6 +442,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertSame(cached, md.getMvccPartitionView(next, pin).orElseThrow());
         derived.invalidateTable("db1", "t1");
         Assertions.assertEquals(rowCounts(cached), rowCounts(md.getMvccPartitionView(next, pin).orElseThrow()));
+        Assertions.assertEquals(2, historyLoads.get(), "one history request per REFS response");
         Assertions.assertEquals(opensAfterLoad, opens.get(), "both cache hits must reuse the loaded partitions");
         Assertions.assertEquals(1, raw.loadCountForTest());
     }
@@ -465,23 +468,72 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 }));
     }
 
-    @Test
-    public void mixedSpecsKeepMergedEstimatesAcrossCacheEviction() {
-        InMemoryCatalog catalog = new InMemoryCatalog();
+    private static Table mixedSpecTable(InMemoryCatalog catalog, TableIdentifier id) {
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
-        TableIdentifier id = TableIdentifier.of("db1", "t1");
         PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
         Table table = catalog.createTable(id, PARTITIONED_SCHEMA, day);
         table.newFastAppend().appendFile(DataFiles.builder(day).withPath("s3://b/day.parquet")
                 .withFileSizeInBytes(100).withRecordCount(100).withPartitionPath("ts_day=2024-01-02")
                 .withFormat(FileFormat.PARQUET).build()).commit();
-        long origin = table.currentSnapshot().snapshotId();
         table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
         table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/month.parquet")
                 .withFileSizeInBytes(100).withRecordCount(10).withPartitionPath("ts_month=648")
                 .withFormat(FileFormat.PARQUET).build()).commit();
         table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/february.parquet", "ts_month=649")).commit();
+        return table;
+    }
+
+    @Test
+    public void refsHistoryExpirySeparatesPartitionVersionsWithinOnePublication() {
+        Table table = mixedSpecTable(new InMemoryCatalog(), TableIdentifier.of("db1", "t1"));
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        String json = TableMetadataParser.toJson(published);
+        List<Snapshot> full = TableMetadataParser.fromJson(json).snapshots();
+        List<Snapshot> expired = TableMetadataParser.fromJson(json).snapshots().subList(1, full.size());
+        long pin = published.currentSnapshot().snapshotId();
+        AtomicInteger opens = new AtomicInteger();
+        FileIO io = withInputStreamHook(table.io(), published.currentSnapshot().manifestListLocation(), stream -> {
+            opens.incrementAndGet();
+            return stream;
+        });
+        IcebergTableHandle pinned = handle().withSnapshot(pin, null, table.schema().schemaId());
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), null, raw, null, mvccCache(), null);
+
+        // Both statements received the same REFS publication. Only the second ALL request misses S1.
+        TableMetadata early = refsOnlyMetadata(published, () -> full);
+        TableMetadata late = refsOnlyMetadata(published, () -> expired);
+        ops.table = new BaseTable(new StaticTableOperations(early, io), table.name());
+        IcebergStatementScopeTest.ScopeSession first = new IcebergStatementScopeTest.ScopeSession(
+                1L, "early-history", new TestStatementScope());
+        String version = md.getPartitionViewVersion(first, pinned).orElseThrow();
+        Assertions.assertEquals(0, opens.get(), "resolving history must not enumerate partitions");
+        ConnectorMvccPartitionView before = md.getMvccPartitionView(first, pinned).orElseThrow();
+        Assertions.assertEquals(full.get(1).snapshotId(), before.getPartitions().get(0).getFreshnessValue());
+
+        ops.table = new BaseTable(new StaticTableOperations(late, io), table.name());
+        IcebergStatementScopeTest.ScopeSession second = new IcebergStatementScopeTest.ScopeSession(
+                1L, "late-history", new TestStatementScope());
+        Assertions.assertNotEquals(version, md.getPartitionViewVersion(second, pinned).orElseThrow());
+        Assertions.assertEquals(1, opens.get());
+        ConnectorMvccPartitionView after = md.getMvccPartitionView(second, pinned).orElseThrow();
+        Assertions.assertEquals(pin, after.getPartitions().get(0).getFreshnessValue());
+        Assertions.assertEquals(List.of(110L, 1L), rowCounts(after));
+        Assertions.assertEquals(2, raw.loadCountForTest());
+        Assertions.assertSame(before, md.getMvccPartitionView(first, pinned).orElseThrow());
+        Assertions.assertEquals(2, opens.get(), "one manifest list per distinct history");
+    }
+
+    @Test
+    public void mixedSpecsKeepMergedEstimatesAcrossCacheEviction() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = mixedSpecTable(catalog, id);
+        long origin = table.history().get(0).snapshotId();
 
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = catalog.loadTable(id);

@@ -2853,8 +2853,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (IcebergEncryptionRead.isEncrypted(table)) {
                     throw new UnsupportedOperationException("Iceberg encryption [SQL_CACHE_UNAVAILABLE]");
                 }
-                String version = metadataVersion(table, iceHandle).orElseThrow(
-                        () -> new UnsupportedOperationException("Iceberg SQL cache requires published table metadata"));
+                String version = IcebergPartitionCache.sqlCacheVersion(table, iceHandle.getSnapshotId(),
+                        iceHandle.getSchemaId()).orElseThrow(() -> new UnsupportedOperationException(
+                                "Iceberg SQL cache requires published table metadata"));
                 long updateMillis = iceHandle.getSnapshotId() < 0 ? 0
                         : table.snapshot(iceHandle.getSnapshotId()).timestampMillis();
                 return Optional.of(new ConnectorSqlCacheVersion(version, updateMillis));
