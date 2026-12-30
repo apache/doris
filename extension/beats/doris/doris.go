@@ -20,6 +20,11 @@
 package doris
 
 import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/elastic/beats/v7/libbeat/beat"
 	"github.com/elastic/beats/v7/libbeat/common"
 	"github.com/elastic/beats/v7/libbeat/logp"
@@ -50,117 +55,85 @@ func makeDoris(
 		return outputs.Fail(err)
 	}
 
-	codecConfig := loadCodecConfig(config)
-	codec, err := codec.CreateEncoder(beat, codecConfig)
-	if err != nil {
-		return outputs.Fail(err)
+	codecConfig := config.Codec
+	if config.CodecFormatString != "" {
+		codecConfig = codec.Config{}
+		format := common.MustNewConfigFrom(map[string]interface{}{"format.string": config.CodecFormatString})
+		if err := format.Unpack(&codecConfig); err != nil {
+			return outputs.Fail(err)
+		}
 	}
-
-	reporter := NewProgressReporter(config.LogProgressInterval, logger)
-
-	// duplicate entries config.Worker times
-	hosts := make([]string, 0, len(config.Hosts)*config.Worker)
-	for _, entry := range config.Hosts {
+	headers, delimiter := config.createHeaders()
+	clients := make([]outputs.NetworkClient, 0, len(config.Hosts)*config.Worker)
+	for _, host := range config.Hosts {
+		u, err := parseURL(host)
+		if err != nil {
+			return outputs.Fail(err)
+		}
+		prefix, err := common.MakeURL(u.Scheme, "/api", host, 8030)
+		if err != nil {
+			return outputs.Fail(err)
+		}
 		for i := 0; i < config.Worker; i++ {
-			hosts = append(hosts, entry)
+			// Encoders reuse scratch buffers. Each output worker owns one.
+			var encoder codec.Codec = config.JSONFields
+			if len(config.JSONFields) == 0 {
+				encoder, err = codec.CreateEncoder(beat, codecConfig)
+				if err != nil {
+					return outputs.Fail(err)
+				}
+			}
+			selector, err := buildTableSelector(cfg)
+			if err != nil {
+				return outputs.Fail(err)
+			}
+			c := &client{
+				urlPrefix:      prefix,
+				database:       config.Database,
+				httpClient:     &http.Client{Timeout: config.Timeout},
+				headers:        headers,
+				delimiter:      delimiter,
+				limitedRetries: config.MaxRetries > 0,
+				selector:       selector,
+				defaultTable:   config.DefaultTable,
+				labelPrefix:    config.LabelPrefix,
+				codec:          encoder,
+				index:          beat.Beat,
+				observer:       observer,
+				logger:         logger,
+				logRequest:     config.LogRequest,
+				interval:       time.Duration(config.LogProgressInterval) * time.Second,
+				last:           time.Now(),
+			}
+			clients = append(clients, outputs.WithBackoff(c, config.Backoff.Init, config.Backoff.Max))
 		}
 	}
-	clients := make([]outputs.NetworkClient, len(hosts))
-	for i, host := range hosts {
-		logger.Info("Making client for host: " + host)
-		url, err := parseURL(host)
-		if err != nil {
-			return outputs.Fail(err)
-		}
-
-		urlPrefix, err := common.MakeURL(url.Scheme, "/api", host, 8030)
-		if err != nil {
-			logger.Errorf("Invalid host param set: %s, Error: %+v", host, err)
-			return outputs.Fail(err)
-		}
-		logger.Infof("http connection endpoint: %s/%s/{table}/_stream_load", urlPrefix, config.Database)
-		if len(config.Tables) > 0 {
-			logger.Infof("tables: %+v", config.Tables)
-		}
-		if len(config.Table) > 0 {
-			logger.Infof("table: %s", config.Table)
-		}
-
-		tableSelector, err := buildTableSelector(cfg)
-		if err != nil {
-			return outputs.Fail(err)
-		}
-
-		var client outputs.NetworkClient
-		client, err = NewDorisClient(clientSettings{
-			URLPrefix:     urlPrefix,
-			Timeout:       config.Timeout,
-			Observer:      observer,
-			Headers:       config.createHeaders(),
-			Codec:         codec,
-			LineDelimiter: config.LineDelimiter,
-			LogRequest:    config.LogRequest,
-
-			LabelPrefix:   config.LabelPrefix,
-			Database:      config.Database,
-			TableSelector: tableSelector,
-			DefaultTable:  config.DefaultTable,
-
-			Reporter: reporter,
-			Logger:   logger,
-		})
-		if err != nil {
-			return outputs.Fail(err)
-		}
-
-		client = outputs.WithBackoff(client, config.Backoff.Init, config.Backoff.Max)
-		clients[i] = client
-	}
-	retry := 0
-	if config.MaxRetries < 0 {
-		retry = -1
-	} else {
-		retry = config.MaxRetries
-	}
-
-	go reporter.Report()
-
-	return outputs.SuccessNet(true, config.BulkMaxSize, retry, clients)
+	return outputs.SuccessNet(true, config.BulkMaxSize, config.MaxRetries, clients)
 }
 
-func loadCodecConfig(config config) codec.Config {
-	if len(config.CodecFormatString) == 0 {
-		return config.Codec
-	}
-
-	beatConfig := common.MustNewConfigFrom(map[string]interface{}{
-		"format.string": config.CodecFormatString,
-	})
-	codecConfig := codec.Config{}
-	if err := beatConfig.Unpack(&codecConfig); err != nil {
-		panic(err)
-	}
-	return codecConfig
-}
-
-type fmtSelector struct {
-	Sel outil.Selector
-}
-
-func buildTableSelector(cfg *common.Config) (*fmtSelector, error) {
-	selector, err := outil.BuildSelectorFromConfig(cfg, outil.Settings{
+func buildTableSelector(cfg *common.Config) (outil.Selector, error) {
+	return outil.BuildSelectorFromConfig(cfg, outil.Settings{
 		Key:              "table",
 		MultiKey:         "tables",
 		EnableSingleOnly: true,
 		FailEmpty:        true,
 		Case:             outil.SelectorKeepCase,
 	})
+}
 
-	if err != nil {
-		return nil, err
+// jsonFields maps output columns to event paths. Missing fields match the
+// empty-string fallback of format expressions such as %{[message]:}.
+type jsonFields map[string]string
+
+func (fields jsonFields) Encode(_ string, event *beat.Event) ([]byte, error) {
+	row := make(map[string]interface{}, len(fields))
+	for column, path := range fields {
+		value, err := event.GetValue(path)
+		// Beats returns a nil map without an error for missing metadata paths.
+		if err != nil || (event.Meta == nil && strings.HasPrefix(path, "@metadata.")) {
+			value = ""
+		}
+		row[column] = value
 	}
-
-	return &fmtSelector{
-		Sel: selector,
-	}, nil
+	return json.Marshal(row)
 }

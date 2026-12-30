@@ -22,6 +22,7 @@ package doris
 import (
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -44,13 +45,15 @@ type config struct {
 
 	Headers map[string]string `config:"headers"`
 
+	JSONFields        jsonFields    `config:"json_fields"`
 	CodecFormatString string        `config:"codec_format_string"`
 	Codec             codec.Config  `config:"codec"`
 	Timeout           time.Duration `config:"timeout"`
 	BulkMaxSize       int           `config:"bulk_max_size" validate:"min=1,nonzero"`
 	MaxRetries        int           `config:"max_retries" validate:"min=-1,nonzero"`
 	Backoff           backoff       `config:"backoff"`
-	Worker            int           `config:"worker"`
+	Worker            int           `config:"worker" validate:"min=1"`
+	Workers           *int          `config:"workers"`
 }
 
 type backoff struct {
@@ -83,36 +86,46 @@ func (c *config) Validate() error {
 	if len(c.Hosts) == 0 {
 		return errors.New("no http_hosts configured")
 	}
+	for _, host := range c.Hosts {
+		if host == "" {
+			return errors.New("empty Doris host")
+		}
+	}
 	if len(c.Database) == 0 {
 		return errors.New("no database configured")
 	}
 	if len(c.Table) == 0 && len(c.Tables) == 0 {
 		return errors.New("no tables configured")
 	}
-	if len(c.CodecFormatString) == 0 && &c.Codec == nil {
-		return errors.New("no codec_format_expression|codec configured")
+	if len(c.JSONFields) > 0 && (c.CodecFormatString != "" || c.Codec.Namespace.Name() != "") {
+		return errors.New("json_fields cannot be combined with codec or codec_format_string")
+	}
+	if c.Workers != nil {
+		c.Worker = *c.Workers
+		if c.Worker < 1 {
+			return errors.New("workers must be positive")
+		}
 	}
 	return nil
 }
 
-func (c *config) createHeaders() map[string]string {
-	headers := make(map[string]string)
-	headers["Expect"] = "100-continue"
-	headers["Content-Type"] = "text/plain;charset=utf-8"
+func (c *config) createHeaders() (http.Header, string) {
+	headers := make(http.Header)
+	headers.Set("Expect", "100-continue")
+	headers.Set("Content-Type", "text/plain;charset=utf-8")
 	if len(c.User) != 0 {
-		headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password))
+		headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password)))
 	}
-	if len(c.LineDelimiter) != 0 && !strings.EqualFold(c.LineDelimiter, "\n") {
-		headers["line_delimiter"] = c.LineDelimiter
-	}
-
-	if c.Headers != nil && len(c.Headers) != 0 {
-		for k, v := range c.Headers {
-			if strings.EqualFold("line_delimiter", k) {
-				c.LineDelimiter = v
-			}
-			headers[k] = v
+	delimiter := c.LineDelimiter
+	for k, v := range c.Headers {
+		if strings.EqualFold(k, "line_delimiter") {
+			delimiter = v
+			continue
 		}
+		headers.Set(k, v)
 	}
-	return headers
+	if delimiter != "" && delimiter != "\n" {
+		headers.Set("line_delimiter", delimiter)
+	}
+	return headers, delimiter
 }

@@ -21,11 +21,9 @@ package doris
 
 import (
     "context"
-    "encoding/base64"
     "encoding/json"
     "flag"
     "fmt"
-    "io/ioutil"
     "net/http"
     "strings"
     "testing"
@@ -53,7 +51,6 @@ func TestDorisPublish(t *testing.T) {
         "password": *password,
         "database": *database,
     }
-    fmt.Println(dorisConfig)
     testDorisPublishMessage(t, dorisConfig)
 }
 
@@ -224,65 +221,49 @@ func testDorisPublishMessage(t *testing.T, cfg map[string]interface{}) {
                 t.Fatal(err)
             }
             defer output.Close()
+            table := test.config["table"].(string)
+            before := testReadFromDoris(t, table)
             // publish test events
             for i := range test.events {
                 batch := outest.NewBatch(test.events[i].events...)
 
-                output.Publish(context.Background(), batch)
+                assert.NilError(t, output.Publish(context.Background(), batch))
             }
 
-            expected := flatten(test.events)
-            stored := testReadFromDoris(t, config)
-            assert.Equal(t, len(expected), stored)
+            // Publish Timeout can precede visibility. Count only this run's rows.
+            want := before + int64(len(flatten(test.events)))
+            deadline := time.Now().Add(30 * time.Second)
+            stored := testReadFromDoris(t, table)
+            for stored < want && time.Now().Before(deadline) {
+                time.Sleep(200 * time.Millisecond)
+                stored = testReadFromDoris(t, table)
+            }
+            assert.Equal(t, want, stored)
         })
     }
 }
 
-type httpResponse struct {
-    data map[string]int64 `json:"data"`
-}
-
-func testReadFromDoris(t *testing.T, config *common.Config) int64 {
-    fenode, feErr := config.String("fenodes", 0)
-    if feErr != nil {
-        t.Fatal(feErr)
-    }
-    user, userErr := config.String("user", -1)
-    if userErr != nil {
-        t.Fatal(userErr)
-    }
-    password, pwErr := config.String("password", -1)
-    if pwErr != nil {
-        t.Fatal(pwErr)
-    }
-    database, dbErr := config.String("database", -1)
-    if dbErr != nil {
-        t.Fatal(dbErr)
-    }
-    table, tableErr := config.String("table", -1)
-    if tableErr != nil {
-        t.Fatal(tableErr)
-    }
-
-    getTableCountURL := fmt.Sprintf("%s/api/rowcount?db=%s&table=%s", fenode, database, table)
-    request, requestErr := http.NewRequest(http.MethodGet, getTableCountURL, strings.NewReader(""))
-    request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+password)))
-    if requestErr != nil {
-        t.Fatal(requestErr)
-    }
-    resp, responseErr := http.DefaultClient.Do(request)
-    if responseErr != nil || resp.StatusCode >= 300 || resp.StatusCode < 200 {
-        t.Fatal(responseErr)
-    }
-
+func testReadFromDoris(t *testing.T, table string) int64 {
+    t.Helper()
+    endpoint := fmt.Sprintf("%s/api/query/default_cluster/%s", strings.Split(*fenodes, ",")[0], *database)
+    query := fmt.Sprintf(`{"stmt":"SELECT COUNT(*) FROM %s"}`, table)
+    req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(query))
+    assert.NilError(t, err)
+    req.SetBasicAuth(*user, *password)
+    req.Header.Set("Content-Type", "application/json")
+    client := http.Client{Timeout: 10 * time.Second}
+    resp, err := client.Do(req)
+    assert.NilError(t, err)
     defer resp.Body.Close()
-    body, readErr := ioutil.ReadAll(resp.Body)
-    if readErr != nil {
-        t.Fatal(readErr)
+    assert.Equal(t, resp.StatusCode, http.StatusOK)
+    var result struct {
+        Code int
+        Msg string
+        Data struct { Data [][]int64 }
     }
-    var response httpResponse
-    if jsonErr := json.Unmarshal(body, &response); jsonErr != nil {
-        t.Fatal(jsonErr)
-    }
-    return response.data[table]
+    assert.NilError(t, json.NewDecoder(resp.Body).Decode(&result))
+    assert.Equal(t, result.Code, 0, "%s", result.Msg)
+    assert.Equal(t, len(result.Data.Data), 1)
+    assert.Equal(t, len(result.Data.Data[0]), 1)
+    return result.Data.Data[0][0]
 }

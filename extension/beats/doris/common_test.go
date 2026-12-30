@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"sort"
 	"testing"
 	"time"
 
@@ -34,7 +33,6 @@ import (
 	_ "github.com/elastic/beats/v7/libbeat/outputs/codec/format" // codec format
 	_ "github.com/elastic/beats/v7/libbeat/outputs/codec/json"   // codec json
 	"github.com/elastic/beats/v7/libbeat/outputs/outest"
-	"github.com/elastic/beats/v7/libbeat/publisher"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +72,7 @@ func TestSelector(t *testing.T) {
 
 		tableSelector, err := buildTableSelector(cfg)
 		require.NoError(t, err)
-		require.Equal(t, tableSelector.Sel.IsConst(), attr.Const)
+		require.Equal(t, tableSelector.IsConst(), attr.Const)
 
 		event := &beat.Event{
 			Timestamp: now,
@@ -82,7 +80,7 @@ func TestSelector(t *testing.T) {
 				"message": attr.Message,
 			},
 		}
-		s, err := tableSelector.Sel.Select(event)
+		s, err := tableSelector.Select(event)
 		fmt.Printf("result: %v\n", s)
 		require.NoError(t, err)
 		require.Equal(t, attr.Result, s)
@@ -125,7 +123,7 @@ func TestSelectorWithDefaultTable(t *testing.T) {
 
 		tableSelector, err := buildTableSelector(cfg)
 		require.NoError(t, err)
-		require.Equal(t, tableSelector.Sel.IsConst(), attr.Const)
+		require.Equal(t, tableSelector.IsConst(), attr.Const)
 
 		event := &beat.Event{
 			Timestamp: now,
@@ -133,7 +131,7 @@ func TestSelectorWithDefaultTable(t *testing.T) {
 				"message": attr.Message,
 			},
 		}
-		s, err := tableSelector.Sel.Select(event)
+		s, err := tableSelector.Select(event)
 		fmt.Printf("result: %v\n", s)
 		require.NoError(t, err)
 		require.Equal(t, attr.Result, s)
@@ -243,28 +241,16 @@ func TestMultiTable(t *testing.T) {
 	require.Equal(t, outest.BatchRetryEvents, batch.Signals[len(batch.Signals)-1].Tag)
 	require.Equal(t, 6, len(batch.Signals[len(batch.Signals)-1].Events)) // 6 retry events
 
-	retryEvents := make([]beat.Event, 0)
-	for _, e := range batch.Signals[len(batch.Signals)-1].Events {
-		retryEvents = append(retryEvents, e.Content)
+	retry := batch.Signals[0].Events
+	var tables []string
+	for _, e := range retry {
+		tables = append(tables, e.Content.Fields["message"].(string))
+		require.Len(t, e.Content.Fields, 1)
 	}
+	require.ElementsMatch(t, []string{"", "", "t_4", "t_4", "t_5", "t_5"}, tables)
 
-	tables := make([]string, 0)
-	barrier, err0 := getBarrierFromEvent(&publisher.Event{Content: retryEvents[0]}) // has barrier
-	require.NoError(t, err0)
-	tables = append(tables, barrier.Table)
-	barrier, err0 = getBarrierFromEvent(&publisher.Event{Content: retryEvents[2]}) // has barrier
-	require.NoError(t, err0)
-	tables = append(tables, barrier.Table)
-	barrier, err0 = getBarrierFromEvent(&publisher.Event{Content: retryEvents[4]}) // has barrier
-	require.NoError(t, err0)
-	tables = append(tables, barrier.Table)
-
-	sort.Slice(tables, func(i, j int) bool {
-		return tables[i] < tables[j]
-	})
-	require.Equal(t, fmt.Sprintf("%v", []string{"DEFAULT", "t_4", "t_5"}), fmt.Sprintf("%v", tables))
-
-	batch = outest.NewBatch(retryEvents...) // Fail (retry)
+	batch = outest.NewBatch(make([]beat.Event, len(retry))...)
+	copy(batch.Events(), retry)
 	err0 = output.Publish(context.Background(), batch)
 	require.Error(t, err0)
 	require.Equal(t, outest.BatchRetryEvents, batch.Signals[len(batch.Signals)-1].Tag)
@@ -291,7 +277,7 @@ func mockDorisServer(port int, apiList []*api) *http.Server {
 	mux := http.NewServeMux()
 	for _, api := range apiList {
 		url := fmt.Sprintf("/api/%s/%s/_stream_load", api.database, api.table)
-		response := fmt.Sprintf(`{"Status":"%s"}`, api.status)
+		response := fmt.Sprintf(`{"Status":"%s","ExistingJobStatus":"FINISHED"}`, api.status)
 		mux.HandleFunc(url, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(response))
