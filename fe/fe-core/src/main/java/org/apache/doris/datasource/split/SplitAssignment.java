@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
@@ -41,6 +42,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -50,6 +52,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class SplitAssignment {
     private static final Logger LOG = LogManager.getLogger(SplitAssignment.class);
+    // Cleanup can wait on remote I/O. Keep deadline notifications independent of those workers.
+    private static final Executor FIRST_SPLIT_TIMEOUT = ThreadPoolManager.newDaemonFixedThreadPool(
+            1, Integer.MAX_VALUE, "first-split-timeout", true);
+
     private final Set<Long> sources = new HashSet<>();
     private final FederationBackendPolicy backendPolicy;
     private final SplitGenerator splitGenerator;
@@ -281,16 +287,20 @@ public class SplitAssignment {
     }
 
     public void init(long timeoutMillis) throws UserException {
-        startSplitGeneration(timeoutMillis);
+        startSplitGeneration(timeoutMillis, null);
         awaitFirstSplit(timeoutMillis, false);
     }
 
     public void start(long timeoutMillis) throws UserException {
-        deferredTimeoutMillis = timeoutMillis;
-        startSplitGeneration(timeoutMillis);
+        start(timeoutMillis, null);
     }
 
-    private void startSplitGeneration(long timeoutMillis) throws UserException {
+    public void start(long timeoutMillis, Executor submit) throws UserException {
+        deferredTimeoutMillis = timeoutMillis;
+        startSplitGeneration(timeoutMillis, submit);
+    }
+
+    private void startSplitGeneration(long timeoutMillis, Executor submit) throws UserException {
         Preconditions.checkArgument(timeoutMillis > 0, "First split wait timeout must be positive");
         try {
             synchronized (readinessLock) {
@@ -298,7 +308,11 @@ public class SplitAssignment {
             }
             try {
                 if (needMoreSplit()) {
-                    splitGenerator.startSplit(backendPolicy.numBackends());
+                    if (submit == null) {
+                        splitGenerator.startSplit(backendPolicy.numBackends());
+                    } else {
+                        splitGenerator.startSplit(backendPolicy.numBackends(), submit);
+                    }
                 }
             } finally {
                 synchronized (readinessLock) {
@@ -366,13 +380,13 @@ public class SplitAssignment {
         synchronized (readinessLock) {
             enumerationStartNanos = System.nanoTime();
             if (deferredTimeoutMillis > 0 && needMoreSplit()) {
-                // The planner may be preparing another scan when this one times out.
+                // The planner may still be waiting for an earlier scan.
                 firstSplitDeadline = new CompletableFuture<>();
                 firstSplitDeadline.orTimeout(deferredTimeoutMillis, TimeUnit.MILLISECONDS)
                         .exceptionallyAsync(timeout -> {
                             checkFirstSplitDeadline();
                             return null;
-                        }, SplitTaskCleanup.executor());
+                        }, FIRST_SPLIT_TIMEOUT);
             }
         }
     }

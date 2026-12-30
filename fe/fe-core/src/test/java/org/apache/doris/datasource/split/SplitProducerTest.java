@@ -692,18 +692,45 @@ class SplitProducerTest {
     }
 
     @Test
+    void deadlineSignalsCancellationWhileCleanupIsBlocked() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        fixture.assignment.getScanContext().whenCancelled(cancelled::countDown);
+        // Hold every cleanup task until after checking the signal, without saturating the shared pool.
+        ManualExecutor cleanup = new ManualExecutor();
+        try (var mocked = Mockito.mockStatic(SplitTaskCleanup.class)) {
+            mocked.when(SplitTaskCleanup::executor).thenReturn(cleanup);
+            fixture.assignment.start(100);
+            fixture.assignment.startEnumeration();
+            Assertions.assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            UserException failure = Assertions.assertThrows(UserException.class,
+                    () -> fixture.assignment.awaitFirstSplit(100));
+            Assertions.assertTrue(failure.getMessage().contains("first split after 100 ms"));
+        } finally {
+            fixture.assignment.stop();
+            cleanup.runUntilIdle();
+        }
+    }
+
+    @Test
     void deferredDeadlineStopsQueuedProducerBeforePlannerWaits() throws Exception {
         Fixture fixture = new Fixture(1, 1);
         ManualExecutor enumeration = new ManualExecutor();
         RecordingSource source = new RecordingSource(1, 0);
+        ManualExecutor starts = new ManualExecutor();
         Mockito.doAnswer(call -> {
-            fixture.assignment.startEnumeration();
-            fixture.start(enumeration, source);
+            Executor submit = call.getArgument(1);
+            submit.execute(() -> {
+                fixture.assignment.startEnumeration();
+                fixture.start(enumeration, source);
+            });
             return null;
-        }).when(fixture.generator).startSplit(Mockito.anyInt());
+        }).when(fixture.generator).startSplit(Mockito.anyInt(), Mockito.any());
         try {
-            fixture.assignment.start(100);
-            // The planner has moved on to another scan and has not called awaitFirstSplit.
+            fixture.assignment.start(100, starts);
+            Assertions.assertTrue(enumeration.tasks.isEmpty());
+            starts.runNext();
+            // The planner is waiting for an earlier scan and has not called awaitFirstSplit.
             Assertions.assertTrue(source.closed.await(5, TimeUnit.SECONDS));
             enumeration.runUntilIdle();
             Assertions.assertEquals(0, source.next);

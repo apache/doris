@@ -900,10 +900,10 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         PluginDrivenScanNode second = Mockito.mock(PluginDrivenScanNode.class);
         PluginDrivenScanNode untouched = Mockito.mock(PluginDrivenScanNode.class);
         UserException failure = new UserException("first scan");
-        Mockito.when(first.startFinalizeForNereids(Mockito.any())).thenReturn(() -> {
+        Mockito.when(first.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenReturn(() -> {
             throw failure;
         });
-        Mockito.when(second.startFinalizeForNereids(Mockito.any())).thenThrow(new UserException("second scan"));
+        Mockito.when(second.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenThrow(new UserException("second scan"));
         Mockito.doThrow(new IllegalStateException("cleanup")).when(first).stop();
         RuntimeException err = Assertions.assertThrows(RuntimeException.class, () ->
                 PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, untouched)));
@@ -920,12 +920,16 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         PluginDrivenScanNode second = Mockito.mock(PluginDrivenScanNode.class);
         ScanNode other = Mockito.mock(ScanNode.class);
         List<String> events = new ArrayList<>();
-        Mockito.when(first.startFinalizeForNereids(Mockito.any())).thenAnswer(call -> {
-            events.add("start1");
+        Mockito.when(first.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenAnswer(call -> {
+            events.add("prepare1");
+            List<Runnable> starts = call.getArgument(0);
+            starts.add(() -> events.add("start1"));
             return (FileQueryScanNode.ScanFinalizer) () -> events.add("finish1");
         });
-        Mockito.when(second.startFinalizeForNereids(Mockito.any())).thenAnswer(call -> {
-            events.add("start2");
+        Mockito.when(second.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenAnswer(call -> {
+            events.add("prepare2");
+            List<Runnable> starts = call.getArgument(0);
+            starts.add(() -> events.add("start2"));
             return (FileQueryScanNode.ScanFinalizer) () -> events.add("finish2");
         });
         Mockito.doAnswer(call -> {
@@ -945,7 +949,7 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             profiles.when(() -> SummaryProfile.getSummaryProfile(Mockito.any())).thenReturn(profile);
             PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
         }
-        Assertions.assertEquals(ImmutableList.of("finalize", "timer", "start1", "start2", "finish1", "finish2", "other"),
-                events);
+        Assertions.assertEquals(ImmutableList.of("finalize", "timer", "prepare1", "prepare2",
+                "start1", "start2", "finish1", "finish2", "other"), events);
     }
 }

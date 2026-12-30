@@ -332,13 +332,15 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
     static void finalizeScanNodes(List<ScanNode> scans) {
         int limit = Math.min(scans.size(), Config.external_scan_split_threads);
+        List<Runnable> starts = new ArrayList<>();
         List<FileQueryScanNode.ScanFinalizer> pending = new ArrayList<>();
+        FileQueryScanNode.ScanFinalizer drain = () -> finishScans(starts, pending);
         int started = 0;
         try {
             for (ScanNode scan : scans) {
                 started++;
                 if (limit <= 1 || !(scan instanceof PluginDrivenScanNode)) {
-                    finishScans(pending);
+                    drain.finish();
                     scan.finalizeForNereids();
                     continue;
                 }
@@ -352,20 +354,20 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 }
                 FileQueryScanNode.ScanFinalizer finish;
                 try {
-                    finish = ((PluginDrivenScanNode) scan).startFinalizeForNereids(() -> finishScans(pending));
+                    finish = ((PluginDrivenScanNode) scan).prepareFinalizeForNereids(starts, drain);
                 } catch (Exception startFailure) {
                     // Report failures in scan order even when a later producer fails to start.
-                    finishScans(pending);
+                    drain.finish();
                     throw startFailure;
                 }
                 if (finish != null) {
                     pending.add(finish);
                     if (pending.size() >= limit) {
-                        finishScans(pending);
+                        drain.finish();
                     }
                 }
             }
-            finishScans(pending);
+            drain.finish();
         } catch (Exception e) {
             // A failed translation has no coordinator to release producers and published sources.
             for (ScanNode scan : scans.subList(0, started)) {
@@ -381,12 +383,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
     }
 
-    private static void finishScans(List<FileQueryScanNode.ScanFinalizer> pending) throws UserException {
+    private static void finishScans(List<Runnable> starts, List<FileQueryScanNode.ScanFinalizer> pending)
+            throws UserException {
         try {
+            // No first-split clock runs while the planner loads metadata for another scan.
+            starts.forEach(Runnable::run);
             for (FileQueryScanNode.ScanFinalizer finalizer : pending) {
                 finalizer.finish();
             }
         } finally {
+            starts.clear();
             pending.clear();
         }
     }

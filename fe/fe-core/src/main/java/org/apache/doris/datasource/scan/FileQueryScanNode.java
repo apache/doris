@@ -385,10 +385,10 @@ public abstract class FileQueryScanNode extends FileScanNode {
         if (executor != null) {
             executor.getSummaryProfile().setGetSplitsStartTime();
         }
-        startScanRangeLocations(false).finish();
+        startScanRangeLocations(null).finish();
     }
 
-    protected ScanFinalizer startScanRangeLocations(boolean overlap) throws UserException {
+    protected ScanFinalizer startScanRangeLocations(List<Runnable> starts) throws UserException {
         long start = System.currentTimeMillis();
         StmtExecutor executor = ConnectContext.get().getExecutor();
         TFileFormatType fileFormatType = getFileFormatType();
@@ -461,8 +461,8 @@ public abstract class FileQueryScanNode extends FileScanNode {
             }
             long timeoutMillis = Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
                     ConnectContext.get().getExecTimeoutS() * 1000L);
-            if (overlap) {
-                assignment.start(timeoutMillis);
+            if (starts != null) {
+                assignment.start(timeoutMillis, starts::add);
                 boolean admitted = admissionResult;
                 return () -> {
                     assignment.awaitFirstSplit(timeoutMillis);

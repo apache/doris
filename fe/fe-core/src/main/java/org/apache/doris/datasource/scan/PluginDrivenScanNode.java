@@ -2392,6 +2392,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      */
     @Override
     public void startSplit(int numBackends) {
+        startSplit(numBackends, Runnable::run);
+    }
+
+    @Override
+    public void startSplit(int numBackends, Executor submit) {
         // EXPLAIN also initializes batch scans, but has no BE to drain their bounded queues.
         QeProcessorImpl.INSTANCE.registerQueryFinishCallback(connectorSession.getQueryId(), this::stop);
         QueryFinishCleanup queryFinishCleanup = registerQueryFinishCleanup(connectorSession);
@@ -2444,8 +2449,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     new ArrayList<>(selectedPartitions.selectedPartitions.keySet()),
                     batchSize, Config.external_scan_split_threads);
         }
-        startSplitProducers(scanProvider, sources,
-                summaryProfile == null ? null : summaryProfile.getExecutionSummary());
+        RuntimeProfile summary = summaryProfile == null ? null : summaryProfile.getExecutionSummary();
+        submit.execute(() -> {
+            // Cancellation during another scan's preparation can release our connector session.
+            if (!splitAssignment.isStop()) {
+                startSplitProducers(scanProvider, sources, summary);
+            }
+        });
     }
 
     private ConnectorScanRequest prepareBatchScan(QueryFinishCleanup queryFinishCleanup) throws UserException {
@@ -2823,20 +2833,23 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // Only the existing producers run off-thread. Drain earlier scans before starting
     // synchronous planning or publishing ranges to the coordinator.
-    public ScanFinalizer startFinalizeForNereids(ScanFinalizer drain) throws UserException {
+    public ScanFinalizer prepareFinalizeForNereids(List<Runnable> starts, ScanFinalizer drain)
+            throws UserException {
         beginFinalize(true);
         checkRequiredBackendSemantics();
         if (!canOverlapSplitPlanning()) {
             drain.finish();
+            checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
             // The group timer already includes the streaming estimate, even on fallback.
             checkRequiredBackendSemantics();
-            startScanRangeLocations(false).finish();
+            startScanRangeLocations(null).finish();
             pruneConjunctsFromNodeProperties();
             finishFinalize();
             return null;
         }
-        ScanFinalizer ranges = startScanRangeLocations(true);
+        ScanFinalizer ranges = startScanRangeLocations(starts);
         return () -> {
+            checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
             checkRequiredBackendSemantics();
             ranges.finish();
             pruneConjunctsFromNodeProperties();
