@@ -81,6 +81,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -1349,6 +1350,55 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 true, Optional.empty(), abJoin);
         Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(nonPctJoinAgg, unionMtmv),
                 "join selecting non-PCT column aliased as partition col must fail verification");
+    }
+
+    @Test
+    void testGroupedAggPreservesOldMvFallbackSlotsAcrossCteAnchoring() {
+        LogicalOlapScan leftScan = buildScanForTable(11L, "cte_agg_l");
+        LogicalOlapScan rightScan1 = buildScanForTable(12L, "cte_agg_r1");
+        LogicalOlapScan rightScan2 = buildScanForTable(13L, "cte_agg_r2");
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> complexNullSide = new LogicalJoin<>(
+                JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(rightScan1.getOutput().get(0), rightScan2.getOutput().get(0))),
+                rightScan1, rightScan2, JoinReorderContext.EMPTY);
+        LogicalJoin<LogicalOlapScan, LogicalJoin<LogicalOlapScan, LogicalOlapScan>> outerJoin = new LogicalJoin<>(
+                JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(leftScan.getOutput().get(0), rightScan1.getOutput().get(0))),
+                leftScan, complexNullSide, JoinReorderContext.EMPTY);
+        Slot groupKey = leftScan.getOutput().get(0);
+        LogicalAggregate<?> agg = new LogicalAggregate<>(
+                ImmutableList.of(groupKey),
+                ImmutableList.of(groupKey, new Alias(new Count(), "cnt"),
+                        new Alias(new Max(rightScan1.getOutput().get(1)), "mx")),
+                true, Optional.empty(), outerJoin);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        Assertions.assertTrue(result.finalProject.anyMatch(LogicalCTEAnchor.class::isInstance),
+                "outer join over complex null-side delta must anchor root CTE producers");
+        int checkedNotNull = 0;
+        for (String colName : result.mtmv.getInsertedColumnNames()) {
+            Column col = result.mtmv.getColumn(colName);
+            NamedExpression projExpr = result.finalProject.getProjects().stream()
+                    .filter(e -> colName.equals(e.getName()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("missing final project output: " + colName));
+            if (!col.isKey() && !col.isAllowNull()) {
+                checkedNotNull++;
+                Assertions.assertInstanceOf(Alias.class, projExpr,
+                        "non-key NOT NULL column must retain old_mv fallback across CTE anchoring: " + colName);
+                Expression expr = ((Alias) projExpr).child();
+                Assertions.assertInstanceOf(If.class, expr);
+                If ifExpr = (If) expr;
+                Assertions.assertInstanceOf(LessThan.class, ifExpr.child(0));
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(1));
+                Assertions.assertEquals("__doris_ivm_old_mv_" + colName, ((Slot) ifExpr.child(1)).getName());
+            } else {
+                Assertions.assertInstanceOf(Slot.class, projExpr,
+                        "key or nullable column should stay unwrapped: " + colName);
+            }
+        }
+        Assertions.assertTrue(checkedNotNull > 0, "expected at least one non-key NOT NULL column");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
     }
 
     @Test

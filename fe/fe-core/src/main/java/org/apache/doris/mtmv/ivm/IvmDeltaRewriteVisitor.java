@@ -61,7 +61,7 @@ class IvmDeltaRewriteVisitor extends PlanVisitor<Optional<IvmDeltaRewriteResult>
         IvmDeltaRewriteResult unwrapped = result.get();
         Plan anchored = rewriteState.wrapWithCteAnchors(unwrapped.plan);
         return Optional.of(new IvmDeltaRewriteResult(anchored, unwrapped.dmlFactorSlot, unwrapped.sequenceSlot,
-                unwrapped.maxDeltaIndex, unwrapped.ownedHiddenStateNames));
+                unwrapped.maxDeltaIndex, unwrapped.ownedHiddenStateNames, unwrapped.oldMvDeleteFallbackSlots));
     }
 
     IvmDeltaRewriteState getRewriteState() {
