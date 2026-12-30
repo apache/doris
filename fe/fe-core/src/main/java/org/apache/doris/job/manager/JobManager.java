@@ -218,7 +218,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         if (!isReplay) {
             // is job status is running, we need to stop it and cancel all running task
             // since job only running in master, we don't need to write update metadata log
-            if (job.getJobStatus().equals(JobStatus.RUNNING)) {
+            if (job.isJobRunning()) {
                 job.updateJobStatus(JobStatus.STOPPED);
             }
         }

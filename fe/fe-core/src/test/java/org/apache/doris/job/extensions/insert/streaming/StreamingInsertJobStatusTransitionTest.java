@@ -50,7 +50,10 @@ import org.mockito.Mockito;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class StreamingInsertJobStatusTransitionTest {
@@ -168,13 +171,75 @@ public class StreamingInsertJobStatusTransitionTest {
         Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
     }
 
-    @Test
-    public void testStoppedSurvivesTheRunningWrite() throws Exception {
-        // A concurrent DROP/STOP JOB leaves a terminal status that must not be revived either.
-        StreamingInsertJob job = newJob(JobStatus.STOPPED);
+    private static void dropJob(StreamingInsertJob job) throws JobException {
+        JobManager<StreamingInsertJob, Map<Object, Object>> manager = new JobManager<>();
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            GlobalTransactionMgrIface transactionMgr = Mockito.mock(GlobalTransactionMgrIface.class);
+            TxnStateCallbackFactory callbacks = new TxnStateCallbackFactory();
+            env.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactionMgr);
+            Mockito.when(transactionMgr.getCallbackFactory()).thenReturn(callbacks);
+            job.onRegister();
+            Assertions.assertSame(job, callbacks.getCallback(job.getJobId()));
+            manager.dropJobInternal(job, false);
+            Assertions.assertNull(callbacks.getCallback(job.getJobId()));
+        }
+    }
 
-        Assertions.assertFalse(job.tryStartJob());
+    @Test
+    public void testDropPreventsLateStart() throws Exception {
+        for (JobStatus status : List.of(JobStatus.PENDING, JobStatus.PAUSED)) {
+            StreamingInsertJob job = Mockito.spy(newJob(status));
+            Mockito.doNothing().when(job).logDeleteOperation();
+            dropJob(job);
+
+            Assertions.assertEquals(JobStatus.STOPPED, job.getJobStatus());
+            Assertions.assertFalse(job.tryStartJob());
+            Mockito.verify(job, Mockito.never()).createStreamingTask();
+        }
+    }
+
+    @Test
+    public void testDropPreservesFinishedStatus() throws Exception {
+        StreamingInsertJob job = Mockito.spy(newJob(JobStatus.FINISHED));
+        Mockito.doNothing().when(job).logDeleteOperation();
+        JobManager<StreamingInsertJob, Map<Object, Object>> manager = new JobManager<>();
+        manager.dropJobInternal(job, false);
+        Assertions.assertEquals(JobStatus.FINISHED, job.getJobStatus());
+    }
+
+    @Test
+    public void testDropCancelsFirstTaskWhileJobStillPending() throws Exception {
+        StreamingInsertJob job = Mockito.spy(newJob(JobStatus.PENDING));
+        Mockito.doNothing().when(job).logDeleteOperation();
+        AbstractStreamingTask task = new StreamingMultiTblTask(
+                job.getJobId(), 101L, null, null, null, "db", null, null, null, null);
+        CountDownLatch taskCreated = new CountDownLatch(1);
+        CountDownLatch dropReadStatus = new CountDownLatch(1);
+        Thread dropThread = Thread.currentThread();
+        Mockito.doAnswer(invocation -> {
+            JobStatus status = (JobStatus) invocation.callRealMethod();
+            if (Thread.currentThread() == dropThread) {
+                dropReadStatus.countDown();
+            }
+            return status;
+        }).when(job).getJobStatus();
+        Mockito.doAnswer(invocation -> {
+            job.runningStreamTask = task;
+            taskCreated.countDown();
+            // Hold the job lock until DROP has observed PENDING.
+            Assertions.assertTrue(dropReadStatus.await(10, TimeUnit.SECONDS));
+            return task;
+        }).when(job).createStreamingTask();
+
+        FutureTask<Boolean> start = new FutureTask<>(job::tryStartJob);
+        new Thread(start, "streaming-job-start").start();
+        Assertions.assertTrue(taskCreated.await(10, TimeUnit.SECONDS));
+        dropJob(job);
+        Assertions.assertTrue(start.get(10, TimeUnit.SECONDS));
         Assertions.assertEquals(JobStatus.STOPPED, job.getJobStatus());
+        Assertions.assertEquals(TaskStatus.CANCELED, task.getStatus());
+        Assertions.assertEquals(1, job.getCanceledTaskCount().get());
+        Assertions.assertEquals(0, job.getFailedTaskCount().get());
     }
 
     @Test
