@@ -48,6 +48,7 @@ import com.google.common.math.LongMath;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -75,6 +76,13 @@ class IvmDeltaRewriteState {
      * value means the table is unlimited (full table).
      */
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
+    /** True if any base table appears in more than one scan (self-join). */
+    private final boolean hasDuplicateBaseTable;
+    /**
+     * True if the MV's effective partition output slot in the query plan traces directly
+     * to a recorded PCT base table partition column in {@code mtmv.getMvPartitionInfo()}.
+     */
+    private final boolean hasVerifiedMvPartitionKey;
     /** Normalized query root above any aggregate; used to trace MV visible keys to group keys. */
     private final Plan normalizedRootPlan;
     /** CTE producers registered during rewrite, ordered inner-first for root anchoring. */
@@ -109,6 +117,7 @@ class IvmDeltaRewriteState {
         // trigger tables (their snapshot side is windowed too, so the property saves
         // the join-opposite scan cost even when the table produces no delta).
         Set<OlapTable> planTables = new HashSet<>();
+        boolean[] hasDuplicateBaseTable = {false};
         Set<TableNameInfo> excludedTriggerTables = ctx.getMtmv().getExcludedTriggerTables();
         plan.foreach(node -> {
             if (!(node instanceof LogicalOlapScan)) {
@@ -116,7 +125,9 @@ class IvmDeltaRewriteState {
             }
             LogicalOlapScan scan = (LogicalOlapScan) node;
             OlapTable table = (OlapTable) scan.getTable();
-            planTables.add(table);
+            if (!planTables.add(table)) {
+                hasDuplicateBaseTable[0] = true;
+            }
             if (IvmUtil.isExcludedTriggerTable(excludedTriggerTables, scan)) {
                 return;
             }
@@ -132,19 +143,23 @@ class IvmDeltaRewriteState {
             }
         }
         applyScopePartitionIds(windowPartitionIdsByTable, planTables, scopePartitionIds);
+        boolean hasVerifiedMvPartitionKey = IvmAggDeltaHandler.hasVerifiedMvPartitionKey(plan, ctx.getMtmv());
         return new IvmDeltaRewriteState(streams, ctx.isIncludeExhaustedStreams(),
                 ctx.getConnectContext().getStatementContext().hasSuccessfulJoinOrderHint(), sequenceCalculator,
-                windowPartitionIdsByTable, plan);
+                windowPartitionIdsByTable, hasDuplicateBaseTable[0], hasVerifiedMvPartitionKey, plan);
     }
 
     private IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams,
             boolean includeExhaustedStreams, boolean keepJoinOrder, IvmSequenceCalculator sequenceCalculator,
-            Map<OlapTable, List<Long>> windowPartitionIdsByTable, Plan normalizedRootPlan) {
+            Map<OlapTable, List<Long>> windowPartitionIdsByTable, boolean hasDuplicateBaseTable,
+            boolean hasVerifiedMvPartitionKey, Plan normalizedRootPlan) {
         this.streams = new HashMap<>(streams);
         this.includeExhaustedStreams = includeExhaustedStreams;
         this.keepJoinOrder = keepJoinOrder;
         this.sequenceCalculator = sequenceCalculator;
         this.windowPartitionIdsByTable = windowPartitionIdsByTable;
+        this.hasDuplicateBaseTable = hasDuplicateBaseTable;
+        this.hasVerifiedMvPartitionKey = hasVerifiedMvPartitionKey;
         this.normalizedRootPlan = normalizedRootPlan;
     }
 
@@ -154,7 +169,15 @@ class IvmDeltaRewriteState {
     IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
             long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
         this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
-                windowPartitionIdsByTable, null);
+                windowPartitionIdsByTable, false, false, null);
+    }
+
+    boolean hasDuplicateBaseTable() {
+        return hasDuplicateBaseTable;
+    }
+
+    boolean hasVerifiedMvPartitionKey() {
+        return hasVerifiedMvPartitionKey;
     }
 
     Plan normalizedRootPlan() {
@@ -495,6 +518,17 @@ class IvmDeltaRewriteState {
 
     boolean hasCteProducers() {
         return !cteProducers.isEmpty();
+    }
+
+    Map<CTEId, LogicalCTEProducer<?>> cteProducersById() {
+        if (cteProducers.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<CTEId, LogicalCTEProducer<?>> byId = new HashMap<>(cteProducers.size());
+        for (LogicalCTEProducer<Plan> producer : cteProducers) {
+            byId.put(producer.getCteId(), producer);
+        }
+        return byId;
     }
 
     /**

@@ -19,8 +19,10 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** How an ordinary scan groups the fragments of its version, and what EXPLAIN says about it. */
 final class LanceScanPlan {
@@ -29,6 +31,8 @@ final class LanceScanPlan {
     static final String PROP_GROUPING_INDEX_SEGMENTS = "lance.grouping_index_segments";
     static final String PROP_GROUPING_INDEXED_FRAGMENTS = "lance.grouping_indexed_fragments";
     static final String PROP_GROUPING_UNINDEXED_FRAGMENTS = "lance.grouping_unindexed_fragments";
+    static final String PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT = "lance.zonemap_pruned_fragments";
+    static final String PROP_ZONEMAP_INDEX_NAMES = "lance.zonemap_indexes";
 
     private final LanceSplitBuilder splits;
     private final int fragmentCount;
@@ -38,9 +42,18 @@ final class LanceScanPlan {
     private final int indexSegmentCount;
     private final int indexedFragmentCount;
     private final int unindexedFragmentCount;
+    private final int zoneMapPrunedFragmentCount;
+    private final Set<String> zoneMapIndexNames;
 
     LanceScanPlan(LanceSplitBuilder splits, int fragmentCount, int fragmentsPerSplit, String scalarIndexName,
             int indexSegmentCount, int indexedFragmentCount, int unindexedFragmentCount) {
+        this(splits, fragmentCount, fragmentsPerSplit, scalarIndexName, indexSegmentCount, indexedFragmentCount,
+                unindexedFragmentCount, 0, Collections.emptySet());
+    }
+
+    LanceScanPlan(LanceSplitBuilder splits, int fragmentCount, int fragmentsPerSplit, String scalarIndexName,
+            int indexSegmentCount, int indexedFragmentCount, int unindexedFragmentCount, int zoneMapPrunedFragmentCount,
+            Set<String> zoneMapIndexNames) {
         this.splits = splits;
         this.fragmentCount = fragmentCount;
         this.fragmentsPerSplit = fragmentsPerSplit;
@@ -48,6 +61,8 @@ final class LanceScanPlan {
         this.indexSegmentCount = indexSegmentCount;
         this.indexedFragmentCount = indexedFragmentCount;
         this.unindexedFragmentCount = unindexedFragmentCount;
+        this.zoneMapPrunedFragmentCount = zoneMapPrunedFragmentCount;
+        this.zoneMapIndexNames = zoneMapIndexNames;
     }
 
     int getFragmentCount() {
@@ -59,8 +74,12 @@ final class LanceScanPlan {
         return splits.buildRanges(limit);
     }
 
-    /** Records the grouping for {@link #appendExplain}, which only sees the scan's node properties. */
+    /** Records pruning and grouping for {@link #appendExplain}, which only sees the scan's node properties. */
     void addExplainProperties(Map<String, String> props) {
+        if (zoneMapPrunedFragmentCount > 0) {
+            props.put(PROP_ZONEMAP_INDEX_NAMES, zoneMapIndexNames.toString());
+            props.put(PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT, String.valueOf(zoneMapPrunedFragmentCount));
+        }
         if (fragmentsPerSplit > 0) {
             props.put(PROP_FRAGMENTS_PER_SPLIT, String.valueOf(fragmentsPerSplit));
         } else if (scalarIndexName != null) {
@@ -72,6 +91,12 @@ final class LanceScanPlan {
     }
 
     static void appendExplain(StringBuilder output, String prefix, Map<String, String> nodeProperties) {
+        String prunedFragmentCount = nodeProperties.get(PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT);
+        if (prunedFragmentCount != null) {
+            output.append(prefix).append("lanceZonemapIndexes=")
+                    .append(nodeProperties.get(PROP_ZONEMAP_INDEX_NAMES)).append("\n");
+            output.append(prefix).append("lanceZonemapPrunedFragments=").append(prunedFragmentCount).append("\n");
+        }
         String fragmentsPerSplit = nodeProperties.get(PROP_FRAGMENTS_PER_SPLIT);
         String index = nodeProperties.get(PROP_GROUPING_INDEX);
         if (fragmentsPerSplit != null) {
@@ -81,7 +106,6 @@ final class LanceScanPlan {
             output.append(prefix).append("lanceFragmentGrouping=FRAGMENT\n");
         } else {
             output.append(prefix).append("lanceFragmentGrouping=INDEX_SEGMENT\n");
-            output.append(prefix).append("lanceScalarIndexScan=SEGMENT\n");
             output.append(prefix).append("lanceGroupingIndex=").append(index).append("\n");
             output.append(prefix).append("lanceGroupingIndexSegments=")
                     .append(nodeProperties.get(PROP_GROUPING_INDEX_SEGMENTS)).append("\n");

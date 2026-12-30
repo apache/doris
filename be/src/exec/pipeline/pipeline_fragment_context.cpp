@@ -262,7 +262,7 @@ void PipelineFragmentContext::cancel(const Status reason) {
 
     for (auto& tasks : _tasks) {
         for (auto& task : tasks) {
-            task.first->unblock_all_dependencies();
+            task.first->unblock_on_cancel();
         }
     }
 }
@@ -2298,12 +2298,12 @@ bool PipelineFragmentContext::_close_fragment_instance() {
 }
 
 void PipelineFragmentContext::decrement_running_task(PipelineId pipeline_id) {
-    // If all tasks of this pipeline has been closed, upstream tasks is never needed, and we just make those runnable here
+    // The last downstream task tells its upstream pipelines that it needs no more input.
     DCHECK(_pip_id_to_pipeline.contains(pipeline_id));
     if (_pip_id_to_pipeline[pipeline_id]->close_task()) {
         if (_dag.contains(pipeline_id)) {
             for (auto dep : _dag[pipeline_id]) {
-                _pip_id_to_pipeline[dep]->make_all_runnable(pipeline_id);
+                _pip_id_to_pipeline[dep]->request_early_termination(pipeline_id);
             }
         }
     }
@@ -2690,10 +2690,11 @@ size_t PipelineFragmentContext::get_revocable_size(bool* has_running_task) const
     // here to traverse the vector.
     for (const auto& task_instances : _tasks) {
         for (const auto& task : task_instances) {
-            if (task.first->is_running()) {
+            // Skip this pass if a worker is still updating the revocable memory snapshot.
+            auto execution_lock = task.first->try_acquire_execution_lock();
+            if (!execution_lock) {
                 LOG_EVERY_N(INFO, 50) << "Query: " << print_id(_query_id)
-                                      << " is running, task: " << (void*)task.first.get()
-                                      << ", is_running: " << task.first->is_running();
+                                      << " has a busy task: " << task.first->task_name();
                 *has_running_task = true;
                 return 0;
             }

@@ -5776,12 +5776,13 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
         bool no_budget = false;
         bool coalesce = false;
         bool peer_fill = false;
+        bool coarse_hit = false;
     };
     // NOLINTNEXTLINE(readability-function-cognitive-complexity): Check the same split lifecycle on hits and misses.
     auto scan = [&](const std::string& endpoint, Scan scenario = {},
                     const std::function<void()>& before_eof = {}) {
-        const auto [hit, cancel_child, mixed, serial, filters_ready, no_budget, coalesce,
-                    peer_fill] = scenario;
+        const auto [hit, cancel_child, mixed, serial, filters_ready, no_budget, coalesce, peer_fill,
+                    coarse_hit] = scenario;
         const uint8_t marker = identity == std::string(32, 'b') ? 2 : 1;
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
@@ -5906,7 +5907,14 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
                 ASSERT_EQ(ctx->fine, options.condition_cache_split_context->fine);
                 if (ctx->fine) ctx->fine->keep[child * 256] = marker;
             }
-            if (hit && filters_ready && !no_budget && !small_cache) {
+            if (coarse_hit) {
+                // The serial reader marked only the first of the two granules.
+                ASSERT_TRUE(ctx->is_hit);
+                EXPECT_EQ(ctx->base_granule, base);
+                ASSERT_TRUE(ctx->filter_result);
+                EXPECT_EQ(*ctx->filter_result, (std::vector<bool> {true, false}));
+                EXPECT_FALSE(ctx->fine);
+            } else if (hit && filters_ready && !no_budget && !small_cache) {
                 ASSERT_TRUE(ctx->fine);
                 EXPECT_EQ(ctx->fine->keep[0], marker);
                 EXPECT_EQ(ctx->fine->keep[256], marker);
@@ -5931,9 +5939,11 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
     };
     // A disabled RF can become ready without changing the predicate digest. Let the
     // ready peer publish between the pending reader's miss and its coarse publication.
-    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.serial = true, .filters_ready = false},
-                                 [&] { scan("late.example"); }));
-    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.hit = true}));
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.serial = true, .filters_ready = false}, [&] {
+        ASSERT_NO_FATAL_FAILURE(scan("late.example"));
+        ASSERT_NO_FATAL_FAILURE(scan("late.example", {.hit = true}));
+    }));
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.hit = true, .coarse_hit = true}));
     scan("merged.example", {.coalesce = true});
     scan("limited.example", {.no_budget = true});
     scan("limited.example", {.hit = true, .no_budget = true});
@@ -5971,20 +5981,18 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
     scan("disabled.example");
 }
 
-TEST(NativeTableReaderTest, ConditionCacheFineSurvivesCompetingCoarseFill) {
+TEST(NativeTableReaderTest, ConditionCacheCompetingFillsPublishWholeEntries) {
     ScopedConditionCacheForTest cache;
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
     for (int order : {0, 1, 2}) {
         segment_v2::ConditionCache::ExternalCacheKey key("race", 1, 1, order, 0, 1, 1);
-        key.may_have_fine = true;
+        auto coarse_only = std::make_shared<std::vector<bool>>(2, true);
         auto coarse = std::make_shared<std::vector<bool>>(2, true);
         auto fine = FineFilter::create(4, 2, tracker);
         ASSERT_TRUE(fine);
         fine->keep[0] = 1;
         // Both readers missed before either published. Exercise both orders and a race.
-        auto publish_coarse = [&] {
-            cache.get()->insert(key, std::make_shared<std::vector<bool>>(2, true), 4);
-        };
+        auto publish_coarse = [&] { cache.get()->insert(key, coarse_only, 4); };
         if (order == 2) {
             std::barrier start(2);
             auto writer = std::async(std::launch::async, [&] {
@@ -6001,8 +6009,13 @@ TEST(NativeTableReaderTest, ConditionCacheFineSurvivesCompetingCoarseFill) {
         }
         segment_v2::ConditionCacheHandle handle;
         ASSERT_TRUE(cache.get()->lookup(key, &handle));
-        EXPECT_EQ(handle.get_filter_result(), coarse);
-        EXPECT_EQ(handle.get_fine(), fine);
+        // Either writer can win the race, but the hint must belong to the winning bitmap.
+        const auto result = handle.get_filter_result();
+        ASSERT_TRUE(result == coarse || result == coarse_only);
+        if (order == 0) EXPECT_EQ(result, coarse);
+        if (order == 1) EXPECT_EQ(result, coarse_only);
+        EXPECT_EQ(handle.get_base_granule(), 4);
+        EXPECT_EQ(handle.get_fine(), result == coarse ? fine : nullptr);
         EXPECT_EQ(tracker->consumption(), 0);
     }
 }
@@ -6179,7 +6192,7 @@ TEST(NativeTableReaderTest, ConditionCacheFoldsExactOnShrink) {
     EXPECT_EQ(cache.get()->_fine_builders->consumption(), 0);
 }
 
-TEST(NativeTableReaderTest, ConditionCachePublicationPreservesPrecisionAndLruOrder) {
+TEST(NativeTableReaderTest, ConditionCachePublicationUsesLruAdmissionAndReplacement) {
     ScopedCacheManagerForTest registry;
     segment_v2::ConditionCache cache(1024 * 1024, 1);
     auto* shard = static_cast<ShardedLRUCache*>(cache._cache.get())->_shards[0];
@@ -6196,53 +6209,42 @@ TEST(NativeTableReaderTest, ConditionCachePublicationPreservesPrecisionAndLruOrd
     exact->keep[0] = 1;
     cache.insert(key, coarse, 4, exact);
     cache.insert(peer, coarse, 4);
-    // Discarding a late coarse fill must not count as a lookup or promote the old key.
+    // At capacity, LRU-K rejects the first competing insert without promoting the key.
+    const auto usage = cache.get_usage();
+    cache.adjust_capacity_weighted(static_cast<double>(usage) / cache.get_capacity());
+    ASSERT_EQ(cache.get_capacity(), usage);
     cache.insert(key, coarse, 4);
+    EXPECT_EQ(cache.get_usage(), usage);
+    EXPECT_EQ(shard->get_stampede_count(), 0);
+    ASSERT_NE(shard->_lru_normal.next, &shard->_lru_normal);
+    EXPECT_EQ(shard->_lru_normal.next->key().to_string(), key.encode());
+
+    // With space available, even a less selective grouped hint replaces the exact entry.
+    cache.adjust_capacity_weighted(1.0);
+    cache.insert(key, coarse, 4, grouped);
+    EXPECT_EQ(cache.get_usage(), usage - exact->bytes + grouped->bytes);
+    EXPECT_EQ(shard->get_stampede_count(), 1);
     EXPECT_EQ(shard->get_lookup_count(), 0);
     EXPECT_EQ(shard->get_hit_count(), 0);
     EXPECT_EQ(shard->get_miss_count(), 0);
     ASSERT_NE(shard->_lru_normal.next, &shard->_lru_normal);
-    EXPECT_EQ(shard->_lru_normal.next->key().to_string(), key.encode());
-    const auto usage = cache.get_usage();
-    cache.insert(key, coarse, 4, std::move(grouped));
-    EXPECT_EQ(cache.get_usage(), usage);
-    EXPECT_EQ(shard->get_lookup_count(), 0);
-    {
-        segment_v2::ConditionCacheHandle handle;
-        ASSERT_TRUE(cache.lookup(key, &handle));
-        EXPECT_EQ(handle.get_fine(), exact);
-    }
+    EXPECT_EQ(shard->_lru_normal.next->key().to_string(), peer.encode());
+    segment_v2::ConditionCacheHandle reader;
+    ASSERT_TRUE(cache.lookup(key, &reader));
+    EXPECT_EQ(reader.get_fine(), grouped);
     EXPECT_EQ(shard->get_hit_count(), 1);
-    // A disjoint span does not compete on precision. A later exact fill can upgrade it.
-    auto other = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
-    ASSERT_TRUE(other && other->initialize());
-    other->keep[0] = 1;
-    cache.insert(key, coarse, 6, other);
-    {
-        segment_v2::ConditionCacheHandle handle;
-        ASSERT_TRUE(cache.lookup(key, &handle));
-        EXPECT_EQ(handle.get_fine(), other);
-    }
-    auto upgrade = FineFilter::create(6, 2, query);
-    ASSERT_TRUE(upgrade);
-    memset(upgrade->keep.get(), 0, 16);
-    upgrade->keep[0] = 1;
-    cache.insert(key, coarse, 6, upgrade);
-    {
-        segment_v2::ConditionCacheHandle handle;
-        ASSERT_TRUE(cache.lookup(key, &handle));
-        EXPECT_EQ(handle.get_fine(), upgrade);
-    }
-    // Different batch sizes can leave the second granule unknown in the exact hint
-    // but prove its last 1024 rows empty in the grouped hint.
-    auto more = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
-    ASSERT_TRUE(more && more->initialize());
-    more->keep[0] = 1;
-    memset(more->keep.get() + 24, 0, 8);
-    cache.insert(key, coarse, 6, more);
+
+    // A reader can still use its old span after a new exact fill replaces it.
+    auto next = FineFilter::create(6, 2, query);
+    ASSERT_TRUE(next);
+    next->keep[0] = 1;
+    cache.insert(key, coarse, 6, next);
     segment_v2::ConditionCacheHandle handle;
     ASSERT_TRUE(cache.lookup(key, &handle));
-    EXPECT_EQ(handle.get_fine(), more);
+    EXPECT_EQ(handle.get_base_granule(), 6);
+    EXPECT_EQ(handle.get_fine(), next);
+    EXPECT_EQ(reader.get_base_granule(), 4);
+    EXPECT_EQ(reader.get_fine(), grouped);
 }
 
 TEST(NativeTableReaderTest, ConditionCacheFineProtectsBothResizePaths) {

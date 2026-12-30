@@ -22,15 +22,24 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -44,11 +53,30 @@ public class IvmDeltaRewriter {
     private final IvmDeltaRewriteHelper helper = IvmDeltaRewriteHelper.INSTANCE;
 
     /**
+     * Prunes the MV apply scan's selected partitions using the pinned delta stream scans in the
+     * rewritten incremental refresh plan (called in cloud mode after read states are installed).
+     */
+    public static Plan pruneApplyMvPartitions(Plan plan, MTMV mtmv) {
+        return IvmAggDeltaHandler.pruneApplyMvPartitions(plan, mtmv);
+    }
+
+    /**
      * Generates the rewritten sink child for the analyzer rule path.
      * The input sink child may already contain bind-sink adapter projects.
      */
     public Plan generateIncrRefreshPlan(Plan sinkChild, IvmRewriteResult rewriteResult,
             IvmRewriteContext rewriteContext, ConnectContext connectContext) {
+        return generateIncrRefreshPlan(sinkChild, rewriteResult, rewriteContext, connectContext,
+                Collections.emptyMap());
+    }
+
+    /**
+     * Generates the rewritten sink child for the analyzer rule path with an optional mapping from
+     * MV physical column names to expressions over the normalized root's output slots.
+     */
+    public Plan generateIncrRefreshPlan(Plan sinkChild, IvmRewriteResult rewriteResult,
+            IvmRewriteContext rewriteContext, ConnectContext connectContext,
+            Map<String, Expression> externalColumnMapping) {
         IvmIncrRefreshContext refreshContext = new IvmIncrRefreshContext(
                 rewriteContext.getMtmv(), connectContext, rewriteResult,
                 rewriteContext.isIncludeExhaustedStreams());
@@ -64,20 +92,24 @@ public class IvmDeltaRewriter {
                     "an append-only detail MV holds no aggregate");
             Optional<Plan> deltaPlan = IvmDupDeltaRewriter.generateIncrRefreshPlan(sinkChild, refreshContext,
                     rewriteContext.getIncrementalScopePartitionIds());
-            Plan resultPlan = deltaPlan.orElseGet(() -> emptyDeltaPlan(sinkChild, refreshContext));
             if (rewriteContext.isDryRun()) {
-                return helper.alignDryRunOutputNames(resultPlan, refreshContext.getMtmv().getInsertedColumnNames());
+                return deltaPlan.isPresent()
+                        ? helper.finalizeDetailDryRunQuery(
+                                sinkChild, deltaPlan.get(), refreshContext, externalColumnMapping)
+                        : emptyDetailDryRunPlan(sinkChild, refreshContext, externalColumnMapping);
             }
-            return resultPlan;
+            return deltaPlan.orElseGet(() -> emptyDeltaPlan(sinkChild, refreshContext));
         }
         Pair<Plan, List<LogicalProject<?>>> prefixChain = helper.detachAdaptProjectChain(sinkChild);
         Plan rootPlan = prefixChain.first;
         long sequencePrefix = refreshContext.getMtmv().getNextSequencePrefix();
-        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(rootPlan, refreshContext, sequencePrefix,
-                rewriteContext.getIncrementalScopePartitionIds());
+        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(sinkChild, refreshContext,
+                sequencePrefix, rewriteContext.getIncrementalScopePartitionIds());
         Optional<IvmDeltaRewriteResult> deltaResult = rewriteDelta(rootPlan, refreshContext, rewriteState);
         if (!deltaResult.isPresent()) {
-            return emptyDeltaPlan(sinkChild, refreshContext);
+            return rewriteContext.isDryRun()
+                    ? emptyDryRunPlan(sinkChild, refreshContext, externalColumnMapping)
+                    : emptyDeltaPlan(sinkChild, refreshContext);
         }
         // A non-empty delta reaches this point, and only an aggregate delta joins the MV's
         // old rows with the new delta. If the previous refresh txn committed but its data is
@@ -102,7 +134,7 @@ public class IvmDeltaRewriter {
         if (!refreshContext.getRewriteResult().isDeterministic(rootRowId)) {
             mergedResult = helper.wrapDmlFactorWithRootNonDetGuard(mergedResult);
         }
-        return helper.finalizeQuery(prefixChain, mergedResult, refreshContext);
+        return helper.finalizeQuery(prefixChain, mergedResult, refreshContext, externalColumnMapping);
     }
 
     /**
@@ -112,6 +144,81 @@ public class IvmDeltaRewriter {
         return new LogicalEmptyRelation(
                 refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
                 sinkChild.getOutput());
+    }
+
+    /**
+     * Builds an empty dry-run relation whose schema matches the finalized physical dry-run output
+     * ({@code insertedColumns} plus {@code __DORIS_SEQUENCE_COL__} and {@code __DORIS_DELETE_SIGN__}),
+     * so zero-row previews expose the same result-set headers as populated previews.
+     */
+    private Plan emptyDryRunPlan(Plan sinkChild, IvmIncrRefreshContext refreshContext,
+            Map<String, Expression> externalColumnMapping) {
+        MTMV mtmv = refreshContext.getMtmv();
+        List<String> insertedColumns = mtmv.getInsertedColumnNames();
+        Column seqCol = mtmv.getColumn(Column.SEQUENCE_COL);
+        if (insertedColumns.isEmpty() || seqCol == null) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        ImmutableList.Builder<NamedExpression> outputs = buildEmptyDryRunInsertedOutputs(
+                mtmv, insertedColumns, externalColumnMapping, 2);
+        if (outputs == null) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.SEQUENCE_COL,
+                DataType.fromCatalogType(seqCol.getType()), seqCol.isAllowNull(), ImmutableList.of()));
+        outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.DELETE_SIGN,
+                TinyIntType.INSTANCE, false, ImmutableList.of()));
+        return new LogicalEmptyRelation(
+                refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
+                outputs.build());
+    }
+
+    /**
+     * Builds an empty dry-run relation for an append-only detail MV matching its visible column schema,
+     * target types, and slot origin metadata.
+     */
+    private Plan emptyDetailDryRunPlan(Plan sinkChild, IvmIncrRefreshContext refreshContext,
+            Map<String, Expression> externalColumnMapping) {
+        MTMV mtmv = refreshContext.getMtmv();
+        List<String> insertedColumns = mtmv.getInsertedColumnNames();
+        if (insertedColumns.isEmpty()) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        ImmutableList.Builder<NamedExpression> outputs = buildEmptyDryRunInsertedOutputs(
+                mtmv, insertedColumns, externalColumnMapping, 0);
+        if (outputs == null) {
+            return emptyDeltaPlan(sinkChild, refreshContext);
+        }
+        return new LogicalEmptyRelation(
+                refreshContext.getConnectContext().getStatementContext().getNextRelationId(),
+                outputs.build());
+    }
+
+    private ImmutableList.Builder<NamedExpression> buildEmptyDryRunInsertedOutputs(MTMV mtmv,
+            List<String> insertedColumns, Map<String, Expression> externalColumnMapping, int extraCapacity) {
+        ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
+                insertedColumns.size() + extraCapacity);
+        for (String colName : insertedColumns) {
+            Column col = mtmv.getColumn(colName);
+            if (col == null) {
+                return null;
+            }
+            DataType targetType = DataType.fromCatalogType(col.getType());
+            Expression sourceExpr = externalColumnMapping.get(colName);
+            Expression effectiveExpr = sourceExpr != null
+                    ? helper.coerceToSinkColumnType(sourceExpr, targetType)
+                    : null;
+            if (effectiveExpr instanceof SlotReference) {
+                outputs.add(((SlotReference) effectiveExpr)
+                        .withExprId(StatementScopeIdGenerator.newExprId())
+                        .withName(colName));
+            } else {
+                DataType effectiveType = effectiveExpr != null ? effectiveExpr.getDataType() : targetType;
+                outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), colName,
+                        effectiveType, col.isAllowNull(), ImmutableList.of()));
+            }
+        }
+        return outputs;
     }
 
     Optional<IvmDeltaRewriteResult> rewriteDelta(Plan plan, IvmIncrRefreshContext ctx,

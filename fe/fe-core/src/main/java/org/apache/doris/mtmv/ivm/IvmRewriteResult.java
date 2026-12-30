@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import com.google.common.base.Preconditions;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,10 +47,12 @@ public class IvmRewriteResult {
     private IvmPlanSignature planSignature;
     private boolean normalizeRewritten;
     private boolean incrRefreshRewritten;
+    private boolean canPruneApplyMvPartitions;
     private List<Slot> identityKeySlots;
     // Maps derived identity-key ExprIds (aliases or hidden key carriers created by projects/sinks)
     // back to their originating key slot so downstream apply joins resolve them by slot identity.
     private Map<ExprId, Slot> identityKeySources = Collections.emptyMap();
+    private final Map<ExprId, ExprId> identityKeyOriginByExprId = new HashMap<>();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
     // statement builds is created with. Fixed while the MV is created and read back from its own
     // key model on every later statement, which is why it is carried per statement: CREATE has no
@@ -126,6 +129,14 @@ public class IvmRewriteResult {
         this.incrRefreshRewritten = incrRefreshRewritten;
     }
 
+    public boolean canPruneApplyMvPartitions() {
+        return canPruneApplyMvPartitions;
+    }
+
+    public void setCanPruneApplyMvPartitions(boolean canPruneApplyMvPartitions) {
+        this.canPruneApplyMvPartitions = canPruneApplyMvPartitions;
+    }
+
     /** Returns the identity key slots computed during normalization, or null if not computed. */
     public List<Slot> getIdentityKeySlots() {
         return identityKeySlots;
@@ -142,6 +153,22 @@ public class IvmRewriteResult {
     public void setIdentityKeySources(Map<ExprId, Slot> identityKeySources) {
         this.identityKeySources = identityKeySources == null
                 ? Collections.emptyMap() : new LinkedHashMap<>(identityKeySources);
+    }
+
+    /** Records that a materialized or forwarding identity-key alias originated from {@code originalKeyExprId}. */
+    public void recordIdentityKeyOrigin(ExprId hiddenKeyExprId, ExprId originalKeyExprId) {
+        if (!hiddenKeyExprId.equals(originalKeyExprId)) {
+            identityKeyOriginByExprId.put(hiddenKeyExprId, originalKeyExprId);
+        }
+    }
+
+    /** Resolves a possibly materialized identity-key ExprId back to its original grouping/key slot ExprId. */
+    public ExprId resolveIdentityKeyOrigin(ExprId keyExprId) {
+        ExprId current = keyExprId;
+        while (identityKeyOriginByExprId.containsKey(current)) {
+            current = identityKeyOriginByExprId.get(current);
+        }
+        return current;
     }
 
     public KeysType getKeysType() {

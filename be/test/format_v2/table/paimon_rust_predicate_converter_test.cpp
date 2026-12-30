@@ -33,6 +33,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "core/types.h"
@@ -267,8 +268,9 @@ protected:
                 R"json({"id":1,"name":"b","type":"INT"},{"id":2,"name":"ts",)json"
                 R"json("type":"TIMESTAMP(6)"},{"id":3,"name":"amount",)json"
                 R"json("type":"DECIMAL(10, 2)"},{"id":4,"name":"d",)json"
-                R"json("type":"DOUBLE"},{"id":5,"name":"s","type":"STRING"}],)json"
-                R"json("highestFieldId":5,"partitionKeys":[],"primaryKeys":[],)json"
+                R"json("type":"DOUBLE"},{"id":5,"name":"ns","type":"TIMESTAMP(9)"},)json"
+                R"json({"id":6,"name":"s","type":"STRING"}],)json"
+                R"json("highestFieldId":6,"partitionKeys":[],"primaryKeys":[],)json"
                 R"json("options":{},"timeMillis":0})json";
         auto result = paimon_table_from_schema_json("/tmp/paimon_rust_predicate_converter_test",
                                                     kSchemaJson, "db", "t", "main", nullptr, 0);
@@ -284,12 +286,13 @@ protected:
         }
         _table.reset(result.table);
 
-        _column_names = {"a", "b", "ts", "amount", "d", "s"};
+        _column_names = {"a", "b", "ts", "amount", "d", "ns", "s"};
         _column_types = {make_nullable(std::make_shared<DataTypeInt32>()),
                          make_nullable(std::make_shared<DataTypeInt32>()),
                          datetimev2_type(),
                          decimal_type(),
                          double_type(),
+                         std::make_shared<DataTypeTimeStampNs>(),
                          string_type()};
     }
 
@@ -511,6 +514,24 @@ TEST_F(PaimonRustPredicateConverterTest, CastedNotInListValueIsNotPushed) {
     auto casted = std::make_shared<TestCastExpr>(make_nullable(std::make_shared<DataTypeInt64>()),
                                                  int_literal(1));
     EXPECT_EQ(push_expr(in_predicate(true, {slot_ref("a"), std::move(casted)})).get(), nullptr);
+}
+
+TEST_F(PaimonRustPredicateConverterTest, NanosecondComparisonsPreserveSignedBounds) {
+    auto type = std::make_shared<DataTypeTimeStampNs>();
+    for (int64_t ns : std::vector<int64_t> {INT64_MIN, -1, 0, 1, 123456789, INT64_MAX}) {
+        auto value = VLiteral::create_shared(
+                type, Field::create_field<TYPE_TIMESTAMP_NS>(TimeStampNsValue(ns)));
+        auto holder = convert_literal(value, type);
+        ASSERT_TRUE(holder.has_value());
+        EXPECT_EQ(holder->datum.tag, 10);
+        EXPECT_GE(holder->datum.int_val2, 0);
+        EXPECT_LT(holder->datum.int_val2, 1000000);
+        EXPECT_EQ(static_cast<__int128>(holder->datum.int_val) * 1000000 + holder->datum.int_val2,
+                  ns);
+        EXPECT_NE(push(TExprOpcode::EQ, slot_ref("ns", type), value).get(), nullptr);
+    }
+    EXPECT_EQ(push(TExprOpcode::EQ, slot_ref("ns", type), datetimev2_literal(123456)).get(),
+              nullptr);
 }
 
 // The sub-millisecond remainder must land in int_val2 (nanos) instead of being

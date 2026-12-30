@@ -41,7 +41,27 @@ public final class LanceConf {
 
     public static final long DEFAULT_ARROW_MEMORY_LIMIT_BYTES = 256L * 1024 * 1024;
 
+    /** Encoded ZoneMap index bytes one ordinary scan may read during planning; zero disables pruning. */
+    public static final String CONF_ZONEMAP_PRUNING_MAX_BYTES = "lance_zonemap_pruning_max_bytes";
+    public static final long DEFAULT_ZONEMAP_PRUNING_MAX_BYTES = 8L * 1024 * 1024;
+
     private LanceConf() {
+    }
+
+    public static long zoneMapPruningMaxBytes(ConnectorContext context) {
+        String configuredMaxBytes = ConnectorConf.get(context, CONF_ZONEMAP_PRUNING_MAX_BYTES, null,
+                String.valueOf(DEFAULT_ZONEMAP_PRUNING_MAX_BYTES));
+        long maxIndexReadBytes;
+        try {
+            maxIndexReadBytes = Long.parseLong(configuredMaxBytes.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(CONF_ZONEMAP_PRUNING_MAX_BYTES
+                    + " in lance.conf must be a non-negative number of bytes, but was '" + configuredMaxBytes + "'");
+        }
+        if (maxIndexReadBytes < 0) {
+            throw new IllegalArgumentException(CONF_ZONEMAP_PRUNING_MAX_BYTES + " must be non-negative");
+        }
+        return maxIndexReadBytes;
     }
 
     /** The Arrow memory limit of one catalog's metadata reads; see {@link #CONF_ARROW_MEMORY_LIMIT_BYTES}. */

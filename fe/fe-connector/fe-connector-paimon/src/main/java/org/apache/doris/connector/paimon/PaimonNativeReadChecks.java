@@ -1,0 +1,360 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.paimon;
+
+import org.apache.doris.connector.spi.DorisConnectorException;
+
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.table.source.QueryAuthSplit;
+import org.apache.paimon.table.source.RawFile;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.RowType;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+
+/** Checks physical files and historical schemas before native reads. */
+final class PaimonNativeReadChecks {
+    private final PaimonScanTableResolver tables;
+    private final Table table;
+    private final Supplier<Table> schemaTable;
+    private final PaimonTableHandle historyHandle;
+    private final boolean fallback;
+    private final Map<FileStoreTable, PaimonScanTableResolver.NativeCastChecks> branchChecks = new IdentityHashMap<>();
+    private final Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new IdentityHashMap<>();
+    private final PaimonScanProjection projection;
+    private final boolean requiresPaimonSdkReader;
+    private final Map<FileStoreTable, Boolean> branchTolerance = new IdentityHashMap<>();
+    final boolean tolerateFileErrors;
+    final boolean nativeBlob;
+    final List<Integer> blobDescriptorIds;
+    private final Map<Long, Boolean> orcVariantSchemas = new HashMap<>();
+
+    PaimonNativeReadChecks(PaimonScanTableResolver tables, Table table, PaimonTableHandle handle,
+            PaimonScanProjection projection, boolean forceJniScanner) {
+        this.projection = projection;
+        requiresPaimonSdkReader = handle.requiresPaimonSdkReader();
+        fallback = PaimonScanUtils.usesFallbackRead(table, handle);
+        // Only Paimon's Java reader distinguishes explicitly tolerated lost and corrupt files.
+        tolerateFileErrors = toleratesFileErrors(table);
+        // Raw PK descriptor columns also let JNI expose physical positions on tolerant scans.
+        boolean blobCandidate = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner && !fallback;
+        blobDescriptorIds = blobCandidate
+                ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames) : Collections.emptyList();
+        nativeBlob = blobCandidate && !tolerateFileErrors;
+        this.tables = tables;
+        this.table = table;
+        schemaTable = com.google.common.base.Suppliers.memoize(() -> requiresPaimonSdkReader
+                ? tables.withSchemaHistoryAuthentication(() -> tables.resolveTimestampHistoryTable(table, handle))
+                : tables.resolveSchemaDictTable(table, handle));
+        historyHandle = handle.isSystemTable() || fallback ? null : handle;
+    }
+
+    boolean canReadRawFiles(Optional<List<RawFile>> files) {
+        if (requiresPaimonSdkReader || !supportNativeReader(files)) {
+            return false;
+        }
+        // INT96 and ORC need an unambiguous schema dictionary to distinguish nanos from micros.
+        // Fallback branches may reuse schema IDs. Avro needs the SDK for nanosecond values.
+        if (projection.needsNanosecondReader && (fallback || !(schemaTable.get() instanceof FileStoreTable)
+                || files.get().stream().anyMatch(PaimonNativeReadChecks::isAvro))) {
+            return false;
+        }
+        // ORC files written before the projected Variant field was added can still be read natively.
+        if (!projection.variantFieldIds.isEmpty() && files.get().stream().anyMatch(file ->
+                file.path().toLowerCase().endsWith(".orc")
+                        && orcVariantSchemas.computeIfAbsent(file.schemaId(), this::hasPhysicalVariant))) {
+            return false;
+        }
+        // Raw BLOB reads require Parquet files with descriptor columns.
+        return !projection.hasBlob || (!blobDescriptorIds.isEmpty()
+                && files.get().stream().allMatch(file -> file.path().endsWith(".parquet")));
+    }
+
+    private static boolean toleratesFileErrors(Table source) {
+        CoreOptions options = CoreOptions.fromMap(source.options());
+        return options.scanIgnoreLostFile() || options.scanIgnoreCorruptFile();
+    }
+
+    boolean toleratesFileErrors(DataSplit split) {
+        if (!fallback || !(schemaTable.get() instanceof FileStoreTable source)) {
+            return tolerateFileErrors;
+        }
+        return branchTolerance.computeIfAbsent(resolveSplitTable(source, split),
+                PaimonNativeReadChecks::toleratesFileErrors);
+    }
+
+    boolean supportsAvroSplit(DataSplit split, List<RawFile> files) {
+        return files.stream().noneMatch(PaimonNativeReadChecks::isAvro)
+                || (!fallback && supportsJniPhysicalMetadata(split));
+    }
+
+    boolean requiresSdkCast(DataSplit split, List<RawFile> files) {
+        Set<Integer> readFieldIds = projection.readFieldIds;
+        if (readFieldIds.isEmpty() || !(schemaTable.get() instanceof FileStoreTable source)) {
+            return false;
+        }
+        FileStoreTable splitTable = resolveSplitTable(source, split);
+        PaimonScanTableResolver.NativeCastChecks casts = branchChecks.computeIfAbsent(splitTable, branch ->
+                tables.new NativeCastChecks(historyHandle, branch,
+                        nativeCastSchemas.computeIfAbsent(branch, ignored -> new HashMap<>()),
+                        () -> branchReadType(table.rowType(), branch, readFieldIds)));
+        return casts.requiresSdkCast(files, projection.readsTimestamp);
+    }
+
+    boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor) {
+        return readType.getFieldCount() == 0 || tables.supportsBlobAnchor(historyHandle, table, readType, anchor,
+                nativeCastSchemas.computeIfAbsent(table, ignored -> new HashMap<>()));
+    }
+
+    boolean supportsJniPhysicalMetadata(DataSplit split) {
+        if (!split.rawConvertible() || split.isStreaming()) {
+            return false;
+        }
+        // Match Paimon's PrimaryKeyTableRawFileSplitReadProvider eligibility, not convertToRawFiles().
+        return schemaTable.get().primaryKeys().isEmpty()
+                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
+    }
+
+    private boolean hasPhysicalVariant(long schemaId) {
+        return tables.withSchemaHistoryAuthentication(() -> {
+            // $ro reads files from its pinned base table, which owns their schema IDs.
+            if (!(schemaTable.get() instanceof FileStoreTable source)) {
+                return true;
+            }
+            TableSchema schema = source.schemaManager().schema(schemaId);
+            return schema == null || schema.fields().stream().anyMatch(field ->
+                    projection.variantFieldIds.contains(field.id())
+                            && PaimonScanProjection.containsVariant(field.type()));
+        });
+    }
+
+    static RowType branchReadType(RowType scanType, FileStoreTable branch, Set<Integer> readFieldIds) {
+        // Fallback schemas agree positionally, but field IDs and names may evolve independently.
+        RowType branchType = branch.rowType();
+        List<DataField> fields = new ArrayList<>();
+        for (int i = 0; i < scanType.getFieldCount(); i++) {
+            if (readFieldIds.contains(scanType.getFields().get(i).id())) {
+                fields.add(branchType.getFields().get(i));
+            }
+        }
+        return new RowType(fields);
+    }
+
+    static FileStoreTable resolveSplitTable(FileStoreTable table, Split split) {
+        FileStoreTable base = PaimonTableDecorators.unwrapToFallbackOrBase(table);
+        if (base instanceof FallbackReadFileStoreTable) {
+            FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) base;
+            while (split instanceof QueryAuthSplit auth) {
+                split = auth.split();
+            }
+            if (!(split instanceof FallbackReadFileStoreTable.FallbackSplit)) {
+                // A split planned through the pair's SnapshotReader (a file-creation-time read) comes from its
+                // wrapped branch.
+                return pair.wrapped();
+            }
+            boolean fallback = ((FallbackReadFileStoreTable.FallbackSplit) split).isFallback();
+            // Match the SDK reader's branch selection before reading either options or historical schemas.
+            return PaimonReaderOptions.isWrappedFirst(pair) != fallback ? pair.wrapped() : pair.other();
+        }
+        return base;
+    }
+
+    /** Positions in the partition row of the partition columns that hold binary values. */
+    static int[] binaryPartitionFields(Table table) {
+        RowType partitionType = table.rowType().project(table.partitionKeys());
+        return java.util.stream.IntStream.range(0, partitionType.getFieldCount()).filter(field -> {
+            DataTypeRoot typeRoot = partitionType.getTypeAt(field).getTypeRoot();
+            return typeRoot == DataTypeRoot.BINARY || typeRoot == DataTypeRoot.VARBINARY;
+        }).toArray();
+    }
+
+    /**
+     * Paimon finds the files of a partition under the directory its values name. With {@code partition.legacy-name}
+     * = true, the default, it names a partition after the string of each value, which for a non-NULL binary value
+     * is the Java array object ({@code [B@1b6d3586}) rather than its bytes, and every resolution of the name
+     * differs. A file written under such a name, or looked up under one, is never found: Paimon's own read fails,
+     * while the BE skips a missing file of an external table and would silently drop the partition's rows. A file
+     * with an external path is found by the path its metadata records. A system wrapper reports the options of the
+     * main branch while a fallback split is planned and read under its own branch, so the options and schemas come
+     * from the branch that produced the split; for the wrappers read through JNI that branch is resolved from the
+     * pinned source of the wrapper.
+     *
+     * <p>The schema a file refers to does not prove how the file was named, because dynamic options
+     * ({@code spark.paimon.*}, Flink hints, {@code Table.copy}) keep the schema ID: a file whose schema uses legacy
+     * names fails only if it is also missing at its planned path. With {@code index-file-in-data-file-dir} = true, a
+     * deletion vector written without an external data path is looked up under the directory of its partition too,
+     * whatever the path of its data file, and the BE skips the whole data file when it cannot open the deletion
+     * vector, so every deletion vector must exist. Each path is checked once per scan.
+     */
+    void checkBinaryPartitionFiles(PaimonTableHandle handle, Table table, DataSplit split,
+            int[] binaryPartitionFields,
+            Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas, Map<String, Boolean> fileExistence) {
+        BinaryRow partition = split.partition();
+        OptionalInt nonNullField = Arrays.stream(binaryPartitionFields)
+                .filter(field -> !partition.isNullAt(field)).findFirst();
+        if (!nonNullField.isPresent()) {
+            return;
+        }
+        int binaryField = nonNullField.getAsInt();
+        FileStoreTable splitTable = schemaTable.get() == null
+                ? null : resolveSplitTable((FileStoreTable) schemaTable.get(), split);
+        Table optionsTable = splitTable == null ? table : splitTable;
+        CoreOptions options = CoreOptions.fromMap(optionsTable.options());
+        boolean legacyLookup = options.legacyPartitionName();
+        // Deletion vectors under the table's index directory do not depend on partition names. The option is
+        // immutable, so every writer of the table used this value.
+        List<DeletionFile> deletionFiles = options.indexFileInDataFileDir() ? split.deletionFiles().orElse(null) : null;
+        List<DataFileMeta> files = split.dataFiles();
+        for (int i = 0; i < files.size(); i++) {
+            DataFileMeta file = files.get(i);
+            // The SDK can skip a missing data file, but a missing delete mask could resurrect rows.
+            if (!options.scanIgnoreLostFile() && !file.externalPath().isPresent()) {
+                if (legacyLookup) {
+                    throw binaryPartitionReadError(handle, "the table uses legacy partition names"
+                            + " ('partition.legacy-name' = 'true'), under which Paimon names partition "
+                            + binaryPartitionName(table, partition, binaryField) + " after a Java array object"
+                            + " rather than its bytes, so the files of the partition are never found");
+                }
+                if (splitTable != null && legacyPartitionNameSchemas
+                        .computeIfAbsent(splitTable, ignored -> new HashMap<>())
+                        .computeIfAbsent(file.schemaId(), id -> tables.withSchemaHistoryAuthentication(() -> CoreOptions
+                                .fromMap(splitTable.schemaManager().schema(id).options()).legacyPartitionName()))
+                        && !fileExists(optionsTable.fileIO(), split.bucketPath() + "/" + file.fileName(),
+                                fileExistence)) {
+                    throw binaryPartitionReadError(handle, "data file " + file.fileName() + " of partition "
+                            + binaryPartitionName(table, partition, binaryField) + " was written while the table"
+                            + " used legacy partition names ('partition.legacy-name' = 'true'), under which Paimon"
+                            + " names the partition after a Java array object rather than its bytes, so the file is"
+                            + " not under the directory of the partition");
+                }
+            }
+            DeletionFile deletionFile = deletionFiles == null ? null : deletionFiles.get(i);
+            if (deletionFile != null && !fileExists(optionsTable.fileIO(), deletionFile.path(), fileExistence)) {
+                throw binaryPartitionReadError(handle, "deletion vector file "
+                        + new Path(deletionFile.path()).getName() + " of data file " + file.fileName()
+                        + " of partition " + binaryPartitionName(table, partition, binaryField)
+                        + " does not exist: the table keeps index files with its data files"
+                        + " ('index-file-in-data-file-dir' = 'true'), so a deletion vector written without an external"
+                        + " path is looked up under the directory of its partition, and legacy partition names"
+                        + " ('partition.legacy-name' = 'true') name the partition after a Java array object rather"
+                        + " than its bytes");
+            }
+        }
+    }
+
+    private static String binaryPartitionName(Table table, BinaryRow partition, int binaryField) {
+        return table.partitionKeys().get(binaryField) + " = 0x"
+                + java.util.HexFormat.of().withUpperCase().formatHex(partition.getBinary(binaryField));
+    }
+
+    private static DorisConnectorException binaryPartitionReadError(PaimonTableHandle handle, String reason) {
+        return new DorisConnectorException("Cannot read Paimon table " + handle.getDatabaseName() + "."
+                + handle.getTableName() + ": " + reason + ". Paimon cannot read the partition either; a table with a"
+                + " binary partition column needs 'partition.legacy-name' = 'false' before its data is written");
+    }
+
+    private boolean fileExists(FileIO fileIO, String path, Map<String, Boolean> fileExistence) {
+        return fileExistence.computeIfAbsent(path, ignored -> tables.withSchemaHistoryAuthentication(() -> {
+            try {
+                return fileIO.exists(new Path(path));
+            } catch (IOException e) {
+                throw new DorisConnectorException("Failed to check whether Paimon file " + path + " exists", e);
+            }
+        }));
+    }
+
+    static boolean requiresOrcTimestampReader(Table table, Optional<List<RawFile>> rawFiles,
+            Set<Integer> readFieldIds, Map<Long, Boolean> schemaTimestamps) {
+        if (readFieldIds.isEmpty() || !rawFiles.isPresent()
+                || rawFiles.get().stream().noneMatch(f -> f.path().endsWith(".orc"))) {
+            return false;
+        }
+        FileStoreTable branch = (FileStoreTable) table;
+        RowType readType = new RowType(branch.rowType().getFields().stream()
+                .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
+        for (RawFile file : rawFiles.get()) {
+            if (file.path().endsWith(".orc") && schemaTimestamps.computeIfAbsent(file.schemaId(),
+                    id -> needsOrcTimestampCast(branch, readType, readFieldIds,
+                            () -> branch.schemaManager().schema(id).logicalRowType()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean needsOrcTimestampCast(FileStoreTable branch, RowType readType,
+            Set<Integer> readFieldIds, Supplier<RowType> loadHistory) {
+        boolean legacyLtz = new org.apache.paimon.options.Options(branch.options()).get(
+                org.apache.paimon.format.OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE);
+        if (!legacyLtz && !PaimonScanTableResolver.containsTimestampType(readType)) {
+            return false;
+        }
+        RowType historicalType = loadHistory.get();
+        // Only LTZ fields present in the file need timezone conversion. Native ORC also
+        // rounds nanoseconds before the precision cast, potentially crossing a second.
+        return (legacyLtz && readsTimestampLtz(historicalType, readFieldIds))
+                || PaimonScanTableResolver.hasTimestampPrecisionNarrowing(historicalType, readType, 7);
+    }
+
+    private static boolean readsTimestampLtz(RowType rowType, Set<Integer> readFieldIds) {
+        return rowType.getFields().stream().anyMatch(
+                field -> readFieldIds.contains(field.id()) && PaimonScanUtils.containsTimestampLtz(field.type()));
+    }
+
+    static boolean isAvro(RawFile file) {
+        return file.path().toLowerCase(Locale.ROOT).endsWith(".avro");
+    }
+
+    static boolean supportNativeReader(Optional<List<RawFile>> optRawFiles) {
+        if (!optRawFiles.isPresent() || optRawFiles.get().isEmpty()) {
+            return false;
+        }
+        for (RawFile file : optRawFiles.get()) {
+            String path = file.path().toLowerCase(Locale.ROOT);
+            if (!path.endsWith(".orc") && !path.endsWith(".parquet") && !path.endsWith(".avro")) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

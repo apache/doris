@@ -62,7 +62,7 @@ public class IcebergTimestampNsTest {
         Table table = catalog.createTable(TableIdentifier.of("db", "ns_sets"), schema, spec,
                 Collections.singletonMap("format-version", "3"));
         long modern = 1704164645123456789L;
-        List<Long> values = List.of(-1L, 1L, 2L, 1000L, modern, modern + 1, Long.MAX_VALUE);
+        List<Long> values = List.of(-1L, 0L, 1L, 2L, 1000L, modern, modern + 1, Long.MAX_VALUE);
         AppendFiles append = table.newAppend();
         for (long nanos : values) {
             PartitionData partition = new PartitionData(spec.partitionType());
@@ -76,6 +76,13 @@ public class IcebergTimestampNsTest {
         for (IcebergPredicateConverter.Mode mode : IcebergPredicateConverter.Mode.values()) {
             IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
                     table, table.schema(), ZoneId.of("Asia/Shanghai"), mode);
+            // Strict inequalities must distinguish adjacent nanoseconds on either side of the epoch.
+            ConnectorLiteral negative = new ConnectorLiteral(type, "1969-12-31 23:59:59.999999999");
+            ConnectorLiteral positive = new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001");
+            Assertions.assertEquals(List.of(-1L, 0L), plannedNanos(table, converter.convert(
+                    new ConnectorComparison(ConnectorComparison.Operator.LT, column, positive))));
+            Assertions.assertEquals(values.subList(1, values.size()), plannedNanos(table, converter.convert(
+                    new ConnectorComparison(ConnectorComparison.Operator.GT, column, negative))));
             for (List<Long> wanted : List.of(List.of(1L, 2L), List.of(-1L, modern, modern + 1, Long.MAX_VALUE))) {
                 List<ConnectorExpression> literals = new ArrayList<>();
                 for (long nanos : wanted) {
@@ -104,7 +111,7 @@ public class IcebergTimestampNsTest {
             options.add(new ConnectorLiteral(type, LocalDateTime.ofEpochSecond(0, nanos, ZoneOffset.UTC)));
         }
         ConnectorIn in = new ConnectorIn(column, options, false);
-        Assertions.assertEquals(List.of(1L, 2L, 1000L), plannedNanos(table, scan.convert(in)));
+        Assertions.assertEquals(List.of(0L, 1L, 2L, 1000L), plannedNanos(table, scan.convert(in)));
         Assertions.assertEquals(List.of(-1L, modern, modern + 1, Long.MAX_VALUE),
                 plannedNanos(table, scan.convert(new ConnectorNot(in))));
 

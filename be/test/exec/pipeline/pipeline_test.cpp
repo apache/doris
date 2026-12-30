@@ -371,7 +371,7 @@ TEST_F(PipelineTest, HAPPY_PATH) {
         // Blocked by exchange read dependency due to no data reached.
         EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->execute(&eos), Status::OK());
         EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_opened, true);
-        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wake_up_early ||
+        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_early_termination_requested() ||
                           _pipeline_tasks[cur_pipe->id()].back()->_eos || eos,
                   false);
     }
@@ -396,7 +396,7 @@ TEST_F(PipelineTest, HAPPY_PATH) {
         EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                               [](const auto& dep) { return dep->ready(); }),
                   false);
-        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wake_up_early ||
+        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_early_termination_requested() ||
                           _pipeline_tasks[cur_pipe->id()].back()->_eos || eos,
                   false);
     }
@@ -429,7 +429,7 @@ TEST_F(PipelineTest, HAPPY_PATH) {
         EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                               [](const auto& dep) { return dep->ready(); }),
                   true);
-        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wake_up_early ||
+        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_early_termination_requested() ||
                           _pipeline_tasks[cur_pipe->id()].back()->_eos || eos,
                   false);
         EXPECT_EQ(std::all_of(write_dependencies.cbegin(), write_dependencies.cend(),
@@ -459,7 +459,7 @@ TEST_F(PipelineTest, HAPPY_PATH) {
         EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                               [](const auto& dep) { return dep->ready(); }),
                   false);
-        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wake_up_early ||
+        EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_early_termination_requested() ||
                           _pipeline_tasks[cur_pipe->id()].back()->_eos || eos,
                   false);
         EXPECT_EQ(std::all_of(write_dependencies.cbegin(), write_dependencies.cend(),
@@ -1178,12 +1178,12 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
             sink_local_state._finish_dependency->add();
         }
         // Notify the build after EOS while its RF size sync is still pending.
-        _pipelines[1]->make_all_runnable(_pipelines[0]->id());
+        _pipelines[1]->request_early_termination(_pipelines[0]->id());
         for (int j = 0; j < parallelism; j++) {
             auto& sink_local_state = _runtime_states[1][j]
                                              ->get_sink_local_state()
                                              ->cast<HashJoinBuildSinkLocalState>();
-            EXPECT_FALSE(_pipeline_tasks[1][j]->_wake_up_early.load());
+            EXPECT_FALSE(_pipeline_tasks[1][j]->_early_termination_requested());
             EXPECT_FALSE(sink_local_state._finish_dependency->ready());
             sink_local_state._finish_dependency->sub();
             auto wrapper =

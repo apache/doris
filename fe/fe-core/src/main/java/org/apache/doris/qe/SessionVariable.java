@@ -3197,7 +3197,8 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_READER,
             fuzzy = true,
-            description = "Prefer paimon-rust for eligible Paimon reads")
+            description = "Allow paimon-rust for eligible vector scans and for ordinary Paimon scans "
+                    + "when native reading is unavailable")
     private boolean enablePaimonRustReader = false;
 
     @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_WRITER, needForward = true,
@@ -3264,6 +3265,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String LANCE_FRAGMENTS_PER_SPLIT = "lance_fragments_per_split";
 
     /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
+    public static final String ENABLE_LANCE_ZONEMAP_PRUNING = "enable_lance_zonemap_pruning";
+
+    /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
     public static final String ENABLE_LANCE_LAZY_MATERIALIZATION = "enable_lance_lazy_materialization";
 
     @VarAttrDef.VarAttr(name = FLUSS_UNION_READ_MODE,
@@ -3282,6 +3286,11 @@ public class SessionVariable implements Serializable, Writable {
                     + "a positive value groups that many fragments per split, bypassing scalar index segment "
                     + "scans. Does not affect vector or full-text searches")
     public int lanceFragmentsPerSplit = 0;
+
+    @VarAttrDef.VarAttr(name = ENABLE_LANCE_ZONEMAP_PRUNING, needForward = true,
+            description = "Enable FE fragment pruning with Lance ZoneMap statistics for ordinary scans. "
+                    + "Disabled by default; enabled scans still obey the Lance plugin's index read byte budget")
+    public boolean enableLanceZoneMapPruning = false;
 
     @VarAttrDef.VarAttr(name = ENABLE_LANCE_LAZY_MATERIALIZATION, needForward = true,
             description = "Whether Lance vector_search and full_text_search read the columns that only the result "

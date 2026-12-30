@@ -79,6 +79,30 @@ public class PluginDrivenScanNodeScanProviderSelectionTest {
     }
 
     @Test
+    public void publishedProtectionRemainsStableAcrossMixedNativeFormats() {
+        TFileFormatType[] protectedFormats = {TFileFormatType.FORMAT_PARQUET_PME,
+                TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, TFileFormatType.FORMAT_AVRO_ENCRYPTED};
+        for (TFileFormatType initial : protectedFormats) {
+            PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+            TFileScanRangeParams params = new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_JNI);
+            Deencapsulation.setField(node, "params", params);
+            ConnectorScanRange scanRange = Mockito.mock(ConnectorScanRange.class);
+            Mockito.when(scanRange.getSplitIdentity()).thenReturn("");
+            PluginDrivenSplit split = new PluginDrivenSplit(scanRange);
+            node.setScanParams(new TFileRangeDesc().setFormatType(initial), split);
+            Assertions.assertEquals(initial, params.getFormatType());
+            for (TFileFormatType physical : protectedFormats) {
+                TFileRangeDesc range = new TFileRangeDesc().setFormatType(physical);
+                node.setScanParams(range, split);
+                Assertions.assertEquals(initial, params.getFormatType(),
+                        "A background lazy producer must not mutate the published protection marker");
+                Assertions.assertEquals(physical, range.getFormatType(),
+                        "Each range retains its physical reader independently of shared protection");
+            }
+        }
+    }
+
+    @Test
     public void resolvesProviderForCurrentHandle() {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
 

@@ -24,14 +24,14 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
-import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
@@ -42,19 +42,21 @@ import java.util.Objects;
 /**
  * Aggregate inputs into the nested function's serialized state.
  */
-public class CombineCombinator extends AggregateFunction
-        implements AlwaysNotNullable, Combinator.StateProducer, RollUpTrait, RewriteWhenAnalyze {
+public class CombineCombinator extends NullableAggregateFunction
+        implements Combinator.StateProducer, RollUpTrait, RewriteWhenAnalyze {
 
     private final AggregateFunction nested;
 
     /** Constructor of CombineCombinator. */
     public CombineCombinator(List<Expression> arguments, AggregateFunction nested) {
-        super(nested.getName() + AggCombinerFunctionBuilder.COMBINE_SUFFIX, arguments);
+        super(nested.getName() + AggCombinerFunctionBuilder.COMBINE_SUFFIX, false,
+                nested instanceof NullableAggregateFunction && ((NullableAggregateFunction) nested).isAlwaysNullable(),
+                arguments);
         checkArguments(arguments, nested);
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
     }
 
-    private CombineCombinator(AggregateFunctionParams functionParams, AggregateFunction nested) {
+    private CombineCombinator(NullableAggregateFunctionParams functionParams, AggregateFunction nested) {
         super(functionParams);
         checkArguments(functionParams.arguments, nested);
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
@@ -71,6 +73,22 @@ public class CombineCombinator extends AggregateFunction
                         "%s_combine doesn't support order by expression", nested.getName()));
             }
         }
+    }
+
+    @Override
+    public boolean nullable() {
+        return nested.nullable();
+    }
+
+    @Override
+    public CombineCombinator withAlwaysNullable(boolean alwaysNullable) {
+        // An empty global SUM_COMBINE is SQL NULL, while COUNT_COMBINE still produces a zero state.
+        // Keep the argument types in the serialized state independent of the grouping keys.
+        if (!(nested instanceof NullableAggregateFunction) || isAlwaysNullable() == alwaysNullable) {
+            return this;
+        }
+        return new CombineCombinator(getAlwaysNullableFunctionParams(alwaysNullable),
+                ((NullableAggregateFunction) nested).withAlwaysNullable(alwaysNullable));
     }
 
     @Override

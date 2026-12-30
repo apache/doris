@@ -589,6 +589,21 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         """)
         assertEquals(incrementalJni, incrementalAutomatic)
 
+        checkPaimonReaders { check ->
+            check("select id, old_name, victim, metric from ${topTable}@branch(top_cp0_branch)", topCp0Rows)
+            check("select id, old_name, victim, metric from ${topTable}@tag(top_cp0)", topCp0Rows)
+            check("""select id, old_name, note from ${pkTable} for version as of 'pk_cp0' order by id""",
+                    [[1,"alpha","old-note-1"],[2,"beta","old-note-2"]])
+            check("select id from ${pkTable} for version as of ${pkCpRenameDelete} where score>=10", [[1]])
+            // Compaction must preserve the delete and must not resurrect the dropped note field.
+            for (String ref : ["for version as of ${pkCpReadd}", ""]) {
+                check("select id,score,note from ${pkTable} ${ref} order by id",
+                        [[1,11,null],[3,3000000000L,3000]])
+                check("select id from ${pkTable} ${ref} where note is null", [[1]])
+                check("select count(*),sum(score) from ${pkTable} ${ref}", [[2,3000000011L]])
+            }
+        }
+
         // Scenario TC03/S16: partition pruning and renamed payloads bind to their own snapshots.
         assertEquals([[1, "p1", "old"], [2, "p2", "old"]],
                 sql("""

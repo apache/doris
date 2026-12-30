@@ -163,15 +163,20 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, SpilledProbeMakesTaskBlockable) {
     std::shared_ptr<MockPartitionedHashJoinSharedState> shared_state;
     _helper.create_probe_local_state(state, probe.get(), shared_state);
 
-    auto sink = _helper.pipeline_task->sink();
+    auto execution_lock = _helper.pipeline_task->try_acquire_execution_lock();
+    ASSERT_TRUE(execution_lock);
+    const auto& sink = _helper.pipeline_task->_sink;
     state->emplace_sink_local_state(sink->operator_id(),
                                     DummySinkLocalState::create_unique(sink.get(), state));
+
     shared_state->_is_spilled = false;
-    EXPECT_FALSE(_helper.pipeline_task->is_blockable());
+    EXPECT_FALSE(_helper.pipeline_task->_refresh_blockable_hint());
+    EXPECT_FALSE(_helper.pipeline_task->blockable_hint());
 
     shared_state->_is_spilled = true;
     EXPECT_FALSE(sink->is_blockable(state));
-    EXPECT_TRUE(_helper.pipeline_task->is_blockable());
+    EXPECT_TRUE(_helper.pipeline_task->_refresh_blockable_hint());
+    EXPECT_TRUE(_helper.pipeline_task->blockable_hint());
 }
 
 TEST_F(PartitionedHashJoinProbeOperatorTest, debug_string) {

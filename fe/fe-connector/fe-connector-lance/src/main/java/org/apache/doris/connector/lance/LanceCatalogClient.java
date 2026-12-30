@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.index.ConnectorIndex;
 import org.apache.doris.filesystem.properties.StorageProperties;
@@ -61,6 +62,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -104,6 +106,7 @@ final class LanceCatalogClient implements AutoCloseable {
     private final LanceCatalogProperties properties;
     private final Supplier<List<StorageProperties>> storageProperties;
     private final LongSupplier arrowMemoryLimitBytes;
+    private final LongSupplier zoneMapPruningMaxBytes;
     private final ResourceFactory resources;
     private final Ticker ticker;
     /** The catalog's secrets to strip from provider errors: its REST credentials and credential headers. */
@@ -124,15 +127,29 @@ final class LanceCatalogClient implements AutoCloseable {
                 Ticker.systemTicker());
     }
 
+    LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
+            LongSupplier arrowMemoryLimitBytes, LongSupplier zoneMapPruningMaxBytes) {
+        this(properties, storageProperties, arrowMemoryLimitBytes, new LanceResourceFactory(),
+                Ticker.systemTicker(), zoneMapPruningMaxBytes);
+    }
+
     /**
      * @param resources where each generation's allocator, namespace and Session come from
      * @param ticker the clock of the table-access cache
      */
     LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
             LongSupplier arrowMemoryLimitBytes, ResourceFactory resources, Ticker ticker) {
+        this(properties, storageProperties, arrowMemoryLimitBytes, resources, ticker,
+                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES);
+    }
+
+    private LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
+            LongSupplier arrowMemoryLimitBytes, ResourceFactory resources, Ticker ticker,
+            LongSupplier zoneMapPruningMaxBytes) {
         this.properties = properties;
         this.storageProperties = storageProperties;
         this.arrowMemoryLimitBytes = arrowMemoryLimitBytes;
+        this.zoneMapPruningMaxBytes = zoneMapPruningMaxBytes;
         this.resources = resources;
         this.ticker = ticker;
         this.catalogSecrets = properties.secretValues();
@@ -286,17 +303,69 @@ final class LanceCatalogClient implements AutoCloseable {
      */
     LanceIndexMetadata loadIndexMetadata(String dbName, String tableName, LanceTableMetadata metadata,
             LanceMetadataMetrics metrics) {
+        ReadState state = pinnedReadState(dbName, tableName, metadata);
+        return readTable(state, metrics, (generation, readAllocator, timer) -> {
+            try (Dataset dataset = openDataset(generation, readAllocator, state.access, state.version, timer)) {
+                return LanceIndexMetadata.read(dataset, timer);
+            }
+        });
+    }
+
+    private static ReadState pinnedReadState(String dbName, String tableName, LanceTableMetadata metadata) {
         ReadState state = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
                 dbName + "." + tableName);
         state.access = metadata.getAccess();
         state.version = OptionalLong.of(metadata.getVersion());
         // The version was selected on this branch already: a failure now is not a missing branch.
         state.branchExists = true;
-        return readTable(state, metrics, (generation, readAllocator, timer) -> {
-            try (Dataset dataset = openDataset(generation, readAllocator, state.access, state.version, timer)) {
-                return LanceIndexMetadata.read(dataset, timer);
-            }
-        });
+        return state;
+    }
+
+    long zoneMapPruningMaxBytes() {
+        return zoneMapPruningMaxBytes.getAsLong();
+    }
+
+    /** Batch all uncached columns in a single optional open of the already resolved version. */
+    Map<String, ColumnZoneMapStatistics> loadZoneMapStatistics(LanceTableHandle handle,
+            LanceTableMetadata metadata, LanceMetadataMetrics metrics, LanceZoneMapStatisticsReader reader) {
+        ReadState readState = pinnedReadState(handle.getDbName(), handle.getTableName(), metadata);
+        try {
+            return readTable(readState, metrics, (generation, readAllocator, timer) -> {
+                try (Dataset dataset = openDataset(generation, readAllocator, readState.access,
+                        readState.version, timer)) {
+                    return timer.measure(Stage.ZONEMAP_STATISTICS, () -> reader.read(dataset::getZonemapStats,
+                            e -> handleZoneMapFailure(readState, metadata, e)));
+                } catch (Exception e) {
+                    // Preserve cancellation before the general metadata read sanitizes provider exceptions.
+                    if (isZoneMapCancellation(e)) {
+                        throw new DorisConnectorException("Lance ZoneMap statistics read cancelled",
+                                new CancellationException());
+                    }
+                    throw e;
+                }
+            });
+        } catch (DorisConnectorException e) {
+            // Includes retirement before readTable enters the callback.
+            handleZoneMapFailure(readState, metadata, e);
+            return reader.cachedStatistics();
+        }
+    }
+
+    private static boolean isZoneMapCancellation(Exception e) {
+        if (ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0) {
+            Thread.currentThread().interrupt();
+        }
+        return Thread.currentThread().isInterrupted()
+                || ExceptionUtils.indexOfType(e, CancellationException.class) >= 0;
+    }
+
+    private void handleZoneMapFailure(ReadState state, LanceTableMetadata metadata, Exception e) {
+        if (isZoneMapCancellation(e)) {
+            throw new CancellationException("Lance ZoneMap statistics read cancelled");
+        }
+        LOG.warn("Failed to read Lance ZoneMap statistics for {} at version {}: {}", state.displayName(),
+                metadata.getVersion(), LanceErrorMessages.sanitize(e, metadata.getDatasetUri(),
+                        metadata.getLanceStorageOptions(), catalogSecrets));
     }
 
     /** The user indexes of the newest version of one table, as SHOW INDEX shows them. */
@@ -420,7 +489,8 @@ final class LanceCatalogClient implements AutoCloseable {
             List<LanceFragmentInfo> infos = new ArrayList<>();
             for (Fragment fragment : dataset.getFragments()) {
                 infos.add(new LanceFragmentInfo(Integer.toUnsignedLong(fragment.getId()),
-                        fragment.metadata().getNumRows(), fragment.metadata().getPhysicalRows()));
+                        fragment.metadata().getNumRows(), fragment.metadata().getPhysicalRows(),
+                        !fragment.metadata().getFiles().equals(fragment.metadata().getReferencedLanceFiles())));
             }
             return infos;
         });

@@ -1432,15 +1432,13 @@ Status NativeTableReader::_init_reader_condition_cache(const FileScanRequest& fi
     const auto cache_size = _condition_cache_source_range.has_value()
                                     ? _condition_cache_source_range->second
                                     : file.range_size;
-    const bool may_have_fine = _format == FileFormat::PARQUET && file.is_immutable &&
-                               !file_request.row_ids &&
-                               add_stable_s3_identity(*_system_properties, cache_digest) &&
-                               supports_fine_filter(file_request);
-    const bool fine = may_have_fine && _all_runtime_filters_applied_for_split;
+    const bool fine = _format == FileFormat::PARQUET && file.is_immutable &&
+                      !file_request.row_ids &&
+                      add_stable_s3_identity(*_system_properties, cache_digest) &&
+                      _all_runtime_filters_applied_for_split && supports_fine_filter(file_request);
     _condition_cache_key = segment_v2::ConditionCache::ExternalCacheKey(
             file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
             segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
-    _condition_cache_key.may_have_fine = may_have_fine;
     _condition_cache_initialized = true;
 
     segment_v2::ConditionCacheHandle handle;

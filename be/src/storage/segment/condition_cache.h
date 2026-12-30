@@ -22,7 +22,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -175,8 +174,6 @@ public:
         int64_t start_offset = 0;
         int64_t size = 0;
         uint8_t format_version = 0;
-        // Publication policy only. Pending and ready readers share the encoded key.
-        bool may_have_fine = true;
 
         [[nodiscard]] std::string encode() const {
             std::string key = path;
@@ -246,7 +243,6 @@ private:
     // Planning can use the last completed limit without waiting for a resize.
     size_t fine_entry_limit() const { return _fine_builders->limit() / _shards; }
 
-    std::array<std::mutex, 64> _publish_locks;
     std::shared_mutex _resize_guard;
     const uint32_t _shards;
     // In-flight hints share one bounded cache budget, independent of resident entries.

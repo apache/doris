@@ -1006,6 +1006,11 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             throws AnalysisException {
         if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
             PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) snapshot.get();
+            // The latest table can qualify for RANGE while this refresh pin only has LIST
+            // entries for scan statistics. Aligning an MV with those entries could drop valid ranges.
+            if (pin.getPartitionType() == PartitionType.UNPARTITIONED) {
+                throw new AnalysisException("Pinned snapshot cannot supply MV partitions for table " + getName());
+            }
             if (pin.isPartitionViewUnavailable() || pin.isPartitionViewMaterialized() && pin.isPartitionInvalid()) {
                 throw new AnalysisException("Partition view is unavailable for table " + getName());
             }

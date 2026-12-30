@@ -58,9 +58,10 @@ public class MTMVRelatedPartitionDescOnePartitionColGenerator implements MTMVRel
         // the key is mv related table, the value is map<partition name, partition item>
         Map<MTMVRelatedTableIf, Map<String, PartitionItem>> relatedPartitionItems = lastResult.getItems();
         for (Entry<MTMVRelatedTableIf, Map<String, PartitionItem>> entry : relatedPartitionItems.entrySet()) {
-            int relatedColPos = mvPartitionInfo.getPctColPos(entry.getKey());
+            MTMVRelatedTableIf table = entry.getKey();
+            int relatedColPos = mvPartitionInfo.getPctColPos(table, lastResult.resolveSnapshot(table));
             Map<PartitionKeyDesc, Set<String>> onePctRes = Maps.newHashMap();
-            Set<String> queryUsedPartitions = queryUsedPartitionMap.get(entry.getKey().getFullQualifiers());
+            Set<String> queryUsedPartitions = queryUsedPartitionMap.get(table.getFullQualifiers());
             for (Entry<String, PartitionItem> onePctEntry : entry.getValue().entrySet()) {
                 if (queryUsedPartitions != null && !queryUsedPartitions.contains(onePctEntry.getKey())) {
                     continue;
@@ -72,7 +73,7 @@ public class MTMVRelatedPartitionDescOnePartitionColGenerator implements MTMVRel
                     onePctRes.put(partitionKeyDesc, Sets.newHashSet(onePctEntry.getKey()));
                 }
             }
-            res.put(entry.getKey(), onePctRes);
+            res.put(table, onePctRes);
         }
 
         lastResult.setDescs(res);

@@ -313,12 +313,6 @@ void LRUCache::_lru_append(LRUHandle* list, LRUHandle* e) {
     }
 }
 
-void LRUCache::visit_if_present(const CacheKey& key, uint32_t hash,
-                                const CacheEntryVisitor& visitor) {
-    std::lock_guard l(_mutex);
-    if (const auto* entry = _table.lookup(key, hash)) visitor(entry);
-}
-
 Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
     std::lock_guard l(_mutex);
     ++_lookup_count;
@@ -824,11 +818,6 @@ Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t 
                                        CachePriority priority) {
     const uint32_t hash = _hash_slice(key);
     return _shards[_shard(hash)]->insert(key, hash, value, charge, priority);
-}
-
-void ShardedLRUCache::visit_if_present(const CacheKey& key, const CacheEntryVisitor& visitor) {
-    const uint32_t hash = _hash_slice(key);
-    _shards[_shard(hash)]->visit_if_present(key, hash, visitor);
 }
 
 Cache::Handle* ShardedLRUCache::lookup(const CacheKey& key) {

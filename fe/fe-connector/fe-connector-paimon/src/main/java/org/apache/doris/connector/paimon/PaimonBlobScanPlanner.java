@@ -200,7 +200,7 @@ final class PaimonBlobScanPlanner {
                     }
                 }
                 String path = paimonDataFilePath(dataSplit, anchor);
-                for (long[] offset : PaimonScanPlanProvider.computeFileSplitOffsets(
+                for (long[] offset : PaimonNativeRangePlanner.computeFileSplitOffsets(
                         anchor.fileSize(), targetSplitSize)) {
                     result.add(new PaimonScanRange.Builder()
                             .path(normalize.apply(path)).originalFilePath(path)

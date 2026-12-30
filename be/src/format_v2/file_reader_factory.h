@@ -38,6 +38,12 @@ struct FileReadSemantics {
     SchemaInterpretation schema = SchemaInterpretation::STANDARD;
     UuidRepresentation uuid = UuidRepresentation::NATIVE;
     SpatialRepresentation spatial = SpatialRepresentation::BINARY;
+    // A table can supply the instant/wall-clock distinction for a matched column.
+    static Status bind_table_timestamps(ColumnDefinition& column);
+    // Split history supplies type hints for a complete file, including unprojected fields.
+    Status bind_history_timestamps(FileFormat format, std::vector<ColumnDefinition>& columns) const;
+
+    static FileReadSemantics paimon() { return {.schema = SchemaInterpretation::PAIMON}; }
     static FileReadSemantics hive() { return {.schema = SchemaInterpretation::HIVE}; }
     static FileReadSemantics hudi() { return {.uuid = UuidRepresentation::FROM_TABLE}; }
     static FileReadSemantics iceberg() {

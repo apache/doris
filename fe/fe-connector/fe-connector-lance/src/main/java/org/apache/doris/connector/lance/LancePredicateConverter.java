@@ -578,8 +578,12 @@ final class LancePredicateConverter {
 
     /** The Lance field name a direct column reference resolves to, matched as {@link #convert} matches it. */
     Optional<String> resolveFieldName(ConnectorExpression expr) {
+        return resolveField(expr).map(Field::getName);
+    }
+
+    Optional<Field> resolveField(ConnectorExpression expr) {
         ResolvedField field = findField(expr);
-        return field == null ? Optional.empty() : Optional.of(field.field.getName());
+        return field == null ? Optional.empty() : Optional.of(field.field);
     }
 
     private static SimpleExtension.ExtensionCollection loadExtensions() {
