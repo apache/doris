@@ -66,6 +66,10 @@ public class HdfsResourceTest {
         Files.writeString(dir.resolve("legacy.xml"), "<configuration>" + enabled + legacy + "</configuration>");
         Files.writeString(dir.resolve("site.xml"), "<configuration>" + enabled + socket + "</configuration>");
         Files.writeString(dir.resolve("socket.xml"), "<configuration>" + socket + "</configuration>");
+        Files.writeString(dir.resolve("disabled.xml"), "<configuration>"
+                + "<property><name>test.enabled</name><value>false</value></property>"
+                + "<property><name>dfs.client.read.shortcircuit</name><value>${test.enabled}</value></property>"
+                + socket + "</configuration>");
         Files.writeString(dir.resolve("flag.xml"), "<configuration>" + enabled + "</configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
@@ -92,6 +96,9 @@ public class HdfsResourceTest {
             Assertions.assertEquals("/test/socket", policy.get(HdfsResource.HADOOP_SOCKET_PATH));
             Assertions.assertEquals("true", policy.get(flag));
             Assertions.assertEquals("false", storagePolicyConf("site.xml", "false").get(flag));
+            Assertions.assertFalse(storagePolicyConf("socket.xml", null).containsKey(flag));
+            Assertions.assertEquals("false", storagePolicyConf("disabled.xml", null).get(flag));
+            Assertions.assertEquals("true", storagePolicyConf("disabled.xml", "true").get(flag));
             // No FE socket in this XML: let BE use its own site configuration.
             Map<String, String> local = storagePolicyConf("flag.xml", "true");
             Assertions.assertFalse(local.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
@@ -114,6 +121,8 @@ public class HdfsResourceTest {
         Map<String, String> partial = new HashMap<>(resource);
         partial.put(rpc, "nn2:8020");
         Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
+        partial.put("dfs.nameservices", "other");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HdfsResource.storagePolicyParams(partial));
         partial.remove("dfs.nameservices");
         Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
         for (Map<String, String> invalid : List.of(
@@ -143,7 +152,8 @@ public class HdfsResourceTest {
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
     public void testInvalidLegacyResourceDoesNotBlockPolicyBatch(String fs, String service, String key, String value,
             @TempDir Path dir) throws Exception {
-        Files.writeString(dir.resolve("site.xml"), "<configuration/>");
+        Files.writeString(dir.resolve("site.xml"), "<configuration>"
+                + "<property><name>dfs.nameservices</name><value>analytics</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             Env env = Mockito.mock(Env.class);
@@ -205,8 +215,12 @@ public class HdfsResourceTest {
 
     private static Map<String, String> storagePolicyConf(String xml, String flag) throws Exception {
         HdfsResource resource = new HdfsResource("hdfs");
-        resource.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold",
-                "hadoop.config.resources", xml, HdfsResource.HADOOP_SHORT_CIRCUIT, flag));
+        Map<String, String> props = new HashMap<>(Map.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold",
+                "hadoop.config.resources", xml));
+        if (flag != null) {
+            props.put(HdfsResource.HADOOP_SHORT_CIRCUIT, flag);
+        }
+        resource.setProperties(ImmutableMap.copyOf(props));
         PushStoragePolicyTask task = new PushStoragePolicyTask(1L, List.of(), List.of(resource), List.of());
         THdfsParams params = task.toThrift().getResource().get(0).getHdfsStorageParam();
         Assertions.assertEquals("hdfs://ns", params.getFsName());

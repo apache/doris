@@ -48,13 +48,6 @@ public class JfsFileSystemProvider implements HdfsCompatibleProvider<JfsProperti
     }
 
     @Override
-    public JfsProperties bind(Map<String, String> properties) {
-        JfsProperties bound = newProperties(properties, null);
-        bound.initNormalizeAndCheckProps();
-        return bound;
-    }
-
-    @Override
     public JfsProperties newProperties(Map<String, String> properties, String destination) {
         return new JfsProperties(properties);
     }

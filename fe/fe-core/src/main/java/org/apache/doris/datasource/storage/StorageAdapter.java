@@ -225,10 +225,6 @@ public final class StorageAdapter {
     }
 
     public static StorageAdapter of(Map<String, String> origProps, String exportPath) {
-        return of(origProps, exportPath, false);
-    }
-
-    public static StorageAdapter of(Map<String, String> origProps, String exportPath, boolean declaredS3) {
         // JuiceFS has no explicit support flag. An OUTFILE destination can be its only routing hint.
         if (StringUtils.startsWithIgnoreCase(exportPath, "jfs://")
                 && origProps.entrySet().stream().noneMatch(e -> ("uri".equalsIgnoreCase(e.getKey())
@@ -238,7 +234,7 @@ public final class StorageAdapter {
             inputs.put("uri", HadoopUri.fileSystemRoot(exportPath));
             return new StorageAdapter(manager().bindPrimary(inputs, exportPath), origProps);
         }
-        return new StorageAdapter(manager().bindPrimary(origProps, exportPath, declaredS3), origProps);
+        return new StorageAdapter(manager().bindPrimary(origProps, exportPath), origProps);
     }
 
     /** The hdfs() TVF always selects the HDFS reader/writer, even when a routing flag is present. */
@@ -257,6 +253,8 @@ public final class StorageAdapter {
         }
         Map<String, String> sinkProps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         sinkProps.putAll(properties);
+        // file_path selects LOCAL during guessing. This is an hdfs() sink, possibly with only site XML.
+        sinkProps.remove("file_path");
         String root = HadoopUri.fileSystemRoot(filePath);
         if (root != null) {
             sinkProps.putIfAbsent("uri", root);

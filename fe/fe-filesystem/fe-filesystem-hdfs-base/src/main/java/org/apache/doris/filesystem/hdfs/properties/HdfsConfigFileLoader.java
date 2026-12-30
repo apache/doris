@@ -33,7 +33,7 @@ public final class HdfsConfigFileLoader {
     private HdfsConfigFileLoader() {
     }
 
-    public static Map<String, String> load(String resourcesPath) {
+    static Map<String, String> load(String resourcesPath, boolean loadDefaults) {
         Map<String, String> result = new HashMap<>();
         if (StringUtils.isBlank(resourcesPath)) {
             return result;
@@ -42,7 +42,7 @@ public final class HdfsConfigFileLoader {
         if (StringUtils.isBlank(configDir)) {
             throw new IllegalArgumentException("Hadoop configuration directory is not configured");
         }
-        Configuration conf = new Configuration();
+        Configuration conf = new Configuration(loadDefaults);
         try {
             java.nio.file.Path root = Paths.get(configDir).toRealPath();
             String[] resources = resourcesPath.split(",");

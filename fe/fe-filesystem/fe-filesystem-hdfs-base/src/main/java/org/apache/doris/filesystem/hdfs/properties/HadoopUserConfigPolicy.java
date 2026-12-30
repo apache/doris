@@ -39,8 +39,8 @@ import java.util.regex.Pattern;
 
 /**
  * Selects SQL overrides before merging them with operator XML and provider defaults.
- * Prefixes select the allowed keys. Hadoop parses tuning values. Doris checks security-sensitive
- * values and binds HA options to the declared topology.
+ * Hadoop parses ordinary tuning values. Doris checks security-sensitive values and binds HA
+ * options to the declared topology.
  */
 final class HadoopUserConfigPolicy {
     private static final String FAILOVER = Failover.PROXY_PROVIDER_KEY_PREFIX + ".";
@@ -65,22 +65,19 @@ final class HadoopUserConfigPolicy {
     private static final Pattern GCS_BUCKET = Pattern.compile("[a-z0-9][a-z0-9._-]*[a-z0-9]");
     private static final Set<String> PROTECTION = Set.of("authentication", "integrity", "privacy");
 
-    // Use the client constants, including options that do not appear in hdfs-default.xml.
-    private static final Set<String> CLIENT_OPTIONS = Set.of(
+    // Exact names only. Hadoop parses these values, including client options absent from hdfs-default.xml.
+    private static final Set<String> PASSTHROUGH_OPTIONS = Set.of(
             HdfsClientConfigKeys.DFS_CLIENT_USE_DN_HOSTNAME, HdfsClientConfigKeys.DFS_CLIENT_SOCKET_TIMEOUT_KEY,
             Read.PREFETCH_SIZE_KEY, ShortCircuit.KEY, ShortCircuit.METRICS_SAMPLING_PERCENTAGE_KEY,
             ShortCircuit.STREAMS_CACHE_SIZE_KEY, ShortCircuit.STREAMS_CACHE_EXPIRY_MS_KEY,
             HedgedRead.THREADPOOL_SIZE_KEY, HedgedRead.THRESHOLD_MILLIS_KEY,
             HdfsClientConfigKeys.BlockWrite.RETRIES_KEY, HdfsClientConfigKeys.Retry.MAX_ATTEMPTS_KEY,
             Failover.MAX_ATTEMPTS_KEY, Failover.SLEEPTIME_BASE_KEY, Failover.SLEEPTIME_MAX_KEY,
-            Failover.CONNECTION_RETRIES_KEY, Failover.CONNECTION_RETRIES_ON_SOCKET_TIMEOUTS_KEY, Failover.RANDOM_ORDER);
-    private static final Set<String> DFS_OPTIONS = Set.of(
+            Failover.CONNECTION_RETRIES_KEY, Failover.CONNECTION_RETRIES_ON_SOCKET_TIMEOUTS_KEY, Failover.RANDOM_ORDER,
             HdfsClientConfigKeys.DFS_NAMESERVICES, HdfsClientConfigKeys.DFS_NAMENODE_KERBEROS_PRINCIPAL_KEY,
-            HdfsClientConfigKeys.DFS_REPLICATION_KEY, HdfsClientConfigKeys.DFS_BLOCK_SIZE_KEY);
-    private static final Set<String> HADOOP_OPTIONS = Set.of(
+            HdfsClientConfigKeys.DFS_REPLICATION_KEY, HdfsClientConfigKeys.DFS_BLOCK_SIZE_KEY,
             "hadoop.username", "hadoop.kerberos.principal", "hadoop.kerberos.keytab",
-            "hadoop.security.auth_to_local", "hadoop.kerberos.min.seconds.before.relogin");
-    private static final Set<String> OSS_OPTIONS = Set.of(
+            "hadoop.security.auth_to_local", "hadoop.kerberos.min.seconds.before.relogin",
             "fs.oss.endpoint", "fs.oss.accessKeyId", "fs.oss.accessKeySecret", "fs.oss.region", "fs.oss.securityToken",
             "fs.oss.connection.timeout", "fs.oss.connection.establish.timeout", "fs.oss.upload.thread.concurrency");
 
@@ -183,24 +180,9 @@ final class HadoopUserConfigPolicy {
             case "ipc.client.fallback-to-simple-auth-allowed":
                 return "true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value);
             default:
-                return isPassThroughOption(key, schemes);
+                return PASSTHROUGH_OPTIONS.contains(key)
+                        || (schemes.contains("jfs") && JFS_META.matcher(key).matches());
         }
-    }
-
-    private static boolean isPassThroughOption(String key, Set<String> schemes) {
-        if (key.startsWith(HdfsClientConfigKeys.PREFIX)) {
-            return CLIENT_OPTIONS.contains(key);
-        }
-        if (key.startsWith("dfs.")) {
-            return DFS_OPTIONS.contains(key);
-        }
-        if (key.startsWith("hadoop.")) {
-            return HADOOP_OPTIONS.contains(key);
-        }
-        if (key.startsWith("fs.oss.")) {
-            return OSS_OPTIONS.contains(key);
-        }
-        return schemes.contains("jfs") && JFS_META.matcher(key).matches();
     }
 
     private static boolean validDefaultFs(String value, Set<String> schemes, String exportPath) {
@@ -295,14 +277,18 @@ final class HadoopUserConfigPolicy {
             services = site.get("dfs.nameservices");
         }
         Set<String> keys = new HashSet<>();
-        List<String> names = services == null && forStoragePolicy
-                ? storagePolicyService(raw) : HdfsPropertiesUtils.splitAndTrim(services);
+        Set<String> names = new HashSet<>(HdfsPropertiesUtils.splitAndTrim(services));
+        for (String service : names) {
+            keys.add(FAILOVER + service);
+            keys.add(NODES + service);
+        }
+        // The FE site may list unrelated services. A BE-local service only owns RPC addresses,
+        // and never overrides an explicit list on the resource.
+        if (forStoragePolicy && !raw.containsKey("dfs.nameservices")) {
+            names.addAll(storagePolicyService(raw));
+        }
         for (String service : names) {
             String nodesKey = NODES + service;
-            if (services != null) {
-                keys.add(FAILOVER + service);
-                keys.add(nodesKey);
-            }
             String nodes = raw.getOrDefault(nodesKey, xml.get(nodesKey));
             if (nodes == null) {
                 if (site == null) {

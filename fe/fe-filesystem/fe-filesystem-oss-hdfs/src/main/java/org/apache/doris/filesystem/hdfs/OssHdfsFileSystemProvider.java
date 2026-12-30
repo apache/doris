@@ -79,13 +79,6 @@ public class OssHdfsFileSystemProvider implements HdfsCompatibleProvider<OssHdfs
     }
 
     @Override
-    public OssHdfsProperties bind(Map<String, String> properties) {
-        OssHdfsProperties bound = newProperties(properties, null);
-        bound.initNormalizeAndCheckProps();
-        return bound;
-    }
-
-    @Override
     public OssHdfsProperties newProperties(Map<String, String> properties, String destination) {
         return new OssHdfsProperties(properties);
     }

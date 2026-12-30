@@ -71,18 +71,6 @@ public class HdfsFileSystemProvider implements HdfsCompatibleProvider<HdfsProper
     }
 
     @Override
-    public HdfsProperties bind(Map<String, String> properties) {
-        return bindForExport(properties, null);
-    }
-
-    @Override
-    public HdfsProperties bindForExport(Map<String, String> properties, String destination) {
-        HdfsProperties bound = newProperties(properties, destination);
-        bound.initNormalizeAndCheckProps();
-        return bound;
-    }
-
-    @Override
     public HdfsProperties newProperties(Map<String, String> properties, String destination) {
         return new HdfsProperties(properties, destination);
     }
@@ -129,9 +117,7 @@ public class HdfsFileSystemProvider implements HdfsCompatibleProvider<HdfsProper
                 }
             }
         }
-        String resources = properties.get("hadoop.config.resources");
-        return (resources != null && !resources.isBlank())
-                || GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
+        return GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
     }
 
     private static String rawUserUri(Map<String, String> properties) {

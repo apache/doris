@@ -379,7 +379,8 @@ public abstract class HdfsCompatibleProperties
 
     private Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath, boolean forStoragePolicy) {
         if (siteConfig == null) {
-            siteConfig = Collections.unmodifiableMap(HdfsConfigFileLoader.load(resourceConfig));
+            // Storage policies must distinguish an explicit XML value from a client default on the FE.
+            siteConfig = Collections.unmodifiableMap(HdfsConfigFileLoader.load(resourceConfig, !forStoragePolicy));
         }
         // Project and validate against the same topology, even if the administrator replaces the XML.
         Set<String> active = HadoopUserConfigPolicy.activeHaKeys(origProps, siteConfig, forStoragePolicy);

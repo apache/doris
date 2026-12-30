@@ -138,7 +138,7 @@ public class BrokerDesc extends StorageDesc implements Writable {
             return;
         }
         if (MapUtils.isNotEmpty(this.properties) && StorageType.REFACTOR_STORAGE_TYPES.contains(storageType)) {
-            this.storageAdapter = StorageAdapter.of(properties, exportPath, storageType == StorageType.S3);
+            this.storageAdapter = StorageAdapter.of(properties, exportPath);
             if (exportPath != null && storageAdapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
                 if ("JFS".equals(storageAdapter.getSpiProperties().providerName())) {
                     this.properties.keySet().removeIf("uri"::equalsIgnoreCase);

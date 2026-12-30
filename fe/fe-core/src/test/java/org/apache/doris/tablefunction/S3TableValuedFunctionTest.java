@@ -101,6 +101,15 @@ public class S3TableValuedFunctionTest {
     }
 
     @Test
+    public void testSharedXmlKeepsGcsReaderAndBroker() throws Exception {
+        S3TableValuedFunction tvf = new S3TableValuedFunction(Map.of("uri", "gs://bucket/logs/*", "format", "csv",
+                "gs.endpoint", "https://storage.googleapis.com", "gs.access_key", "ak", "gs.secret_key", "sk",
+                "hadoop.config.resources", "site.xml"));
+        Assertions.assertEquals("s3://bucket/logs/*", tvf.getFilePath());
+        Assertions.assertEquals("GCS", tvf.getBrokerDesc().getStorageAdapter().getSpiProperties().providerName());
+    }
+
+    @Test
     public void testReadUriTakesPriorityOverFilePath() throws Exception {
         Map<String, String> props = new HashMap<>(PROPERTIES);
         props.put("file_path", "unused");

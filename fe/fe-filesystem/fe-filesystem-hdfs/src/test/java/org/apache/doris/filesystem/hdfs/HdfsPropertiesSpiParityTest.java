@@ -154,8 +154,8 @@ class HdfsPropertiesSpiParityTest {
     }
 
     @Test
-    void testXmlReferenceIsAHdfsRoutingHint() {
-        Assertions.assertTrue(PROVIDER.supportsGuess(Map.of("hadoop.config.resources", "site.xml")));
+    void testSharedXmlAloneDoesNotClaimHdfs() {
+        Assertions.assertFalse(PROVIDER.supportsGuess(Map.of("hadoop.config.resources", "site.xml")));
     }
 
     @Test

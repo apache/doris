@@ -20,7 +20,6 @@ package org.apache.doris.fs;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.datasource.storage.StorageRegistry;
-import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.extension.loader.ApiVersionGate;
 import org.apache.doris.extension.loader.ClassLoadingPolicy;
 import org.apache.doris.extension.loader.DirectoryPluginRuntimeManager;
@@ -29,7 +28,6 @@ import org.apache.doris.extension.loader.LoadReport;
 import org.apache.doris.extension.loader.PluginHandle;
 import org.apache.doris.extension.loader.PluginRegistry;
 import org.apache.doris.filesystem.FileSystem;
-import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
@@ -238,56 +236,22 @@ public class FileSystemPluginManager {
      * Binds the first matching provider for raw user properties, mirroring
      * {@code StorageProperties.createPrimary}: fixed priority, explicit {@code fs.<x>.support}
      * flags first-class, heuristic guesses globally disabled once any explicit flag is present,
-     * and no default fallback — throws when nothing matches.
+     * and shared Hadoop XML considered only if no provider matches.
      */
     public FileSystemProperties bindPrimary(Map<String, String> properties) {
         return bindPrimary(properties, null);
     }
 
     public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath) {
-        return bindPrimary(properties, exportPath, false);
-    }
-
-    private static boolean isS3Path(Map<String, String> properties, String exportPath) {
-        String path = exportPath;
-        if (path == null) {
-            // A TVF can rebind from a case-sensitive map. Its read URI takes priority over file_path.
-            for (Map.Entry<String, String> entry : properties.entrySet()) {
-                if ("uri".equalsIgnoreCase(entry.getKey())) {
-                    StorageTypeId type = StorageRegistry.fromScheme(Location.of(entry.getValue()).scheme());
-                    return type == StorageTypeId.S3 || type == StorageTypeId.HTTP;
-                }
-                if ("file_path".equalsIgnoreCase(entry.getKey())) {
-                    path = entry.getValue();
-                }
-            }
-        }
-        // Only reads support s3a:// and s3n:// aliases. Preserve the native writer's schemes.
-        return path != null && (path.regionMatches(true, 0, "s3://", 0, 5)
-                || path.regionMatches(true, 0, "http://", 0, 7)
-                || path.regionMatches(true, 0, "https://", 0, 8));
-    }
-
-    public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath, boolean declaredS3) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
-        // WITH S3 keeps the path in DATA INFILE. Ignore shared XML only for provider selection.
-        if (properties.containsKey("hadoop.config.resources")
-                && ((declaredS3 && exportPath == null) || isS3Path(properties, exportPath))) {
-            probeView = Maps.filterKeys(probeView, key -> !"hadoop.config.resources".equals(key));
-        }
         for (StorageRegistry.Provider meta : StorageRegistry.Provider.values()) {
             FileSystemProvider provider = providerByName(meta.name());
             if (provider == null) {
                 continue;
             }
             if (provider.supportsExplicit(properties) || (useGuess && provider.supportsGuess(probeView))) {
-                Map<String, String> inputs = properties;
-                if (isHadoopProvider(meta)) {
-                    // Keep the input map's lookup semantics (notably case-insensitive TVF fields).
-                    inputs = Maps.filterEntries(properties, e -> !isExternalRoutingFlag(e.getKey(), e.getValue()));
-                }
-                return exportPath == null ? provider.bind(inputs) : provider.bindForExport(inputs, exportPath);
+                return bindPrimary(provider, meta, properties, exportPath);
             }
         }
         // Providers not in the StorageRegistry.Provider table (out-of-tree plugins) are consulted
@@ -302,9 +266,26 @@ public class FileSystemPluginManager {
                 return bound;
             }
         }
+        // A site file may be the only configuration for an HDFS writer or a restored EXPORT.
+        // It is shared by other stores, so let every provider apply its normal selection rules first.
+        String resources = properties.get("hadoop.config.resources");
+        if (useGuess && resources != null && !resources.isBlank()) {
+            FileSystemProvider<?> hdfs = providerByName("HDFS");
+            if (hdfs != null) {
+                return bindPrimary(hdfs, StorageRegistry.Provider.HDFS, properties, exportPath);
+            }
+        }
         throw new StoragePropertiesException(
                 "No supported storage type found. Please check your configuration."
                         + " Loaded filesystem providers: " + providerNames());
+    }
+
+    private FileSystemProperties bindPrimary(FileSystemProvider<?> provider, StorageRegistry.Provider meta,
+            Map<String, String> properties, String exportPath) {
+        // Preserve case-insensitive TVF lookups while excluding plugin-owned routing flags.
+        Map<String, String> inputs = isHadoopProvider(meta)
+                ? Maps.filterEntries(properties, e -> !isExternalRoutingFlag(e.getKey(), e.getValue())) : properties;
+        return exportPath == null ? provider.bind(inputs) : provider.bindForExport(inputs, exportPath);
     }
 
     /**
@@ -383,6 +364,9 @@ public class FileSystemPluginManager {
             "fs.s3a.path.style.access", "fs.s3a.connection.maximum", "fs.s3a.connection.timeout",
             "fs.s3a.connection.request.timeout", "fs.s3a.connection.establish.timeout");
 
+    private static final Set<String> AZURE_OPTIONS = Set.of(
+            "fs.azure.readaheadqueue.depth", "fs.azure.read.request.size");
+
     private Map<String, String> catalogInputs(StorageRegistry.Provider target, Map<String, String> properties,
             Set<StorageRegistry.Provider> matches) {
         if (!isHadoopProvider(target)) {
@@ -399,7 +383,7 @@ public class FileSystemPluginManager {
             // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
             inputs.entrySet().removeIf(e -> ((s3a && S3A_OPTIONS.contains(e.getKey()))
                     || (s3 && S3_CLIENT_OPTIONS.contains(e.getKey()))
-                    || (azure && "fs.azure.readaheadqueue.depth".equals(e.getKey()))) && !e.getValue().contains("${"));
+                    || (azure && AZURE_OPTIONS.contains(e.getKey()))) && !e.getValue().contains("${"));
         }
         if (matches.contains(StorageRegistry.Provider.OSS_HDFS) && hasHdfsFamily(matches)) {
             // Keep the generic default visible to its owner even when both aliases are present.
@@ -515,15 +499,11 @@ public class FileSystemPluginManager {
             return true;
         }
         for (Map.Entry<String, String> entry : properties.entrySet()) {
-            if (isExplicitFsSupport(entry.getKey(), entry.getValue())) {
+            if (isFsSupportKey(entry.getKey()) && "true".equalsIgnoreCase(entry.getValue())) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static boolean isExplicitFsSupport(String key, String value) {
-        return isFsSupportKey(key) && "true".equalsIgnoreCase(value);
     }
 
     private static boolean isFsSupportKey(String key) {

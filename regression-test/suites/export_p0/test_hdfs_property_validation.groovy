@@ -116,6 +116,13 @@ suite("test_hdfs_property_validation", "p0") {
             "s3.access_key" = "test-ak", "s3.secret_key" = "test-sk",
             "hadoop.config.resources" = "shared-site.xml", "delete_existing_files" = "true") SELECT 1
     """
+    // A shared XML reference must not override the provider selected by its native endpoint.
+    sql """
+        EXPLAIN INSERT INTO s3(
+            "file_path" = "gs://writer-bucket/test/output_", "format" = "csv",
+            "gs.endpoint" = "https://storage.googleapis.com", "gs.access_key" = "test-ak",
+            "gs.secret_key" = "test-sk", "hadoop.config.resources" = "shared-site.xml") SELECT 1
+    """
     // WITH S3 binds before table lookup. Stop there so the test needs no object store.
     test {
         sql """

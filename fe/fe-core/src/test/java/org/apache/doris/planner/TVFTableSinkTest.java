@@ -84,6 +84,9 @@ class TVFTableSinkTest {
                 + "<value>viewfs:///</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
+            TTVFTableSink relative = bind("warehouse/output_", Map.of("hadoop.config.resources", "site.xml"));
+            Assertions.assertEquals("viewfs:///", relative.getProperties().get("fs.defaultFS"));
+
             String path = "viewfs:///warehouse/output_";
             TTVFTableSink sink = bind(path, Map.of("hadoop.config.resources", "site.xml"));
             Assertions.assertEquals(path, sink.getFilePath());

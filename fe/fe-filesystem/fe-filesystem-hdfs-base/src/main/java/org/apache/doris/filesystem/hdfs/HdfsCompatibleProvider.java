@@ -31,14 +31,29 @@ public interface HdfsCompatibleProvider<P extends HdfsCompatibleProperties> exte
     P newProperties(Map<String, String> properties, String destination);
 
     @Override
+    default P bind(Map<String, String> properties) {
+        return bindForExport(properties, null);
+    }
+
+    @Override
+    default P bindForExport(Map<String, String> properties, String destination) {
+        P bound = newProperties(properties, destination);
+        bound.initNormalizeAndCheckProps();
+        return bound;
+    }
+
+    @Override
     default Map<String, String> storagePolicyOverrides(Map<String, String> resource) {
         Map<String, String> clientProperties = newProperties(resource, null).storagePolicyConfig();
         // The task does not send the XML variables referenced by these flags. Resolve booleans
         // with Hadoop, but leave socket path variables for the process that opens the socket.
-        Configuration config = HdfsConfigBuilder.build(clientProperties);
         String enabled = "dfs.client.read.shortcircuit";
-        if (!config.getBoolean(enabled, false)) {
+        if (!clientProperties.containsKey(enabled)) {
             return Map.of();
+        }
+        Configuration config = HdfsConfigBuilder.build(clientProperties);
+        if (!config.getBoolean(enabled, false)) {
+            return Map.of(enabled, "false");
         }
         Map<String, String> overrides = new HashMap<>();
         overrides.put(enabled, "true");

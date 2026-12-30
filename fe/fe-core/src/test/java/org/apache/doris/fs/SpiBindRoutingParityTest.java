@@ -25,6 +25,8 @@ import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.HashMap;
 import java.util.List;
@@ -425,19 +427,32 @@ public class SpiBindRoutingParityTest {
                         "s3.access_key", "ak", "s3.secret_key", "sk")).providerName());
     }
 
-    @Test
-    public void testAzureReadAheadStaysWithAzure() {
-        String key = "fs.azure.readaheadqueue.depth";
+    @ParameterizedTest
+    @CsvSource({"gs,storage.googleapis.com,GCS", "cos,cos.ap-guangzhou.myqcloud.com,COS",
+            "oss,oss-cn-hangzhou.aliyuncs.com,OSS"})
+    public void testSharedXmlKeepsNativeProvider(String scheme, String endpoint, String provider) {
+        Map<String, String> props = new HashMap<>(Map.of("uri", scheme + "://bucket/data",
+                scheme + ".endpoint", "https://" + endpoint, scheme + ".access_key", "ak",
+                scheme + ".secret_key", "sk"));
+        Assertions.assertEquals(provider, manager.bindPrimary(props).providerName());
+        props.put("hadoop.config.resources", "site.xml");
+        Assertions.assertEquals(provider, manager.bindPrimary(props).providerName());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"fs.azure.readaheadqueue.depth,8", "fs.azure.read.request.size,8388608"})
+    public void testAzureReadOptionsStayWithAzure(String key, String value) {
         Map<String, String> props = new HashMap<>(Map.of("azure.endpoint", "https://acct.blob.core.windows.net",
-                "azure.account_name", "acct", "azure.account_key", "key", key, "8"));
+                "azure.account_name", "acct", "azure.account_key", "key", key, value));
         List<FileSystemProperties> bindings = manager.bindAll(props);
         Assertions.assertEquals(List.of("HDFS", "AZURE"),
                 bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
         Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
         Map<String, String> azure = bindings.get(1).toHadoopProperties().orElseThrow().toHadoopConfigurationMap();
-        Assertions.assertEquals("8", azure.get(key));
-        Assertions.assertEquals(8, IcebergCatalogFactory.buildHadoopConfiguration(props, azure).getInt(key, -1));
-        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, "8")));
+        Assertions.assertEquals(value, azure.get(key));
+        Assertions.assertEquals(Integer.parseInt(value),
+                IcebergCatalogFactory.buildHadoopConfiguration(props, azure).getInt(key, -1));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, value)));
         props.put(key, "${unresolved}");
         Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
     }
