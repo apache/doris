@@ -239,7 +239,10 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             Optional<String> branchName) {
         rejectBranch(branchName);
         var table = (DeltaLakeTableHandle) handle;
-        return DeltaLakeWriteRules.resolve(session, table, pinnedSnapshot(session, table, runtime, cache));
+        // getWriteColumns has already checked the registration. Only read the pinned metadata here.
+        Snapshot snapshot = DeltaLakeStatementScope.pinnedDataSnapshot(session, table)
+                .orElseGet(() -> pinnedSnapshot(session, table, runtime, cache));
+        return DeltaLakeWriteRules.resolve(session, table, snapshot);
     }
 
     @Override

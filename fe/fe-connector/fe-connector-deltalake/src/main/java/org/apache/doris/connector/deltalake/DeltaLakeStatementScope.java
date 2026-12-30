@@ -185,6 +185,16 @@ final class DeltaLakeStatementScope {
         }
     }
 
+    /** Lookup only. A different registration or table incarnation cannot supply the writer's expressions. */
+    static Optional<Snapshot> pinnedDataSnapshot(ConnectorSession session, DeltaLakeTableHandle handle) {
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE
+                || handle.kind() != DeltaLakeTableKind.DATA) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(memo(session).local.get(new LocalTable(session, handle)))
+                .filter(snapshot -> handle.getTableId().equals(DeltaKernelCompat.tableId(snapshot)));
+    }
+
     static Snapshot dataSnapshot(ConnectorSession session, DeltaLakeTableHandle handle, DeltaLakeRuntime runtime,
             Supplier<Snapshot> loader) {
         if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {

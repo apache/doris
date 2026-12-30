@@ -256,8 +256,9 @@ public class ExternalRowLevelMergePlanBuilderTest {
 
         LogicalProject<?> branches = (LogicalProject<?>) plan.child(0).child(0).child(0);
         Expression label = branches.getProjects().get(branches.getProjects().size() - 1);
-        Assertions.assertFalse(label.anyMatch(Default.class::isInstance));
-        Assertions.assertTrue(label.anyMatch(e -> isLiteral(e, "4242")), label.toString());
+        // The analyzer must see both relations before resolving the predicate's column.
+        Assertions.assertTrue(label.anyMatch(Default.class::isInstance));
+        Assertions.assertFalse(label.anyMatch(e -> isLiteral(e, "4242")), label.toString());
         Assertions.assertFalse(label.anyMatch(e -> isLiteral(e, "4141")), label.toString());
 
         Expression c2 = ((LogicalProject<?>) plan.child(0)).getProjects().stream()

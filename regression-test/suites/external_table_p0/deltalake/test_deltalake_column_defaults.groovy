@@ -78,6 +78,25 @@ suite("test_deltalake_column_defaults", "p0,external,deltalake,external_docker")
                     sql("select * from ${table} order by a"))
         }
 
+        // A WHEN predicate sees both relations. Only target slots may supply write defaults.
+        test {
+            sql """merge into predicate_defaults_name t using (select 10 as a, 0 as b) s on t.a = s.a
+                   when matched and default(b) = 7 then update set c = 102"""
+            exception "b is ambiguous"
+        }
+        test {
+            sql """merge into predicate_defaults_name t using predicate_defaults_name s on t.a = s.a
+                   when matched and default(s.b) = 7 then update set c = 103"""
+            exception "DEFAULT must reference a MERGE target column"
+        }
+        sql """merge into predicate_defaults_name using (select 10 as a union all select 30) s
+               on predicate_defaults_name.a = s.a
+               when matched and default(delta_default_columns.m7_defaults.predicate_defaults_name.b) = 7
+                   then update set c = 104
+               when not matched and default(predicate_defaults_name.b) = 7 then insert (a, c) values (s.a, 105)"""
+        assertSparkDorisResultEquals(reference("""select * from values (10,1,104),(20,7,101),(30,7,105)
+                as expected(a,b,c) order by a"""), sql("select a,b,c from predicate_defaults_name order by a"))
+
         sql "drop table if exists quoted_defaults"
         sql "create table quoted_defaults (id int, s string default 'O''Brien')"
         sql "insert into quoted_defaults (id) values (1)"

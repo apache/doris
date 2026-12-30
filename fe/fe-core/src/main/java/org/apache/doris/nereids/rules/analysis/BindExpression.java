@@ -66,6 +66,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.TableGener
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -77,6 +78,7 @@ import org.apache.doris.nereids.trees.plans.algebra.InlineTable;
 import org.apache.doris.nereids.trees.plans.algebra.OneRowRelation;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
+import org.apache.doris.nereids.trees.plans.commands.ExternalRowLevelMergePlanBuilder;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
@@ -1111,6 +1113,11 @@ public class BindExpression implements AnalysisRuleFactory {
         StatementContext statementContext = ctx.statementContext;
         for (Expression expression : project.getProjects()) {
             Expression expr = analyzer.analyze(expression);
+            if (expr instanceof Alias alias && alias.child(0) instanceof ShortCircuitIf
+                    && project.child() instanceof LogicalJoin<?, ?> join) {
+                expr = ExternalRowLevelMergePlanBuilder.bindBranchDefaults(alias, join,
+                        new ExpressionRewriteContext(project, cascadesContext));
+            }
             if (!(expr instanceof BoundStar)) {
                 // empty group by, NullableAggregateFunction should be always nullable
                 boundProjectionsBuilder.add(

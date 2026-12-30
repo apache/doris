@@ -26,9 +26,9 @@ import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
-import org.apache.doris.nereids.rules.expression.ExpressionMatchingContext;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -62,13 +62,13 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
         return ImmutableList.of(
                 matchesType(Default.class)
-                        .thenApply(RewriteDefaultExpression::rewrite)
+                        .thenApply(ctx -> rewrite(ctx.expr, ctx.rewriteContext))
                         .toRule(ExpressionRuleType.REWRITE_DEFAULT_EXPRESSION)
         );
     }
 
-    private static Expression rewrite(ExpressionMatchingContext<Default> context) {
-        Default defaultExpr = context.expr;
+    /** Resolve a bound DEFAULT reference, including those in guarded MERGE predicates. */
+    public static Expression rewrite(Default defaultExpr, ExpressionRewriteContext context) {
         Expression child = defaultExpr.child();
 
         if (!(child instanceof SlotReference)) {
@@ -126,7 +126,7 @@ public class RewriteDefaultExpression implements ExpressionPatternRuleFactory {
         Expression defaultValueExpr = new NereidsParser().parseExpression(defaultValueSql);
         if (defaultValueExpr instanceof UnboundFunction) {
             CascadesContext cascadesContext = context.cascadesContext;
-            LogicalPlan plan = (LogicalPlan) context.rewriteContext.plan.orElse(null);
+            LogicalPlan plan = (LogicalPlan) context.plan.orElse(null);
             defaultValueExpr = ExpressionAnalyzer.analyzeFunction(plan, cascadesContext, defaultValueExpr);
         }
 

@@ -194,10 +194,6 @@ public class PluginDrivenInsertCommandContext extends BaseExternalTableInsertCom
         expectedWriteMetadataIdentity = Optional.of(identity);
     }
 
-    public void setNormalizedWriteGeneration(List<Column> writeSchema, Optional<String> writeMetadataIdentity) {
-        setNormalizedWriteGeneration(writeSchema, writeMetadataIdentity, Set.of());
-    }
-
     public void setNormalizedWriteGeneration(List<Column> writeSchema, Optional<String> writeMetadataIdentity,
             Set<String> generatedDefaults) {
         this.normalizedWriteSchema = Optional.of(writeSchema);

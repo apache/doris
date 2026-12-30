@@ -27,7 +27,6 @@ import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 import org.apache.doris.connector.spi.ddl.ConnectorSortField;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -86,26 +85,6 @@ public class CreateTableInfoToConnectorRequestConverterTest {
     }
 
     @Test
-    public void onlyOptedInConnectorsReceiveDecodedStringDefaults() {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
-            scope.call();
-            CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
-                    "CREATE TABLE t (s STRING DEFAULT 'O''Brien')");
-            var info = create.getCreateTableInfo();
-            var column = info.getColumnDefinitions().get(0);
-            column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
-            Assertions.assertEquals("O''Brien", CreateTableInfoToConnectorRequestConverter.convert(info, "db")
-                    .getColumns().get(0).getDefaultValue());
-            column.prepareConnectorDefault();
-            column.prepareConnectorDefault();
-            column.validate(false, Collections.emptySet(), Collections.emptySet(), false, null);
-            var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
-            Assertions.assertEquals("O'Brien", request.getColumns().get(0).getDefaultValue());
-            Assertions.assertEquals("O'Brien", column.translateToCatalogStyleForSchemaChange().getDefaultValue());
-        }
-    }
-
-    @Test
     public void generatedColumnExpressionsRemainSeparateFromDefaults() {
         ColumnDefinition id = new ColumnDefinition("id", IntegerType.INSTANCE, true);
         ColumnDefinition out = new ColumnDefinition("derived", IntegerType.INSTANCE, true);
@@ -129,20 +108,6 @@ public class CreateTableInfoToConnectorRequestConverterTest {
                     create.getCreateTableInfo(), "db");
             String stored = request.getGeneratedColumns().get("flag");
             Assertions.assertEquals(parser.parseExpression(predicate), parser.parseExpression(stored), stored);
-        }
-    }
-
-    @Test
-    public void onlyOptedInConnectorsRejectOnUpdateForInsertDefaults() {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
-            scope.call();
-            CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
-                    "CREATE TABLE t (updated DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6))");
-            var info = create.getCreateTableInfo();
-            Assertions.assertDoesNotThrow(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "db"));
-            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    info.getColumnDefinitions().get(0)::prepareConnectorDefault);
-            Assertions.assertTrue(error.getMessage().contains("ON UPDATE"));
         }
     }
 

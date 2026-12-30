@@ -448,7 +448,7 @@ public class CreateTableInfo {
                 ctlName = InternalCatalog.INTERNAL_CATALOG_NAME;
             }
         }
-        resolveTargetCatalog();
+        CatalogIf<?> targetCatalog = resolveTargetCatalog();
 
         // not allow auto bucket with auto list partition
         if (partitionTableInfo != null
@@ -784,22 +784,20 @@ public class CreateTableInfo {
             // and that connector then validates the sort columns. Any other target (paimon/hive/maxcompute, and
             // every internal-catalog engine) is rejected here.
             if (sortOrderFields != null && !sortOrderFields.isEmpty()) {
-                CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
                 // hasConnectorCapability forces the catalog to initialize, which is acceptable here: the user
                 // asked for a clause only one connector supports, so a catalog that cannot even be reached
                 // owes them the initialization error rather than a clause-support answer.
-                boolean supportsSortOrder = catalog instanceof PluginDrivenExternalCatalog
-                        && ((PluginDrivenExternalCatalog) catalog)
-                                .hasConnectorCapability(ConnectorCapability.SUPPORTS_SORT_ORDER);
+                boolean supportsSortOrder = targetCatalog instanceof PluginDrivenExternalCatalog plugin
+                        && plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_SORT_ORDER);
                 if (!supportsSortOrder) {
                     throw new AnalysisException(
                             "Sort order (ORDER BY) is not supported by catalog '" + ctlName + "'.");
                 }
             }
 
-            if (columns.stream().anyMatch(c -> c.hasDefaultValue() || c.hasOnUpdateDefaultValue())
-                    && Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName)
-                            instanceof PluginDrivenExternalCatalog plugin
+            // A capability lookup initializes the catalog. Most defaults need no conversion.
+            if (targetCatalog instanceof PluginDrivenExternalCatalog plugin
+                    && columns.stream().anyMatch(ColumnDefinition::needsConnectorDefaultPreparation)
                     && plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_COLUMN_DEFAULT_DDL)) {
                 columns.forEach(ColumnDefinition::prepareConnectorDefault);
             }
@@ -874,7 +872,9 @@ public class CreateTableInfo {
             }
         }
         columnToIndexesCheck();
-        generatedColumnCheck(ctx);
+        if (targetIsInternalCatalog || columns.stream().anyMatch(c -> c.getGeneratedColumnDesc().isPresent())) {
+            generatedColumnCheck(ctx, targetCatalog);
+        }
         analyzeEngine();
 
         if (targetIsInternalCatalog) {
@@ -902,7 +902,7 @@ public class CreateTableInfo {
      * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
      * bucketing and properties), which is why the engine can stop inventing one.</p>
      */
-    private void resolveTargetCatalog() {
+    private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog == null) {
@@ -937,6 +937,7 @@ public class CreateTableInfo {
         if (isTemp && !rollups.isEmpty()) {
             throw new AnalysisException("Do not support temporary table with rollup ");
         }
+        return catalog;
     }
 
     /**
@@ -1188,14 +1189,11 @@ public class CreateTableInfo {
         return properties;
     }
 
-    private void generatedColumnCommonCheck() {
-        if (!targetIsInternalCatalog && columns.stream().anyMatch(c -> c.getGeneratedColumnDesc().isPresent())) {
-            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
-            if (!(catalog instanceof PluginDrivenExternalCatalog plugin)
-                    || !plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)) {
-                throw new AnalysisException("Tables can only have generated columns if the olap engine is used"
-                        + " or the catalog supports generated columns");
-            }
+    private void generatedColumnCommonCheck(CatalogIf<?> catalog) {
+        if (!targetIsInternalCatalog && (!(catalog instanceof PluginDrivenExternalCatalog plugin)
+                || !plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS))) {
+            throw new AnalysisException("Tables can only have generated columns if the olap engine is used"
+                    + " or the catalog supports generated columns");
         }
         for (ColumnDefinition column : columns) {
             if (keysType == KeysType.AGG_KEYS && column.getGeneratedColumnDesc().isPresent()
@@ -1206,8 +1204,8 @@ public class CreateTableInfo {
         }
     }
 
-    private void generatedColumnCheck(ConnectContext ctx) {
-        generatedColumnCommonCheck();
+    private void generatedColumnCheck(ConnectContext ctx, CatalogIf<?> catalog) {
+        generatedColumnCommonCheck(catalog);
         LogicalEmptyRelation plan = new LogicalEmptyRelation(
                 ConnectContext.get().getStatementContext().getNextRelationId(),
                 new ArrayList<>());

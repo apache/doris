@@ -212,7 +212,11 @@ public class ColumnDefinition {
 
     /** Capture SQL mode at parse time. Connector DDL consumes values, while OLAP keeps its catalog spelling. */
     public void setDecodedStringDefault(String decodedStringDefault) {
-        this.decodedStringDefault = decodedStringDefault;
+        this.decodedStringDefault = decodedStringDefault.equals(getDefaultValueString()) ? null : decodedStringDefault;
+    }
+
+    boolean needsConnectorDefaultPreparation() {
+        return decodedStringDefault != null || hasOnUpdateDefaultValue();
     }
 
     /** Only connectors accepting literal defaults opt into this conversion before column validation. */

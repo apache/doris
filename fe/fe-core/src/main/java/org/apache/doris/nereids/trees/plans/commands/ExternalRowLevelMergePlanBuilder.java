@@ -29,6 +29,8 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilderAssistant;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.RewriteDefaultExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -46,6 +48,7 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
@@ -129,8 +132,7 @@ public class ExternalRowLevelMergePlanBuilder {
         return MergeUtils.buildMergeJoin(targetPlan, source, onClause, !notMatchedClauses.isEmpty());
     }
 
-    private NamedExpression generateBranchLabel(Expression rowIdExpr, ConnectContext ctx,
-            PluginDrivenExternalTable table, List<Column> columns) {
+    private NamedExpression generateBranchLabel(Expression rowIdExpr) {
         Expression matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
                 "Only the last matched clause could without case predicate.", 0,
                 new NullLiteral(IntegerType.INSTANCE));
@@ -138,13 +140,25 @@ public class ExternalRowLevelMergePlanBuilder {
                 "Only the last not matched clause could without case predicate.",
                 matchedClauses.size(), new NullLiteral(IntegerType.INSTANCE));
         Expression label = MergeUtils.selectBranch(new Not(new IsNull(rowIdExpr)), matchedLabel, inserted);
-        // The bottom-up DEFAULT rewrite skips ShortCircuitIf children. Resolve target defaults without
-        // evaluating any guarded branch, using the same writer schema as the assignments.
-        if (label.anyMatch(Default.class::isInstance) && table.hasWriteOnlyDefaults()) {
-            label = ConnectorWriteSchemaUtils.resolveDefaultReferences(
-                    label, columns, table, ctx, targetNameParts, targetAlias.orElse(null));
-        }
         return new UnboundAlias(label, BRANCH_LABEL);
+    }
+
+    /** WHEN sees both sides of the join. Bind its slots before resolving only the guarded DEFAULT nodes. */
+    public static Expression bindBranchDefaults(Alias label, LogicalJoin<?, ?> join, ExpressionRewriteContext context) {
+        if (!BRANCH_LABEL.equals(label.getName())) {
+            return label;
+        }
+        // The normal bottom-up rewrite skips ShortCircuitIf children. The target is always the left
+        // input of buildMergeJoin. Check slot identity so a self-MERGE cannot borrow the source column.
+        return label.rewriteDownShortCircuit(node -> {
+            if (!(node instanceof Default value)) {
+                return node;
+            }
+            if (!join.left().getOutputSet().contains(value.child())) {
+                throw new AnalysisException("DEFAULT must reference a MERGE target column");
+            }
+            return RewriteDefaultExpression.rewrite(value, context);
+        });
     }
 
     private static <T> Expression chooseAction(List<T> clauses, Function<T, Optional<Expression>> predicate,
@@ -350,7 +364,7 @@ public class ExternalRowLevelMergePlanBuilder {
             finalProjections.add(buildInsertProjection(clause, columns, ctx, table, rowIdType));
         }
 
-        NamedExpression label = generateBranchLabel(rowIdExpr, ctx, table, columns);
+        NamedExpression label = generateBranchLabel(rowIdExpr);
         LogicalPlan plan = generateBasePlan();
         plan = injectRowIdColumn(plan, table);
         List<NamedExpression> outputProjections = new ArrayList<>();
