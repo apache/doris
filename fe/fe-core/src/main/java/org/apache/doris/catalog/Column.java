@@ -669,8 +669,10 @@ public class Column implements GsonPostProcessable {
         tColumn.setIsOnUpdateCurrentTimestamp(this.hasOnUpdateDefaultValue);
         // keep compatibility
         tColumn.setDefaultValue(this.realDefaultValue == null ? this.defaultValue : this.realDefaultValue);
-        if (type.isTimeStampNs() && realDefaultValue != null && defaultValue != null
-                && !realDefaultValue.equals(defaultValue)) {
+        // Batch ADD also materializes DATETIMEV2 defaults on this branch. Keep the literal for
+        // old segments and the expression for new keys inserted by partial updates.
+        if ((type.isTimeStampNs() || type.isTimeStampTz() || (type.isDatetimeV2() && defaultValueExprDef != null))
+                && realDefaultValue != null && defaultValue != null && !realDefaultValue.equals(defaultValue)) {
             tColumn.setDefaultValueExpr(defaultValue);
         }
         tColumn.setVisible(visible);
@@ -884,13 +886,13 @@ public class Column implements GsonPostProcessable {
             builder.setAggregation("NONE");
         }
         builder.setIsNullable(this.isAllowNull);
-        String storageDefaultValue = type.isTimeStampNs() && realDefaultValue != null
+        String storageDefaultValue = (type.isTimeStampNs() || type.isTimeStampTz()) && realDefaultValue != null
                 ? realDefaultValue : defaultValue;
         if (storageDefaultValue != null) {
             builder.setDefaultValue(ByteString.copyFrom(storageDefaultValue.getBytes()));
         }
-        if (type.isTimeStampNs() && realDefaultValue != null && defaultValue != null
-                && !realDefaultValue.equals(defaultValue)) {
+        if ((type.isTimeStampNs() || type.isTimeStampTz()) && realDefaultValue != null
+                && defaultValue != null && !realDefaultValue.equals(defaultValue)) {
             builder.setDefaultValueExpr(ByteString.copyFrom(defaultValue.getBytes()));
         }
         builder.setPrecision(this.getPrecision());
