@@ -114,8 +114,7 @@ class DecimalAvgStateTest {
             FunctionCallExpr translated = (FunctionCallExpr) ExpressionTranslator.translate(producer, translatorContext);
             Assertions.assertEquals(produced.toCatalogDataType(), translated.getType());
             Assertions.assertEquals(Function.BinaryType.AGG_STATE, translated.getFn().getBinaryType());
-            Assertions.assertEquals(producer == state ? Function.NullableMode.ALWAYS_NOT_NULLABLE
-                    : Function.NullableMode.ALWAYS_NULLABLE, translated.getFn().getNullableMode());
+            Assertions.assertEquals(Function.NullableMode.ALWAYS_NULLABLE, translated.getFn().getNullableMode());
         }
         for (boolean legacy : new boolean[] {false, true}) {
             org.apache.doris.catalog.AggStateType catalog =

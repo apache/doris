@@ -62,13 +62,15 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto col = _agg_function->create_serialize_column();
+        auto col = _return_type->create_column();
+        const auto state_type = remove_nullable(_return_type);
+        const auto& sub_types =
+                assert_cast<const DataTypeAggState*>(state_type.get())->get_sub_types();
         std::vector<const IColumn*> agg_columns;
         std::vector<ColumnPtr> save_columns;
 
         for (size_t i = 0; i < arguments.size(); i++) {
-            DataTypePtr signature =
-                    assert_cast<const DataTypeAggState*>(_return_type.get())->get_sub_types()[i];
+            const auto& signature = sub_types[i];
             ColumnPtr column =
                     block.get_by_position(arguments[i]).column->convert_to_full_column_if_const();
             save_columns.push_back(column);

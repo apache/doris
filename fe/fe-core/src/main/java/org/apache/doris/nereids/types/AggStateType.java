@@ -189,6 +189,10 @@ public class AggStateType extends DataType {
         return subTypes;
     }
 
+    public boolean isResultNullable() {
+        return returnNullable;
+    }
+
     public List<Boolean> getSubTypeNullables() {
         return subTypeNullables;
     }

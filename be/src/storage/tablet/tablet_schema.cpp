@@ -701,8 +701,8 @@ AggregateFunctionPtr TabletColumn::get_aggregate_function_union(DataTypePtr type
     BeExecVersionManager::check_function_compatibility(
             current_be_exec_version, _be_exec_version,
             state_type->get_nested_function()->get_name());
-    // Storage tracks whether any state was present, even if that state is empty
-    // (e.g. SUM_STATE(NULL)). Only SQL NULLs are skipped by the unary adapter.
+    // Older writers can store a present but empty SUM state. Skip only SQL NULLs
+    // so compaction preserves the original column's nullability for those rows.
     const AggregateFunctionAttr attr {.column_names = {},
                                       .be_exec_version = current_be_exec_version};
     return creator_without_type::create_unary_arguments<AggregateStateUnion>(

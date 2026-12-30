@@ -34,6 +34,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_fixed_length_object.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
@@ -311,7 +312,7 @@ public:
 
     virtual DataTypePtr get_serialized_type() const { return std::make_shared<DataTypeString>(); }
 
-    // COMBINE and UNION use this for native states that track skipped inputs themselves.
+    // STATE, COMBINE and UNION use this for native states that track skipped inputs themselves.
     // A single REGR_SLOPE sample is nonempty even though its final slope is NULL.
     virtual bool is_empty_state(ConstAggregateDataPtr /*place*/) const { return false; }
 
@@ -614,7 +615,9 @@ public:
         if (num_rows == 0) {
             return;
         }
-        VectorBufferWriter buf(assert_cast<ColumnString&>(*dst));
+        auto* nullable = check_and_get_column<ColumnNullable>(*dst);
+        auto& values = nullable ? nullable->get_nested_column() : *dst;
+        VectorBufferWriter buf(assert_cast<ColumnString&>(values));
         const auto* derived = assert_cast<const Derived*>(this);
         AlignedAggregateData storage(derived->size_of_data(), derived->align_of_data());
         auto* place = storage.data();
@@ -626,6 +629,10 @@ public:
             derived->create(place);
             DEFER({ derived->destroy(place); });
             derived->add(place, columns, i, row_arena);
+            // A valid REGR_SLOPE pair must survive even if one point cannot yield a slope.
+            if (nullable) {
+                nullable->get_null_map_data().push_back(derived->is_empty_state(place));
+            }
             derived->serialize(place, buf);
             buf.commit();
         }

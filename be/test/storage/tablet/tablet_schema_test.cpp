@@ -737,7 +737,7 @@ TEST_F(TabletSchemaTest, NullableAggStateStorage) {
     fn->create(place);
     DEFER(fn->destroy(place));
     auto result = type->create_column();
-    // SQL NULL, SUM_STATE(NULL), and SUM_STATE(0) must stay distinguishable.
+    // Keep SQL NULL, a legacy empty SUM payload and a valid zero distinguishable.
     for (size_t i = 0; i < stored->size(); ++i) {
         fn->add(place, columns, i, arena);
         fn->insert_result_into(place, *result);

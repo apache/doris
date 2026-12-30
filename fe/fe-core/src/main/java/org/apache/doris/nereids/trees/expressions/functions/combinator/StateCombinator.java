@@ -24,7 +24,6 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
-import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -45,8 +44,7 @@ import java.util.Objects;
  * AggState combinator state
  */
 public class StateCombinator extends ScalarFunction
-        implements UnaryExpression, AlwaysNotNullable, Combinator.StateProducer, RollUpTrait,
-        RewriteWhenAnalyze {
+        implements UnaryExpression, Combinator.StateProducer, RollUpTrait, RewriteWhenAnalyze {
 
     private final AggregateFunction nested;
 
@@ -92,6 +90,12 @@ public class StateCombinator extends ScalarFunction
     @Override
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
         return visitor.visitStateCombinator(this, context);
+    }
+
+    @Override
+    public boolean nullable() {
+        // STATE is a single-row COMBINE. COUNT(NULL) contributes a zero state.
+        return nested.nullable();
     }
 
     @Override

@@ -251,6 +251,16 @@ TEST_F(AggregateStateUnionTest, NullableResultDistinguishesEmptyPayloadFromZero)
     ASSERT_EQ(states->size(), 2);
     ASSERT_FALSE(states->is_nullable());
 
+    // A nullable STATE exposes the same validity as COMBINE without changing the stored bytes.
+    auto nullable_states = make_nullable(state)->create_column();
+    nested->streaming_agg_serialize_to_column(columns, nullable_states, input->size(), arena);
+    ASSERT_EQ(nullable_states->size(), 2);
+    EXPECT_TRUE(nullable_states->is_null_at(0));
+    EXPECT_FALSE(nullable_states->is_null_at(1));
+    const auto& payload = assert_cast<const ColumnNullable&>(*nullable_states).get_nested_column();
+    EXPECT_EQ(payload.get_data_at(0), states->get_data_at(0));
+    EXPECT_EQ(payload.get_data_at(1), states->get_data_at(1));
+
     auto fn = AggregateStateUnion::create(nested, {state}, make_nullable(state));
     auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
     fn->create(place);
@@ -303,6 +313,14 @@ TEST_F(AggregateStateUnionTest, RegrStateRequiresACompletePair) {
     EXPECT_FALSE(result->is_null_at(2));
     EXPECT_TRUE(result->is_null_at(3));
     EXPECT_EQ(result->get_data_at(0), result->get_data_at(2));
+
+    auto nullable_states = result_type->create_column();
+    nested->streaming_agg_serialize_to_column(columns, nullable_states, GROUPS, arena);
+    ASSERT_EQ(nullable_states->size(), GROUPS);
+    EXPECT_TRUE(nullable_states->is_null_at(0));
+    EXPECT_FALSE(nullable_states->is_null_at(1));
+    EXPECT_TRUE(nullable_states->is_null_at(2));
+    EXPECT_EQ(nullable_states->get_data_at(1), result->get_data_at(2));
 
     auto states = state->create_column();
     nested->streaming_agg_serialize_to_column(columns, states, GROUPS, arena);

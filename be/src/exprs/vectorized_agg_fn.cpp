@@ -227,7 +227,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     return Status::InternalError("Union function expects {}, but gets {}",
                                                  input->get_name(), _data_type->get_name());
                 }
-                // A non-NULL state such as SUM_STATE(NULL) can itself be empty. In this
+                // A non-NULL state from an older writer can itself be empty. In this
                 // case UNION uses the nested validity flag and the adapter just skips
                 // SQL NULLs. Otherwise the ordinary unary adapter tracks valid rows.
                 const bool nullable_payload =

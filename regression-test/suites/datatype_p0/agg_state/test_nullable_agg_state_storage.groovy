@@ -34,7 +34,7 @@ suite("test_nullable_agg_state_storage") {
             k int,
             s agg_state<sum(int)> generic null,
             a agg_state<avg(int)> generic,
-            c agg_state<count(int)> generic null,
+            c agg_state<count(int)> generic not null,
             n agg_state<sum(int)> generic not null
         ) aggregate key(k) distributed by hash(k) buckets 1
         properties("replication_num"="1", "disable_auto_compaction"="true")
@@ -47,7 +47,7 @@ suite("test_nullable_agg_state_storage") {
     // Each group produces a state. Equal keys are aggregated again during the load.
     sql """
         insert into nullable_state_stored
-        select k, sum_combine(v), avg_union(avg_state(v)), count_combine(v), sum_state(max(v))
+        select k, sum_combine(v), avg_union(avg_state(v)), count_combine(v), sum_state(ifnull(max(v), 0))
         from nullable_state_input group by k, g
     """
     String readStates = """
@@ -57,19 +57,18 @@ suite("test_nullable_agg_state_storage") {
     """
     qt_loaded readStates
 
-    // Add a non-NULL empty state to key 4. Key 1 stays all NULL across rowsets.
+    // Key 4 receives both STATE and COMBINE results for NULL across rowsets.
     sql """
         insert into nullable_state_stored
-        select k, sum_state(v), avg_state(v), count_state(v), sum_state(v)
+        select k, sum_state(v), avg_state(v), count_state(v), sum_state(ifnull(v, 0))
         from nullable_state_input where k = 4
     """
     sql """
         insert into nullable_state_stored
-        select k, sum_combine(v), avg_combine(v), count_combine(v), sum_state(max(v))
+        select k, sum_combine(v), avg_combine(v), count_combine(v), sum_state(ifnull(max(v), 0))
         from nullable_state_input group by k
     """
-    // A NULL COUNT state is distinct from the non-NULL state for count(NULL) = 0.
-    sql "insert into nullable_state_stored values (5, null, null, null, sum_state(cast(null as int)))"
+    sql "insert into nullable_state_stored values (5, null, null, count_state(cast(null as int)), sum_state(0))"
     qt_merged readStates
     trigger_and_wait_compaction("nullable_state_stored", "full")
     qt_compacted readStates
@@ -84,18 +83,22 @@ suite("test_nullable_agg_state_storage") {
         exception "Insert has filtered data in strict mode"
     }
 
-    // ARRAY and MAP states have their own offsets and an outer null map in the segment.
+    test {
+        sql "insert into nullable_state_stored values (6, null, null, count_state(1), sum_state(cast(null as int)))"
+        exception "Insert has filtered data in strict mode"
+    }
+
+    // ARRAY and MAP retain NULL elements inside a present state.
     sql "drop table if exists nullable_state_complex"
     sql """
         create table nullable_state_complex (
-            k int, a agg_state<array_agg(int)> generic null, m agg_state<map_agg(int,int)> generic null
+            k int, a agg_state<array_agg(int)> generic, m agg_state<map_agg(int,int)> generic
         ) aggregate key(k) distributed by hash(k) buckets 1
         properties("replication_num"="1")
     """
-    sql "insert into nullable_state_complex values (1, null, null), (2, null, null), (3, null, null)"
     sql """
         insert into nullable_state_complex values
-            (1, null, null),
+            (1, array_agg_state(0), map_agg_state(0, 0)),
             (2, array_agg_state(3), map_agg_state(1, 2)),
             (3, array_agg_state(cast(null as int)), map_agg_state(1, cast(null as int)))
     """

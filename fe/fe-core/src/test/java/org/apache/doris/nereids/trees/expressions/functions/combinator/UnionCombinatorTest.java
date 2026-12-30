@@ -53,14 +53,16 @@ class UnionCombinatorTest {
 
         Sum nullableSum = new Sum(new SlotReference("n", IntegerType.INSTANCE, true));
         StateCombinator nullablePayload = StateCombinator.create(nullableSum);
-        Assertions.assertFalse(nullablePayload.nullable());
+        Assertions.assertTrue(nullablePayload.nullable());
         Assertions.assertTrue(new UnionCombinator(ImmutableList.of(nullablePayload), nullableSum).nullable());
     }
 
     @Test
     void testCountUnionKeepsZeroState() {
         Count count = new Count(new SlotReference("n", IntegerType.INSTANCE, true));
-        SlotReference state = new SlotReference("s", StateCombinator.create(count).getDataType(), true);
+        StateCombinator producer = StateCombinator.create(count);
+        Assertions.assertFalse(producer.nullable());
+        SlotReference state = new SlotReference("s", producer.getDataType(), true);
         UnionCombinator union = new UnionCombinator(ImmutableList.of(state), count);
         Assertions.assertFalse(union.nullable());
         Assertions.assertFalse(AdjustAggregateNullableForEmptySet.replaceExpression(union, true).nullable());
