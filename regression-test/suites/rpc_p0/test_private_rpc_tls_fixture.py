@@ -188,6 +188,21 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", environment)
             self.assertNotIn("BASH_ENV", environment)
 
+    def test_engine_falls_back_only_to_jdk21_java_home(self):
+        java_bin = self.root / "bin"
+        java_bin.mkdir()
+        for tool in ("java", "javac"):
+            (java_bin / tool).touch(mode=0o755)
+        release = self.root / "release"
+        with patch.dict(os.environ, {"JAVA_HOME": str(self.root), "PATH": "/usr/bin"}, clear=True):
+            release.write_text('JAVA_VERSION="21.0.13.1"\n')
+            env = engine_environment()
+            self.assertEqual(str(self.root), env["JAVA_HOME"])
+            self.assertEqual(f"{java_bin}:/usr/bin", env["PATH"])
+            release.write_text('JAVA_VERSION="17.0.16"\n')
+            with self.assertRaisesRegex(RuntimeError, "requires JDK 21"):
+                engine_environment()
+
     def test_ports_reject_listeners_on_other_local_addresses(self):
         used = set()
         initial = reserve_ports(used)

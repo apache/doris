@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import resource
 import shutil
 import signal
@@ -78,13 +79,23 @@ def reserve_ports(used):
     raise RuntimeError("No unused loopback port range for private RPC TLS regression")
 
 
+def is_jdk21_home(home):
+    root = Path(home)
+    release = root / "release"
+    return (os.access(root / "bin/java", os.X_OK) and os.access(root / "bin/javac", os.X_OK)
+            and release.is_file() and re.search(r'^JAVA_VERSION="21\b', release.read_text(), re.MULTILINE) is not None)
+
+
 def engine_environment():
     # Regression runners can carry CI/cloud credentials; the test engines must not inherit them.
     keep = {"PATH", "JAVA_HOME", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "TZ",
             "ASAN_OPTIONS", "UBSAN_OPTIONS"}
     java_home = os.environ.get("DORIS_JDK_21") or os.environ.get("JDK_21")
     if not java_home:
-        raise RuntimeError("Private RPC TLS regression requires JDK 21 for the Doris child processes")
+        # The regression runner may itself use JDK 17.
+        java_home = os.environ.get("JAVA_HOME")
+        if not java_home or not is_jdk21_home(java_home):
+            raise RuntimeError("Private RPC TLS regression requires JDK 21 for the Doris child processes")
     env = {key: value for key, value in os.environ.items() if key in keep}
     env["JAVA_HOME"] = java_home
     env["PATH"] = str(Path(java_home) / "bin") + os.pathsep + env["PATH"]
