@@ -19,16 +19,24 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
@@ -55,6 +63,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -510,7 +519,57 @@ public class StmtExecutorTest extends TestWithFeService {
         Assertions.assertEquals(2, sendPrepareMetadata(true).size());
     }
 
+    @Test
+    public void testPrepareMetadataPreservesColumnAliases() throws IOException {
+        Column column = new Column("id", PrimitiveType.INT);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(database.getFullName()).thenReturn("db1");
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getName()).thenReturn("tbl1");
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        List<byte[]> packets = sendPrepareMetadata(true, Collections.emptyList(),
+                Lists.newArrayList(new Alias(new ExprId(2), output, "first_alias").toSlot(), output,
+                        new Alias(new ExprId(3), new IntegerLiteral(1), "expr_alias").toSlot(),
+                        new Alias(new ExprId(4), output, "second_alias").toSlot()));
+
+        Assertions.assertEquals(5, packets.size()); // prepare OK + four column definitions
+        Assertions.assertEquals(4, packets.get(0)[5]); // num_columns
+        assertFieldNames(packets.get(1), "def", "db1", "tbl1", "tbl1", "first_alias", "id");
+        assertFieldNames(packets.get(2), "def", "db1", "tbl1", "tbl1", "id", "id");
+        assertFieldNames(packets.get(3), "def", "", "", "", "expr_alias");
+        assertFieldNames(packets.get(4), "def", "db1", "tbl1", "tbl1", "second_alias", "id");
+    }
+
+    @Test
+    public void testPrepareMetadataKeepsTableNameConsistent() throws IOException {
+        Column column = new Column("id", PrimitiveType.INT);
+        TableIf table = Mockito.mock(TableIf.class);
+        // Simulate a table rename between successive reads after the planner releases its lock.
+        Mockito.when(table.getName()).thenReturn("tbl1", "renamed_tbl");
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        List<byte[]> packets = sendPrepareMetadata(true, Collections.emptyList(), Collections.singletonList(output));
+
+        Assertions.assertEquals(2, packets.size());
+        assertFieldNames(packets.get(1), "def", "", "tbl1", "tbl1", "id", "id");
+        Mockito.verify(table).getName();
+    }
+
+    private static void assertFieldNames(byte[] payload, String... names) {
+        ByteBuffer buffer = ByteBuffer.wrap(payload);
+        for (String name : names) {
+            Assertions.assertEquals(name, new String(MysqlProto.readLenEncodedString(buffer), StandardCharsets.UTF_8));
+        }
+    }
+
     private List<byte[]> sendPrepareMetadata(boolean clientDeprecatedEof) throws IOException {
+        return sendPrepareMetadata(clientDeprecatedEof, Collections.singletonList("p"), Collections.emptyList());
+    }
+
+    private List<byte[]> sendPrepareMetadata(boolean clientDeprecatedEof, List<String> labels, List<Slot> output)
+            throws IOException {
         ConnectContext mockCtx = Mockito.mock(ConnectContext.class);
         MysqlChannel channel = Mockito.mock(MysqlChannel.class);
         Mockito.when(mockCtx.getConnectType()).thenReturn(ConnectType.MYSQL);
@@ -529,8 +588,7 @@ public class StmtExecutorTest extends TestWithFeService {
             return null;
         }).when(channel).sendOnePacket(Mockito.any(ByteBuffer.class));
 
-        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendStmtPrepareOK(
-                1, Collections.singletonList("p"), Collections.emptyList());
+        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendStmtPrepareOK(1, labels, output);
         return packets;
     }
 

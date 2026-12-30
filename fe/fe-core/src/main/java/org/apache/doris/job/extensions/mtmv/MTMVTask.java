@@ -74,6 +74,7 @@ import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -775,6 +776,16 @@ public class MTMVTask extends AbstractTask {
 
     public MTMVTaskContext getTaskContext() {
         return taskContext;
+    }
+
+    public MTMVTaskRefreshMode getRefreshMode() {
+        return refreshMode;
+    }
+
+    /** Set refresh mode for tests constructing synthetic MTMV task results. */
+    @VisibleForTesting
+    public void setRefreshMode(MTMVTaskRefreshMode refreshMode) {
+        this.refreshMode = refreshMode;
     }
 
     public long getMtmvSchemaChangeVersion() {

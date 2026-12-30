@@ -44,6 +44,7 @@ import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -285,6 +286,7 @@ public class StreamingJobUtils {
         config.setDriverClass(properties.get(DataSourceConfigKeys.DRIVER_CLASS));
         config.setDriverUrl(properties.get(DataSourceConfigKeys.DRIVER_URL));
         config.setJdbcUrl(properties.get(DataSourceConfigKeys.JDBC_URL));
+        StreamingJdbcUrlNormalizer.validate(config.getJdbcUrl());
         return JdbcClient.createJdbcClient(config);
     }
 
@@ -608,6 +610,7 @@ public class StreamingJobUtils {
         if (!"cdc_stream".equalsIgnoreCase(tvfType)) {
             return;
         }
+        StreamingJdbcUrlNormalizer.validate(originTvfProps.get(DataSourceConfigKeys.JDBC_URL));
         DataSourceType sourceType = DataSourceType.valueOf(
                 originTvfProps.get(DataSourceConfigKeys.TYPE).toUpperCase());
         List<String> tables = Collections.singletonList(

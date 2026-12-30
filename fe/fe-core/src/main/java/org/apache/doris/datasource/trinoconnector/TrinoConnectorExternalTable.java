@@ -88,9 +88,18 @@ public class TrinoConnectorExternalTable extends ExternalTable {
     public Optional<SchemaCacheValue> initSchema() {
         // 1. Get necessary objects
         TrinoConnectorExternalCatalog trinoConnectorCatalog = (TrinoConnectorExternalCatalog) catalog;
-        CatalogHandle catalogHandle = trinoConnectorCatalog.getTrinoCatalogHandle();
-        Connector connector = trinoConnectorCatalog.getConnector();
-        Session trinoSession = trinoConnectorCatalog.getTrinoSession();
+        CatalogHandle catalogHandle;
+        Connector connector;
+        Session trinoSession;
+        Map<String, String> hivePartitionOptions;
+        // Catalog initialization and reset use this monitor. Capture the immutable pruning options
+        // with their connector, then release the monitor before starting the transaction.
+        synchronized (trinoConnectorCatalog) {
+            catalogHandle = trinoConnectorCatalog.getTrinoCatalogHandle();
+            connector = trinoConnectorCatalog.getConnector();
+            trinoSession = trinoConnectorCatalog.getTrinoSession();
+            hivePartitionOptions = trinoConnectorCatalog.getHivePartitionOptions();
+        }
         ConnectorSession connectorSession = trinoSession.toConnectorSession(catalogHandle);
 
         // 2. Begin transaction and get ConnectorMetadata
@@ -146,7 +155,7 @@ public class TrinoConnectorExternalTable extends ExternalTable {
         Map<String, ColumnMetadata> columnMetadataMap = columnMetadataMapBuilder.buildOrThrow();
         return Optional.of(
                 new TrinoSchemaCacheValue(columns, connectorMetadata, connectorTableHandle, connectorTransactionHandle,
-                        columnHandleMap, columnMetadataMap));
+                        columnHandleMap, columnMetadataMap, hivePartitionOptions));
     }
 
     @Override
@@ -228,6 +237,12 @@ public class TrinoConnectorExternalTable extends ExternalTable {
 
     private int getMaxDatetimePrecision(int precision) {
         return Math.min(precision, 6);
+    }
+
+    public TrinoSchemaCacheValue getSchemaForScan() {
+        makeSureInitialized();
+        return (TrinoSchemaCacheValue) getSchemaCacheValue().orElseThrow(
+                () -> new IllegalStateException("Missing Trino schema for " + getName()));
     }
 
     public ConnectorTableHandle getConnectorTableHandle() {

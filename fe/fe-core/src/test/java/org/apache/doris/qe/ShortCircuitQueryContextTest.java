@@ -42,16 +42,28 @@ public class ShortCircuitQueryContextTest {
     @Test
     public void testReusableRequiresSameFileCacheQueryLimitBytes() {
         ShortCircuitQueryContext context =
-                new ShortCircuitQueryContext(table("tbl", 10), 10, -1);
+                new ShortCircuitQueryContext(table("tbl", 10), 10, -1, "en_US");
 
         Assertions.assertTrue(context.isReusable(connectContext(-1)));
         Assertions.assertFalse(context.isReusable(connectContext(0)));
     }
 
     @Test
+    public void testReusableRequiresSameLcTimeNames() {
+        ConnectContext ctx = connectContext(-1);
+        ctx.getSessionVariable().setLcTimeNames("zh_CN");
+        ShortCircuitQueryContext context =
+                new ShortCircuitQueryContext(table("tbl", 10), 10, -1, "zh_CN");
+
+        Assertions.assertTrue(context.isReusable(ctx));
+        ctx.getSessionVariable().setLcTimeNames("en_US");
+        Assertions.assertFalse(context.isReusable(ctx));
+    }
+
+    @Test
     public void testReusableStillChecksTableMetadata() {
         ShortCircuitQueryContext context =
-                new ShortCircuitQueryContext(table("tbl", 11), 10, 0);
+                new ShortCircuitQueryContext(table("tbl", 11), 10, 0, "en_US");
 
         Assertions.assertFalse(context.isReusable(connectContext(0)));
     }

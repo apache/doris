@@ -18,6 +18,8 @@
 package org.apache.doris.datasource.iceberg;
 
 import org.apache.doris.datasource.CatalogProperty;
+import org.apache.doris.datasource.property.metastore.IcebergRestProperties;
+import org.apache.doris.datasource.property.metastore.MetastoreProperties;
 
 import java.util.Map;
 
@@ -29,4 +31,9 @@ public class IcebergRestExternalCatalog extends IcebergExternalCatalog {
         catalogProperty = new CatalogProperty(resource, props);
     }
 
+    boolean isVendedCredentialsEnabled() {
+        MetastoreProperties props = catalogProperty.getMetastoreProperties();
+        return props instanceof IcebergRestProperties
+                && ((IcebergRestProperties) props).isIcebergRestVendedCredentialsEnabled();
+    }
 }

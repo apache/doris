@@ -655,8 +655,7 @@ Status VariantNestedSearchEvaluator::evaluate(
 
     auto read_provider = segment_v2::create_nested_group_read_provider();
     if (!read_provider || !read_provider->should_enable_nested_group_read_path()) {
-        return Status::NotSupported(
-                "NestedGroup search is an enterprise capability, not available in this build");
+        return Status::NotSupported("NestedGroup search is not supported in this build");
     }
 
     auto& leaf_group = group_chain.back();

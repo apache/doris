@@ -17,9 +17,16 @@
 
 package org.apache.doris.job.extensions.insert.streaming;
 
+import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.job.common.DataSourceType;
 
+import com.google.common.collect.ImmutableSet;
+
+import java.io.UnsupportedEncodingException;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -29,7 +36,32 @@ import java.util.Set;
  */
 public final class StreamingJdbcUrlNormalizer {
 
+    private static final Set<String> UNSAFE_MYSQL_PARAMS = ImmutableSet.of(
+            "allowloadlocalinfile", "allowloadlocalinfileinpath", "allowurlinlocalinfile", "autodeserialize",
+            "queryinterceptors", "exceptioninterceptors", "connectionlifecycleinterceptors", "propertiestransform",
+            "socketfactory", "allowlocalinfile", "initsql");
+
     private StreamingJdbcUrlNormalizer() {
+    }
+
+    // Keep validation separate from normalization, which also runs during job replay.
+    public static void validate(String jdbcUrl) {
+        // JdbcClient selects its implementation by URL, independently of the declared source type.
+        String url = jdbcUrl.replace(" ", "");
+        if (!url.startsWith(JdbcResource.JDBC_MYSQL) && !url.startsWith(JdbcResource.JDBC_MARIADB)) {
+            return;
+        }
+        for (String name : getParams(url)) {
+            String param;
+            try {
+                param = URLDecoder.decode(name, StandardCharsets.UTF_8.name()).trim();
+            } catch (UnsupportedEncodingException | IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid encoded JDBC URL property name");
+            }
+            if (UNSAFE_MYSQL_PARAMS.contains(param.toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("JDBC URL property is not allowed for streaming sources: " + param);
+            }
+        }
     }
 
     public static String normalize(DataSourceType sourceType, String jdbcUrl) {

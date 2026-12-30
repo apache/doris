@@ -47,8 +47,7 @@ public class CdcStream extends TableValuedFunction {
             Map<String, String> arguments = getTVFProperties().getMap();
             return new CdcStreamTableValuedFunction(arguments);
         } catch (Throwable t) {
-            throw new AnalysisException("Can not build CdcStreamTableValuedFunction by "
-                    + this + ": " + t.getMessage(), t);
+            throw new AnalysisException("Can not build CdcStreamTableValuedFunction: " + t.getMessage(), t);
         }
     }
 

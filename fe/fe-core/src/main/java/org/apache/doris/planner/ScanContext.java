@@ -24,12 +24,14 @@ package org.apache.doris.planner;
  * we can evolve fields incrementally in future.
  */
 public final class ScanContext {
-    public static final ScanContext EMPTY = new ScanContext("");
+    public static final ScanContext EMPTY = new ScanContext("", false);
 
     private final String clusterName;
+    private final boolean explainOnly;
 
-    private ScanContext(String clusterName) {
+    private ScanContext(String clusterName, boolean explainOnly) {
         this.clusterName = clusterName == null ? "" : clusterName;
+        this.explainOnly = explainOnly;
     }
 
     public static Builder builder() {
@@ -40,19 +42,30 @@ public final class ScanContext {
         return clusterName;
     }
 
+    // True for a plan that will be displayed rather than executed.
+    public boolean isExplainOnly() {
+        return explainOnly;
+    }
+
     public static final class Builder {
         private String clusterName = "";
+        private boolean explainOnly;
 
         public Builder clusterName(String clusterName) {
             this.clusterName = clusterName;
             return this;
         }
 
+        public Builder explainOnly(boolean explainOnly) {
+            this.explainOnly = explainOnly;
+            return this;
+        }
+
         public ScanContext build() {
-            if (clusterName == null || clusterName.isEmpty()) {
+            if (!explainOnly && (clusterName == null || clusterName.isEmpty())) {
                 return ScanContext.EMPTY;
             }
-            return new ScanContext(clusterName);
+            return new ScanContext(clusterName, explainOnly);
         }
     }
 }

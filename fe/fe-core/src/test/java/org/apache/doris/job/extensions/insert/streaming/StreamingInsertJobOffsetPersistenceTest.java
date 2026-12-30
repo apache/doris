@@ -104,11 +104,15 @@ public class StreamingInsertJobOffsetPersistenceTest {
         }).when(job).logUpdateOperation();
         HashMap<String, String> targetProperties = new HashMap<>();
         targetProperties.put("replication_num", "1");
-        AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
+        Map<String, String> propertiesBeforeAlter = job.getProperties();
+        String interval = StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY;
+        AlterJobCommand command = new AlterJobCommand("test_job", Collections.singletonMap(interval, "20"), null,
                 "mysql", null, Collections.emptyMap(), targetProperties);
 
         job.alterJob(command);
 
+        Assert.assertFalse(propertiesBeforeAlter.containsKey(interval));
+        Assert.assertEquals("20", job.getProperties().get(interval));
         Assert.assertEquals(1, job.journalCount);
         Assert.assertFalse(jobLock.isWriteLocked());
 
@@ -125,6 +129,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
     @Test
     public void testPausedTvfJobValidatesAlterOffsetAfterRestore() throws Exception {
         StreamingInsertJob job = new StreamingInsertJob();
+        Deencapsulation.setField(job, "properties", Collections.emptyMap());
         Deencapsulation.setField(job, "jobId", 9001L);
         job.setJobStatus(JobStatus.PAUSED);
         Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);

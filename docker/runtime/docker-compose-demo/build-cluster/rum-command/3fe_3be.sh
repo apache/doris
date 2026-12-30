@@ -15,72 +15,51 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-docker network create --driver bridge --subnet=172.20.80.0/24 doris-network
-docker run -itd \
-    --name=fe-01 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env FE_ID=1 \
-    -p 8031:8030 \
-    -p 9031:9030 \
-    -v /data/fe-01/doris-meta:/opt/apache-doris/fe/doris-meta \
-    -v /data/fe-01/log:/opt/apache-doris/fe/log \
-    --network=doris-network \
-    --ip=172.20.80.2 \
-    apache/doris:2.0.0_alpha-fe-x86_64
 
-docker run -itd \
-    --name=fe-02 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env FE_ID=2 \
-    -p 8032:8030 \
-    -p 9032:9030 \
-    -v /data/fe-02/doris-meta:/opt/apache-doris/fe/doris-meta \
-    -v /data/fe-02/log:/opt/apache-doris/fe/log \
-    --network=doris-network \
-    --ip=172.20.80.3 \
-    apache/doris:2.0.0_alpha-fe-x86_64
+# The docker run form of ../docker-compose/3fe_3be/docker-compose.yaml: three FEs
+# and three BEs on a user-defined network, every node addressed by its container
+# name, which is also its host name, so the cluster runs in FQDN mode and no IP
+# is pinned. See ../../README.md.
 
-docker run -itd \
-    --name=fe-03 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env FE_ID=3 \
-    -p 8033:8030 \
-    -p 9033:9030 \
-    -v /data/fe-03/doris-meta:/opt/apache-doris/fe/doris-meta \
-    -v /data/fe-03/log:/opt/apache-doris/fe/log \
-    --network=doris-network \
-    --ip=172.20.80.4 \
-    apache/doris:2.0.0_alpha-fe-x86_64
+set -eo pipefail
 
-docker run -itd \
-    --name=be-01 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env BE_ADDR="172.20.80.5:9050" \
-    -p 8041:8040 \
-    -v /data/be-01/storage:/opt/apache-doris/be/storage \
-    -v /data/be-01/log:/opt/apache-doris/be/log \
-    --network=doris-network \
-    --ip=172.20.80.5 \
-    apache/doris:2.0.0_alpha-be-x86_64
+FE_IMAGE="${DORIS_FE_IMAGE:-doris.fe:4.1.5}"
+BE_IMAGE="${DORIS_BE_IMAGE:-doris.be:4.1.5}"
+FE_SERVERS="fe1:fe-1:9010,fe2:fe-2:9010,fe3:fe-3:9010"
 
-docker run -itd \
-    --name=be-02 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env BE_ADDR="172.20.80.6:9050" \
-    -p 8042:8040 \
-    -v /data/be-02/storage:/opt/apache-doris/be/storage \
-    -v /data/be-02/log:/opt/apache-doris/be/log \
-    --network=doris-network \
-    --ip=172.20.80.6 \
-    apache/doris:2.0.0_alpha-be-x86_64
+docker network create doris-network
 
-docker run -itd \
-    --name=be-03 \
-    --env FE_SERVERS="fe1:172.20.80.2:9010,fe2:172.20.80.3:9010,fe3:172.20.80.4:9010" \
-    --env BE_ADDR="172.20.80.7:9050" \
-    -p 8043:8040 \
-    -v /data/be-03/storage:/opt/apache-doris/be/storage \
-    -v /data/be-03/log:/opt/apache-doris/be/log \
-    --network=doris-network \
-    --ip=172.20.80.7 \
-    apache/doris:2.0.0_alpha-be-x86_64
+for id in 1 2 3; do
+    ports=()
+    if [[ "${id}" == 1 ]]; then
+        ports=(-p 8030:8030 -p 9030:9030)
+    fi
+    docker run -d \
+        --name "fe-${id}" \
+        --hostname "fe-${id}" \
+        --network doris-network \
+        --env FE_SERVERS="${FE_SERVERS}" \
+        --env FE_ID="${id}" \
+        --env FE_HEAP=1g \
+        "${ports[@]}" \
+        -v "fe-${id}-meta:/opt/apache-doris/fe/doris-meta" \
+        "${FE_IMAGE}"
+done
+
+# A BE registers with the cluster on its first start, so start the BEs once fe-1 is ready
+until docker exec fe-1 curl -fsS -o /dev/null http://127.0.0.1:8030/api/health; do
+    sleep 5
+done
+
+for id in 1 2 3; do
+    docker run -d \
+        --name "be-${id}" \
+        --hostname "be-${id}" \
+        --network doris-network \
+        --env FE_SERVERS="${FE_SERVERS}" \
+        --env BE_ADDR="be-${id}:9050" \
+        --env BE_CONFIG_EXTRA="mem_limit = 20%" \
+        -p "804${id}:8040" \
+        -v "be-${id}-storage:/opt/apache-doris/be/storage" \
+        "${BE_IMAGE}"
+done

@@ -205,12 +205,11 @@ public class TableSchemaAction extends RestBaseController {
      */
     @RequestMapping(path = "/api/enable_light_schema_change/{" + DB_KEY
             + "}/{" + TABLE_KEY + "}", method = {RequestMethod.GET})
-     public Object columnChangeCanSync(
+    public Object columnChangeCanSync(
             @PathVariable(value = DB_KEY) String dbName,
             @PathVariable(value = TABLE_KEY) String tableName,
             HttpServletRequest request, HttpServletResponse response, @RequestBody String body) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        executeCheckPassword(request, response);
         String fullDbName = getFullDbName(dbName);
         OlapTable table;
         try {

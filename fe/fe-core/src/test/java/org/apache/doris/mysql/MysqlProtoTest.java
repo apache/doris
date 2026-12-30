@@ -20,7 +20,6 @@ package org.apache.doris.mysql;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
@@ -49,7 +48,6 @@ import org.xnio.StreamConnection;
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
-import java.util.List;
 
 public class MysqlProtoTest {
     private static final Logger LOG = org.slf4j.LoggerFactory.getLogger(MysqlProtoTest.class);
@@ -79,7 +77,7 @@ public class MysqlProtoTest {
     private AuthenticatorManager authenticatorManager;
 
     @Before
-    public void setUp() throws DdlException, AuthenticationException, IOException {
+    public void setUp() throws DdlException, IOException {
         FeConstants.runningUnitTest = true;
 
         // mock auth
@@ -88,16 +86,6 @@ public class MysqlProtoTest {
                 accessManager.checkGlobalPriv((ConnectContext) any, (PrivPredicate) any);
                 minTimes = 0;
                 result = true;
-
-                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any, (List<UserIdentity>) any);
-                minTimes = 0;
-                result = new Delegate() {
-                    void fakeCheckPassword(String remoteUser, String remoteHost, byte[] remotePasswd,
-                            byte[] randomString, List<UserIdentity> currentUser) {
-                        UserIdentity userIdentity = new UserIdentity("user", "192.168.1.1");
-                        currentUser.add(userIdentity);
-                    }
-                };
 
                 env.getInternalCatalog();
                 minTimes = 0;
@@ -148,6 +136,11 @@ public class MysqlProtoTest {
     }
 
     private void mockChannel(String user, boolean sendOk, int clientCapabilityFlags) throws Exception {
+        mockChannel(user, sendOk, clientCapabilityFlags, "database");
+    }
+
+    private void mockChannel(String user, boolean sendOk, int clientCapabilityFlags, String database)
+            throws Exception {
         // mock channel
         new Expectations() {
             {
@@ -184,7 +177,7 @@ public class MysqlProtoTest {
         }
         serializer.writeBytes(buf);
         // database
-        serializer.writeNulTerminateString("database");
+        serializer.writeNulTerminateString(database);
 
         ByteBuffer buffer = serializer.toByteBuffer();
         new Expectations() {
@@ -378,6 +371,45 @@ public class MysqlProtoTest {
             {
                 env.changeCatalog(context, initCatalog);
                 times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testBootstrapHandshakeWithoutDatabase(@Mocked CatalogMgr catalogMgr) throws Exception {
+        assertBootstrapHandshake(catalogMgr, "");
+    }
+
+    @Test
+    public void testBootstrapHandshakeWithDatabase(@Mocked CatalogMgr catalogMgr) throws Exception {
+        assertBootstrapHandshake(catalogMgr, "database");
+    }
+
+    private void assertBootstrapHandshake(CatalogMgr catalogMgr, String database) throws Exception {
+        mockChannel("root", true, MysqlCapability.DEFAULT_CAPABILITY.getFlags(), database);
+        mockPassword(true);
+        ConnectContext context = new ConnectContext(streamConnection);
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        mockInitCatalog(catalogMgr, context, "external_catalog");
+
+        // Supply the session state normally set by the mocked authenticator on success.
+        context.setCurrentUserIdentity(UserIdentity.ROOT);
+        context.setPasswordResetRequired(true);
+
+        Assert.assertEquals(database.isEmpty(), MysqlProto.negotiate(context));
+        if (!database.isEmpty()) {
+            Assert.assertEquals(ErrorCode.ERR_MUST_CHANGE_PASSWORD, context.getState().getErrorCode());
+        }
+        Assert.assertTrue(context.isPasswordResetRequired());
+        new Verifications() {
+            {
+                auth.getInitCatalog(anyString);
+                times = 0;
+                env.changeCatalog((ConnectContext) any, anyString);
+                times = 0;
+                env.changeDb((ConnectContext) any, anyString);
+                times = 0;
             }
         };
     }

@@ -24,9 +24,11 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.source.JdbcScanNode;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
 import org.apache.logging.log4j.LogManager;
@@ -45,7 +47,9 @@ public class JdbcQueryTableValueFunction extends QueryTableValueFunction {
     @Override
     public List<Column> getTableColumns() throws AnalysisException {
         JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogIf;
-        return catalog.getColumnsFromQuery(query);
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        return statement == null ? catalog.getColumnsFromQuery(query) : statement.getQueryTableColumns(catalog, query);
     }
 
     @Override
@@ -53,7 +57,19 @@ public class JdbcQueryTableValueFunction extends QueryTableValueFunction {
         JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogIf;
         JdbcTable jdbcTable = new JdbcTable(desc.getId().asInt(), desc.getTable().getName(),
                 desc.getTable().getFullSchema(), TableType.JDBC);
-        catalog.configureJdbcTable(jdbcTable, desc.getTable().getName());
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        // An ALTER after binding must not point a scan using the preloaded columns at another source.
+        synchronized (catalog) {
+            if (statement != null) {
+                statement.validateQueryBinding(catalog, query);
+            }
+            catalog.configureJdbcTable(jdbcTable, desc.getTable().getName());
+            if (catalog.queryConnectionChanged(jdbcTable)) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        "JDBC query catalog changed during planning, please retry");
+            }
+        }
         desc.setTable(jdbcTable);
         return new JdbcScanNode(id, desc, true, query,
                 ScanContext.builder().clusterName(sv.resolveCloudClusterName()).build());

@@ -133,9 +133,9 @@ suite("test_outfile_with_different_s3", "p2") {
     try {
         String ak = context.config.otherConfigs.get("txYunAk")
         String sk = context.config.otherConfigs.get("txYunSk")
-        String s3_endpoint = "cos.ap-beijing.myqcloud.com"
-        String region = "ap-beijing"
-        String bucket = "doris-build-1308700295";
+        String s3_endpoint = getConf("txYunEndpoint", "cos.ap-beijing.myqcloud.com")
+        String region = getConf("txYunRegion", "ap-beijing")
+        String bucket = getConf("txYunBucket", "doris-build-1308700295");
 
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -188,9 +188,9 @@ suite("test_outfile_with_different_s3", "p2") {
     try {
         String ak = context.config.otherConfigs.get("hwYunAk")
         String sk = context.config.otherConfigs.get("hwYunSk")
-        String s3_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-        String region = "cn-north-4"
-        String bucket = "doris-build";
+        String s3_endpoint = getConf("hwYunEndpoint", "obs.cn-north-4.myhuaweicloud.com")
+        String region = getConf("hwYunRegion", "cn-north-4")
+        String bucket = getConf("hwYunBucket", "doris-build");
         
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 

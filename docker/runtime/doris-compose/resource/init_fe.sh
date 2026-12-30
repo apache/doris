@@ -98,14 +98,75 @@ run_fe() {
     export DORIS_TDE_ALIYUN_SK=${TDE_ALIYUN_SK}
     health_log "run start_fe.sh"
 
-    # Add cluster_snapshot parameter for first startup only (when REGISTER_FILE does not exist)
+    # Add cluster_snapshot parameter for first startup only (
+    #   when REGISTER_FILE does not exist, or ROLLBACK is set).
     EXTRA_ARGS=""
-    if [ -n "$CLUSTER_SNAPSHOT_FILE" ] && [ ! -f "$REGISTER_FILE" ]; then
-        EXTRA_ARGS="--cluster_snapshot $CLUSTER_SNAPSHOT_FILE"
-        health_log "Using cluster snapshot: $CLUSTER_SNAPSHOT_FILE"
+    if [ -n "$CLUSTER_SNAPSHOT_FILE" ]; then
+        if [ -n "${ROLLBACK}" ] || [ ! -f "$REGISTER_FILE" ]; then
+            EXTRA_ARGS="--cluster_snapshot $CLUSTER_SNAPSHOT_FILE"
+            health_log "Using cluster snapshot: $CLUSTER_SNAPSHOT_FILE"
+        fi
     fi
 
     bash $DORIS_HOME/bin/start_fe.sh --daemon $EXTRA_ARGS $@ | tee -a $DORIS_HOME/log/fe.out
+}
+
+register_sql_server_cluster() {
+    action=add_cluster
+    node_type=FE_MASTER
+    if [ "$MY_ID" != "1" ]; then
+        wait_master_fe_ready
+        action=add_node
+        node_type=FE_OBSERVER
+    fi
+
+    if [ "a$IS_FE_FOLLOWER" == "a1" ]; then
+        node_type=FE_FOLLOWER
+    fi
+
+    nodes='{
+        "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
+        "ip": "'"${MY_IP}"'",
+        "edit_log_port": "'"${MY_EDITLOG_PORT}"'",
+        "node_type": "'"${node_type}"'"
+    }'
+
+    lock_cluster
+
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/${action}?token=greedisgood9999" \
+        -d '{"instance_id": "'"${INSTANCE_ID}"'",
+        "cluster": {
+            "type": "SQL",
+            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
+            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER",
+            "nodes": ['"${nodes}"']
+        }}')
+
+    unlock_cluster
+
+    health_log "add cluster. output: $output"
+    code=$(jq -r '.code' <<<$output)
+
+    if [ "$code" != "OK" ]; then
+        health_log "add cluster failed,  exit."
+        exit 1
+    fi
+
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" \
+        -d '{"instance_id": "'"${INSTANCE_ID}"'",
+            "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
+            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
+            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER"}')
+
+    health_log "get cluster is: $output"
+    code=$(jq -r '.code' <<<$output)
+
+    if [ "$code" != "OK" ]; then
+        health_log "get cluster failed,  exit."
+        exit 1
+    fi
+
+    touch $REGISTER_FILE
 }
 
 start_cloud_fe() {
@@ -134,95 +195,21 @@ start_cloud_fe() {
         RECOVERY_ARGS="--metadata_failure_recovery --recovery_journal_id $JOURNAL_ID --drop_backends"
     fi
 
-    if [ -f "$REGISTER_FILE" ] || [ -n "$RECOVERY_ARGS" ]; then
+    if [ -f "$REGISTER_FILE" ] || [ -n "${CLUSTER_SNAPSHOT_FILE}" ] || [ -n "$RECOVERY_ARGS" ]; then
         fe_daemon &
         run_fe $RECOVERY_ARGS
-        return
-    fi
-
-    # Check if SQL_MODE_NODE_MGR is set to 1
-    if [ "${SQL_MODE_NODE_MGR}" = "1" ]; then
-        health_log "SQL_MODE_NODE_MGR is set to 1. Skipping add FE."
-
-        touch $REGISTER_FILE
-
-        fe_daemon &
-        run_fe
-
-        return
-    fi
-
-    wait_create_instance
-
-}
-
-register_sql_server_cluster() {
-    action=add_cluster
-    node_type=FE_MASTER
-    if [ "$MY_ID" != "1" ]; then
-        wait_master_fe_ready
-        action=add_node
-        node_type=FE_OBSERVER
-    fi
-
-    if [ "a$IS_FE_FOLLOWER" == "a1" ]; then
-        node_type=FE_FOLLOWER
-    fi
-
-    nodes='{
-        "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-        "ip": "'"${MY_IP}"'",
-        "edit_log_port": "'"${MY_EDITLOG_PORT}"'",
-        "node_type": "'"${node_type}"'"
-    }'
-
-    lock_cluster
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/${action}?token=greedisgood9999" \
-        -d '{"instance_id": "default_instance_id",
-        "cluster": {
-            "type": "SQL",
-            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
-            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER",
-            "nodes": ['"${nodes}"']
-        }}')
-
-    unlock_cluster
-
-    health_log "add cluster. output: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "add cluster failed,  exit."
-        exit 1
-    fi
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" \
-        -d '{"instance_id": "default_instance_id",
-            "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
-            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER"}')
-
-    health_log "get cluster is: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "get cluster failed,  exit."
-        exit 1
-    fi
-
-    touch $REGISTER_FILE
-}
-
-start_cloud_fe() {
-    if [ -f "$REGISTER_FILE" ] || [ -n "${CLUSTER_SNAPSHOT_FILE}" ]; then
-        fe_daemon &
-        run_fe
 
         # Cluster snapshot is provided, need to register cluster after FE is started.
         if [ -n "${CLUSTER_SNAPSHOT_FILE}" ]; then
             wait_doris_instance_ready
-            register_sql_server_cluster
+            if [ ! -n "${ROLLBACK}" ]; then
+                # When ROLLBACK is not set, need to register cluster.
+                register_sql_server_cluster
+            else
+                # Rollback scenario, just create the register file to skip register step.
+                touch $REGISTER_FILE
+            fi
+            rm "${CLUSTER_SNAPSHOT_FILE}"
         fi
 
         return
