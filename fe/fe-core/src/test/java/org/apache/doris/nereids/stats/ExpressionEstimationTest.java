@@ -498,7 +498,8 @@ class ExpressionEstimationTest {
         est = ExpressionEstimation.estimate(l8, stats);
         Assertions.assertEquals(est.ndv, 0);
         Assertions.assertEquals(est.avgSizeByte, 1);
-        Assertions.assertEquals(est.numNulls, 1);
+        Assertions.assertEquals(stats.getRowCount(), est.numNulls);
+        Assertions.assertNull(est.getHotValues());
     }
 
     @Test

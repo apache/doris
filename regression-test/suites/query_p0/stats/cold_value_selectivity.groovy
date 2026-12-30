@@ -54,11 +54,19 @@ suite("cold_value_selectivity") {
     // On small tables forced sampling uses the linear template, which collects no hot values.
     def forceSample = sql("SHOW VARIABLES LIKE 'force_sample_analyze'")[0][1].toBoolean()
     if (!forceSample) {
+        // Nine new keys have 100 rows each. Together with 0 they fill the default top ten.
+        // The omitted keys 1..4 have 80, 40, 40 and 40 rows. A cold lookup should estimate
+        // their average (50), distinguishable from both the actual count and the uniform estimate.
+        sql """
+            INSERT INTO cold_value_selectivity
+            SELECT 1600 + number, IF(number < 900, 5 + number DIV 100, 1)
+            FROM numbers("number" = "940")
+        """
         sql "DROP STATS cold_value_selectivity"
         sql "ANALYZE TABLE cold_value_selectivity(v) WITH SYNC WITH HOT VALUE"
         explain {
             sql "OPTIMIZED PLAN SELECT id FROM cold_value_selectivity WHERE v = 2"
-            contains "stats=40, projects="
+            contains "stats=50, projects="
         }
     }
 

@@ -71,6 +71,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MonthsSub;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Negative;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Quarter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Radians;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
@@ -89,15 +90,17 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.YearOfWeek;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsDiff;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Statistics;
 
-import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.log4j.LogManager;
 import org.apache.log4j.Logger;
@@ -133,7 +136,8 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             if (columnStatistic.getHotValues() != null
                     && !(expression instanceof SlotReference || expression instanceof Literal
                             || expression instanceof Alias || expression instanceof NonNullable
-                            || (expression instanceof Cast && canCastHotValues((Cast) expression)))) {
+                            || expression instanceof Nullable || expression instanceof Substring
+                            || expression instanceof Abs || expression instanceof Cast)) {
                 return new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build();
             }
             return columnStatistic;
@@ -232,14 +236,20 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             builder.setMinExpr(null).setMinValue(Double.NEGATIVE_INFINITY)
                     .setMaxExpr(null).setMaxValue(Double.POSITIVE_INFINITY);
         }
-        return builder.setHotValues(convertKeys ? castHotValues(child.getHotValues(), target) : null).build();
+        Map<Literal, Float> converted = convertKeys ? castHotValues(child.getHotValues(), target) : null;
+        if (converted != null) {
+            // Distinct spellings can become one date. Only the observed collisions are known.
+            int collisions = child.getHotValues().size() - converted.size();
+            builder.setNdv(Math.max(converted.size(), child.ndv - collisions));
+        }
+        return builder.setHotValues(converted).build();
     }
 
     private static boolean canCastHotValues(Cast cast) {
         DataType source = cast.child().getDataType();
         DataType target = cast.getDataType();
         return (source.isStringLikeType() && target.isDateLikeType())
-                || (source.isIntegralType() && target.isIntegralType() && source.isInjectiveCastTo(target));
+                || (source.isNumericType() && target.isNumericType() && source.isInjectiveCastTo(target));
     }
 
     private Map<Literal, Float> castHotValues(Map<Literal, Float> hotValues, DataType targetType) {
@@ -249,6 +259,12 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         Map<Literal, Float> converted = new HashMap<>();
         try {
             for (Map.Entry<Literal, Float> entry : hotValues.entrySet()) {
+                // The permissive FE parser also accepts multi-byte separators that BE rejects.
+                // Restrict statistics to the common strict grammar even in permissive sessions.
+                if (targetType.isDateLikeType()
+                        && !StringLikeLiteral.dateStrictPattern.matcher(entry.getKey().getStringValue()).matches()) {
+                    return null;
+                }
                 Literal key = (Literal) entry.getKey().checkedCastTo(targetType);
                 // Different spellings of the same date contribute to a single output value.
                 converted.merge(key, entry.getValue(), Float::sum);
@@ -266,17 +282,15 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             return ColumnStatistic.UNKNOWN;
         }
         double literalVal = literal.getDouble();
-        HashMap<Literal, Float> hotValues = Maps.newHashMap();
-        hotValues.put(literal, 100.0f);
         return new ColumnStatisticBuilder()
                 .setMaxValue(literalVal)
                 .setMinValue(literalVal)
                 .setNdv(literal.isNullLiteral() ? 0 : 1)
-                .setNumNulls(literal.isNullLiteral() ? 1 : 0)
+                .setNumNulls(literal.isNullLiteral() ? context.getRowCount() : 0)
                 .setAvgSizeByte(literal.getDataType().width())
                 .setMinExpr(literal.toLegacyLiteral())
                 .setMaxExpr(literal.toLegacyLiteral())
-                .setHotValues(hotValues)
+                .setHotValues(literal.isNullLiteral() ? null : Map.of(literal, 1.0f))
                 .build();
     }
 
@@ -474,10 +488,16 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .build();
     }
 
-    // TODO: find a proper way to predicate stat of substring
     @Override
     public ColumnStatistic visitSubstring(Substring substring, Statistics context) {
-        return substring.child(0).accept(this, context);
+        ColumnStatistic child = estimate(substring.getSource(), context);
+        if (child.getHotValues() == null
+                || (substring.getSource().getDataType() instanceof VarcharType type && type.isLengthSet()
+                && substring.getPosition() instanceof IntegerLiteral start && start.getValue() == 1
+                && substring.child(2) instanceof IntegerLiteral length && length.getValue() >= type.getLen())) {
+            return child;
+        }
+        return new ColumnStatisticBuilder(child).setHotValues(null).build();
     }
 
     @Override
@@ -487,6 +507,10 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitBoundFunction(BoundFunction boundFunction, Statistics context) {
+        if (boundFunction instanceof Nullable nullable) {
+            // Recursive CTE analysis changes the slot's declared nullability, not its values.
+            return estimate(nullable.child(), context);
+        }
         return ColumnStatistic.UNKNOWN;
     }
 
@@ -729,8 +753,11 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitAbs(Abs abs, Statistics context) {
-        ColumnStatistic childColumnStats = abs.child().accept(this, context);
+        ColumnStatistic childColumnStats = estimate(abs.child(), context);
         ColumnStatisticBuilder columnStatisticBuilder = new ColumnStatisticBuilder(childColumnStats);
+        boolean identity = abs.child().getDataType().isIntegralType() && childColumnStats.minValue >= 0;
+        columnStatisticBuilder.setHotValues(identity
+                ? castHotValues(childColumnStats.getHotValues(), abs.getDataType()) : null);
         double max = Math.max(Math.abs(childColumnStats.minValue), Math.abs(childColumnStats.maxValue));
         double min;
         if (childColumnStats.minValue < 0 && childColumnStats.maxValue < 0
@@ -742,7 +769,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         return columnStatisticBuilder
                 .setMinValue(min)
                 .setMaxValue(max)
-                .setNdv(max - min + 1)
+                .setNdv(identity ? childColumnStats.ndv : max - min + 1)
                 .setAvgSizeByte(abs.getDataType().width())
                 .setDataSize(abs.getDataType().width() * context.getRowCount()).build();
     }

@@ -197,7 +197,8 @@ public class DateTimeV2Type extends DateLikeType implements AdjustableScaleTimeT
         try {
             LocalDateTime to = toLocalDateTime(high);
             LocalDateTime from = toLocalDateTime(low);
-            return ChronoUnit.SECONDS.between(from, to);
+            // The packed yyyyMMddHHmmss value stores fractional seconds after the decimal point.
+            return ChronoUnit.SECONDS.between(from, to) + (high % 1 - low % 1);
         } catch (DateTimeException e) {
             return Double.POSITIVE_INFINITY;
         }

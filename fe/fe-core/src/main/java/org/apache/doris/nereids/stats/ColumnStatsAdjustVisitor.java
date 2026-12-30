@@ -67,6 +67,8 @@ public class ColumnStatsAdjustVisitor extends DefaultExpressionVisitor<ColumnSta
 
         if (colStats != null && colStats.minExpr != null && colStats.maxExpr != null) {
             try {
+                // A cast may merge values, and its keys are expressed in the target type.
+                ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats).setHotValues(null);
                 DataType childNereidsType = cast.child().getDataType();
                 if (childNereidsType instanceof CharacterType) {
                     Type childCatalogType = childNereidsType.toCatalogDataType();
@@ -76,16 +78,12 @@ public class ColumnStatsAdjustVisitor extends DefaultExpressionVisitor<ColumnSta
                     LiteralExpr childMaxExpr = LiteralExprUtils.createLiteral(colStats.maxExpr.getStringValue(),
                             childCatalogType);
                     double childMaxValue = Literal.of(childMaxExpr.getStringValue()).getDouble();
-                    ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats);
                     builder.setMaxExpr(childMaxExpr);
                     builder.setMaxValue(childMaxValue);
                     builder.setMinExpr(childMinExpr);
                     builder.setMinValue(childMinValue);
-                    context.addColumnStats(cast.child(), builder.build());
-                } else {
-                    // TODO: handle other data types
-                    context.addColumnStats(cast.child(), colStats);
                 }
+                context.addColumnStats(cast.child(), builder.build());
             } catch (Exception e) {
                 LOG.info("error", e);
                 Preconditions.checkArgument(false, "type conversion failed");

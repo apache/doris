@@ -610,7 +610,8 @@ public class JoinEstimation {
                 eqRight = eqRight.child(0);
             }
             if (joinType.isInnerJoin() || joinType.isAsofInnerJoin()) {
-                ColumnStatisticBuilder builder = new ColumnStatisticBuilder(leftColStats);
+                // A key from only one side need not occur in the inner join at all.
+                ColumnStatisticBuilder builder = new ColumnStatisticBuilder(leftColStats).setHotValues(null);
                 builder.setNdv(Math.min(leftColStats.ndv, rightColStats.ndv));
                 // update hot values
                 if (leftColStats.getHotValues() != null && rightColStats.getHotValues() != null) {
@@ -621,9 +622,7 @@ public class JoinEstimation {
                                     rightColStats.getHotValues().get(literal)));
                         }
                     }
-                    if (newHotValues.isEmpty()) {
-                        builder.setHotValues(null);
-                    } else {
+                    if (!newHotValues.isEmpty()) {
                         builder.setHotValues(newHotValues);
                     }
                 }
