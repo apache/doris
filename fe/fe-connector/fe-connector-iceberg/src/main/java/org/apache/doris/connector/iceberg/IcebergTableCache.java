@@ -166,7 +166,16 @@ final class IcebergTableCache {
                 }
                 TableLease lease = owner.tryBorrow();
                 if (lease != null) {
-                    return lease;
+                    if (owner.refsMetadata == null || owner.refsMetadata.currentSnapshot() != null) {
+                        return lease;
+                    }
+                    // Iceberg can replace the snapshot index before a lazy ALL load rejects a
+                    // missing current version. Discard this owner and reload from the catalog.
+                    lease.close();
+                    entry.invalidateKey(identifier);
+                    if (loadedHere[0] != null) {
+                        throw new IllegalStateException("REST response lost its current snapshot for " + identifier);
+                    }
                 }
                 // Removal won the race between lookup and retain. Retry against the current cache generation.
             } finally {
@@ -299,6 +308,7 @@ final class IcebergTableCache {
         private final String snapshotMetadataJson;
         private final String snapshotMetadataLocation;
         private final long snapshotRefsId;
+        private final TableMetadata refsMetadata;
         final MetaCacheSizeEstimate sizeEstimate;
         private final boolean cacheable;
         // A newly loaded value starts with a cache reference and a temporary loader reference. The temporary
@@ -311,6 +321,9 @@ final class IcebergTableCache {
             // SDK managers cache unwrapped keys. Even an unweighted cache must release this table
             // with its statement, so a later statement performs its own catalog/KMS authorization.
             this.cacheable = !IcebergEncryptionRead.isEncrypted(table);
+            TableMetadata published = table instanceof BaseTable ? ((BaseTable) table).operations().current() : null;
+            this.refsMetadata = published != null && IcebergPartitionCache.hadCurrentSnapshot(published)
+                    ? published : null;
             String[] metadataJson = {null};
             String[] metadataLocation = {null};
             long[] refsId = {0L};

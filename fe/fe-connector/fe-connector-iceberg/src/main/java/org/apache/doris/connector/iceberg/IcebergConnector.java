@@ -1315,7 +1315,7 @@ public class IcebergConnector implements Connector {
                 .withHeaders(RESTUtil.configHeaders(config))
                 .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
                         restProperties.isFormatVersionFenceEnabled()))
-                .build(), IcebergConnector::restCatalogFileIO, credentials);
+                .build(), IcebergConnector::restCatalogFileIO, credentials, IcebergPartitionCache::recordRefsResponse);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;

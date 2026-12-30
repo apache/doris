@@ -369,6 +369,99 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void sideBranchAppendReusesMainPartitions() {
+        TwoSnap f = twoSnapshotTable();
+        Table table = f.table;
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        table.manageSnapshots().createBranch("other", f.s2).commit();
+        AtomicInteger opens = new AtomicInteger();
+        String manifest = table.currentSnapshot().dataManifests(table.io()).get(0).path();
+        FileIO io = withInputStreamHook(table.io(), manifest, stream -> {
+            opens.incrementAndGet();
+            return stream;
+        });
+        Table before = freshMetadataRead(table, io);
+        List<String> names = IcebergPartitionUtils.listPartitionNames(before, id, raw);
+        String version = IcebergPartitionCache.metadataVersion(before, f.s2, f.schemaId).orElseThrow();
+        table.newFastAppend().toBranch("other")
+                .appendFile(dayFile(table.spec(), "s3://b/other.parquet", "ts_day=1970-04-13")).commit();
+        Assertions.assertEquals(f.s2, table.currentSnapshot().snapshotId());
+        Table after = freshMetadataRead(table, io);
+        Assertions.assertEquals(names, IcebergPartitionUtils.listPartitionNames(after, id, raw));
+        Assertions.assertEquals(1, raw.loadCountForTest(), "main must reuse its partition scan");
+        Assertions.assertEquals(1, opens.get(), "main's manifest is opened only before the branch append");
+        Assertions.assertEquals(version, IcebergPartitionCache.metadataVersion(after, f.s2, f.schemaId).orElseThrow());
+    }
+
+    private static Table freshMetadataRead(Table table, FileIO io) {
+        TableMetadata current = ((HasTableOperations) table).operations().current();
+        TableMetadata copy = TableMetadataParser.fromJson(current.metadataFileLocation(),
+                TableMetadataParser.toJson(current));
+        return new BaseTable(new StaticTableOperations(copy, io), table.name());
+    }
+
+    @Test
+    public void expiredNewerFileCannotRestoreTheOlderRefreshVersionOfTheSameDay() {
+        TwoSnap f = twoSnapshotTable();
+        Table table = f.table;
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/more.parquet", "ts_day=1970-04-11")).commit();
+        long newer = table.currentSnapshot().snapshotId();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/last.parquet", "ts_day=1970-04-13")).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        IcebergPartitionUtils.listPartitionNames(table, id, raw);
+        table.expireSnapshots().expireSnapshotId(newer).cleanExpiredFiles(false).commit();
+
+        ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, raw);
+        Assertions.assertEquals(List.of(2L, 1L, 1L), rowCounts(view));
+        Assertions.assertEquals(pin, view.getPartitions().get(0).getFreshnessValue(),
+                "S1 is still present but cannot represent the additional file");
+        Assertions.assertEquals(f.s2, view.getPartitions().get(1).getFreshnessValue(),
+                "a single file with a known origin needs no additional refresh");
+        Assertions.assertEquals(2, raw.loadCountForTest());
+    }
+
+    @Test
+    public void failedHistoryLookupCannotPublishAnEmptyTableToTheNextQuery() {
+        TwoSnap f = twoSnapshotTable();
+        Table table = f.table;
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/last.parquet", "ts_day=1970-04-13")).commit();
+        long latest = table.currentSnapshot().snapshotId();
+        table.expireSnapshots().expireSnapshotId(f.s2).cleanExpiredFiles(false).commit();
+        List<Snapshot> later = ((HasTableOperations) table).operations().current().snapshots();
+        TableMetadata refs = refsOnlyMetadata(published, () -> later);
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new BaseTable(new StaticTableOperations(refs, table.io()), table.name());
+        IcebergTableCache tables = new IcebergTableCache(3600, 10);
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), tables, new IcebergPartitionCache(3600, 10));
+        IcebergStatementScopeTest.ScopeSession show = new IcebergStatementScopeTest.ScopeSession(
+                1L, "show", new TestStatementScope());
+        IcebergStatementScopeTest.ScopeSession read = new IcebergStatementScopeTest.ScopeSession(
+                1L, "read", new TestStatementScope());
+        try {
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> md.listPartitionNames(show, handle()));
+            Assertions.assertTrue(failure.getMessage().contains("Cannot find current version"), failure::getMessage);
+            // A statement that already acquired this response must also fail closed.
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> IcebergPartitionUtils.listPartitionNames(ops.table));
+            show.getStatementScope().closeAll();
+            ops.table = table;
+            Assertions.assertEquals(latest, md.beginQuerySnapshot(read, handle()).orElseThrow().getSnapshotId());
+            Assertions.assertEquals(2, loadCount(ops));
+        } finally {
+            show.getStatementScope().closeAll();
+            read.getStatementScope().closeAll();
+            tables.close();
+        }
+    }
+
+    @Test
     public void showPartitionsDoesNotReplaceTheSharedCurrentSnapshotWithLaterHistory() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
@@ -483,7 +576,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         int opensAfterLoad = opens.get();
         Assertions.assertEquals(rowCounts(view), rowCounts(cached));
         // A conditional REST load can return a new table backed by the same response on HTTP 304.
-        IcebergPartitionCache.recordRefsResponse(refsOnly);
+        IcebergPartitionCache.recordRefsResponse(refsOnly, refsOnly);
         ops.table = new BaseTable(new StaticTableOperations(refsOnly, io), f.table.name());
         IcebergStatementScopeTest.ScopeSession next = new IcebergStatementScopeTest.ScopeSession(
                 1L, "refs-next", new TestStatementScope());
@@ -534,7 +627,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 .setSnapshotsSupplier(history)
                 .discardChanges()
                 .build();
-        IcebergPartitionCache.recordRefsResponse(refs);
+        IcebergPartitionCache.recordRefsResponse(refs, refs);
         return refs;
     }
 
@@ -567,11 +660,16 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
-    public void refsHistoryExpirySeparatesPartitionVersionsWithinOnePublication() {
+    public void refsHistoryExpirySeparatesPartitionVersionsWithinOnePublication() throws IOException {
         Table table = mixedSpecTable(new InMemoryCatalog(), TableIdentifier.of("db1", "t1"));
         TableMetadata published = ((HasTableOperations) table).operations().current();
         String json = TableMetadataParser.toJson(published);
-        List<Snapshot> full = TableMetadataParser.fromJson(json).snapshots();
+        // The day and month appends can share one millisecond. Give the retained day a strictly
+        // earlier timestamp so the test measures history expiry independently of tie ordering.
+        ObjectNode history = (ObjectNode) JsonUtil.mapper().readTree(json);
+        var snapshots = history.withArray("snapshots");
+        ((ObjectNode) snapshots.get(0)).put("timestamp-ms", snapshots.get(1).get("timestamp-ms").asLong() - 1);
+        List<Snapshot> full = TableMetadataParser.fromJson(history).snapshots();
         List<Snapshot> expired = TableMetadataParser.fromJson(json).snapshots().subList(1, full.size());
         long pin = published.currentSnapshot().snapshotId();
         AtomicInteger opens = new AtomicInteger();

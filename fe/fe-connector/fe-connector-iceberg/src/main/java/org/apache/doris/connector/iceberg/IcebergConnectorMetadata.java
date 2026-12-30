@@ -3157,7 +3157,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     static IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(
             Table table, IcebergCatalogProperties catalogProps, ConnectorContext context) {
         IcebergEncryptionRead.check(table, catalogProps, context);
-        Snapshot current = table.currentSnapshot();
+        Snapshot current = IcebergPartitionUtils.currentSnapshot(table);
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;

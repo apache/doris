@@ -28,11 +28,17 @@ import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartit
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionSpecParser;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -73,20 +79,34 @@ final class IcebergPartitionCache {
     // expires between their lazy ALL requests. Use the response identity without fetching that history:
     // an ALL request can replace the shared snapshot map even when validation subsequently fails.
     // Weak keys compare by identity and do not retain the metadata. A 304 reuses the same object and id.
-    private static final Cache<TableMetadata, Long> REFS_IDS = Caffeine.newBuilder().weakKeys().build();
+    private static final Cache<TableMetadata, RefsResponse> REFS = Caffeine.newBuilder().weakKeys().build();
     private static final AtomicLong NEXT_REFS_ID = new AtomicLong();
+    private static final Cache<TableMetadata, String> DEFINITIONS = Caffeine.newBuilder().weakKeys().build();
 
-    static void recordRefsResponse(TableMetadata metadata) {
-        REFS_IDS.get(metadata, ignored -> NEXT_REFS_ID.incrementAndGet());
+    private record RefsResponse(long id, boolean hasCurrent) {
+    }
+
+    static void recordRefsResponse(TableMetadata source, TableMetadata read) {
+        RefsResponse response = REFS.get(source,
+                metadata -> new RefsResponse(NEXT_REFS_ID.incrementAndGet(), metadata.currentSnapshot() != null));
+        if (source != read) {
+            REFS.put(read, response);
+        }
+    }
+
+    static boolean hadCurrentSnapshot(TableMetadata metadata) {
+        RefsResponse response = REFS.getIfPresent(metadata);
+        return response != null && response.hasCurrent();
     }
 
     static long refsId(TableMetadata metadata) {
-        return REFS_IDS.asMap().getOrDefault(metadata, 0L);
+        RefsResponse response = REFS.getIfPresent(metadata);
+        return response == null ? 0L : response.id();
     }
 
     static void restoreRefsId(TableMetadata copy, long id) {
         if (id != 0L) {
-            REFS_IDS.put(copy, id);
+            REFS.put(copy, new RefsResponse(id, copy.currentSnapshot() != null));
         }
     }
 
@@ -109,9 +129,36 @@ final class IcebergPartitionCache {
         if (location == null) {
             return Optional.empty();
         }
-        String publication = metadata.uuid() + ":" + snapshotId + ":" + schemaId + ":" + location;
-        long responseId = partitionView ? refsId(metadata) : 0L;
-        return Optional.of(responseId == 0L ? publication : "refs:" + responseId + ":" + publication);
+        String pin = metadata.uuid() + ":" + snapshotId + ":" + schemaId + ":";
+        if (!partitionView) {
+            return Optional.of(pin + location);
+        }
+        long responseId = refsId(metadata);
+        if (responseId != 0L) {
+            return Optional.of("refs:" + responseId + ":" + pin + location);
+        }
+        if (metadata.formatVersion() == 1 || metadata.uuid() == null) {
+            return Optional.of(pin + location);
+        }
+        if (snapshotId < 0 && metadata.currentSnapshot() != null) {
+            pin += metadata.currentSnapshot().snapshotId() + ":";
+        }
+        return Optional.of(pin + DEFINITIONS.get(metadata, IcebergPartitionCache::partitionDefinition));
+    }
+
+    private static String partitionDefinition(TableMetadata metadata) {
+        // In v2+ each append advances the table sequence and adds one snapshot, even on a side
+        // branch. Expiry removes snapshots without rolling back that sequence. Only inspect the
+        // size of the complete list here. REST REFS never reaches this path.
+        long expired = metadata.lastSequenceNumber() - metadata.snapshots().size();
+        Hasher hash = Hashing.sha256().newHasher().putLong(expired)
+                .putInt(metadata.formatVersion()).putInt(metadata.defaultSpecId());
+        // Cleanup permits schema and spec id reuse. The unified partition tuple uses every retained spec.
+        hash.putString(SchemaParser.toJson(metadata.schema()), StandardCharsets.UTF_8);
+        for (PartitionSpec spec : metadata.specs()) {
+            hash.putString(PartitionSpecParser.toJson(spec), StandardCharsets.UTF_8);
+        }
+        return hash.hash().toString();
     }
 
     /** Immutable composite key for a partition projection at one metadata publication. */

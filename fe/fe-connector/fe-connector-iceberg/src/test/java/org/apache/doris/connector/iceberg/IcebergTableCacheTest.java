@@ -479,7 +479,7 @@ public class IcebergTableCacheTest {
         AtomicInteger snapshotLoads = new AtomicInteger();
         Table table = tableWithLazySnapshots(snapshotLoads);
         TableMetadata original = ((BaseTable) table).operations().current();
-        IcebergPartitionCache.recordRefsResponse(original);
+        IcebergPartitionCache.recordRefsResponse(original, original);
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             IcebergTableCache cache = new IcebergTableCache(
                     owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),

@@ -19,8 +19,6 @@ package org.apache.doris.connector.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.iceberg.BaseMetadataTable;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
@@ -33,7 +31,6 @@ import org.apache.iceberg.catalog.SessionCatalog.SessionContext;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewBuilder;
@@ -252,16 +249,9 @@ public class ReauthenticatingRestSessionCatalog extends BaseViewSessionCatalog i
 
     @Override
     public Table loadTable(SessionContext context, TableIdentifier ident) {
-        return withDelegateAuthRecovery(context, producingCatalog -> {
-            Table table = producingCatalog.loadTable(context, ident);
-            Table base = table instanceof BaseMetadataTable ? ((BaseMetadataTable) table).table() : table;
-            // The server may override snapshot-loading-mode when the producing catalog is initialized.
-            if (base instanceof BaseTable && RESTCatalogProperties.SnapshotMode.REFS.name().equalsIgnoreCase(
-                    producingCatalog.properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE))) {
-                IcebergPartitionCache.recordRefsResponse(((BaseTable) base).operations().current());
-            }
-            return recordProducingFileIo(table, producingCatalog);
-        });
+        return withDelegateAuthRecovery(context,
+                producingCatalog -> recordProducingFileIo(
+                        producingCatalog.loadTable(context, ident), producingCatalog));
     }
 
     private Table recordProducingFileIo(Table table, RESTSessionCatalog producingCatalog) {

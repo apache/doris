@@ -83,6 +83,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Self-contained port of the legacy fe-core {@code IcebergUtils} partition helpers used by the scan path
@@ -767,7 +768,7 @@ final class IcebergPartitionUtils {
         if (!isValidRelatedTable(table)) {
             return ConnectorMvccPartitionView.unpartitioned();
         }
-        Snapshot snapshot = pinnedSnapshotId >= 0 ? table.snapshot(pinnedSnapshotId) : table.currentSnapshot();
+        Snapshot snapshot = pinnedSnapshotId >= 0 ? table.snapshot(pinnedSnapshotId) : currentSnapshot(table);
         if (snapshot == null) {
             return pinnedSnapshotId >= 0 ? ConnectorMvccPartitionView.unpartitioned()
                     : buildResolvedEmptyMvccPartitionView(ConnectorMvccPartitionView.Style.RANGE);
@@ -888,7 +889,7 @@ final class IcebergPartitionUtils {
         if (table.spec().isUnpartitioned()) {
             return Collections.emptyList();
         }
-        Snapshot current = table.currentSnapshot();
+        Snapshot current = currentSnapshot(table);
         if (current == null) {
             return Collections.emptyList();
         }
@@ -926,7 +927,7 @@ final class IcebergPartitionUtils {
         if (table.spec().isUnpartitioned()) {
             return Collections.emptyList();
         }
-        Snapshot current = pinnedSnapshotId >= 0 ? table.snapshot(pinnedSnapshotId) : table.currentSnapshot();
+        Snapshot current = pinnedSnapshotId >= 0 ? table.snapshot(pinnedSnapshotId) : currentSnapshot(table);
         if (current == null) {
             return Collections.emptyList();
         }
@@ -991,6 +992,17 @@ final class IcebergPartitionUtils {
                     orderedValues, nullFlags, new ArrayList<>(valueTypes.values())));
         }
         return partitions;
+    }
+
+    static Snapshot currentSnapshot(Table table) {
+        Snapshot current = table.currentSnapshot();
+        // A concurrent REST history load can fail after the statement acquired its lease.
+        // Never publish an empty pin or empty partitions for a response that had a current snapshot.
+        if (current == null && table instanceof BaseTable
+                && IcebergPartitionCache.hadCurrentSnapshot(((BaseTable) table).operations().current())) {
+            throw new IllegalStateException("REST response lost its current snapshot for " + table.name());
+        }
+        return current;
     }
 
     // PARTITIONS sees only surviving files. Removing an older file can leave the newest file
@@ -1113,7 +1125,8 @@ final class IcebergPartitionUtils {
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
-        Table partitionsTable = partitionsTableWithPinnedSnapshot(table, snapshot);
+        AtomicBoolean missingOrigin = new AtomicBoolean();
+        Table partitionsTable = partitionsTableWithPinnedSnapshot(table, snapshot, missingOrigin);
         List<IcebergRawPartition> partitions = new ArrayList<>();
         var timeOnly = Suppliers.memoize(() -> isValidRelatedTable(table)
                 && hasOnlyTimeFiles(table, snapshot, table.spec().fields().get(0).sourceId()));
@@ -1153,7 +1166,7 @@ final class IcebergPartitionUtils {
                             && DAY.equals(liveSpec.fields().get(0).transform().toString())
                             && table.schema().findType(liveSpec.fields().get(0).sourceId()).typeId() == TypeID.DATE;
                     partitions.add(generateRawPartition(table, row, liveSpec, partitionFieldOrdinals,
-                            rowsInPartition, recoveredDayOnDate));
+                            rowsInPartition, recoveredDayOnDate, missingOrigin.get()));
                 }
             }
         } catch (IOException e) {
@@ -1242,7 +1255,8 @@ final class IcebergPartitionUtils {
         return records < 0 || (records == 0 && files > 0) ? ConnectorPartitionInfo.UNKNOWN : records;
     }
 
-    private static Table partitionsTableWithPinnedSnapshot(Table table, Snapshot snapshot) {
+    private static Table partitionsTableWithPinnedSnapshot(Table table, Snapshot snapshot,
+            AtomicBoolean missingOrigin) {
         Preconditions.checkArgument(table instanceof HasTableOperations,
                 "Cannot create metadata table for non-data table: %s", table);
         BaseTable base = table instanceof BaseTable ? (BaseTable) table
@@ -1253,7 +1267,13 @@ final class IcebergPartitionUtils {
         BaseTable pinned = new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
             @Override
             public Snapshot snapshot(long id) {
-                return id == snapshotId ? snapshot : base.snapshot(id);
+                Snapshot origin = id == snapshotId ? snapshot : base.snapshot(id);
+                if (origin == null) {
+                    // PARTITIONS aggregates every file before exposing rows. It silently ignores
+                    // missing origins when choosing the newest snapshot of a group.
+                    missingOrigin.set(true);
+                }
+                return origin;
             }
 
             @Override
@@ -1266,7 +1286,7 @@ final class IcebergPartitionUtils {
 
     private static IcebergRawPartition generateRawPartition(
             Table table, StructLike row, PartitionSpec partitionSpec, Map<Integer, Integer> partitionFieldOrdinals,
-            long rowCount, boolean recoveredDayOnDate) {
+            long rowCount, boolean recoveredDayOnDate, boolean missingOrigin) {
         // PARTITIONS row layout: 0 partitionData, 1 spec_id, 9 last_updated_at, 10 last_updated_snapshot_id.
         Preconditions.checkState(!table.spec().fields().isEmpty(), table.name() + " is not a partition table.");
         StructProjection partitionData = row.get(0, StructProjection.class);
@@ -1309,17 +1329,18 @@ final class IcebergPartitionUtils {
             sb.delete(sb.length() - 1, sb.length());
         }
         long lastUpdateTime;
-        long lastSnapshotId;
         try {
             lastUpdateTime = row.get(9, Long.class);
         } catch (NullPointerException e) {
             lastUpdateTime = 0;
         }
-        try {
-            lastSnapshotId = row.get(10, Long.class);
-        } catch (NullPointerException e) {
-            lastSnapshotId = UNKNOWN_SNAPSHOT_ID;
-        }
+        Long reported = row.get(10, Long.class);
+        // A known single file cannot hide another origin. For a multi-file group Iceberg can
+        // report an older surviving id even when a newer file still contributes rows. Include
+        // position and equality deletes, which also participate in last_updated_snapshot_id.
+        boolean uncertain = missingOrigin && (row.get(3, Integer.class).longValue()
+                + row.get(6, Integer.class) + row.get(8, Integer.class) > 1);
+        long lastSnapshotId = reported == null || uncertain ? UNKNOWN_SNAPSHOT_ID : reported;
         return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
                 valueTypes, lastUpdateTime, lastSnapshotId, rowCount, recoveredDayOnDate);
     }
