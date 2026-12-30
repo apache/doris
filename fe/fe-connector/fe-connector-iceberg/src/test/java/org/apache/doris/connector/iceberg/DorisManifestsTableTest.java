@@ -58,7 +58,7 @@ class DorisManifestsTableTest {
     @Test
     void retainedInlineManifestsNeedNeitherCountsNorAMetadataFile() throws Exception {
         try (InMemoryCatalog catalog = new InMemoryCatalog()) {
-            catalog.initialize("fixture", Map.of());
+            catalog.initialize("fixture", Map.of("warehouse", "memory://warehouse"));
             catalog.createNamespace(Namespace.of("db"));
             Table table = catalog.createTable(TableIdentifier.of("db", "legacy"),
                     new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
@@ -66,23 +66,44 @@ class DorisManifestsTableTest {
             table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("memory:///data.parquet")
                     .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
             String manifest = table.currentSnapshot().allManifests(table.io()).get(0).path();
-            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+            String rooted = "/metadata/" + table.currentSnapshot().snapshotId() + ".avro";
+            try (var input = table.io().newInputFile(manifest).newStream();
+                    var output = table.io().newOutputFile(rooted).create()) {
+                input.transferTo(output);
+            }
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "4").commit();
             TableMetadata metadata = ((BaseTable) table).operations().current();
             // V1 stored only manifest paths. REST can supply this history without a metadata JSON location.
             ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(metadata));
             ObjectNode snapshot = (ObjectNode) json.get("snapshots").get(0);
             snapshot.remove("manifest-list");
-            snapshot.putArray("manifests").add(manifest);
+            snapshot.putArray("manifests").add(rooted);
             for (String location : new String[] {metadata.metadataFileLocation(), null}) {
                 TableMetadata parsed = TableMetadataParser.fromJson(location, json.toString());
                 Table inline = new BaseTable(new StaticTableOperations(DorisReadTableMetadata.copy(parsed),
                         table.io()), table.name());
-                TableScan scan = new DorisManifestsTable(inline, () -> { }).newScan();
-                Assertions.assertEquals(List.of(List.of(manifest)), rows(scan.select("path")));
+                Table view = IcebergSnapshotTableOperations.v4ReadTable(inline);
+                if (location != null) {
+                    // Snapshot serialization seeds the SDK's inline list with its dummy FileIO.
+                    TableMetadataParser.toJson(((BaseTable) view).operations().current());
+                }
+                AtomicBoolean cancelled = new AtomicBoolean();
+                IcebergScanFileIO guard = new IcebergScanFileIO(view.io(), () -> {
+                    if (cancelled.get()) {
+                        throw new CancellationException();
+                    }
+                });
+                TableScan scan = new DorisManifestsTable(view, IcebergScanFileIO.forInlineManifests(guard),
+                        () -> { }).newScan();
+                Assertions.assertEquals(List.of(List.of(rooted)), rows(scan.select("path")));
+                Assertions.assertEquals(List.of(List.of(table.io().newInputFile(rooted).getLength())),
+                        rows(scan.select("length")));
                 Assertions.assertEquals(List.of(Arrays.asList(null, null, null)), rows(scan.select(
                         "added_data_files_count", "existing_data_files_count", "deleted_data_files_count")));
                 Assertions.assertEquals(Arrays.asList(null, null, null, 0, 0, 0),
                         ((List<?>) rows(scan).get(0)).subList(5, 11));
+                cancelled.set(true);
+                Assertions.assertThrows(CancellationException.class, () -> rows(scan.select("length")));
             }
         }
     }
@@ -117,7 +138,7 @@ class DorisManifestsTableTest {
             table.newRowDelta().removeDeletes(removedDelete).commit();
             table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
             Table sdk = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.MANIFESTS);
-            Table streaming = new DorisManifestsTable(table, () -> { });
+            Table streaming = new DorisManifestsTable(table, table.io(), () -> { });
             Assertions.assertTrue(rows(sdk.newScan().useSnapshot(removed).select("deleted_data_files_count"))
                     .contains(List.of(1)));
             Assertions.assertTrue(rows(sdk.newScan().select("deleted_delete_files_count")).contains(List.of(1)));
@@ -136,7 +157,7 @@ class DorisManifestsTableTest {
             }
             Assertions.assertEquals(2, rows(streaming.newScan()).size());
             AtomicBoolean cancelled = new AtomicBoolean();
-            Table cancellable = new DorisManifestsTable(table, () -> {
+            Table cancellable = new DorisManifestsTable(table, table.io(), () -> {
                 if (cancelled.get()) {
                     throw new CancellationException();
                 }

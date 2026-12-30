@@ -4369,7 +4369,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             }
             if (type == MetadataTableType.MANIFESTS) {
                 // SDK ManifestsTable collects and formats the whole list before a row budget sees it.
-                return new DorisManifestsTable(table, scanContext::checkCancelled);
+                return new DorisManifestsTable(table, IcebergScanFileIO.forInlineManifests(table.io()),
+                        scanContext::checkCancelled);
             }
         }
         if ((type == MetadataTableType.ALL_FILES || type == MetadataTableType.ALL_DATA_FILES

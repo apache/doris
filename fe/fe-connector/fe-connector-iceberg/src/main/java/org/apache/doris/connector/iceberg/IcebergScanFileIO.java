@@ -43,7 +43,13 @@ final class IcebergScanFileIO implements IcebergV4FileIO.Delegating {
         this.checkCancelled = checkCancelled;
     }
 
-    static FileIO replaceResolver(FileIO io, IcebergV4FileIO replacement) {
+    static FileIO forInlineManifests(FileIO io) {
+        // Inline V1 paths predate V4 relative resolution. Keep scan guards and catalog authentication.
+        IcebergV4FileIO paths = IcebergV4FileIO.find(io);
+        return paths == null ? io : replaceResolver(io, paths.delegate());
+    }
+
+    static FileIO replaceResolver(FileIO io, FileIO replacement) {
         // Scan guards sit above the resolver. Rebinding a snapshot or credentials must preserve
         // cancellation and the ban on caching decrypted manifests at every enclosing scan scope.
         if (io instanceof IcebergScanFileIO) {

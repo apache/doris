@@ -36,10 +36,12 @@ import java.util.function.BiFunction;
 
 /** Streams encrypted manifest descriptors before the SDK can collect and format every metadata row. */
 public final class DorisManifestsTable extends ManifestsTable {
+    private final FileIO inlineIO;
     private final Runnable checkCancelled;
 
-    public DorisManifestsTable(Table table, Runnable checkCancelled) {
+    public DorisManifestsTable(Table table, FileIO inlineIO, Runnable checkCancelled) {
         super(table);
+        this.inlineIO = inlineIO;
         this.checkCancelled = checkCancelled;
     }
 
@@ -98,7 +100,7 @@ public final class DorisManifestsTable extends ManifestsTable {
                 // V1 snapshots can embed the list in table JSON. It is already loaded, but their
                 // metadata rows must still be projected/formatted lazily like external lists.
                 CloseableIterable<ManifestFile> manifests = input == null
-                        ? CloseableIterable.withNoopClose(snapshot.allManifests(table().io()))
+                        ? inlineManifests(snapshot)
                         : openManifests(input);
                 return CloseableIterable.transform(manifests, manifest -> {
                     checkCancelled.run();
@@ -136,6 +138,16 @@ public final class DorisManifestsTable extends ManifestsTable {
                 return List.of(this);
             }
         };
+    }
+
+    private CloseableIterable<ManifestFile> inlineManifests(Snapshot snapshot) {
+        // SnapshotParser may have cached a dummy input on the snapshot. Rebind each path lazily
+        // so length uses the current scan's IO even after the snapshot was serialized.
+        return CloseableIterable.transform(CloseableIterable.withNoopClose(snapshot.allManifests(inlineIO)), file -> {
+            checkCancelled.run();
+            return new GenericManifestFile(inlineIO.newInputFile(file.path()),
+                    file.partitionSpecId(), snapshot.snapshotId());
+        });
     }
 
     private static CloseableIterable<ManifestFile> openManifests(InputFile input) {

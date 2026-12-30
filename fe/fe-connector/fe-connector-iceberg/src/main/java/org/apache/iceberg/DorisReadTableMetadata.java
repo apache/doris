@@ -24,6 +24,8 @@ import org.apache.doris.connector.iceberg.IcebergV4FileIO;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
@@ -83,9 +85,9 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
     }
 
     @Override
-    public Map<String, Long> latestListProducers() {
+    public Map<String, Long> latestListProducers(boolean hadoop) {
         // Index references only. Looking up a producer must not clone the entire private history.
-        return IcebergV4FileIO.indexListProducers(source == null ? this : source);
+        return IcebergV4FileIO.indexListProducers(source == null ? this : source, hadoop);
     }
 
     /** Snapshot fields needed to trace statistics through data-preserving rewrites. */
@@ -107,33 +109,53 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
         return new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
             @Override
             public Iterable<Snapshot> snapshots() {
+                Map<String, ManifestFile> rooted = new ConcurrentHashMap<>();
                 return Iterables.transform(super.snapshots(), snapshot -> {
                     String path = snapshot.manifestListLocation();
-                    if (path == null || !path.startsWith("/")) {
+                    if (path == null) {
                         return snapshot;
                     }
-                    // SDK workers share table.io(). Bind each open independently, including parallel reads.
+                    // Bind each worker's IO, but keep the list cache on the frozen snapshot so other
+                    // history scans in this statement can reuse the decoded descriptors.
                     return new BaseSnapshot(snapshot.sequenceNumber(), snapshot.snapshotId(), snapshot.parentId(),
                             snapshot.timestampMillis(), snapshot.operation(), snapshot.summary(), snapshot.schemaId(),
                             path, snapshot.firstRowId(), snapshot.addedRows(), snapshot.keyId()) {
+                        private FileIO listIO(FileIO io) {
+                            return path.startsWith("/") ? bind.apply(io, snapshot) : io;
+                        }
+
                         @Override
                         public List<ManifestFile> allManifests(FileIO io) {
-                            return super.allManifests(bind.apply(io, this));
+                            return checked(snapshot.allManifests(listIO(io)), rooted);
                         }
 
                         @Override
                         public List<ManifestFile> dataManifests(FileIO io) {
-                            return super.dataManifests(bind.apply(io, this));
+                            return checked(snapshot.dataManifests(listIO(io)), rooted);
                         }
 
                         @Override
                         public List<ManifestFile> deleteManifests(FileIO io) {
-                            return super.deleteManifests(bind.apply(io, this));
+                            return checked(snapshot.deleteManifests(listIO(io)), rooted);
                         }
                     };
                 });
             }
         };
+    }
+
+    private static List<ManifestFile> checked(List<ManifestFile> files, Map<String, ManifestFile> rooted) {
+        // The SDK deduplicates history by path alone. Reject distinct producers before one disappears,
+        // while allowing the same manifest inherited by multiple snapshots.
+        for (ManifestFile file : files) {
+            if (file.path().startsWith("/")) {
+                ManifestFile previous = rooted.putIfAbsent(file.path(), file);
+                if (previous != null && !Objects.equals(previous.snapshotId(), file.snapshotId())) {
+                    throw new IllegalArgumentException("Ambiguous legacy and V4 manifest reference: " + file.path());
+                }
+            }
+        }
+        return files;
     }
 
     private static Snapshot copySnapshot(Snapshot snapshot) {

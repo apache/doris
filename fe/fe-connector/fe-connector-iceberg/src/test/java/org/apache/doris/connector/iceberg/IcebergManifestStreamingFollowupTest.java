@@ -28,7 +28,11 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DorisManifestsTable;
+import org.apache.iceberg.DorisReadTableMetadata;
+import org.apache.iceberg.DorisRelocatedFiles;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.GenericManifestFile;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.ManifestWriter;
@@ -60,8 +64,50 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.UnaryOperator;
 
 class IcebergManifestStreamingFollowupTest {
+    @Test
+    void encryptedRootedListAvoidsQualifiedHdfsAlias() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            Snapshot old = fixture.current().currentSnapshot();
+            fixture.commit(fixture.current(), fixture.current().upgradeToFormatVersion(4));
+            fixture.appendPlainFile("second");
+            String current = fixture.current().currentSnapshot().manifestListLocation();
+            String root = "hdfs://warehouse/table";
+            String path = "/metadata/hdfs-" + UUID.randomUUID() + ".avro";
+            // Model Hadoop's two spellings of the same object with a second copy of the new ciphertext.
+            for (String target : List.of(path, root + path, root + "/" + path)) {
+                String source = target.equals(path) ? old.manifestListLocation() : current;
+                try (SeekableInputStream in = fixture.io().newInputFile(source).newStream();
+                        OutputStream out = fixture.io().newOutputFile(target).create()) {
+                    in.transferTo(out);
+                }
+            }
+            Table table = fixture.queryTable(json -> json.replace(old.manifestListLocation(), path)
+                    .replace(current, root + path).replace(fixture.current().location(), root));
+            Table view = IcebergSnapshotTableOperations.v4ReadTable(table);
+            Table selected = IcebergSnapshotTableOperations.forSnapshot(view, () -> view.snapshot(old.snapshotId()));
+            Assertions.assertEquals(path, selected.io().newInputFile(
+                    DorisRelocatedFiles.manifestList(view.snapshot(old.snapshotId()))).location());
+        }
+    }
+
+    @Test
+    void historyScansShareOnlyTheFrozenSnapshotsList() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(4)) {
+            BaseTable table = (BaseTable) fixture.queryTableWithRelativeManifestList(true);
+            TableOperations operations = new StaticTableOperations(
+                    DorisReadTableMetadata.copy(table.operations().current()), table.io());
+            BaseTable base = (BaseTable) IcebergSnapshotTableOperations.v4ReadTable(new BaseTable(operations, "reader"));
+            Table history = DorisReadTableMetadata.forManifestHistory(base,
+                    (io, snapshot) -> IcebergV4FileIO.find(io).forSnapshot(snapshot));
+            Snapshot first = history.snapshots().iterator().next();
+            Snapshot second = history.snapshots().iterator().next();
+            Assertions.assertSame(first.dataManifests(history.io()), second.dataManifests(history.io()));
+        }
+    }
+
     @Test
     void encryptedHistoryReadsEachProducersOwnList() throws Exception {
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
@@ -77,7 +123,7 @@ class IcebergManifestStreamingFollowupTest {
             Assertions.assertNotNull(legacy.keyId());
             Assertions.assertNotNull(current.keyId());
             Assertions.assertNotEquals(legacy.keyId(), current.keyId());
-            String shared = "/metadata/list.avro";
+            String shared = "/metadata/list-" + UUID.randomUUID() + ".avro";
             // Copy the actual ciphertext. Setting the encryption property after writing misses wrong-key reads.
             for (Snapshot snapshot : List.of(legacy, current)) {
                 String path = snapshot == legacy ? shared : fixture.current().location() + "/" + shared;
@@ -87,8 +133,9 @@ class IcebergManifestStreamingFollowupTest {
                 }
             }
             RecordingIcebergCatalogOps catalog = new RecordingIcebergCatalogOps();
-            catalog.table = fixture.queryTable(json -> json.replace(legacy.manifestListLocation(), shared)
-                    .replace(current.manifestListLocation(), shared));
+            UnaryOperator<String> collide = json -> json.replace(legacy.manifestListLocation(), shared)
+                    .replace(current.manifestListLocation(), shared);
+            catalog.table = fixture.queryTable(collide);
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                     IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
                     catalog, EncryptedManifestFixture.verifiedContext());
@@ -115,6 +162,8 @@ class IcebergManifestStreamingFollowupTest {
             }
             Assertions.assertEquals(1, Collections.frequency(producers, legacy.snapshotId()));
             Assertions.assertEquals(2, Collections.frequency(producers, current.snapshotId()));
+            // Start history planning cold, independent of the single-snapshot reads above.
+            catalog.table = fixture.queryTable(collide);
             Set<String> paths = new HashSet<>();
             IcebergTableHandle files = IcebergTableHandle.forSystemTable(
                     "db", "table", "all_files", -1L, null, -1L);
@@ -123,6 +172,25 @@ class IcebergManifestStreamingFollowupTest {
                 collectPaths(range, paths);
             }
             Assertions.assertEquals(Set.of(first, second), paths);
+
+            // Model a second collision inside the decoded lists, before the SDK deduplicates entries.
+            Table view = IcebergSnapshotTableOperations.v4ReadTable(catalog.table);
+            for (Snapshot snapshot : view.snapshots()) {
+                Table scoped = IcebergSnapshotTableOperations.forSnapshot(view, () -> snapshot);
+                for (ManifestFile file : snapshot.allManifests(scoped.io())) {
+                    if (file.addedFilesCount() > 0) {
+                        ((GenericManifestFile) file).put(0, "/metadata/shared.avro");
+                    }
+                }
+            }
+            Table history = DorisReadTableMetadata.forManifestHistory((BaseTable) view,
+                    (io, snapshot) -> IcebergV4FileIO.find(io).forSnapshot(snapshot));
+            IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class, () -> {
+                for (Snapshot snapshot : history.snapshots()) {
+                    snapshot.allManifests(history.io());
+                }
+            });
+            Assertions.assertTrue(failure.getMessage().contains("Ambiguous legacy and V4 manifest reference"));
         }
     }
 
@@ -227,7 +295,7 @@ class IcebergManifestStreamingFollowupTest {
                 }
             });
             Table cancelled = new BaseTable(new StaticTableOperations(operations.current(), cancellable), "cancelled");
-            DorisManifestsTable manifests = new DorisManifestsTable(cancelled, () -> { });
+            DorisManifestsTable manifests = new DorisManifestsTable(cancelled, cancelled.io(), () -> { });
             try (CloseableIterable<FileScanTask> tasks = manifests.newScan().planFiles();
                     CloseableIterable<StructLike> rows = tasks.iterator().next().asDataTask().rows()) {
                 Assertions.assertThrows(CancellationException.class, rows::iterator);

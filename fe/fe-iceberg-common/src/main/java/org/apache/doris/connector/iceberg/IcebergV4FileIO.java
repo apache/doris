@@ -166,12 +166,7 @@ public final class IcebergV4FileIO implements FileIO {
     /** Resolve index keys only; position-delete payloads still compare the original stored file spelling. */
     public String contentFileIdentity(ContentFile<?> owner, String path) {
         String resolved = isAbsolute(path) || isLegacyEntry(owner) ? path : resolve(tableLocation, path);
-        FileIO storage = delegate;
-        while (storage instanceof Delegating) {
-            storage = ((Delegating) storage).delegate();
-        }
-        if (storage instanceof HadoopFileIO || (storage instanceof ResolvingFileIO
-                && HadoopFileIO.class.isAssignableFrom(((ResolvingFileIO) storage).ioClass(resolved)))) {
+        if (usesHadoopPaths(resolved)) {
             org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(resolved);
             java.net.URI uri = hadoopPath.toUri();
             if (uri.getScheme() != null && (uri.getAuthority() != null || "file".equals(uri.getScheme()))) {
@@ -182,6 +177,15 @@ public final class IcebergV4FileIO implements FileIO {
             return hadoopIdentity(input);
         }
         return resolved;
+    }
+
+    private boolean usesHadoopPaths(String resolved) {
+        FileIO storage = delegate;
+        while (storage instanceof Delegating) {
+            storage = ((Delegating) storage).delegate();
+        }
+        return storage instanceof HadoopFileIO || (storage instanceof ResolvingFileIO
+                && HadoopFileIO.class.isAssignableFrom(((ResolvingFileIO) storage).ioClass(resolved)));
     }
 
     private static String hadoopIdentity(HadoopInputFile input) {
@@ -302,7 +306,7 @@ public final class IcebergV4FileIO implements FileIO {
 
         Iterable<Snapshot> availableSnapshots();
 
-        Map<String, Long> latestListProducers();
+        Map<String, Long> latestListProducers(boolean hadoop);
     }
 
     private synchronized LoadingCache<Long, MetadataHeader> snapshots() {
@@ -367,29 +371,35 @@ public final class IcebergV4FileIO implements FileIO {
         }
         // A V4 upgrade is monotonic. Of two retained producers with the same spelling only the
         // newer one can own the relative object. Never try the legacy key on its ciphertext.
-        return listProducers.latest(metadata).getOrDefault(path, snapshotId) != snapshotId;
+        // HDFS can also sit behind the SDK's opaque EncryptingFileIO.
+        boolean hadoop = tableLocation.regionMatches(true, 0, "hdfs:", 0, 5) || usesHadoopPaths(tableLocation);
+        return listProducers.latest(metadata, hadoop).getOrDefault(path, snapshotId) != snapshotId;
     }
 
     // Share one lazy index across snapshot views. Rebuilding it per list makes history scans quadratic.
     private static final class ListProducers {
         private Map<String, Long> latest;
 
-        synchronized Map<String, Long> latest(TableMetadata metadata) {
+        synchronized Map<String, Long> latest(TableMetadata metadata, boolean hadoop) {
             if (latest == null) {
                 latest = metadata instanceof ManifestListLookup lookup
-                        ? lookup.latestListProducers() : indexListProducers(metadata);
+                        ? lookup.latestListProducers(hadoop) : indexListProducers(metadata, hadoop);
             }
             return latest;
         }
     }
 
-    public static Map<String, Long> indexListProducers(TableMetadata metadata) {
+    public static Map<String, Long> indexListProducers(TableMetadata metadata, boolean hadoop) {
         Map<String, Long> latest = new HashMap<>();
         String prefix = metadata.location() + "/";
         for (Snapshot snapshot : metadata.snapshots()) {
             String path = snapshot.manifestListLocation();
             if (path != null && path.startsWith(prefix)) {
                 path = path.substring(prefix.length());
+            }
+            // Hadoop collapses the separator at the table boundary. Native object stores preserve it.
+            if (hadoop && path != null && !isAbsolute(path) && !path.startsWith("/")) {
+                path = "/" + path;
             }
             if (path != null && path.startsWith("/")) {
                 latest.merge(path, snapshot.snapshotId(), (a, b) ->
