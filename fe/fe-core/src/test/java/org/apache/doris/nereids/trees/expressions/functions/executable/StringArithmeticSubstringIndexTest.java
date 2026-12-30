@@ -42,6 +42,14 @@ public class StringArithmeticSubstringIndexTest {
         Assertions.assertEquals("", fold("aaaaa", "aa", -1));
         Assertions.assertEquals("aa", fold("aaaaa", "aa", -2));
         Assertions.assertEquals("aa", fold("aaaa", "aa", -2));
+        Assertions.assertEquals("aaa", fold("aaa", "aa", -2));
+        Assertions.assertEquals("aaaaa", fold("aaaaa", "aa", Integer.MIN_VALUE));
+    }
+
+    @Test
+    public void testSubstringIndexManyDelimiters() {
+        String input = "a,".repeat(500_000);
+        Assertions.assertEquals(input.substring(2), fold(input, ",", -500_000));
     }
 
     @Test

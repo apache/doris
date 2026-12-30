@@ -883,32 +883,18 @@ public class StringArithmetic {
             return castStringLikeLiteral(first, sb.toString());
         }
         // Search delimiters from right to left for a negative count.
-        long negCount = -(long) count;
-        int offset = value.length();
-        int num = 0;
-        String substr = value;
-        while (num <= negCount && offset >= 0) {
-            offset = substr.lastIndexOf(delim, offset);
+        int offset = value.length() - delim.length();
+        while (offset >= 0) {
+            offset = value.lastIndexOf(delim, offset);
             if (offset == -1) {
                 break;
             }
-            if (++num == negCount) {
-                break;
+            if (++count == 0) {
+                return castStringLikeLiteral(first, value.substring(offset + delim.length()));
             }
-            int preOffset = offset;
-            offset = offset - 1;
-            substr = value.substring(0, preOffset);
+            offset -= delim.length();
         }
-        if (offset == -1 && num != 0) {
-            num = num + 1;
-        }
-        if (num == negCount) {
-            if (offset == -1) {
-                return castStringLikeLiteral(first, value);
-            }
-            return castStringLikeLiteral(first, value.substring(offset + delim.length()));
-        }
-        return castStringLikeLiteral(first, value);
+        return first;
     }
 
     /**
