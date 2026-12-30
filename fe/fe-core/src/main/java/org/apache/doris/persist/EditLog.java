@@ -135,15 +135,17 @@ public class EditLog {
     public static class EditLogItem {
         static AtomicLong nextUid = new AtomicLong(0);
         final short op;
-        final Writable writable;
+        // Serialized by the thread that submits the edit, while it still holds the lock that guards the
+        // data object. The flusher writes these bytes and never reads an object that may still change.
+        final JournalBatch.Entity entity;
         final Object lock = new Object();
         volatile boolean finished = false;
         long logId = -1;
         long uid = -1;
 
-        EditLogItem(short op, Writable writable) {
+        EditLogItem(short op, JournalBatch.Entity entity) {
             this.op = op;
-            this.writable = writable;
+            this.entity = entity;
             uid = nextUid.getAndIncrement();
         }
 
@@ -226,7 +228,7 @@ public class EditLog {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("try to flush editLog request: uid={}, op={}", req.uid, req.op);
                 }
-                journalBatch.addJournal(req.op, req.writable);
+                journalBatch.addEntity(req.entity);
                 if (journalBatch.shouldFlush()) {
                     long logId = journal.write(journalBatch);
                     logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
@@ -1611,7 +1613,7 @@ public class EditLog {
      * This method blocks until the log is written and returns the logId.
      */
     public long logEditWithQueue(short op, Writable writable) {
-        EditLogItem req = new EditLogItem(op, writable);
+        EditLogItem req = new EditLogItem(op, serializeEdit(op, writable));
         if (LOG.isDebugEnabled()) {
             LOG.debug("logEditWithQueue: op = {}, uid = {}", op, req.uid);
         }
@@ -1661,8 +1663,9 @@ public class EditLog {
             throw new Error("Fatal Error : no editLog stream");
         }
 
-        EditLogItem req = new EditLogItem(op, writable);
+        EditLogItem req;
         if (Config.enable_batch_editlog && op != OperationType.OP_TIMESTAMP) {
+            req = new EditLogItem(op, serializeEdit(op, writable));
             while (true) {
                 try {
                     logEditQueue.put(req);
@@ -1678,11 +1681,26 @@ public class EditLog {
             }
         } else {
             // Non-batch mode: write directly (synchronous)
+            req = new EditLogItem(op, null);
             long logId = logEditDirectly(op, writable);
             req.logId = logId;
             req.finished = true;
         }
         return req;
+    }
+
+    // Serialize an edit in the caller's thread before it is queued. The caller still holds the lock
+    // that guards the data object here; once the edit is in the queue the caller releases that lock
+    // and other threads may change the object while the edit waits for the flusher.
+    private static JournalBatch.Entity serializeEdit(short op, Writable writable) {
+        JournalBatch.Entity entity = null;
+        try {
+            entity = JournalBatch.serialize(op, writable);
+        } catch (Throwable t) {
+            LOG.error("Fatal Error : write stream Exception", t);
+            System.exit(-1);
+        }
+        return entity;
     }
 
     private synchronized long logEditDirectly(short op, Writable writable) {
