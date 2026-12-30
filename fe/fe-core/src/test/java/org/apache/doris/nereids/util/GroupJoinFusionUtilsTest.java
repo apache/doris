@@ -44,6 +44,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -97,9 +98,9 @@ class GroupJoinFusionUtilsTest {
     }
 
     @Test
-    void testFloatingAndNestedKeysFallbackBeforePartitioning() {
+    void testUnsupportedKeyTypesFallbackBeforePartitioning() {
         for (DataType type : List.of(FloatType.INSTANCE, DoubleType.INSTANCE,
-                ArrayType.of(DoubleType.INSTANCE))) {
+                ArrayType.of(DoubleType.INSTANCE), VariantType.INSTANCE)) {
             SlotReference leftKey = new SlotReference("left_key", type);
             SlotReference rightKey = new SlotReference("right_key", type);
             SlotReference value = new SlotReference("value", IntegerType.INSTANCE);

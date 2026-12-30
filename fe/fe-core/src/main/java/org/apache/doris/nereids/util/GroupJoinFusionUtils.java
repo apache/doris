@@ -126,7 +126,7 @@ public final class GroupJoinFusionUtils {
      * (AlignGroupJoinConjunctOrder) or to require it already (the translator).
      * <p>
      * Returns null when the shape is not eligible (not an INNER hash join, mark join,
-     * broadcast join, residual/filter conjuncts, floating or complex join keys,
+     * broadcast join, residual/filter conjuncts, floating, complex, or VARIANT join keys,
      * null-safe equal conjuncts, no aggregate
      * functions, aggregates with an internal ORDER BY, an aggregate
      * that is not the final one-phase node (GLOBAL + INPUT_TO_RESULT, per function and node), an
@@ -270,6 +270,11 @@ public final class GroupJoinFusionUtils {
             if (eq.left().getDataType().isFloatLikeType() || eq.left().getDataType().isComplexType()
                     || eq.right().getDataType().isFloatLikeType()
                     || eq.right().getDataType().isComplexType()) {
+                return null;
+            }
+            // GroupJoin copies the build key, while ordinary aggregation returns the canonical
+            // VARIANT key. Equal values such as 1 and 1.0 can have different physical types.
+            if (eq.left().getDataType().isVariantType() || eq.right().getDataType().isVariantType()) {
                 return null;
             }
             Set<Slot> leftSide = eq.left().getInputSlots();
