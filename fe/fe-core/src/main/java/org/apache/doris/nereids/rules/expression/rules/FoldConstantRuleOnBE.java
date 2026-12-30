@@ -34,6 +34,10 @@ import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.spm.SPMContextFunctions;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -178,6 +182,9 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
 
     private static Expression replace(
             Expression root, Map<String, Expression> constMap, Map<String, Expression> resultMap) {
+        if (root instanceof SpmConstVar || root instanceof SpmConstList) {
+            return root;
+        }
         for (Entry<String, Expression> entry : constMap.entrySet()) {
             if (entry.getValue().equals(root)) {
                 if (resultMap.containsKey(entry.getKey())) {
@@ -210,6 +217,10 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
 
     private static void collectConst(Expression expr, Map<String, Expression> constMap,
             Map<String, TExpr> tExprMap, IdGenerator<ExprId> idGenerator) {
+        // Do not descend into a marker's captured payload when collecting constant subtrees.
+        if (expr instanceof SpmConstVar || expr instanceof SpmConstList) {
+            return;
+        }
         if (expr.isConstant() && !expr.isLiteral() && !expr.anyMatch(e -> shouldSkipFold((Expression) e))) {
             String id = idGenerator.getNextId().toString();
             constMap.put(id, expr);
@@ -241,8 +252,17 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         if (expr.getDataType().toCatalogDataType().typeContainsSpatialType()) {
             return true;
         }
+        if (SPMOptimizer.shouldPreserveConditionalStructure(expr)
+                || (expr instanceof Cast && ((Cast) expr).isSpmProtectedCast())
+                || SPMContextFunctions.shouldPreserve(expr)) {
+            return true;
+        }
         // getResultExpression cannot decode UUID PValues, including UUID inside complex types.
         if (containsUuid(expr.getDataType())) {
+            return true;
+        }
+        // Also protect parents of markers from being sent to the BE as a single constant.
+        if (expr instanceof SpmConstVar || expr instanceof SpmConstList) {
             return true;
         }
 

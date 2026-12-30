@@ -642,7 +642,7 @@ public class RefreshMTMVCommandTest {
         Assertions.assertInstanceOf(LogicalSelectHint.class, hintNode);
         for (SelectHint hint : ((LogicalSelectHint<?>) hintNode).getHints()) {
             if (hint instanceof SelectHintSetVar) {
-                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx);
+                ((SelectHintSetVar) hint).applyToStatement(stmtCtx);
             }
         }
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
@@ -669,7 +669,7 @@ public class RefreshMTMVCommandTest {
         Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
         for (SelectHint hint : ((LogicalSelectHint<?>) plan1.child(0)).getHints()) {
             if (hint instanceof SelectHintSetVar) {
-                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx1);
+                ((SelectHintSetVar) hint).applyToStatement(stmtCtx1);
             }
         }
         Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
@@ -690,7 +690,7 @@ public class RefreshMTMVCommandTest {
         Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
         for (SelectHint hint : ((LogicalSelectHint<?>) plan2.child(0)).getHints()) {
             if (hint instanceof SelectHintSetVar) {
-                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx2);
+                ((SelectHintSetVar) hint).applyToStatement(stmtCtx2);
             }
         }
         Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
@@ -902,7 +902,7 @@ public class RefreshMTMVCommandTest {
                 "parallel_pipeline_task_num", Optional.of("1")));
         StatementContext stmtCtx = new StatementContext(autoCtx, null);
         autoCtx.setStatementContext(stmtCtx);
-        mvSqlHint.setVarOnceInSql(stmtCtx);
+        mvSqlHint.applyToStatement(stmtCtx);
         Assertions.assertEquals(600, autoCtx.getSessionVariable().getQueryTimeoutS());
         Assertions.assertEquals(4, autoCtx.getSessionVariable().parallelPipelineTaskNum);
 

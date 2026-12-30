@@ -188,7 +188,7 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                 // if scalar subquery is like select '2024-02-02 00:00:00'
                 // we can just return the constant expr '2024-02-02 00:00:00'
                 Alias alias = (Alias) oneRowRelation.getProjects().get(0);
-                if (alias.isConstant()) {
+                if (ExpressionUtils.isUnparameterizedConstant(alias)) {
                     return alias.child();
                 }
             }
@@ -200,7 +200,7 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                 // if scalar subquery is like select '2024-02-02 00:00:00'
                 // we can just return the constant expr '2024-02-02 00:00:00'
                 Alias alias = (Alias) project.getProjects().get(0);
-                if (alias.isConstant()) {
+                if (ExpressionUtils.isUnparameterizedConstant(alias)) {
                     return alias.child();
                 }
             } else if (isCorrelated) {

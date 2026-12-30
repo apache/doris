@@ -137,8 +137,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                     fragmentsTask.sendPhaseOneRpc(coordinatorContext.twoPhaseExecution()))
             );
         }
-        Map<TNetworkAddress, List<Long>> rpcPhase1Latency = waitPipelineRpc(rpcs,
-                timeoutDeadline - System.currentTimeMillis(), "send fragments");
+        Map<TNetworkAddress, List<Long>> rpcPhase1Latency = waitPipelineRpc(rpcs, "send fragments");
 
         coordinatorContext.updateProfileIfPresent(profile -> profile.updateFragmentRpcCount(rpcs.size()));
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSendPhase1Time);
@@ -159,19 +158,17 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             );
         }
 
-        Map<TNetworkAddress, List<Long>> rpcPhase2Latency = waitPipelineRpc(rpcs,
-                timeoutDeadline - System.currentTimeMillis(), "send execution start");
+        Map<TNetworkAddress, List<Long>> rpcPhase2Latency = waitPipelineRpc(rpcs, "send execution start");
         coordinatorContext.updateProfileIfPresent(profile -> profile.updateFragmentRpcCount(rpcs.size()));
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSendPhase2Time);
         coordinatorContext.updateProfileIfPresent(profile -> profile.setRpcPhase2Latency(rpcPhase2Latency));
     }
 
-    private Map<TNetworkAddress, List<Long>> waitPipelineRpc(
-            List<RpcInfo> rpcs,
-            long leftTimeMs, String operation) throws RpcException, UserException {
+    private long remainingRpcTimeout(String operation) throws UserException {
         TQueryOptions queryOptions = coordinatorContext.queryOptions;
         TUniqueId queryId = coordinatorContext.queryId;
 
+        long leftTimeMs = timeoutDeadline - System.currentTimeMillis();
         if (leftTimeMs <= 0) {
             long currentTimeMillis = System.currentTimeMillis();
             long elapsed = (currentTimeMillis - timeoutDeadline) / 1000 + queryOptions.getExecutionTimeout();
@@ -195,10 +192,18 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             throw new UserException(msg);
         }
 
+        return leftTimeMs;
+    }
+
+    private Map<TNetworkAddress, List<Long>> waitPipelineRpc(
+            List<RpcInfo> rpcs, String operation) throws RpcException, UserException {
+        TQueryOptions queryOptions = coordinatorContext.queryOptions;
+        TUniqueId queryId = coordinatorContext.queryId;
+        remainingRpcTimeout(operation);
+
         // BE -> (RPC latency from FE to BE, Execution latency on bthread, Duration of doing work, RPC latency from BE
         // to FE)
         Map<TNetworkAddress, List<Long>> beToPrepareLatency = new HashMap<>();
-        long timeoutMs = Math.min(leftTimeMs, Config.remote_fragment_exec_timeout_ms);
         for (RpcInfo rpc : rpcs) {
             TStatusCode code;
             String errMsg = null;
@@ -208,6 +213,11 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             long beId = backend.getId();
             TNetworkAddress brpcAddress = backend.getBrpcAddress();
 
+            // All futures share the coordinator's absolute deadline. Waiting for an
+            // earlier backend consumes the budget available to every later backend.
+            long queryRemainingMs = remainingRpcTimeout(operation);
+            long transportTimeoutMs = Config.remote_fragment_exec_timeout_ms;
+            long timeoutMs = Math.min(queryRemainingMs, transportTimeoutMs);
             try {
                 PExecPlanFragmentResult result = rpc.future.get(timeoutMs, TimeUnit.MILLISECONDS);
                 long rpcDone = DateTime.now().getMillis();
@@ -242,8 +252,15 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                         "timeout when waiting for %s rpc, query timeout:%d, left timeout for this operation:%d",
                         operation, queryOptions.getExecutionTimeout(), timeoutMs / 1000);
                 LOG.warn("Query {} {}", DebugUtil.printId(queryId), errMsg);
-                code = TStatusCode.TIMEOUT;
-                rpc.task.removeProxy();
+                // A caller deadline is not a transport failure. Evicting a healthy
+                // shared client can synchronously wait for channel shutdown and disrupt
+                // unrelated queries. Cancel only this query, without RPC retry/penalty.
+                if (queryRemainingMs <= transportTimeoutMs || System.currentTimeMillis() >= timeoutDeadline) {
+                    code = TStatusCode.INTERNAL_ERROR;
+                } else {
+                    code = TStatusCode.TIMEOUT;
+                    rpc.task.removeProxy();
+                }
             }
 
             if (code != TStatusCode.OK) {

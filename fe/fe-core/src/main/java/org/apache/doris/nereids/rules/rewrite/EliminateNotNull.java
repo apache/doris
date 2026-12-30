@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
@@ -132,8 +133,11 @@ public class EliminateNotNull implements RewriteRuleFactory {
 
         ImmutableSet.Builder<Expression> keepIsNotNull
                 = ImmutableSet.builderWithExpectedSize(slotsFromIsNotNull.size());
+        // Rebinding can make a derived slot nullable. During capture, only another
+        // null-rejecting predicate can make an explicit IS NOT NULL redundant.
+        boolean freezing = SPMOptimizer.isCaptureInProgress();
         for (Slot slot : slotsFromIsNotNull) {
-            if (slot.nullable() && !inferNonNotSlots.contains(slot)) {
+            if ((freezing || slot.nullable()) && !inferNonNotSlots.contains(slot)) {
                 keepIsNotNull.add(new Not(new IsNull(slot)));
             }
         }

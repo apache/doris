@@ -105,7 +105,10 @@ public class LogicalLimit<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_TY
         StringBuilder sb = new StringBuilder();
         sb.append(child().toDigest());
         sb.append(" LIMIT ? ");
-        if (offset != 0) {
+        // SPM adopts the caller's top-level cap and checks nested caps structurally.
+        // Omit OFFSET here, not by replacing text in the complete digest (which may
+        // contain the same substring inside a quoted identifier).
+        if (offset != 0 && !Plan.spmDigestMode()) {
             sb.append(" OFFSET ?");
         }
         return sb.toString();

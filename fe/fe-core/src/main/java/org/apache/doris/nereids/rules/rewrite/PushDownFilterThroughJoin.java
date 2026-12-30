@@ -132,7 +132,10 @@ public class PushDownFilterThroughJoin extends OneRewriteRuleFactory {
                 }
                 if (leftInput.containsAll(slots) && COULD_PUSH_THROUGH_LEFT.contains(join.getJoinType())) {
                     leftPredicates.add(p);
-                } else if (rightInput.containsAll(slots) && COULD_PUSH_THROUGH_RIGHT.contains(join.getJoinType())) {
+                } else if (rightInput.containsAll(slots) && COULD_PUSH_THROUGH_RIGHT.contains(join.getJoinType())
+                        && !(join.isMarkJoin() && join.getJoinType().isCrossJoin())) {
+                    // An empty build of CROSS MARK JOIN still produces a false-mark row.
+                    // A WHERE on its right-side output must discard that row, not create it.
                     rightPredicates.add(p);
                 } else {
                     remainingPredicates.add(p);

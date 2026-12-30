@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -72,6 +73,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * poll up effective predicates from operator's children.
@@ -81,11 +83,15 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
     private static final ImmutableSet<Class<? extends Expression>> supportAggFunctions = ImmutableSet.of(
             Max.class, Min.class, AnyValue.class);
     Map<Plan, ImmutableSet<Expression>> cache = new IdentityHashMap<>();
-    private final boolean getAllPredicates;
+    private final UnaryOperator<Set<Expression>> inference;
     private final ExpressionRewriteContext rewriteContext;
 
     public PullUpPredicates(boolean all, CascadesContext cascadesContext) {
-        getAllPredicates = all;
+        this(all ? PredicateInferUtils::inferAllPredicate : PredicateInferUtils::inferPredicate, cascadesContext);
+    }
+
+    PullUpPredicates(UnaryOperator<Set<Expression>> inference, CascadesContext cascadesContext) {
+        this.inference = inference;
         rewriteContext = new ExpressionRewriteContext(cascadesContext);
     }
 
@@ -149,7 +155,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         return cacheOrElse(r, () -> {
             Set<Expression> predicates = new LinkedHashSet<>();
             for (NamedExpression expr : r.getProjects()) {
-                if (expr instanceof Alias && expr.child(0) instanceof Literal) {
+                if (expr instanceof Alias && isComparableConstant(expr.child(0))) {
                     predicates.add(generateEqual(expr));
                 }
             }
@@ -312,7 +318,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
                 }
             }
             for (NamedExpression expr : project.getProjects()) {
-                if (expr instanceof Alias && expr.child(0) instanceof Literal) {
+                if (expr instanceof Alias && isComparableConstant(expr.child(0))) {
                     allPredicates.add(generateEqual(expr));
                 }
             }
@@ -320,11 +326,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         });
     }
 
-    /* e.g. LogicalAggregate(output:max(a), min(a), avg(a))
-              +--LogicalFilter(a>1, a<10)
-       when a>1 is pulled up, we can have max(a)>1, min(a)>1 and avg(a)>1
-       and a<10 is pulled up, we can have max(a)<10, min(a)<10 and avg(a)<10
-    * */
+    // MAX, MIN and ANY_VALUE select an input value. A scalar aggregate can also
+    // return NULL on empty input, even if every input value satisfies the predicate.
     @Override
     public ImmutableSet<Expression> visitLogicalAggregate(LogicalAggregate<? extends Plan> aggregate, Void context) {
         return cacheOrElse(aggregate, () -> {
@@ -343,7 +346,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
             for (Expression childPredicate : childPredicates) {
                 if (childPredicate instanceof ComparisonPredicate) {
                     ComparisonPredicate cmp = (ComparisonPredicate) childPredicate;
-                    if (cmp.left() instanceof SlotReference && cmp.right() instanceof Literal
+                    if (cmp.left() instanceof SlotReference && isMovableConstant(cmp.right())
                             && expressionSlotMap.containsKey(cmp.left())) {
                         for (Slot slot : expressionSlotMap.get(cmp.left())) {
                             Expression genPredicates = TypeCoercionUtils.processComparisonPredicate(
@@ -378,12 +381,7 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         if (predicates.isEmpty()) {
             return ImmutableSet.of();
         }
-        Set<Expression> inferPredicates = new LinkedHashSet<>();
-        if (getAllPredicates) {
-            inferPredicates.addAll(PredicateInferUtils.inferAllPredicate(predicates));
-        } else {
-            inferPredicates.addAll(PredicateInferUtils.inferPredicate(predicates));
-        }
+        Set<Expression> inferPredicates = inference.apply(predicates);
         Set<Expression> newPredicates = new LinkedHashSet<>(inferPredicates.size());
         Set<Slot> outputSet = plan.getOutputSet();
 
@@ -395,7 +393,8 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         return ImmutableSet.copyOf(newPredicates);
     }
 
-    private boolean supportPullUpAgg(Expression expr) {
+    /** These aggregates return one of the input values, or NULL on empty input. */
+    public static boolean supportPullUpAgg(Expression expr) {
         return supportAggFunctions.contains(expr.getClass());
     }
 
@@ -457,14 +456,17 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
             Set<Expression> options = new LinkedHashSet<>();
             for (List<NamedExpression> constExpr : constExprs) {
                 if (constExpr.get(col) instanceof Alias
-                        && ((Alias) constExpr.get(col)).child() instanceof Literal) {
+                        && isComparableConstant(((Alias) constExpr.get(col)).child())) {
                     options.add(((Alias) constExpr.get(col)).child());
                 } else {
                     options.clear();
                     break;
                 }
             }
-            boolean hasNull = options.removeIf(option -> option instanceof NullLiteral);
+            // A constant expression may evaluate to NULL only after substitution. Keep it in
+            // the option list and admit NULL rows as well. Only a known NULL can be removed.
+            boolean hasNull = options.stream().anyMatch(Expression::nullable);
+            options.removeIf(option -> option instanceof NullLiteral);
             Expression predicate = null;
             if (options.size() > 1) {
                 predicate = new InPredicate(compareExpr, options);
@@ -483,13 +485,22 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
         return ImmutableSet.copyOf(filtersFromConstExprs);
     }
 
+    private static boolean isMovableConstant(Expression value) {
+        return value.isConstant() && !value.containsVolatileOrNoneMovableExpression();
+    }
+
+    private static boolean isComparableConstant(Expression value) {
+        return value instanceof Literal || (isMovableConstant(value)
+                && TypeCoercionUtils.supportCompare(value.getDataType(), false));
+    }
+
     private Expression generateEqual(NamedExpression expr) {
         // IsNull have better performance and compatibility than NullSafeEqualTo
         if (expr.child(0) instanceof NullLiteral) {
             return new IsNull(expr.toSlot());
-        } else {
-            return new EqualTo(expr.toSlot(), expr.child(0));
         }
+        return expr.child(0).nullable() ? new NullSafeEqual(expr.toSlot(), expr.child(0))
+                : new EqualTo(expr.toSlot(), expr.child(0));
     }
 
     private Map<Slot, Expression> generateMap(List<NamedExpression> namedExpressions) {

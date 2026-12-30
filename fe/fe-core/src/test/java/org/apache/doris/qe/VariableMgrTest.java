@@ -154,7 +154,7 @@ public class VariableMgrTest extends TestWithFeService {
                     ImmutableMap.of(SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, Optional.of("false")));
             org.apache.doris.nereids.exceptions.AnalysisException e = Assertions.assertThrows(
                     org.apache.doris.nereids.exceptions.AnalysisException.class,
-                    () -> hint.setVarOnceInSql(new StatementContext(hintContext, new OriginStatement("select 1", 0))));
+                    () -> hint.applyToStatement(new StatementContext(hintContext, new OriginStatement("select 1", 0))));
             Assertions.assertTrue(e.getCause().getMessage().contains("query_audit_always_on"), e.getMessage());
         });
     }

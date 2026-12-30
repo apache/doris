@@ -57,14 +57,16 @@ public class Sm4Encrypt extends Sm4CryptoFunction {
      * constructor with 2 arguments.
      */
     public Sm4Encrypt(Expression arg0, Expression arg1) {
-        super("sm4_encrypt", arg0, arg1, new StringLiteral(""), getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("sm4_encrypt", 2, arg0, arg1,
+                new StringLiteral(""), getDefaultBlockEncryptionMode()));
     }
 
     /**
      * constructor with 3 arguments.
      */
     public Sm4Encrypt(Expression arg0, Expression arg1, Expression arg2) {
-        super("sm4_encrypt", arg0, arg1, arg2, getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("sm4_encrypt", 3, arg0, arg1, arg2,
+                getDefaultBlockEncryptionMode()));
     }
 
     public Sm4Encrypt(Expression arg0, Expression arg1, Expression arg2, Expression arg3) {

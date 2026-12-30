@@ -43,7 +43,8 @@ public class LikeToEqualRewrite implements ExpressionPatternRuleFactory {
         );
     }
 
-    private static Expression rewriteLikeToEqual(Like like) {
+    /** Convert a literal pattern without wildcards into an equality. */
+    public static Expression rewriteLikeToEqual(Like like) {
         Expression left = like.child(0);
         Expression right = like.child(1);
         if (!(right instanceof VarcharLiteral)) {

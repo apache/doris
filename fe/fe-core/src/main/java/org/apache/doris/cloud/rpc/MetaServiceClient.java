@@ -220,13 +220,17 @@ public class MetaServiceClient {
     }
 
     public Future<Cloud.GetVersionResponse> getVisibleVersionAsync(Cloud.GetVersionRequest request) {
+        return getVisibleVersionAsync(request, Config.meta_service_brpc_timeout_ms);
+    }
+
+    Future<Cloud.GetVersionResponse> getVisibleVersionAsync(Cloud.GetVersionRequest request, long timeoutMillis) {
         if (!request.hasCloudUniqueId()) {
             Cloud.GetVersionRequest.Builder builder = Cloud.GetVersionRequest.newBuilder();
             builder.mergeFrom(request);
-            return stub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
+            return stub.withDeadlineAfter(timeoutMillis, TimeUnit.MILLISECONDS)
                     .getVersion(builder.setCloudUniqueId(Config.cloud_unique_id).build());
         }
-        return stub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS).getVersion(request);
+        return stub.withDeadlineAfter(timeoutMillis, TimeUnit.MILLISECONDS).getVersion(request);
     }
 
     public Cloud.GetVersionResponse getVersion(Cloud.GetVersionRequest request) {

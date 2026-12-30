@@ -66,11 +66,13 @@ public class AesEncrypt extends AesCryptoFunction {
      * Some javadoc for checkstyle...
      */
     public AesEncrypt(Expression arg0, Expression arg1) {
-        super("aes_encrypt", arg0, arg1, new StringLiteral(""), getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("aes_encrypt", 2, arg0, arg1,
+                new StringLiteral(""), getDefaultBlockEncryptionMode()));
     }
 
     public AesEncrypt(Expression arg0, Expression arg1, Expression arg2) {
-        super("aes_encrypt", arg0, arg1, arg2, getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("aes_encrypt", 3, arg0, arg1, arg2,
+                getDefaultBlockEncryptionMode()));
     }
 
     public AesEncrypt(Expression arg0, Expression arg1, Expression arg2, Expression arg3) {

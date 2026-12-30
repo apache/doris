@@ -66,7 +66,7 @@ public class MergeSetOperations implements RewriteRuleFactory {
         return ImmutableList.of(
                 RuleType.MERGE_SET_OPERATION.build(
                         logicalIntersect(any(), any())
-                            .when(MergeSetOperations::canMerge)
+                            .when(parent -> canMerge(parent, parent.child(0)) || canMerge(parent, parent.child(1)))
                             .then(MergeSetOperations::mergeIntersect)
                 ),
                 RuleType.MERGE_SET_OPERATION.build(
@@ -151,14 +151,6 @@ public class MergeSetOperations implements RewriteRuleFactory {
             reordered.add(outputs.get(index));
         }
         return reordered.build();
-    }
-
-    /** canMerge */
-    public static boolean canMerge(LogicalSetOperation parent) {
-        Plan left = parent.child(0);
-        Plan right = parent.child(1);
-
-        return canMerge(parent, left) || canMerge(parent, right);
     }
 
     public static boolean canMerge(LogicalSetOperation parent, Plan child) {

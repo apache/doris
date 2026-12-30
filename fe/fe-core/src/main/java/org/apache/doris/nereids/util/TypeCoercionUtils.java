@@ -24,6 +24,9 @@ import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SPMPlaceholderBuilder;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BinaryOperator;
@@ -44,7 +47,9 @@ import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
@@ -532,6 +537,11 @@ public class TypeCoercionUtils {
      * cast input type if input's datatype is not same with dateType.
      */
     public static Expression castIfNotSameType(Expression input, DataType targetType) {
+        return castIfNotSameType(input, targetType, false);
+    }
+
+    private static Expression castIfNotSameType(Expression input, DataType targetType,
+            boolean preserveCoercion) {
         if (input.isNullLiteral()) {
             return new NullLiteral(targetType);
         } else if (input.getDataType().equals(targetType)
@@ -539,7 +549,7 @@ public class TypeCoercionUtils {
             return input;
         } else {
             checkCanCastTo(input.getDataType(), targetType);
-            return unSafeCast(input, targetType);
+            return unSafeCast(input, targetType, preserveCoercion);
         }
     }
 
@@ -593,7 +603,8 @@ public class TypeCoercionUtils {
     /** Materialize a common type with exact target matching, including character lengths. */
     public static Expression castForCommonTypeWithExactTarget(
             Expression input, DataType targetType) {
-        return castWithCalendarRangeCheck(input, targetType, TypeCoercionUtils::castIfNotSameTypeStrict);
+        Expression aligned = castWithCalendarRangeCheck(input, targetType, TypeCoercionUtils::castIfNotSameTypeStrict);
+        return protectCoercion(input, input, aligned);
     }
 
     /**
@@ -623,6 +634,10 @@ public class TypeCoercionUtils {
     }
 
     private static Expression unSafeCast(Expression input, DataType dataType) {
+        return unSafeCast(input, dataType, false);
+    }
+
+    private static Expression unSafeCast(Expression input, DataType dataType, boolean preserveCoercion) {
         if (input instanceof Literal) {
             DataType type = input.getDataType();
             while (!type.equals(dataType)) {
@@ -639,14 +654,37 @@ public class TypeCoercionUtils {
                 }
             }
         }
-        return recordTypeCoercionForSubQuery(input, dataType);
-    }
-
-    private static Expression recordTypeCoercionForSubQuery(Expression input, DataType dataType) {
         if (input instanceof SubqueryExpr) {
-            return ((SubqueryExpr) input).withTypeCoercion(dataType);
+            return ((SubqueryExpr) input).withTypeCoercion(dataType, preserveCoercion);
         }
         return new Cast(input, dataType);
+    }
+
+    /** Read a direct argument only for signature selection. Never put this view into the plan. */
+    public static Expression forTypeInference(Expression argument) {
+        return argument instanceof SpmConstVar && SPMOptimizer.isCaptureInProgress()
+                ? ((SpmConstVar) argument).getValue() : argument;
+    }
+
+    private static Expression coerceCharacterOperand(Expression operand, Expression other, boolean arithmetic) {
+        Expression value = arithmetic ? forTypeInference(operand) : operand;
+        if (!(value instanceof Literal) || !((Literal) value).isStringLikeLiteral()) {
+            return operand;
+        }
+        DataType peer = other.getDataType();
+        if (peer.isStringLikeType() || (value != operand && !peer.isNumericType())) {
+            return operand;
+        }
+        Optional<Expression> candidate = characterLiteralTypeCoercion(((Literal) value).getStringValue(), peer);
+        if (candidate.isEmpty()) {
+            return operand;
+        }
+        if (value != operand) {
+            // A marker must survive pre-conversion, including widening beyond the peer's range.
+            return castArithmeticOperand(operand, candidate.get().getDataType());
+        }
+        // Comparison and IN preserve the pre-conversion literal when materializing the common type.
+        return arithmetic ? protectCoercion(operand, operand, candidate.get()) : candidate.get();
     }
 
     /**
@@ -654,22 +692,9 @@ public class TypeCoercionUtils {
      */
     @Developing
     public static <T extends BinaryOperator> T processCharacterLiteralInBinaryOperator(T op) {
-        Expression left = op.left();
-        Expression right = op.right();
-        if (!(left instanceof Literal) && !(right instanceof Literal)) {
-            return op;
-        }
-        if (left instanceof Literal && ((Literal) left).isStringLikeLiteral()
-                && !right.getDataType().isStringLikeType()) {
-            left = characterLiteralTypeCoercion(((Literal) left).getStringValue(),
-                    right.getDataType()).orElse(left);
-        }
-        if (right instanceof Literal && ((Literal) right).isStringLikeLiteral()
-                && !left.getDataType().isStringLikeType()) {
-            right = characterLiteralTypeCoercion(((Literal) right).getStringValue(),
-                    left.getDataType()).orElse(right);
-
-        }
+        boolean arithmetic = op instanceof BinaryArithmetic;
+        Expression left = coerceCharacterOperand(op.left(), op.right(), arithmetic);
+        Expression right = coerceCharacterOperand(op.right(), left, arithmetic);
         if (left != op.left() || right != op.right()) {
             return (T) op.withChildren(left, right);
         }
@@ -883,17 +908,35 @@ public class TypeCoercionUtils {
         return implicitCastTypes.build();
     }
 
+    // A folded integer literal uses its minimum precision on a future DECIMAL bind. Preserve
+    // the expression role even when the current signature needs no conversion. An expression
+    // over a zero-argument function (e.g. PI) can fold even though isConstant() is false.
+    private static Expression preserveIntegralArgument(Expression child) {
+        if (!child.getDataType().isIntegralType() || child.isLiteral() || !child.foldable()
+                || !child.getInputSlots().isEmpty()
+                || child.containsType(SubqueryExpr.class, AggregateFunction.class, WindowExpression.class)) {
+            return child;
+        }
+        Cast boundary = child instanceof Cast && ((Cast) child).isExplicitType()
+                ? (Cast) child : new Cast(child, child.getDataType());
+        return boundary.withSpmSemanticCast();
+    }
+
     private static Expression castInputs(Expression expr, List<Optional<DataType>> castTypes,
             boolean strictTimeStampNsCoercion) {
-        return expr.withChildren((child, childIndex) -> {
+        boolean capture = expr instanceof BoundFunction && SPMOptimizer.isCaptureInProgress();
+        return expr.withChildren((input, childIndex) -> {
+            boolean fixed = capture && SPMPlaceholderBuilder.isFixedSignatureArgument((BoundFunction) expr, childIndex);
+            Expression child = capture && !fixed && expr.arity() > 1 ? preserveIntegralArgument(input) : input;
             DataType argType = child.getDataType();
             Optional<DataType> castType = castTypes.get(childIndex);
             if (castType.isPresent() && !castType.get().equals(argType)) {
                 // Only mixed temporal arguments force strict range checks here. The range property
                 // alone does not change the cast mode of explicit CAST or single-family arguments.
-                return strictTimeStampNsCoercion
+                Expression aligned = strictTimeStampNsCoercion
                         ? castWithCalendarRangeCheck(child, castType.get(), TypeCoercionUtils::castIfNotMatchType)
                         : castIfNotMatchType(child, castType.get());
+                return fixed ? aligned : protectCoercion(child, child, aligned);
             } else {
                 return child;
             }
@@ -904,6 +947,14 @@ public class TypeCoercionUtils {
      * process BoundFunction type coercion
      */
     public static Expression processBoundFunction(BoundFunction boundFunction) {
+        // Signature inputs such as NOW(1 + 2) are fixed as a whole. Their nested arithmetic
+        // has already been bound, so let the normal signature preparation fold it.
+        if (SPMOptimizer.isCaptureInProgress() && boundFunction.containsType(Cast.class)) {
+            BoundFunction call = boundFunction;
+            boundFunction = (BoundFunction) call.withChildren((arg, index) ->
+                    SPMPlaceholderBuilder.isFixedSignatureArgument(call, index)
+                            ? arg.rewriteUp(e -> e instanceof Cast ? ((Cast) e).withoutSpmProtection() : e) : arg);
+        }
         // prepare, before the legality check and the signature read the arguments
         boundFunction = (BoundFunction) boundFunction.prepareBeforeTypeCoercion();
         if (boundFunction instanceof GreatestLeast || boundFunction instanceof NullIf) {
@@ -926,7 +977,7 @@ public class TypeCoercionUtils {
         }
         // Constant-value checks run when DoPut binds real literals. Function lookup still runs at Prepare.
         if (!FlightSqlPlaceholder.hasUnboundValue(boundFunction)) {
-            boundFunction.checkLegalityBeforeTypeCoercion();
+            SPMOptimizer.forLegalityCheck(boundFunction).checkLegalityBeforeTypeCoercion();
         }
         if (boundFunction instanceof CreateMap && boundFunction.arity() == 0) {
             return new MapLiteral();
@@ -949,10 +1000,10 @@ public class TypeCoercionUtils {
         DataType t2 = TypeCoercionUtils.getNumResultType(right.getDataType());
 
         if (!(left.getDataType() instanceof NumericType || left.getDataType() instanceof BooleanType)) {
-            left = castIfNotSameType(left, t1);
+            left = castArithmeticOperand(left, t1);
         }
         if (!(right.getDataType() instanceof NumericType || right.getDataType() instanceof BooleanType)) {
-            right = castIfNotSameType(right, t2);
+            right = castArithmeticOperand(right, t2);
         }
 
         DataType commonType = DoubleType.INSTANCE;
@@ -966,13 +1017,13 @@ public class TypeCoercionUtils {
             DecimalV3Type dt1 = DecimalV3Type.forType(t1);
             DecimalV3Type dt2 = DecimalV3Type.forType(t2);
             DecimalV3Type retType = divide.getDataTypeForDecimalV3(dt1, dt2);
-            return divide.withChildren(castIfNotSameType(left, retType), castIfNotSameType(right, dt2));
+            return divide.withChildren(castArithmeticOperand(left, retType), castArithmeticOperand(right, dt2));
         } else if (t1.isDecimalV2Type() || t2.isDecimalV2Type()) {
             commonType = DecimalV2Type.SYSTEM_DEFAULT;
         }
 
-        Expression newLeft = TypeCoercionUtils.castIfNotSameType(left, commonType);
-        Expression newRight = TypeCoercionUtils.castIfNotSameType(right, commonType);
+        Expression newLeft = castArithmeticOperand(left, commonType);
+        Expression newRight = castArithmeticOperand(right, commonType);
         return divide.withChildren(newLeft, newRight);
     }
 
@@ -987,8 +1038,8 @@ public class TypeCoercionUtils {
         Expression right = divide.right();
         DataType t1 = TypeCoercionUtils.getNumResultType(left.getDataType());
         DataType t2 = TypeCoercionUtils.getNumResultType(right.getDataType());
-        left = castIfNotSameType(left, t1);
-        right = castIfNotSameType(right, t2);
+        left = castArithmeticOperand(left, t1);
+        right = castArithmeticOperand(right, t2);
 
         DataType commonType = BigIntType.INSTANCE;
         if (t1.isIntegralType() && t2.isIntegralType()) {
@@ -1004,7 +1055,7 @@ public class TypeCoercionUtils {
     }
 
     private static Expression castChildren(Expression parent, Expression left, Expression right, DataType commonType) {
-        return parent.withChildren(castIfNotSameType(left, commonType), castIfNotSameType(right, commonType));
+        return parent.withChildren(castArithmeticOperand(left, commonType), castArithmeticOperand(right, commonType));
     }
 
     /**
@@ -1032,7 +1083,7 @@ public class TypeCoercionUtils {
         // Coerce character literal values before arithmetic type selection.
         // we do this because string is cast to double by default
         // but if string literal could be cast to small type, we could use smaller type than double.
-        binaryArithmetic = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(binaryArithmetic);
+        binaryArithmetic = processCharacterLiteralInBinaryOperator(binaryArithmetic);
 
         // Keep other strings for the CAST expressions below. CAST evaluation must use enable_strict_cast.
         // For example, 'abc' + 1 returns NULL in non-strict mode and reports an error in strict mode.
@@ -1043,10 +1094,10 @@ public class TypeCoercionUtils {
         DataType t2 = TypeCoercionUtils.getNumResultType(right.getDataType());
 
         if (!(left.getDataType() instanceof NumericType || left.getDataType() instanceof BooleanType)) {
-            left = castIfNotSameType(left, t1);
+            left = castArithmeticOperand(left, t1);
         }
         if (!(right.getDataType() instanceof NumericType || right.getDataType() instanceof BooleanType)) {
-            right = castIfNotSameType(right, t2);
+            right = castArithmeticOperand(right, t2);
         }
 
         // 2. find common type for left and right
@@ -1531,8 +1582,8 @@ public class TypeCoercionUtils {
         if (comparisonPredicate instanceof EqualPredicate && leftIsVariant != rightIsVariant
                 && (leftIsVariant ? right : left).getDataType().isNullType()) {
             DataType variantDataType = leftIsVariant ? left.getDataType() : right.getDataType();
-            return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
-                    castIfNotSameType(right, variantDataType));
+            return comparisonPredicate.withChildren(castCommonOperand(left, left, variantDataType),
+                    castCommonOperand(right, right, variantDataType));
         }
         boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
                 && !(leftIsVariant ? right : left).getDataType().isNullType();
@@ -1558,6 +1609,8 @@ public class TypeCoercionUtils {
             return comparisonPredicate;
         }
 
+        Expression originalLeft = left;
+        Expression originalRight = right;
         comparisonPredicate = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(comparisonPredicate);
         left = comparisonPredicate.left();
         right = comparisonPredicate.right();
@@ -1591,8 +1644,8 @@ public class TypeCoercionUtils {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            left = castForCommonType(left, commonType.get());
-            right = castForCommonType(right, commonType.get());
+            left = castCommonOperand(originalLeft, left, commonType.get());
+            right = castCommonOperand(originalRight, right, commonType.get());
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1601,6 +1654,45 @@ public class TypeCoercionUtils {
         } else {
             return comparisonPredicate;
         }
+    }
+
+    private static Expression castCommonOperand(Expression original, Expression operand, DataType commonType) {
+        if (!SPMOptimizer.isCaptureInProgress()) {
+            return castForCommonType(operand, commonType);
+        }
+        Expression aligned = castWithCalendarRangeCheck(operand, commonType,
+                (input, target) -> castIfNotSameType(input, target, true));
+        return protectCoercion(original, operand, aligned);
+    }
+
+    private static Expression castArithmeticOperand(Expression operand, DataType target) {
+        if (!SPMOptimizer.isCaptureInProgress()) {
+            return castIfNotSameType(operand, target);
+        }
+        return protectCoercion(operand, operand, castIfNotSameType(operand, target, true));
+    }
+
+    // Preserve only conversions introduced by the current binding step. The child may still
+    // fold at its own precision. Replay must see that child even if it contains no marker.
+    private static Expression protectCoercion(Expression original, Expression operand, Expression aligned) {
+        if (aligned == original || !SPMOptimizer.isCaptureInProgress()) {
+            return aligned;
+        }
+        // Preserve the existing materialized CAST (including strict calendar-range checks).
+        // Literal inference/promotion can replace a literal outright. Keep that exact
+        // value in a protected identity CAST and retain its original spelling/type for replay.
+        if (aligned instanceof Cast && aligned != operand) {
+            Literal source = original == operand ? null : (Literal) original;
+            return ((Cast) aligned).withSpmImplicitCoercion(source);
+        }
+        if (aligned instanceof Literal) {
+            if (aligned.getDataType().equals(original.getDataType()) && aligned.equals(original)) {
+                return aligned;
+            }
+            return new Cast(aligned, aligned.getDataType()).withSpmImplicitCoercion((Literal) original);
+        }
+        // Subquery output coercion is marked where the CAST is recorded.
+        return aligned;
     }
 
     /** Whether a comparison must preserve NS precision and check the temporal peer for overflow. */
@@ -1669,11 +1761,13 @@ public class TypeCoercionUtils {
 
         return optionalCommonType
                 .map(commonType -> {
-                    List<Expression> newChildren = fmtInPredicate.children().stream()
-                            .map(e -> TypeCoercionUtils.castForCommonType(
-                                    e, commonType))
-                            .collect(ImmutableList.toImmutableList());
-                    return fmtInPredicate.withChildren(newChildren);
+                    ImmutableList.Builder<Expression> newChildren = ImmutableList.builderWithExpectedSize(
+                            fmtInPredicate.arity());
+                    for (int i = 0; i < fmtInPredicate.arity(); i++) {
+                        newChildren.add(castCommonOperand(inPredicate.child(i), fmtInPredicate.child(i),
+                                commonType));
+                    }
+                    return fmtInPredicate.withChildren(newChildren.build());
                 })
                 .orElse(fmtInPredicate);
     }
@@ -1782,32 +1876,21 @@ public class TypeCoercionUtils {
                 .map(commonType -> {
                     List<Expression> newChildren
                             = caseWhen.getWhenClauses().stream()
-                            .map(wc -> {
-                                Expression valueExpr = TypeCoercionUtils
-                                        .castForCommonType(
-                                                wc.getResult(), commonType);
-                                // we must cast every child to the common type, and then
-                                // FoldConstantRuleOnFe can eliminate some branches and direct
-                                // return a branch value
-                                if (!valueExpr.getDataType().equals(commonType)) {
-                                    valueExpr = new Cast(valueExpr, commonType);
-                                }
-                                return wc.withChildren(wc.getOperand(), valueExpr);
-                            })
+                            .map(wc -> wc.withChildren(wc.getOperand(), castCaseResult(wc.getResult(), commonType)))
                             .collect(Collectors.toList());
                     caseWhen.getDefaultValue()
-                            .map(dv -> {
-                                Expression defaultExpr = TypeCoercionUtils
-                                        .castForCommonType(dv, commonType);
-                                if (!defaultExpr.getDataType().equals(commonType)) {
-                                    defaultExpr = new Cast(defaultExpr, commonType);
-                                }
-                                return defaultExpr;
-                            })
+                            .map(dv -> castCaseResult(dv, commonType))
                             .ifPresent(newChildren::add);
                     return caseWhen.withChildren(newChildren);
                 })
                 .orElseThrow(() -> new AnalysisException("Cannot find common type for case when " + caseWhen));
+    }
+
+    // FE folding can return a single branch. Its result type must match exactly, including string lengths.
+    private static Expression castCaseResult(Expression result, DataType commonType) {
+        Expression aligned = castCommonOperand(result, result, commonType);
+        return aligned.getDataType().equals(commonType) ? aligned
+                : protectCoercion(aligned, aligned, new Cast(aligned, commonType));
     }
 
     /**
@@ -2453,8 +2536,8 @@ public class TypeCoercionUtils {
             return castChildren(binaryArithmetic, left, right, retType);
         }
         // multiply do not need to cast children to same type
-        return binaryArithmetic.withChildren(castIfNotSameType(left, dt1),
-                castIfNotSameType(right, dt2));
+        return binaryArithmetic.withChildren(castArithmeticOperand(left, dt1),
+                castArithmeticOperand(right, dt2));
     }
 
     private static DecimalV3Type narrowIfIntegralPartExceedsDecimal128(DecimalV3Type type) {
@@ -2530,7 +2613,8 @@ public class TypeCoercionUtils {
     }
 
     // Supported comparison types must have a matching BE implementation.
-    private static boolean supportCompare(DataType dataType, boolean allowStruct) {
+    /** Whether an equality predicate can compare values of the given type. */
+    public static boolean supportCompare(DataType dataType, boolean allowStruct) {
         if (dataType.isArrayType()) {
             return supportCompare(((ArrayType) dataType).getItemType(), allowStruct);
         }

@@ -22,6 +22,7 @@ import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -103,7 +104,6 @@ public class InferPredicateByReplace {
             if (!validComparisonPredicate(comparisonPredicate)) {
                 return null;
             }
-            // It is believed that 1<a has been rewritten as a>1
             for (Expression expr : getAllSubExpressions(comparisonPredicate.child(0))) {
                 context.computeIfAbsent(expr, k -> new LinkedHashSet<>()).add(comparisonPredicate);
             }
@@ -124,7 +124,7 @@ public class InferPredicateByReplace {
 
         @Override
         public Void visitLike(Like like, Map<Expression, Set<Expression>> context) {
-            if (!(like.child(1) instanceof Literal)) {
+            if (!like.child(1).isConstant()) {
                 return null;
             }
             for (Expression expr : getAllSubExpressions(like.child(0))) {
@@ -142,11 +142,22 @@ public class InferPredicateByReplace {
         }
 
         private boolean validComparisonPredicate(ComparisonPredicate comparisonPredicate) {
-            return comparisonPredicate.right() instanceof Literal;
+            return comparisonPredicate.right().isConstant();
         }
 
         private boolean validInPredicate(InPredicate inPredicate) {
-            return inPredicate.isLiteralChildren();
+            if (inPredicate.arity() == 2) {
+                // A list marker is a single option during binding. Copy the whole predicate,
+                // including its casts, without treating the marker as a scalar constant.
+                Expression option = inPredicate.child(1);
+                while (option instanceof Cast) {
+                    option = option.child(0);
+                }
+                if (option instanceof SpmConstList) {
+                    return true;
+                }
+            }
+            return inPredicate.getOptions().stream().allMatch(Expression::isConstant);
         }
     }
 
@@ -169,6 +180,13 @@ public class InferPredicateByReplace {
                     continue;
                 }
                 Expression newPredicates = ExpressionUtils.replace(predicate, replaceMap);
+                // Swapping slots of the same type leaves the bound expression valid. Reanalyzing
+                // an already widened arithmetic operand can widen it again on every propagation.
+                if (equals instanceof Slot && replaceToThis instanceof Slot
+                        && equals.getDataType().equals(replaceToThis.getDataType())) {
+                    res.add(newPredicates.withInferred(true));
+                    continue;
+                }
                 try {
                     Expression analyzed = analyzer.analyze(newPredicates);
                     res.add(analyzed.withInferred(true));
@@ -233,7 +251,11 @@ public class InferPredicateByReplace {
     /** This is the exposed interface. Inputs are the input predicates for derivation.
      * The return value is the derived predicates*/
     public static Set<Expression> infer(Set<Expression> inputs) {
-        ImmutableEqualSet<Expression> hasCastEqualSet = findEqual(inputs);
+        return infer(inputs, inputs);
+    }
+
+    static Set<Expression> infer(Set<Expression> inputs, Set<Expression> equalities) {
+        ImmutableEqualSet<Expression> hasCastEqualSet = findEqual(equalities);
         Set<Expression> targetExprs = hasCastEqualSet.getAllItemSet();
         if (targetExprs.isEmpty()) {
             return new LinkedHashSet<>(inputs);

@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.expression;
 
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Expression;
 
 /** CheckLegalityAfterRewrite */
@@ -26,7 +27,7 @@ public class CheckLegalityAfterRewrite extends AbstractExpressionRewriteRule {
     @Override
     public Expression visit(Expression expr, ExpressionRewriteContext context) {
         expr = super.visit(expr, context);
-        expr.checkLegalityAfterRewrite();
+        SPMOptimizer.forPostRewriteCheck(expr).checkLegalityAfterRewrite();
         return expr;
     }
 }

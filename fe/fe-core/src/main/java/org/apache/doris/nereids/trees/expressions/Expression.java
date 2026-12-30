@@ -310,7 +310,8 @@ public abstract class Expression extends AbstractTreeNode<Expression> implements
     }
 
     /**
-     * Whether the expression is a constant.
+     * Whether the expression is constant within one execution. This includes scalar SPM markers.
+     * Check foldability for evaluation and require a Literal before reading a value.
      */
     public boolean isConstant() {
         if (this instanceof AggregateFunction

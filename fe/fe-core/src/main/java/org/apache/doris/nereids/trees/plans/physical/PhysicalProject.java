@@ -305,7 +305,7 @@ public class PhysicalProject<CHILD_TYPE extends Plan> extends PhysicalUnary<CHIL
             if (!(proj instanceof Alias)) {
                 continue;
             }
-            if (proj.child(0).isConstant()) {
+            if (ExpressionUtils.isUnparameterizedConstant(proj.child(0))) {
                 builder.addUniformSlotAndLiteral(proj.toSlot(), proj.child(0));
             } else if (proj.child(0) instanceof Slot) {
                 Slot slot = (Slot) proj.child(0);

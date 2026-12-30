@@ -130,7 +130,12 @@ public abstract class SubqueryExpr extends Expression {
         return queryPlan.getOutput();
     }
 
-    public abstract Expression withTypeCoercion(DataType dataType);
+    public Expression withTypeCoercion(DataType dataType) {
+        return withTypeCoercion(dataType, false);
+    }
+
+    /** Record the output conversion, retaining the original operand during SPM capture. */
+    public abstract Expression withTypeCoercion(DataType dataType, boolean preserveCoercion);
 
     public abstract SubqueryExpr withSubquery(LogicalPlan subquery);
 }

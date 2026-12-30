@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -83,15 +84,19 @@ public class ExistsApplyToJoin extends OneRewriteRuleFactory {
             // apply.isCorrelated() only check if correlated slot exits
             // but correlation filter may be eliminated by SimplifyConflictCompound rule
             // so we need check both correlated slot and correlation filter exists before creating LogicalJoin node
-            if (apply.isCorrelated() && apply.getCorrelationFilter().isPresent()) {
-                return correlatedToJoin(apply);
+            // An uncorrelated EXISTS filter normally caps a cross join input at one row.
+            // During capture a semi/anti join expresses the same test without introducing
+            // a LIMIT absent from the caller. A projected mark still needs its own lowering.
+            if ((apply.isCorrelated() && apply.getCorrelationFilter().isPresent())
+                    || (SPMOptimizer.isCaptureInProgress() && !apply.isMarkJoin())) {
+                return semiOrAntiJoin(apply);
             } else {
                 return unCorrelatedToJoin(apply);
             }
         }).toRule(RuleType.EXISTS_APPLY_TO_JOIN);
     }
 
-    private Plan correlatedToJoin(LogicalApply<?, ?> apply) {
+    private Plan semiOrAntiJoin(LogicalApply<?, ?> apply) {
         Optional<Expression> correlationFilter = apply.getCorrelationFilter();
         if (apply.isNot()) {
             return new LogicalJoin<>(JoinType.LEFT_ANTI_JOIN, ExpressionUtils.EMPTY_CONDITION,

@@ -209,6 +209,19 @@ public class MetaServiceRpcRateLimiterTest {
     }
 
     @Test
+    public void testDeadlineRejectionDoesNotConsumeNextPeriodsPermits() throws RpcException {
+        // An ordinary full-period request can wait for the next refresh, but not for
+        // two refreshes. Rejection of a shorter-deadline request must leave that next
+        // period's full allowance available and restore the normal limiter timeout.
+        enableRateLimit(1, "", 3, 4000);
+        int permits = CPU_CORES * 3;
+        rateLimiter.acquire("deadlineBudget", permits);
+        Assertions.assertThrows(VersionHelper.VersionReadTimeoutException.class,
+                () -> rateLimiter.acquire("deadlineBudget", permits, System.currentTimeMillis() + 50));
+        Assertions.assertTrue(rateLimiter.acquire("deadlineBudget", permits) > 0);
+    }
+
+    @Test
     public void testAcquireReturnsActualWaitTime() throws RpcException {
         enableRateLimit(1, "", 1, 2000);
         consumePermits("wait", CPU_CORES);

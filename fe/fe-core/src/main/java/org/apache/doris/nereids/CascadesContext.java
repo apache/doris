@@ -487,7 +487,7 @@ public class CascadesContext implements ScheduleContext {
                 () -> variableSupplier.apply(connectContext.getSessionVariable()));
     }
 
-    /** getAndCacheDisableRules */
+    /** Returns the statement's disabled rules, including any SPM capture or replay exclusions. */
     public final BitSet getAndCacheDisableRules() {
         ConnectContext connectContext = getConnectContext();
         StatementContext statementContext = getStatementContext();

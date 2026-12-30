@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
@@ -55,7 +56,7 @@ public class CountLiteralRewrite extends OneRewriteRuleFactory {
                     Builder<NamedExpression> aggFuncsBuilder
                             = ImmutableList.builderWithExpectedSize(newExprs.size());
                     for (NamedExpression newExpr : newExprs) {
-                        if (newExpr.isConstant()) {
+                        if (ExpressionUtils.isUnparameterizedConstant(newExpr)) {
                             projectFuncs.add(newExpr);
                         } else {
                             aggFuncsBuilder.add(newExpr);

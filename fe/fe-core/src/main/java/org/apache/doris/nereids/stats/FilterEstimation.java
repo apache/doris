@@ -22,6 +22,7 @@ import org.apache.doris.analysis.DateLiteralUtils;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TimeStampNsLiteral;
+import org.apache.doris.nereids.spm.SPMFilterStatistics;
 import org.apache.doris.nereids.stats.FilterEstimation.EstimationContext;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
@@ -94,6 +95,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
      * This method will update the stats according to the selectivity.
      */
     public Statistics estimate(Expression expression, Statistics inputStats) {
+        expression = SPMFilterStatistics.forEstimation(expression);
         Statistics outputStats = expression.accept(this, new EstimationContext(inputStats));
         if (outputStats.getRowCount() == 0 && inputStats.getDeltaRowCount() > 0) {
             StatisticsBuilder deltaStats = new StatisticsBuilder();
@@ -249,10 +251,11 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             }
         }
 
-        if (!left.isConstant() && !right.isConstant()) {
+        boolean leftConstant = ExpressionUtils.isUnparameterizedConstant(left);
+        if (!leftConstant && !ExpressionUtils.isUnparameterizedConstant(right)) {
             return estimateColumnToColumn(cp, context);
         } else {
-            if (left.isConstant()) {
+            if (leftConstant) {
                 cp = cp.commute();
             }
             return estimateColumnToConstant(cp, context);

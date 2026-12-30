@@ -104,7 +104,8 @@ public class LogicalUsingJoin<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYPE ext
 
     @Override
     public List<? extends Expression> getExpressions() {
-        return usingSlots;
+        return matchCondition.map(condition -> ImmutableList.<Expression>builder()
+                .addAll(usingSlots).add(condition).build()).orElse(usingSlots);
     }
 
     public JoinType getJoinType() {

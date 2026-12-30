@@ -53,18 +53,31 @@ public class DateFunctionRewrite implements ExpressionPatternRuleFactory {
 
     @Override
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
-        return ImmutableList.of(
-                matchesType(EqualTo.class).then(DateFunctionRewrite::rewriteEqualTo)
-                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
-                matchesType(GreaterThan.class).then(DateFunctionRewrite::rewriteGreaterThan)
-                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
-                matchesType(GreaterThanEqual.class).then(DateFunctionRewrite::rewriteGreaterThanEqual)
-                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
-                matchesType(LessThan.class).then(DateFunctionRewrite::rewriteLessThan)
-                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE),
-                matchesType(LessThanEqual.class).then(DateFunctionRewrite::rewriteLessThanEqual)
-                        .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE)
-        );
+        return ImmutableList.of(matchesType(ComparisonPredicate.class).then(DateFunctionRewrite::rewrite)
+                .toRule(ExpressionRuleType.DATE_FUNCTION_REWRITE));
+    }
+
+    /** Apply the same date boundary rules to a bound comparison or its selectivity estimate. */
+    public static Expression rewrite(ComparisonPredicate comparison) {
+        if (!(comparison.left() instanceof Date)) {
+            return comparison;
+        }
+        if (comparison instanceof EqualTo) {
+            return rewriteEqualTo((EqualTo) comparison);
+        }
+        if (comparison instanceof GreaterThan) {
+            return rewriteGreaterThan((GreaterThan) comparison);
+        }
+        if (comparison instanceof GreaterThanEqual) {
+            return rewriteGreaterThanEqual((GreaterThanEqual) comparison);
+        }
+        if (comparison instanceof LessThan) {
+            return rewriteLessThan((LessThan) comparison);
+        }
+        if (comparison instanceof LessThanEqual) {
+            return rewriteLessThanEqual((LessThanEqual) comparison);
+        }
+        return comparison;
     }
 
     private static Expression rewriteEqualTo(EqualTo equalTo) {

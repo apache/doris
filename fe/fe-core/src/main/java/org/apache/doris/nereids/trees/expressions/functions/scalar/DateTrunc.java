@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
@@ -81,7 +82,8 @@ public class DateTrunc extends ScalarFunction
         });
     }
 
-    private static boolean isTimeUnit(Expression expression) {
+    /** Recognize a literal unit in either supported argument order. */
+    public static boolean isTimeUnit(Expression expression) {
         return expression instanceof StringLikeLiteral
                 && LEGAL_TIME_UNIT.contains(((StringLikeLiteral) expression).getStringValue().toLowerCase());
     }
@@ -150,14 +152,16 @@ public class DateTrunc extends ScalarFunction
 
     @Override
     public FunctionSignature customSignature() {
-        // should never return V1 Type
-        int dateIndex = dateArgumentIndex();
+        // A marker is deliberately nonconstant. Resolve both argument orders on the
+        // same literal view used for validation, keeping the original children for replay.
+        DateTrunc checked = (DateTrunc) SPMOptimizer.forLegalityCheck(this);
+        int dateIndex = checked.dateArgumentIndex();
         if (dateIndex < 0) {
             // checkLegalityBeforeTypeCoercion rejects the call, so just return a signature here
             return FunctionSignature.ret(DateTimeV2Type.WILDCARD)
                     .args(VarcharType.SYSTEM_DEFAULT, DateTimeV2Type.WILDCARD);
         }
-        Expression date = getArgument(dateIndex);
+        Expression date = checked.getArgument(dateIndex);
         DataType type;
         if (date.getDataType() instanceof TimeStampTzType) {
             // Handle TimeStampTzType first, because getCurrentType() would convert it to DateTimeV2Type

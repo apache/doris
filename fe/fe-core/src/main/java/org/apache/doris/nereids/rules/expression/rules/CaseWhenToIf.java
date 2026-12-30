@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -47,13 +48,16 @@ public class CaseWhenToIf implements ExpressionPatternRuleFactory {
         );
     }
 
-    private static Expression rewrite(CaseWhen caseWhen) {
+    /** Convert a single WHEN to IF. An omitted ELSE is a bare NULL aligned to the result type. */
+    public static Expression rewrite(CaseWhen caseWhen) {
         Expression expr = caseWhen;
         if (caseWhen.getWhenClauses().size() == 1) {
             WhenClause whenClause = caseWhen.getWhenClauses().get(0);
             Expression operand = whenClause.getOperand();
             Expression result = whenClause.getResult();
-            expr = new If(operand, result, caseWhen.getDefaultValue().orElse(new NullLiteral(result.getDataType())));
+            Expression otherwise = caseWhen.getDefaultValue().orElseGet(() ->
+                    TypeCoercionUtils.castForCommonTypeWithExactTarget(NullLiteral.INSTANCE, result.getDataType()));
+            expr = new If(operand, result, otherwise);
         }
         // TODO: traverse expr in CASE WHEN / If.
         return expr;

@@ -127,14 +127,8 @@ public class PushDownVectorTopNIntoOlapScan implements RewriteRuleFactory {
         }
 
         // ANN evaluates the indexed slot directly; surviving casts must stay on the scalar path.
-        if (l2Dist) {
-            if (!(left instanceof SlotReference && ((L2DistanceApproximate) orderKeyExpr).right().isConstant())) {
-                return null;
-            }
-        } else {
-            if (!(left instanceof SlotReference && ((InnerProductApproximate) orderKeyExpr).right().isConstant())) {
-                return null;
-            }
+        if (!(left instanceof SlotReference) || !ExpressionUtils.isUnparameterizedConstant(orderKeyExpr.child(1))) {
+            return null;
         }
 
         SlotReference leftInput = (SlotReference) left;

@@ -34,6 +34,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.expression.rules.TrySimplifyPredicateWithMarkJoinSlot;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.SuperClassId;
 import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -59,6 +60,8 @@ import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.DateAddSubMonotonic;
 import org.apache.doris.nereids.trees.expressions.functions.DateCeilFloorMonotonic;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
+import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
+import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
@@ -1067,8 +1070,38 @@ public class ExpressionUtils {
         return targetSlots;
     }
 
+    /** Same argument contract as FE constant folding, independent of whether values can be folded. */
+    public static boolean propagatesNullLiteral(Expression expression) {
+        return expression instanceof PropagateNullLiteral || expression instanceof PropagateNullable;
+    }
+
+    private static boolean propagatesNullFrom(Expression expression, Slot slot) {
+        if (expression instanceof Slot) {
+            return expression.equals(slot);
+        }
+        if (expression instanceof Cast || propagatesNullLiteral(expression)) {
+            for (Expression argument : expression.getArguments()) {
+                if (propagatesNullFrom(argument, slot)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean matchesWhenSlotIsNull(Expression expression, Slot slot, CascadesContext cascadesContext,
             Predicate<Expression> nullInputResultPredicate) {
+        // NULL > ? cannot be folded, but is NULL for every binding of ?. Keep this proof local
+        // to inference: replacing the predicate itself would discard the parameter.
+        if (!expression.foldable()) {
+            if (propagatesNullFrom(expression, slot)) {
+                return true;
+            }
+            if (expression instanceof Not && expression.child(0) instanceof IsNull
+                    && propagatesNullFrom(expression.child(0).child(0), slot)) {
+                return nullInputResultPredicate.test(BooleanLiteral.FALSE);
+            }
+        }
         Map<Expression, Expression> replaceMap = new HashMap<>();
         Literal nullLiteral = new NullLiteral(slot.getDataType());
         replaceMap.put(slot, nullLiteral);
@@ -1113,7 +1146,7 @@ public class ExpressionUtils {
         return buildNotNullPredicates(notNullSlots);
     }
 
-    private static Set<Expression> buildNotNullPredicates(Set<Slot> notNullSlots) {
+    public static Set<Expression> buildNotNullPredicates(Set<Slot> notNullSlots) {
         ImmutableSet.Builder<Expression> newPredicates = ImmutableSet.builderWithExpectedSize(notNullSlots.size());
         for (Slot slot : notNullSlots) {
             newPredicates.add(new Not(new IsNull(slot), false));
@@ -1251,7 +1284,7 @@ public class ExpressionUtils {
             expression.children().forEach(child -> builder.putAll(extractUniformSlot(child)));
         }
         if (expression instanceof EqualTo) {
-            if (isInjective(expression.child(0)) && expression.child(1).isConstant()) {
+            if (isInjective(expression.child(0)) && isUnparameterizedConstant(expression.child(1))) {
                 builder.put((Slot) expression.child(0), expression.child(1));
             } else {
                 // length(str_col)=0 => str_col=''
@@ -1561,7 +1594,16 @@ public class ExpressionUtils {
             replaceMap.put(slot, childTrait.getUniformValue(slot).get());
         }
         Expression constantExpr = replace(expr, replaceMap);
-        return constantExpr.isConstant() ? Optional.of(constantExpr) : Optional.empty();
+        return isUnparameterizedConstant(constantExpr) ? Optional.of(constantExpr) : Optional.empty();
+    }
+
+    /**
+     * Use this predicate when a rule needs a constant independent of caller parameters,
+     * e.g. to remove an expression or record a known value in DataTrait. List markers and
+     * opaque alias calls already reject isConstant().
+     */
+    public static boolean isUnparameterizedConstant(Expression expr) {
+        return expr.isConstant() && !expr.containsType(SpmConstVar.class);
     }
 
     /** check constant value the expression */
@@ -1570,7 +1612,7 @@ public class ExpressionUtils {
             return Optional.of((Literal) expr);
         } else if (expr instanceof Alias) {
             return checkConstantExpr(((Alias) expr).child(), context);
-        } else if (expr.isConstant() && context.isPresent()) {
+        } else if (isUnparameterizedConstant(expr) && context.isPresent()) {
             Expression evalExpr = FoldConstantRule.evaluate(expr, context.get());
             if (evalExpr instanceof Literal) {
                 return Optional.of((Literal) evalExpr);
@@ -1587,7 +1629,7 @@ public class ExpressionUtils {
      * An argument that is not constant, or that FE cannot fold, is returned unchanged.
      */
     public static Expression foldConstantArgument(Expression argument) {
-        if (argument instanceof Literal || !argument.isConstant()) {
+        if (argument instanceof Literal || !isUnparameterizedConstant(argument)) {
             return argument;
         }
         Expression folded = FoldConstantRuleOnFE.evaluateWithoutContext(argument);

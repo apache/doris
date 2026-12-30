@@ -22,6 +22,7 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -55,6 +56,10 @@ public class EliminateFilter implements RewriteRuleFactory {
                     for (Expression expression : filter.getConjuncts()) {
                         expression = FoldConstantRule.evaluate(expression, context);
                         if (expression == BooleanLiteral.FALSE || expression.isNullLiteral()) {
+                            if (SPMOptimizer.isCaptureInProgress()) {
+                                newConjuncts.add(expression);
+                                continue;
+                            }
                             return new LogicalEmptyRelation(ctx.statementContext.getNextRelationId(),
                                     filter.getOutput());
                         } else if (expression != BooleanLiteral.TRUE) {
@@ -79,6 +84,15 @@ public class EliminateFilter implements RewriteRuleFactory {
     /** eliminateFilterOnOneRowRelation */
     public static LogicalPlan eliminateFilterOnOneRowRelation(
             LogicalFilter<LogicalOneRowRelation> filter, CascadesContext cascadesContext) {
+        if (SPMOptimizer.isCaptureInProgress()) {
+            // Substitution could eliminate a predicate that must be rebound with the caller's row.
+            if (!filter.getConjuncts().contains(BooleanLiteral.TRUE)) {
+                return filter;
+            }
+            ImmutableSet<Expression> remaining = filter.getConjuncts().stream()
+                    .filter(e -> e != BooleanLiteral.TRUE).collect(ImmutableSet.toImmutableSet());
+            return remaining.isEmpty() ? filter.child() : new LogicalFilter<>(remaining, filter.child());
+        }
         Map<Slot, Expression> replaceMap = ExpressionUtils.generateReplaceMap(filter.child().getOutputs());
 
         ImmutableSet.Builder<Expression> newConjuncts = ImmutableSet.builder();

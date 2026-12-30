@@ -504,7 +504,7 @@ public class ComputeSignatureHelper {
             }
 
             for (DataType argType : argTypes) {
-                Expression arg = arguments.get(i);
+                Expression arg = TypeCoercionUtils.forTypeInference(arguments.get(i));
                 DecimalV3Type decimalV3Type;
                 if (arg.isLiteral() && arg.getDataType().isIntegralType()) {
                     // create decimalV3 with minimum scale enough to hold the integral literal

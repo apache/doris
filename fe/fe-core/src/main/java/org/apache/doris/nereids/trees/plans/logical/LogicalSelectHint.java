@@ -132,6 +132,7 @@ public class LogicalSelectHint<CHILD_TYPE extends Plan> extends LogicalUnary<CHI
         return "LogicalSelectHint (" + hintStr + ")";
     }
 
+    // Plan hints guide capture. SET_VAR is checked against effective settings and restored on replay.
     @Override
     public String toDigest() {
         return child().toDigest();

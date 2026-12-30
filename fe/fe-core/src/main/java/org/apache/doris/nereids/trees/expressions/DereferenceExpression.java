@@ -22,8 +22,12 @@ import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.util.Utils;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+
+import java.util.List;
 
 /** DereferenceExpression*/
 public class DereferenceExpression extends Expression implements BinaryExpression, PropagateNullable, Unbound {
@@ -32,6 +36,17 @@ public class DereferenceExpression extends Expression implements BinaryExpressio
     public DereferenceExpression(Expression expression, StringLiteral fieldName) {
         super(ImmutableList.of(expression, fieldName));
         this.fieldName = fieldName.getValue();
+    }
+
+    @Override
+    protected String computeToSql() {
+        return child(0).toSql() + ".`" + Utils.quoteIfNeeded(fieldName) + "`";
+    }
+
+    @Override
+    public DereferenceExpression withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == 2 && children.get(1) instanceof StringLiteral);
+        return new DereferenceExpression(children.get(0), (StringLiteral) children.get(1));
     }
 
     @Override

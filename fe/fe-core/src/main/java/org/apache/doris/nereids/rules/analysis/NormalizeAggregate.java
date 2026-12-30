@@ -26,6 +26,8 @@ import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.rewrite.NormalizeToSlot;
 import org.apache.doris.nereids.rules.rewrite.RewriteRuleFactory;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -562,6 +564,10 @@ public class NormalizeAggregate implements RewriteRuleFactory, NormalizeToSlot {
         }
         Map<Slot, Expression> slotToLiteral = new HashMap<>();
         for (Map.Entry<Expression, NormalizeToSlotTriplet> entry : replaceMap.entrySet()) {
+            // A parameterized grouping expression still needs its marker for replay.
+            if (entry.getKey().containsType(SpmConstVar.class, SpmConstList.class)) {
+                continue;
+            }
             Expression foldExpression = FoldConstantRuleOnFE.evaluate(entry.getKey(), rewriteContext);
             if (foldExpression.isConstant()) {
                 slotToLiteral.put(entry.getValue().remainExpr, foldExpression);

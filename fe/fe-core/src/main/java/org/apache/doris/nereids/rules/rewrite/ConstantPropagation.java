@@ -25,6 +25,8 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
+import org.apache.doris.nereids.spm.SPMCaptureRules;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CTEId;
@@ -75,6 +77,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -107,7 +110,8 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         // a present current tree means this plan is the body of a CTE producer, see RewriteCteChildren
         Optional<CTEId> cteId = context.getCurrentTree();
         exprIdRewriter = new ExprIdRewriter(new ExprIdRewriter.ReplaceRule(replacedExprIds, true), jobContext);
-        Plan rewrittenPlan = plan.accept(this, context);
+        Plan rewrittenPlan = SPMOptimizer.isCaptureInProgress()
+                ? plan.rewriteUp(this::propagateGroupKeys) : plan.accept(this, context);
         if (cteId.isPresent() && !replacedExprIds.isEmpty()) {
             // The consumers of this CTE map their slots to the outputs of the producer by exprId, and they are
             // rewritten before the producer subtree, so publish the renamed exprIds for RewriteCteChildren to
@@ -210,11 +214,28 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         Pair<ImmutableEqualSet<Slot>, Map<Slot, Literal>> childEqualTrait =
                 getChildEqualSetAndConstants(aggregate, rewriteContext);
 
+        return rewriteAggregate(aggregate, expr -> replaceConstants(expr, false, rewriteContext,
+                childEqualTrait.first, childEqualTrait.second));
+    }
+
+    // Capture cannot evaluate placeholders or derive contradictions from their creation values.
+    private Plan propagateGroupKeys(Plan plan) {
+        if (!replacedExprIds.isEmpty()) {
+            plan = exprIdRewriter.rewriteExpr(plan, replacedExprIds);
+        }
+        if (!(plan instanceof LogicalAggregate)) {
+            return plan;
+        }
+        LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
+        Map<Slot, Expression> keys = SPMCaptureRules.constantGroupKeys(aggregate);
+        return keys.isEmpty() ? aggregate : rewriteAggregate(aggregate, expr -> keys.getOrDefault(expr, expr));
+    }
+
+    private Plan rewriteAggregate(LogicalAggregate<?> aggregate, Function<Expression, Expression> replace) {
         List<Expression> oldGroupByExprs = aggregate.getGroupByExpressions();
         List<Expression> newGroupByExprs = Lists.newArrayListWithExpectedSize(oldGroupByExprs.size());
         for (Expression expr : oldGroupByExprs) {
-            Expression newExpr
-                    = replaceConstants(expr, false, rewriteContext, childEqualTrait.first, childEqualTrait.second);
+            Expression newExpr = replace.apply(expr);
             if (!newExpr.isConstant()) {
                 newGroupByExprs.add(newExpr);
             }
@@ -251,8 +272,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         for (NamedExpression expr : oldOutputExprs) {
             // ColumnPruning will also add all group by expression into output expressions
             // agg output need contains group by expression
-            Expression replacedExpr = replaceConstants(expr, false, rewriteContext,
-                    childEqualTrait.first, childEqualTrait.second);
+            Expression replacedExpr = replace.apply(expr);
             Expression newOutputExpr = newGroupByExprSet.contains(expr) ? expr : replacedExpr;
             if (newOutputExpr instanceof NamedExpression) {
                 newOutputExprs.add((NamedExpression) newOutputExpr);

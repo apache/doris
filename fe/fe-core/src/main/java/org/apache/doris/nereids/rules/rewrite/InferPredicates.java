@@ -20,6 +20,9 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.spm.SPMCaptureRules;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -53,7 +56,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * infer additional predicates for `LogicalFilter` and `LogicalJoin`.
@@ -84,6 +89,13 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
         if (connectContext != null && connectContext.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             return plan;
         }
+        if (SPMOptimizer.isCaptureInProgress()) {
+            // Pull up existing facts only. Replacing equal keys is safe across executions,
+            // but transitive range inference and deleting original filters can depend on a bound's type.
+            pullUpAllPredicates = new PullUpPredicates(UnaryOperator.identity(), jobContext.getCascadesContext());
+            return plan.rewriteUp(node -> node instanceof LogicalJoin
+                    ? inferStableJoin((LogicalJoin<?, ?>) node) : node);
+        }
         pullUpPredicates = new PullUpPredicates(false, jobContext.getCascadesContext());
         pullUpAllPredicates = new PullUpPredicates(true, jobContext.getCascadesContext());
         return plan.accept(this, jobContext);
@@ -91,7 +103,33 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
 
     @Override
     public Plan visitLogicalJoin(LogicalJoin<? extends Plan, ? extends Plan> join, JobContext context) {
-        join = visitChildren(this, join, context);
+        return inferJoin(visitChildren(this, join, context), context);
+    }
+
+    private Plan inferStableJoin(LogicalJoin<?, ?> join) {
+        if (join.isMarkJoin() || join.getJoinType().isAsofJoin() || join.getJoinType().isCrossJoin()) {
+            return join;
+        }
+        Set<Expression> equalities = SPMCaptureRules.stableJoinEqualities(join);
+        if (equalities.isEmpty()) {
+            return join;
+        }
+        Set<Expression> inputs = new LinkedHashSet<>();
+        for (Plan child : join.children()) {
+            for (Expression input : pullUpAllPredicates(child)) {
+                // Normalize both sides before deduplication, leaving the source filters intact.
+                if (input instanceof ComparisonPredicate && input.child(0).isConstant()) {
+                    input = ((ComparisonPredicate) input).commute();
+                }
+                inputs.add(input);
+            }
+        }
+        Set<Expression> inferred = InferPredicateByReplace.infer(inputs, equalities);
+        inferred.removeAll(inputs);
+        return inferJoinInputs(join, child -> inferNewPredicate(child, inferred));
+    }
+
+    private Plan inferJoin(LogicalJoin<?, ?> join, JobContext context) {
         if (join.isMarkJoin()) {
             return join;
         }
@@ -103,28 +141,33 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
         } else {
             expressions = getAllExpressions(left, right, join.getOnClauseCondition());
         }
+        return inferJoinInputs(join, child -> join.getJoinType().isCrossJoin()
+                ? inferNewPredicate(child, expressions)
+                : inferNewPredicateRemoveUselessIsNull(child, expressions, join, context.getCascadesContext()));
+    }
+
+    private Plan inferJoinInputs(LogicalJoin<?, ?> join, Function<Plan, Plan> infer) {
+        Plan left = join.left();
+        Plan right = join.right();
         switch (join.getJoinType()) {
             case CROSS_JOIN:
-                left = inferNewPredicate(left, expressions);
-                right = inferNewPredicate(right, expressions);
-                break;
             case INNER_JOIN:
             case ASOF_LEFT_INNER_JOIN:
             case ASOF_RIGHT_INNER_JOIN:
             case LEFT_SEMI_JOIN:
             case RIGHT_SEMI_JOIN:
-                left = inferNewPredicateRemoveUselessIsNull(left, expressions, join, context.getCascadesContext());
-                right = inferNewPredicateRemoveUselessIsNull(right, expressions, join, context.getCascadesContext());
+                left = infer.apply(left);
+                right = infer.apply(right);
                 break;
             case LEFT_OUTER_JOIN:
             case ASOF_LEFT_OUTER_JOIN:
             case LEFT_ANTI_JOIN:
-                right = inferNewPredicateRemoveUselessIsNull(right, expressions, join, context.getCascadesContext());
+                right = infer.apply(right);
                 break;
             case RIGHT_OUTER_JOIN:
             case ASOF_RIGHT_OUTER_JOIN:
             case RIGHT_ANTI_JOIN:
-                left = inferNewPredicateRemoveUselessIsNull(left, expressions, join, context.getCascadesContext());
+                left = infer.apply(left);
                 break;
             default:
                 break;

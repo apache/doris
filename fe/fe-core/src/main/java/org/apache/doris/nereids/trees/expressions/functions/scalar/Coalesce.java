@@ -78,6 +78,7 @@ public class Coalesce extends ScalarFunction implements CustomSignature, NeedSes
     @Override
     public FunctionSignature customSignature() {
         Map<Boolean, List<Expression>> partitioned = getArguments().stream()
+                .map(TypeCoercionUtils::forTypeInference)
                 .collect(Collectors.partitioningBy(
                         e -> (e instanceof Literal && ((Literal) e).isStringLikeLiteral())));
         Optional<DataType> commonType = TypeCoercionUtils.findWiderCommonTypeForExpressionsByVariable(

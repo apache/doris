@@ -40,6 +40,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.Origin;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Between;
@@ -93,7 +94,6 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
@@ -221,7 +221,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         expr = expr.prepareBeforeTypeCoercion();
         // An unbound Flight parameter carries a type but has no value to validate during Prepare.
         if (!FlightSqlPlaceholder.hasUnboundValue(expr)) {
-            expr.checkLegalityBeforeTypeCoercion();
+            SPMOptimizer.forLegalityCheck(expr).checkLegalityBeforeTypeCoercion();
         }
         // this cannot be removed, because some function already construct in parser.
         if (expr instanceof ImplicitCastInputTypes) {
@@ -768,11 +768,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (newChild == null) {
                 newChild = child;
             }
-            if (newChild.getDataType().isNullType()) {
-                newChild = NullLiteral.BOOLEAN_INSTANCE;
-            } else {
-                newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
-            }
+            newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
 
             if (!child.equals(newChild)) {
                 hasNewChild = true;
@@ -796,11 +792,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (newChild == null) {
                 newChild = child;
             }
-            if (newChild.getDataType().isNullType()) {
-                newChild = NullLiteral.BOOLEAN_INSTANCE;
-            } else {
-                newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
-            }
+            newChild = TypeCoercionUtils.castIfNotSameType(newChild, BooleanType.INSTANCE);
 
             if (!child.equals(newChild)) {
                 hasNewChild = true;
@@ -1102,7 +1094,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     throw new AnalysisException("VARIANT root column supports only MATCH, MATCH_ANY, and MATCH_ALL. "
                             + "Please query a subcolumn for " + match);
                 }
-                if (!right.isConstant()) {
+                if (!ExpressionUtils.isUnparameterizedConstant(right)) {
                     throw new AnalysisException("VARIANT root MATCH requires a constant query expression: "
                             + right.toSql());
                 }

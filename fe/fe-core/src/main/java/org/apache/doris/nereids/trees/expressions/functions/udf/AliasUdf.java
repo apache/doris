@@ -116,7 +116,7 @@ public class AliasUdf extends ScalarFunction implements ExplicitlyCastableSignat
                 function.getParameters(),
                 sessionVariables);
 
-        AliasUdfBuilder builder = new AliasUdfBuilder(aliasUdf);
+        AliasUdfBuilder builder = new AliasUdfBuilder(aliasUdf, dbName);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, aliasUdf.getName(), builder);
     }
 

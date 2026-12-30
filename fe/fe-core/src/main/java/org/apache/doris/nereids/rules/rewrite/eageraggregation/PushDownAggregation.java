@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.rewrite.eageraggregation;
 
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.rewrite.AdjustNullable;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -171,7 +172,8 @@ public class PushDownAggregation extends DefaultPlanRewriter<JobContext> impleme
                         AggregateFunction aggTrue = (AggregateFunction) aggFunction.withChildren(body.getTrueValue());
                         aggFunctions.add(aggTrue);
                         funcs.add(aggTrue);
-                        if (!(body.getFalseValue() instanceof NullLiteral)) {
+                        if (!(body.getFalseValue() instanceof NullLiteral)
+                                && !SpmConstVar.isFixedNull(body.getFalseValue())) {
                             AggregateFunction aggFalse =
                                     (AggregateFunction) aggFunction.withChildren(body.getFalseValue());
                             aggFunctions.add(aggFalse);

@@ -20,6 +20,7 @@ package org.apache.doris.nereids.pattern;
 import org.apache.doris.nereids.rules.expression.ExpressionMatchingContext;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatchRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.SuperClassId;
 import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -72,6 +73,7 @@ public class ExpressionPatternRules extends TypeMappings<Expression, ExpressionP
                 = new ExpressionMatchingContext<>(expr, parent, context);
         BitSet disableRules = context.cascadesContext.getConnectContext().getSessionVariable()
                 .getDisableNereidsExpressionRules();
+        disableRules = SPMOptimizer.freezeExpressionRuleMask(disableRules);
         switch (rules.size()) {
             case 0: {
                 for (ExpressionPatternMatchRule multiMatchRule : multiMappings) {
