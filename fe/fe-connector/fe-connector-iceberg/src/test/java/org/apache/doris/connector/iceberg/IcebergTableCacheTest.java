@@ -260,6 +260,28 @@ public class IcebergTableCacheTest {
     }
 
     @Test
+    public void weightedCopiesShareThePartitionDefinitionOnDemand() {
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergTableCache cache = new IcebergTableCache(
+                    owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),
+                    ignored -> () -> {
+                    }, new IcebergCatalogResourceTracker());
+            try (IcebergTableCache.TableLease lease = cache.borrow(id(), IcebergTableCacheTest::tableWithSnapshot)) {
+                BaseTable first = (BaseTable) lease.snapshotReadTable();
+                TableMetadata metadata = first.operations().current();
+                Assertions.assertNull(IcebergPartitionCache.cachedDefinitionForTest(metadata));
+                var version = IcebergPartitionCache.metadataVersion(first, 101L, 0);
+                String definition = IcebergPartitionCache.cachedDefinitionForTest(metadata);
+                Assertions.assertNotNull(definition);
+                BaseTable second = (BaseTable) lease.snapshotReadTable();
+                Assertions.assertSame(definition,
+                        IcebergPartitionCache.cachedDefinitionForTest(second.operations().current()));
+                Assertions.assertEquals(version, IcebergPartitionCache.metadataVersion(second, 101L, 0));
+            }
+        }
+    }
+
+    @Test
     public void weightedBorrowUsesAnIndependentSnapshotGenerationPerStatement() {
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             IcebergTableCache cache = new IcebergTableCache(

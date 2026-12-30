@@ -1136,6 +1136,7 @@ final class IcebergPartitionUtils {
                     : activeFields(table.specs(), snapshot.allManifests(partitionsTable.io()), partitionFieldOrdinals);
             for (FileScanTask task : tasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
+                boolean uncertainOrigins = origins.isUncertain(snapshot, rows);
                 for (StructLike row : rows) {
                     int specId = row.get(1, Integer.class);
                     PartitionSpec liveSpec = table.specs().get(specId);
@@ -1149,8 +1150,10 @@ final class IcebergPartitionUtils {
                     } else if (missingSpec) {
                         // Spec zero can still exist but belong to a different live field. Use
                         // the projected field when unambiguous, otherwise keep the SDK fallback.
-                        PartitionSpec inferred = fields.recoverSingleField(
-                                row.get(0, StructLike.class), partitionFieldOrdinals);
+                        StructLike data = row.get(0, StructLike.class);
+                        PartitionSpec inferred = fields.byField.isEmpty()
+                                ? recoverProjectedSpec(table.specs(), data, partitionFieldOrdinals)
+                                : fields.recoverSingleField(data, partitionFieldOrdinals);
                         if (inferred != null) {
                             liveSpec = inferred;
                         }
@@ -1171,7 +1174,7 @@ final class IcebergPartitionUtils {
                             && DAY.equals(liveSpec.fields().get(0).transform().toString())
                             && table.schema().findType(liveSpec.fields().get(0).sourceId()).typeId() == TypeID.DATE;
                     partitions.add(generateRawPartition(table, row, liveSpec, partitionFieldOrdinals,
-                            rowsInPartition, recoveredDayOnDate, origins.uncertain));
+                            rowsInPartition, recoveredDayOnDate, uncertainOrigins));
                 }
             }
         } catch (IOException e) {
@@ -1210,6 +1213,32 @@ final class IcebergPartitionUtils {
             }
             return uniqueNullSpec();
         }
+    }
+
+    // A multi-field spec prevents range estimates but does not erase values in the unified tuple.
+    // An absent field projects to NULL, so only populated fields can rule out a candidate spec.
+    private static PartitionSpec recoverProjectedSpec(Map<Integer, PartitionSpec> specs, StructLike data,
+            Map<Integer, Integer> ordinals) {
+        Set<Integer> populated = new HashSet<>();
+        ordinals.forEach((fieldId, ordinal) -> {
+            if (data.get(ordinal, Object.class) != null) {
+                populated.add(fieldId);
+            }
+        });
+        if (populated.isEmpty()) {
+            return null;
+        }
+        PartitionSpec match = null;
+        for (PartitionSpec spec : specs.values()) {
+            long matches = spec.fields().stream().filter(field -> populated.contains(field.fieldId())).count();
+            if (matches == populated.size()) {
+                if (match != null) {
+                    return null;
+                }
+                match = spec;
+            }
+        }
+        return match;
     }
 
     private static ActiveFields activeFields(Map<Integer, PartitionSpec> specs, List<ManifestFile> manifests,
@@ -1252,6 +1281,10 @@ final class IcebergPartitionUtils {
         return new ActiveFields(byField, nullCandidates);
     }
 
+    private static long fileCount(StructLike row) {
+        return row.get(3, Integer.class).longValue() + row.get(6, Integer.class) + row.get(8, Integer.class);
+    }
+
     private static long estimateRows(StructLike row) {
         // PARTITIONS.record_count sums live data files before position/equality deletes. The SDK uses
         // unchecked addition, so reject visible anomalies but never treat this estimate as a guarantee.
@@ -1265,7 +1298,26 @@ final class IcebergPartitionUtils {
     private static final class FileOrigins {
         private final TreeMap<Long, Snapshot> byTime = new TreeMap<>();
         private Snapshot last;
+        private long nonPinnedFiles;
         private boolean uncertain;
+
+        private boolean isUncertain(Snapshot pin, Iterable<StructLike> rows) {
+            if (uncertain) {
+                return true;
+            }
+            observe(pin);
+            if (!uncertain) {
+                return false;
+            }
+            // Planning also calls snapshot(pin). Only if the pin would make ordering ambiguous,
+            // check whether it actually contributed a file. PARTITIONS resolves one origin per
+            // live entry and materializes one in-memory task, including both delete file counts.
+            long files = 0;
+            for (StructLike row : rows) {
+                files += fileCount(row);
+            }
+            return files != nonPinnedFiles;
+        }
 
         private void observe(Snapshot origin) {
             if (uncertain) {
@@ -1309,7 +1361,11 @@ final class IcebergPartitionUtils {
         BaseTable pinned = new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
             @Override
             public Snapshot snapshot(long id) {
-                Snapshot origin = id == snapshotId ? snapshot : base.snapshot(id);
+                if (id == snapshotId) {
+                    return snapshot;
+                }
+                Snapshot origin = base.snapshot(id);
+                origins.nonPinnedFiles++;
                 origins.observe(origin);
                 return origin;
             }
@@ -1376,8 +1432,7 @@ final class IcebergPartitionUtils {
         // A known single file cannot hide another origin. For a multi-file group Iceberg can
         // report an older surviving id even when a newer file still contributes rows. Include
         // position and equality deletes, which also participate in last_updated_snapshot_id.
-        boolean uncertain = uncertainOrigins && (row.get(3, Integer.class).longValue()
-                + row.get(6, Integer.class) + row.get(8, Integer.class) > 1);
+        boolean uncertain = uncertainOrigins && fileCount(row) > 1;
         long lastSnapshotId = reported == null || uncertain ? UNKNOWN_SNAPSHOT_ID : reported;
         return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
                 valueTypes, lastUpdateTime, lastSnapshotId, rowCount, recoveredDayOnDate);

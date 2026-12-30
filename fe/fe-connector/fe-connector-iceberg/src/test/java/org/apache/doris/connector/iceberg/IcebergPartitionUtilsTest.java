@@ -2338,18 +2338,29 @@ public class IcebergPartitionUtilsTest {
                 "distinct source columns keep one value each, in spec order");
     }
 
-    @Test
-    public void expiredIdentityFileKeepsItsValueWhileTheOriginalBucketSpecIsLive() {
-        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
-        Table table = tableWith(schema, PartitionSpec.builderFor(schema).bucket("id", 8).build());
-        appendFile(table, "bucket.parquet", "id_bucket=1");
-        table.updateSpec().removeField("id_bucket").addField("id").commit();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void expiredIdentityFileKeepsItsValueWhileTheOriginalBucketSpecIsLive(boolean multiField) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "region", Types.StringType.get()));
+        var original = PartitionSpec.builderFor(schema).bucket("id", 8);
+        if (multiField) {
+            original.identity("region");
+        }
+        Table table = tableWith(schema, original.build());
+        String bucket = multiField ? "id_bucket=1/region=west" : "id_bucket=1";
+        appendFile(table, "bucket.parquet", bucket);
+        var update = table.updateSpec().removeField("id_bucket");
+        if (multiField) {
+            update.removeField("region");
+        }
+        update.addField("id").commit();
         appendFile(table, "five.parquet", "id=5");
         long origin = table.currentSnapshot().snapshotId();
         appendFile(table, "six.parquet", "id=6");
         TableIdentifier id = TableIdentifier.of("db1", "t");
         IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
-        List<String> expected = List.of("id=5", "id=6", "id_bucket=1");
+        List<String> expected = List.of("id=5", "id=6", bucket);
         Assertions.assertEquals(expected,
                 IcebergPartitionUtils.listPartitionNames(table, id, raw).stream().sorted().toList());
         table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();

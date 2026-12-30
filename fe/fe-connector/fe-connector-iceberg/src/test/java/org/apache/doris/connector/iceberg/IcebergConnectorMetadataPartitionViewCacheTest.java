@@ -403,6 +403,46 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void manifestRewriteAtTheAppendTimestampDoesNotChangeMultiFileFreshness() throws IOException {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of(CatalogProperties.WAREHOUSE_LOCATION, "file:///warehouse"));
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        PartitionSpec spec = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, spec);
+        table.newFastAppend()
+                .appendFile(dayFile(spec, "s3://b/one.parquet", "ts_day=1970-04-11"))
+                .appendFile(dayFile(spec, "s3://b/two.parquet", "ts_day=1970-04-11")).commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.rewriteManifests().clusterBy(file -> file.location()).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        Assertions.assertNotEquals(origin, pin);
+        ConnectorMvccPartitionView view = readAfterManifestRewrite(table, id);
+        Assertions.assertEquals(List.of(2L), rowCounts(view));
+        Assertions.assertEquals(origin, view.getPartitions().get(0).getFreshnessValue());
+
+        table.newFastAppend().appendFile(dayFile(spec, "s3://b/other.parquet", "ts_day=1970-04-12")).commit();
+        ConnectorMvccPartitionView after = readAfterManifestRewrite(table, id);
+        Assertions.assertEquals(List.of(2L, 1L), rowCounts(after));
+        Assertions.assertEquals(origin, after.getPartitions().get(0).getFreshnessValue());
+    }
+
+    private static ConnectorMvccPartitionView readAfterManifestRewrite(Table table, TableIdentifier id)
+            throws IOException {
+        TableMetadata current = ((HasTableOperations) table).operations().current();
+        ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(current));
+        var snapshots = json.withArray("snapshots");
+        long time = snapshots.get(0).get("timestamp-ms").asLong();
+        ((ObjectNode) snapshots.get(1)).put("timestamp-ms", time);
+        if (snapshots.size() == 3) {
+            ((ObjectNode) snapshots.get(2)).put("timestamp-ms", time + 1);
+        }
+        TableMetadata tied = TableMetadataParser.fromJson(current.metadataFileLocation(), json.toString());
+        Table read = new BaseTable(new StaticTableOperations(tied, table.io()), table.name());
+        return IcebergPartitionUtils.buildMvccPartitionView(read, read.currentSnapshot().snapshotId(), id, null);
+    }
+
+    @Test
     public void multiFileDayCannotChooseByManifestArrivalAfterUnrelatedExpiry() throws IOException {
         TwoSnap f = twoSnapshotTable();
         Table table = f.table;

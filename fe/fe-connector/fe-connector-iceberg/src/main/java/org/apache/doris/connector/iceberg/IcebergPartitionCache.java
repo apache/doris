@@ -79,43 +79,65 @@ final class IcebergPartitionCache {
     // expires between their lazy ALL requests. Use the response identity without fetching that history:
     // an ALL request can replace the shared snapshot map even when validation subsequently fails.
     // Weak keys compare by identity and do not retain the metadata. A 304 reuses the same object and id.
-    private static final Cache<TableMetadata, RefsResponse> REFS = Caffeine.newBuilder().weakKeys().build();
+    private static final Cache<TableMetadata, PartitionVersion> VERSIONS = Caffeine.newBuilder().weakKeys().build();
     private static final AtomicLong NEXT_REFS_ID = new AtomicLong();
-    private static final Cache<TableMetadata, String> DEFINITIONS = Caffeine.newBuilder().weakKeys().build();
 
-    private record RefsResponse(long id, boolean hasCurrent) {
+    // Private copies share only scalars and the lazily computed digest. A value must never retain
+    // the weak metadata key, its snapshots or decrypted file keys.
+    static final class PartitionVersion {
+        private final long refsId;
+        private final boolean hasCurrent;
+        private final long expired;
+        private volatile String definition;
+
+        private PartitionVersion(long refsId, boolean hasCurrent, long expired) {
+            this.refsId = refsId;
+            this.hasCurrent = hasCurrent;
+            this.expired = expired;
+        }
+
+        private synchronized String definition(TableMetadata metadata) {
+            if (definition == null) {
+                definition = partitionDefinition(metadata, expired);
+            }
+            return definition;
+        }
+
+        void shareWith(TableMetadata copy) {
+            VERSIONS.put(copy, this);
+        }
+    }
+
+    static PartitionVersion partitionVersion(TableMetadata source) {
+        // In v2+ an append increments both sequence and snapshot count. Expiry only reduces
+        // the count. Capture it on the complete parent, never on a lazy private copy or REFS.
+        return VERSIONS.get(source, metadata -> new PartitionVersion(0L, false,
+                metadata.lastSequenceNumber() - metadata.snapshots().size()));
     }
 
     static void recordRestResponse(TableMetadata source, TableMetadata read, boolean refsOnly) {
-        if (!refsOnly) {
-            if (source != read) {
-                // Encrypted ALL copies defer cloning snapshots. Take the definition from the
-                // already materialized parent once, including across HTTP 304 responses.
-                DEFINITIONS.put(read, DEFINITIONS.get(source, IcebergPartitionCache::partitionDefinition));
-            }
-            return;
+        if (refsOnly) {
+            VERSIONS.get(source, metadata -> new PartitionVersion(
+                    NEXT_REFS_ID.incrementAndGet(), metadata.currentSnapshot() != null, 0L));
         }
-        RefsResponse response = REFS.get(source,
-                metadata -> new RefsResponse(NEXT_REFS_ID.incrementAndGet(), metadata.currentSnapshot() != null));
         if (source != read) {
-            REFS.put(read, response);
+            partitionVersion(source).shareWith(read);
         }
     }
 
     static boolean hadCurrentSnapshot(TableMetadata metadata) {
-        RefsResponse response = REFS.getIfPresent(metadata);
-        return response != null && response.hasCurrent();
+        PartitionVersion version = VERSIONS.getIfPresent(metadata);
+        return version != null && version.hasCurrent;
     }
 
     static long refsId(TableMetadata metadata) {
-        RefsResponse response = REFS.getIfPresent(metadata);
-        return response == null ? 0L : response.id();
+        PartitionVersion version = VERSIONS.getIfPresent(metadata);
+        return version == null ? 0L : version.refsId;
     }
 
-    static void restoreRefsId(TableMetadata copy, long id) {
-        if (id != 0L) {
-            REFS.put(copy, new RefsResponse(id, copy.currentSnapshot() != null));
-        }
+    static String cachedDefinitionForTest(TableMetadata metadata) {
+        PartitionVersion version = VERSIONS.getIfPresent(metadata);
+        return version == null ? null : version.definition;
     }
 
     static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId) {
@@ -151,14 +173,10 @@ final class IcebergPartitionCache {
         if (snapshotId < 0 && metadata.currentSnapshot() != null) {
             pin += metadata.currentSnapshot().snapshotId() + ":";
         }
-        return Optional.of(pin + DEFINITIONS.get(metadata, IcebergPartitionCache::partitionDefinition));
+        return Optional.of(pin + partitionVersion(metadata).definition(metadata));
     }
 
-    private static String partitionDefinition(TableMetadata metadata) {
-        // In v2+ each append advances the table sequence and adds one snapshot, even on a side
-        // branch. Expiry removes snapshots without rolling back that sequence. Only inspect the
-        // size of the complete list here. REST REFS never reaches this path.
-        long expired = metadata.lastSequenceNumber() - metadata.snapshots().size();
+    private static String partitionDefinition(TableMetadata metadata, long expired) {
         Hasher hash = Hashing.sha256().newHasher().putLong(expired)
                 .putInt(metadata.formatVersion()).putInt(metadata.defaultSpecId());
         // Cleanup permits schema and spec id reuse. The unified partition tuple uses every retained spec.

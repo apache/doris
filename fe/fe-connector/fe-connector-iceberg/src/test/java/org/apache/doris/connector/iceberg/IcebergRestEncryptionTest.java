@@ -271,6 +271,9 @@ class IcebergRestEncryptionTest {
                     new RecordingConnectorContext(), true, refsOnly)) {
                 IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
                 Table first = fixture.load();
+                TableMetadata metadata = ((BaseTable) first).operations().current();
+                Assertions.assertNull(IcebergPartitionCache.cachedDefinitionForTest(metadata),
+                        "a native read must not compute the partition cache key");
                 // PARTITIONS builds a StaticDataTask with the metadata path and length only.
                 TrackingFileIO io = (TrackingFileIO) ((IcebergRestEncryptionFileIO) first.io()).delegate();
                 io.partitionTaskFile = new InMemoryInputFile(writer.current().metadataFileLocation(), new byte[0]) {
