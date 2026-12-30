@@ -15,16 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.junit.Assert;
-
 suite("test_show_tablet_auth","p0,auth_call") {
     String user = 'test_show_tablet_auth_user'
     String pwd = 'C123_567p'
     String dbName = 'test_show_tablet_auth_db'
     String tableName = 'test_show_tablet_auth_tb'
 
-    try_sql("DROP USER ${user}")
-    try_sql """drop database if exists ${dbName}"""
+    def asUser = { Closure action ->
+        connect(user, pwd, context.config.jdbcUrl) {
+            assertEquals("'${user}'@'%'".toString(), sql("SELECT CURRENT_USER()")[0][0])
+            action()
+        }
+    }
+    def cleanup = {
+        sql "DROP USER IF EXISTS '${user}'"
+        sql "DROP DATABASE IF EXISTS ${dbName}"
+    }
+    cleanup()
+    onFail(cleanup)
     sql """CREATE USER '${user}' IDENTIFIED BY '${pwd}'"""
     //cloud-mode
     if (isCloudMode()) {
@@ -51,11 +59,18 @@ suite("test_show_tablet_auth","p0,auth_call") {
         """
 
     sql """grant select_priv on ${dbName}.${tableName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    def readRows = "SELECT id, username FROM ${dbName}.${tableName} ORDER BY id"
+    def expected = sql(readRows)
+    assertEquals(3, expected.size())
+    def checkReader = {
+        assertEquals(expected, sql(readRows))
         test {
-            sql """SHOW TABLETS FROM ${dbName}.${tableName}"""
-            exception "denied"
+            sql "SHOW TABLETS FROM ${dbName}.${tableName}"
+            exception "Access denied; you need (at least one of) the (SHOW TABLETS)"
         }
+    }
+    asUser {
+        checkReader()
         test {
             sql """SHOW TABLET 1000"""
             exception "denied"
@@ -69,10 +84,9 @@ suite("test_show_tablet_auth","p0,auth_call") {
             exception "denied"
         }
     }
-    sql """revoke select_priv on ${dbName}.${tableName} from ${user}"""
 
     sql """grant admin_priv on *.*.* to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         def res = sql """SHOW TABLETS FROM ${dbName}.${tableName}"""
 
         def tablet_res = sql """SHOW TABLET ${res[0][0]}"""
@@ -87,7 +101,7 @@ suite("test_show_tablet_auth","p0,auth_call") {
         sql """SHOW PLUGINS"""
     }
 
-
-    sql """drop database if exists ${dbName}"""
-    try_sql("DROP USER ${user}")
+    sql "REVOKE ADMIN_PRIV ON *.*.* FROM ${user}"
+    asUser(checkReader)
+    cleanup()
 }

@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.junit.Assert;
-
 suite("test_ddl_mtmv_auth","p0,auth_call") {
     String user = 'test_ddl_mtmv_auth_user'
     String pwd = 'C123_567p'
@@ -25,8 +23,18 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
     String mtmvName = 'test_ddl_mtmv_auth_mtmv'
     String mtmvNameNew = 'test_ddl_mtmv_auth_mtmv_new'
 
-    try_sql("DROP USER ${user}")
-    try_sql """drop database if exists ${dbName}"""
+    def asUser = { Closure action ->
+        connect(user, pwd, context.config.jdbcUrl) {
+            assertEquals("'${user}'@'%'".toString(), sql("SELECT CURRENT_USER()")[0][0])
+            action()
+        }
+    }
+    def cleanup = {
+        sql "DROP USER IF EXISTS '${user}'"
+        sql "DROP DATABASE IF EXISTS ${dbName}"
+    }
+    cleanup()
+    onFail(cleanup)
     sql """CREATE USER '${user}' IDENTIFIED BY '${pwd}'"""
     //cloud-mode
     if (isCloudMode()) {
@@ -50,7 +58,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
             );"""
 
     // ddl create
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         test {
             sql """CREATE MATERIALIZED VIEW ${dbName}.${mtmvName} 
                 BUILD IMMEDIATE REFRESH AUTO ON MANUAL 
@@ -65,8 +73,47 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
                 DISTRIBUTED BY RANDOM BUCKETS 1 
                 PROPERTIES ('replication_num' = '1') 
                 AS select username, sum(id) as sum_id from ${dbName}.${tableName} group by username"""
+
+    // This MV belongs to the administrator. Test ALTER independently of CREATE.
+    def mv = "${dbName}.${mtmvName}"
+    def jobName = getJobName(dbName, mtmvName)
+    def checkJob = { status ->
+        assertEquals([[status]], sql("""SELECT Status FROM jobs("type"="mv") WHERE Name = '${jobName}'"""))
+    }
+    def pauseJob = "PAUSE MATERIALIZED VIEW JOB ON ${mv}"
+    def resumeJob = "RESUME MATERIALIZED VIEW JOB ON ${mv}"
+    def expectDenied = { statement ->
+        asUser {
+            test {
+                sql statement
+                exception "ALTER command denied"
+            }
+        }
+    }
+
+    checkJob("RUNNING")
+    expectDenied(pauseJob)
+    checkJob("RUNNING")
+    sql "GRANT SELECT_PRIV ON ${mv} TO ${user}"
+    expectDenied(pauseJob)
+    checkJob("RUNNING")
+    sql "REVOKE SELECT_PRIV ON ${mv} FROM ${user}"
+
+    sql "GRANT ALTER_PRIV ON ${mv} TO ${user}"
+    asUser { sql pauseJob }
+    checkJob("PAUSED")
+    sql "REVOKE ALTER_PRIV ON ${mv} FROM ${user}"
+    expectDenied(resumeJob)
+    checkJob("PAUSED")
+    sql "GRANT ALTER_PRIV ON ${mv} TO ${user}"
+    asUser { sql resumeJob }
+    checkJob("RUNNING")
+    sql "REVOKE ALTER_PRIV ON ${mv} FROM ${user}"
+    expectDenied(pauseJob)
+    checkJob("RUNNING")
+
     sql """grant Create_priv on ${dbName}.${mtmvName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         test {
             sql """CREATE MATERIALIZED VIEW ${dbName}.${mtmvName} 
                 BUILD IMMEDIATE REFRESH AUTO ON MANUAL 
@@ -78,7 +125,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
     }
     sql """grant select_priv on ${dbName}.${tableName} to ${user}"""
     sql """drop MATERIALIZED VIEW ${dbName}.${mtmvName};"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """CREATE MATERIALIZED VIEW ${dbName}.${mtmvName} 
             BUILD IMMEDIATE REFRESH AUTO ON MANUAL 
             DISTRIBUTED BY RANDOM BUCKETS 1 
@@ -90,7 +137,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
         assertTrue(tb_res.size() == 2)
     }
     sql """revoke select_priv on ${dbName}.${tableName} from ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """use ${dbName}"""
         sql """refresh MATERIALIZED VIEW ${mtmvName} auto;"""
 
@@ -124,7 +171,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
     // ddl alter
     // user alter
     sql """revoke Create_priv on ${dbName}.${mtmvName} from ${user};"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         test {
             sql """ALTER MATERIALIZED VIEW ${mtmvName} rename ${mtmvNameNew};"""
             exception "denied"
@@ -135,7 +182,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
         }
     }
     sql """grant ALTER_PRIV on ${dbName}.${mtmvName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """use ${dbName}"""
         sql """show create materialized view ${mtmvName}"""
         sql """ALTER MATERIALIZED VIEW ${mtmvName} rename ${mtmvNameNew};"""
@@ -150,7 +197,7 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
     // root alter
     sql """use ${dbName}"""
     sql """ALTER MATERIALIZED VIEW ${mtmvNameNew} RENAME ${mtmvName};"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """use ${dbName}"""
         sql """show create materialized view ${mtmvName}"""
         def db_res = sql """show tables;"""
@@ -158,20 +205,20 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
     }
 
     // dml select
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         test {
             sql """select username from ${dbName}.${mtmvName}"""
             exception "denied"
         }
     }
     sql """grant select_priv(username) on ${dbName}.${mtmvName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """select username from ${dbName}.${mtmvName}"""
     }
     sql """revoke select_priv(username) on ${dbName}.${mtmvName} from ${user}"""
 
     // ddl drop
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         test {
             sql """use ${dbName}"""
             sql """drop materialized view ${mtmvName};"""
@@ -179,13 +226,12 @@ suite("test_ddl_mtmv_auth","p0,auth_call") {
         }
     }
     sql """grant DROP_PRIV on ${dbName}.${mtmvName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """use ${dbName}"""
         sql """drop materialized view ${mtmvName};"""
         def ctl_res = sql """show tables;"""
         assertTrue(ctl_res.size() == 1)
     }
 
-    sql """drop database if exists ${dbName}"""
-    try_sql("DROP USER ${user}")
+    cleanup()
 }
