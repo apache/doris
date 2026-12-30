@@ -44,6 +44,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cloud/config.h"
@@ -58,6 +59,7 @@
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/storage_engine.h"
 #include "util/cpu_info.h"
+#include "util/defer_op.h"
 #include "util/string_util.h"
 
 namespace doris::config {
@@ -1556,10 +1558,22 @@ DEFINE_mInt32(tablet_path_check_batch_size, "1000");
 DEFINE_mInt64(s3_write_buffer_size, "5242880");
 // Startup checks this alignment too. Reject runtime updates such as 5.5 MiB with 1 MiB
 // cache blocks, which would let upload writers create non-grid cache blocks.
+namespace {
+thread_local const std::optional<bool>* g_staged_enable_file_cache = nullptr;
+thread_local const std::optional<int64_t>* g_staged_file_cache_each_block_size = nullptr;
+} // namespace
+
 DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
-    return !enable_file_cache ||
-           (file_cache_each_block_size > 0 && value >= file_cache_each_block_size &&
-            value % file_cache_each_block_size == 0);
+    const bool file_cache_enabled =
+            (g_staged_enable_file_cache != nullptr && g_staged_enable_file_cache->has_value())
+                    ? **g_staged_enable_file_cache
+                    : enable_file_cache;
+    const int64_t block_size = (g_staged_file_cache_each_block_size != nullptr &&
+                                g_staged_file_cache_each_block_size->has_value())
+                                       ? **g_staged_file_cache_each_block_size
+                                       : file_cache_each_block_size;
+    return !file_cache_enabled ||
+           (block_size > 0 && value >= block_size && value % block_size == 0);
 });
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
@@ -2457,9 +2471,18 @@ void Properties::set_force(const std::string& key, const std::string& val) {
 }
 
 Status Properties::dump(const std::string& conffile) {
+    return dump(conffile, nullptr);
+}
+
+Status Properties::dump(const std::string& conffile, const bool* sync_file_on_close_override) {
     std::string conffile_tmp = conffile + ".tmp";
     io::FileWriterPtr file_writer;
-    RETURN_IF_ERROR(io::global_local_filesystem()->create_file(conffile_tmp, &file_writer));
+    io::FileWriterOptions opts;
+    if (sync_file_on_close_override != nullptr) {
+        opts.sync_file_data = *sync_file_on_close_override;
+        opts.force_sync_file_data = *sync_file_on_close_override;
+    }
+    RETURN_IF_ERROR(io::global_local_filesystem()->create_file(conffile_tmp, &file_writer, &opts));
     RETURN_IF_ERROR(file_writer->append("# THIS IS AN AUTO GENERATED CONFIG FILE.\n"));
     RETURN_IF_ERROR(file_writer->append(
             "# You can modify this file manually, and the configurations in this file\n"));
@@ -2506,7 +2529,7 @@ T read_field_value(const Register::Field& field) {
 }
 
 template <typename T>
-void write_field_value(const Register::Field& field, const T& value) {
+void write_field_value(const Register::Field& field, T value) {
     if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
                   std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
                   std::is_same_v<T, double>) {
@@ -2516,48 +2539,127 @@ void write_field_value(const Register::Field& field, const T& value) {
         }
     } else if constexpr (std::is_same_v<T, std::string>) {
         if (field.valmutable) {
-            static_cast<MutableStringConfig*>(field.storage)->set(value);
+            static_cast<MutableStringConfig*>(field.storage)->set(std::move(value));
             return;
         }
     }
-    *static_cast<T*>(field.storage) = value;
+    *static_cast<T*>(field.storage) = std::move(value);
 }
 
-// A failed environment expansion can leave part of the HTTP token in raw_value.
-#define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
-    if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
-        TYPE new_value = TYPE();                                                               \
-        bool is_newval_set = false;                                                            \
-        std::string raw_value;                                                                 \
-        if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
-                                  new_value, &is_newval_set, raw_value)) {                     \
-            if (strcmp((FIELD).name, "http_token") == 0) {                                     \
-                raw_value = "******";                                                          \
-            }                                                                                  \
-            std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \
-                      << std::endl;                                                            \
-            return false;                                                                      \
-        }                                                                                      \
-        if (!is_newval_set) {                                                                  \
-            continue;                                                                          \
-        }                                                                                      \
-        if (RegisterConfValidator::_s_field_validator != nullptr) {                            \
-            auto validator = RegisterConfValidator::_s_field_validator->find((FIELD).name);    \
-            if (validator != RegisterConfValidator::_s_field_validator->end() &&               \
-                !(validator->second)(&new_value)) {                                            \
-                std::cerr << "validate " << (FIELD).name << "=" << new_value << " failed"      \
-                          << std::endl;                                                        \
-                return false;                                                                  \
-            }                                                                                  \
-        }                                                                                      \
-        write_field_value<TYPE>((FIELD), new_value);                                           \
-        if (FILL_CONF_MAP) {                                                                   \
-            std::ostringstream oss;                                                            \
-            oss << new_value;                                                                  \
-            (*full_conf_map)[(FIELD).name] = oss.str();                                        \
-        }                                                                                      \
-        continue;                                                                              \
+using StagedConfigValue =
+        std::variant<bool, int16_t, int32_t, int64_t, double, std::string, std::vector<bool>,
+                     std::vector<int16_t>, std::vector<int32_t>, std::vector<int64_t>,
+                     std::vector<double>, std::vector<std::string>>;
+
+struct StagedFieldUpdate {
+    const Register::Field* field = nullptr;
+    StagedConfigValue value;
+    std::string formatted_value;
+};
+
+template <typename T>
+bool try_stage_field(const Properties& props, const Register::Field& field, const char* type_name,
+                     bool fill_conf_map, bool set_to_default,
+                     std::vector<StagedFieldUpdate>& staged_updates, bool* matched) {
+    if (strcmp(field.type, type_name) != 0) {
+        return true;
     }
+    *matched = true;
+    T new_value = T();
+    bool is_newval_set = false;
+    std::string raw_value;
+    // A failed environment expansion can leave part of the HTTP token in raw_value.
+    if (!props.get_or_default(field.name, set_to_default ? field.defval : nullptr, new_value,
+                              &is_newval_set, raw_value)) {
+        if (strcmp(field.name, "http_token") == 0) {
+            raw_value = "******";
+        }
+        std::cerr << "config field error: " << field.name << " = \"" << raw_value << '"'
+                  << std::endl;
+        return false;
+    }
+    if (!is_newval_set) {
+        return true;
+    }
+    std::string formatted;
+    if (fill_conf_map) {
+        std::ostringstream oss;
+        oss << new_value;
+        formatted = oss.str();
+    }
+    staged_updates.push_back(StagedFieldUpdate {
+            .field = &field,
+            .value = StagedConfigValue(std::in_place_type<T>, std::move(new_value)),
+            .formatted_value = std::move(formatted),
+    });
+    return true;
+}
+
+bool stage_field_for_init(const Properties& props, const Register::Field& field, bool fill_conf_map,
+                          bool set_to_default, std::vector<StagedFieldUpdate>& staged_updates) {
+    bool matched = false;
+#define TRY_STAGE_TYPE(TYPE)                                                                   \
+    if (!matched && !try_stage_field<TYPE>(props, field, #TYPE, fill_conf_map, set_to_default, \
+                                           staged_updates, &matched)) {                        \
+        return false;                                                                          \
+    }
+    TRY_STAGE_TYPE(bool);
+    TRY_STAGE_TYPE(int16_t);
+    TRY_STAGE_TYPE(int32_t);
+    TRY_STAGE_TYPE(int64_t);
+    TRY_STAGE_TYPE(double);
+    TRY_STAGE_TYPE(std::string);
+    TRY_STAGE_TYPE(std::vector<bool>);
+    TRY_STAGE_TYPE(std::vector<int16_t>);
+    TRY_STAGE_TYPE(std::vector<int32_t>);
+    TRY_STAGE_TYPE(std::vector<int64_t>);
+    TRY_STAGE_TYPE(std::vector<double>);
+    TRY_STAGE_TYPE(std::vector<std::string>);
+#undef TRY_STAGE_TYPE
+    return true;
+}
+
+bool validate_staged_updates(const std::vector<StagedFieldUpdate>& staged_updates) {
+    if (RegisterConfValidator::_s_field_validator == nullptr) {
+        return true;
+    }
+    std::optional<bool> staged_enable_file_cache;
+    std::optional<int64_t> staged_file_cache_each_block_size;
+    for (const auto& u : staged_updates) {
+        if (strcmp(u.field->name, "enable_file_cache") == 0) {
+            if (const auto* v = std::get_if<bool>(&u.value)) {
+                staged_enable_file_cache = *v;
+            }
+        } else if (strcmp(u.field->name, "file_cache_each_block_size") == 0) {
+            if (const auto* v = std::get_if<int64_t>(&u.value)) {
+                staged_file_cache_each_block_size = *v;
+            }
+        }
+    }
+    const auto* prev_enable = g_staged_enable_file_cache;
+    const auto* prev_block = g_staged_file_cache_each_block_size;
+    g_staged_enable_file_cache = &staged_enable_file_cache;
+    g_staged_file_cache_each_block_size = &staged_file_cache_each_block_size;
+    Defer restore_staged([&] {
+        g_staged_enable_file_cache = prev_enable;
+        g_staged_file_cache_each_block_size = prev_block;
+    });
+
+    for (const auto& u : staged_updates) {
+        auto validator = RegisterConfValidator::_s_field_validator->find(u.field->name);
+        if (validator == RegisterConfValidator::_s_field_validator->end()) {
+            continue;
+        }
+        const void* val_ptr = std::visit([](const auto& v) -> const void* { return &v; }, u.value);
+        if (!(validator->second)(val_ptr)) {
+            std::ostringstream oss;
+            std::visit([&oss](const auto& v) { oss << v; }, u.value);
+            std::cerr << "validate " << u.field->name << "=" << oss.str() << " failed" << std::endl;
+            return false;
+        }
+    }
+    return true;
+}
 
 // Keys that start with an uppercase letter and consist only of uppercase letters,
 // digits and underscores (e.g. JAVA_OPTS, LOG_DIR) are exported as environment
@@ -2616,6 +2718,23 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     if (!props.load(conf_file, must_exist)) {
         return false;
     }
+
+    // Phase 1: parse all fields into staged values without mutating live globals.
+    std::vector<StagedFieldUpdate> staged_updates;
+    staged_updates.reserve(Register::_s_field_map->size());
+    for (const auto& it : *Register::_s_field_map) {
+        if (!stage_field_for_init(props, it.second, fill_conf_map, set_to_default,
+                                  staged_updates)) {
+            return false;
+        }
+    }
+
+    // Phase 2: validate all staged fields before publishing any live change.
+    if (!validate_staged_updates(staged_updates)) {
+        return false;
+    }
+
+    // Phase 3: publish all validated fields together so a failed reload has no side effects.
     if (conf_file != nullptr) {
         if (set_to_default) {
             set_base_conf_path(conf_file);
@@ -2623,27 +2742,19 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
             set_custom_conf_path(conf_file);
         }
     }
-    // fill full_conf_map ?
-    if (fill_conf_map && full_conf_map == nullptr) {
-        full_conf_map = new std::map<std::string, std::string>();
+    {
+        std::lock_guard<std::mutex> lock(mutable_string_config_lock);
+        if (fill_conf_map && full_conf_map == nullptr) {
+            full_conf_map = new std::map<std::string, std::string>();
+        }
+        for (auto& u : staged_updates) {
+            std::visit([&](auto& v) { write_field_value(*u.field, std::move(v)); }, u.value);
+            if (fill_conf_map) {
+                (*full_conf_map)[u.field->name] = std::move(u.formatted_value);
+            }
+        }
+        publish_group_commit_plan_mode(group_commit_stream_load_plan_mode.get());
     }
-
-    // set conf fields
-    for (const auto& it : *Register::_s_field_map) {
-        SET_FIELD(it.second, bool, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, int16_t, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, int32_t, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, int64_t, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, double, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::string, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<bool>, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<int16_t>, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<int32_t>, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<int64_t>, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
-        SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
-    }
-    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode.get());
 
     // Emit a warning for every key present in the conf file that does not correspond to a
     // registered BE config field. Such keys (typos or configs removed in a newer version)
@@ -2673,48 +2784,10 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     return true;
 }
 
-#define UPDATE_FIELD(FIELD, VALUE, TYPE, PERSIST)                                                  \
-    if (strcmp((FIELD).type, #TYPE) == 0) {                                                        \
-        TYPE new_value;                                                                            \
-        if (!convert((VALUE), new_value)) {                                                        \
-            return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("convert '{}' as {} failed",  \
-                                                                     VALUE, #TYPE);                \
-        }                                                                                          \
-        if (RegisterConfValidator::_s_field_validator != nullptr) {                                \
-            auto validator = RegisterConfValidator::_s_field_validator->find((FIELD).name);        \
-            if (validator != RegisterConfValidator::_s_field_validator->end() &&                   \
-                !(validator->second)(&new_value)) {                                                \
-                return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("validate {}={} failed",  \
-                                                                         (FIELD).name, new_value); \
-            }                                                                                      \
-        }                                                                                          \
-        if (PERSIST) {                                                                             \
-            Status persist_status = persist_config(std::string((FIELD).name), VALUE);              \
-            if (!persist_status.ok()) {                                                            \
-                return persist_status;                                                             \
-            }                                                                                      \
-        }                                                                                          \
-        TYPE old_value = read_field_value<TYPE>((FIELD));                                          \
-        write_field_value<TYPE>((FIELD), new_value);                                               \
-        if (full_conf_map != nullptr) {                                                            \
-            std::ostringstream oss;                                                                \
-            oss << new_value;                                                                      \
-            (*full_conf_map)[(FIELD).name] = oss.str();                                            \
-        }                                                                                          \
-        if (RegisterConfUpdateCallback::_s_field_update_callback != nullptr) {                     \
-            auto callback_it =                                                                     \
-                    RegisterConfUpdateCallback::_s_field_update_callback->find((FIELD).name);      \
-            if (callback_it != RegisterConfUpdateCallback::_s_field_update_callback->end()) {      \
-                callback_it->second(&old_value, &new_value);                                       \
-            }                                                                                      \
-        }                                                                                          \
-        update_config(std::string((FIELD).name), VALUE);                                           \
-        return Status::OK();                                                                       \
-    }
-
 // write config to be_custom.conf
 // the caller need to make sure that the given config is valid
-Status persist_config(const std::string& field, const std::string& value) {
+static Status persist_config_with_sync_policy(const std::string& field, const std::string& value,
+                                              const bool* sync_file_on_close_override) {
     // lock to make sure only one thread can modify the be_custom.conf
     std::lock_guard<std::mutex> l(custom_conf_lock);
 
@@ -2727,7 +2800,76 @@ Status persist_config(const std::string& field, const std::string& value) {
     }
 
     tmp_props.set_force(field, value);
-    return tmp_props.dump(conffile);
+    return tmp_props.dump(conffile, sync_file_on_close_override);
+}
+
+Status persist_config(const std::string& field, const std::string& value) {
+    return persist_config_with_sync_policy(field, value, nullptr);
+}
+
+template <typename T>
+Status update_typed_field(const Register::Field& field, const std::string& value,
+                          const char* type_name, bool need_persist, bool* matched) {
+    if (strcmp(field.type, type_name) != 0) {
+        return Status::OK();
+    }
+    *matched = true;
+    T new_value;
+    if (!convert(value, new_value)) {
+        return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("convert '{}' as {} failed", value,
+                                                                 type_name);
+    }
+    if (RegisterConfValidator::_s_field_validator != nullptr) {
+        auto validator = RegisterConfValidator::_s_field_validator->find(field.name);
+        if (validator != RegisterConfValidator::_s_field_validator->end() &&
+            !(validator->second)(&new_value)) {
+            return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("validate {}={} failed",
+                                                                     field.name, new_value);
+        }
+    }
+    // Stage fallible copies and formatted report value before replacing be_custom.conf so that
+    // live publication after persistence uses non-allocating moves/swaps.
+    T old_value = read_field_value<T>(field);
+    T staged_value = new_value;
+    std::string formatted_value;
+    std::map<std::string, std::string>::iterator conf_map_it;
+    bool has_conf_map_entry = false;
+    if (full_conf_map != nullptr) {
+        std::ostringstream oss;
+        oss << new_value;
+        formatted_value = oss.str();
+        conf_map_it = full_conf_map->find(field.name);
+        has_conf_map_entry = (conf_map_it != full_conf_map->end());
+    }
+    const bool* sync_override = nullptr;
+    if constexpr (std::is_same_v<T, bool>) {
+        if (strcmp(field.name, "sync_file_on_close") == 0) {
+            sync_override = &new_value;
+        }
+    }
+    if (need_persist) {
+        Status persist_status =
+                persist_config_with_sync_policy(std::string(field.name), value, sync_override);
+        if (!persist_status.ok()) {
+            return persist_status;
+        }
+    }
+    write_field_value<T>(field, std::move(staged_value));
+    if (full_conf_map != nullptr) {
+        if (has_conf_map_entry) {
+            conf_map_it->second.swap(formatted_value);
+        } else {
+            (*full_conf_map)[field.name] = std::move(formatted_value);
+        }
+    }
+    if (RegisterConfUpdateCallback::_s_field_update_callback != nullptr) {
+        auto callback_it = RegisterConfUpdateCallback::_s_field_update_callback->find(field.name);
+        if (callback_it != RegisterConfUpdateCallback::_s_field_update_callback->end()) {
+            callback_it->second(&old_value, &new_value);
+        }
+    }
+    update_config(std::string(field.name), value);
+    return Status::OK();
 }
 
 Status set_config(const std::string& field, const std::string& value, bool need_persist,
@@ -2744,12 +2886,21 @@ Status set_config(const std::string& field, const std::string& value, bool need_
 
     // Keep the value, config map, and callback in the same update order.
     std::lock_guard<std::mutex> lock(mutable_string_config_lock);
-    UPDATE_FIELD(it->second, value, bool, need_persist);
-    UPDATE_FIELD(it->second, value, int16_t, need_persist);
-    UPDATE_FIELD(it->second, value, int32_t, need_persist);
-    UPDATE_FIELD(it->second, value, int64_t, need_persist);
-    UPDATE_FIELD(it->second, value, double, need_persist);
-    UPDATE_FIELD(it->second, value, std::string, need_persist);
+    bool matched = false;
+#define TRY_UPDATE_TYPE(TYPE)                                                                   \
+    if (!matched) {                                                                             \
+        Status st = update_typed_field<TYPE>(it->second, value, #TYPE, need_persist, &matched); \
+        if (matched) {                                                                          \
+            return st;                                                                          \
+        }                                                                                       \
+    }
+    TRY_UPDATE_TYPE(bool);
+    TRY_UPDATE_TYPE(int16_t);
+    TRY_UPDATE_TYPE(int32_t);
+    TRY_UPDATE_TYPE(int64_t);
+    TRY_UPDATE_TYPE(double);
+    TRY_UPDATE_TYPE(std::string);
+#undef TRY_UPDATE_TYPE
 
     // The other types are not thread safe to change dynamically.
     return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR, false>(

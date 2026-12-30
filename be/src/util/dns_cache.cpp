@@ -433,6 +433,9 @@ void DNSCache::_refresh_pending() {
 
 void DNSCache::_refresh_cache() {
     auto next_deadline = [] {
+        // Wait for any in-flight persisted update to finish so shortening the interval does not
+        // leave the refresh worker sleeping on the old deadline.
+        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
         return std::chrono::steady_clock::now() +
                std::chrono::seconds(config::dns_cache_refresh_interval_seconds.load());
     };

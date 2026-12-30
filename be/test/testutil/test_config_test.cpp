@@ -52,6 +52,11 @@ static GroupCommitPlanMode cached_plan_mode() {
     return config::get_group_commit_stream_load_plan_mode();
 }
 
+// Ensure a controlled baseline regardless of what local be.conf sets for this mode.
+DORIS_TEST_SUITE_CONFIG(ConfigIsolationTest) {
+    config::group_commit_stream_load_plan_mode = "round_robin";
+}
+
 // Drives a ConfigIsolation of its own, through a pretend suite, and records what it reports.
 // Every test ends that suite, which puts each field back to where the test started, so the
 // framework's own listener sees nothing left behind.
@@ -257,16 +262,21 @@ TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
 TEST_F(ConfigIsolationTest, ResetHooksRunOnceAfterTheResetAtTheEndOfTheirTest) {
     _isolation.begin_suite("FakeSuite", nullptr);
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
-    std::vector<int64_t> seen;
-    // Each records the pool size when the hook runs.
-    _isolation.on_config_reset([&] { seen.push_back(pool_size()); });
-    _isolation.on_config_reset([&] { seen.push_back(-pool_size()); });
-    ASSERT_EQ("", _isolation.set_config(&config::lookup_connection_cache_block_pool_size,
-                                        test::ConfigValue(std::in_place_type<int32_t>, 5)));
+    std::vector<std::pair<int, GroupCommitPlanMode>> seen;
+    // Each records its order and the callback-derived plan mode when the hook runs.
+    _isolation.on_config_reset([&] { seen.emplace_back(1, cached_plan_mode()); });
+    _isolation.on_config_reset([&] { seen.emplace_back(2, cached_plan_mode()); });
+    ASSERT_EQ("",
+              _isolation.set_config(&config::group_commit_stream_load_plan_mode,
+                                    test::ConfigValue(std::in_place_type<std::string>, "master")));
+    ASSERT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
     EXPECT_TRUE(seen.empty());
     _isolation.end_test();
-    // After the reset, in the reverse order of registration.
-    EXPECT_EQ((std::vector<int64_t> {-_start_pool_size, _start_pool_size}), seen);
+    // After the reset and its update callback, in the reverse order of registration.
+    EXPECT_EQ(
+            (std::vector<std::pair<int, GroupCommitPlanMode>> {
+                    {2, GroupCommitPlanMode::ROUND_ROBIN}, {1, GroupCommitPlanMode::ROUND_ROBIN}}),
+            seen);
 
     // Only for their test.
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", nullptr));

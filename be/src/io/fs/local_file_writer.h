@@ -32,7 +32,7 @@ Status sync_dir(const Path& dirname);
 struct FileCacheAllocatorBuilder;
 class LocalFileWriter final : public FileWriter {
 public:
-    LocalFileWriter(Path path, int fd, bool sync_data = true);
+    LocalFileWriter(Path path, int fd, bool sync_data = true, bool force_sync_data = false);
     ~LocalFileWriter() override;
 
     Status sync() override;
@@ -54,6 +54,7 @@ private:
     Status _sync_status;
     bool _dirty = false;
     const bool _sync_data = true;
+    const bool _force_sync_data = false;
     size_t _bytes_appended = 0;
     State _state {State::OPENED};
 };

@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
@@ -269,37 +271,67 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
     constexpr std::array<const char*, 3> kDoubleVals = {"1.25", "2.5", "3.75"};
     const std::array<std::string, 3> str_vals = {"", long_a, long_b};
 
-    auto check_snapshot = [&]() -> bool {
+    auto check_snapshot = [&](int32_t* out_v32, std::string* out_vs) -> bool {
         (void)static_cast<bool>(cfg_m_bool);
         const int16_t v16 = cfg_m_int16.load();
         const int32_t v32 = cfg_m_int32;
         const int64_t v64 = cfg_m_int64.load();
         const double vd = cfg_m_double;
         (void)cfg_m_str.empty();
-        const std::string vs = cfg_m_str.get();
+        std::string vs = cfg_m_str.get();
         const bool ok16 = (v16 == 10 || v16 == 20 || v16 == 30);
         const bool ok32 = (v32 == 100 || v32 == 200 || v32 == 300);
         const bool ok64 = (v64 == 100000000000LL || v64 == 200000000000LL || v64 == 300000000000LL);
         const bool okd = (vd == 1.25 || vd == 2.5 || vd == 3.75);
         const bool oks = (vs.empty() || vs == long_a || vs == long_b);
+        *out_v32 = v32;
+        *out_vs = std::move(vs);
         return ok16 && ok32 && ok64 && okd && oks;
     };
 
+    constexpr int kNumReaders = 4;
     std::atomic<bool> stop {false};
+    std::atomic<int> readers_ready {0};
+    std::atomic<int64_t> total_samples {0};
+    std::atomic<int64_t> observed_changes {0};
     std::atomic<int> unexpected_values {0};
     std::vector<std::thread> readers;
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < kNumReaders; ++r) {
         readers.emplace_back([&] {
+            int32_t prev_v32 = 0;
+            std::string prev_vs;
+            if (!check_snapshot(&prev_v32, &prev_vs)) {
+                unexpected_values.fetch_add(1, std::memory_order_relaxed);
+            }
+            total_samples.fetch_add(1, std::memory_order_relaxed);
+            readers_ready.fetch_add(1, std::memory_order_release);
             while (!stop.load(std::memory_order_acquire)) {
-                if (!check_snapshot()) {
+                int32_t v32 = 0;
+                std::string vs;
+                if (!check_snapshot(&v32, &vs)) {
                     unexpected_values.fetch_add(1, std::memory_order_relaxed);
+                }
+                total_samples.fetch_add(1, std::memory_order_relaxed);
+                if (v32 != prev_v32 || vs != prev_vs) {
+                    observed_changes.fetch_add(1, std::memory_order_relaxed);
+                    prev_v32 = v32;
+                    prev_vs = std::move(vs);
                 }
             }
         });
     }
 
+    // Ensure all readers have begun sampling before writers start mutating.
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (readers_ready.load(std::memory_order_acquire) < kNumReaders &&
+           std::chrono::steady_clock::now() < ready_deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(readers_ready.load(std::memory_order_acquire), kNumReaders);
+
     auto run_writer = [&](int id) {
-        for (int i = 0; i < 150; ++i) {
+        for (int i = 0;
+             i < 150 || (i < 2000 && observed_changes.load(std::memory_order_relaxed) == 0); ++i) {
             const size_t step = static_cast<size_t>((i + id) % 3);
             EXPECT_TRUE(config::set_config("cfg_m_bool", kBoolVals[step]).ok());
             EXPECT_TRUE(config::set_config("cfg_m_int16", kInt16Vals[step]).ok());
@@ -319,6 +351,8 @@ TEST_F(ConfigTest, AtomicAndMutableStringConcurrentReadWrite) {
         t.join();
     }
 
+    EXPECT_GT(total_samples.load(), kNumReaders);
+    EXPECT_GT(observed_changes.load(), 0);
     EXPECT_EQ(unexpected_values.load(), 0);
     EXPECT_EQ(cfg_m_str.empty(), cfg_m_str.get().empty());
 }
@@ -328,16 +362,21 @@ TEST_F(ConfigTest, ValidateBeforePublishNeverExposesInvalidValue) {
     DEFINE_CASE_FIELD(std::string, cfg_val_str, "good", true);
     ASSERT_TRUE(config::init(nullptr, true));
 
+    constexpr auto kTimeout = std::chrono::seconds(10);
+
     std::promise<void> int_entered;
     std::promise<void> int_resume;
     auto int_resume_future = int_resume.get_future().share();
-    bool pause_int = false;
+    std::atomic<bool> int_resumed {false};
+    auto release_int = [&] {
+        if (!int_resumed.exchange(true)) {
+            int_resume.set_value();
+        }
+    };
     RegisterConfValidator reg_int_validator("cfg_val_int", [&](const void* new_ptr) -> bool {
         const int32_t candidate = *static_cast<const int32_t*>(new_ptr);
-        if (pause_int) {
-            int_entered.set_value();
-            int_resume_future.wait();
-        }
+        int_entered.set_value();
+        EXPECT_EQ(int_resume_future.wait_for(kTimeout), std::future_status::ready);
         return candidate > 0;
     });
 
@@ -352,55 +391,88 @@ TEST_F(ConfigTest, ValidateBeforePublishNeverExposesInvalidValue) {
             });
 
     // Rejected scalar update must never expose candidate to concurrent readers.
-    pause_int = true;
-    Status rejected_int_status;
-    std::thread writer_bad_int(
-            [&] { rejected_int_status = config::set_config("cfg_val_int", "-1"); });
-    int_entered.get_future().wait();
-    EXPECT_EQ(cfg_val_int.load(), 100);
-    EXPECT_EQ(config::full_conf_map->at("cfg_val_int"), "100");
-    int_resume.set_value();
-    writer_bad_int.join();
-    EXPECT_FALSE(rejected_int_status.ok());
-    EXPECT_EQ(cfg_val_int.load(), 100);
-    EXPECT_EQ(int_callback_count, 0);
+    {
+        Status rejected_int_status;
+        auto entered_future = int_entered.get_future();
+        std::thread writer_bad_int(
+                [&] { rejected_int_status = config::set_config("cfg_val_int", "-1"); });
+        Defer join_writer([&] {
+            release_int();
+            if (writer_bad_int.joinable()) {
+                writer_bad_int.join();
+            }
+        });
+        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_EQ(cfg_val_int.load(), 100);
+        EXPECT_EQ(config::full_conf_map->at("cfg_val_int"), "100");
+        release_int();
+        writer_bad_int.join();
+        EXPECT_FALSE(rejected_int_status.ok());
+        EXPECT_EQ(cfg_val_int.load(), 100);
+        EXPECT_EQ(int_callback_count, 0);
+    }
 
     // Accepted scalar update must still keep the old value until validation finishes.
-    int_entered = std::promise<void>();
-    int_resume = std::promise<void>();
-    int_resume_future = int_resume.get_future().share();
-    Status accepted_int_status;
-    std::thread writer_good_int(
-            [&] { accepted_int_status = config::set_config("cfg_val_int", "200"); });
-    int_entered.get_future().wait();
-    EXPECT_EQ(cfg_val_int.load(), 100);
-    int_resume.set_value();
-    writer_good_int.join();
-    EXPECT_TRUE(accepted_int_status.ok()) << accepted_int_status;
-    EXPECT_EQ(cfg_val_int.load(), 200);
-    EXPECT_EQ(int_callback_count, 1);
-    EXPECT_EQ(int_callback_old, 100);
-    EXPECT_EQ(int_callback_new, 200);
+    {
+        int_entered = std::promise<void>();
+        int_resume = std::promise<void>();
+        int_resume_future = int_resume.get_future().share();
+        int_resumed.store(false);
+        Status accepted_int_status;
+        auto entered_future = int_entered.get_future();
+        std::thread writer_good_int(
+                [&] { accepted_int_status = config::set_config("cfg_val_int", "200"); });
+        Defer join_writer([&] {
+            release_int();
+            if (writer_good_int.joinable()) {
+                writer_good_int.join();
+            }
+        });
+        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_EQ(cfg_val_int.load(), 100);
+        release_int();
+        writer_good_int.join();
+        EXPECT_TRUE(accepted_int_status.ok()) << accepted_int_status;
+        EXPECT_EQ(cfg_val_int.load(), 200);
+        EXPECT_EQ(int_callback_count, 1);
+        EXPECT_EQ(int_callback_old, 100);
+        EXPECT_EQ(int_callback_new, 200);
+    }
 
     // Rejected string update must never expose candidate to concurrent readers.
-    std::promise<void> str_entered;
-    std::promise<void> str_resume;
-    auto str_resume_future = str_resume.get_future().share();
-    RegisterConfValidator reg_str_validator("cfg_val_str", [&](const void* new_ptr) -> bool {
-        const auto& candidate = *static_cast<const std::string*>(new_ptr);
-        str_entered.set_value();
-        str_resume_future.wait();
-        return candidate != "bad";
-    });
-    Status rejected_str_status;
-    std::thread writer_bad_str(
-            [&] { rejected_str_status = config::set_config("cfg_val_str", "bad"); });
-    str_entered.get_future().wait();
-    EXPECT_EQ(cfg_val_str.get(), "good");
-    str_resume.set_value();
-    writer_bad_str.join();
-    EXPECT_FALSE(rejected_str_status.ok());
-    EXPECT_EQ(cfg_val_str.get(), "good");
+    {
+        std::promise<void> str_entered;
+        std::promise<void> str_resume;
+        auto str_resume_future = str_resume.get_future().share();
+        std::atomic<bool> str_resumed {false};
+        auto release_str = [&] {
+            if (!str_resumed.exchange(true)) {
+                str_resume.set_value();
+            }
+        };
+        RegisterConfValidator reg_str_validator("cfg_val_str", [&](const void* new_ptr) -> bool {
+            const auto& candidate = *static_cast<const std::string*>(new_ptr);
+            str_entered.set_value();
+            EXPECT_EQ(str_resume_future.wait_for(kTimeout), std::future_status::ready);
+            return candidate != "bad";
+        });
+        Status rejected_str_status;
+        auto entered_future = str_entered.get_future();
+        std::thread writer_bad_str(
+                [&] { rejected_str_status = config::set_config("cfg_val_str", "bad"); });
+        Defer join_writer([&] {
+            release_str();
+            if (writer_bad_str.joinable()) {
+                writer_bad_str.join();
+            }
+        });
+        ASSERT_EQ(entered_future.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_EQ(cfg_val_str.get(), "good");
+        release_str();
+        writer_bad_str.join();
+        EXPECT_FALSE(rejected_str_status.ok());
+        EXPECT_EQ(cfg_val_str.get(), "good");
+    }
 }
 
 TEST_F(ConfigTest, PersistFailureNeverExposesUnpersistedValue) {
@@ -415,24 +487,59 @@ TEST_F(ConfigTest, PersistFailureNeverExposesUnpersistedValue) {
     Defer restore_custom_dir([&] { config::custom_config_dir = saved_custom_dir; });
     config::custom_config_dir = "/dev/null";
 
-    std::atomic<bool> stop {false};
-    std::atomic<bool> saw_unpersisted {false};
-    std::thread reader([&] {
-        while (!stop.load(std::memory_order_acquire)) {
-            if (cfg_persist_val.load() != 42) {
-                saw_unpersisted.store(true, std::memory_order_relaxed);
-            }
+    constexpr auto kTimeout = std::chrono::seconds(10);
+    auto* sp = SyncPoint::get_instance();
+    const bool sp_was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore_sp([&] {
+        if (!sp_was_enabled) {
+            sp->disable_processing();
         }
     });
 
-    for (int i = 0; i < 20; ++i) {
-        Status st = config::set_config("cfg_persist_val", "99", true);
-        EXPECT_FALSE(st.ok());
-    }
-    stop.store(true, std::memory_order_release);
-    reader.join();
+    std::promise<void> persist_entered;
+    auto persist_entered_future = persist_entered.get_future();
+    std::promise<void> persist_resume;
+    auto persist_resume_future = persist_resume.get_future().share();
+    std::atomic<bool> entered_once {false};
+    std::atomic<bool> resumed {false};
+    auto release_persist = [&] {
+        if (!resumed.exchange(true)) {
+            persist_resume.set_value();
+        }
+    };
 
-    EXPECT_FALSE(saw_unpersisted.load());
+    SyncPoint::CallbackGuard create_guard;
+    sp->set_call_back(
+            "LocalFileSystem::create_file_impl",
+            [&](auto&& values) {
+                if (!entered_once.exchange(true)) {
+                    persist_entered.set_value();
+                    EXPECT_EQ(persist_resume_future.wait_for(kTimeout), std::future_status::ready);
+                }
+                auto* pair = try_any_cast<std::pair<Status, bool>*>(values.back());
+                pair->second = true;
+            },
+            &create_guard);
+
+    Status persist_status;
+    std::thread writer([&] { persist_status = config::set_config("cfg_persist_val", "99", true); });
+    Defer join_writer([&] {
+        release_persist();
+        if (writer.joinable()) {
+            writer.join();
+        }
+    });
+
+    ASSERT_EQ(persist_entered_future.wait_for(kTimeout), std::future_status::ready);
+    // While persistence is actively in progress, the unpersisted candidate must not be visible.
+    EXPECT_EQ(cfg_persist_val.load(), 42);
+    EXPECT_EQ(config::full_conf_map->at("cfg_persist_val"), "42");
+
+    release_persist();
+    writer.join();
+
+    EXPECT_FALSE(persist_status.ok());
     EXPECT_EQ(cfg_persist_val.load(), 42);
     EXPECT_EQ(config::full_conf_map->at("cfg_persist_val"), "42");
     EXPECT_EQ(callback_count, 0);
@@ -533,6 +640,114 @@ TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
     test::set_config(config::file_cache_each_block_size, kMiB);
     ASSERT_TRUE(config::set_config("s3_write_buffer_size", "5767168").ok());
     EXPECT_EQ(config::s3_write_buffer_size, 5 * kMiB + kMiB / 2);
+}
+
+DORIS_TEST_CONFIG(S3WriteBufferConfigTest, RejectedReloadPreservesEarlierValidFields) {
+    config::enable_file_cache = true;
+    config::file_cache_each_block_size = kMiB;
+}
+
+TEST(S3WriteBufferConfigTest, RejectedReloadPreservesEarlierValidFields) {
+    const double orig_ratio = config::inverted_index_candidate_pushdown_ratio.load();
+    const int32_t orig_pool_size = config::lookup_connection_cache_block_pool_size.load();
+    const int64_t orig_s3_buf = config::s3_write_buffer_size.load();
+    const std::string orig_ratio_str = "orig_ratio";
+    const std::string orig_pool_str = "orig_pool";
+    std::map<std::string, std::string> conf_map {
+            {"inverted_index_candidate_pushdown_ratio", orig_ratio_str},
+            {"lookup_connection_cache_block_pool_size", orig_pool_str},
+    };
+    auto* saved_conf_map = std::exchange(config::full_conf_map, &conf_map);
+    Defer restore_conf_map([&] { config::full_conf_map = saved_conf_map; });
+
+    const std::filesystem::path dir =
+            std::filesystem::path("./ut_dir") /
+            ("config_reload_atomic_" + std::to_string(static_cast<long>(getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(dir, ec)) << ec.message();
+    const std::string saved_custom_conf_path = config::get_custom_conf_path();
+    Defer cleanup([&] {
+        config::set_custom_conf_path(saved_custom_conf_path);
+        std::error_code cleanup_ec;
+        std::filesystem::remove_all(dir, cleanup_ec);
+    });
+
+    const std::filesystem::path conf_file = dir / "be_custom.conf";
+    {
+        std::ofstream out(conf_file);
+        out << "inverted_index_candidate_pushdown_ratio = 0.9\n"
+            << "lookup_connection_cache_block_pool_size = 8\n"
+            << "s3_write_buffer_size = 5767168\n";
+    }
+    EXPECT_FALSE(config::init(conf_file.c_str(), true, true, false));
+    EXPECT_DOUBLE_EQ(config::inverted_index_candidate_pushdown_ratio.load(), orig_ratio);
+    EXPECT_EQ(config::lookup_connection_cache_block_pool_size.load(), orig_pool_size);
+    EXPECT_EQ(config::s3_write_buffer_size.load(), orig_s3_buf);
+    EXPECT_EQ(config::full_conf_map->at("inverted_index_candidate_pushdown_ratio"), orig_ratio_str);
+    EXPECT_EQ(config::full_conf_map->at("lookup_connection_cache_block_pool_size"), orig_pool_str);
+    EXPECT_EQ(config::get_custom_conf_path(), saved_custom_conf_path);
+}
+
+TEST(S3WriteBufferConfigTest, PersistSyncFileOnCloseAppliesProposedPolicy) {
+    const std::filesystem::path dir =
+            std::filesystem::path("./ut_dir") /
+            ("config_sync_policy_" + std::to_string(static_cast<long>(getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(dir, ec)) << ec.message();
+    Defer cleanup([&] {
+        std::error_code cleanup_ec;
+        std::filesystem::remove_all(dir, cleanup_ec);
+    });
+
+    test::set_config(config::custom_config_dir, dir.string());
+    test::set_config(config::sync_file_on_close, false);
+
+    auto* sp = SyncPoint::get_instance();
+    const bool sp_was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore_sp([&] {
+        if (!sp_was_enabled) {
+            sp->disable_processing();
+        }
+    });
+
+    // false -> true with persistence must sync the config file without publishing true prematurely.
+    {
+        std::atomic<int> sync_calls {0};
+        std::atomic<bool> live_during_sync {true};
+        SyncPoint::CallbackGuard sync_guard;
+        sp->set_call_back(
+                "LocalFileWriter::_sync_file_data",
+                [&](auto&&) {
+                    live_during_sync.store(config::sync_file_on_close.load(),
+                                           std::memory_order_relaxed);
+                    sync_calls.fetch_add(1, std::memory_order_relaxed);
+                },
+                &sync_guard);
+        ASSERT_TRUE(config::set_config("sync_file_on_close", "true", true).ok());
+        EXPECT_GT(sync_calls.load(), 0);
+        EXPECT_FALSE(live_during_sync.load());
+        EXPECT_TRUE(config::sync_file_on_close.load());
+    }
+
+    // true -> false with persistence must skip syncing even if _sync_file_data would fail.
+    {
+        std::atomic<int> sync_calls {0};
+        SyncPoint::CallbackGuard sync_guard;
+        sp->set_call_back(
+                "LocalFileWriter::_sync_file_data",
+                [&](auto&& values) {
+                    sync_calls.fetch_add(1, std::memory_order_relaxed);
+                    auto* pair = try_any_cast<std::pair<Status, bool>*>(values.back());
+                    pair->second = true;
+                },
+                &sync_guard);
+        ASSERT_TRUE(config::set_config("sync_file_on_close", "false", true).ok());
+        EXPECT_EQ(sync_calls.load(), 0);
+        EXPECT_FALSE(config::sync_file_on_close.load());
+    }
 }
 
 } // namespace doris

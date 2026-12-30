@@ -30,7 +30,18 @@ public:
     // Retry until a candidate exists, then keep the selected path for this instance.
     std::string path(const std::string& configured_paths);
 
+    template <typename PathsProvider>
+    std::string path_with_provider(PathsProvider&& provider) {
+        std::lock_guard lock(_lock);
+        if (_path.empty()) {
+            _path = _resolve(provider());
+        }
+        return _path;
+    }
+
 private:
+    static std::string _resolve(const std::string& configured_paths);
+
     std::mutex _lock;
     std::string _path;
 };

@@ -78,7 +78,8 @@ Status LocalFileSystem::create_file_impl(const Path& file, FileWriterPtr* writer
         return localfs_error(errno, fmt::format("failed to create file {}", file.native()));
     }
     bool sync_data = opts != nullptr ? opts->sync_file_data : true;
-    *writer = std::make_unique<LocalFileWriter>(file, fd, sync_data);
+    bool force_sync_data = opts != nullptr ? opts->force_sync_file_data : false;
+    *writer = std::make_unique<LocalFileWriter>(file, fd, sync_data, force_sync_data);
     return Status::OK();
 }
 

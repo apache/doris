@@ -67,8 +67,11 @@ Status sync_dir(const io::Path& dirname) {
     return Status::OK();
 }
 
-LocalFileWriter::LocalFileWriter(Path path, int fd, bool sync_data)
-        : _path(std::move(path)), _fd(fd), _sync_data(sync_data) {
+LocalFileWriter::LocalFileWriter(Path path, int fd, bool sync_data, bool force_sync_data)
+        : _path(std::move(path)),
+          _fd(fd),
+          _sync_data(sync_data),
+          _force_sync_data(force_sync_data) {
     DorisMetrics::instance()->local_file_open_writing->increment(1);
     DorisMetrics::instance()->local_file_writer_total->increment(1);
 }
@@ -287,7 +290,7 @@ Status LocalFileWriter::_close(bool sync) {
     if (!_sync_status.ok()) {
         return fd_reclaim_func(_sync_status);
     }
-    if (sync && config::sync_file_on_close) {
+    if (sync && (_force_sync_data || config::sync_file_on_close)) {
         if (_dirty) {
             if (auto st = _sync_file_data(false); !st.ok()) {
                 return fd_reclaim_func(st);

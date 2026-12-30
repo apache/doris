@@ -300,12 +300,13 @@ public:
     }
 
 private:
-    static bool is_meta_service_endpoint_list(const std::string& ms_endpoint) {
-        return ms_endpoint.find(',') != std::string::npos;
+    static bool is_meta_service_endpoint_list(std::string_view ms_endpoint) {
+        return ms_endpoint.find(',') != std::string_view::npos;
     }
 
     static bool is_meta_service_endpoint_list() {
-        return is_meta_service_endpoint_list(config::meta_service_endpoint.get());
+        return config::meta_service_endpoint.visit(
+                [](std::string_view endpoint) { return is_meta_service_endpoint_list(endpoint); });
     }
 
     /**
@@ -398,9 +399,11 @@ private:
 
     bool is_idle_timeout(long now) {
         int64_t idle_timeout_ms = config::meta_service_idle_connection_timeout_ms;
-        // idle timeout only works without list endpoint.
-        return !is_meta_service_endpoint_list() && idle_timeout_ms > 0 &&
-               _last_access_at_ms.load(std::memory_order_relaxed) + idle_timeout_ms < now;
+        // idle timeout only works without list endpoint. Check cheap expiration bounds first so
+        // warm RPCs and the default disabled timeout do not touch meta_service_endpoint.
+        return idle_timeout_ms > 0 &&
+               _last_access_at_ms.load(std::memory_order_relaxed) + idle_timeout_ms < now &&
+               !is_meta_service_endpoint_list();
     }
 
     std::shared_mutex _mutex;

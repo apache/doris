@@ -105,9 +105,9 @@ Status LocalSpillDataDir::update_capacity() {
     }
     _spill_data_limit_bytes = std::min(_spill_data_limit_bytes, disk_use_max_bytes);
     // 0 means no byte limit; spill_storage_limit above always applies.
-    if (config::spill_storage_limit_bytes > 0) {
-        _spill_data_limit_bytes =
-                std::min(_spill_data_limit_bytes, config::spill_storage_limit_bytes.load());
+    const int64_t spill_storage_limit_bytes = config::spill_storage_limit_bytes.load();
+    if (spill_storage_limit_bytes > 0) {
+        _spill_data_limit_bytes = std::min(_spill_data_limit_bytes, spill_storage_limit_bytes);
     }
     spill_disk_limit->set_value(_spill_data_limit_bytes);
 

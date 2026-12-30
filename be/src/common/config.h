@@ -25,6 +25,7 @@
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -87,6 +88,17 @@ public:
     std::string get() const {
         std::lock_guard<std::mutex> lock(_mutex);
         return _val;
+    }
+
+    bool equals(std::string_view expected) const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _val == expected;
+    }
+
+    template <typename Fn>
+    auto visit(Fn&& fn) const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return std::forward<Fn>(fn)(std::string_view(_val));
     }
 
     bool empty() const noexcept { return _empty.load(std::memory_order_acquire); }
@@ -2416,6 +2428,7 @@ public:
 
     // dump props to conf file
     Status dump(const std::string& conffile);
+    Status dump(const std::string& conffile, const bool* sync_file_on_close_override);
 
     const std::map<std::string, std::string>& conf_map() const { return file_conf_map; }
 

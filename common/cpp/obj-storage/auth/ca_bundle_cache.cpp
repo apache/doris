@@ -33,17 +33,17 @@ std::string get_valid_ca_cert_path(const std::vector<std::string>& ca_cert_file_
     return "";
 }
 
-std::string CaBundleCache::path(const std::string& configured_paths) {
-    std::lock_guard lock(_lock);
-    if (_path.empty()) {
-        std::istringstream input(configured_paths);
-        std::vector<std::string> candidates;
-        for (std::string candidate; std::getline(input, candidate, ';');) {
-            candidates.push_back(std::move(candidate));
-        }
-        _path = get_valid_ca_cert_path(candidates);
+std::string CaBundleCache::_resolve(const std::string& configured_paths) {
+    std::istringstream input(configured_paths);
+    std::vector<std::string> candidates;
+    for (std::string candidate; std::getline(input, candidate, ';');) {
+        candidates.push_back(std::move(candidate));
     }
-    return _path;
+    return get_valid_ca_cert_path(candidates);
+}
+
+std::string CaBundleCache::path(const std::string& configured_paths) {
+    return path_with_provider([&]() -> const std::string& { return configured_paths; });
 }
 
 } // namespace doris

@@ -322,7 +322,13 @@ std::string HttpClient::_get_ca_certificate_path(const std::string& configured_p
 }
 
 Status HttpClient::_set_ca_certificate_from_config() {
-    const std::string configured_paths = config::ca_cert_file_paths.get();
+    std::string configured_paths;
+    {
+        // Wait for any in-flight persisted CA rotation so a new HTTPS reader does not bind an
+        // outdated bundle after the update completes.
+        std::scoped_lock lock(*config::get_mutable_string_config_lock());
+        configured_paths = config::ca_cert_file_paths.get();
+    }
     const auto path = _get_ca_certificate_path(configured_paths);
     if (path.empty()) {
         // No usable candidate: retain libcurl's default CA settings and verification.

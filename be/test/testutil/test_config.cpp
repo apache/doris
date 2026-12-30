@@ -187,8 +187,25 @@ bool same(const T& a, const T& b) {
 }
 
 bool holds(const Field& field, const ConfigValue& value) {
-    return std::visit([&]<typename T>(const T& v) { return same(read_storage<T>(field), v); },
-                      value);
+    return std::visit(
+            [&]<typename T>(const T& v) {
+                if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                              std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                              std::is_same_v<T, double>) {
+                    if (field.valmutable) {
+                        return same(
+                                static_cast<const config::AtomicConfig<T>*>(field.storage)->load(),
+                                v);
+                    }
+                } else if constexpr (std::is_same_v<T, std::string>) {
+                    if (field.valmutable) {
+                        return static_cast<const config::MutableStringConfig*>(field.storage)
+                                ->equals(v);
+                    }
+                }
+                return same(*static_cast<const T*>(field.storage), v);
+            },
+            value);
 }
 
 Snapshot take() {
