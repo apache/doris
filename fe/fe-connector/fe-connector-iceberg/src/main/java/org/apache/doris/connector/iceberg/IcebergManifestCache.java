@@ -241,15 +241,16 @@ final class IcebergManifestCache {
     }
 
     /** Uses one stable statement identity while retaining only values classified as plaintext. */
-    ManifestCacheValue readForStatement(ManifestFile manifest, Table table, Object loadScope, boolean privateRead) {
+    ManifestCacheValue readForStatement(ManifestFile manifest, Table table, Object loadScope, boolean privateRead,
+            IcebergManifestLoader.DataFileAppender appender) {
         IcebergV4FileIO paths = IcebergV4FileIO.find(table.io());
         if (paths != null) {
             paths.prepareManifest(manifest);
         }
         IcebergManifestEntryKey key = manifestKey(manifest, table);
-        return privateRead ? IcebergManifestLoader.read(manifest, table, manifest.content(), false)
+        return privateRead ? IcebergManifestLoader.read(manifest, table, manifest.content(), false, appender)
                 : entry.getForLoadScope(key, loadScope, k -> IcebergManifestLoader.read(
-                        manifest, table, k.getContent(), entry.isWeightBounded()));
+                        manifest, table, k.getContent(), entry.isWeightBounded(), appender));
     }
 
     void recordStatementAccess(ManifestFile manifest, Table table, String queryId, boolean allowCacheHit) {

@@ -74,6 +74,11 @@ final class IcebergManifestReader implements AutoCloseable {
     }
 
     CompletionStage<ManifestCacheValue> readFuture(ManifestFile manifest, String statsQueryId) {
+        return readFuture(manifest, statsQueryId, null);
+    }
+
+    CompletionStage<ManifestCacheValue> readFuture(ManifestFile manifest, String statsQueryId,
+            IcebergManifestLoader.DataFileAppender appender) {
         try (ReadLease ignored = retain()) {
             boolean privateRead = encryptedTable || manifest.keyMetadata() != null;
             // A statement reader is shared by scans with and without optional EXPLAIN accounting.
@@ -85,7 +90,7 @@ final class IcebergManifestReader implements AutoCloseable {
                 current = elected;
                 ManifestCacheValue value;
                 try {
-                    value = cache.readForStatement(manifest, table, this, privateRead);
+                    value = cache.readForStatement(manifest, table, this, privateRead, appender);
                 } catch (RuntimeException | Error failure) {
                     inFlight.remove(key, elected);
                     elected.completeExceptionally(failure);
