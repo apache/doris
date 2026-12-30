@@ -70,8 +70,9 @@ public abstract class IvmAggFunctionProcessor {
 
     /**
      * Variant of {@link #supportsOriginalFunction(AggregateFunction)} used during normalization of
-     * existing IVMs on COMPLETE/PARTITIONS rebuilds, where legacy v1/v2 element types rebound after
-     * a conversion config toggle can still be coerced by the sink.
+     * existing IVMs on COMPLETE/PARTITIONS/NORMALIZE rebuilds, where legacy v1/v2 element types
+     * rebound after a conversion config toggle can still be coerced by BindSink and
+     * rewriteIvmHiddenOutput.
      */
     boolean supportsOriginalFunction(AggregateFunction function, boolean allowLegacyTypes) {
         return supportsOriginalFunction(function);

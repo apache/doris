@@ -886,7 +886,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // Legacy v1/v2 element types (DATE/DATETIME/DECIMALV2) are rejected at CREATE and
         // INCREMENTAL time, but allowed during COMPLETE/PARTITIONS/NORMALIZE rebuilds of an
         // existing IVM so toggling enable_date_conversion / enable_decimal_conversion does not
-        // block full rebuilds where BindSink coerces the recomputed array to the stored type.
+        // block full rebuilds where BindSink and rewriteIvmHiddenOutput coerce visible and hidden
+        // columns to the stored MV types.
         boolean allowLegacyTypes = !ivmRewriteContext.isCreate() && !ivmRewriteContext.isIncrementalRefresh();
 
         // Pass 1: register every visible aggregate output into the unified column pool, so a later
@@ -1326,13 +1327,12 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             return projected.toSlot();
         }
         // When rewriteIvmHiddenOutput wraps a hidden carrier in a Cast (e.g., legacy ARRAY<DATE> ->
-        // stored ARRAY<DATEV2> on COMPLETE rebuild), findProjectedKey misses the Cast alias; match
-        // the already-materialized hidden column by name before falling through.
+        // stored ARRAY<DATEV2> on COMPLETE rebuild), findProjectedKey misses the Cast alias; reuse
+        // findProjectedStateThroughCast before materializing another carrier.
         if (IvmUtil.isIvmHiddenColumn(stateSlot.getName())) {
-            for (NamedExpression output : outputs) {
-                if (stateSlot.getName().equalsIgnoreCase(output.getName())) {
-                    return output.toSlot();
-                }
+            projected = findProjectedStateThroughCast(outputs, stateSlot);
+            if (projected != null) {
+                return projected.toSlot();
             }
         }
         return materializeStateCarrier(outputs, stateSlot, aggMeta);
@@ -1429,9 +1429,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
             rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), ivmHiddenSlot.getExprId());
-            Expression coerced = Column.IVM_ROW_ID_COL.equals(alias.getName())
-                    ? ivmHiddenSlot
-                    : TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
             return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
                 alias.getQualifier(), alias.isNameFromChild());
         }

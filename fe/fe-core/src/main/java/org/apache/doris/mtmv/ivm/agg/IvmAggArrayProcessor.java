@@ -79,7 +79,8 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
         //    arrays without casts, and explicit NOT_CONVERSION legacy types are not supported.
         //    During COMPLETE/PARTITIONS/NORMALIZE rebuilds of an existing IVM, legacy types are
         //    allowed so toggling enable_date_conversion / enable_decimal_conversion does not break
-        //    full rebuilds where BindSink coerces the recomputed array to the stored column type.
+        //    full rebuilds where BindSink and rewriteIvmHiddenOutput coerce visible and hidden
+        //    columns to the stored MV column types.
         boolean isLegacyType = elemType.isDateType()
                 || elemType.isDateTimeType()
                 || elemType.isDecimalV2Type();
