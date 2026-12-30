@@ -1026,6 +1026,10 @@ TEST_F(PipelineTaskTest, CancelBypassesRequiredFinishWhileBusy) {
     finish->require_finish_after_downstream_closes();
     finish->add();
     task->_finish_dependencies.push_back(finish);
+    // Fragment cancellation collects load errors from both fragment and task runtime states.
+    _context->_runtime_state = std::make_unique<MockRuntimeState>(
+            _query_id, _context->get_fragment_id(), _query_options, _query_ctx->query_globals,
+            ExecEnv::GetInstance(), _query_ctx.get());
     _context->_tasks.emplace_back().emplace_back(task, std::move(_runtime_state));
     _context->_total_tasks = 1;
     _query_ctx->set_pipeline_context(_context->get_fragment_id(), _context);
