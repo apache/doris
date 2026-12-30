@@ -41,10 +41,14 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DayOfMonth;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Month;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Year;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -53,11 +57,11 @@ import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.SqlModeHelper;
 
@@ -121,8 +125,7 @@ public final class ConnectorWriteRuleBinder {
             if (type.isIntegralType() && parsed.getClass() == Cast.class && type.equals(parsed.getDataType())) {
                 parsed = parsed.child(0);
             }
-            Expression computed = analyze(resolve(parsed, ordinary), child, context);
-            validateGenerationType(name, computed.getDataType(), type);
+            Expression computed = bind(parsed, ordinary, child, context, name, type);
             if (!computed.getDataType().equals(type)) {
                 // An implicit narrowing must never turn a non-null expression into a null generated value.
                 computed = new Cast(computed, type, true, true);
@@ -164,7 +167,20 @@ public final class ConnectorWriteRuleBinder {
     }
 
     /** Reject definitions at CREATE time that the connector writer could never bind. */
-    public static void validateGenerationType(String name, DataType actual, DataType target) {
+    public static void validateGeneratedColumns(List<ColumnDefinition> columns, CascadesContext context) {
+        Map<String, Slot> ordinary = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (ColumnDefinition column : columns) {
+            if (column.getGeneratedColumnDesc().isEmpty()) {
+                ordinary.put(column.getName(), new SlotReference(column.getName(), column.getType()));
+            }
+        }
+        for (ColumnDefinition column : columns) {
+            column.getGeneratedColumnDesc().ifPresent(desc -> bind(desc.getExpression(), ordinary,
+                    context.getRewritePlan(), context, column.getName(), column.getType()));
+        }
+    }
+
+    static void validateGenerationType(String name, DataType actual, DataType target) {
         // Integral widths may differ before assignment. The result must be exactly representable
         // in the declared column. CHAR and VARCHAR can appear as STRING in the writer schema.
         if (!actual.equals(target) && !(actual.isIntegralType() && target.isIntegralType())
@@ -173,25 +189,13 @@ public final class ConnectorWriteRuleBinder {
         }
     }
 
-    /** Persist the validated expression in the SQL subset shared by the writers. */
-    public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns) {
-        validate(expression);
+    /** Keep the original SQL for compound predicates whose toSql() is not executable SQL. */
+    public static String generationSql(String sql, Expression expression) {
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> portableGenerationSql(sql, true));
         if (!parseStoredExpression(stored).equals(expression)) {
             throw new AnalysisException("Generated expression changes meaning under the connector SQL mode");
         }
-        expression.foreach(node -> {
-            if (node instanceof UnboundSlot ref && !ordinaryColumns.contains(ref.getNameParts().get(0))) {
-                throw new AnalysisException("Cannot reference another generated column: " + ref.getName());
-            }
-        });
-        if (expression instanceof DecimalV3Literal decimal) {
-            // Preserve precision and scale across different interpretations of exponent literals.
-            DecimalV3Type type = (DecimalV3Type) decimal.getDataType();
-            return "CAST(" + decimal.getStringValue() + " AS DECIMAL("
-                    + type.getPrecision() + "," + type.getScale() + "))";
-        }
-        return stored;
+        return expression instanceof DecimalV3Literal decimal ? decimal.getStringValue() : stored;
     }
 
     // Preserve the parsed meaning in stored SQL. Never guess the dialect of ambiguous operators or
@@ -229,42 +233,44 @@ public final class ConnectorWriteRuleBinder {
         return parsed instanceof UnboundAlias ? parsed.child(0) : parsed;
     }
 
-    private static Expression resolve(Expression parsed, Map<String, Slot> slots) {
-        validate(parsed);
-        return parsed.rewriteDownShortCircuit(node -> {
-            if (!(node instanceof UnboundSlot ref)) {
-                return node;
-            }
+    private static Expression bind(Expression parsed, Map<String, Slot> slots, Plan input,
+            CascadesContext context, String name, DataType target) {
+        Expression resolved = resolve(parsed, slots);
+        Expression result = new ExpressionAnalyzer(input, new Scope(List.of()), context, false, false)
+                .analyze(resolved);
+        validateGenerationType(name, result.getDataType(), target);
+        return result;
+    }
+
+    // Only deterministic expressions on ordinary target columns may enter the write plan.
+    private static Expression resolve(Expression expr, Map<String, Slot> slots) {
+        if (expr instanceof Literal) {
+            return expr;
+        }
+        if (expr instanceof UnboundSlot ref && ref.getNameParts().size() == 1) {
             Slot slot = slots.get(ref.getNameParts().get(0));
             if (slot == null) {
                 throw new AnalysisException("Unknown or generated column in connector expression: " + ref.getName());
             }
             return slot;
-        });
-    }
-
-    private static Expression analyze(Expression expression, Plan input, CascadesContext context) {
-        return new ExpressionAnalyzer(input, new Scope(List.of()), context, false, false).analyze(expression);
-    }
-
-    // Restrict the parsed tree before function resolution. No subqueries, qualified references, variables,
-    // arbitrary UDFs or non-deterministic functions from a remote schema may enter the plan.
-    private static void validate(Expression expr) {
-        if (expr instanceof Literal || expr instanceof UnboundSlot slot && slot.getNameParts().size() == 1) {
-            return;
         }
-        boolean supported = expr instanceof ComparisonPredicate || expr instanceof IsNull || expr instanceof And
+        if (expr instanceof UnboundFunction function && function.getDbName() == null
+                && !function.isDistinct() && function.arity() == 1) {
+            // A same-named UDF must not change a stored expression when prefer_udf_over_builtin is set.
+            Expression arg = resolve(function.child(0), slots);
+            return switch (function.getName().toLowerCase(Locale.ROOT)) {
+                case "year" -> new Year(arg);
+                case "month" -> new Month(arg);
+                case "day", "dayofmonth" -> new DayOfMonth(arg);
+                default -> throw new AnalysisException("Unsupported connector write expression: " + function.getName());
+            };
+        }
+        if (expr instanceof ComparisonPredicate || expr instanceof IsNull || expr instanceof And
                 || expr instanceof Or || expr instanceof Not || expr instanceof Add || expr instanceof Subtract
                 || expr instanceof Multiply || expr instanceof Cast cast && (cast.getDataType().isDateV2Type()
-                || cast.getDataType().isDecimalV3Type() && cast.child(0) instanceof NumericLiteral);
-        if (expr instanceof UnboundFunction function) {
-            supported = function.getDbName() == null && !function.isDistinct() && function.arity() == 1
-                    && Set.of("year", "month", "day", "dayofmonth").contains(
-                            function.getName().toLowerCase(Locale.ROOT));
+                || cast.getDataType().isDecimalV3Type() && cast.child(0) instanceof NumericLiteral)) {
+            return expr.withChildren(child -> resolve(child, slots));
         }
-        if (!supported) {
-            throw new AnalysisException("Unsupported connector write expression: " + expr.getClass().getSimpleName());
-        }
-        expr.children().forEach(ConnectorWriteRuleBinder::validate);
+        throw new AnalysisException("Unsupported connector write expression: " + expr.getClass().getSimpleName());
     }
 }

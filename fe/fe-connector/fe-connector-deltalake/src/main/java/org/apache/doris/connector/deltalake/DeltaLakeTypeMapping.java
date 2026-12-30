@@ -113,6 +113,11 @@ final class DeltaLakeTypeMapping {
                 || type instanceof LongType) {
             return "CAST((" + sql + ") AS " + PRIMITIVES.get(type) + ")";
         }
+        // The same literal (e.g. 1E0) can be read as an integer or a double by another writer.
+        // Only literals need the type restored. Leave references and compound expressions intact.
+        if (type instanceof DecimalType decimal && DeltaLakeColumnDefaults.isNumericLiteral(sql)) {
+            return "CAST(" + sql + " AS DECIMAL(" + decimal.getPrecision() + "," + decimal.getScale() + "))";
+        }
         return sql;
     }
 

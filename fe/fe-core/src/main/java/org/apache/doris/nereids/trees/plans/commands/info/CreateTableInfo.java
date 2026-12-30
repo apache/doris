@@ -784,11 +784,13 @@ public class CreateTableInfo {
             // and that connector then validates the sort columns. Any other target (paimon/hive/maxcompute, and
             // every internal-catalog engine) is rejected here.
             if (sortOrderFields != null && !sortOrderFields.isEmpty()) {
+                CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
                 // hasConnectorCapability forces the catalog to initialize, which is acceptable here: the user
                 // asked for a clause only one connector supports, so a catalog that cannot even be reached
                 // owes them the initialization error rather than a clause-support answer.
-                boolean supportsSortOrder = targetCatalog instanceof PluginDrivenExternalCatalog plugin
-                        && plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_SORT_ORDER);
+                boolean supportsSortOrder = catalog instanceof PluginDrivenExternalCatalog
+                        && ((PluginDrivenExternalCatalog) catalog)
+                                .hasConnectorCapability(ConnectorCapability.SUPPORTS_SORT_ORDER);
                 if (!supportsSortOrder) {
                     throw new AnalysisException(
                             "Sort order (ORDER BY) is not supported by catalog '" + ctlName + "'.");
@@ -1211,18 +1213,19 @@ public class CreateTableInfo {
                 new ArrayList<>());
         CascadesContext cascadesContext = CascadesContext.initContext(ctx.getStatementContext(), plan,
                 PhysicalProperties.ANY);
-        // Connector writes resolve target columns case-insensitively. Bind the same names at CREATE.
-        Map<String, Slot> columnToSlotReference = targetIsInternalCatalog
-                ? Maps.newHashMap() : new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (!targetIsInternalCatalog) {
+            // External tables bind the same expressions at CREATE and write time. Only OLAP needs
+            // the legacy Expr translation and generated-column dependency tracking below.
+            ConnectorWriteRuleBinder.validateGeneratedColumns(columns, cascadesContext);
+            return;
+        }
+        Map<String, Slot> columnToSlotReference = Maps.newHashMap();
         Map<String, ColumnDefinition> nameToColumnDefinition = Maps.newHashMap();
         Map<Slot, SlotRefAndIdx> translateMap = Maps.newHashMap();
         for (int i = 0; i < columns.size(); i++) {
             ColumnDefinition column = columns.get(i);
             Slot slot = new SlotReference(column.getName(), column.getType());
-            // UnboundSlot.getName() quotes a single identifier containing a dot to distinguish it from a path.
-            String key = !targetIsInternalCatalog && column.getName().contains(".")
-                    ? new UnboundSlot(column.getName()).getName() : column.getName();
-            columnToSlotReference.put(key, slot);
+            columnToSlotReference.put(column.getName(), slot);
             nameToColumnDefinition.put(column.getName(), column);
             SlotRef slotRef = new SlotRef(null, column.getName());
             slotRef.setType(column.getType().toCatalogDataType());
@@ -1252,10 +1255,6 @@ public class CreateTableInfo {
                             + Utils.convertFirstChar(e.getMessage()));
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
-                if (!targetIsInternalCatalog) {
-                    ConnectorWriteRuleBinder.validateGenerationType(column.getName(), expr.getDataType(),
-                            column.getType());
-                }
                 TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
                 Expr e = expr.accept(translator, planTranslatorContext);

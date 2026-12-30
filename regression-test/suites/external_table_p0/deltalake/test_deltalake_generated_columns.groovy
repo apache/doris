@@ -144,6 +144,31 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         }
         assertEquals(0L, sql('select max(version) from `generated_concat$history`')[0][0] as long)
 
+        sql "drop table if exists generated_dates"
+        sql """create table generated_dates (id int, d date, y int generated always as (year(d)),
+                m int generated always as (month(d)), dd int generated always as (day(d)),
+                dm int generated always as (dayofmonth(d)))"""
+        sql "insert into generated_dates (id, d) values (1, '2024-02-29')"
+        // A session alias changes ordinary queries, but must never change a stored generation expression.
+        def preferUdf = sql("select @@prefer_udf_over_builtin")[0][0]
+        sql "create database if not exists internal.delta_m7_generated_functions"
+        sql "use internal.delta_m7_generated_functions"
+        try {
+            sql "drop function if exists `year`(date)"
+            sql "create alias function `year`(date) with parameter(x) as month(x)"
+            sql "set prefer_udf_over_builtin = true"
+            assertSparkDorisResultEquals(reference("select 2"), sql("select year(cast('2024-02-29' as date))"))
+            sql """insert into delta_generated.m7_generated.generated_dates (id, d)
+                    values (2, '2024-02-29'), (3, null)"""
+        } finally {
+            sql "set prefer_udf_over_builtin = ${preferUdf}"
+            sql "drop function if exists `year`(date)"
+            sql "use delta_generated.m7_generated"
+        }
+        String dates = "delta.`${support.warehouse}/m7_generated/generated_dates`"
+        assertSparkDorisResultEquals(reference("""select id, year(d), month(d), day(d), dayofmonth(d)
+                from ${dates} order by id"""), sql("select id, y, m, dd, dm from generated_dates order by id"))
+
         sql "drop table if exists generated_names"
         sql """create table generated_names (`group` int, `a.b` int, label varchar(10),
                 combined int generated always as (`group` + `a.b`),

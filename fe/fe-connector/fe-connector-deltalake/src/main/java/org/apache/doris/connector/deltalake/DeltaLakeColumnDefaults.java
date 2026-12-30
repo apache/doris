@@ -66,6 +66,10 @@ final class DeltaLakeColumnDefaults {
                 : field).toList());
     }
 
+    static boolean isNumericLiteral(String sql) {
+        return NUMBER.matcher(sql).matches();
+    }
+
     static String fromDdl(StructField field, String value) {
         return literal(field, value, false);
     }
@@ -142,7 +146,7 @@ final class DeltaLakeColumnDefaults {
                 }
                 return "'" + value.replace('T', ' ') + "'";
             }
-            if (!NUMBER.matcher(value).matches()) {
+            if (!isNumericLiteral(value)) {
                 throw invalid(field);
             }
             if (type instanceof ByteType) {

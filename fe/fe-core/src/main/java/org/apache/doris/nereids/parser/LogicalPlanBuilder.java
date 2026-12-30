@@ -4247,11 +4247,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ctx.cols.stream().map(this::visitColumnDef).collect(Collectors.toList());
     }
 
-    private Optional<GeneratedColumnDesc> generatedColumn(DorisParser.ExpressionContext expr) {
-        return expr == null ? Optional.empty()
-                : Optional.of(new GeneratedColumnDesc(expr.getText(), getExpression(expr), getOriginSql(expr)));
-    }
-
     @Override
     public ColumnDefinition visitColumnDef(ColumnDefContext ctx) {
         String colName = ctx.colName.getText();
@@ -4343,7 +4338,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 autoIncInitValue = Long.valueOf(1);
             }
         }
-        Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
+        Optional<GeneratedColumnDesc> desc = ctx.generatedExpr != null
+                ? Optional.of(new GeneratedColumnDesc(ctx.generatedExpr.getText(), getExpression(ctx.generatedExpr),
+                        getOriginSql(ctx.generatedExpr)))
+                : Optional.empty();
         ColumnDefinition definition = new ColumnDefinition(colName, colType, isKey, aggType, nullableType,
                 autoIncInitValue, defaultValue, onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
         if (ctx.stringValue != null && colType.isStringLikeType()) {
@@ -4402,7 +4400,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 autoIncInitValue = Long.valueOf(1);
             }
         }
-        Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
+        Optional<GeneratedColumnDesc> desc = ctx.generatedExpr != null
+                ? Optional.of(new GeneratedColumnDesc(ctx.generatedExpr.getText(), getExpression(ctx.generatedExpr)))
+                : Optional.empty();
         ColumnDefinition columnDefinition = new ColumnDefinition(colName, colType, isKey, aggType, nullableType,
                 autoIncInitValue, Optional.empty(), Optional.empty(), comment, ctx.comment != null, true, desc);
         return new ColumnDefinitionWithPath(columnDefinition, columnPath);

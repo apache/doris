@@ -45,8 +45,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.TreeSet;
 
 /**
  * Converts a nereids {@link CreateTableInfo} into a connector-SPI
@@ -88,18 +86,13 @@ public final class CreateTableInfoToConnectorRequestConverter {
     // -------- columns --------
 
     private static Map<String, String> generatedColumns(List<ColumnDefinition> defs) {
-        if (defs == null || defs.stream().noneMatch(d -> d.getGeneratedColumnDesc().isPresent())) {
+        if (defs == null) {
             return Collections.emptyMap();
         }
-        Set<String> ordinary = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        defs.stream().filter(d -> d.getGeneratedColumnDesc().isEmpty()).forEach(d -> ordinary.add(d.getName()));
         Map<String, String> generated = new LinkedHashMap<>();
         for (ColumnDefinition def : defs) {
-            def.getGeneratedColumnDesc().ifPresent(desc -> {
-                // CompoundPredicate.toSql() uses AND[...] and OR[...], which are not executable SQL.
-                generated.put(def.getName(), ConnectorWriteRuleBinder.generationSql(
-                        desc.getOriginalSql(), desc.getExpression(), ordinary));
-            });
+            def.getGeneratedColumnDesc().ifPresent(desc -> generated.put(def.getName(),
+                    ConnectorWriteRuleBinder.generationSql(desc.getOriginalSql(), desc.getExpression())));
         }
         return generated;
     }

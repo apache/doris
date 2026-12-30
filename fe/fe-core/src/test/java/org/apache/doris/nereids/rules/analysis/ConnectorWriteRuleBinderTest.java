@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -113,13 +114,13 @@ class ConnectorWriteRuleBinderTest {
         var escaped = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> parser.parseExpression(sql));
         var literal = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
                 () -> parser.parseExpression(sql));
-        Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(
-                sql, escaped, Set.of()));
+        Assertions.assertEquals("'a\nb'", ConnectorWriteRuleBinder.generationSql(sql, escaped));
         Assertions.assertThrows(AnalysisException.class,
-                () -> ConnectorWriteRuleBinder.generationSql(sql, literal, Set.of()));
+                () -> ConnectorWriteRuleBinder.generationSql(sql, literal));
         var decimal = parser.parseExpression("(1E0)");
-        Assertions.assertEquals("CAST(1 AS DECIMAL(1,0))",
-                ConnectorWriteRuleBinder.generationSql("1E0", decimal, Set.of()));
+        Assertions.assertEquals("1", ConnectorWriteRuleBinder.generationSql("1E0", decimal));
+        Assertions.assertEquals("`1E0`",
+                ConnectorWriteRuleBinder.generationSql("`1E0`", new UnboundSlot("1E0")));
     }
 
     @Test
@@ -127,8 +128,7 @@ class ConnectorWriteRuleBinderTest {
         NereidsParser parser = new NereidsParser();
         String sql = "`a||b` = 'O''Brien'||(active&&`a||b` = 'a&&b')";
         String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () ->
-                ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql),
-                        Set.of("a||b", "active")));
+                ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql)));
         Assertions.assertEquals("`a||b` = 'O\\'Brien' OR (active AND `a||b` = 'a&&b')", stored);
     }
 

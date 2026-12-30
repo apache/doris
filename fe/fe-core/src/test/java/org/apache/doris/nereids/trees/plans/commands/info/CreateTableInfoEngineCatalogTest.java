@@ -262,8 +262,31 @@ public class CreateTableInfoEngineCatalogTest {
         } else {
             Assertions.assertDoesNotThrow(() -> validateExternalCreate(clock));
         }
-        Assertions.assertThrows(AnalysisException.class,
+        var unsupported = Assertions.assertThrows(AnalysisException.class,
                 () -> validateExternalCreate("id INT, g INT GENERATED ALWAYS AS (id + 1)"));
+        Assertions.assertTrue(unsupported.getMessage().contains("catalog supports generated columns"));
+    }
+
+    @Test
+    void connectorGenerationBindsBuiltinsWithoutLookingUpSessionFunctions() {
+        var catalog = registerExternalCatalog("lake", "test");
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)).thenReturn(true);
+        validateExternalCreate("d DATE, y INT GENERATED ALWAYS AS (YEAR(d)), "
+                + "m INT GENERATED ALWAYS AS (month(d)), n INT GENERATED ALWAYS AS (day(d) + dayofmonth(d))");
+        Mockito.verify(Env.getCurrentEnv(), Mockito.never()).getFunctionRegistry();
+    }
+
+    @Test
+    void connectorGenerationResolvesOnlyOrdinaryColumnsAtCreate() {
+        var catalog = registerExternalCatalog("lake", "test");
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)).thenReturn(true);
+        String columns = "`X.y` INT, g BIGINT GENERATED ALWAYS AS (`x.Y`)";
+        var info = validateExternalCreate(columns);
+        var request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+        Assertions.assertEquals("`x.Y`", request.getGeneratedColumns().get("g"));
+        var error = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternalCreate(columns + ", h BIGINT GENERATED ALWAYS AS (G)"));
+        Assertions.assertTrue(error.getMessage().contains("Unknown or generated column"), error.getMessage());
     }
 
     @Test
