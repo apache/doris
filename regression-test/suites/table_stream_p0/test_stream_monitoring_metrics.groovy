@@ -98,9 +98,9 @@ suite("test_stream_monitoring_metrics", "nonConcurrent") {
         return age != null && age == 0.0d
     })
 
-    // 4. Dropping base table transitions pending_age to -1.
+    // 4. Dropping base table transitions pending_age to -1 (bound strictly below the 45s default snapshot expiry).
     sql "DROP TABLE stream_mon_base FORCE"
-    Awaitility.await().atMost(45, SECONDS).pollInterval(1, SECONDS).until({
+    Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).until({
         Double age = fetchPendingAge()
         return age != null && age == -1.0d
     })

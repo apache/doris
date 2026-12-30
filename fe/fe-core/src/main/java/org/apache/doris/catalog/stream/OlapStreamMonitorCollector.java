@@ -378,18 +378,26 @@ public final class OlapStreamMonitorCollector {
                 buildBoundedChunks(orderedEntries, startOffset, maxPartitionsPerBatch);
 
         Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetched = new LinkedHashMap<>(targetCount * 2);
+        Set<Cloud.TableStreamIdentityPB> failedStreams = new LinkedHashSet<>();
         boolean stoppedEarly = false;
         Cloud.TableStreamIdentityPB resumeAtStream = null;
         for (Map<Cloud.TableStreamIdentityPB, Set<Long>> chunk : chunks) {
             if (cancelled.getAsBoolean()) {
                 return fetched;
             }
-            if (fetchCloudChunk(env, chunk, targets, wallClockMs, nanoClock, cloudFetcher, fetched, cancelled)) {
+            if (chunk.size() == 1 && failedStreams.contains(chunk.keySet().iterator().next())) {
+                continue;
+            }
+            if (fetchCloudChunk(env, chunk, targets, wallClockMs, nanoClock, cloudFetcher, fetched,
+                    failedStreams, cancelled)) {
                 stoppedEarly = true;
                 for (Cloud.TableStreamIdentityPB id : chunk.keySet()) {
-                    if (!fetched.containsKey(id)) {
-                        resumeAtStream = id;
-                        break;
+                    CloudFetchResult partial = fetched.get(id);
+                    if (partial == null || partial.states.size() < targets.get(id).partitionIds.size()) {
+                        fetched.remove(id);
+                        if (resumeAtStream == null) {
+                            resumeAtStream = id;
+                        }
                     }
                 }
                 break;
@@ -425,6 +433,29 @@ public final class OlapStreamMonitorCollector {
             Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamMetadata> entry =
                     orderedEntries.get((startOffset + i) % count);
             Set<Long> partIds = entry.getValue().partitionIds;
+            if (partIds.size() > maxPartitionsPerBatch) {
+                if (!currentChunk.isEmpty()) {
+                    chunks.add(currentChunk);
+                    currentChunk = new LinkedHashMap<>();
+                    currentPartitions = 0;
+                }
+                Set<Long> slice = new LinkedHashSet<>(maxPartitionsPerBatch * 2);
+                for (Long partId : partIds) {
+                    slice.add(partId);
+                    if (slice.size() == maxPartitionsPerBatch) {
+                        Map<Cloud.TableStreamIdentityPB, Set<Long>> singleChunk = new LinkedHashMap<>(2);
+                        singleChunk.put(entry.getKey(), slice);
+                        chunks.add(singleChunk);
+                        slice = new LinkedHashSet<>(maxPartitionsPerBatch * 2);
+                    }
+                }
+                if (!slice.isEmpty()) {
+                    Map<Cloud.TableStreamIdentityPB, Set<Long>> singleChunk = new LinkedHashMap<>(2);
+                    singleChunk.put(entry.getKey(), slice);
+                    chunks.add(singleChunk);
+                }
+                continue;
+            }
             if (!currentChunk.isEmpty() && currentPartitions + partIds.size() > maxPartitionsPerBatch) {
                 chunks.add(currentChunk);
                 currentChunk = new LinkedHashMap<>();
@@ -443,7 +474,8 @@ public final class OlapStreamMonitorCollector {
     private static boolean fetchCloudChunk(Env env, Map<Cloud.TableStreamIdentityPB, Set<Long>> chunk,
             Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> allTargets,
             LongSupplier wallClockMs, LongSupplier nanoClock, CloudStateFetcher cloudFetcher,
-            Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output, BooleanSupplier cancelled) {
+            Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output,
+            Set<Cloud.TableStreamIdentityPB> failedStreams, BooleanSupplier cancelled) {
         if (cancelled.getAsBoolean()) {
             return true;
         }
@@ -459,8 +491,8 @@ public final class OlapStreamMonitorCollector {
                 for (Map.Entry<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> e
                         : resp.entrySet()) {
                     if (e.getValue() != null) {
-                        output.put(e.getKey(), new CloudFetchResult(
-                                e.getValue(), preWallMs, preNanos, preRefTso, postWallMs, postRefTso));
+                        mergeFetchedStates(output, e.getKey(), e.getValue(),
+                                preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
                     }
                 }
             }
@@ -473,6 +505,8 @@ public final class OlapStreamMonitorCollector {
             }
             if (chunk.size() == 1) {
                 Cloud.TableStreamIdentityPB id = chunk.keySet().iterator().next();
+                failedStreams.add(id);
+                output.remove(id);
                 CloudStreamMetadata meta = allTargets.get(id);
                 LOG.warn("Cloud Table Stream monitoring RPC failed for stream {}.{} (id={})",
                         meta.dbName, meta.streamName, meta.streamId, e);
@@ -497,8 +531,8 @@ public final class OlapStreamMonitorCollector {
                 long postWallMs = wallClockMs.getAsLong();
                 Map<Long, Cloud.TableStreamPartitionReadStatePB> states = single == null ? null : single.get(id);
                 if (states != null) {
-                    output.put(id, new CloudFetchResult(
-                            states, preWallMs, preNanos, preRefTso, postWallMs, postRefTso));
+                    mergeFetchedStates(output, id, states,
+                            preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
                 }
             } catch (UserException | RuntimeException e) {
                 if (isServiceOutageError(e)) {
@@ -506,11 +540,27 @@ public final class OlapStreamMonitorCollector {
                             + "(id={}); stopping round", meta.dbName, meta.streamName, meta.streamId, e);
                     return true;
                 }
+                failedStreams.add(id);
+                output.remove(id);
                 LOG.warn("Cloud Table Stream monitoring RPC failed for stream {}.{} (id={})",
                         meta.dbName, meta.streamName, meta.streamId, e);
             }
         }
         return false;
+    }
+
+    private static void mergeFetchedStates(Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output,
+            Cloud.TableStreamIdentityPB id, Map<Long, Cloud.TableStreamPartitionReadStatePB> states,
+            long preWallMs, long preNanos, Long preRefTso, long postWallMs, Long postRefTso) {
+        CloudFetchResult existing = output.get(id);
+        if (existing == null) {
+            output.put(id, new CloudFetchResult(new LinkedHashMap<>(states),
+                    preWallMs, preNanos, preRefTso, postWallMs, postRefTso));
+            return;
+        }
+        existing.states.putAll(states);
+        output.put(id, new CloudFetchResult(existing.states,
+                existing.preWallMs, existing.preNanos, existing.preRefTso, postWallMs, postRefTso));
     }
 
     static boolean isServiceOutageError(Throwable error) {
