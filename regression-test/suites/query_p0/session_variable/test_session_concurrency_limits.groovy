@@ -80,4 +80,26 @@ suite("test_session_concurrency_limits") {
             }
         }
     }
+
+    ["max_instance_num", "parallel_sync_analyze_task_num"].each { variable ->
+        def original = (sql "SELECT @@${variable}")[0][0]
+        def originalGlobal = (sql "SELECT @@global.${variable}")[0][0]
+        "order_qt_${variable}_lower_bound"("SELECT /*+ SET_VAR(${variable}=1) */ @@${variable}")
+        [0, -1].each { invalid ->
+            test {
+                sql "SET ${variable} = ${invalid}"
+                exception "${variable} must be >= 1, but was ${invalid}"
+            }
+        }
+        test {
+            sql "SET GLOBAL ${variable} = 0"
+            exception "${variable} must be >= 1, but was 0"
+        }
+        test {
+            sql "SELECT /*+ SET_VAR(${variable}=0) */ 1"
+            exception "Can not set session variable '${variable}'"
+        }
+        "order_qt_${variable}_unchanged"(
+                "SELECT @@${variable} = ${original}, @@global.${variable} = ${originalGlobal}")
+    }
 }
