@@ -80,6 +80,8 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.SessionVariable;
@@ -1497,6 +1499,22 @@ public class NereidsParserTest extends ParserTestBase {
         Assertions.assertThrowsExactly(SyntaxParseException.class, () -> parser.parseExpression("position('bar' in)"));
         Assertions.assertThrowsExactly(SyntaxParseException.class, () -> parser.parseExpression("position(in 'foobarbar')"));
         Assertions.assertThrowsExactly(SyntaxParseException.class, () -> parser.parseExpression("position(in)"));
+    }
+
+    @Test
+    public void testStringLiteralLengthAfterDecoding() {
+        NereidsParser parser = new NereidsParser();
+        int max = VarcharType.MAX_VARCHAR_LENGTH;
+        String ascii = "a".repeat(max - 1);
+        Assertions.assertEquals(VarcharType.MAX_VARCHAR_TYPE,
+                parser.parseExpression("'" + ascii + "'''").getDataType());
+        Assertions.assertEquals(StringType.INSTANCE, parser.parseExpression("'" + ascii + "''a'").getDataType());
+
+        int hanLimit = max / StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH;
+        String prefix = "a".repeat(hanLimit - 1);
+        Assertions.assertEquals(VarcharType.createVarcharType(hanLimit * StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH),
+                parser.parseExpression("'" + prefix + "汉'").getDataType());
+        Assertions.assertEquals(StringType.INSTANCE, parser.parseExpression("'" + prefix + "汉a'").getDataType());
     }
 
     @Test
