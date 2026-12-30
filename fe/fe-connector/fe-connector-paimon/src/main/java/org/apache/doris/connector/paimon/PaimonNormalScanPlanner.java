@@ -29,6 +29,7 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
@@ -260,17 +261,15 @@ final class PaimonNormalScanPlanner {
                 .withManifestEntryFilter(entry -> entry.file().creationTimeEpochMillis() >= fileCreationTime);
         preserveBatchScanFilters(fileStoreTable, snapshotReader);
         predicates.forEach(snapshotReader::withFilter);
-        if (context == null) {
-            return snapshotReader.read().splits();
+        List<Split> splits = tables.withSchemaHistoryAuthentication(() -> snapshotReader.read().splits());
+        // SnapshotReader always reads the wrapped table. An unmarked split would instead go to
+        // the priority branch in FallbackReadFileStoreTable.newRead().
+        if (PaimonTableDecorators.unwrapToFallbackOrBase(fileStoreTable) instanceof FallbackReadFileStoreTable pair
+                && !PaimonReaderOptions.isWrappedFirst(pair)) {
+            return splits.stream().map(split -> FallbackReadFileStoreTable.toFallbackSplit(split, true))
+                    .collect(Collectors.toList());
         }
-        try {
-            return context.executeAuthenticated(() -> snapshotReader.read().splits());
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new RuntimeException(
-                    "Failed to plan paimon file-creation splits, error message is:" + e.getMessage(), e);
-        }
+        return splits;
     }
 
     /**

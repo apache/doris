@@ -86,6 +86,7 @@
 #include "format_v2/table/hive_reader.h"
 #include "format_v2/table/iceberg_reader.h"
 #include "format_v2/table/load_reader.h"
+#include "format_v2/table/paimon_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
 #include "storage/id_manager.h"
@@ -2239,6 +2240,23 @@ TEST(FileScannerV2Test, ReportsMissingFilesFromLocalParquetAndCsvReaders) {
                     {.warnings = 1, .skipped = static_cast<int>(ignore), .eof = ignore});
         }
     }
+}
+
+TEST(FileScannerV2Test, MissingNativePaimonSnapshotFileIsNeverSkipped) {
+    const test::ScopedTempDirectory dir("doris_missing_paimon_snapshot");
+    const auto prefix = (dir.path() / "data-").string();
+    io::FileReaderOptions options;
+    options.file_size = 1024;
+    io::FileReaderSPtr file;
+    const auto missing = io::global_local_filesystem()->open_file(prefix + "0", &file, &options);
+    ASSERT_TRUE(missing.is<ErrorCode::NOT_FOUND>()) << missing;
+
+    auto range = range_with_format("paimon", TFileFormatType::FORMAT_PARQUET);
+    TPaimonFileDesc paimon;
+    paimon.__set_file_format("parquet");
+    range.table_format_params.__set_paimon_params(paimon);
+    check_scan_observation(std::make_unique<format::paimon::PaimonHybridReader>(), range, prefix,
+                           true, missing, 1, {.warnings = 1, .skipped = 0});
 }
 
 TEST(FileScannerV2Test, ReportsMissingIcebergDeleteFilesWithScanContext) {

@@ -1929,6 +1929,47 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void fileCreationTimeUsesWrappedBranchFilePolicy(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .option("file.format", "parquet").option("write-only", "true")
+                    .option("scan.ignore-lost-files", "true").build(), false);
+            FileStoreTable main = (FileStoreTable) catalog.getTable(id);
+            main.createBranch("archive");
+            FileStoreTable archive = main.switchToBranch("archive").copy(Map.of("scan.ignore-lost-files", "false"));
+            commitRows(main, GenericRow.of(11));
+            DataSplit first = (DataSplit) main.newSnapshotReader().read().splits().get(0);
+            commitRows(main, GenericRow.of(12));
+            String missing = first.bucketPath() + "/" + first.dataFiles().get(0).fileName();
+            Assertions.assertTrue(main.fileIO().delete(new org.apache.paimon.fs.Path(missing), false));
+            FileStoreTable pair = new FallbackReadFileStoreTable(
+                    main.copy(Map.of(CoreOptions.SCAN_PRIMARY_BRANCH.key(), "archive")), archive, false);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = pair;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of())
+                    .withScanOptions(PaimonScanParams.markAsOptions(PaimonScanParams.resolveOptions(pair,
+                            Map.of(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), "0"))));
+            ConnectorSession session = sessionWithProps(Map.of(), new TestStatementScope());
+            List<ConnectorColumnHandle> columns = List.of(new PaimonColumnHandle("id", 0));
+            List<Split> splits = deserializeJniSplits(provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, columns).build()));
+            String encoded = provider.getScanNodeProperties(session, handle, columns, Optional.empty())
+                    .get("paimon.serialized_table");
+            Table backend = InstantiationUtil.deserializeObject(Base64.getDecoder().decode(encoded),
+                    getClass().getClassLoader());
+            List<Integer> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = backend.newReadBuilder().newRead().createReader(splits)) {
+                reader.forEachRemaining(row -> values.add(row.getInt(0)));
+            }
+            Assertions.assertEquals(List.of(12), values);
+        }
+    }
+
+    @Test
     public void fileCreationTimeScanOfFallbackTableChecksBinaryPartitionsOfTheMainBranch(@TempDir Path warehouse)
             throws Exception {
         // A scan.file-creation-time-millis read plans a fallback table through its SnapshotReader, which reads the
