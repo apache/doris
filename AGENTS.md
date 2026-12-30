@@ -11,7 +11,7 @@ Unless the user asks otherwise, work through two skills from the `doris-skills` 
 
 A request such as "fix this and submit a PR" takes both, in that order: `develop-with-evidence` leaves a handoff file under `.git/pr-handoff/` with a description draft, which the commit message follows (see Commit Standards), and `doris-pr-description` opens the PR from it.
 
-If your tool has not installed these skills, read `doris-skills/skills/develop-with-evidence/SKILL.md` or `doris-skills/skills/doris-pr-description/SKILL.md` when the task reaches that skill, and follow it; paths in a skill are relative to its own directory. An empty `doris-skills/` means the submodule is not checked out: run `git submodule update --init doris-skills` first, and if that fails, for example without network access, ask the user to run it. Leave a moved `doris-skills` pointer out of your commits unless the task is to update it. The rules in this file still apply while a skill is in use.
+If your tool has not installed these skills, read `doris-skills/skills/contributor/develop-with-evidence/SKILL.md` or `doris-skills/skills/contributor/doris-pr-description/SKILL.md` when the task reaches that skill, and follow it; paths in a skill are relative to its own directory. An empty `doris-skills/` means the submodule is not checked out: run `git submodule update --init doris-skills` first, and if that fails, for example without network access, ask the user to run it. Leave a moved `doris-skills` pointer out of your commits unless the task is to update it. The rules in this file still apply while a skill is in use.
 
 ## Security Threat Model
 
@@ -41,8 +41,8 @@ Submodules are not part of the default worktree setup. If the task does not need
 
 The `develop-with-evidence` and `doris-pr-description` skills must be loaded from the `doris-skills/` submodule in the current worktree:
 
-- `develop-with-evidence`: `doris-skills/skills/develop-with-evidence/SKILL.md`
-- `doris-pr-description`: `doris-skills/skills/doris-pr-description/SKILL.md`
+- `develop-with-evidence`: `doris-skills/skills/contributor/develop-with-evidence/SKILL.md`
+- `doris-pr-description`: `doris-skills/skills/contributor/doris-pr-description/SKILL.md`
 
 If the submodule is uninitialized or either required skill is missing, first run `git submodule update --init -- doris-skills` from the worktree root to fetch or update it. Then read the corresponding `SKILL.md` at the path above before using the skill.
 
