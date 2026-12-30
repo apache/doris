@@ -532,6 +532,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         try {
             RemoteIterator<RemoteFile> iterator = directoryLister.listFiles(fs, isRecursiveDirectories,
                     table, path.getNormalizedLocation(), scanContext::checkCancelled);
+            boolean isLzoInputFormat = HiveUtil.isLzoInputFormat(inputFormat);
             while (true) {
                 scanContext.checkCancelled();
                 if (!iterator.hasNext()) {
@@ -540,6 +541,12 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
                 scanContext.checkCancelled();
                 RemoteFile remoteFile = iterator.next();
                 String srcPath = remoteFile.getPath().toString();
+                // For LZO text InputFormats, only include *.lzo data files.
+                // *.lzo.index sidecar files and any other non-*.lzo files must be excluded,
+                // mirroring the file filtering semantics of Hive's LzoTextInputFormat.listStatus().
+                if (isLzoInputFormat && !HiveUtil.isLzoDataFile(srcPath)) {
+                    continue;
+                }
                 LocationPath locationPath = LocationPath.of(srcPath, path.getStorageProperties());
                 result.addFile(remoteFile, locationPath);
             }
@@ -872,7 +879,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             }
 
             fileEntry.invalidateKey(new FileCacheKey(nameMapping.getCtlId(), tableId, partition.getPath(),
-                    null, partition.getPartitionValues()));
+                    partition.getInputFormat(), partition.getPartitionValues()));
             advanceFileCacheInvalidationGeneration(catalogId);
             partitionEntry.invalidateKey(partKey);
         }
@@ -1200,7 +1207,11 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         private long dummyKey = 0;
         private long catalogId;
         private String location;
-        // Not part of cache identity.
+        // inputFormat is part of cache identity because the cached FileCacheValue is
+        // format-dependent: isSplittable() and file-filtering (e.g. LZO *.lzo.index
+        // exclusion) both depend on the InputFormat class name. Two Hive tables that
+        // share the same partition location but declare different InputFormats must
+        // therefore get independent cache entries.
         private String inputFormat;
         // The values of partitions.
         protected List<String> partitionValues;
@@ -1237,6 +1248,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             return catalogId == ((FileCacheKey) obj).catalogId
                     && id == ((FileCacheKey) obj).id
                     && location.equals(((FileCacheKey) obj).location)
+                    && Objects.equals(inputFormat, ((FileCacheKey) obj).inputFormat)
                     && Objects.equals(partitionValues, ((FileCacheKey) obj).partitionValues);
         }
 
@@ -1249,7 +1261,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             if (dummyKey != 0) {
                 return Objects.hash(dummyKey);
             }
-            return Objects.hash(catalogId, id, location, partitionValues);
+            return Objects.hash(catalogId, id, location, inputFormat, partitionValues);
         }
 
         @Override
