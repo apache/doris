@@ -40,6 +40,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/short_circuit_evaluation_expr.h"
 #include "exprs/vcase_expr.h"
@@ -57,6 +58,7 @@
 #include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
 #include "gen_cpp/Exprs_types.h"
+#include "runtime/runtime_state.h"
 
 namespace doris::format {
 
@@ -108,10 +110,11 @@ std::string mapping_mode_to_string(TableColumnMappingMode mode) {
 }
 
 bool column_has_name(const ColumnDefinition& column, const std::string& name) {
-    if (to_lower(column.name) == to_lower(name)) {
+    if (!column.has_name_mapping && to_lower(column.name) == to_lower(name)) {
         return true;
     }
-    if (column.has_identifier_name() && to_lower(column.get_identifier_name()) == to_lower(name)) {
+    if (!column.has_name_mapping && column.has_identifier_name() &&
+        to_lower(column.get_identifier_name()) == to_lower(name)) {
         return true;
     }
     return std::ranges::any_of(column.name_mapping, [&](const std::string& alias) {
@@ -120,16 +123,16 @@ bool column_has_name(const ColumnDefinition& column, const std::string& name) {
 }
 
 bool column_names_match(const ColumnDefinition& lhs, const ColumnDefinition& rhs) {
-    if (!lhs.has_name_mapping) {
-        if (column_has_name(rhs, lhs.name)) {
-            return true;
-        }
-        if (lhs.has_identifier_name() && column_has_name(rhs, lhs.get_identifier_name())) {
-            return true;
-        }
+    if (lhs.has_name_mapping) {
+        // Iceberg maps exact physical names. An empty mapping deliberately matches no field.
+        const auto& physical_name =
+                rhs.has_identifier_name() ? rhs.get_identifier_name() : rhs.name;
+        return std::ranges::find(lhs.name_mapping, physical_name) != lhs.name_mapping.end();
     }
-    // Explicit Iceberg name mapping is authoritative: an empty alias list represents a field that
-    // did not exist in the imported file, so only transported aliases may match.
+    if (column_has_name(rhs, lhs.name) ||
+        (lhs.has_identifier_name() && column_has_name(rhs, lhs.get_identifier_name()))) {
+        return true;
+    }
     return std::ranges::any_of(lhs.name_mapping, [&](const std::string& alias) {
         return column_has_name(rhs, alias);
     });
@@ -359,6 +362,28 @@ const ColumnDefinition* find_column_by_field_id(const ColumnDefinition& table_co
     return wrapper;
 }
 
+Status parse_partition_value(const DataTypePtr& type, const std::string& value, bool is_null,
+                             RuntimeState* state, Field* field) {
+    DORIS_CHECK(field != nullptr);
+    if (is_null) {
+        *field = Field::create_field<TYPE_NULL>(Null());
+        return Status::OK();
+    }
+    const auto data_type = remove_nullable(type);
+    auto column = data_type->create_column();
+    auto serde = data_type->get_serde();
+    DataTypeSerDe::FormatOptions options;
+    // FE partition keys interpret offset-free TIMESTAMPTZ text in the session zone. Use the same
+    // zone here so runtime partition pruning compares the same instant as the FE and row reader.
+    options.timezone = &state->timezone_obj();
+    options.converted_from_string = true;
+    StringRef ref(value.data(), value.size());
+    RETURN_IF_ERROR(serde->from_string(ref, *column, options));
+    DORIS_CHECK(column->size() == 1);
+    *field = (*column)[0];
+    return Status::OK();
+}
+
 const Field* find_partition_value(const ColumnDefinition& table_column,
                                   const std::map<std::string, Field>& partition_values) {
     const auto find_by_name = [&](const std::string& name) -> const Field* {
@@ -373,6 +398,9 @@ const Field* find_partition_value(const ColumnDefinition& table_column,
             value != nullptr) {
             return value;
         }
+    }
+    if (!table_column.accepts_partition_aliases()) {
+        return nullptr;
     }
     for (const auto& alias : table_column.name_mapping) {
         if (const auto* value = find_by_name(alias); value != nullptr) {
@@ -392,6 +420,7 @@ struct FileSlotRewriteInfo {
 };
 
 struct RewriteContext {
+    const std::vector<GlobalIndex>& predicate_indices;
     RuntimeState* runtime_state = nullptr;
     std::vector<VExprSPtr> created_exprs {};
 
@@ -654,7 +683,10 @@ static Status clone_table_expr_node(const VExpr& expr, VExprSPtr* cloned_expr) {
                 split_literal->data_type(), literal_field_from_expr(expr),
                 split_literal->original_type(), split_literal->original_field());
     } else if (const auto* vcast_expr = dynamic_cast<const VCastExpr*>(&expr);
-               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR) {
+               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR &&
+               !vcast_expr->is_strict_cast()) {
+        // A forced strict cast must keep VCastExpr's per-expression override on every clone.
+        // A format::Cast takes its strictness from the session.
         *cloned_expr = Cast::create_shared(vcast_expr->data_type());
     }
     return Status::OK();
@@ -1379,6 +1411,35 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
     return cast_file_expr_to_table_type(file_slot, rewrite_info.table_type, rewrite_context);
 }
 
+// Trivial mappings can reuse the data even when field names differ. TRY_CAST(e AS STRING)
+// observes those names. Compare the types because full reads can omit child mappings.
+static bool same_struct_field_names(const DataTypePtr& table, const DataTypePtr& file) {
+    if (table == file) {
+        return true;
+    }
+    const auto lhs = remove_nullable(table);
+    const auto rhs = remove_nullable(file);
+    switch (lhs->get_primitive_type()) {
+    case TYPE_ARRAY:
+        return same_struct_field_names(assert_cast<const DataTypeArray&>(*lhs).get_nested_type(),
+                                       assert_cast<const DataTypeArray&>(*rhs).get_nested_type());
+    case TYPE_MAP: {
+        const auto& a = assert_cast<const DataTypeMap&>(*lhs);
+        const auto& b = assert_cast<const DataTypeMap&>(*rhs);
+        return same_struct_field_names(a.get_key_type(), b.get_key_type()) &&
+               same_struct_field_names(a.get_value_type(), b.get_value_type());
+    }
+    case TYPE_STRUCT: {
+        const auto& a = assert_cast<const DataTypeStruct&>(*lhs);
+        const auto& b = assert_cast<const DataTypeStruct&>(*rhs);
+        return a.get_element_names() == b.get_element_names() &&
+               std::ranges::equal(a.get_elements(), b.get_elements(), same_struct_field_names);
+    }
+    default:
+        return true;
+    }
+}
+
 static VExprSPtr rewrite_table_expr_to_file_expr(
         const VExprSPtr& expr,
         const std::map<GlobalIndex, FileSlotRewriteInfo>& global_to_file_slot,
@@ -1447,6 +1508,27 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
                     return expr;
                 }
                 expr->set_children({std::move(rewritten_child)});
+                return expr;
+            }
+        }
+    }
+
+    if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
+        // The reader evaluates the entire conjunct. A sibling of the lambda can also
+        // reference a nested column whose layout differs from the table.
+        const auto& indices = rewrite_context->predicate_indices;
+        for (const auto& mapping : filter_mappings) {
+            if (!mapping.file_local_id.has_value() ||
+                std::ranges::find(indices, mapping.global_index) == indices.end()) {
+                continue;
+            }
+            const bool nested =
+                    is_complex_type(remove_nullable(mapping.table_type)->get_primitive_type());
+            const bool needs_table_layout =
+                    nested && (!mapping.is_trivial ||
+                               !same_struct_field_names(mapping.table_type, mapping.file_type));
+            if (needs_table_layout) {
+                *can_localize = false;
                 return expr;
             }
         }
@@ -2099,6 +2181,9 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
             projection->children.push_back(LocalColumnIndex::local(file_child.local_id));
             child_it = std::prev(projection->children.end());
         }
+        child_it->timestamp_ns = file_child.timestamp_is_adjusted_to_utc == false &&
+                                 file_child.type &&
+                                 file_child.type->get_primitive_type() == TYPE_TIMESTAMP_NS;
         attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
                                    &*child_it);
     }
@@ -2293,6 +2378,9 @@ static Status build_scan_projection(ColumnMapping* mapping, bool enable_variant_
         RETURN_IF_ERROR(
                 build_complex_projection(*mapping, projection, enable_variant_leaf_projection));
     }
+    projection->timestamp_ns =
+            mapping->timestamp_is_adjusted_to_utc == false && mapping->original_file_type &&
+            mapping->original_file_type->get_primitive_type() == TYPE_TIMESTAMP_NS;
     attach_timestamp_semantics(mapping->timestamp_is_adjusted_to_utc,
                                mapping->original_file_children, projection);
     return Status::OK();
@@ -3095,7 +3183,8 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
             // whose result is stable across repeated execution may also run as a file-local copy.
-            RewriteContext rewrite_context {.runtime_state = runtime_state};
+            RewriteContext rewrite_context {.predicate_indices = table_filter.global_indices,
+                                            .runtime_state = runtime_state};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {

@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 class CatalogMetaCacheTest {
     private static final CacheSpec SPEC = CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 100);
+    // Refresh needs an expiring TTL: -1 means no expiration and therefore no refresh.
+    private static final CacheSpec REFRESHING_SPEC = CacheSpec.of(true, 3_600, 100);
 
     @Test
     void deferredCleanupDetachesImmediatelyAndPreservesRecreatedValues() throws Exception {
@@ -373,7 +375,7 @@ class CatalogMetaCacheTest {
     void refreshReturnsCurrentValueAndPublishesReloadedValue() {
         AtomicInteger loads = new AtomicInteger();
         MetaCacheDefinition<TableKey, String> definition = MetaCacheDefinition
-                .<TableKey, String>builder("refresh", SPEC, TableKey::scope)
+                .<TableKey, String>builder("refresh", REFRESHING_SPEC, TableKey::scope)
                 .loader(key -> "v" + loads.incrementAndGet())
                 .refreshAfterWrite(Duration.ofNanos(1), Runnable::run)
                 .build();
@@ -394,7 +396,7 @@ class CatalogMetaCacheTest {
         AtomicReference<String> discarded = new AtomicReference<>();
         CatalogMetaCache catalog = CatalogMetaCache.unmanaged();
         MetaCacheDefinition<TableKey, String> definition = MetaCacheDefinition
-                .<TableKey, String>builder("refresh", SPEC, TableKey::scope)
+                .<TableKey, String>builder("refresh", REFRESHING_SPEC, TableKey::scope)
                 .loader(key -> {
                     String loaded = "v" + loads.incrementAndGet();
                     if (loads.get() > 1) {
@@ -423,10 +425,14 @@ class CatalogMetaCacheTest {
     @Test
     void identityRefreshPreservesThePublishedOwner() {
         Object value = new Object();
+        AtomicInteger loads = new AtomicInteger();
         AtomicInteger removals = new AtomicInteger();
         MetaCacheDefinition<TableKey, Object> definition = MetaCacheDefinition
-                .<TableKey, Object>builder("refresh", SPEC, TableKey::scope)
-                .loader(key -> value)
+                .<TableKey, Object>builder("refresh", REFRESHING_SPEC, TableKey::scope)
+                .loader(key -> {
+                    loads.incrementAndGet();
+                    return value;
+                })
                 .removalListener((key, removed, reason) -> removals.incrementAndGet())
                 .refreshAfterWrite(Duration.ofNanos(1), Runnable::run)
                 .build();
@@ -436,6 +442,7 @@ class CatalogMetaCacheTest {
 
             Assertions.assertSame(value, cache.get(key));
             Assertions.assertSame(value, cache.get(key));
+            Assertions.assertEquals(2, loads.get(), "the second read ran the refresh");
             Assertions.assertSame(value, cache.getIfPresent(key));
             Assertions.assertEquals(0, removals.get());
         }
@@ -448,7 +455,7 @@ class CatalogMetaCacheTest {
         AtomicInteger removals = new AtomicInteger();
         CatalogMetaCache catalog = CatalogMetaCache.unmanaged();
         MetaCacheDefinition<TableKey, Object> definition = MetaCacheDefinition
-                .<TableKey, Object>builder("refresh", SPEC, TableKey::scope)
+                .<TableKey, Object>builder("refresh", REFRESHING_SPEC, TableKey::scope)
                 .loader(key -> {
                     if (loads.incrementAndGet() > 1) {
                         catalog.invalidateTable("db", "table");
@@ -475,7 +482,7 @@ class CatalogMetaCacheTest {
         AtomicInteger loads = new AtomicInteger();
         QueuedExecutor executor = new QueuedExecutor();
         MetaCacheDefinition<TableKey, String> definition = MetaCacheDefinition
-                .<TableKey, String>builder("refresh", SPEC, TableKey::scope)
+                .<TableKey, String>builder("refresh", REFRESHING_SPEC, TableKey::scope)
                 .loader(key -> "v" + loads.incrementAndGet())
                 .refreshAfterWrite(Duration.ofNanos(1), executor)
                 .build();

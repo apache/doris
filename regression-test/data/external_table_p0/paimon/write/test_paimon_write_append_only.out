@@ -33,6 +33,9 @@ dt=__DEFAULT_PARTITION__	1
 -- !ao_default_value --
 1	unknown
 
+-- !ao_int_default_after_explicit_null --
+1	42
+
 -- !ao_default_after_explicit_null --
 1	unknown
 

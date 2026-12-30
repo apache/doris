@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_legacy_nullable.h"
 
 namespace doris {
 const static std::string AGG_COMBINE_SUFFIX = "_combine";
@@ -176,21 +177,24 @@ public:
         _function->deserialize_and_merge_from_column_range(place, column, begin, end, arena);
     }
 
-    void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
+    void insert_result_into(ConstAggregateDataPtr __restrict place,
+                            IColumn& result) const override {
+        auto& to = get_agg_state_result_column(*_function, result, place);
         if (to.empty()) {
             _function->serialize_without_key_to_column(place, to);
             DORIS_CHECK_EQ(to.size(), 1);
             return;
         }
 
-        auto serialized_column = _function->create_serialize_column();
+        auto serialized_column = to.clone_empty();
         _function->serialize_without_key_to_column(place, *serialized_column);
         DORIS_CHECK_EQ(serialized_column->size(), 1);
         to.insert_from(*serialized_column, 0);
     }
 
     void insert_result_into_vec(const std::vector<AggregateDataPtr>& places, const size_t offset,
-                                IColumn& to, const size_t num_rows) const override {
+                                IColumn& result, const size_t num_rows) const override {
+        auto& to = get_agg_state_result_column(*_function, result, places, offset, num_rows);
         if (to.empty()) {
             auto mutable_to = to.assert_mutable();
             _function->serialize_to_column(places, offset, mutable_to, num_rows);
@@ -198,7 +202,7 @@ public:
             return;
         }
 
-        auto serialized_column = _function->create_serialize_column();
+        auto serialized_column = to.clone_empty();
         _function->serialize_to_column(places, offset, serialized_column, num_rows);
         DORIS_CHECK_EQ(serialized_column->size(), num_rows);
         to.insert_range_from(*serialized_column, 0, num_rows);

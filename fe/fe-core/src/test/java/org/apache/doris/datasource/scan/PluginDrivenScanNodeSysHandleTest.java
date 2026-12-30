@@ -62,8 +62,8 @@ import java.util.Optional;
  * constructor chain — same construction used by {@code IcebergScanNodeTest}) over a real sys table,
  * then reads back the node's resolved {@code currentHandle} and asserts it is the SYS handle (distinct
  * mock), not the base handle. fe-core has no paimon on its classpath, so the connector-specific
- * {@code PaimonTableHandle.isForceJni()} cannot be referenced here; asserting "the sys handle, not the
- * base handle, was threaded" is the in-module proxy for "force-JNI is preserved on the scan path".</p>
+ * {@code PaimonTableHandle.requiresPaimonSdkReader()} cannot be referenced here; asserting "the sys handle, not the
+ * base handle, was threaded" is the in-module proxy for "the reader requirement survives planning".</p>
  */
 public class PluginDrivenScanNodeSysHandleTest {
 

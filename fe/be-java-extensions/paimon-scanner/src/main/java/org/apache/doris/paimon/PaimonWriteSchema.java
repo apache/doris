@@ -103,11 +103,13 @@ final class PaimonWriteSchema {
     private final int[] omittedDefaultFieldIndexes;
     private final Object[] omittedDefaultValues;
     private final int tableFieldCount;
+    private final PaimonTimestampWriteGuard timestampGuard;
 
     private PaimonWriteSchema(int[] tableFieldIndexes, int[] omittedDefaultFieldIndexes,
             Object[] omittedDefaultValues, int tableFieldCount, RowType inputType, CharPadder[] charPadders,
             int[] insertedKeyCharLengths, KeyReadBack[] insertedKeyReadBacks, OrcFiles orcFiles,
-            RowKindGenerator rowKindGenerator, DefaultValueRow defaultValueRow, boolean overwrite) {
+            RowKindGenerator rowKindGenerator, DefaultValueRow defaultValueRow, boolean overwrite,
+            PaimonTimestampWriteGuard timestampGuard) {
         this.fieldGetters = new InternalRow.FieldGetter[inputType.getFieldCount()];
         for (int i = 0; i < fieldGetters.length; i++) {
             // Getters describe the transport row, not the target table. Transport fields are
@@ -127,6 +129,7 @@ final class PaimonWriteSchema {
         this.omittedDefaultFieldIndexes = omittedDefaultFieldIndexes;
         this.omittedDefaultValues = omittedDefaultValues;
         this.tableFieldCount = tableFieldCount;
+        this.timestampGuard = timestampGuard;
     }
 
     /**
@@ -178,6 +181,13 @@ final class PaimonWriteSchema {
     static PaimonWriteSchema create(RowType tableType, String[] columnNames, boolean changelogWrite,
             boolean charPadding, String rowKindField, List<String> primaryKeys, List<String> partitionKeys,
             OrcFiles orcFiles, boolean overwrite) {
+        return create(tableType, columnNames, changelogWrite, charPadding, rowKindField, primaryKeys, partitionKeys,
+                orcFiles, overwrite, new PaimonTimestampWriteGuard(tableType, orcFiles != OrcFiles.NONE, null));
+    }
+
+    static PaimonWriteSchema create(RowType tableType, String[] columnNames, boolean changelogWrite,
+            boolean charPadding, String rowKindField, List<String> primaryKeys, List<String> partitionKeys,
+            OrcFiles orcFiles, boolean overwrite, PaimonTimestampWriteGuard timestampGuard) {
         if (columnNames == null || columnNames.length == 0) {
             throw new IllegalArgumentException(
                     "PaimonJniWriter requires explicit column names");
@@ -255,7 +265,7 @@ final class PaimonWriteSchema {
                 orcFiles,
                 rowKindField == null ? null : new RowKindGenerator(rowKindField, tableType),
                 DefaultValueRow.create(tableType),
-                overwrite);
+                overwrite, timestampGuard);
     }
 
     /**
@@ -273,14 +283,27 @@ final class PaimonWriteSchema {
     static OrcFiles orcFiles(Map<String, String> tableOptions) {
         CoreOptions options = CoreOptions.fromMap(tableOptions);
         Map<Integer, String> formatPerLevel = options.fileFormatPerLevel();
+        // num-levels can be very large even when compaction is disabled. Inspect
+        // only in-range overrides and account for all inherited levels once.
+        int levels = options.numLevels();
+        int overrides = 0;
         boolean orc = false;
         boolean other = false;
-        for (int level = 0; level < options.numLevels(); level++) {
-            if (CoreOptions.FILE_FORMAT_ORC.equals(formatPerLevel.getOrDefault(level, options.formatType()))) {
+        for (Map.Entry<Integer, String> entry : formatPerLevel.entrySet()) {
+            if (entry.getKey() < 0 || entry.getKey() >= levels) {
+                continue;
+            }
+            overrides++;
+            if (CoreOptions.FILE_FORMAT_ORC.equals(entry.getValue())) {
                 orc = true;
             } else {
                 other = true;
             }
+        }
+        if (overrides < levels) {
+            boolean defaultOrc = CoreOptions.FILE_FORMAT_ORC.equals(options.formatType());
+            orc |= defaultOrc;
+            other |= !defaultOrc;
         }
         return !orc ? OrcFiles.NONE : other ? OrcFiles.SOME : OrcFiles.ALL;
     }
@@ -288,6 +311,10 @@ final class PaimonWriteSchema {
     /** Paimon input fields in the exact order transported by Arrow C Data. */
     RowType inputType() {
         return inputType;
+    }
+
+    void checkTimestamps(InternalRow row) {
+        timestampGuard.check(row, defaultValueRow, rowKindGenerator);
     }
 
     /** Expand one input row to the full Paimon table-schema layout. */

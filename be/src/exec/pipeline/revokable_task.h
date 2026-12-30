@@ -21,6 +21,7 @@
 
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "common/status.h"
@@ -65,7 +66,9 @@ public:
 
     Status finalize() override { return _task->finalize(); }
 
-    bool set_running(bool running) override { return _task->set_running(running); }
+    std::unique_lock<std::recursive_mutex> try_acquire_execution_lock() const override {
+        return _task->try_acquire_execution_lock();
+    }
 
     bool is_finalized() const override { return _task->is_finalized(); }
 
@@ -81,9 +84,9 @@ public:
 
     Status execute(bool* done) override { return _task->do_revoke_memory(); }
 
-    bool is_blockable() const override { return true; }
-
 private:
+    bool _refresh_blockable_hint() override { return true; }
+
     PipelineTaskSPtr _task;
     std::shared_ptr<SpillContext> _spill_context;
 };

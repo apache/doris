@@ -55,7 +55,7 @@ public:
     Status _open_impl(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
 
-    Status init(RuntimeState* state, const VExprContextSPtrs& conjuncts) override;
+    Status init(RuntimeState* state);
 
 protected:
     Status _get_block_impl(RuntimeState* state, Block* block, bool* eos) override;

@@ -66,6 +66,7 @@ suite("stream_load") {
     log.info("before_cluster1_flush : ${before_cluster1_flush}".toString())
 
     long txnId = -1;
+    def checkWrites1 = captureMultiClusterWrites([tableName3], ipList, httpPortList)
     streamLoad {
         table "${tableName3}"
 
@@ -101,8 +102,7 @@ suite("stream_load") {
     def after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_load_rows == after_cluster0_load_rows)
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites1(1)
 
     assertTrue(before_cluster1_load_rows < after_cluster1_load_rows)
     assertTrue(before_cluster1_flush < after_cluster1_flush)
@@ -232,6 +232,7 @@ suite("stream_load") {
     log.info("before_cluster1_flush : ${before_cluster1_flush}".toString())
 
     txnId = -1;
+    def checkWrites3 = captureMultiClusterWrites([tableName4], ipList, httpPortList)
     streamLoad {
         table "${tableName4}"
 
@@ -269,8 +270,7 @@ suite("stream_load") {
     assertTrue(before_cluster0_load_rows < after_cluster0_load_rows)
     assertTrue(before_cluster0_flush < after_cluster0_flush)
 
-    assertTrue(before_cluster1_load_rows == after_cluster1_load_rows)
-    assertTrue(before_cluster1_flush == after_cluster1_flush)
+    checkWrites3(0)
 
     // case4 FE redirects HTTP stream by compute_group and planning follows the receiving backend
     before_cluster0_load_rows = get_be_metric(ipList[0], httpPortList[0], "load_rows");
@@ -283,6 +283,7 @@ suite("stream_load") {
     before_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("before_cluster1_flush : ${before_cluster1_flush}".toString())
 
+    def checkWrites4 = captureMultiClusterWrites([tableName4], ipList, httpPortList)
     streamLoad {
         set 'version', '1'
         set 'sql', """
@@ -318,8 +319,7 @@ suite("stream_load") {
     after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_load_rows == after_cluster0_load_rows)
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites4(1)
 
     assertTrue(before_cluster1_load_rows < after_cluster1_load_rows)
     assertTrue(before_cluster1_flush < after_cluster1_flush)
@@ -335,6 +335,7 @@ suite("stream_load") {
     before_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("before_cluster1_flush : ${before_cluster1_flush}".toString())
 
+    def checkWrites5 = captureMultiClusterWrites([tableName4], ipList, httpPortList)
     streamLoad {
         table "${tableName4}"
         directToBe ipList[0], httpPortList[0].toInteger()
@@ -372,8 +373,7 @@ suite("stream_load") {
     assertTrue(before_cluster0_load_rows < after_cluster0_load_rows)
     assertTrue(before_cluster0_flush < after_cluster0_flush)
 
-    assertTrue(before_cluster1_load_rows == after_cluster1_load_rows)
-    assertTrue(before_cluster1_flush == after_cluster1_flush)
+    checkWrites5(0)
     } finally {
     sql "SET PROPERTY 'default_cloud_cluster' = ''"
     sql """ drop table if exists ${tableName3} """

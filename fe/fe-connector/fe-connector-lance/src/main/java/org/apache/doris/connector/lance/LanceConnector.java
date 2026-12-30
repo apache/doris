@@ -54,7 +54,8 @@ public final class LanceConnector implements Connector {
      */
     private static final Set<ConnectorCapability> CAPABILITIES =
             Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
-                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL,
+                    ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE));
 
     private final LanceCatalogProperties props;
     private final ConnectorContext context;
@@ -67,7 +68,8 @@ public final class LanceConnector implements Connector {
     private LanceConnector(LanceCatalogProperties props, ConnectorContext context) {
         this(props, context, new LanceCatalogClient(props,
                 () -> context.getStorageContext().getStorageProperties(),
-                () -> LanceConf.arrowMemoryLimitBytes(context)));
+                () -> LanceConf.arrowMemoryLimitBytes(context),
+                () -> LanceConf.zoneMapPruningMaxBytes(context)));
     }
 
     /** Over a catalog client built by the caller, which tests give recording resources. */

@@ -267,18 +267,18 @@ TEST_F(ColumnReaderCacheTest, RebuildAfterOrdinalLoadFailure) {
                          .call([] { return Status::IOError("injected ordinal read failure"); })
                          .ok());
     OrdinalIndexReader* ordinal = nullptr;
-    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_FALSE(failed->healthy_status().ok());
 
     std::shared_ptr<ColumnReader> replacement;
     ASSERT_TRUE(_cache->get_column_reader(1, &replacement, &_stats).ok());
     ASSERT_NE(failed, replacement);
     EXPECT_TRUE(replacement->healthy_status().ok());
-    EXPECT_TRUE(replacement->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_TRUE(replacement->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_NE(ordinal, nullptr);
 
     // Late use of an old shared_ptr must not poison or remove its replacement.
-    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     std::shared_ptr<ColumnReader> cached;
     ASSERT_TRUE(_cache->get_column_reader(1, &cached, &_stats).ok());
     EXPECT_EQ(cached, replacement);
@@ -385,7 +385,7 @@ TEST_F(ColumnReaderCacheTest, ChildFailureInvalidatesCachedParentAndPath) {
                          .call([] { return Status::IOError("injected child index failure"); })
                          .ok());
     OrdinalIndexReader* ordinal = nullptr;
-    EXPECT_FALSE(child->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(child->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_FALSE(parent->healthy_status().ok());
     EXPECT_FALSE(ancestor->healthy_status().ok());
     EXPECT_TRUE(parent->_healthy_status.status().ok());
@@ -756,8 +756,7 @@ TEST_F(ColumnReaderCacheTest, DifferentColumnTypes) {
     EXPECT_EQ(readers.size(), config::max_segment_partial_column_cache_size);
 }
 
-// Test cache with node_hint parameter
-TEST_F(ColumnReaderCacheTest, NodeHintParameter) {
+TEST_F(ColumnReaderCacheTest, ResolvedAndUnresolvedVariantPaths) {
     setup_column_uid_mapping(1, 0);
 
     ColumnMetaPB variant_meta, subcol_meta;
@@ -769,23 +768,24 @@ TEST_F(ColumnReaderCacheTest, NodeHintParameter) {
     subcol_meta.set_unique_id(2);
     subcol_meta.set_encoding(get_v2_default_encoding(static_cast<FieldType>(subcol_meta.type())));
     subcol_meta.mutable_indexes()->Add()->set_type(ORDINAL_INDEX);
+    PathInData("v.hint_field").to_protobuf(subcol_meta.mutable_column_path_info(), 1);
     setup_segment_footer({variant_meta, subcol_meta});
-
-    // Create node hint
-    SubcolumnColumnMetaInfo::Node node_hint(SubcolumnColumnMetaInfo::Node::SCALAR);
-    node_hint.data.footer_ordinal = 1;
-    node_hint.path = PathInData("hint_field");
 
     PathInData path("hint_field");
     std::shared_ptr<ColumnReader> reader;
-    Status status = _cache->get_path_column_reader(1, path, &reader, &_stats, &node_hint);
+    // A resolved miss must skip the inline lookup. An unresolved request from
+    // Segment must still look up the path under the metadata lock.
+    auto status = _cache->get_path_column_reader(1, path, &reader, &_stats, -1);
     EXPECT_TRUE(status.is<ErrorCode::NOT_FOUND>());
     EXPECT_EQ(reader, nullptr);
-
-    // Test cache hit
-    status = _cache->get_path_column_reader(1, path, &reader, &_stats, &node_hint);
-    EXPECT_TRUE(status.is<ErrorCode::NOT_FOUND>());
-    EXPECT_EQ(reader, nullptr);
+    ASSERT_TRUE(_cache->get_path_column_reader(1, path, &reader, &_stats).ok());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->get_meta_type(), FieldType::OLAP_FIELD_TYPE_STRING);
+    _cache->_erase_if_same({1, path}, reader);
+    std::shared_ptr<ColumnReader> cached;
+    ASSERT_TRUE(_cache->get_path_column_reader(1, path, &cached, &_stats, 1).ok());
+    ASSERT_NE(cached, nullptr);
+    EXPECT_EQ(cached->get_meta_type(), FieldType::OLAP_FIELD_TYPE_STRING);
 }
 
 // Test cache performance under load

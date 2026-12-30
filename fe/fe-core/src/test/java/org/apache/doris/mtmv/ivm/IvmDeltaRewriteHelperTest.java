@@ -53,6 +53,8 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
 
@@ -332,12 +334,42 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Plan finalized = helper.finalizeQuery(Pair.of(deltaPlan, ImmutableList.of(adapterProject)),
                 new IvmDeltaRewriteResult(deltaPlan, dmlFactorSlot, seqSlot, 0), ctx);
         LogicalProject<?> rewrittenAdapter = Assertions.assertInstanceOf(LogicalProject.class, finalized);
-        Expression rewrittenDtv1 = findAliasChild(rewrittenAdapter, "dtv1");
-        Expression rewrittenRowId = findAliasChild(rewrittenAdapter, Column.IVM_ROW_ID_COL);
-        Assertions.assertInstanceOf(Cast.class, rewrittenDtv1);
-        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenDtv1.getDataType());
-        Assertions.assertInstanceOf(Cast.class, rewrittenRowId);
-        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenRowId.getDataType());
+        LogicalProject<?> deleteSignProject = Assertions.assertInstanceOf(
+                LogicalProject.class, rewrittenAdapter.child());
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT,
+                helper.findSlotByName(rewrittenAdapter.getOutput(), "dtv1").getDataType());
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT,
+                helper.findSlotByName(rewrittenAdapter.getOutput(), Column.IVM_ROW_ID_COL).getDataType());
+        Expression castDtv1 = findAliasChild(deleteSignProject, "dtv1");
+        Expression castRowId = findAliasChild(deleteSignProject, Column.IVM_ROW_ID_COL);
+        Assertions.assertInstanceOf(Cast.class, castDtv1);
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, castDtv1.getDataType());
+        Assertions.assertInstanceOf(Cast.class, castRowId);
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, castRowId.getDataType());
+    }
+
+    @Test
+    void testFinalizeQueryDryRunCoercesNullColumnToTargetType() {
+        Slot rowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, false);
+        Slot nullValSlot = new SlotReference("v", NullType.INSTANCE, true);
+        Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, IntegerType.INSTANCE, false);
+        Slot seqSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(121),
+                ImmutableList.of(rowIdSlot, nullValSlot, dmlFactorSlot, seqSlot));
+
+        Slot mvRowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, false);
+        Slot mvValSlot = new SlotReference("v", TinyIntType.INSTANCE, true);
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(mvRowIdSlot, mvValSlot));
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
+
+        Plan finalized = helper.finalizeQuery(Pair.of(deltaPlan, ImmutableList.of()),
+                new IvmDeltaRewriteResult(deltaPlan, dmlFactorSlot, seqSlot, 0), ctx);
+        LogicalProject<?> dryRunProject = Assertions.assertInstanceOf(LogicalProject.class, finalized);
+        Assertions.assertEquals(TinyIntType.INSTANCE,
+                helper.findSlotByName(dryRunProject.getOutput(), "v").getDataType());
+        Expression coercedVal = findAliasChild(dryRunProject, "v");
+        Assertions.assertInstanceOf(Cast.class, coercedVal);
+        Assertions.assertEquals(TinyIntType.INSTANCE, coercedVal.getDataType());
     }
 
     private LogicalOlapScan buildScanWithHiddenColumns() {

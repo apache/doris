@@ -29,7 +29,10 @@ import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshContext.PreparedPartitionSnapshots;
 
@@ -142,6 +145,28 @@ public class MTMVPartitionUtilTest {
     public void tearDown() {
         mtmvUtilStatic.close();
         refreshContextStatic.close();
+    }
+
+    @Test
+    public void partitionAlignmentUsesTheSourceColumnOfTheRefreshSnapshot() throws AnalysisException {
+        MvccSnapshot pin = Mockito.mock(MvccSnapshot.class);
+        Column oldColumn = new Column("old_time", ScalarType.createDatetimeV2Type(6));
+        Column newColumn = new Column("new_time", ScalarType.createDatetimeV2Type(6));
+        Mockito.when(baseOlapTable.getPartitionColumns(Optional.empty())).thenReturn(List.of(oldColumn));
+        Mockito.when(baseOlapTable.getPartitionColumns(Optional.of(pin))).thenReturn(List.of(newColumn));
+        MTMVPartitionInfo info = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE);
+        info.setPctInfos(List.of(new BaseColInfo(oldColumn.getName(), new BaseTableInfo(baseOlapTable))));
+        RelatedPartitionDescResult result =
+                new RelatedPartitionDescResult(Map.of(new MvccTableInfo(baseOlapTable), pin));
+        result.setItems(Map.of(baseOlapTable, Map.of()));
+        Map<String, String> properties = Map.of(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT, "1");
+        for (MTMVRelatedPartitionDescGeneratorService generator : List.of(
+                new MTMVRelatedPartitionDescSyncLimitGenerator(),
+                new MTMVRelatedPartitionDescOnePartitionColGenerator())) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> generator.apply(info, properties, result, List.of(oldColumn), Map.of()));
+            Assertions.assertTrue(error.getMessage().contains("old_time"));
+        }
     }
 
     @Test

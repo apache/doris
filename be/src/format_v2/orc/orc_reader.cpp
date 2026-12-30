@@ -733,6 +733,10 @@ Status find_projected_minmax_leaf_in_type(const ::orc::Type& type,
                                           const format::LocalColumnIndex& projection,
                                           const ::orc::Type** leaf_type) {
     DORIS_CHECK(leaf_type != nullptr);
+    if (projection.timestamp_ns) {
+        return Status::NotSupported(
+                "ORC timestamp statistics cannot distinguish Paimon nanoseconds");
+    }
     if (projection.is_full() || projection.children.empty()) {
         if (type.getSubtypeCount() > 0) {
             return Status::NotSupported(
@@ -792,11 +796,11 @@ class OrcTimestampReadPlan {
 public:
     void configure(const ::orc::Type& file_schema,
                    const std::vector<format::LocalColumnId>& read_columns,
-                   const cctz::time_zone& session_timezone) {
+                   const cctz::time_zone& session_timezone, bool projected_nanos) {
         _context = OrcTimestampDecodeContext(session_timezone);
         // An unprojected NANOS sibling can affect the SDK's ordinary timestamp decoding.
         const bool needs_writer_timezone =
-                orc_serde_utils::has_nanosecond_timestamp(file_schema) &&
+                (projected_nanos || orc_serde_utils::has_nanosecond_timestamp(file_schema)) &&
                 std::ranges::any_of(read_columns, [&](const auto column_id) {
                     return !is_virtual_column(column_id) &&
                            has_timestamp(*file_schema.getSubtype(column_id.value()), false);
@@ -1560,6 +1564,9 @@ int64_t OrcReader::get_total_rows() const {
 
 DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type,
                                               const format::LocalColumnIndex* projection) const {
+    if (projection && projection->timestamp_ns && type.getKind() == ::orc::TIMESTAMP) {
+        return make_nullable(std::make_shared<DataTypeTimeStampNs>());
+    }
     switch (type.getKind()) {
     case ::orc::TypeKind::LIST:
         return make_nullable(_convert_list_to_doris_type(type, projection));
@@ -1657,7 +1664,17 @@ DataTypePtr OrcReader::_convert_primitive_to_doris_type(const ::orc::Type& type)
 // descendant, including children without an explicit entry in the request.
 static const format::LocalColumnIndex* orc_child_projection(
         const format::LocalColumnIndex* projection, int32_t index) {
-    return is_full_projection(projection) ? projection : find_child_projection(projection, index);
+    if (!projection || projection->children.empty()) {
+        return is_full_projection(projection) ? projection : nullptr;
+    }
+    // Full projections may still carry timestamp overrides for individual children.
+    for (const auto& child : projection->children) {
+        if (child.local_id() == index) {
+            return &child;
+        }
+    }
+    static const auto full = format::LocalColumnIndex::local(0);
+    return projection->is_full() ? &full : nullptr;
 }
 
 DataTypePtr OrcReader::_convert_list_to_doris_type(
@@ -1679,8 +1696,9 @@ DataTypePtr OrcReader::_convert_map_to_doris_type(
     DORIS_CHECK(key_type != nullptr);
     DORIS_CHECK(value_type != nullptr);
     const auto full_key = format::LocalColumnIndex::local(0);
+    const auto* key = orc_child_projection(projection, 0);
     return std::make_shared<DataTypeMap>(
-            _convert_to_doris_type(*key_type, projection ? &full_key : nullptr),
+            _convert_to_doris_type(*key_type, projection && !key ? &full_key : key),
             _convert_to_doris_type(*value_type, orc_child_projection(projection, 1)));
 }
 
@@ -2010,7 +2028,12 @@ static void configure_whole_orc_columns(const ::orc::Type& root,
     }
 }
 
+static bool projects_timestamp_ns(const format::LocalColumnIndex& column) {
+    return column.timestamp_ns || std::ranges::any_of(column.children, projects_timestamp_ns);
+}
+
 Status OrcReader::_configure_row_reader_projection() {
+    bool projected_nanos = false;
     const auto num_fields = static_cast<int32_t>(_state->root_type->getSubtypeCount());
     bool has_complex_projection = false;
     for (const auto file_column_id : _state->read_columns) {
@@ -2022,10 +2045,11 @@ Status OrcReader::_configure_row_reader_projection() {
         }
         const auto* projection = find_request_projection(*_request, file_column_id);
         DORIS_CHECK(projection != nullptr);
+        projected_nanos = projected_nanos || projects_timestamp_ns(*projection);
         has_complex_projection = has_complex_projection || !projection->is_full();
     }
-    _state->timestamp_plan.configure(*_state->root_type, _state->read_columns,
-                                     _state->timezone_obj);
+    _state->timestamp_plan.configure(*_state->root_type, _state->read_columns, _state->timezone_obj,
+                                     projected_nanos);
     auto filter_projections = _request->predicate_columns;
     if (_state->orc_lazy_read_enabled) {
         for (const auto column_id : _state->read_columns) {

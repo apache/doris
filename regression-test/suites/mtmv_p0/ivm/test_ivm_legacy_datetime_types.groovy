@@ -35,11 +35,14 @@ suite("test_ivm_legacy_datetime_types") {
     sql """drop materialized view if exists mv_ivm_legacy_hidden_agg"""
     sql """drop materialized view if exists mv_ivm_legacy_collect_null"""
     sql """drop materialized view if exists mv_ivm_legacy_array_agg_null"""
+    sql """drop materialized view if exists mv_ivm_legacy_lambda_agg"""
     sql """drop materialized view if exists mv_ivm_legacy_swapped_keys"""
     sql """drop materialized view if exists mv_ivm_legacy_nested_rowid_alias"""
+    sql """drop materialized view if exists mv_ivm_legacy_full_keys_char_alias"""
     sql """drop table if exists t_ivm_legacy_dt"""
     sql """drop table if exists t_ivm_legacy_swapped_keys"""
     sql """drop table if exists t_ivm_legacy_nested_rowid"""
+    sql """drop table if exists t_ivm_legacy_char_keys"""
 
     sql """
         CREATE TABLE t_ivm_legacy_dt (
@@ -116,6 +119,30 @@ suite("test_ivm_legacy_datetime_types") {
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_agg_funcs")
     order_qt_agg_funcs_complete """SELECT grp, min_dt, max_dt, array_sort(dt_list) FROM mv_ivm_legacy_agg_funcs"""
+    // Verify storage conversion is active: base table stores DATETIMEV1 while MV visible & hidden state columns store DATETIMEV2(0)
+    def baseExplain = sql("""EXPLAIN VERBOSE SELECT dtv1 FROM t_ivm_legacy_dt""").collect { it[0].toString() }.join("\n")
+    assertTrue(baseExplain.contains("col=dtv1") && baseExplain.contains("type=datetime,"),
+            "Expected base table dtv1 to be legacy DATETIMEV1, got:\n${baseExplain}")
+    def mvDetExplain = sql("""EXPLAIN VERBOSE SELECT dtv1 FROM mv_ivm_legacy_det""").collect { it[0].toString() }.join("\n")
+    assertTrue(mvDetExplain.contains("col=dtv1") && mvDetExplain.contains("type=datetimev2(0),"),
+            "Expected MV visible dtv1 to be converted to DATETIMEV2(0), got:\n${mvDetExplain}")
+    sql """SET show_hidden_columns = true"""
+    try {
+        def mvAggExplain = sql("""
+            EXPLAIN VERBOSE SELECT min_dt, __DORIS_IVM_AGG_0_MIN_TOPK_COL__, __DORIS_IVM_AGG_0_MIN_TOPK_BOUND_COL__
+            FROM mv_ivm_legacy_agg_funcs
+        """).collect { it[0].toString() }.join("\n")
+        assertTrue(mvAggExplain.contains("col=min_dt") && mvAggExplain.contains("type=datetimev2(0),"),
+                "Expected MV visible min_dt to be DATETIMEV2(0), got:\n${mvAggExplain}")
+        assertTrue(mvAggExplain.contains("col=__DORIS_IVM_AGG_0_MIN_TOPK_COL__")
+                && mvAggExplain.contains("type=array<struct<value:datetimev2(0),count:bigint>>,"),
+                "Expected MV hidden top-K state to be array<struct<value:datetimev2(0),count:bigint>>, got:\n${mvAggExplain}")
+        assertTrue(mvAggExplain.contains("col=__DORIS_IVM_AGG_0_MIN_TOPK_BOUND_COL__")
+                && mvAggExplain.contains("type=datetimev2(0),"),
+                "Expected MV hidden bound state to be DATETIMEV2(0), got:\n${mvAggExplain}")
+    } finally {
+        sql """SET show_hidden_columns = false"""
+    }
     ivm_hidden_qt("order_agg_funcs_bound_complete", """
         SELECT grp, min_dt, max_dt,
                __DORIS_IVM_AGG_0_MIN_TOPK_COL__, __DORIS_IVM_AGG_0_MIN_TOPK_BOUND_COL__,
@@ -160,6 +187,18 @@ suite("test_ivm_legacy_datetime_types") {
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_array_agg_null")
     order_qt_array_agg_null_complete """SELECT grp, array_sort(dt_arr) FROM mv_ivm_legacy_array_agg_null"""
+
+    // 7b. Bound lambda consuming converted COLLECT_LIST(dtv1) with nested-column pruning disabled
+    sql """
+        CREATE MATERIALIZED VIEW mv_ivm_legacy_lambda_agg
+        BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(grp) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT grp, array_sort(ARRAY_MAP(x -> x, COLLECT_LIST(dtv1))) AS mapped_dts
+        FROM t_ivm_legacy_dt GROUP BY grp
+    """
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_lambda_agg")
+    order_qt_lambda_agg_complete """SELECT grp, mapped_dts FROM mv_ivm_legacy_lambda_agg"""
 
     // Apply DML (UPDATE + INSERT + DELETE, retracting both min and max extremes and one NULL in grp=1)
     // and run INCREMENTAL refresh on all MVs
@@ -208,6 +247,11 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_array_agg_null")
     assertLastRefreshMethod("mv_ivm_legacy_array_agg_null", "INCREMENTAL")
     order_qt_array_agg_null_incr """SELECT grp, array_sort(dt_arr) FROM mv_ivm_legacy_array_agg_null"""
+
+    sql """REFRESH /*+ SET_VAR(enable_prune_nested_column=false) */ MATERIALIZED VIEW mv_ivm_legacy_lambda_agg INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_lambda_agg")
+    assertLastRefreshMethod("mv_ivm_legacy_lambda_agg", "INCREMENTAL")
+    order_qt_lambda_agg_incr """SELECT grp, mapped_dts FROM mv_ivm_legacy_lambda_agg"""
 
     // 6. Swapped legacy DATETIMEV1 group key aliases with ivm_use_full_keys
     sql """
@@ -289,4 +333,55 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_nested_rowid_alias")
     assertLastRefreshMethod("mv_ivm_legacy_nested_rowid_alias", "INCREMENTAL")
     order_qt_nested_rowid_incr """SELECT v FROM mv_ivm_legacy_nested_rowid_alias"""
+
+    // 9. Aliased computed CHAR(3) key with embedded NUL under ivm_use_full_keys=true
+    sql """SET use_max_length_of_varchar_in_ctas = false"""
+    try {
+        sql """
+            CREATE TABLE t_ivm_legacy_char_keys (
+                id INT NOT NULL,
+                grp INT,
+                v VARCHAR(10)
+            ) UNIQUE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                'replication_num' = '1',
+                'enable_unique_key_merge_on_write' = 'true',
+                'changelog.enable' = 'true',
+                'changelog.need_historical_value' = 'true'
+            )
+        """
+        sql """
+            INSERT INTO t_ivm_legacy_char_keys
+            SELECT 1, 1, CONCAT('a', CHAR(0), 'b')
+        """
+        sql """
+            CREATE MATERIALIZED VIEW mv_ivm_legacy_full_keys_char_alias
+            BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+            DISTRIBUTED BY HASH(grp) BUCKETS 1
+            PROPERTIES (
+                'replication_num' = '1',
+                'ivm_use_full_keys' = 'true'
+            )
+            AS SELECT grp, raw_key AS grp_key, COUNT(*) AS n
+            FROM (
+                SELECT grp, element_at(CAST(ARRAY(v) AS ARRAY<CHAR(3)>), 1) AS raw_key
+                FROM t_ivm_legacy_char_keys
+            ) s
+            GROUP BY grp, raw_key
+        """
+        waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_full_keys_char_alias")
+        order_qt_char_alias_complete """SELECT grp, grp_key, n FROM mv_ivm_legacy_full_keys_char_alias"""
+
+        sql """
+            INSERT INTO t_ivm_legacy_char_keys
+            SELECT 2, 1, CONCAT('a', CHAR(0), 'b')
+        """
+        sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_full_keys_char_alias INCREMENTAL"""
+        waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_full_keys_char_alias")
+        assertLastRefreshMethod("mv_ivm_legacy_full_keys_char_alias", "INCREMENTAL")
+        order_qt_char_alias_incr """SELECT grp, grp_key, n FROM mv_ivm_legacy_full_keys_char_alias"""
+    } finally {
+        sql """SET use_max_length_of_varchar_in_ctas = true"""
+    }
 }

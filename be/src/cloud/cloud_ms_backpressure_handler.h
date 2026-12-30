@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "cloud/cloud_throttle_state_machine.h"
+#include "common/status.h"
 #include "util/countdown_latch.h"
 #include "util/thread.h"
 
@@ -96,6 +97,8 @@ public:
     TableRpcQpsRegistry(std::chrono::milliseconds cleanup_interval,
                         std::chrono::milliseconds inactive_timeout);
     ~TableRpcQpsRegistry();
+
+    Status start_cleanup_thread();
 
     // Record one RPC call for the given table
     void record(LoadRelatedRpc rpc_type, int64_t table_id);
@@ -189,6 +192,8 @@ class MSBackpressureHandler {
 public:
     MSBackpressureHandler(TableRpcQpsRegistry* qps_registry, TableRpcThrottler* throttler);
     ~MSBackpressureHandler();
+
+    Status start_tick_thread();
 
     // Called when receiving MS_BUSY response
     // Returns true if throttle upgrade was triggered

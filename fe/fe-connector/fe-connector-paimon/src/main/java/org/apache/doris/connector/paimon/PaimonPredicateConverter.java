@@ -43,8 +43,11 @@ import org.apache.paimon.types.TimestampType;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -62,16 +65,22 @@ public class PaimonPredicateConverter {
     private final List<String> fieldNames;
     private final List<DataType> fieldTypes;
     private final boolean dropTimestampPredicates;
+    private final Set<String> residualColumns;
 
     public PaimonPredicateConverter(RowType rowType) {
         this(rowType, false);
     }
 
     public PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates) {
+        this(rowType, dropTimestampPredicates, Set.of());
+    }
+
+    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, Set<String> residualColumns) {
+        this.residualColumns = residualColumns;
         this.builder = new PredicateBuilder(rowType);
         this.dropTimestampPredicates = dropTimestampPredicates;
         this.fieldNames = rowType.getFields().stream()
-                .map(f -> f.name().toLowerCase())
+                .map(f -> f.name().toLowerCase(Locale.ROOT))
                 .collect(Collectors.toList());
         this.fieldTypes = rowType.getFields().stream()
                 .map(DataField::type)
@@ -154,11 +163,11 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) left;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
         ConnectorLiteral literal = (ConnectorLiteral) right;
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -204,10 +213,10 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) valueExpr;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -232,10 +241,10 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) operand;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -252,30 +261,39 @@ public class PaimonPredicateConverter {
                 || !(patternExpr instanceof ConnectorLiteral)) {
             return null;
         }
-        if (dropTimestampPredicates && isTimestampColumn((ConnectorColumnRef) valueExpr)) {
+        if (requiresResidual((ConnectorColumnRef) valueExpr)) {
             return null;
         }
         int idx = fieldNames.indexOf(
-                ((ConnectorColumnRef) valueExpr).getColumnName().toLowerCase());
+                ((ConnectorColumnRef) valueExpr).getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
-        String pattern = ((ConnectorLiteral) patternExpr).getValue().toString();
-        String prefix = literalPrefixOrNull(pattern);
+        // A NULL pattern has no literal prefix. Leave its three-valued result to Doris.
+        Object pattern = ((ConnectorLiteral) patternExpr).getValue();
+        if (!(pattern instanceof String)) {
+            return null;
+        }
+        String prefix = literalPrefixOrNull((String) pattern);
         if (prefix == null) {
             return null;
         }
         return builder.startsWith(idx, BinaryString.fromString(prefix));
     }
 
-    private boolean isTimestampColumn(ConnectorColumnRef column) {
-        int idx = fieldNames.indexOf(column.getColumnName().toLowerCase());
+    private boolean requiresResidual(ConnectorColumnRef column) {
+        if (!dropTimestampPredicates && residualColumns.isEmpty()) {
+            return false;
+        }
+        int idx = fieldNames.indexOf(column.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return false;
         }
-        DataTypeRoot root = fieldTypes.get(idx).getTypeRoot();
-        return root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+        DataType type = fieldTypes.get(idx);
+        DataTypeRoot root = type.getTypeRoot();
+        return (dropTimestampPredicates && (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
+                || residualColumns.contains(fieldNames.get(idx));
     }
 
     /**
@@ -317,6 +335,20 @@ public class PaimonPredicateConverter {
         return body;
     }
 
+    private static Long exactInteger(Object value) {
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            return ((Number) value).longValue();
+        }
+        if (value instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) value).longValueExact();
+            } catch (ArithmeticException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     /**
      * Convert a ConnectorLiteral's value to the appropriate Paimon-typed object.
      */
@@ -330,17 +362,32 @@ public class PaimonPredicateConverter {
             case BOOLEAN:
                 return value instanceof Boolean ? value : null;
             case TINYINT:
-                return value instanceof Number ? ((Number) value).byteValue() : null;
             case SMALLINT:
-                return value instanceof Number ? ((Number) value).shortValue() : null;
             case INTEGER:
-                return value instanceof Number ? ((Number) value).intValue() : null;
             case BIGINT:
-                return value instanceof Number ? ((Number) value).longValue() : null;
+                // A wrapped or truncated bound can prune matching files (e.g. tiny < 128
+                // would become tiny < -128). The residual cannot recover those files.
+                Long integer = exactInteger(value);
+                if (integer == null) {
+                    return null;
+                }
+                if (root == DataTypeRoot.TINYINT) {
+                    return integer.byteValue() == integer.longValue() ? integer.byteValue() : null;
+                }
+                if (root == DataTypeRoot.SMALLINT) {
+                    return integer.shortValue() == integer.longValue() ? integer.shortValue() : null;
+                }
+                if (root == DataTypeRoot.INTEGER) {
+                    return integer.intValue() == integer.longValue() ? integer.intValue() : null;
+                }
+                return integer;
             case FLOAT:
                 return null;
             case DOUBLE:
-                return value instanceof Number ? ((Number) value).doubleValue() : null;
+                // Java file statistics order -0.0 before +0.0. Doris equates both signs, so even
+                // an inclusive bound or an IN list can discard matching files before the residual.
+                return value instanceof Number && ((Number) value).doubleValue() != 0.0d
+                        ? ((Number) value).doubleValue() : null;
             case DECIMAL:
                 if (value instanceof BigDecimal) {
                     BigDecimal bd = (BigDecimal) value;
@@ -357,10 +404,15 @@ public class PaimonPredicateConverter {
                 }
                 return null;
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                // Doris truncates source nanoseconds to DATETIMEV2(6). Exact source comparisons
-                // would reject rows that become equal after that truncation, so keep them residual.
-                if (((TimestampType) paimonType).getPrecision() > 6) {
-                    return null;
+                // Connector TIMESTAMP_NS literals use the canonical wall-clock string. Converting
+                // through an instant or epoch milliseconds would change the pruning boundary.
+                if (((TimestampType) paimonType).getPrecision() > 6 && value instanceof String text
+                        && "TIMESTAMP_NS".equals(literal.getType().getTypeName())) {
+                    try {
+                        return Timestamp.fromLocalDateTime(LocalDateTime.parse(text.replace(' ', 'T')));
+                    } catch (DateTimeParseException ignored) {
+                        return null;
+                    }
                 }
                 // Preserve the complete wall-clock value: narrowing it to epoch milliseconds can
                 // make Paimon prune every file matching a non-millisecond-aligned predicate.

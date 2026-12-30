@@ -15,3 +15,7 @@ same-name nullable destinations with FE defaults, explicit NULL and missing fiel
 nested bytes next to an INT-to-BIGINT widening, boolean arrays, FLOAT/DOUBLE
 nonfinite values, and the two-argument JSON error-to-value parser. The standalone
 P0 suite asserts stored values in both strict modes and both HTTP transfer modes.
+
+`scalar_views.avro` pairs top-level booleans with a two-byte value ending
+in NUL, an empty byte sequence and SQL NULL. The suite compares the stored
+VARIANT types with an independently parsed JSON boolean.

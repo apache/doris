@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_bitmap64_dv", "p0,external") {
+suite("test_paimon_rust_bitmap64_dv", "p0,external,nonConcurrent") {
     if (!context.config.otherConfigs.get("enablePaimonTest")?.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
         return
@@ -28,7 +28,7 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
     def originalV2 = sql("SELECT @@enable_file_scanner_v2")[0][0]
     def originalJni = sql("SELECT @@force_jni_scanner")[0][0]
     def originalProfile = sql("SELECT @@enable_profile")[0][0]
-    try {
+    try (def point = paimonRustReaderPoint("test_paimon_rust_bitmap64_dv")) {
         sql "DROP CATALOG IF EXISTS test_paimon_rust_bitmap64_dv"
         sql """CREATE CATALOG test_paimon_rust_bitmap64_dv PROPERTIES (
                 'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',
@@ -51,6 +51,19 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
                 "DELETE must leave a physical bitmap64 deletion vector")
         sql "SET enable_profile=true"
         sql "SET enable_file_scanner_v2=true"
+        checkPaimonReaders { check ->
+            check("SELECT id,payload FROM deleted_rows ORDER BY id", [[1,10],[3,null],[4,40]],
+                    ["parquet"], ["rust"])
+            check("SELECT payload FROM deleted_rows WHERE id=2", [])
+            check("SELECT id FROM deleted_rows WHERE payload=20 OR payload IS NULL", [[3]])
+            check("SELECT id FROM deleted_rows ORDER BY id LIMIT 1 OFFSET 1", [[3]])
+            for (boolean pushDown : [false, true]) {
+                sql "set enable_push_down_no_group_agg=${pushDown}"
+                check("SELECT count(*) FROM deleted_rows", [[3]])
+                check("SELECT count(payload) FROM deleted_rows", [[2]])
+                check("SELECT count(*) FROM deleted_rows WHERE id=2", [[0]])
+            }
+        }
         def profiles = new ProfileAction(context)
         for (int rust : [0, 1]) {
             sql "SET enable_paimon_rust_reader=${rust}"

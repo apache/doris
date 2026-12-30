@@ -17,12 +17,16 @@
 
 suite("test_ngram_max_diff_custom_analyzer", "p0") {
     def defaultLimitTokenizer = "test_ngram_default_limit_tokenizer"
-    def ngramTokenizer = "test_ngram_1_8_tokenizer"
-    def ngramAnalyzer = "test_ngram_1_8_analyzer"
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def ngramTokenizer = "test_ngram_1_8_tokenizer_${runId}"
+    def ngramAnalyzer = "test_ngram_1_8_analyzer_${runId}"
+    def cleanup = {
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${ngramAnalyzer}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${ngramTokenizer}"
+    }
+    onFail { cleanup() }
 
-    try_sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${ngramAnalyzer}"
     try_sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${defaultLimitTokenizer}"
-    try_sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${ngramTokenizer}"
 
     test {
         sql """
@@ -37,7 +41,7 @@ suite("test_ngram_max_diff_custom_analyzer", "p0") {
     }
 
     sql """
-        CREATE INVERTED INDEX TOKENIZER IF NOT EXISTS ${ngramTokenizer}
+        CREATE INVERTED INDEX TOKENIZER ${ngramTokenizer}
         PROPERTIES (
             "type" = "ngram",
             "min_gram" = "1",
@@ -46,24 +50,13 @@ suite("test_ngram_max_diff_custom_analyzer", "p0") {
         )
     """
     sql """
-        CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${ngramAnalyzer}
+        CREATE INVERTED INDEX ANALYZER ${ngramAnalyzer}
         PROPERTIES ("tokenizer" = "${ngramTokenizer}")
     """
 
-    int maxRetry = 30
-    Exception lastException = null
-    for (int i = 0; i < maxRetry; i++) {
-        try {
-            sql """SELECT TOKENIZE('probe', '"analyzer"="${ngramAnalyzer}"')"""
-            lastException = null
-            break
-        } catch (Exception e) {
-            lastException = e
-            sleep(1000)
-        }
-    }
-    assertTrue(lastException == null,
-            "Analyzer ${ngramAnalyzer} was not ready: ${lastException?.message}")
+    waitAnalyzerReady(ngramAnalyzer)
 
-    qt_ngram_tokens """SELECT TOKENIZE('abcdefgh', '"analyzer"="${ngramAnalyzer}"')"""
+    qt_ngram_tokens """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+        TOKENIZE('abcdefgh', '"analyzer"="${ngramAnalyzer}"')"""
+    cleanup()
 }

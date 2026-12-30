@@ -542,8 +542,9 @@ DataTypePtr apply_projection_timestamp_semantics(ParquetColumnSchema* column_sch
             auto target = TYPE_DATETIMEV2;
             if (*projection.timestamp_is_adjusted_to_utc) {
                 target = TYPE_TIMESTAMPTZ;
-            } else if (column_schema->type != nullptr &&
-                       column_schema->type->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+            } else if (projection.timestamp_ns ||
+                       (column_schema->type != nullptr &&
+                        column_schema->type->get_primitive_type() == TYPE_TIMESTAMP_NS)) {
                 target = TYPE_TIMESTAMP_NS;
             }
             column_schema->type = DataTypeFactory::instance().create_data_type(
@@ -717,6 +718,8 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
         field->identifier = Field::create_field<TYPE_STRING>(column_schema.name);
     }
     field->local_id = column_schema.local_id;
+    field->has_unsupported_leaf = column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE &&
+                                  !column_schema.type_descriptor.unsupported_reason.empty();
     if (column_schema.can_decode_uuid()) {
         field->alternate_representation = format::FileValueRepresentation::UUID;
     }
@@ -733,6 +736,7 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     for (const auto& child : column_schema.children) {
         format::ColumnDefinition child_field;
         _fill_column_definition(*child, &child_field);
+        field->has_unsupported_leaf |= child_field.has_unsupported_leaf;
         field->children.push_back(std::move(child_field));
     }
 }

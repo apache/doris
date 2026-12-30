@@ -408,6 +408,11 @@ public class Config extends ConfigBase {
             + "thrift,mysql,http,arrowflight.")
     public static String tls_excluded_protocols = "";
 
+    @ConfField(description = "Comma-separated protocols for which supporting TLS providers skip server hostname "
+            + "verification while retaining certificate chain verification. Supported protocols depend on the "
+            + "provider. The built-in FE Thrift and BRPC clients ignore this setting.")
+    public static String tls_client_skip_hostname_verification_protocols = "";
+
     @ConfField(description = "Peer certificate DNS SAN allowlist for private protocols. Syntax: "
             + "protocol=dns1,dns2;... . Currently supported protocols are thrift and brpc.")
     public static String tls_peer_cert_required_san_dns = "";
@@ -2668,8 +2673,8 @@ public class Config extends ConfigBase {
 
     /**
      * Used by TokenManager to control the number of tokens keep in memory.
-     * One token will keep alive for {token_queue_size * token_generate_period_hour} hours.
-     * By defaults, one token will keep for 3 days.
+     * Number of activated tokens to retain. A pending token may temporarily exceed this limit.
+     * Tokens are removed by rotation, not by a wall-clock expiration time.
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_queue_size = 6;
@@ -2679,6 +2684,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_generate_period_hour = 12;
+
+    // Propagation delay after a pending internal token is first persisted, before activation.
+    @ConfField(mutable = true, masterOnly = true)
+    public static int token_rotation_wait_timeout_second = 60;
 
     /**
      * The secure local path of the FE node the place the data which will be loaded in doris.

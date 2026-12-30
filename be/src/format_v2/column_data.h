@@ -247,8 +247,7 @@ struct ColumnDefinition {
     int32_t local_id = -1;
     // Logical table column name. This is also the matching name for by-name file formats.
     std::string name;
-    // Historical or external names for the same logical field. Table formats such as Iceberg can
-    // use this to resolve partition path keys after column rename.
+    // Historical or external names for the same logical field in a physical file.
     std::vector<std::string> name_mapping {};
     // Distinguishes no table-level mapping from an explicit empty field mapping. The latter must
     // not fall back to the current name when matching fields in legacy files.
@@ -262,6 +261,9 @@ struct ColumnDefinition {
     std::optional<bool> decoded_nullable = std::nullopt;
     // Distinguish an empty predicate projection from the absence of predicate metadata.
     bool has_predicate_access_paths = false;
+    // A reader can expose a logical leaf in get_schema() even when it cannot decode it.
+    // Exclude its ancestors from optional full-column reads without blocking partial projections.
+    bool has_unsupported_leaf = false;
     DataTypePtr type;
     // Semantic nested children for this schema node.
     //
@@ -295,6 +297,8 @@ struct ColumnDefinition {
     // Logical timestamp semantic supplied by a table format when the physical encoding cannot
     // carry it (for example, Paimon TIMESTAMP versus TIMESTAMP_LTZ stored as INT96).
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
+    // Precision from a matched field. The file format decides whether it can override the file type.
+    bool timestamp_ns = false;
     // Partition columns are constants from split metadata and should not be matched against file
     // schema unless table-format logic explicitly asks for it.
     bool is_partition_key = false;
@@ -306,6 +310,12 @@ struct ColumnDefinition {
     ColumnType column_type = ColumnType::DATA_COLUMN;
 
     bool has_identifier() const { return !identifier.is_null(); }
+    // Identity split keys use current source names. Historical aliases of ID-bound fields
+    // describe physical files and may now name a different partition source.
+    bool accepts_partition_aliases() const {
+        return !has_name_mapping && !has_identifier_field_id();
+    }
+
     bool has_identifier_field_id() const { return identifier.get_type() == TYPE_INT; }
     bool has_identifier_name() const { return identifier.get_type() == TYPE_STRING; }
 
@@ -383,6 +393,7 @@ struct LocalColumnIndex {
     int32_t index = -1;
     ProjectionMode mode = ProjectionMode::FULL;
     std::vector<LocalColumnIndex> children {};
+    bool timestamp_ns = false;
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
     static LocalColumnIndex top_level(LocalColumnId column_id) {
@@ -484,6 +495,7 @@ inline void keep_only_semantic_children(LocalColumnIndex* projection) {
 inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColumnIndex& source) {
     DORIS_CHECK(target != nullptr);
     DORIS_CHECK(target->index == source.index);
+    target->timestamp_ns |= source.timestamp_ns;
     if (!target->timestamp_is_adjusted_to_utc.has_value()) {
         target->timestamp_is_adjusted_to_utc = source.timestamp_is_adjusted_to_utc;
     } else if (source.timestamp_is_adjusted_to_utc.has_value() &&

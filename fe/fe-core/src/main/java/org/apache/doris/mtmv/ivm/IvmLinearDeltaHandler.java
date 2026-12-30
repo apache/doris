@@ -19,6 +19,8 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -26,8 +28,10 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.UnaryPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -38,7 +42,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
-import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -138,7 +143,7 @@ class IvmLinearDeltaHandler {
                             inputSlot.getName()));
                 }
             }
-            newOutputs.add((NamedExpression) ExpressionUtils.replace(output, childOutputMapping));
+            newOutputs.add((NamedExpression) replaceChildSlots(output, childOutputMapping));
         }
         newOutputs.add(child.dmlFactorSlot);
         newOutputs.add(child.sequenceSlot);
@@ -147,6 +152,81 @@ class IvmLinearDeltaHandler {
         Slot newSequence = helper.findSlotByName(newProject.getOutput(), Column.SEQUENCE_COL);
         return Optional.of(new IvmDeltaRewriteResult(newProject, newDmlFactor, newSequence,
                 child.maxDeltaIndex, child.ownedHiddenStateNames));
+    }
+
+    /**
+     * Replaces references to child slots while keeping bound {@link Lambda} parameter slots and
+     * parent coercions consistent when an aggregate apply child emits a converted MV storage type
+     * (e.g. {@code ARRAY<DATETIMEV2(0)>} in place of {@code ARRAY<DATETIMEV1>}).
+     */
+    private Expression replaceChildSlots(Expression expr, Map<Slot, Slot> slotMapping) {
+        if (expr instanceof Slot) {
+            return slotMapping.getOrDefault(expr, (Slot) expr);
+        }
+        if (expr instanceof Lambda) {
+            Lambda lambda = (Lambda) expr;
+            List<ArrayItemReference> oldArgs = lambda.getLambdaArguments();
+            List<ArrayItemReference> newArgs = new ArrayList<>(oldArgs.size());
+            Map<Slot, Slot> bodyMapping = slotMapping;
+            boolean argsChanged = false;
+            for (ArrayItemReference oldArg : oldArgs) {
+                ArrayItemReference newArg = (ArrayItemReference) replaceChildSlots(oldArg, slotMapping);
+                newArgs.add(newArg);
+                if (newArg != oldArg || !newArg.getDataType().equals(oldArg.getDataType())) {
+                    argsChanged = true;
+                    if (!newArg.getDataType().equals(oldArg.getDataType())) {
+                        if (bodyMapping == slotMapping) {
+                            bodyMapping = new HashMap<>(slotMapping);
+                        }
+                        bodyMapping.put(oldArg.toSlot(), newArg.toSlot());
+                    }
+                }
+            }
+            Expression oldBody = lambda.getLambdaFunction();
+            Expression newBody = replaceChildSlots(oldBody, bodyMapping);
+            if (!argsChanged && newBody == oldBody) {
+                return lambda;
+            }
+            return lambda.withLambdaFunctionArguments(newBody, newArgs);
+        }
+        List<Expression> children = expr.children();
+        if (children.isEmpty()) {
+            return expr;
+        }
+        List<Expression> newChildren = new ArrayList<>(children.size());
+        boolean changed = false;
+        boolean childTypeChanged = false;
+        for (Expression child : children) {
+            Expression newChild = replaceChildSlots(child, slotMapping);
+            newChildren.add(newChild);
+            if (newChild != child) {
+                changed = true;
+                if (!newChild.getDataType().equals(child.getDataType())) {
+                    childTypeChanged = true;
+                }
+            }
+        }
+        if (!changed) {
+            return expr;
+        }
+        Expression rewritten = expr.withChildren(newChildren);
+        if (childTypeChanged) {
+            rewritten = reCoerceAfterTypeChange(rewritten);
+        }
+        return rewritten;
+    }
+
+    private Expression reCoerceAfterTypeChange(Expression expr) {
+        if (expr instanceof ComparisonPredicate) {
+            return TypeCoercionUtils.processComparisonPredicate((ComparisonPredicate) expr);
+        }
+        if (expr instanceof ImplicitCastInputTypes) {
+            List<DataType> expectedInputTypes = ((ImplicitCastInputTypes) expr).expectedInputTypes();
+            if (!expectedInputTypes.isEmpty()) {
+                return TypeCoercionUtils.implicitCastInputTypes(expr, expectedInputTypes);
+            }
+        }
+        return expr;
     }
 
     Optional<IvmDeltaRewriteResult> rewriteFilter(LogicalFilter<? extends Plan> filter,

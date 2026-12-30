@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "core/field.h"
 #include "core/types.h"
 #include "core/value/decimalv2_value.h"
+#include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/vdatetime_value.h"
 #include "exprs/runtime_filter_expr.h"
@@ -551,6 +553,13 @@ PaimonRustPredicateConverter::_convert_literal(const VExprSPtr& expr,
         default:
             return std::nullopt;
         }
+        // The C binding narrows int_val with an unchecked cast based on the slot tag.
+        // Keep out-of-range comparisons and IN lists in the Doris residual.
+        if ((slot_primitive == TYPE_TINYINT && !std::in_range<int8_t>(value)) ||
+            (slot_primitive == TYPE_SMALLINT && !std::in_range<int16_t>(value)) ||
+            (slot_primitive == TYPE_INT && !std::in_range<int32_t>(value))) {
+            return std::nullopt;
+        }
         datum.int_val = value;
         switch (slot_primitive) {
         case TYPE_TINYINT:
@@ -599,6 +608,17 @@ PaimonRustPredicateConverter::_convert_literal(const VExprSPtr& expr,
         }
         datum.tag = kTagDate;
         datum.int_val = _seconds_to_days(seconds);
+        return holder;
+    }
+    case TYPE_TIMESTAMP_NS: {
+        if (literal_primitive != TYPE_TIMESTAMP_NS) {
+            return std::nullopt;
+        }
+        const auto& ts = field.get<TYPE_TIMESTAMP_NS>();
+        // The FFI expects floor milliseconds plus a non-negative sub-millisecond remainder.
+        datum.tag = kTagTimestamp;
+        datum.int_val = ts.epoch_seconds() * 1000 + ts.nanosecond() / 1000000;
+        datum.int_val2 = ts.nanosecond() % 1000000;
         return holder;
     }
     case TYPE_DATETIME:
@@ -806,6 +826,8 @@ bool PaimonRustPredicateConverter::_is_supported_slot_type(PrimitiveType type) {
     case TYPE_STRING:
     case TYPE_DATE:
     case TYPE_DATEV2:
+    case TYPE_TIMESTAMP_NS:
+        // The planner requires the current file schema for nanosecond Rust scans.
         return true;
     case TYPE_VARCHAR:
     case TYPE_DATETIME:

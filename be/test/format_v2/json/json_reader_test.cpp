@@ -43,12 +43,14 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/value/bitmap_value.h"
 #include "core/value/jsonb_value.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
 #include "cpp/sync_point.h"
@@ -278,7 +280,8 @@ struct ReadResult {
 ReadResult read_once(const std::string& file_name, const std::string& content,
                      TFileScanRangeParams params, const std::vector<SlotDescriptor*>& slots,
                      const std::vector<int32_t>& requested_local_ids, bool read_twice = false,
-                     bool is_hive_table = false, bool reject_invalid_rows = false) {
+                     bool is_hive_table = false, bool reject_invalid_rows = false,
+                     std::optional<bool> track_missing_fields = std::nullopt) {
     const auto file_path = write_json_file(file_name, content);
     auto range = file_range(file_path);
     if (is_hive_table) {
@@ -307,6 +310,7 @@ ReadResult read_once(const std::string& file_name, const std::string& content,
 
     auto request = std::make_shared<FileScanRequest>();
     request->reject_invalid_rows = reject_invalid_rows;
+    request->track_missing_fields = track_missing_fields.value_or(reject_invalid_rows);
     for (size_t i = 0; i < requested_local_ids.size(); ++i) {
         request->local_positions.emplace(LocalColumnId(requested_local_ids[i]), LocalIndex(i));
     }
@@ -1006,6 +1010,7 @@ TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
     payload.children.push_back(LocalColumnIndex::local(1));
     ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_predicate_column(payload).ok());
     request->reject_invalid_rows = true;
+    request->track_missing_fields = true;
     ASSERT_TRUE(
             FileScanRequestBuilder(request.get()).add_non_predicate_column(LocalColumnId(1)).ok());
     request->conjuncts = {prepared_conjunct(
@@ -1486,6 +1491,634 @@ TEST(JsonReaderTest, SimdjsonJsonbSubtreesAndOverlappingPaths) {
     ASSERT_TRUE(expected.from_json_string(R"({"text":"a\nb","large":18446744073709551616})").ok());
     EXPECT_EQ(nullable_string_at(*result.block.get_by_position(0).column, 0),
               std::string(expected.value(), expected.size()));
+}
+
+namespace {
+
+using MissingFieldMap = std::map<LocalColumnId, std::vector<uint8_t>>;
+
+void expect_nullable_int_col(const IColumn& col,
+                             const std::vector<std::optional<int32_t>>& expected) {
+    ASSERT_EQ(col.size(), expected.size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+        if (!expected[row].has_value()) {
+            EXPECT_TRUE(nullable_is_null_at(col, row)) << "row=" << row;
+        } else {
+            EXPECT_FALSE(nullable_is_null_at(col, row)) << "row=" << row;
+            EXPECT_EQ(nullable_int_at(col, row), *expected[row]) << "row=" << row;
+        }
+    }
+}
+
+void expect_nullable_string_col(const IColumn& col,
+                                const std::vector<std::optional<std::string>>& expected) {
+    ASSERT_EQ(col.size(), expected.size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+        if (!expected[row].has_value()) {
+            EXPECT_TRUE(nullable_is_null_at(col, row)) << "row=" << row;
+        } else {
+            EXPECT_FALSE(nullable_is_null_at(col, row)) << "row=" << row;
+            EXPECT_EQ(nullable_string_at(col, row), *expected[row]) << "row=" << row;
+        }
+    }
+}
+
+struct JsonReaderHarness {
+    TFileScanRangeParams params;
+    TFileRangeDesc range;
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> desc;
+    RuntimeProfile profile {"json_reader_harness"};
+    MockRuntimeState state;
+    std::shared_ptr<io::IOContext> io_ctx = std::make_shared<io::IOContext>();
+    std::vector<ColumnDefinition> schema;
+    std::unique_ptr<JsonReader> reader;
+
+    void open(const std::string& file_name, const std::string& content,
+              TFileScanRangeParams scan_params, const std::vector<SlotDescriptor*>& slots,
+              const std::vector<int32_t>& requested_ids, bool reject_invalid = false,
+              bool track_missing = false) {
+        const auto file_path = write_json_file(file_name, content);
+        params = std::move(scan_params);
+        range = file_range(file_path);
+        properties = std::make_shared<io::FileSystemProperties>();
+        properties->system_type = TFileType::FILE_LOCAL;
+        desc = file_description(file_path.string());
+        reader = std::make_unique<JsonReader>(properties, desc, io_ctx, &profile, &params, range,
+                                              slots);
+        ASSERT_TRUE(reader->init(&state).ok());
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        request->reject_invalid_rows = reject_invalid;
+        request->track_missing_fields = track_missing;
+        for (size_t i = 0; i < requested_ids.size(); ++i) {
+            request->local_positions.emplace(LocalColumnId(requested_ids[i]), LocalIndex(i));
+        }
+        ASSERT_TRUE(reader->open(request).ok());
+    }
+};
+
+void read_all_batches(JsonReaderHarness& h, const std::vector<int32_t>& ids,
+                      size_t* first_batch_rows, size_t* total_rows) {
+    *first_batch_rows = 0;
+    *total_rows = 0;
+    bool eof = false;
+    while (!eof) {
+        auto block = make_block(h.schema, ids);
+        size_t rows = 0;
+        ASSERT_TRUE(h.reader->get_block(&block, &rows, &eof).ok());
+        if (*first_batch_rows == 0 && rows > 0) {
+            *first_batch_rows = rows;
+        }
+        *total_rows += rows;
+    }
+}
+
+void read_expected_batch(JsonReaderHarness& h, const std::vector<int32_t>& ids,
+                         size_t expected_rows, bool expected_eof, Block* block) {
+    *block = make_block(h.schema, ids);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(h.reader->get_block(block, &rows, &eof).ok());
+    ASSERT_EQ(rows, expected_rows);
+    EXPECT_EQ(eof, expected_eof);
+}
+
+DataTypePtr make_struct16_array_type() {
+    auto int64_type = make_nullable(std::make_shared<DataTypeInt64>());
+    DataTypes field_types(16, int64_type);
+    Strings field_names;
+    field_names.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+        field_names.push_back("f" + std::to_string(i));
+    }
+    return make_nullable(std::make_shared<DataTypeArray>(make_nullable(
+            std::make_shared<DataTypeStruct>(std::move(field_types), std::move(field_names)))));
+}
+
+} // namespace
+
+TEST(JsonReaderTest, LazyDefaultFillSparseWideSchemaPreservesValuesAndMissingMasks) {
+    ObjectPool pool;
+    constexpr int kNumCols = 64;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots;
+    std::vector<int32_t> requested_ids;
+    slots.reserve(kNumCols);
+    requested_ids.reserve(kNumCols);
+    for (int i = 0; i < kNumCols; ++i) {
+        auto type = (i % 2 == 0) ? int_type : str_type;
+        slots.push_back(make_test_slot(&pool, i, i, type, "c" + std::to_string(i)));
+        requested_ids.push_back(i);
+    }
+
+    const std::string content = R"({"c0":10,"c1":"v0","c10":100})"
+                                "\n"
+                                R"({"c0":20,"c0":999,"c20":200})"
+                                "\n"
+                                "not-valid-json\n"
+                                R"({"c2":202,"c0":30})"
+                                "\n"
+                                R"({"c0":40,"c1":null,"c10":400})"
+                                "\n"
+                                R"({"c1":"v4","c0":50})"
+                                "\n";
+
+    auto result = read_once("lazy_sparse_wide.jsonl", content, json_scan_params(), slots,
+                            requested_ids, /*read_twice=*/true, /*is_hive_table=*/false,
+                            /*reject_invalid_rows=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 5);
+    EXPECT_EQ(result.rejected_rows, 1);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+
+    // c0: always present (duplicate key on row 1 keeps first value 20).
+    expect_nullable_int_col(*result.block.get_by_position(0).column, {10, 20, 30, 40, 50});
+    EXPECT_FALSE(result.missing_fields.contains(LocalColumnId(0)));
+
+    // c1: present, missing, missing, explicit null, present.
+    expect_nullable_string_col(*result.block.get_by_position(1).column,
+                               {"v0", std::nullopt, std::nullopt, std::nullopt, "v4"});
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(1)), (std::vector<uint8_t> {0, 1, 1, 0, 0}));
+
+    // c2: missing, missing, present, missing, missing.
+    expect_nullable_int_col(*result.block.get_by_position(2).column,
+                            {std::nullopt, std::nullopt, 202, std::nullopt, std::nullopt});
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(2)), (std::vector<uint8_t> {1, 1, 0, 1, 1}));
+
+    // c63: never present in any row.
+    expect_nullable_string_col(
+            *result.block.get_by_position(63).column,
+            {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(63)), (std::vector<uint8_t> {1, 1, 1, 1, 1}));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillHiveDuplicateKeyAndIgnoreMalformed) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "id"),
+                                        make_test_slot(&pool, 1, 1, str_type, "name"),
+                                        make_test_slot(&pool, 2, 2, str_type, "extra")};
+
+    const std::string content = R"({"id":1})"
+                                "\n"
+                                "malformed-line\n"
+                                R"({"ID":2,"name":"first","NAME":"last"})"
+                                "\n";
+
+    auto result = read_once("lazy_hive_malformed.jsonl", content,
+                            json_scan_params(true, false, "", "", /*ignore_malformed=*/true), slots,
+                            {0, 1, 2}, /*read_twice=*/true, /*is_hive_table=*/true,
+                            /*reject_invalid_rows=*/false);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 3);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+
+    expect_nullable_int_col(*result.block.get_by_position(0).column, {1, std::nullopt, 2});
+    expect_nullable_string_col(*result.block.get_by_position(1).column,
+                               {std::nullopt, std::nullopt, "last"});
+    expect_nullable_string_col(*result.block.get_by_position(2).column,
+                               {std::nullopt, std::nullopt, std::nullopt});
+}
+
+TEST(JsonReaderTest, LazyDefaultFillMixedNullableAndRequiredColumnsRollback) {
+    ObjectPool pool;
+    std::vector<SlotDescriptor*> slots {
+            make_test_slot(&pool, 0, 0, std::make_shared<DataTypeString>(), "req"),
+            make_test_slot(&pool, 1, 1, make_nullable(std::make_shared<DataTypeInt32>()), "opt0"),
+            make_test_slot(&pool, 2, 2, make_nullable(std::make_shared<DataTypeString>()), "opt1")};
+
+    const std::string content = R"({"req":"r0","opt0":10})"
+                                "\n"
+                                R"({"opt0":20,"opt1":"dropped"})"
+                                "\n"
+                                R"({"req":"r2","opt1":"y"})"
+                                "\n";
+
+    auto result = read_once("lazy_mixed_required.jsonl", content, json_scan_params(), slots,
+                            {0, 1, 2}, /*read_twice=*/true, /*is_hive_table=*/false,
+                            /*reject_invalid_rows=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 2);
+    EXPECT_EQ(result.rejected_rows, 1);
+
+    const auto& req_col = *result.block.get_by_position(0).column;
+    EXPECT_EQ(string_at(req_col, 0), "r0");
+    EXPECT_EQ(string_at(req_col, 1), "r2");
+    expect_nullable_int_col(*result.block.get_by_position(1).column, {10, std::nullopt});
+    expect_nullable_string_col(*result.block.get_by_position(2).column, {std::nullopt, "y"});
+    EXPECT_EQ(result.missing_fields,
+              (MissingFieldMap {{LocalColumnId(1), {0, 1}}, {LocalColumnId(2), {1, 0}}}));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillMultiBatchResetsMasks) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "c0"),
+                                        make_test_slot(&pool, 1, 1, str_type, "c1"),
+                                        make_test_slot(&pool, 2, 2, int_type, "c2"),
+                                        make_test_slot(&pool, 3, 3, str_type, "c3")};
+    const std::string content = R"({"c0":1,"c3":"a"})"
+                                "\n"
+                                R"({"c0":2,"c1":"b"})"
+                                "\n"
+                                R"({"c1":"c","c2":30})"
+                                "\n"
+                                R"({"c0":4,"c1":"d"})"
+                                "\n"
+                                R"({"c0":5,"c1":"e","c2":50,"c3":"f"})"
+                                "\n"
+                                R"({"c0":6,"c1":"g","c2":60,"c3":"h"})"
+                                "\n";
+    JsonReaderHarness h;
+    h.state._batch_size = 2;
+    ASSERT_NO_FATAL_FAILURE(h.open("lazy_multi_batch_masks.jsonl", content, json_scan_params(),
+                                   slots, {0, 1, 2, 3}, /*reject_invalid=*/true,
+                                   /*track_missing=*/true));
+
+    Block block;
+    // Batch 0 (rows 0..1)
+    read_expected_batch(h, {0, 1, 2, 3}, 2, false, &block);
+    EXPECT_EQ(h.reader->missing_fields(), (MissingFieldMap {{LocalColumnId(1), {1, 0}},
+                                                            {LocalColumnId(2), {1, 1}},
+                                                            {LocalColumnId(3), {0, 1}}}));
+
+    // Batch 1 (rows 2..3): c1 present in both rows must not retain batch 0's mask.
+    read_expected_batch(h, {0, 1, 2, 3}, 2, false, &block);
+    expect_nullable_int_col(*block.get_by_position(0).column, {std::nullopt, 4});
+    expect_nullable_string_col(*block.get_by_position(1).column, {"c", "d"});
+    EXPECT_EQ(h.reader->missing_fields(), (MissingFieldMap {{LocalColumnId(0), {1, 0}},
+                                                            {LocalColumnId(2), {0, 1}},
+                                                            {LocalColumnId(3), {1, 1}}}));
+
+    // Batch 2 (rows 4..5): all present -> empty missing_fields(), then EOF.
+    read_expected_batch(h, {0, 1, 2, 3}, 2, false, &block);
+    EXPECT_TRUE(h.reader->missing_fields().empty());
+    read_expected_batch(h, {0, 1, 2, 3}, 0, true, &block);
+}
+
+TEST(JsonReaderTest, LazyDefaultFillUntrackedLoadRejectsUnknownWithoutMissingMasks) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "c0"),
+                                        make_test_slot(&pool, 1, 1, str_type, "c1")};
+    auto untracked = read_once("lazy_untracked_missing.jsonl",
+                               R"({"c0":10})"
+                               "\n"
+                               R"({"unknown":99})"
+                               "\n"
+                               R"({"c1":"ok"})"
+                               "\n",
+                               json_scan_params(), slots, {0, 1}, /*read_twice=*/true,
+                               /*is_hive_table=*/false, /*reject_invalid_rows=*/true,
+                               /*track_missing_fields=*/false);
+    ASSERT_TRUE(untracked.status.ok()) << untracked.status;
+    ASSERT_EQ(untracked.rows, 2);
+    EXPECT_EQ(untracked.rejected_rows, 1);
+    EXPECT_TRUE(untracked.missing_fields.empty());
+    expect_nullable_int_col(*untracked.block.get_by_position(0).column, {10, std::nullopt});
+    expect_nullable_string_col(*untracked.block.get_by_position(1).column, {std::nullopt, "ok"});
+}
+
+TEST(JsonReaderTest, BlockByteBudgetSplitsJsonpathsRootExpansion) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, str_type, "c0"),
+                                        make_test_slot(&pool, 1, 1, str_type, "c1"),
+                                        make_test_slot(&pool, 2, 2, str_type, "c2"),
+                                        make_test_slot(&pool, 3, 3, str_type, "c3")};
+    const std::string line = R"({"payload":")" + std::string(200, 'x') + R"("})" + "\n";
+    std::string content;
+    for (int i = 0; i < 6; ++i) {
+        content += line;
+    }
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(2000);
+    ASSERT_NO_FATAL_FAILURE(h.open("byte_budget_jsonpaths_root.jsonl", content,
+                                   json_scan_params(true, false, R"(["$","$","$","$"])"), slots,
+                                   {0, 1, 2, 3}));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, {0, 1, 2, 3}, &first_rows, &total_rows));
+    EXPECT_GT(first_rows, 0);
+    EXPECT_LT(first_rows, 6);
+    EXPECT_EQ(total_rows, 6);
+}
+
+TEST(JsonReaderTest, BlockByteBudgetUsesPerRowCheckForExpandedArrays) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    auto int64_type = make_nullable(std::make_shared<DataTypeInt64>());
+    std::vector<SlotDescriptor*> slots {
+            make_test_slot(&pool, 0, 0, make_struct16_array_type(), "arr"),
+            make_test_slot(&pool, 1, 1, int64_type, "extra")};
+    std::string content;
+    for (int i = 0; i < 10; ++i) {
+        content += R"({"arr":[{},{},{},{},{},{},{},{},{},{}]})"
+                   "\n";
+    }
+    // Simple JSON with non-STRING columns keeps per-row exact Block::columns_byte_size() checks:
+    // 3 rows reach 4,404 bytes >= 4,380 bytes.
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(4380);
+    ASSERT_NO_FATAL_FAILURE(
+            h.open("byte_budget_expanded_array.jsonl", content, json_scan_params(), slots, {0, 1}));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, {0, 1}, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 3);
+    EXPECT_EQ(total_rows, 10);
+}
+
+TEST(JsonReaderTest, BlockByteBudgetPeriodicSparseStringLoad) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    constexpr int kNumCols = 64;
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots;
+    std::vector<int32_t> ids;
+    slots.reserve(kNumCols);
+    ids.reserve(kNumCols);
+    for (int i = 0; i < kNumCols; ++i) {
+        slots.push_back(make_test_slot(&pool, i, i, str_type, "c" + std::to_string(i)));
+        ids.push_back(i);
+    }
+    std::string content;
+    for (int i = 0; i < 200; ++i) {
+        content += R"({"c0":"v"})"
+                   "\n";
+    }
+    // 64 Nullable(STRING) cols materialize 321B/row (6B for c0 + 63 * 5B lazy defaults) and
+    // estimate 10B raw + 320B min metadata = 330B/row. Under a 16,000B budget (threshold 1,000B),
+    // periodic mode checks every 4 rows (4 * 330B >= 1,000B) and stops at 52 rows (16,692B),
+    // distinguishing it from exact per-row checks (50 rows) and missing min metadata (64 rows).
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(16000);
+    ASSERT_NO_FATAL_FAILURE(h.open("byte_budget_sparse_string_load.jsonl", content,
+                                   json_scan_params(), slots, ids));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, ids, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 52);
+    EXPECT_EQ(total_rows, 200);
+}
+
+TEST(JsonReaderTest, BlockByteBudgetPeriodicNonNullableStringPayloadTrigger) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    auto str_type = std::make_shared<DataTypeString>();
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, str_type, "c0")};
+    const std::string line = R"({"c0":")" + std::string(192, 'x') + R"("})" + "\n";
+    std::string content;
+    for (int i = 0; i < 80; ++i) {
+        content += line;
+    }
+    // Single non-nullable STRING col: 196B/row materialized (192B chars + 4B offset), 201B raw
+    // JSON + 4B min metadata = 205B/row estimated. Under an 8,000B budget (threshold 500B),
+    // payload-driven periodic mode checks every 3 rows (3 * 205B >= 500B) and stops at 42 rows
+    // (8,232B), distinguishing it from exact per-row checks (41 rows) and 64-row fallback.
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(8000);
+    ASSERT_NO_FATAL_FAILURE(h.open("byte_budget_non_null_string_payload.jsonl", content,
+                                   json_scan_params(), slots, {0}));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, {0}, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 42);
+    EXPECT_EQ(total_rows, 80);
+}
+
+TEST(JsonReaderTest, BlockByteBudgetPeriodicSkipBitmapLoad) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    auto bitmap_type = make_nullable(std::make_shared<DataTypeBitMap>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, str_type, "c0"),
+                                        make_test_slot(&pool, 1, 1, bitmap_type, SKIP_BITMAP_COL)};
+    const size_t expected_row_bytes = 6 + sizeof(NullMap::value_type) + sizeof(BitmapValue);
+    // Budget = 47 * expected_row_bytes gives threshold = floor(47 * R / 16) = 2.9375 * R.
+    // Periodic mode estimates R + 9 bytes/row, checking every 3 rows and stopping at 48 rows,
+    // distinguishing it from exact per-row checks (47 rows) and omitted BitmapValue (60+ rows).
+    const size_t budget = 47 * expected_row_bytes;
+    std::string content;
+    for (int i = 0; i < 100; ++i) {
+        content += R"({"c0":"v"})"
+                   "\n";
+    }
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(static_cast<int64_t>(budget));
+    ASSERT_NO_FATAL_FAILURE(h.open("byte_budget_skip_bitmap_load.jsonl", content,
+                                   json_scan_params(), slots, {0, 1}, /*reject_invalid=*/true,
+                                   /*track_missing=*/true));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, {0, 1}, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 48);
+    EXPECT_EQ(total_rows, 100);
+}
+
+TEST(JsonReaderTest, BlockByteBudgetMixedEagerAndLazyColumns) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    constexpr int kNumCols = 64;
+    auto int64_type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots;
+    std::vector<int32_t> ids;
+    slots.reserve(kNumCols);
+    ids.reserve(kNumCols);
+    slots.push_back(make_test_slot(&pool, 0, 0, int64_type, "c0"));
+    ids.push_back(0);
+    for (int i = 1; i < kNumCols; ++i) {
+        slots.push_back(make_test_slot(&pool, i, i, str_type, "c" + std::to_string(i)));
+        ids.push_back(i);
+    }
+    std::string content;
+    for (int i = 0; i < 100; ++i) {
+        content += R"({"c0":1})"
+                   "\n";
+    }
+    // 1 eager Nullable(Int64) (9B/row) + 63 lazy Nullable(STRING) (315B/row) = 324B/row.
+    // Per-row _current_block_bytes() stops at 10 rows (3,240B); omitting lazy pending bytes
+    // would read all 100 rows (900B), and omitting eager bytes would stop at 11 rows.
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(3240);
+    ASSERT_NO_FATAL_FAILURE(
+            h.open("byte_budget_mixed_eager_lazy.jsonl", content, json_scan_params(), slots, ids));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, ids, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 10);
+    EXPECT_EQ(total_rows, 100);
+}
+
+TEST(JsonReaderTest, NonBitmapSkipBitmapColumnUsesPerRowByteBudget) {
+    test::set_config(config::enable_adaptive_batch_size, true);
+    ObjectPool pool;
+    std::vector<SlotDescriptor*> slots {
+            make_test_slot(&pool, 0, 0, make_struct16_array_type(), SKIP_BITMAP_COL)};
+
+    // 30 empty structs * (16 * 9B + 1B) + 8B offset + 1B null flag = 4,359B/row.
+    // Under a 16,000B budget, per-row checking stops at 4 rows (17,436B), whereas periodic
+    // tracking assuming BitmapValue (297B + 121B raw = 418B/row, threshold 1,000B) would check
+    // every 3 rows and overshoot to 6 rows (26,154B).
+    std::string line = std::string("{\"") + SKIP_BITMAP_COL + "\":[";
+    for (int i = 0; i < 30; ++i) {
+        if (i > 0) {
+            line += ',';
+        }
+        line += "{}";
+    }
+    line += "]}\n";
+    std::string content;
+    for (int i = 0; i < 10; ++i) {
+        content += line;
+    }
+
+    JsonReaderHarness h;
+    h.state._query_options.__set_preferred_block_size_bytes(16000);
+    ASSERT_NO_FATAL_FAILURE(h.open("byte_budget_non_bitmap_skip_col.jsonl", content,
+                                   json_scan_params(), slots, {0}));
+    size_t first_rows = 0;
+    size_t total_rows = 0;
+    ASSERT_NO_FATAL_FAILURE(read_all_batches(h, {0}, &first_rows, &total_rows));
+    EXPECT_EQ(first_rows, 4);
+    EXPECT_EQ(total_rows, 10);
+}
+
+TEST(JsonReaderTest, LazyDefaultFillOuterArrayRollback) {
+    ObjectPool pool;
+    std::vector<SlotDescriptor*> slots {
+            make_test_slot(&pool, 0, 0, std::make_shared<DataTypeInt32>(), "req"),
+            make_test_slot(&pool, 1, 1, make_nullable(std::make_shared<DataTypeInt32>()), "opt0"),
+            make_test_slot(&pool, 2, 2, make_nullable(std::make_shared<DataTypeString>()), "opt1")};
+    auto result =
+            read_once("lazy_outer_array_rollback.json",
+                      R"([{"req":1,"opt0":10},{"opt1":"rollback_me"},{"req":2,"opt1":"kept"}])",
+                      json_scan_params(false, /*strip_outer_array=*/true), slots, {0, 1, 2},
+                      /*read_twice=*/true, /*is_hive_table=*/false, /*reject_invalid_rows=*/true,
+                      /*track_missing_fields=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 2);
+    EXPECT_EQ(result.rejected_rows, 1);
+    const auto& req_col = assert_cast<const ColumnInt32&>(*result.block.get_by_position(0).column);
+    EXPECT_EQ(req_col.get_element(0), 1);
+    EXPECT_EQ(req_col.get_element(1), 2);
+    expect_nullable_int_col(*result.block.get_by_position(1).column, {10, std::nullopt});
+    expect_nullable_string_col(*result.block.get_by_position(2).column, {std::nullopt, "kept"});
+    EXPECT_EQ(result.missing_fields,
+              (MissingFieldMap {{LocalColumnId(1), {0, 1}}, {LocalColumnId(2), {1, 0}}}));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillHiveDuplicateKeyErrorRollback) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "id"),
+                                        make_test_slot(&pool, 1, 1, str_type, "note")};
+    auto result = read_once("lazy_hive_dup_rollback.jsonl",
+                            R"({"id":1})"
+                            "\n"
+                            R"({"id":2,"ID":"not_an_int","note":"dropped"})"
+                            "\n"
+                            R"({"id":3,"note":"kept"})"
+                            "\n",
+                            json_scan_params(), slots, {0, 1}, /*read_twice=*/true,
+                            /*is_hive_table=*/true, /*reject_invalid_rows=*/true,
+                            /*track_missing_fields=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 2);
+    EXPECT_EQ(result.rejected_rows, 1);
+    expect_nullable_int_col(*result.block.get_by_position(0).column, {1, 3});
+    expect_nullable_string_col(*result.block.get_by_position(1).column, {std::nullopt, "kept"});
+    EXPECT_EQ(result.missing_fields, (MissingFieldMap {{LocalColumnId(1), {1, 0}}}));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillHiveDuplicateKeyTracksMissingMask) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "id"),
+                                        make_test_slot(&pool, 1, 1, str_type, "note")};
+    auto result = read_once("lazy_hive_dup_missing_mask.jsonl",
+                            R"({"id":1})"
+                            "\n"
+                            R"({"id":2,"note":"first","NOTE":"last"})"
+                            "\n"
+                            R"({"id":3})"
+                            "\n",
+                            json_scan_params(), slots, {0, 1}, /*read_twice=*/true,
+                            /*is_hive_table=*/true, /*reject_invalid_rows=*/true,
+                            /*track_missing_fields=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 3);
+    EXPECT_EQ(result.rejected_rows, 0);
+    expect_nullable_int_col(*result.block.get_by_position(0).column, {1, 2, 3});
+    expect_nullable_string_col(*result.block.get_by_position(1).column,
+                               {std::nullopt, "last", std::nullopt});
+    EXPECT_EQ(result.missing_fields, (MissingFieldMap {{LocalColumnId(1), {1, 0, 1}}}));
+}
+
+TEST(JsonReaderTest, RollbackErasesAllZeroMissingMasksForEagerAndLazyColumns) {
+    ObjectPool pool;
+    // Eager nullable column precedes required column: row 1 fills opt0's missing mask before
+    // failing on missing req. Rollback must erase opt0's all-zero mask rather than keeping {0, 0}.
+    std::vector<SlotDescriptor*> eager_slots {
+            make_test_slot(&pool, 0, 0, make_nullable(std::make_shared<DataTypeInt32>()), "opt0"),
+            make_test_slot(&pool, 1, 1, std::make_shared<DataTypeString>(), "req"),
+            make_test_slot(&pool, 2, 2, make_nullable(std::make_shared<DataTypeString>()), "opt1")};
+    auto eager_result = read_once("lazy_rollback_clears_eager_mask.jsonl",
+                                  R"({"opt0":10,"req":"r0","opt1":"a"})"
+                                  "\n"
+                                  R"({"opt1":"dropped"})"
+                                  "\n"
+                                  R"({"opt0":30,"req":"r2","opt1":"c"})"
+                                  "\n",
+                                  json_scan_params(), eager_slots, {0, 1, 2}, /*read_twice=*/true,
+                                  /*is_hive_table=*/false, /*reject_invalid_rows=*/true,
+                                  /*track_missing_fields=*/true);
+    ASSERT_TRUE(eager_result.status.ok()) << eager_result.status;
+    ASSERT_EQ(eager_result.rows, 2);
+    EXPECT_EQ(eager_result.rejected_rows, 1);
+    expect_nullable_int_col(*eager_result.block.get_by_position(0).column, {10, 30});
+    EXPECT_EQ(string_at(*eager_result.block.get_by_position(1).column, 0), "r0");
+    EXPECT_EQ(string_at(*eager_result.block.get_by_position(1).column, 1), "r2");
+    expect_nullable_string_col(*eager_result.block.get_by_position(2).column, {"a", "c"});
+    EXPECT_TRUE(eager_result.missing_fields.empty());
+
+    // Multi-element outer-array line: element 1 triggers lazy gap fill for opt1 (creating a
+    // {0, 1, 0} mask), then element 2 throws simdjson_error and rolls back the whole line to row 1.
+    // Rollback must clear opt1's all-zero lazy mask so missing_fields stays empty.
+    std::vector<SlotDescriptor*> lazy_slots {
+            make_test_slot(&pool, 0, 0, std::make_shared<DataTypeInt32>(), "req"),
+            make_test_slot(&pool, 1, 1, make_nullable(std::make_shared<DataTypeString>()), "opt1")};
+    auto lazy_result = read_once("lazy_outer_array_mid_doc_rollback.jsonl",
+                                 R"([{"req":1,"opt1":"a"}])"
+                                 "\n"
+                                 R"([{"req":2},{"req":3,"opt1":"b"},123])"
+                                 "\n"
+                                 R"([{"req":4,"opt1":"c"}])"
+                                 "\n",
+                                 json_scan_params(/*read_json_by_line=*/true,
+                                                  /*strip_outer_array=*/true),
+                                 lazy_slots, {0, 1}, /*read_twice=*/true, /*is_hive_table=*/false,
+                                 /*reject_invalid_rows=*/true, /*track_missing_fields=*/true);
+    ASSERT_TRUE(lazy_result.status.ok()) << lazy_result.status;
+    ASSERT_EQ(lazy_result.rows, 2);
+    EXPECT_EQ(lazy_result.rejected_rows, 1);
+    const auto& req_col =
+            assert_cast<const ColumnInt32&>(*lazy_result.block.get_by_position(0).column);
+    EXPECT_EQ(req_col.get_element(0), 1);
+    EXPECT_EQ(req_col.get_element(1), 4);
+    expect_nullable_string_col(*lazy_result.block.get_by_position(1).column, {"a", "c"});
+    EXPECT_TRUE(lazy_result.missing_fields.empty());
 }
 
 } // namespace doris::format::json

@@ -63,13 +63,15 @@ suite("test_paimon_s3", "p2,external") {
         String aws_ak = requireConf("awsAccessKey")
         String aws_sk = requireConf("awsSecretKey")
         String aws_endpoint = requireConf("awsEndpoint")
+        String aws_region = requireConf("awsRegion")
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """
         String s3_storage_properties = """
         's3.access_key' = '${aws_ak}',
         's3.secret_key' = '${aws_sk}',
-        's3.endpoint' = '${aws_endpoint}'
+        's3.endpoint' = '${aws_endpoint}',
+        's3.region' = '${aws_region}'
     """
         String paimon_fs_catalog_properties = """
          'type'='paimon',

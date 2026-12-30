@@ -44,11 +44,6 @@ suite("map_uniq_with_local_tvf", "p0") {
     File fixture = new File(context.config.dataPath, "types/complex_types/mm.orc")
     def deleteFixture
     if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
         def blobClient = new BlobClientBuilder()
                 .endpoint(endpoint)
                 .containerName(bucket)

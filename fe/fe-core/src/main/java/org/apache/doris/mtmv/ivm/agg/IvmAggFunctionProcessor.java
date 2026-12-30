@@ -90,7 +90,7 @@ public abstract class IvmAggFunctionProcessor {
                     IvmAggFunctionKind.valueOf(stateKey.name()), stateFunc.child(0));
             Slot existingSlot = aggColumnPool.get(key);
             if (existingSlot != null) {
-                hiddenAliases.put(stateKey, new Alias(existingSlot, existingSlot.getName()));
+                hiddenAliases.put(stateKey, new Alias(existingSlot.getExprId(), existingSlot, existingSlot.getName()));
                 continue;
             }
             String colName = IvmUtil.ivmAggHiddenColumnName(ordinal, stateKey.name());

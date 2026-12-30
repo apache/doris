@@ -291,7 +291,7 @@ Status RoutineLoadTaskExecutor::submit_task(const TRoutineLoadTask& task) {
     ctx->db = task.db;
     ctx->table = task.tbl;
     ctx->label = task.label;
-    ctx->auth.token = _exec_env->cluster_info()->curr_auth_token;
+    ctx->auth.token = _exec_env->cluster_info()->get_auth_token();
 
     if (task.__isset.max_interval_s) {
         ctx->max_interval_s = task.max_interval_s;

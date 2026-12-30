@@ -21,6 +21,15 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Config;
+import org.apache.doris.mtmv.BaseColInfo;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggApplyContext;
 import org.apache.doris.mtmv.ivm.agg.IvmAggDeltaSlotRef;
 import org.apache.doris.mtmv.ivm.agg.IvmAggExpressionBuilder;
@@ -32,6 +41,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -41,6 +51,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -50,19 +61,25 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -74,6 +91,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -261,8 +279,10 @@ class IvmAggDeltaHandler {
         }
 
         Set<String> zeroDefaultDeltaOutputNames = collectZeroDefaultDeltaOutputNames(aggMeta);
-        for (Slot slot : deltaAgg.getOutput()) {
-            if (zeroDefaultDeltaOutputNames.contains(slot.getName())) {
+        List<Slot> deltaAggOutputSlots = deltaAgg.getOutput();
+        for (int i = 0; i < deltaAggOutputSlots.size(); i++) {
+            Slot slot = deltaAggOutputSlots.get(i);
+            if (i >= groupKeySize && zeroDefaultDeltaOutputNames.contains(slot.getName())) {
                 topOutputs.add(new Alias(new Coalesce(slot, aggExpressionBuilder.zeroOf(slot.getDataType())),
                         slot.getName()));
             } else {
@@ -332,6 +352,22 @@ class IvmAggDeltaHandler {
             DeltaPlanParts delta, IvmAggMeta aggMeta, IvmIncrRefreshContext ctx,
             IvmDeltaRewriteState rewriteState, int maxDeltaIndex) {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
+        boolean isDryRun = ctx.getConnectContext() != null
+                && ctx.getConnectContext().getStatementContext() != null
+                && ctx.getConnectContext().getStatementContext().getIvmRewriteContext()
+                        .map(IvmRewriteContext::isDryRun)
+                        .orElse(false);
+        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable()
+                && rewriteState.hasVerifiedMvPartitionKey() && !isDryRun) {
+            if (Config.isNotCloudMode()) {
+                rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv(),
+                        rewriteState.cteProducersById());
+            } else if (ctx.getRewriteResult() != null) {
+                // In cloud mode, defer MV partition pruning until CloudTableStreamReadStateHook
+                // has pinned the authoritative Meta Service read snapshot on all stream scans.
+                ctx.getRewriteResult().setCanPruneApplyMvPartitions(true);
+            }
+        }
         LogicalPlan mvPlan = BindRelation.checkAndAddDeleteSignFilter(
                 rawMvScan, ctx.getConnectContext(), ctx.getMtmv());
         Slot mvRowId = helper.findSlotByName(rawMvScan.getOutput(), Column.IVM_ROW_ID_COL);
@@ -349,6 +385,7 @@ class IvmAggDeltaHandler {
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
         Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
+        Map<ExprId, Expression> finalByExprId = new HashMap<>();
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
                 new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
@@ -358,13 +395,16 @@ class IvmAggDeltaHandler {
         // Group keys are emitted from the delta side below, resolved by slot identity, and
         // must not enter the name-keyed map: same-named keys would overwrite each other.
 
-        Set<String> visibleColumnNames = new HashSet<>();
+        Set<String> visibleColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
+            if (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())) {
+                visibleColumnNames.add(target.getValueStateColumnName());
+            }
         }
         IvmAggApplyContext applyContext = new IvmAggApplyContext(
-                finalByColumnName, rawMvScan, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
-                visibleColumnNames);
+                finalByColumnName, finalByExprId, rawMvScan, delta.applyDeltaSlots, newGroupCount,
+                aggExpressionBuilder, visibleColumnNames);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             // The same processor that declared the target's delta outputs now merges old MV state and resolved delta
             // slots into the final visible column and any hidden state columns.
@@ -392,7 +432,7 @@ class IvmAggDeltaHandler {
             int groupKeyIndex = groupKeyIndexIn(target, aggMeta);
             Expression expr = groupKeyIndex >= 0
                     ? delta.deltaGroupKeySlots.get(groupKeyIndex)
-                    : finalByColumnName.get(target.getName());
+                    : finalByExprId.getOrDefault(target.getExprId(), finalByColumnName.get(target.getName()));
             if (expr == null) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM agg delta rewrite missing output expression for column: "
@@ -407,7 +447,7 @@ class IvmAggDeltaHandler {
         for (IvmAggTarget aggTarget : aggMeta.getAggTargets()) {
             for (Slot hiddenSlot : aggTarget.getHiddenStateSlots().values()) {
                 String name = hiddenSlot.getName();
-                if (emittedColumnNames.contains(name)) {
+                if (emittedColumnNames.contains(name) || !IvmUtil.isIvmHiddenColumn(name)) {
                     continue;
                 }
                 Expression expr = finalByColumnName.get(name);
@@ -430,6 +470,9 @@ class IvmAggDeltaHandler {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
         Set<ExprId> addedMvSlots = new HashSet<>();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
+        boolean enableInsertStrict = ctx.getConnectContext() == null
+                || ctx.getConnectContext().getSessionVariable() == null
+                || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
         if (identityKeys != null) {
             for (Slot identityKey : identityKeys) {
@@ -444,9 +487,10 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot sourceKey = rewriteResult.getIdentityKeySourceSlot(identityKey);
-                Slot deltaKey = findDeltaKeyByIdentity(delta, sourceKey);
-                if (deltaKey == null) {
+                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
+                if (deltaKey == null
+                        || !isFullKeyStorageComparable(mvKey.getDataType(), deltaKey.getDataType(),
+                                enableInsertStrict)) {
                     continue;
                 }
                 addedMvSlots.add(mvKey.getExprId());
@@ -461,9 +505,6 @@ class IvmAggDeltaHandler {
         // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
         Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
         if (!visibleMvKeyNames.isEmpty()) {
-            boolean enableInsertStrict = ctx.getConnectContext() == null
-                    || ctx.getConnectContext().getSessionVariable() == null
-                    || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
             Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
                     rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
             for (String keyColName : visibleMvKeyNames) {
@@ -492,7 +533,7 @@ class IvmAggDeltaHandler {
         return conjuncts.build();
     }
 
-    private boolean isApplyKeyTypeCompatible(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
+    private boolean isFullKeyStorageComparable(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
         // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
         // differ from a computed CHAR value in the delta and miss an existing MV group.
         if (mvType.isCharType() || deltaType.isCharType()) {
@@ -502,6 +543,13 @@ class IvmAggDeltaHandler {
         // computed VARCHAR key to the MV column's length while the delta keeps the untruncated
         // value, so adding a VARCHAR key conjunct could miss an existing MV group.
         if (!enableInsertStrict && (mvType.isVarcharType() || deltaType.isVarcharType())) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isApplyKeyTypeCompatible(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
+        if (!isFullKeyStorageComparable(mvType, deltaType, enableInsertStrict)) {
             return false;
         }
         if (mvType.equals(deltaType)) {
@@ -627,9 +675,12 @@ class IvmAggDeltaHandler {
      * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
      * have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey) {
+    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
+        ExprId originExprId = rewriteResult != null
+                ? rewriteResult.resolveIdentityKeyOrigin(identityKey.getExprId())
+                : identityKey.getExprId();
         for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(identityKey.getExprId())) {
+            if (keySlot.getExprId().equals(originExprId)) {
                 return keySlot;
             }
         }
@@ -637,7 +688,16 @@ class IvmAggDeltaHandler {
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {
-        Slot direct = delta.groupKeySlotsByName.get(name);
+        Slot direct = null;
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (keySlot.getName().equals(name)) {
+                if (direct != null) {
+                    throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                            "IVM ambiguous identity key match for key name: " + name);
+                }
+                direct = keySlot;
+            }
+        }
         if (direct != null) {
             return direct;
         }
@@ -648,13 +708,13 @@ class IvmAggDeltaHandler {
         // The embedded name was sanitized at the sink (IVM/Doris prefixes and _COL__ stripped,
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
         Slot matched = null;
-        for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equals(embedded)) {
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (IvmUtil.sanitizeIvmKeyName(keySlot.getName()).equals(embedded)) {
                 if (matched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
                 }
-                matched = entry.getValue();
+                matched = keySlot;
             }
         }
         return matched;
@@ -756,6 +816,327 @@ class IvmAggDeltaHandler {
             }
         }
         return -1;
+    }
+
+    /**
+     * Prunes the MV apply scan's selected partitions using the pinned delta stream scans in the
+     * rewritten incremental refresh plan. Called from {@code IvmIncrRefreshMTMV} after cloud read
+     * states have been installed so that the apply scan's partition restriction is derived from
+     * the exact same Meta Service snapshot as the delta scans.
+     */
+    public static Plan pruneApplyMvPartitions(Plan plan, MTMV mtmv) {
+        if (plan == null || mtmv == null || mtmv.getPartitionIds().size() <= 1) {
+            return plan;
+        }
+        Map<CTEId, LogicalCTEProducer<?>> cteProducersById = collectCteProducersById(plan);
+        return rewriteApplyJoinMvScan(plan, mtmv, cteProducersById);
+    }
+
+    private static Map<CTEId, LogicalCTEProducer<?>> collectCteProducersById(Plan plan) {
+        Map<CTEId, LogicalCTEProducer<?>> producers = new HashMap<>();
+        plan.foreach(node -> {
+            if (node instanceof LogicalCTEProducer) {
+                LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) node;
+                producers.put(producer.getCteId(), producer);
+            }
+        });
+        return producers;
+    }
+
+    private static Plan rewriteApplyJoinMvScan(Plan plan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        if (plan instanceof LogicalJoin) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            if (join.getJoinType() == JoinType.RIGHT_OUTER_JOIN
+                    && containsMvScan(join.left(), mtmv.getId())) {
+                Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(
+                        join.right(), mtmv, cteProducersById);
+                if (!affected.isPresent()) {
+                    return plan;
+                }
+                Plan prunedLeft = replaceMvScanPartitions(join.left(), mtmv.getId(), affected.get());
+                return join.withChildren(ImmutableList.of(prunedLeft, join.right()));
+            }
+        }
+        List<Plan> children = plan.children();
+        if (children.isEmpty()) {
+            return plan;
+        }
+        boolean changed = false;
+        List<Plan> newChildren = new ArrayList<>(children.size());
+        for (Plan child : children) {
+            Plan rewritten = rewriteApplyJoinMvScan(child, mtmv, cteProducersById);
+            if (rewritten != child) {
+                changed = true;
+            }
+            newChildren.add(rewritten);
+        }
+        return changed ? plan.withChildren(newChildren) : plan;
+    }
+
+    private static boolean containsMvScan(Plan plan, long mtmvId) {
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            return ((LogicalOlapScan) plan).getTable().getId() == mtmvId;
+        }
+        for (Plan child : plan.children()) {
+            if (containsMvScan(child, mtmvId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Plan replaceMvScanPartitions(Plan plan, long mtmvId, List<Long> affectedMvPartitionIds) {
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            LogicalOlapScan scan = (LogicalOlapScan) plan;
+            if (scan.getTable().getId() == mtmvId) {
+                return scan.withSelectedPartitionIds(affectedMvPartitionIds);
+            }
+            return plan;
+        }
+        List<Plan> children = plan.children();
+        if (children.isEmpty()) {
+            return plan;
+        }
+        boolean changed = false;
+        List<Plan> newChildren = new ArrayList<>(children.size());
+        for (Plan child : children) {
+            Plan rewritten = replaceMvScanPartitions(child, mtmvId, affectedMvPartitionIds);
+            if (rewritten != child) {
+                changed = true;
+            }
+            newChildren.add(rewritten);
+        }
+        return changed ? plan.withChildren(newChildren) : plan;
+    }
+
+    private static LogicalOlapScan pruneMvScanPartitions(LogicalOlapScan rawMvScan, Plan deltaPlan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(deltaPlan, mtmv, cteProducersById);
+        return affected.map(rawMvScan::withSelectedPartitionIds).orElse(rawMvScan);
+    }
+
+    private static Optional<List<Long>> resolveAffectedMvPartitionIdsFromDelta(Plan deltaPlan, MTMV mtmv,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        Optional<Map<OlapTable, Set<Long>>> deltaPartitionsByTable =
+                collectDeltaPartitionsFromPlan(deltaPlan, cteProducersById);
+        if (!deltaPartitionsByTable.isPresent()) {
+            return Optional.empty();
+        }
+        return MTMVPartitionUtil.resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable.get());
+    }
+
+    /**
+     * Verifies that the MV's effective partition output slot in {@code plan} traces directly
+     * (without expressions or column swaps from an explicit MV column list) to a recorded PCT
+     * base table partition column in {@code mtmv.getMvPartitionInfo().getPctInfos()}.
+     */
+    static boolean hasVerifiedMvPartitionKey(Plan plan, MTMV mtmv) {
+        if (plan == null || mtmv == null) {
+            return false;
+        }
+        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
+        if (mvPartitionInfo == null
+                || mvPartitionInfo.getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE
+                || mvPartitionInfo.getPartitionCol() == null
+                || mvPartitionInfo.getPartitionCol().isEmpty()
+                || CollectionUtils.isEmpty(mvPartitionInfo.getPctInfos())) {
+            return false;
+        }
+        String partitionCol = mvPartitionInfo.getPartitionCol();
+        Slot partitionSlot = null;
+        for (Slot slot : plan.getOutput()) {
+            if (partitionCol.equalsIgnoreCase(slot.getName())) {
+                if (partitionSlot != null) {
+                    return false;
+                }
+                partitionSlot = slot;
+            }
+        }
+        if (partitionSlot == null) {
+            return false;
+        }
+        return plan.accept(new PctPartitionColumnTracer(mvPartitionInfo.getPctInfos()), partitionSlot.getExprId());
+    }
+
+    private static final class PctPartitionColumnTracer extends PlanVisitor<Boolean, ExprId> {
+        private final List<BaseColInfo> pctInfos;
+
+        private PctPartitionColumnTracer(List<BaseColInfo> pctInfos) {
+            this.pctInfos = pctInfos;
+        }
+
+        @Override
+        public Boolean visit(Plan plan, ExprId targetExprId) {
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalOlapTableStreamScan(LogicalOlapTableStreamScan scan, ExprId targetExprId) {
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalOlapScan(LogicalOlapScan scan, ExprId targetExprId) {
+            if (!(scan.getTable() instanceof OlapTable)) {
+                return false;
+            }
+            Slot slot = findSlotByExprId(scan.getOutput(), targetExprId);
+            if (slot == null) {
+                return false;
+            }
+            BaseTableInfo tableInfo = new BaseTableInfo((OlapTable) scan.getTable());
+            String colName = slot instanceof SlotReference && ((SlotReference) slot).getOriginalColumn().isPresent()
+                    ? ((SlotReference) slot).getOriginalColumn().get().getName()
+                    : slot.getName();
+            for (BaseColInfo pctInfo : pctInfos) {
+                if (tableInfo.equals(pctInfo.getTableInfo()) && colName.equalsIgnoreCase(pctInfo.getColName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalProject(LogicalProject<? extends Plan> project, ExprId targetExprId) {
+            ExprId nextId = unwrapDirectSlotExprId(findNamedExprByExprId(project.getProjects(), targetExprId));
+            return nextId != null && project.child().accept(this, nextId);
+        }
+
+        @Override
+        public Boolean visitLogicalAggregate(LogicalAggregate<? extends Plan> agg, ExprId targetExprId) {
+            ExprId nextId = unwrapDirectSlotExprId(findNamedExprByExprId(agg.getOutputExpressions(), targetExprId));
+            if (nextId == null) {
+                return false;
+            }
+            boolean inGroupBy = agg.getGroupByExpressions().stream()
+                    .anyMatch(g -> g instanceof Slot && ((Slot) g).getExprId().equals(nextId));
+            return inGroupBy && agg.child().accept(this, nextId);
+        }
+
+        @Override
+        public Boolean visitLogicalFilter(LogicalFilter<? extends Plan> filter, ExprId targetExprId) {
+            return filter.child().accept(this, targetExprId);
+        }
+
+        @Override
+        public Boolean visitLogicalSubQueryAlias(LogicalSubQueryAlias<? extends Plan> alias, ExprId targetExprId) {
+            return alias.child().accept(this, targetExprId);
+        }
+
+        @Override
+        public Boolean visitLogicalJoin(LogicalJoin<? extends Plan, ? extends Plan> join, ExprId targetExprId) {
+            if (findSlotByExprId(join.left().getOutput(), targetExprId) != null) {
+                return join.left().accept(this, targetExprId);
+            }
+            if (findSlotByExprId(join.right().getOutput(), targetExprId) != null) {
+                return join.right().accept(this, targetExprId);
+            }
+            return false;
+        }
+
+        @Override
+        public Boolean visitLogicalUnion(LogicalUnion union, ExprId targetExprId) {
+            if (!union.getConstantExprsList().isEmpty() || union.children().isEmpty()) {
+                return false;
+            }
+            int idx = -1;
+            List<Slot> outputs = union.getOutput();
+            for (int i = 0; i < outputs.size(); i++) {
+                if (outputs.get(i).getExprId().equals(targetExprId)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                return false;
+            }
+            for (int i = 0; i < union.children().size(); i++) {
+                List<SlotReference> childOutputs = union.getRegularChildOutput(i);
+                if (idx >= childOutputs.size()
+                        || !union.child(i).accept(this, childOutputs.get(idx).getExprId())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static ExprId unwrapDirectSlotExprId(NamedExpression expr) {
+        if (expr instanceof Slot) {
+            return expr.getExprId();
+        }
+        if (expr instanceof Alias && ((Alias) expr).child() instanceof Slot) {
+            return ((Slot) ((Alias) expr).child()).getExprId();
+        }
+        return null;
+    }
+
+    private static NamedExpression findNamedExprByExprId(List<NamedExpression> exprs, ExprId exprId) {
+        for (NamedExpression expr : exprs) {
+            if (expr.getExprId().equals(exprId)) {
+                return expr;
+            }
+        }
+        return null;
+    }
+
+    private static Slot findSlotByExprId(List<Slot> slots, ExprId exprId) {
+        for (Slot slot : slots) {
+            if (slot.getExprId().equals(exprId)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    static Map<OlapTable, Set<Long>> collectDeltaPartitionsFromPlan(Plan deltaPlan) {
+        return collectDeltaPartitionsFromPlan(deltaPlan, Collections.emptyMap()).orElse(Collections.emptyMap());
+    }
+
+    static Optional<Map<OlapTable, Set<Long>>> collectDeltaPartitionsFromPlan(
+            Plan deltaPlan, Map<CTEId, LogicalCTEProducer<?>> cteProducersById) {
+        Map<OlapTable, Set<Long>> deltaPartitionsByTable = new LinkedHashMap<>();
+        Set<CTEId> visitedCtes = new HashSet<>();
+        if (!collectDeltaPartitions(deltaPlan, cteProducersById, visitedCtes, deltaPartitionsByTable)) {
+            return Optional.empty();
+        }
+        return Optional.of(deltaPartitionsByTable);
+    }
+
+    private static boolean collectDeltaPartitions(Plan node,
+            Map<CTEId, LogicalCTEProducer<?>> cteProducersById,
+            Set<CTEId> visitedCtes,
+            Map<OlapTable, Set<Long>> deltaPartitionsByTable) {
+        if (node instanceof LogicalOlapTableStreamScan) {
+            LogicalOlapTableStreamScan streamScan = (LogicalOlapTableStreamScan) node;
+            if (streamScan.getReadMode() == StreamReadMode.INCREMENTAL) {
+                OlapTableStreamWrapper wrapper = streamScan.getTable();
+                List<Long> unconsumed = wrapper.filterUnconsumedPartitionIds(streamScan.getSelectedPartitionIds());
+                if (!unconsumed.isEmpty()) {
+                    deltaPartitionsByTable.computeIfAbsent(wrapper.getBaseTable(), k -> new LinkedHashSet<>())
+                            .addAll(unconsumed);
+                }
+            }
+            return true;
+        }
+        if (node instanceof LogicalCTEConsumer) {
+            CTEId cteId = ((LogicalCTEConsumer) node).getCteId();
+            if (!visitedCtes.add(cteId)) {
+                return true;
+            }
+            LogicalCTEProducer<?> producer = cteProducersById.get(cteId);
+            if (producer == null) {
+                return false;
+            }
+            return collectDeltaPartitions(producer.child(), cteProducersById, visitedCtes, deltaPartitionsByTable);
+        }
+        for (Plan child : node.children()) {
+            if (!collectDeltaPartitions(child, cteProducersById, visitedCtes, deltaPartitionsByTable)) {
+                return false;
+            }
+        }
+        return true;
     }
 
 }

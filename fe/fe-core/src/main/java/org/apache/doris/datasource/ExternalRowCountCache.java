@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ExternalRowCountCache {
@@ -45,10 +46,13 @@ public class ExternalRowCountCache {
 
     public ExternalRowCountCache(ExecutorService executor) {
         // 1. set expireAfterWrite to 1 day, avoid too many entries
-        // 2. set refreshAfterWrite to 10min(default), so that the cache will be refreshed after 10min
+        // 2. set refreshAfterWrite to 10min(default), so that the cache will be refreshed after 10min;
+        //    a non-positive interval turns every background refresh off, this one too (Caffeine rejects it)
         CacheFactory rowCountCacheFactory = new CacheFactory(
                 OptionalLong.of(Config.external_cache_expire_time_seconds_after_access),
-                OptionalLong.of(Config.external_cache_refresh_time_minutes * 60),
+                Config.external_cache_refresh_time_minutes > 0
+                        ? OptionalLong.of(TimeUnit.MINUTES.toSeconds(Config.external_cache_refresh_time_minutes))
+                        : OptionalLong.empty(),
                 Config.max_external_table_row_count_cache_num,
                 false,
                 null);
