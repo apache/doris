@@ -103,12 +103,37 @@ TEST(BitmapMemoryTest, FastUnionMixedBatchOverflow) {
         }
         group[1].add(start + 40);
         group[1].add(start + 41);
-        group[2].add(start + 48);
+        ASSERT_EQ(group[1].get_type_code(), BitmapTypeCode::SET);
+        group[2] = BitmapValue(start + 48);
+        ASSERT_EQ(group[2].get_type_code(), BitmapTypeCode::SINGLE32);
         // group[3] stays empty.
         for (size_t j = 0; j < 4; ++j) {
             batch.push_back(&group[j]);
         }
     }
+    // Reuse the same unshared bitmap or a set that already contains the input.
+    // Only the classification buffer can allocate during these unions.
+    auto check = [](BitmapValue& target, const BitmapValue& value) {
+        SCOPED_TRACE(value.get_type_code());
+        for (int count : {16, 17}) {
+            std::vector<const BitmapValue*> repeated(count, &value);
+            MemTracker memory("union-buffer");
+            SCOPED_CONSUME_MEM_TRACKER(&memory);
+            target.fastunion(repeated);
+            if (count == 16) {
+                EXPECT_EQ(memory.peak_consumption(), 0);
+            } else {
+                EXPECT_GE(memory.peak_consumption(), 17 * static_cast<int64_t>(sizeof(void*)));
+            }
+            EXPECT_EQ(memory.consumption(), 0);
+        }
+    };
+    check(inputs[0], inputs[0]);
+    BitmapValue target = inputs[1];
+    target.add(48);
+    check(target, inputs[1]);
+    check(target, inputs[2]);
+
     BitmapValue result;
     result.fastunion(batch);
     EXPECT_EQ(result.cardinality(), 17 * 36);
@@ -282,6 +307,58 @@ TEST(BitmapMemoryTest, XorReusesPendingReleaseForMapNode) {
     EXPECT_EQ(lhs.cardinality(), 5000);
     lhs.clear();
     rhs.clear();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, PeakBeforeNodeRelease) {
+    // Even an empty result needs a temporary array descriptor before the bitset is freed.
+    auto check = [](const char* name, uint64_t offset, auto operation) {
+        SCOPED_TRACE(name);
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, name);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        {
+            detail::Roaring64Map lhs;
+            detail::Roaring64Map rhs;
+            for (uint64_t i = 0; i < 5000; ++i) {
+                lhs.add(2 * i);
+                rhs.add(2 * i + offset);
+            }
+            memory.flush_untracked_mem();
+            tracker->set_limit(tracker->consumption());
+            tracker->set_enable_check_limit(true);
+            ++enable_thread_catch_bad_alloc;
+            Defer restore([&] { --enable_thread_catch_bad_alloc; });
+            EXPECT_THROW(operation(lhs, rhs), Exception);
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+    };
+    check("xor", 0, [](auto& lhs, const auto& rhs) { lhs ^= rhs; });
+    check("and", 1, [](auto& lhs, const auto& rhs) { lhs &= rhs; });
+    check("andnot", 0, [](auto& lhs, const auto& rhs) { lhs -= rhs; });
+}
+
+TEST(BitmapMemoryTest, ShrinkPeakBeforeNodeRelease) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-shrink");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    {
+        detail::Roaring64Map map;
+        // Shrink reallocates the first directory before erasing the second, empty key.
+        map.add(uint32_t {1});
+        constexpr uint64_t next = uint64_t {1} << 32;
+        map.add(next);
+        map.remove(next);
+        memory.flush_untracked_mem();
+        tracker->set_limit(tracker->consumption());
+        tracker->set_enable_check_limit(true);
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] { --enable_thread_catch_bad_alloc; });
+        EXPECT_THROW(map.shrinkToFit(), Exception);
+    }
     memory.flush_untracked_mem();
     EXPECT_EQ(tracker->consumption(), 0);
 }

@@ -207,6 +207,7 @@ public:
         }
         static bool active() noexcept { return _active != nullptr; }
 
+        // Settle before erasing a map node. Its release cannot offset an earlier peak.
         void flush() {
             if (_peak > 0 || _delta != 0) {
                 settle();
@@ -470,7 +471,7 @@ public:
             const auto& other_bitmap = other_iter->second;
             self_bitmap &= other_bitmap;
             if (self_bitmap.isEmpty()) {
-                // ...but if intersection is empty, remove it altogether.
+                scope.flush();
                 roarings.erase(self_iter);
             }
         }
@@ -535,7 +536,7 @@ public:
             self_bitmap -= other_bitmap;
 
             if (self_bitmap.isEmpty()) {
-                // ...but if subtraction is empty, remove it altogether.
+                scope.flush();
                 self_iter = roarings.erase(self_iter);
             } else {
                 ++self_iter;
@@ -660,7 +661,7 @@ public:
             self_bitmap ^= other_bitmap;
 
             if (self_bitmap.isEmpty()) {
-                // ...but if intersection is empty, remove it altogether.
+                scope.flush();
                 roarings.erase(self_iter);
             }
         }
@@ -910,6 +911,7 @@ public:
             if (iter->second.isEmpty()) {
                 // empty Roarings are 84 bytes
                 savedBytes += 88;
+                scope.flush();
                 roarings.erase(iter++);
             } else {
                 savedBytes += iter->second.shrinkToFit();

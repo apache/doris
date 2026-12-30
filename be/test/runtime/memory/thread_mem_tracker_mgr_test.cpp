@@ -42,6 +42,32 @@ protected:
     std::unique_ptr<WorkloadGroupMgr> _wg_manager;
 };
 
+TEST_F(ThreadMemTrackerMgrTest, LimitErrorIncludesPendingBytes) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "pending");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    tracker->set_limit(1024);
+    tracker->set_enable_check_limit(true);
+
+    memory.consume(512);
+    EXPECT_TRUE(memory.check_thread_limit(512).ok());
+    auto growth = memory.check_thread_limit(513);
+    EXPECT_FALSE(growth.ok());
+    EXPECT_NE(growth.to_string().find("local pending bytes 512"), std::string::npos);
+    EXPECT_EQ(tracker->consumption(), 0);
+
+    memory.flush_untracked_mem();
+    memory.consume(-256);
+    EXPECT_TRUE(memory.check_thread_limit(768).ok());
+    auto release = memory.check_thread_limit(769);
+    EXPECT_FALSE(release.ok());
+    EXPECT_NE(release.to_string().find("local pending bytes -256"), std::string::npos);
+    EXPECT_EQ(tracker->consumption(), 512);
+    memory.consume(-256);
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST_F(ThreadMemTrackerMgrTest, ConsumeMemory) {
     std::unique_ptr<ThreadContext> thread_context = std::make_unique<ThreadContext>();
     std::shared_ptr<MemTrackerLimiter> t =

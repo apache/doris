@@ -309,8 +309,10 @@ inline Status MemTrackerLimiter::check_limit(int64_t bytes, int64_t pending_byte
     // it will not take effect.
     // A previous allocation or free may still be below the thread's flush threshold.
     if (consumption() + pending_bytes + bytes > _limit) {
-        return Status::MemoryLimitExceeded(fmt::format("failed alloc size {}, {}",
-                                                       PrettyPrinter::print_bytes(bytes),
+        const auto pending =
+                pending_bytes == 0 ? "" : fmt::format("local pending bytes {}, ", pending_bytes);
+        return Status::MemoryLimitExceeded(fmt::format("failed alloc size {}, {}{}",
+                                                       PrettyPrinter::print_bytes(bytes), pending,
                                                        tracker_limit_exceeded_str()));
     }
     return Status::OK();
