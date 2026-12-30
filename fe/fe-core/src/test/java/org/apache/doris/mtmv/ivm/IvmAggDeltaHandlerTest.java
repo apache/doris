@@ -1474,6 +1474,11 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "old_mv STRUCT<k:INT NOT NULL> must be cast to match widened live STRUCT<k:INT NULLABLE>");
         Assertions.assertEquals(ifType, ifExpr.child(1).getDataType());
         Assertions.assertEquals(ifType, ifExpr.child(2).getDataType());
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) result.finalProject
+                .collectFirst(LogicalAggregate.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing deltaAgg"));
+        Assertions.assertTrue(deltaAgg.getGroupByExpressions().get(0).nullable(),
+                "deltaAgg groupBy slot must be refreshed from stream scan child");
         new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
     }
 

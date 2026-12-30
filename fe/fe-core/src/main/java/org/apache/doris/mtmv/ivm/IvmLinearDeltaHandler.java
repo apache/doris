@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
@@ -199,11 +200,16 @@ class IvmLinearDeltaHandler {
             IvmDeltaRewriteResult deltaChild = childResult.get();
             List<SlotReference> childMapping = union.getRegularChildrenOutputs().get(i);
             List<NamedExpression> unionOutputs = union.getOutputs();
+            Map<ExprId, Slot> deltaChildByExprId = new HashMap<>(deltaChild.plan.getOutput().size());
+            for (Slot slot : deltaChild.plan.getOutput()) {
+                deltaChildByExprId.put(slot.getExprId(), slot);
+            }
             ImmutableList.Builder<NamedExpression> projections = ImmutableList.builder();
             for (int j = 0; j < unionOutputs.size(); j++) {
                 NamedExpression unionOut = unionOutputs.get(j);
                 SlotReference childSlot = childMapping.get(j);
-                projections.add(new Alias(unionOut.getExprId(), childSlot, unionOut.getName()));
+                Slot refreshedSlot = deltaChildByExprId.getOrDefault(childSlot.getExprId(), childSlot);
+                projections.add(new Alias(unionOut.getExprId(), refreshedSlot, unionOut.getName()));
             }
             projections.add(deltaChild.dmlFactorSlot);
             projections.add(deltaChild.sequenceSlot);
@@ -223,7 +229,23 @@ class IvmLinearDeltaHandler {
             return Optional.empty();
         }
         IvmDeltaRewriteResult child = childResult.get();
-        List<NamedExpression> newOutputs = new ArrayList<>(repeat.getOutputExpressions());
+        Map<ExprId, Slot> childByExprId = new HashMap<>(child.plan.getOutput().size());
+        for (Slot slot : child.plan.getOutput()) {
+            childByExprId.put(slot.getExprId(), slot);
+        }
+        List<NamedExpression> newOutputs = new ArrayList<>(repeat.getOutputExpressions().size() + 2);
+        for (NamedExpression outputExpr : repeat.getOutputExpressions()) {
+            if (outputExpr instanceof SlotReference) {
+                SlotReference slotRef = (SlotReference) outputExpr;
+                Slot childSlot = childByExprId.get(slotRef.getExprId());
+                if (childSlot != null) {
+                    newOutputs.add((SlotReference) slotRef.withNullableAndDataType(
+                            slotRef.nullable() || childSlot.nullable(), childSlot.getDataType()));
+                    continue;
+                }
+            }
+            newOutputs.add(outputExpr);
+        }
         newOutputs.add(child.dmlFactorSlot);
         newOutputs.add(child.sequenceSlot);
         LogicalRepeat<Plan> newRepeat = repeat.withAggOutput(newOutputs)

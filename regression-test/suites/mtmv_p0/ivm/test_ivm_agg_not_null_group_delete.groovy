@@ -28,6 +28,9 @@ suite("test_ivm_agg_not_null_group_delete") {
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_struct_agg"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_group_key_struct"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_struct_varchar"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_if_struct"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_array_struct_cast"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_array_map_struct"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_domain_expr"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_scalar_max"""
     sql """DROP TABLE IF EXISTS ivm_nn_agg_src"""
@@ -121,6 +124,30 @@ suite("test_ivm_agg_not_null_group_delete") {
         AS SELECT k, named_struct('mn', MIN(s)) AS st FROM ivm_nn_agg_src GROUP BY k
     """
     sql """
+        CREATE MATERIALIZED VIEW ivm_nn_if_struct
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT k, IF(COUNT(*) > 1, named_struct('lo', MIN(n)), named_struct('lo', CAST(0 AS INT))) AS st
+           FROM ivm_nn_agg_src GROUP BY k
+    """
+    sql """
+        CREATE MATERIALIZED VIEW ivm_nn_array_struct_cast
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT k, ARRAY(named_struct('k', k), named_struct('k', CAST(0 AS BIGINT))) AS arr
+           FROM ivm_nn_agg_src GROUP BY k
+    """
+    sql """
+        CREATE MATERIALIZED VIEW ivm_nn_array_map_struct
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT k, ARRAY_MAP(x -> x, ARRAY(named_struct('k', k))) AS arr
+           FROM ivm_nn_agg_src GROUP BY k
+    """
+    sql """
         CREATE MATERIALIZED VIEW ivm_nn_domain_expr
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY HASH(k) BUCKETS 1
@@ -147,6 +174,9 @@ suite("test_ivm_agg_not_null_group_delete") {
         "ivm_nn_struct_agg",
         "ivm_nn_group_key_struct",
         "ivm_nn_struct_varchar",
+        "ivm_nn_if_struct",
+        "ivm_nn_array_struct_cast",
+        "ivm_nn_array_map_struct",
         "ivm_nn_domain_expr",
         "ivm_nn_scalar_max"
     ]
@@ -186,6 +216,9 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_after_group_delete_struct """SELECT k, s FROM ivm_nn_struct_agg"""
     order_qt_after_group_delete_group_key_struct """SELECT k, st FROM ivm_nn_group_key_struct"""
     order_qt_after_group_delete_struct_varchar """SELECT k, st FROM ivm_nn_struct_varchar"""
+    order_qt_after_group_delete_if_struct """SELECT k, st FROM ivm_nn_if_struct"""
+    order_qt_after_group_delete_array_struct_cast """SELECT k, arr FROM ivm_nn_array_struct_cast"""
+    order_qt_after_group_delete_array_map_struct """SELECT k, arr FROM ivm_nn_array_map_struct"""
     order_qt_after_group_delete_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
 
     // Step 3: UPDATE group key of the sole remaining row in k=1 to k=3 (empties k=1, creates k=3).
@@ -208,6 +241,9 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_after_reinsert_struct """SELECT k, s FROM ivm_nn_struct_agg"""
     order_qt_after_reinsert_group_key_struct """SELECT k, st FROM ivm_nn_group_key_struct"""
     order_qt_after_reinsert_struct_varchar """SELECT k, st FROM ivm_nn_struct_varchar"""
+    order_qt_after_reinsert_if_struct """SELECT k, st FROM ivm_nn_if_struct"""
+    order_qt_after_reinsert_array_struct_cast """SELECT k, arr FROM ivm_nn_array_struct_cast"""
+    order_qt_after_reinsert_array_map_struct """SELECT k, arr FROM ivm_nn_array_map_struct"""
     order_qt_after_reinsert_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
 
     // Step 5: Delete all rows; grouped MVs become empty while scalar agg MV must still return NULL (not 0).
@@ -223,6 +259,9 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_empty_struct """SELECT k, s FROM ivm_nn_struct_agg"""
     order_qt_empty_group_key_struct """SELECT k, st FROM ivm_nn_group_key_struct"""
     order_qt_empty_struct_varchar """SELECT k, st FROM ivm_nn_struct_varchar"""
+    order_qt_empty_if_struct """SELECT k, st FROM ivm_nn_if_struct"""
+    order_qt_empty_array_struct_cast """SELECT k, arr FROM ivm_nn_array_struct_cast"""
+    order_qt_empty_array_map_struct """SELECT k, arr FROM ivm_nn_array_map_struct"""
     order_qt_empty_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
     order_qt_empty_scalar_max """SELECT mx FROM ivm_nn_scalar_max"""
 }

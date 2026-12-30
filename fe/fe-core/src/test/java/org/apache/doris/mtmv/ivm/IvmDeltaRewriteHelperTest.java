@@ -51,8 +51,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -195,6 +197,21 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Assertions.assertTrue(castTarget.getField("mn").isNullable(),
                 "widening cast target must keep nullable struct field");
         Assertions.assertEquals(VarcharType.createVarcharType(65533), castTarget.getField("mn").getDataType());
+
+        // ARRAY<STRUCT>, MAP<INT, STRUCT>, and nested STRUCT<inner: STRUCT>.
+        Slot deltaArray = new SlotReference("arr", ArrayType.of(nullableStruct), false);
+        Assertions.assertSame(deltaArray, helper.coerceToSinkColumnType(deltaArray, ArrayType.of(requiredStruct)));
+
+        Slot deltaMap = new SlotReference("mp", MapType.of(IntegerType.INSTANCE, nullableVarchar32), false);
+        Cast mapCast = Assertions.assertInstanceOf(Cast.class,
+                helper.coerceToSinkColumnType(deltaMap, MapType.of(IntegerType.INSTANCE, requiredVarchar65533)));
+        MapType mapTarget = Assertions.assertInstanceOf(MapType.class, mapCast.getDataType());
+        Assertions.assertTrue(((StructType) mapTarget.getValueType()).getField("mn").isNullable());
+
+        StructType nestedIn = new StructType(ImmutableList.of(new StructField("inner", nullableStruct, false, "")));
+        StructType nestedTgt = new StructType(ImmutableList.of(new StructField("inner", requiredStruct, false, "")));
+        Slot deltaNested = new SlotReference("ns", nestedIn, false);
+        Assertions.assertSame(deltaNested, helper.coerceToSinkColumnType(deltaNested, nestedTgt));
     }
 
     @Test
@@ -250,6 +267,43 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Assertions.assertEquals(oldMvStructSlot, deleteCast.child());
         Cast liveCast = Assertions.assertInstanceOf(Cast.class, ifExpr.child(2));
         Assertions.assertEquals(rootStructSlot, liveCast.child());
+
+        // Same-type BindSink Cast whose only difference is required vs nullable struct field is eliminated.
+        StructType nullableInt = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, true, "")));
+        StructType requiredInt = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, false, "")));
+        Slot rootIntStruct = new SlotReference("st", nullableInt, false);
+        Slot oldMvIntStruct = new SlotReference("__doris_ivm_old_mv_st", requiredInt, true);
+        LogicalEmptyRelation sameTypeRoot = new LogicalEmptyRelation(
+                new RelationId(203), ImmutableList.of(kSlot, rootIntStruct));
+        LogicalEmptyRelation sameTypeDelta = new LogicalEmptyRelation(
+                new RelationId(204), ImmutableList.of(kSlot, rootIntStruct, oldMvIntStruct, dmlFactor, sequence));
+        LogicalProject<?> sameTypeAdapter = new LogicalProject<>(ImmutableList.of(
+                new Alias(kSlot, "k"),
+                new Alias(new Cast(rootIntStruct, requiredInt), "st"),
+                new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN)), sameTypeRoot);
+        MTMV sameTypeMtmv = buildMtmvFromPlan(ImmutableList.of(
+                kSlot, new SlotReference("st", requiredInt, false)));
+        IvmIncrRefreshContext sameTypeCtx = new IvmIncrRefreshContext(
+                sameTypeMtmv, new ConnectContext(), new IvmRewriteResult(), false);
+        Plan sameTypeFinalized = helper.finalizeQuery(
+                Pair.of(sameTypeRoot, ImmutableList.of(sameTypeAdapter)),
+                new IvmDeltaRewriteResult(sameTypeDelta, dmlFactor, sequence, 0,
+                        ImmutableSet.of(), ImmutableMap.of("st", oldMvIntStruct)),
+                sameTypeCtx, Collections.emptyMap());
+        LogicalProject<?> sameTypeDeleteProj = Assertions.assertInstanceOf(
+                LogicalProject.class, ((LogicalProject<?>) sameTypeFinalized).child());
+        NamedExpression sameTypeSt = sameTypeDeleteProj.getProjects().stream()
+                .filter(e -> "st".equals(e.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing st projection"));
+        If sameTypeIf = Assertions.assertInstanceOf(If.class, ((Alias) sameTypeSt).child());
+        Assertions.assertEquals(nullableInt, sameTypeIf.getDataType());
+        Assertions.assertInstanceOf(Cast.class, sameTypeIf.child(1));
+        Assertions.assertEquals(rootIntStruct, sameTypeIf.child(2),
+                "redundant Cast(STRUCT<nullable>, STRUCT<not-null>) must be stripped");
     }
 
     @Test

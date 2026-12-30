@@ -35,6 +35,15 @@
 -- !after_group_delete_struct_varchar --
 1	{"mn":"aa"}
 
+-- !after_group_delete_if_struct --
+1	{"lo":0}
+
+-- !after_group_delete_array_struct_cast --
+1	[{"k":1}, {"k":0}]
+
+-- !after_group_delete_array_map_struct --
+1	[{"k":1}]
+
 -- !after_group_delete_domain --
 1	2025-12-31T00:00	0000-01-10
 
@@ -78,6 +87,18 @@
 2	{"mn":"reborn"}
 3	{"mn":"bb"}
 
+-- !after_reinsert_if_struct --
+2	{"lo":0}
+3	{"lo":0}
+
+-- !after_reinsert_array_struct_cast --
+2	[{"k":2}, {"k":0}]
+3	[{"k":3}, {"k":0}]
+
+-- !after_reinsert_array_map_struct --
+2	[{"k":2}]
+3	[{"k":3}]
+
 -- !after_reinsert_domain --
 2	2026-02-01T12:34:56.789	0000-03-18
 3	2026-01-14T08:09:10.123	0000-02-14
@@ -99,6 +120,12 @@
 -- !empty_group_key_struct --
 
 -- !empty_struct_varchar --
+
+-- !empty_if_struct --
+
+-- !empty_array_struct_cast --
+
+-- !empty_array_map_struct --
 
 -- !empty_domain --
 
