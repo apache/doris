@@ -134,7 +134,7 @@ final class PaimonRowScan {
                                 file.fileName());
                     });
                     if (checked.add(path)) {
-                        layout.get().validate(branch.fileIO(), path, schema, branch.coreOptions());
+                        layout.get().validate(branch.fileIO(), path, schema, branch.coreOptions(), file);
                     }
                     return null;
                 });

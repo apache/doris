@@ -188,6 +188,12 @@ suite("test_paimon_reader_matrix", "p0,external,paimon,nonConcurrent") {
                     "array(struct(1,10,20))", "array(struct(1,cast(null as int),30))")
         }
         spark_paimon_multi """
+            CREATE TABLE paimon.${database}.nullable_payload (
+                id INT, v INT, n INT, pt INT, payload STRUCT<keep:INT>)
+                USING paimon PARTITIONED BY (pt) TBLPROPERTIES ('primary-key'='pt,id', 'bucket'='1',
+                    'file.format'='row', 'write-only'='true', 'data-file.thin-mode'='false');
+            INSERT INTO paimon.${database}.nullable_payload
+                SELECT 1, 2, 3, 0, named_struct('keep', CAST(NULL AS INT));
             CREATE TABLE paimon.${database}.ordered_rows (id INT, seq STRUCT<a:INT,b:DOUBLE>, v INT)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
                     'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
@@ -209,6 +215,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon,nonConcurrent") {
         sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
         sql "INSERT INTO mixed_history VALUES (4,'abc',2),(5,'def',2),(6,NULL,2)"
         checkPaimonReaders(catalog) { check ->
+            // A null nested field makes the full record exactly as long as a different thin row.
+            check("select id,v,n,pt,struct_element(payload,'keep') from nullable_payload", [[1,2,3,0,null]])
             formats.each { fmt ->
                 String routed = "routed_${fmt}"
                 check("select pt,cast(v*100 as int) from ${routed} order by pt",
