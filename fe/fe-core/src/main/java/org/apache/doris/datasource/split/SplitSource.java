@@ -111,7 +111,7 @@ public class SplitSource {
         while (scanRanges.size() < maxBatchSize) {
             // Check producer errors even while draining a previously fetched batch.
             SplitAssignment.AssignmentQueue splits = splitAssignment.getAssignedSplits(backend);
-            if (splitAssignment.isStop()) {
+            if (splitAssignment.isStoppedForFetch()) {
                 scanRanges.clear();
                 isLastBatch.set(true);
                 break;
@@ -130,7 +130,7 @@ public class SplitSource {
                 splitAssignment.notifyQueueSpace(backend);
                 // Resuming a producer may publish an error or cancellation before we return.
                 splitAssignment.getAssignedSplits(backend);
-                if (splitAssignment.isStop()) {
+                if (splitAssignment.isStoppedForFetch()) {
                     scanRanges.clear();
                     isLastBatch.set(true);
                     break;
@@ -145,7 +145,7 @@ public class SplitSource {
                 // A temporary gap between producer batches is neither EOF nor a query failure.
                 // Let the BE retry after this bounded long poll rather than failing a slow listing.
                 SplitAssignment.AssignmentQueue pending = splitAssignment.getAssignedSplits(backend);
-                if (splitAssignment.isStop()) {
+                if (splitAssignment.isStoppedForFetch()) {
                     isLastBatch.set(true);
                     break;
                 }
@@ -161,7 +161,7 @@ public class SplitSource {
                     splitAssignment.notifyQueueSpace(backend);
                     // The awakened producer may fail or stop before this one-split fetch returns.
                     splitAssignment.getAssignedSplits(backend);
-                    if (splitAssignment.isStop()) {
+                    if (splitAssignment.isStoppedForFetch()) {
                         scanRanges.clear();
                         isLastBatch.set(true);
                         break;

@@ -722,6 +722,18 @@ public class SplitAssignment {
         completeTerminationIfReady();
     }
 
+    // A producer can fail between queue lookup and the EOF decision. The failure is
+    // published before stop, so read the stop flag first and preserve the original error.
+    boolean isStoppedForFetch() throws UserException {
+        if (!isStop()) {
+            return false;
+        }
+        if (exception != null) {
+            throw exception;
+        }
+        return true;
+    }
+
     public boolean isStop() {
         return isStopped.get();
     }

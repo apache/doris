@@ -404,6 +404,31 @@ public class SplitSourceTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void stopAfterQueueLookupPreservesProducerFailure(boolean fail) throws Exception {
+        assignment = Mockito.spy(assignment);
+        UserException failure = new UserException("late range rejected");
+        Mockito.doAnswer(call -> {
+            Object queue = call.callRealMethod();
+            if (fail) {
+                assignment.setException(failure);
+            } else {
+                assignment.stop();
+            }
+            return queue;
+        }).when(assignment).getAssignedSplits(backend);
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        for (int i = 0; i < 2; ++i) {
+            if (fail) {
+                Assertions.assertSame(failure,
+                        Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1)));
+            } else {
+                Assertions.assertTrue(source.getNextBatch(1).isEmpty());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void bulkDrainObservesTerminalStatePublishedByCapacityCallback(boolean fail) throws Exception {
         assignment.addToQueue(splits);
         Assertions.assertEquals(0, assignment.offerBatch(backend, Collections.singletonList(ranges.get(0)), 0, () -> {
