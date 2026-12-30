@@ -1,0 +1,55 @@
+[
+  {
+    "table": {"model": "deduplicate", "format": "parquet"}, "seed": 41,
+    "actions": [
+      {"op": "insert", "writer": "spark", "rows": [[1,10,5,1],[1,9,8,0]]},
+      {"op": "insert", "writer": "jni", "rows": [[1,null,6,1]], "query": "aggregate"},
+      {"op": "widen"},
+      {"op": "rename"},
+      {"op": "add"},
+      {"op": "insert", "writer": "rust", "rows": [[1,4294967297,null,1,7]], "query": "project"},
+      {"op": "drop"},
+      {"op": "compact", "query": "aggregate"}
+    ]
+  },
+  {
+    "table": {"model": "append", "format": "orc", "dv": true}, "seed": 42,
+    "actions": [
+      {"op": "insert", "writer": "spark", "rows": [[1,1,1,1],[2,2,2,1],[1,3,null,0]]},
+      {"op": "delete", "id": 1, "pt": 1, "requireVector": true},
+      {"op": "insert", "writer": "jni", "rows": [[1,-5,2,1]], "query": "aggregate"},
+      {"op": "compact"}
+    ]
+  },
+  {
+    "table": {"model": "append", "format": "avro"}, "seed": 43,
+    "actions": [
+      {"op": "insert", "writer": "rust", "rows": [[0,1,2,0],[0,1,2,0],[1,null,1,1]]},
+      {"op": "overwrite", "writer": "jni", "rows": [[2,7,4,1]], "query": "project"}
+    ],
+    "random": {"steps": 3, "weights": {"insert": 4, "overwrite": 1, "compact": 1}}
+  },
+  {
+    "table": {"model": "partial-update", "format": "row"}, "seed": 44,
+    "actions": [
+      {"op": "insert", "writer": "jni", "rows": [[1,10,6,1]]},
+      {"op": "insert", "writer": "rust", "rows": [[1,null,9,1]], "query": "project"},
+      {"op": "insert", "writer": "spark", "rows": [[1,-3,null,1]], "query": "aggregate"}
+    ]
+  },
+  {
+    "table": {"model": "aggregation", "format": "orc"}, "seed": 45,
+    "actions": [
+      {"op": "insert", "writer": "spark", "rows": [[1,10,5,1],[2,null,2,1]]},
+      {"op": "insert", "writer": "rust", "rows": [[1,-3,3,1],[2,8,9,1]], "query": "aggregate"},
+      {"op": "insert", "writer": "jni", "rows": [[1,null,8,1]], "query": "project"}
+    ]
+  },
+  {
+    "table": {"model": "first-row", "format": "parquet"}, "seed": 46,
+    "actions": [
+      {"op": "insert", "writer": "spark", "rows": [[1,10,null,1]]},
+      {"op": "insert", "writer": "rust", "rows": [[1,-2,9,1],[2,5,9,1]], "query": "project"}
+    ]
+  }
+]
