@@ -3084,10 +3084,21 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, nowait_unsupported_is_remembered_only
 TEST_F(AdaptiveCachedRemoteFileReaderTest, real_nowait_reads_warmed_file_when_supported) {
 #if defined(__linux__) && defined(RWF_NOWAIT)
     auto reader = open_remote_file();
+    // An ASAN interceptor can exist even when the actual libc symbol does not.
+    void* libc = ::dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    Defer close_libc {[&] {
+        if (libc) {
+            ::dlclose(libc);
+        }
+    }};
     const auto preadv2_fn =
-            reinterpret_cast<decltype(&::preadv2)>(::dlsym(RTLD_DEFAULT, "preadv2"));
+            reinterpret_cast<decltype(&::preadv2)>(libc ? ::dlsym(libc, "preadv2") : nullptr);
+    ASSERT_EQ(LocalFileReader::supports_read_cached(), preadv2_fn != nullptr);
     if (!preadv2_fn) {
-        GTEST_SKIP() << "preadv2 is unavailable";
+        std::string actual(64, '\xff');
+        EXPECT_EQ(reader->try_read_cached(0, Slice(actual)), 0);
+        EXPECT_EQ(actual, std::string(64, '\xff'));
+        return;
     }
     const int fd = ::open(tmp_file.c_str(), O_RDONLY);
     ASSERT_GE(fd, 0);
