@@ -727,6 +727,10 @@ void PInternalService::fetch_data(google::protobuf::RpcController* controller,
     Status st = ExecEnv::GetInstance()->result_mgr()->find_buffer(unique_id, buffer);
     if (!st.ok()) {
         LOG(WARNING) << "Result buffer not found! finst ID: " << print_id(unique_id);
+        // The client can read so slowly that its unread rows have been dropped
+        // (result_buffer_cancelled_interval_time). Without a reply the FE waits until the query
+        // timeout. Below, get_batch() completes the RPC itself, also when it fails.
+        ctx->on_failure(st);
         return;
     }
     if (st = buffer->get_batch(ctx); !st.ok()) {

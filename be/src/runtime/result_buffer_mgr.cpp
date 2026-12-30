@@ -135,8 +135,8 @@ Status ResultBufferMgr::find_buffer(const TUniqueId& finst_id,
             return cancelled->second;
         }
         return Status::InternalError(
-                "no arrow schema for this query, maybe query has been "
-                "canceled, finst_id={}",
+                "no result for this query, maybe query has been canceled or "
+                "its result has expired, finst_id={}",
                 print_id(finst_id));
     }
     return Status::OK();

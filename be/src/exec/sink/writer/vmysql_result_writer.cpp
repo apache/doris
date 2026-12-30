@@ -45,6 +45,7 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -77,7 +78,14 @@ Status GetResultBatchCtx::on_data(const std::shared_ptr<TFetchDataResult>& t_res
         uint8_t* buf = nullptr;
         uint32_t len = 0;
         ThriftSerializer ser(false, 4096);
-        RETURN_IF_ERROR(ser.serialize(&t_result->result_batch, &len, &buf));
+        st = ser.serialize(&t_result->result_batch, &len, &buf);
+        TEST_SYNC_POINT_CALLBACK("GetResultBatchCtx::on_data::serialize", &st);
+        if (!st.ok()) {
+            // Thrift refuses a row of more than 2 GB, for example. The buffer no longer holds this
+            // RPC, so nobody else completes it, and the FE would wait until the query timeout.
+            on_failure(st);
+            return st;
+        }
         _result->set_row_batch(std::string((const char*)buf, len));
     } else {
         _result->clear_row_batch();

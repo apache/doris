@@ -171,7 +171,8 @@ TEST_F(ArrowFlightCancelTest, RepeatedCancellationPreservesFirstErrorUntilCleanu
     EXPECT_EQ(status.code(), failure.code());
     EXPECT_EQ(status.msg(), failure.msg());
     EXPECT_FALSE(_mgr.cancel(_id, Status::Cancelled("expired result")));
-    EXPECT_NE(_mgr.find_buffer(_id, found).msg().find("no arrow schema"), std::string::npos);
+    EXPECT_NE(_mgr.find_buffer(_id, found).msg().find("no result for this query"),
+              std::string::npos);
 }
 
 TEST_F(ArrowFlightCancelTest, CancelledStatusExpiresWithoutSinkClose) {
@@ -186,7 +187,8 @@ TEST_F(ArrowFlightCancelTest, CancelledStatusExpiresWithoutSinkClose) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_NE(_mgr.find_buffer(_id, found).msg().find("no arrow schema"), std::string::npos);
+    EXPECT_NE(_mgr.find_buffer(_id, found).msg().find("no result for this query"),
+              std::string::npos);
 }
 
 TEST_F(ArrowFlightCancelTest, NormalEofIsNotCancellation) {
