@@ -335,6 +335,7 @@ import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionState.TxnCoordinator;
 import org.apache.doris.transaction.TransactionState.TxnSourceType;
 import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TransactionUtil;
 import org.apache.doris.transaction.TxnCommitAttachment;
 import org.apache.doris.transaction.WriteBlockAllocatingTransaction;
 
@@ -1471,16 +1472,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return currentUser;
         }
 
+        checkTablesPrivs(currentUser, fullDbName, tables, predicate);
+        return currentUser;
+    }
+
+    private void checkTablesPrivs(UserIdentity currentUser, String db, List<String> tables,
+            PrivPredicate predicate) throws AuthenticationException {
         for (String tbl : tables) {
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(currentUser, InternalCatalog.INTERNAL_CATALOG_NAME, fullDbName, tbl,
+                    .checkTblPriv(currentUser, InternalCatalog.INTERNAL_CATALOG_NAME, db, tbl,
                             predicate)) {
                 throw new AuthenticationException(
                         "Access denied; you need (at least one of) the (" + predicate.toString()
                                 + ") privilege(s) for this operation");
             }
         }
-        return currentUser;
     }
 
     private UserIdentity resolveForwardedAuthUserIdentity(String fullUserName, String passwd, String clientIp,
@@ -1585,8 +1591,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
+        UserIdentity txnUser = null;
         if (Strings.isNullOrEmpty(request.getToken())) {
-            checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
+            txnUser = checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
         } else {
@@ -1631,18 +1638,30 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             txnCoord.isFromInternal = true;
         }
         long txnId;
-        if (request.isSetTxnInsertSchemaVersions()) {
-            if (!request.isSetTableId() || request.getTableId() != table.getId()) {
-                throw new AnalysisException("Target table changed before transaction begin");
+        try {
+            if (request.isSetTxnInsertSchemaVersions()) {
+                if (!request.isSetTableId() || request.getTableId() != table.getId()) {
+                    throw new AnalysisException("Target table changed before transaction begin");
+                }
+                txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
+                        db.getId(), table.getId(), request.getLabel(), request.getRequestId(), txnCoord,
+                        TransactionState.LoadJobSourceType.BACKEND_STREAMING, timeoutSecond,
+                        request.getTxnInsertSchemaVersions(), txnUser);
+            } else {
+                txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
+                        db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
+                        txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond, txnUser);
             }
-            txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
-                    db.getId(), table.getId(), request.getLabel(), request.getRequestId(), txnCoord,
-                    TransactionState.LoadJobSourceType.BACKEND_STREAMING, timeoutSecond,
-                    request.getTxnInsertSchemaVersions());
-        } else {
-            txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                    db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
-                    txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        } catch (DuplicatedRequestException e) {
+            if (txnUser != null) {
+                TransactionState existing = Env.getCurrentGlobalTransactionMgr()
+                        .getTransactionState(db.getId(), e.getTxnId());
+                if (existing == null) {
+                    throw new UserException("transaction [" + e.getTxnId() + "] not found");
+                }
+                TransactionUtil.checkTransactionOwner(txnUser, existing);
+            }
+            throw e;
         }
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
@@ -1936,6 +1955,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxn2PCImpl(TLoadTxn2PCRequest request) throws UserException {
+        UserIdentity currentUser = resolveForwardedAuthUserIdentity(request.getUser(), request.getPasswd(),
+                request.getUserIp(), toForwardedCertificateInfo(request.getCertBasedAuth()));
         String dbName = request.getDb();
         if (Strings.isNullOrEmpty(dbName)) {
             throw new UserException("No database selected.");
@@ -1965,6 +1986,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (transactionState == null) {
             throw new UserException("transaction [" + request.getTxnId() + "] not found");
         }
+        TransactionUtil.checkTransactionOwner(currentUser, transactionState);
         if (LOG.isDebugEnabled()) {
             LOG.debug("txn {} has multi table {}", request.getTxnId(), transactionState.getTableIdList());
         }
@@ -1976,13 +1998,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             tableList = database.getTablesOnIdOrderOrThrowException(tableIdList);
         }
-        for (Table table : tableList) {
-            // check auth
-            checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
-                    table.getName(),
-                    request.getUserIp(), PrivPredicate.LOAD,
-                    toForwardedCertificateInfo(request.getCertBasedAuth()));
-        }
+        checkTablesPrivs(currentUser, dbName,
+                tableList.stream().map(Table::getName).collect(Collectors.toList()), PrivPredicate.LOAD);
 
         if (txnOperation.equalsIgnoreCase("commit")) {
             long timeoutMs = request.isSetThriftRpcTimeoutMs() ? request.getThriftRpcTimeoutMs() / 2 : 5000;

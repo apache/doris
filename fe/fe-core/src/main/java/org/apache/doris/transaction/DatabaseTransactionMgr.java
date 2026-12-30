@@ -18,6 +18,7 @@
 package org.apache.doris.transaction;
 
 import org.apache.doris.alter.AlterJobV2;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.binlog.UpsertRecord;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -345,12 +346,22 @@ public class DatabaseTransactionMgr {
             AnalysisException, QuotaExceedException, MetaNotFoundException {
 
         return beginTransaction(tableIdList, label, requestId, coordinator, sourceType, listenerId,
-                timeoutSecond, null);
+                timeoutSecond, null, null);
     }
 
     public long beginTransaction(List<Long> tableIdList, String label, TUniqueId requestId,
             TransactionState.TxnCoordinator coordinator, TransactionState.LoadJobSourceType sourceType,
             long listenerId, long timeoutSecond, TxnWriteSchemaSnapshot preparedWriteSchema)
+            throws DuplicatedRequestException, LabelAlreadyUsedException, BeginTransactionException,
+            AnalysisException, QuotaExceedException, MetaNotFoundException {
+        return beginTransaction(tableIdList, label, requestId, coordinator, sourceType, listenerId,
+                timeoutSecond, preparedWriteSchema, null);
+    }
+
+    public long beginTransaction(List<Long> tableIdList, String label, TUniqueId requestId,
+            TransactionState.TxnCoordinator coordinator, TransactionState.LoadJobSourceType sourceType,
+            long listenerId, long timeoutSecond, TxnWriteSchemaSnapshot preparedWriteSchema,
+            UserIdentity txnUser)
             throws DuplicatedRequestException, LabelAlreadyUsedException, BeginTransactionException,
             AnalysisException, QuotaExceedException, MetaNotFoundException {
 
@@ -415,6 +426,7 @@ public class DatabaseTransactionMgr {
             tid = idGenerator.getNextTransactionId();
             transactionState = new TransactionState(dbId, tableIdList,
                     tid, label, requestId, sourceType, coordinator, listenerId, timeoutSecond * 1000);
+            transactionState.setTxnUser(txnUser);
             if (preparedWriteSchema != null) {
                 transactionState.registerWriteSchema(tid, preparedWriteSchema);
             }
@@ -1201,6 +1213,21 @@ public class DatabaseTransactionMgr {
             }
             // find the latest txn (which id is largest)
             return existingTxnIds.stream().max(Comparator.comparingLong(Long::valueOf)).get();
+        } finally {
+            readUnlock();
+        }
+    }
+
+    protected TransactionState getTransactionStateByLabel(String label) {
+        readLock();
+        try {
+            Set<Long> existingTxnIds = unprotectedGetTxnIdsByLabel(label);
+            if (existingTxnIds == null || existingTxnIds.isEmpty()) {
+                return null;
+            }
+            // find the latest txn (which id is largest)
+            long maxTxnId = existingTxnIds.stream().max(Comparator.comparingLong(Long::valueOf)).get();
+            return unprotectedGetTransactionState(maxTxnId);
         } finally {
             readUnlock();
         }
