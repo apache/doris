@@ -16,12 +16,13 @@
 // under the License.
 
 suite("test_mysql_jdbc_catalog_nereids", "p0,external") {
+    // Zoned JDBC types preserve instants; pin their display zone independently of the runner.
+    sql "SET time_zone = '+08:00'"
+
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         String catalog_name = "mysql_jdbc_catalog_nereids";
         String internal_db_name = "regression_test_jdbc_catalog_p0";
         String ex_db_name = "doris_test";
@@ -112,6 +113,8 @@ suite("test_mysql_jdbc_catalog_nereids", "p0,external") {
         order_qt_ex_tb17  """ select * from ${ex_tb17} order by id; """
         order_qt_ex_tb18  """ select * from ${ex_tb18} order by num_tinyint; """
         order_qt_ex_tb19  """ select * from ${ex_tb19} order by date_value; """
+        // The fixture was inserted in UTC: changing the display zone must not shift its instant.
+        order_qt_timestamp_epoch "select unix_timestamp(timestamp_value) from ${ex_tb19}"
         order_qt_ex_tb20  """ select * from ${ex_tb20} order by decimal_normal; """
         order_qt_information_schema """ show tables from information_schema like "processlist"; """
 

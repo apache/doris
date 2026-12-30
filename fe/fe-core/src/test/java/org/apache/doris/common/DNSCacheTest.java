@@ -19,15 +19,26 @@ package org.apache.doris.common;
 
 import org.apache.doris.common.util.NetUtils;
 
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Unit tests for DNSCache to verify DNS caching and refresh functionality.
@@ -37,7 +48,7 @@ public class DNSCacheTest {
     private MockedStatic<NetUtils> netUtilsMockedStatic;
     private boolean originalFqdnMode;
 
-    @Before
+    @BeforeEach
     public void setUp() {
         // Save original config
         originalFqdnMode = Config.enable_fqdn_mode;
@@ -49,7 +60,7 @@ public class DNSCacheTest {
         netUtilsMockedStatic = Mockito.mockStatic(NetUtils.class);
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
         // Restore original config
         Config.enable_fqdn_mode = originalFqdnMode;
@@ -74,11 +85,11 @@ public class DNSCacheTest {
 
         // First call - should resolve and cache
         String ip1 = dnsCache.get(hostname);
-        Assert.assertEquals(expectedIp, ip1);
+        Assertions.assertEquals(expectedIp, ip1);
 
         // Second call - should return cached value without calling NetUtils again
         String ip2 = dnsCache.get(hostname);
-        Assert.assertEquals(expectedIp, ip2);
+        Assertions.assertEquals(expectedIp, ip2);
 
         // Verify NetUtils.getIpByHost was called only once (cached on subsequent calls)
         netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(1));
@@ -97,11 +108,11 @@ public class DNSCacheTest {
 
         // Should return empty string instead of throwing exception
         String ip = dnsCache.get(hostname);
-        Assert.assertEquals("", ip);
+        Assertions.assertEquals("", ip);
 
         // Verify the result is cached (subsequent calls don't resolve again)
         String ip2 = dnsCache.get(hostname);
-        Assert.assertEquals("", ip2);
+        Assertions.assertEquals("", ip2);
 
         // Should only attempt resolution once
         netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(1));
@@ -128,8 +139,8 @@ public class DNSCacheTest {
         String result2 = dnsCache.get(hostname2);
 
         // Verify both are cached correctly
-        Assert.assertEquals(ip1, result1);
-        Assert.assertEquals(ip2, result2);
+        Assertions.assertEquals(ip1, result1);
+        Assertions.assertEquals(ip2, result2);
 
         // Verify each was resolved once
         netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname1, 0), Mockito.times(1));
@@ -150,8 +161,7 @@ public class DNSCacheTest {
         String ip = realDnsCache.get("localhost");
 
         // localhost should resolve to 127.0.0.1 or ::1
-        Assert.assertTrue("localhost should resolve to an IP",
-                ip.equals("127.0.0.1") || ip.contains(":"));
+        Assertions.assertTrue(ip.equals("127.0.0.1") || ip.contains(":"), "localhost should resolve to an IP");
     }
 
     /**
@@ -168,7 +178,7 @@ public class DNSCacheTest {
 
         String result = dnsCache.get(ipAddress);
 
-        Assert.assertEquals(ipAddress, result);
+        Assertions.assertEquals(ipAddress, result);
     }
 
     /**
@@ -186,7 +196,7 @@ public class DNSCacheTest {
         cache.start();
 
         // Verify it completes successfully
-        Assert.assertNotNull(cache);
+        Assertions.assertNotNull(cache);
     }
 
     /**
@@ -202,7 +212,7 @@ public class DNSCacheTest {
         cache.start();
 
         // Verify it completes successfully
-        Assert.assertNotNull(cache);
+        Assertions.assertNotNull(cache);
     }
 
     /**
@@ -219,7 +229,7 @@ public class DNSCacheTest {
         // Pre-populate the cache by calling get() once before concurrent access
         // This ensures the cache is initialized and subsequent calls will hit the cache
         String initialIp = dnsCache.get(hostname);
-        Assert.assertEquals(expectedIp, initialIp);
+        Assertions.assertEquals(expectedIp, initialIp);
 
         int threadCount = 10;
         Thread[] threads = new Thread[threadCount];
@@ -228,7 +238,7 @@ public class DNSCacheTest {
         for (int i = 0; i < threadCount; i++) {
             threads[i] = new Thread(() -> {
                 String ip = dnsCache.get(hostname);
-                Assert.assertEquals(expectedIp, ip);
+                Assertions.assertEquals(expectedIp, ip);
             });
         }
 
@@ -284,11 +294,11 @@ public class DNSCacheTest {
 
         // All threads should get the same result
         String expectedResult = results[0];
-        Assert.assertNotNull("Result should not be null", expectedResult);
-        Assert.assertFalse("Result should not be empty", expectedResult.isEmpty());
+        Assertions.assertNotNull(expectedResult, "Result should not be null");
+        Assertions.assertFalse(expectedResult.isEmpty(), "Result should not be empty");
 
         for (int i = 1; i < threadCount; i++) {
-            Assert.assertEquals("All threads should get the same result", expectedResult, results[i]);
+            Assertions.assertEquals(expectedResult, results[i], "All threads should get the same result");
         }
     }
 
@@ -307,7 +317,7 @@ public class DNSCacheTest {
 
         // Populate the cache
         String ip = dnsCache.get(hostname);
-        Assert.assertEquals(cachedIp, ip);
+        Assertions.assertEquals(cachedIp, ip);
 
         // Now mock resolution failure
         netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0))
@@ -320,7 +330,7 @@ public class DNSCacheTest {
 
         // The cached IP should remain unchanged after refresh failure
         String ipAfterRefresh = dnsCache.get(hostname);
-        Assert.assertEquals("Cached IP should remain unchanged after refresh failure", cachedIp, ipAfterRefresh);
+        Assertions.assertEquals(cachedIp, ipAfterRefresh, "Cached IP should remain unchanged after refresh failure");
     }
 
     /**
@@ -338,7 +348,7 @@ public class DNSCacheTest {
 
         // Populate the cache
         String ip = dnsCache.get(hostname);
-        Assert.assertEquals(originalIp, ip);
+        Assertions.assertEquals(originalIp, ip);
 
         // Now mock resolution with new IP
         netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0))
@@ -351,6 +361,218 @@ public class DNSCacheTest {
 
         // The cached IP should be updated to the new IP
         String ipAfterRefresh = dnsCache.get(hostname);
-        Assert.assertEquals("Cached IP should be updated after successful refresh", newIp, ipAfterRefresh);
+        Assertions.assertEquals(newIp, ipAfterRefresh, "Cached IP should be updated after successful refresh");
+    }
+
+    /**
+     * A recreated Pod keeps its hostname and gets a new IP: refreshNow() picks the new IP up at once and tells
+     * the listeners which IP went away.
+     */
+    @Test
+    public void testRefreshNowPicksUpNewIpAndNotifiesListeners() {
+        String hostname = "be-0.be.test";
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0)).thenReturn("10.0.0.1");
+        Assertions.assertEquals("10.0.0.1", dnsCache.get(hostname));
+        List<String> changes = new ArrayList<>();
+        dnsCache.addAddressChangeListener((host, oldIp, newIp) -> changes.add(host + " " + oldIp + " " + newIp));
+
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0)).thenReturn("10.0.0.2");
+        Assertions.assertEquals("10.0.0.1", dnsCache.get(hostname), "get() serves the cached IP until a refresh");
+        Assertions.assertEquals("10.0.0.2", dnsCache.refreshNow(hostname));
+        Assertions.assertEquals("10.0.0.2", dnsCache.get(hostname));
+        Assertions.assertEquals(Collections.singletonList("be-0.be.test 10.0.0.1 10.0.0.2"), changes);
+    }
+
+    /**
+     * Failing requests may all ask for a lookup; one per host per interval goes to DNS.
+     */
+    @Test
+    public void testRefreshNowIsRateLimitedPerHost() throws Exception {
+        String hostname = "be-0.be.test";
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0)).thenReturn("10.0.0.1");
+        dnsCache.get(hostname);
+        dnsCache.refreshNow(hostname);
+        dnsCache.refreshNow(hostname);
+        netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(2));
+
+        // Once the interval has passed, the host is looked up again.
+        Field field = DNSCache.class.getDeclaredField("lastOnDemandRefreshNanos");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Long> lastOnDemandRefreshNanos = (Map<String, Long>) field.get(dnsCache);
+        lastOnDemandRefreshNanos.put(hostname,
+                System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(2 * DNSCache.MIN_ON_DEMAND_REFRESH_INTERVAL_MS));
+        dnsCache.refreshNow(hostname);
+        netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(3));
+    }
+
+    /**
+     * While a Pod is recreated its name does not resolve for a moment: keep the cached IP and tell nobody.
+     */
+    @Test
+    public void testRefreshNowKeepsCachedIpOnResolutionFailure() {
+        String hostname = "be-0.be.test";
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0)).thenReturn("10.0.0.1");
+        dnsCache.get(hostname);
+        List<String> changes = new ArrayList<>();
+        dnsCache.addAddressChangeListener((host, oldIp, newIp) -> changes.add(newIp));
+
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(hostname, 0))
+                .thenThrow(new UnknownHostException("NXDOMAIN"));
+        Assertions.assertEquals("10.0.0.1", dnsCache.refreshNow(hostname));
+        Assertions.assertTrue(changes.isEmpty());
+    }
+
+    /**
+     * The periodic refresh tells the listeners about a new IP too; an unchanged IP is no news.
+     */
+    @Test
+    public void testPeriodicRefreshNotifiesListenersOfChangedIpsOnly() throws Exception {
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost("be-0.be.test", 0)).thenReturn("10.0.0.1");
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost("be-1.be.test", 0)).thenReturn("10.0.0.3");
+        dnsCache.get("be-0.be.test");
+        dnsCache.get("be-1.be.test");
+        List<String> changes = new ArrayList<>();
+        dnsCache.addAddressChangeListener((host, oldIp, newIp) -> changes.add(host + " " + oldIp + " " + newIp));
+
+        netUtilsMockedStatic.when(() -> NetUtils.getIpByHost("be-0.be.test", 0)).thenReturn("10.0.0.2");
+        Method refreshMethod = DNSCache.class.getDeclaredMethod("refresh");
+        refreshMethod.setAccessible(true);
+        refreshMethod.invoke(dnsCache);
+        Assertions.assertEquals(Collections.singletonList("be-0.be.test 10.0.0.1 10.0.0.2"), changes);
+    }
+
+    /**
+     * A heartbeat shares the queued lookup of its host and waits for it at most its bound; the lookup still runs.
+     */
+    @Test
+    public void testQueuedLookupIsSharedAndWaitedForAtMostTheBound() throws Exception {
+        String host = "be-0.be.test";
+        ScheduledThreadPoolExecutor executor = Mockito.mock(ScheduledThreadPoolExecutor.class);
+        try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
+            pools.when(() -> ThreadPoolManager.newDaemonScheduledThreadPool(1, "dns_cache_pool", true))
+                    .thenReturn(executor);
+            DNSCache cache = new DNSCache();
+            netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(host, 0)).thenReturn("10.0.0.2");
+            CompletableFuture<Void> lookup = cache.refreshAsync(host);
+            Assertions.assertSame(lookup, cache.refreshAsync(host));
+            ArgumentCaptor<Runnable> queued = ArgumentCaptor.forClass(Runnable.class);
+            Mockito.verify(executor).execute(queued.capture());
+
+            // The worker is busy with other hosts: the heartbeat gives up after its wait, without a lookup of its own.
+            long start = System.nanoTime();
+            cache.refreshAndWait(host, 50);
+            Assertions.assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(50));
+            Assertions.assertFalse(lookup.isDone());
+            Mockito.verify(executor, Mockito.times(1)).execute(Mockito.any());
+            netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(host, 0), Mockito.never());
+
+            queued.getValue().run();
+            Assertions.assertTrue(lookup.isDone());
+            Assertions.assertEquals("10.0.0.2", cache.get(host));
+            // A finished lookup is unlisted, so the next request queues a new one.
+            Assertions.assertNotSame(lookup, cache.refreshAsync(host));
+            Mockito.verify(executor, Mockito.times(2)).execute(Mockito.any());
+        }
+    }
+
+    /**
+     * A resolver that answers at once gives the heartbeat the new IP within the same call.
+     */
+    @Test
+    public void testRefreshAndWaitReturnsOnceTheLookupIsDone() throws Exception {
+        String host = "be-0.be.test";
+        ScheduledThreadPoolExecutor executor = Mockito.mock(ScheduledThreadPoolExecutor.class);
+        Mockito.doAnswer(invocation -> {
+            ((Runnable) invocation.getArgument(0)).run();
+            return null;
+        }).when(executor).execute(Mockito.any());
+        try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
+            pools.when(() -> ThreadPoolManager.newDaemonScheduledThreadPool(1, "dns_cache_pool", true))
+                    .thenReturn(executor);
+            DNSCache cache = new DNSCache();
+            netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(host, 0)).thenReturn("10.0.0.1", "10.0.0.2");
+            Assertions.assertEquals("10.0.0.1", cache.get(host));
+            long start = System.nanoTime();
+            cache.refreshAndWait(host, 60_000);
+            Assertions.assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(30));
+            Assertions.assertEquals("10.0.0.2", cache.get(host));
+        }
+    }
+
+    /**
+     * Another lookup holds the host's lock, as a periodic refresh does while the resolver hangs. The heartbeat's wait
+     * still ends at its bound, and its lookup completes once the lock is free.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testRefreshAndWaitIsBoundedWhileTheHostIsLocked() throws Exception {
+        // The lookup runs on the cache's own thread, which the static mock of this thread does not reach: use real DNS.
+        netUtilsMockedStatic.close();
+        netUtilsMockedStatic = null;
+        DNSCache realDnsCache = new DNSCache();
+        String host = "localhost";
+        String realIp = realDnsCache.get(host);
+        Field field = DNSCache.class.getDeclaredField("updateLocks");
+        field.setAccessible(true);
+        Object hostLock = ((Map<String, Object>) field.get(realDnsCache)).get(host);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (hostLock) {
+                locked.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        holder.start();
+        try {
+            Assertions.assertTrue(locked.await(30, TimeUnit.SECONDS));
+            long start = System.nanoTime();
+            realDnsCache.refreshAndWait(host, 100);
+            long waited = System.nanoTime() - start;
+            Assertions.assertTrue(waited >= TimeUnit.MILLISECONDS.toNanos(100));
+            // Waiting for the lock would have taken until the holder gives up, 30 seconds.
+            Assertions.assertTrue(waited < TimeUnit.SECONDS.toNanos(10), "waited " + waited + " ns");
+            CompletableFuture<Void> lookup = realDnsCache.refreshAsync(host);
+            Assertions.assertFalse(lookup.isDone());
+            release.countDown();
+            lookup.get(30, TimeUnit.SECONDS);
+            Assertions.assertEquals(realIp, realDnsCache.get(host));
+        } finally {
+            release.countDown();
+            holder.join(30_000);
+        }
+    }
+
+    /**
+     * refreshAsync() looks the host up on the cache's own thread and returns at once.
+     */
+    @Test
+    public void testRefreshAsyncLooksUpOnTheCacheThread() throws Exception {
+        // The lookup runs on another thread, which the static mock of this thread does not reach: use real DNS.
+        netUtilsMockedStatic.close();
+        netUtilsMockedStatic = null;
+        DNSCache realDnsCache = new DNSCache();
+        String realIp = realDnsCache.get("localhost");
+        Field field = DNSCache.class.getDeclaredField("cache");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, String> cache = (Map<String, String>) field.get(realDnsCache);
+        cache.put("localhost", "192.0.2.1"); // a stale IP (TEST-NET-1)
+        CountDownLatch changed = new CountDownLatch(1);
+        AtomicReference<String> change = new AtomicReference<>();
+        realDnsCache.addAddressChangeListener((host, oldIp, newIp) -> {
+            change.set(host + " " + oldIp + " " + newIp);
+            changed.countDown();
+        });
+
+        realDnsCache.refreshAsync("localhost");
+        Assertions.assertTrue(changed.await(30, TimeUnit.SECONDS));
+        Assertions.assertEquals("localhost 192.0.2.1 " + realIp, change.get());
+        Assertions.assertEquals(realIp, realDnsCache.get("localhost"));
     }
 }

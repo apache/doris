@@ -38,6 +38,9 @@ import org.apache.doris.nereids.rules.analysis.EliminateLogicalSelectHint;
 import org.apache.doris.nereids.rules.analysis.FillUpMissingSlots;
 import org.apache.doris.nereids.rules.analysis.FillUpQualifyMissingSlot;
 import org.apache.doris.nereids.rules.analysis.HavingToFilter;
+import org.apache.doris.nereids.rules.analysis.IvmFullRefreshMTMV;
+import org.apache.doris.nereids.rules.analysis.IvmIncrRefreshMTMV;
+import org.apache.doris.nereids.rules.analysis.IvmNormalizeMTMV;
 import org.apache.doris.nereids.rules.analysis.LeadingJoin;
 import org.apache.doris.nereids.rules.analysis.NormalizeAggregate;
 import org.apache.doris.nereids.rules.analysis.NormalizeGenerate;
@@ -46,10 +49,10 @@ import org.apache.doris.nereids.rules.analysis.OneRowRelationExtractAggregate;
 import org.apache.doris.nereids.rules.analysis.OneRowRelationToProject;
 import org.apache.doris.nereids.rules.analysis.ProjectToGlobalAggregate;
 import org.apache.doris.nereids.rules.analysis.ProjectWithDistinctToAggregate;
+import org.apache.doris.nereids.rules.analysis.PushDownWhereThroughSearchTopN;
 import org.apache.doris.nereids.rules.analysis.QualifyToFilter;
 import org.apache.doris.nereids.rules.analysis.ReplaceExpressionByChildOutput;
 import org.apache.doris.nereids.rules.analysis.SubqueryToApply;
-import org.apache.doris.nereids.rules.analysis.VariableToLiteral;
 import org.apache.doris.nereids.rules.rewrite.AdjustNullable;
 import org.apache.doris.nereids.rules.rewrite.MergeFilters;
 import org.apache.doris.nereids.rules.rewrite.SimplifyAggGroupBy;
@@ -68,6 +71,7 @@ import java.util.List;
 public class Analyzer extends AbstractBatchJobExecutor {
 
     public static final List<RewriteJob> ANALYZE_JOBS = buildAnalyzeJobs();
+    public static final List<RewriteJob> IVM_ANALYZE_JOBS = buildIvmAnalyzeJobs();
 
     /**
      * constructor of Analyzer. For view, we only do bind relation since other analyze step will do by outer Analyzer.
@@ -112,10 +116,36 @@ public class Analyzer extends AbstractBatchJobExecutor {
         };
     }
 
+    /**
+     * Creates an analyzer that runs top-level IVM rewrite rules after semantic analysis completes.
+     * Kept separate from {@link #ANALYZE_JOBS} so nested sub-analyzers (CTE definitions/bodies,
+     * SQL views, and subquery expressions) do not run IVM rules prematurely on sub-plans.
+     */
+    public static Analyzer newIvmAnalyzer(CascadesContext cascadesContext) {
+        return new Analyzer(cascadesContext) {
+            @Override
+            public List<RewriteJob> getJobs() {
+                return IVM_ANALYZE_JOBS;
+            }
+        };
+    }
+
     private static List<RewriteJob> buildAnalyzeJobs() {
         return notTraverseChildrenOf(
                 ImmutableSet.of(LogicalView.class, LogicalCTEAnchor.class),
                 Analyzer::buildAnalyzerJobs
+        );
+    }
+
+    private static List<RewriteJob> buildIvmAnalyzeJobs() {
+        return notTraverseChildrenOf(
+                ImmutableSet.of(LogicalView.class, LogicalCTEAnchor.class),
+                () -> jobs(
+                        custom(RuleType.IVM_NORMALIZE_MTMV, IvmNormalizeMTMV::new),
+                        bottomUp(new IvmFullRefreshMTMV()),
+                        custom(RuleType.IVM_INCR_REFRESH_MTMV, IvmIncrRefreshMTMV::new),
+                        custom(RuleType.ADJUST_NULLABLE, () -> new AdjustNullable(true))
+                )
         );
     }
 
@@ -132,6 +162,9 @@ public class Analyzer extends AbstractBatchJobExecutor {
             ),
             topDown(new BindSink()),
             bottomUp(new CheckAnalysis(false)),
+            // Before HAVING, QUALIFY, subqueries and the optimizer add filters: here a filter over the TopN that
+            // merges a search table function's candidates is the WHERE written on the function.
+            topDown(new PushDownWhereThroughSearchTopN()),
             topDown(new FillUpQualifyMissingSlot()),
             bottomUp(
                     new OneRowRelationToProject(),
@@ -165,17 +198,6 @@ public class Analyzer extends AbstractBatchJobExecutor {
                     // LogicalProject for normalize. This rule depends on FillUpMissingSlots to fill up slots.
                     new NormalizeRepeat()
             ),
-            // consider sql with user defined var @t_zone
-            // set @t_zone='GMT';
-            // SELECT
-            //     DATE_FORMAT(convert_tz(dt, time_zone, @t_zone),'%Y-%m-%d') day
-            // FROM
-            //     t
-            // GROUP BY
-            //     1;
-            // @t_zone must be replaced as 'GMT' before EliminateGroupByConstant and NormalizeAggregate rule.
-            // So need run VariableToLiteral rule before the two rules.
-            topDown(new VariableToLiteral()),
             // run CheckSearchUsage before CheckAnalysis to detect search() in GROUP BY before it gets optimized
             bottomUp(new CheckSearchUsage()),
             // run CheckAnalysis before EliminateGroupByConstant in order to report error message correctly like bellow

@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
 import org.awaitility.Awaitility
 
 suite("test_variant_bloom_filter", "nonConcurrent") {
+    def variantV2Function = "parse_to_variant"
 
     def index_table = "test_variant_bloom_filter"
 
@@ -52,7 +53,8 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     }
 
     sql """DROP TABLE IF EXISTS test_variant_typed_int_bloom_filter"""
-    sql "set default_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
     sql "set enable_common_expr_pushdown = true"
     // Keep doc mode controlled by the session variable above. The column-level
     // variant_enable_doc_mode property is mutually exclusive with typed-path
@@ -61,8 +63,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
         CREATE TABLE test_variant_typed_int_bloom_filter (
             k bigint,
             v variant<'int_1' : int, properties(
-                "variant_max_subcolumns_count" = "2",
-                "variant_enable_typed_paths_to_sparse" = "false"
+                "variant_max_subcolumns_count" = "2"
             )>
         )
         DUPLICATE KEY(`k`)
@@ -75,10 +76,10 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     """
     sql """
         INSERT INTO test_variant_typed_int_bloom_filter VALUES
-            (1, '{"int_1": 1}'),
-            (2, '{"int_1": 2}'),
-            (3, '{"int_1": 100}'),
-            (4, '{"int_1": 101}');
+            (1, ${variantV2Function}('{"int_1": 1}')),
+            (2, ${variantV2Function}('{"int_1": 2}')),
+            (3, ${variantV2Function}('{"int_1": 100}')),
+            (4, ${variantV2Function}('{"int_1": 101}'));
     """
     sql """sync"""
 
@@ -101,14 +102,14 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     }
 
     sql """DROP TABLE IF EXISTS ${index_table}"""
-    int seed = Math.floor(Math.random() * 7) 
+    int seed = Math.floor(Math.random() * 7)
     def var_def = "variant"
     if (seed % 2 == 0) {
         var_def = "variant<'repo.id' : bigint, 'repo.name' : string, 'repo.url' : string, 'repo.description' : string, 'repo.created_at' : string>"
     } else {
         var_def = "variant<properties(\"variant_max_subcolumns_count\" = \"100\")>"
     }
-    sql "set default_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_doc_mode = false"
     sql """
         CREATE TABLE IF NOT EXISTS ${index_table} (
             k bigint,
@@ -135,7 +136,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     for (def tablet in tablets) {
         int beforeSegmentCount = 0
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -154,7 +155,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     for (def tablet in tablets) {
         int afterSegmentCount = 0
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

@@ -30,7 +30,7 @@ import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.algebra.Limit;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -195,8 +195,9 @@ public class PhysicalLimit<CHILD_TYPE extends Plan> extends PhysicalUnary<CHILD_
 
     @Override
     public PhysicalLimit<CHILD_TYPE> resetLogicalProperties() {
-        return new PhysicalLimit<>(limit, offset, phase, groupExpression, null, physicalProperties,
-                statistics, child());
+        return rebuildKeepingStates(this,
+                new PhysicalLimit<>(limit, offset, phase, groupExpression, null, physicalProperties,
+                statistics, child()));
     }
 
     @Override

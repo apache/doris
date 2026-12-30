@@ -99,12 +99,19 @@ suite("test_nereids_show_functions") {
 
     def runtime_version = getPythonUdfRuntimeVersion()
     def suitePath = context.file.parent + "/../.."
-
+    def pyudfPath = "${suitePath}/pythonudf_p0/udf_scripts/pyudf.zip"
+    def pyudtfPath = "${suitePath}/pythonudtf_p0/udtf_scripts/pyudtf.zip"
+    scp_udf_file_to_all_fe(pyudfPath)
+    scp_udf_file_to_all_fe(pyudtfPath)
+    scp_udf_file_to_all_be(pyudfPath)
+    scp_udf_file_to_all_be(pyudtfPath)
     sql """ DROP FUNCTION IF EXISTS py_add(int, int) """
     sql """ CREATE FUNCTION py_add(INT, INT)
             RETURNS INT
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "pool_size" = "1",
+                "auto_suspend" = "0",
                 "symbol" = "evaluate",
                 "runtime_version" = "${runtime_version}"
             )
@@ -122,14 +129,18 @@ suite("test_nereids_show_functions") {
     assertTrue(pyinline_res[0][4].contains("ID="))
     assertTrue(pyinline_res[0][4].contains("NULLABLE_MODE=ALWAYS_NULLABLE"))
     assertTrue(pyinline_res[0][4].contains("RUNTIME_VERSION=${runtime_version}"))
+    assertTrue(pyinline_res[0][4].contains("POOL_SIZE=1"))
+    assertTrue(pyinline_res[0][4].contains("AUTO_SUSPEND=0"))
     assertTrue(pyinline_res[0][4].contains("SYMBOL=evaluate"))
     assertTrue(pyinline_res[0][4].contains("INLINE_CODE="))
 
     sql """ DROP FUNCTION IF EXISTS python_udf_int_test(int) """
     sql """ CREATE FUNCTION python_udf_int_test(int) RETURNS int PROPERTIES (
-            "file"="file://${suitePath}/pythonudf_p0/udf_scripts/pyudf.zip",
+            "file"="file://${pyudfPath}",
             "symbol"="int_test.evaluate",
             "type"="PYTHON_UDF",
+            "pool_size"="1",
+            "auto_suspend"="0",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -146,13 +157,17 @@ suite("test_nereids_show_functions") {
     assertTrue(pyudf_res[0][4].contains("pythonudf_p0/udf_scripts/pyudf.zip"))
     assertTrue(pyudf_res[0][4].contains("NULLABLE_MODE=ALWAYS_NULLABLE"))
     assertTrue(pyudf_res[0][4].contains("RUNTIME_VERSION=${runtime_version}"))
+    assertTrue(pyudf_res[0][4].contains("POOL_SIZE=1"))
+    assertTrue(pyudf_res[0][4].contains("AUTO_SUSPEND=0"))
     assertTrue(pyudf_res[0][4].contains("SYMBOL=int_test.evaluate"))
 
     sql """ DROP FUNCTION IF EXISTS python_udaf_sum_int(int) """
     sql """ CREATE AGGREGATE FUNCTION python_udaf_sum_int(int) RETURNS bigint PROPERTIES (
-            "file"="file://${suitePath}/pythonudf_p0/udf_scripts/pyudf.zip",
+            "file"="file://${pyudfPath}",
             "symbol"="sum_int.SumInt",
             "type"="PYTHON_UDF",
+            "pool_size"="1",
+            "auto_suspend"="0",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -168,14 +183,18 @@ suite("test_nereids_show_functions") {
     assertTrue(pyudaf_res[0][4].contains("pythonudf_p0/udf_scripts/pyudf.zip"))
     assertTrue(pyudaf_res[0][4].contains("NULLABLE_MODE=ALWAYS_NULLABLE"))
     assertTrue(pyudaf_res[0][4].contains("RUNTIME_VERSION=${runtime_version}"))
+    assertTrue(pyudaf_res[0][4].contains("POOL_SIZE=1"))
+    assertTrue(pyudaf_res[0][4].contains("AUTO_SUSPEND=0"))
     assertTrue(pyudaf_res[0][4].contains("SYMBOL=sum_int.SumInt"))
 
     sql """ DROP FUNCTION IF EXISTS py_split_string_module(STRING) """
     sql """CREATE TABLES FUNCTION py_split_string_module(STRING)
         RETURNS ARRAY<STRING> PROPERTIES (
-            "file" = "file://${suitePath}/pythonudtf_p0/udtf_scripts/pyudtf.zip",
+            "file" = "file://${pyudtfPath}",
             "symbol" = "pyudtf_module.basic_udtf.split_string_udtf",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
     """
@@ -191,6 +210,8 @@ suite("test_nereids_show_functions") {
     assertTrue(pyudtf_res[0][4].contains("pythonudtf_p0/udtf_scripts/pyudtf.zip"))
     assertTrue(pyudtf_res[0][4].contains("NULLABLE_MODE=ALWAYS_NULLABLE"))
     assertTrue(pyudtf_res[0][4].contains("RUNTIME_VERSION=${runtime_version}"))
+    assertTrue(pyudtf_res[0][4].contains("POOL_SIZE=1"))
+    assertTrue(pyudtf_res[0][4].contains("AUTO_SUSPEND=0"))
     assertTrue(pyudtf_res[0][4].contains("SYMBOL=pyudtf_module.basic_udtf.split_string_udtf"))
 
 }

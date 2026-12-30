@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite('compaction_width_array_column', "p2") {
+suite('compaction_width_array_column', "p2,nonConcurrent") {
     sql """set global broker_load_batch_size = 4062;"""
     String backend_id;
     def backendId_to_backendIP = [:]
@@ -96,7 +96,7 @@ suite('compaction_width_array_column', "p2") {
         trigger_and_wait_compaction(tableName, "cumulative", 40*60)
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            (code, out, err) = curl("GET", tablet.CompactionStatus)
+            (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

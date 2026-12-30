@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import groovy.io.FileType
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.net.URL
 import java.io.File
+import java.time.LocalDate
+import java.util.concurrent.TimeUnit
 
 suite("stress_test_insert_into", "p1,nonConcurrent") { // stress case should use resource fully
     // get doris-db from s3
@@ -28,7 +29,8 @@ suite("stress_test_insert_into", "p1,nonConcurrent") { // stress case should use
     def fileName = "doris-dbgen"
     def fileUrl = "${getS3Url()}/regression/doris-dbgen-23-10-18/doris-dbgen-23-10-20/doris-dbgen"
     def filePath = Paths.get(dirPath, fileName)
-    if (!Files.exists(filePath)) {
+    boolean enableTls = context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true") ?: false
+    if (!enableTls && !Files.exists(filePath)) {
         new URL(fileUrl).withInputStream { inputStream ->
             Files.copy(inputStream, filePath)
         }
@@ -41,6 +43,24 @@ suite("stress_test_insert_into", "p1,nonConcurrent") { // stress case should use
     // load data via doris-dbgen
     def doris_dbgen_create_data = { db_name, tb_name ->
         def tableName = tb_name
+
+        if (enableTls) {
+            // The archived doris-dbgen cannot present a client certificate. Use the framework's
+            // mTLS stream load to keep the source table size and date partition coverage.
+            StringBuilder data = new StringBuilder(rows * 120)
+            for (int i = 0; i < rows; i++) {
+                LocalDate date = LocalDate.of(2023, 7, 1).plusDays(i % 194)
+                data.append("${date}|parent_${i}|org_${i}|org_${i}|${date.toString().substring(0, 7)}|type|1|1|1.0|1|0|1\n")
+            }
+            streamLoad {
+                db db_name
+                table tableName
+                set 'column_separator', '|'
+                inputStream new ByteArrayInputStream(data.toString().getBytes('UTF-8'))
+                time 1800000
+            }
+            return
+        }
 
         def jdbcUrl = context.config.jdbcUrl
         def urlWithoutSchema = jdbcUrl.substring(jdbcUrl.indexOf("://") + 3)
@@ -56,44 +76,32 @@ suite("stress_test_insert_into", "p1,nonConcurrent") { // stress case should use
         String feHttpAddress = context.config.feHttpAddress
         def http_port = feHttpAddress.substring(feHttpAddress.indexOf(":") + 1)
 
-        String realDb = db_name
-        String user = context.config.jdbcUser
+        def cmd = [
+            filePath.toString(), "gen",
+            "--host", sql_ip,
+            "--sql-port", sql_port,
+            "--user", context.config.jdbcUser,
+            "--database", db_name,
+            "--table", tableName,
+            "--rows", rows.toString(),
+            "--http-port", http_port,
+            "--config", new File(fatherPath, "doris_dbgen_conf/stress_test_insert_into.yaml").path
+        ]
         String password = context.config.jdbcPassword
-
-        def cm 
         if (password) {
-            cm = """
-                ${dirPath}/doris-dbgen gen
-                    --host ${sql_ip}
-                    --sql-port ${sql_port}
-                    --user ${user}
-                    --password ${password}
-                    --database ${realDb}
-                    --table ${tableName}
-                    --rows ${rows}
-                    --http-port ${http_port}
-                    --config ${fatherPath}/doris_dbgen_conf/stress_test_insert_into.yaml
-                """
-        } else {
-            cm = """
-                ${dirPath}/doris-dbgen gen
-                    --host ${sql_ip}
-                    --sql-port ${sql_port}
-                    --user ${user}
-                    --database ${realDb}
-                    --table ${tableName}
-                    --rows ${rows}
-                    --http-port ${http_port}
-                    --config ${fatherPath}/doris_dbgen_conf/stress_test_insert_into.yaml
-                """
+            cmd.addAll(["--pass", password])
         }
 
-        logger.info("datagen: " + cm)
-        def proc = cm.execute()
-        def sout = new StringBuilder(), serr = new StringBuilder()
-        proc.consumeProcessOutput(sout, serr)
-        proc.waitForOrKill(1800000)
-        logger.info("std out: " + sout + ", std err: " + serr)
+        // The command contains credentials. Keep them out of the regression log.
+        def proc = cmd.execute()
+        proc.consumeProcessOutput()
+        if (!proc.waitFor(30, TimeUnit.MINUTES)) {
+            proc.destroyForcibly()
+            throw new IllegalStateException("doris-dbgen timed out after 30 minutes")
+        }
+        if (proc.exitValue() != 0) {
+            throw new IllegalStateException("doris-dbgen failed with exit code ${proc.exitValue()}")
+        }
     }
 
     def database_name = "regression_test_auto_partition_concurrent"
@@ -110,10 +118,10 @@ suite("stress_test_insert_into", "p1,nonConcurrent") { // stress case should use
 
     // TEST-BODY
     def count_src = sql " select count() from ${table_src}; "
+    assertTrue(count_src[0][0] > 0, "Source table is empty after loading test data")
     sql " insert into ${table_dest} select * from ${table_src} "
     def count_dest = sql " select count() from ${table_dest}; "
     // check data count
-    assertTrue(count_src[0][0] > 0)
     assertEquals(count_src[0][0], count_dest[0][0])
     logger.info("got rows: ${count_src[0][0]}")
 }

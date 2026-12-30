@@ -25,7 +25,6 @@
 #include <zconf.h>
 #include <zlib.h>
 
-#include <cmath>
 #include <cstring>
 #include <memory>
 #include <regex>
@@ -34,10 +33,12 @@
 #include <string>
 #include <vector>
 
+#include "common/check.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/value/ipv4_value.h"
 #include "core/value/ipv6_value.h"
+#include "core/value/uuid_value.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -46,7 +47,6 @@
 #include "util/string_parser.hpp"
 
 namespace doris {
-using namespace ErrorCode;
 
 uint32_t olap_adler32_init() {
     return (uint32_t)adler32(0, Z_NULL, 0);
@@ -61,11 +61,11 @@ Status gen_timestamp_string(std::string* out_string) {
     tm local_tm;
 
     if (localtime_r(&now, &local_tm) == nullptr) {
-        return Status::Error<OS_ERROR>("fail to localtime_r time. time={}", now);
+        return Status::Error<ErrorCode::OS_ERROR>("fail to localtime_r time. time={}", now);
     }
     char time_suffix[16] = {0}; // Example: 20150706111404's length is 15
     if (strftime(time_suffix, sizeof(time_suffix), "%Y%m%d%H%M%S", &local_tm) == 0) {
-        return Status::Error<OS_ERROR>("fail to strftime time. time={}", now);
+        return Status::Error<ErrorCode::OS_ERROR>("fail to strftime time. time={}", now);
     }
 
     *out_string = time_suffix;
@@ -92,13 +92,13 @@ Status read_write_test_file(const std::string& test_file_path) {
     char* write_test_buff = nullptr;
     char* read_test_buff = nullptr;
     if (posix_memalign((void**)&write_test_buff, DIRECT_IO_ALIGNMENT, TEST_FILE_BUF_SIZE) != 0) {
-        return Status::Error<MEM_ALLOC_FAILED>("fail to allocate write buffer memory. size={}",
-                                               TEST_FILE_BUF_SIZE);
+        return Status::Error<ErrorCode::MEM_ALLOC_FAILED>(
+                "fail to allocate write buffer memory. size={}", TEST_FILE_BUF_SIZE);
     }
     std::unique_ptr<char, decltype(&std::free)> write_buff(write_test_buff, &std::free);
     if (posix_memalign((void**)&read_test_buff, DIRECT_IO_ALIGNMENT, TEST_FILE_BUF_SIZE) != 0) {
-        return Status::Error<MEM_ALLOC_FAILED>("fail to allocate read buffer memory. size={}",
-                                               TEST_FILE_BUF_SIZE);
+        return Status::Error<ErrorCode::MEM_ALLOC_FAILED>(
+                "fail to allocate read buffer memory. size={}", TEST_FILE_BUF_SIZE);
     }
     std::unique_ptr<char, decltype(&std::free)> read_buff(read_test_buff, &std::free);
     // generate random numbers
@@ -227,9 +227,13 @@ bool valid_decimal(const std::string& value_str, const uint32_t precision, const
 }
 
 bool valid_datetime(const std::string& value_str, const uint32_t scale) {
+    constexpr uint32_t max_datetime_scale = 6;
+    constexpr uint32_t max_timestamp_scale = 9;
+    DORIS_CHECK_LE(scale, max_timestamp_scale);
+
     const char* datetime_pattern =
             "((?:\\d){4})-((?:\\d){2})-((?:\\d){2})[ ]*"
-            "(((?:\\d){2}):((?:\\d){2}):((?:\\d){2})([.]*((?:\\d){0,6})))?"
+            "(((?:\\d){2}):((?:\\d){2}):((?:\\d){2})([.]*((?:\\d){0,9})))?"
             "[ ]*([+-](?:\\d){2}:(?:\\d){2})?";
 
     std::regex e(datetime_pattern);
@@ -273,16 +277,18 @@ bool valid_datetime(const std::string& value_str, const uint32_t scale) {
                 return false;
             }
             if (what[8].length()) {
-                if (what[9].str().size() > 6) {
-                    LOG(WARNING) << "invalid microsecond. [microsecond=" << what[9].str() << "]";
+                const auto fractional_second = what[9].str();
+                const auto max_fractional_digits =
+                        scale > max_datetime_scale ? scale : max_datetime_scale;
+                if (fractional_second.size() > max_fractional_digits) {
+                    LOG(WARNING) << "invalid fractional second. [fractional_second="
+                                 << fractional_second << "]";
                     return false;
                 }
-                auto s9 = what[9].str();
-                s9.resize(6, '0');
-                if (const long ms = strtol(s9.c_str(), nullptr, 10);
-                    ms % static_cast<long>(std::pow(10, 6 - scale)) != 0) {
-                    LOG(WARNING) << "invalid microsecond. [microsecond=" << what[9].str()
-                                 << ", scale = " << scale << "]";
+                if (fractional_second.size() > scale &&
+                    fractional_second.find_first_not_of('0', scale) != std::string::npos) {
+                    LOG(WARNING) << "invalid fractional second. [fractional_second="
+                                 << fractional_second << ", scale = " << scale << "]";
                     return false;
                 }
             }
@@ -310,5 +316,9 @@ bool valid_ipv4(const std::string& value_str) {
 
 bool valid_ipv6(const std::string& value_str) {
     return IPv6Value::is_valid_string(value_str.c_str(), value_str.size());
+}
+
+bool valid_uuid(const std::string& value_str) {
+    return UUIDValue::is_valid_string(value_str.c_str(), value_str.size());
 }
 } // namespace doris

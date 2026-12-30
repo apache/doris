@@ -64,7 +64,12 @@ CONF_String(tls_private_key_password, "");
 CONF_String(tls_verify_mode, "verify_peer");
 CONF_String(tls_ca_certificate_path, "");
 CONF_Int32(tls_cert_refresh_interval_seconds, "3600");
+// FoundationDB peer certificate constraints, for example Check.Valid=1.
+CONF_String(tls_fdb_verify_peers, "Check.Valid=1");
 CONF_String(tls_excluded_protocols, "");
+// Comma-separated protocols for which a TLS client provider may skip hostname verification.
+// The empty default requests no exceptions.
+CONF_String(tls_client_skip_hostname_verification_protocols, "");
 CONF_String(tls_peer_cert_required_san_dns, "");
 
 CONF_String(bvar_max_dump_multi_dimension_metric_num, "5000");
@@ -114,10 +119,6 @@ CONF_mInt32(instance_recycler_worker_pool_size, "32");
 // Max number of delete tasks per batch when recycling objects.
 // Each task deletes up to 1000 files. Controls memory usage during large-scale deletion.
 CONF_Int32(recycler_max_tasks_per_batch, "1000");
-// Max expired recycle_rowset entries to process for one tablet in one recycle_rowsets scan.
-// Remaining entries are left for later scans so deletion can spread across tablet prefixes.
-CONF_mInt32(recycle_rowsets_per_tablet_batch_size, "1000");
-CONF_mInt32(recycle_rowsets_delete_batch_size, "300000");
 // The worker pool size for http api `statistics_recycle` worker pool
 CONF_mInt32(instance_recycler_statistics_recycle_worker_pool_size, "5");
 CONF_Bool(enable_checker, "false");
@@ -330,6 +331,8 @@ CONF_String(priority_networks, "");
 
 CONF_Bool(enable_cluster_name_check, "false");
 
+CONF_Bool(enable_gcs_batch_delete_object, "true");
+
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 CONF_String(s3_client_http_scheme, "https");
 CONF_Validator(s3_client_http_scheme, [](const std::string& config) -> bool {
@@ -353,7 +356,12 @@ CONF_Bool(delete_bitmap_enable_retry_txn_conflict, "true");
 // more reasonable.
 CONF_mInt64(max_txn_commit_byte, "7340032");
 
+// true: scan txn_running_key entries and fetch transaction info via the corresponding txn_info_key.
+// false: scan txn_info_key entries directly; these usually far outnumber txn_running_key entries.
+CONF_mBool(enable_get_prepare_txn_by_coordinator_by_running_key, "true");
+
 CONF_Bool(enable_cloud_txn_lazy_commit, "true");
+CONF_mBool(enable_check_commit_tso_fence, "true");
 CONF_Int32(txn_lazy_commit_rowsets_thresold, "1000");
 CONF_Int32(txn_lazy_commit_num_threads, "8");
 CONF_mBool(enable_cloud_parallel_txn_lazy_commit, "true");
@@ -380,6 +388,10 @@ CONF_mInt64(max_num_aborted_txn, "100");
 
 CONF_Bool(enable_check_instance_id, "true");
 
+// Reject RPCs naming an instance by instance_id without cloud_unique_id. Management HTTP
+// requests authenticate with a token. Legacy RPC callers need a compatibility setting during upgrade.
+CONF_Bool(enable_strict_instance_auth, "true");
+
 // Check if ip eq 127.0.0.1, ms/recycler exit
 CONF_Bool(enable_loopback_address_for_ms, "false");
 
@@ -389,7 +401,7 @@ CONF_Bool(enable_loopback_address_for_ms, "false");
 // delete_bitmap_lock_v2_white_list = instance1;instance2
 // 2. If all instance use v2, config should be
 // delete_bitmap_lock_v2_white_list = *
-CONF_mString(delete_bitmap_lock_v2_white_list, "");
+CONF_mString(delete_bitmap_lock_v2_white_list, "*");
 // FOR DEBUGGING
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");
 

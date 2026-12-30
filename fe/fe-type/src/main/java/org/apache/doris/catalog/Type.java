@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.util.SqlUtils;
+import org.apache.doris.thrift.TAggStateSignature;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TScalarType;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Abstract class describing an Impala data type (scalar/complex type).
@@ -66,11 +68,13 @@ public abstract class Type {
     public static final ScalarType DOUBLE = new ScalarType(PrimitiveType.DOUBLE);
     public static final ScalarType IPV4 = new ScalarType(PrimitiveType.IPV4);
     public static final ScalarType IPV6 = new ScalarType(PrimitiveType.IPV6);
+    public static final ScalarType UUID = new ScalarType(PrimitiveType.UUID);
     public static final ScalarType DATE = new ScalarType(PrimitiveType.DATE);
     public static final ScalarType DATETIME = new ScalarType(PrimitiveType.DATETIME);
     public static final ScalarType DATEV2 = new ScalarType(PrimitiveType.DATEV2);
     public static final ScalarType TIMEV2 = new ScalarType(PrimitiveType.TIMEV2);
     public static final ScalarType TIMESTAMPTZ = new ScalarType(PrimitiveType.TIMESTAMPTZ);
+    public static final ScalarType TIMESTAMP_NS = ScalarType.createTimeStampNsType();
     public static final ScalarType STRING = ScalarType.createStringType();
     public static final ScalarType VARBINARY = ScalarType.createVarbinaryType(-1);
     public static final ScalarType DEFAULT_DECIMALV2 = ScalarType.createDecimalType(PrimitiveType.DECIMALV2,
@@ -97,7 +101,8 @@ public abstract class Type {
     public static final ScalarType DEFAULT_DECIMALV3 = DEFAULT_DECIMAL32;
     public static final ScalarType DEFAULT_DATETIMEV2 = ScalarType.createDatetimeV2Type(0);
     public static final ScalarType DATETIMEV2 = DEFAULT_DATETIMEV2;
-    public static final ScalarType DATETIMEV2_WITH_MAX_SCALAR = ScalarType.createDatetimeV2Type(6);
+    public static final ScalarType DATETIMEV2_WITH_MAX_SCALAR
+            = ScalarType.createDatetimeV2Type(ScalarType.MAX_DATETIMEV2_SCALE);
     public static final ScalarType DEFAULT_TIMESTAMP_TZ = ScalarType.createTimeStampTzType(0);
     public static final ScalarType TIMESTAMP_TZ = DEFAULT_TIMESTAMP_TZ;
     public static final ScalarType TIMESTAMP_TZ_WITH_MAX_SCALAR = ScalarType.createTimeStampTzType(6);
@@ -122,6 +127,7 @@ public abstract class Type {
     public static final StructType GENERIC_STRUCT = new StructType(Lists.newArrayList(
             new StructField("generic_struct", new ScalarType(PrimitiveType.NULL_TYPE))));
     public static final StructType STRUCT = new StructType();
+    public static final FileType FILE = FileType.create();
     // In the past, variant metadata used the ScalarType type.
     // Now, we use VariantType, which inherits from ScalarType, as the new metadata storage.
     public static final VariantType VARIANT = new VariantType();
@@ -165,6 +171,7 @@ public abstract class Type {
         numericDateTimeTypes.add(DATETIME);
         numericDateTimeTypes.add(DATEV2);
         numericDateTimeTypes.add(DATETIMEV2);
+        numericDateTimeTypes.add(TIMESTAMP_NS);
         numericDateTimeTypes.add(TIMEV2);
         numericDateTimeTypes.addAll(numericTypes);
 
@@ -178,8 +185,10 @@ public abstract class Type {
         trivialTypes.add(DATETIME);
         trivialTypes.add(DATEV2);
         trivialTypes.add(DATETIMEV2);
+        trivialTypes.add(TIMESTAMP_NS);
         trivialTypes.add(IPV4);
         trivialTypes.add(IPV6);
+        trivialTypes.add(UUID);
         trivialTypes.add(TIMEV2);
         trivialTypes.add(JSONB);
         trivialTypes.add(VARIANT);
@@ -202,9 +211,11 @@ public abstract class Type {
         arraySubTypes.add(DATETIME);
         arraySubTypes.add(DATEV2);
         arraySubTypes.add(DATETIMEV2);
+        arraySubTypes.add(TIMESTAMP_NS);
         arraySubTypes.add(TIMESTAMP_TZ);
         arraySubTypes.add(IPV4);
         arraySubTypes.add(IPV6);
+        arraySubTypes.add(UUID);
         arraySubTypes.add(CHAR);
         arraySubTypes.add(VARCHAR);
         arraySubTypes.add(STRING);
@@ -216,6 +227,7 @@ public abstract class Type {
         arraySubTypes.add(ARRAY);
         arraySubTypes.add(MAP);
         arraySubTypes.add(STRUCT);
+        arraySubTypes.add(FILE);
 
         mapSubTypes = Lists.newArrayList();
         mapSubTypes.add(BOOLEAN);
@@ -232,9 +244,11 @@ public abstract class Type {
         mapSubTypes.add(DATETIME);
         mapSubTypes.add(DATEV2);
         mapSubTypes.add(DATETIMEV2);
+        mapSubTypes.add(TIMESTAMP_NS);
         mapSubTypes.add(TIMESTAMP_TZ);
         mapSubTypes.add(IPV4);
         mapSubTypes.add(IPV6);
+        mapSubTypes.add(UUID);
         mapSubTypes.add(CHAR);
         mapSubTypes.add(VARCHAR);
         mapSubTypes.add(STRING);
@@ -242,6 +256,7 @@ public abstract class Type {
         mapSubTypes.add(ARRAY);
         mapSubTypes.add(MAP);
         mapSubTypes.add(STRUCT);
+        mapSubTypes.add(FILE);
 
         structSubTypes = Lists.newArrayList();
         structSubTypes.add(BOOLEAN);
@@ -258,9 +273,11 @@ public abstract class Type {
         structSubTypes.add(DATETIME);
         structSubTypes.add(DATEV2);
         structSubTypes.add(DATETIMEV2);
+        structSubTypes.add(TIMESTAMP_NS);
         structSubTypes.add(TIMESTAMP_TZ);
         structSubTypes.add(IPV4);
         structSubTypes.add(IPV6);
+        structSubTypes.add(UUID);
         structSubTypes.add(CHAR);
         structSubTypes.add(VARCHAR);
         structSubTypes.add(STRING);
@@ -268,6 +285,7 @@ public abstract class Type {
         structSubTypes.add(ARRAY);
         structSubTypes.add(MAP);
         structSubTypes.add(STRUCT);
+        structSubTypes.add(FILE);
 
         // Before adding a type here, the BE side must implement these three serde
         // adapters for the type so values falling to the variant sparse path can
@@ -286,9 +304,12 @@ public abstract class Type {
         variantSubTypes.add(DECIMAL256);
         variantSubTypes.add(DATEV2);
         variantSubTypes.add(DATETIMEV2);
-        variantSubTypes.add(TIMESTAMP_TZ);
+        variantSubTypes.add(TIMESTAMP_NS);
+        // TIMESTAMP_TZ is deliberately absent. This list is only checked when a column or
+        // function type is defined, so tables that already declare a TIMESTAMPTZ path keep working.
         variantSubTypes.add(IPV4);
         variantSubTypes.add(IPV6);
+        variantSubTypes.add(UUID);
         variantSubTypes.add(STRING);
         variantSubTypes.add(NULL);
     }
@@ -299,6 +320,7 @@ public abstract class Type {
             org.joda.time.LocalDate.class);
     public static final Set<Class> DATETIME_SUPPORTED_JAVA_TYPE = Sets.newHashSet(LocalDateTime.class,
             org.joda.time.DateTime.class, org.joda.time.LocalDateTime.class);
+    public static final Set<Class> TIMESTAMP_NS_SUPPORTED_JAVA_TYPE = Sets.newHashSet(LocalDateTime.class);
     public static final ImmutableMap<PrimitiveType, Set<Class>> PrimitiveTypeToJavaClassType =
             new ImmutableMap.Builder<PrimitiveType, Set<Class>>()
                     .put(PrimitiveType.BOOLEAN, Sets.newHashSet(Boolean.class, boolean.class))
@@ -310,12 +332,14 @@ public abstract class Type {
                     .put(PrimitiveType.BIGINT, Sets.newHashSet(Long.class, long.class))
                     .put(PrimitiveType.IPV4, Sets.newHashSet(InetAddress.class))
                     .put(PrimitiveType.IPV6, Sets.newHashSet(InetAddress.class))
+                    .put(PrimitiveType.UUID, Sets.newHashSet(UUID.class))
                     .put(PrimitiveType.STRING, Sets.newHashSet(String.class))
                     .put(PrimitiveType.VARBINARY, Sets.newHashSet(Byte[].class, byte[].class))
                     .put(PrimitiveType.DATE, DATE_SUPPORTED_JAVA_TYPE)
                     .put(PrimitiveType.DATEV2, DATE_SUPPORTED_JAVA_TYPE)
                     .put(PrimitiveType.DATETIME, DATETIME_SUPPORTED_JAVA_TYPE)
                     .put(PrimitiveType.DATETIMEV2, DATETIME_SUPPORTED_JAVA_TYPE)
+                    .put(PrimitiveType.TIMESTAMP_NS, TIMESTAMP_NS_SUPPORTED_JAVA_TYPE)
                     .put(PrimitiveType.LARGEINT, Sets.newHashSet(BigInteger.class))
                     .put(PrimitiveType.DECIMALV2, Sets.newHashSet(BigDecimal.class))
                     .put(PrimitiveType.DECIMAL32, Sets.newHashSet(BigDecimal.class))
@@ -393,6 +417,15 @@ public abstract class Type {
         return toSql(0);
     }
 
+    /** Render for a caller's SQL mode without changing the stable metastore representation. */
+    public final String toSql(boolean noBackslashEscapes) {
+        return toSql(0, noBackslashEscapes);
+    }
+
+    protected String toSql(int depth, boolean noBackslashEscapes) {
+        return toSql(depth);
+    }
+
     /**
      * Recursive helper for toSql() to be implemented by subclasses. Keeps track of the
      * nesting depth and terminates the recursion if MAX_NESTING_DEPTH is reached.
@@ -418,6 +451,24 @@ public abstract class Type {
 
     public boolean isUnsupported() {
         return isScalarType(PrimitiveType.UNSUPPORTED);
+    }
+
+    /** Whether this type contains an external type that BE cannot execute. */
+    public boolean typeContainsUnsupported() {
+        // An external ARRAY<UNSUPPORTED>, for example, must not become a scan fallback column.
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsUnsupported());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsUnsupported()
+                    || mapType.getValueType().typeContainsUnsupported();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsUnsupported);
+        }
+        return isUnsupported();
     }
 
     public boolean isValid() {
@@ -452,6 +503,41 @@ public abstract class Type {
             return PrimitiveType.typeWithPrecision.contains(((ArrayType) this).getItemType().getPrimitiveType());
         }
         return false;
+    }
+
+    /** Whether this type or a nested complex type contains spatial values. */
+    public boolean typeContainsSpatialType() {
+        if (getPrimitiveType() == PrimitiveType.GEOMETRY || getPrimitiveType() == PrimitiveType.GEOGRAPHY) {
+            return true;
+        } else if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsSpatialType());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsSpatialType()
+                    || mapType.getValueType().typeContainsSpatialType();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsSpatialType();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsSpatialType);
+        }
+        return false;
+    }
+
+    /** Whether this type or a nested complex type contains FILE. */
+    public boolean typeContainsFile() {
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsFile());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsFile() || mapType.getValueType().typeContainsFile();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsFile();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsFile);
+        }
+        return isFileType();
     }
 
     /** Whether this type or a nested complex type contains Variant. */
@@ -490,6 +576,8 @@ public abstract class Type {
                 typeStr.append("(").append(((ScalarType) this).getScalarScale()).append(")");
             }
             return typeStr.toString();
+        } else if (isTimeStampNs()) {
+            return "timestamp_ns";
         } else if (isTimeStampTz()) {
             StringBuilder typeStr = new StringBuilder("timestamptz");
             if (((ScalarType) this).getScalarScale() > 0) {
@@ -526,7 +614,7 @@ public abstract class Type {
             StructType structType = (StructType) this;
             for (int i = 0; i < structType.getFields().size(); i++) {
                 StructField field = structType.getFields().get(i);
-                StringBuilder desc = new StringBuilder(field.getName()).append(":")
+                StringBuilder desc = new StringBuilder(field.getOriginalName()).append(":")
                         .append(field.getType().hideVersionForVersionColumn(
                                 isToSql, showNestedComment, noBackslashEscapes));
                 // Requiredness is schema semantics and must survive independently of whether
@@ -544,7 +632,7 @@ public abstract class Type {
             }
             return "struct<" + StringUtils.join(fieldDesc, ",") + ">";
         } else if (isToSql) {
-            return this.toSql();
+            return this.toSql(noBackslashEscapes);
         }
         return this.toString();
     }
@@ -556,6 +644,10 @@ public abstract class Type {
 
     public boolean isDatetimeV2() {
         return isScalarType(PrimitiveType.DATETIMEV2);
+    }
+
+    public boolean isTimeStampNs() {
+        return isScalarType(PrimitiveType.TIMESTAMP_NS);
     }
 
     public boolean isTimeV2() {
@@ -707,6 +799,7 @@ public abstract class Type {
     public boolean isDateType() {
         return isScalarType(PrimitiveType.DATE) || isScalarType(PrimitiveType.DATETIME)
                 || isScalarType(PrimitiveType.DATEV2) || isScalarType(PrimitiveType.DATETIMEV2)
+                || isScalarType(PrimitiveType.TIMESTAMP_NS)
                 || isScalarType(PrimitiveType.TIMESTAMPTZ);
     }
 
@@ -719,7 +812,7 @@ public abstract class Type {
     }
 
     public boolean isComplexType() {
-        return isStructType() || isMapType() || isArrayType();
+        return isStructType() || isMapType() || isArrayType() || isFileType();
     }
 
     public boolean isMapType() {
@@ -732,6 +825,10 @@ public abstract class Type {
 
     public boolean isAggStateType() {
         return this instanceof AggStateType;
+    }
+
+    public boolean isFileType() {
+        return this instanceof FileType;
     }
 
     public boolean isStructType() {
@@ -760,6 +857,10 @@ public abstract class Type {
 
     public boolean isIPv6() {
         return isScalarType(PrimitiveType.IPV6);
+    }
+
+    public boolean isUuid() {
+        return isScalarType(PrimitiveType.UUID);
     }
 
     /**
@@ -855,7 +956,7 @@ public abstract class Type {
             }
             return mapType.getValueType().exceedsMaxNestingDepth(d + 1);
         } else {
-            Preconditions.checkState(isScalarType() || isAggStateType());
+            Preconditions.checkState(isScalarType() || isAggStateType() || isFileType());
         }
         return false;
     }
@@ -882,6 +983,8 @@ public abstract class Type {
                 return Type.IPV4;
             case IPV6:
                 return Type.IPV6;
+            case UUID:
+                return Type.UUID;
             case DATE:
                 return Type.DATE;
             case DATETIME:
@@ -890,6 +993,8 @@ public abstract class Type {
                 return Type.DATEV2;
             case DATETIMEV2:
                 return Type.DATETIMEV2;
+            case TIMESTAMP_NS:
+                return Type.TIMESTAMP_NS;
             case TIMEV2:
                 return Type.TIMEV2;
             case TIMESTAMPTZ:
@@ -920,6 +1025,8 @@ public abstract class Type {
                 return new MapType();
             case STRUCT:
                 return new StructType();
+            case FILE:
+                return FILE;
             case BITMAP:
                 return Type.BITMAP;
             case QUANTILE_STATE:
@@ -971,10 +1078,33 @@ public abstract class Type {
         Type type = null;
         int tmpNodeIdx = nodeIdx;
         switch (node.getType()) { // CHECKSTYLE IGNORE THIS LINE: missing switch default
+            case AGG_STATE: {
+                TAggStateSignature signature = node.getAggState();
+                List<Type> args = new ArrayList<>();
+                List<Boolean> nullables = new ArrayList<>();
+                for (TTypeDesc arg : signature.getSubTypes()) {
+                    args.add(fromThrift(arg));
+                    nullables.add(arg.isIsNullable());
+                }
+                type = new AggStateType(signature.function_name, signature.result_is_nullable, args, nullables,
+                        signature.isSetResultType() ? fromThrift(signature.result_type) : null);
+                ++tmpNodeIdx;
+                break;
+            }
             case SCALAR: {
                 Preconditions.checkState(node.isSetScalarType());
                 TScalarType scalarType = node.getScalarType();
-                if (scalarType.getType() == TPrimitiveType.CHAR) {
+                if (scalarType.getType() == TPrimitiveType.GEOMETRY) {
+                    Preconditions.checkArgument(scalarType.isSetSpatialCrs(), "Missing geometry CRS");
+                    Preconditions.checkArgument(!scalarType.isSetSpatialAlgorithm(),
+                            "Geometry must not specify a geography algorithm");
+                    type = ScalarType.createGeometryType(scalarType.getSpatialCrs());
+                } else if (scalarType.getType() == TPrimitiveType.GEOGRAPHY) {
+                    Preconditions.checkArgument(scalarType.isSetSpatialCrs()
+                            && scalarType.isSetSpatialAlgorithm(), "Missing geography CRS or algorithm");
+                    type = ScalarType.createGeographyType(scalarType.getSpatialCrs(),
+                            scalarType.getSpatialAlgorithm());
+                } else if (scalarType.getType() == TPrimitiveType.CHAR) {
                     Preconditions.checkState(scalarType.isSetLen());
                     type = ScalarType.createCharType(scalarType.getLen());
                 } else if (scalarType.getType() == TPrimitiveType.VARCHAR) {
@@ -999,6 +1129,13 @@ public abstract class Type {
                     Preconditions.checkState(scalarType.isSetPrecision()
                             && scalarType.isSetScale());
                     type = ScalarType.createDatetimeV2Type(scalarType.getScale());
+                } else if (scalarType.getType() == TPrimitiveType.TIMESTAMPTZ) {
+                    // Use the declared scale. For example, TIMESTAMPTZ(6) must not become TIMESTAMPTZ(0).
+                    Preconditions.checkState(scalarType.isSetPrecision()
+                            && scalarType.isSetScale());
+                    type = ScalarType.createTimeStampTzType(scalarType.getScale());
+                } else if (scalarType.getType() == TPrimitiveType.TIMESTAMP_NS) {
+                    type = ScalarType.createTimeStampNsType();
                 } else if (scalarType.getType() == TPrimitiveType.TIMEV2) {
                     Preconditions.checkState(scalarType.isSetPrecision()
                             && scalarType.isSetScale());
@@ -1023,6 +1160,28 @@ public abstract class Type {
                 Pair<Type, Integer> valueType = fromThrift(col, keyType.getRight());
                 type = new MapType(keyType.getLeft(), valueType.getLeft());
                 tmpNodeIdx = valueType.getRight();
+                break;
+            }
+            case FILE: {
+                Preconditions.checkArgument(node.getStructFieldsSize() == FileType.FIELD_COUNT
+                                && !node.isSetContainsNulls(),
+                        "FILE requires six named nullable children");
+                List<StructField> fields = new ArrayList<>();
+                ++tmpNodeIdx;
+                for (int i = 0; i < FileType.FIELD_COUNT; i++) {
+                    TStructField field = node.getStructFields().get(i);
+                    Preconditions.checkArgument(field.isSetContainsNull() && field.isContainsNull(),
+                            "FILE children must be nullable");
+                    Pair<Type, Integer> child = fromThrift(col, tmpNodeIdx);
+                    Type childType = child.getLeft();
+                    if (i == FileType.FIELD_COUNT - 1 && childType.isVarbinaryType()) {
+                        TScalarType inlineType = col.getTypes().get(tmpNodeIdx).getScalarType();
+                        childType = ScalarType.createVarbinaryType(inlineType.isSetLen() ? inlineType.getLen() : -1);
+                    }
+                    fields.add(new StructField(field.getName(), childType, null, true));
+                    tmpNodeIdx = child.getRight();
+                }
+                type = new FileType(fields);
                 break;
             }
             case STRUCT: {
@@ -1070,6 +1229,7 @@ public abstract class Type {
             case VARCHAR:
             case STRING:
             case HLL:
+            case VARBINARY:
                 return t.getLength();
             default:
                 return null;
@@ -1140,6 +1300,8 @@ public abstract class Type {
             case TIMESTAMPTZ:
             case TIMEV2:
                 return t.decimalPrecision();
+            case TIMESTAMP_NS:
+                return ScalarType.TIMESTAMP_NS_PRECISION;
             default:
                 return null;
         }
@@ -1176,6 +1338,8 @@ public abstract class Type {
             case DECIMAL128:
             case DECIMAL256:
                 return t.decimalScale();
+            case TIMESTAMP_NS:
+                return ScalarType.TIMESTAMP_NS_SCALE;
             default:
                 return null;
         }
@@ -1193,7 +1357,9 @@ public abstract class Type {
     public static boolean matchExactType(Type type1, Type type2, boolean ignorePrecision) {
         // we should make type decide to match other for itself to impl matchesType instead of switch case types
         if (type1.matchesType(type2)) {
-            if (type1.isArrayType()) {
+            if (type1.isAggStateType() && type2.isAggStateType()) {
+                return type1.equals(type2);
+            } else if (type1.isArrayType()) {
                 return matchExactType(((ArrayType) type1).getItemType(), ((ArrayType) type2).getItemType(),
                         ignorePrecision);
             } else if (type1.isMapType()) {
@@ -1208,8 +1374,16 @@ public abstract class Type {
                     return false;
                 }
                 for (int i = 0; i < struct1.getFields().size(); i++) {
-                    if (!matchExactType(struct1.getFields().get(i).getType(),
-                            struct2.getFields().get(i).getType(), ignorePrecision)) {
+                    StructField field1 = struct1.getFields().get(i);
+                    StructField field2 = struct2.getFields().get(i);
+                    // A struct field name is part of the value identity: the cast is defined to
+                    // return the target field names positionally, and BE resolves name based
+                    // access (ELEMENT_AT, nested field references) against the type attached to
+                    // the result column at execution time. Dropping a rename-only cast would let
+                    // those lookups see the source names, so such a cast is not a no-op even when
+                    // the positional field types are identical.
+                    if (!field1.getName().equals(field2.getName())
+                            || !matchExactType(field1.getType(), field2.getType(), ignorePrecision)) {
                         return false;
                     }
                 }

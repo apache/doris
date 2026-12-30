@@ -18,6 +18,7 @@
 package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.hms.HmsClient;
+import org.apache.doris.connector.hms.HmsClientException;
 import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsNotificationEvent;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
@@ -35,6 +36,9 @@ import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.UploadPartResult;
+import org.apache.doris.filesystem.azure.AzureFileSystem;
+import org.apache.doris.filesystem.azure.AzureObjStorage;
+import org.apache.doris.filesystem.hdfs.DFSFileSystem;
 import org.apache.doris.filesystem.spi.ObjFileSystem;
 import org.apache.doris.filesystem.spi.ObjStorage;
 import org.apache.doris.filesystem.spi.RemoteObject;
@@ -52,15 +56,28 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
 /**
@@ -88,8 +105,8 @@ import java.util.stream.Collectors;
  * routing facade (mirroring the engine's {@code SpiSwitchingFileSystem}, so the connector must narrow via
  * {@code forLocation}): multipart-upload <b>complete</b> on commit and <b>abort</b> on rollback (D6/D9), the
  * <b>idempotency</b> of a repeated rollback, and the single batched {@code addPartitions} call (GAP-7 — the
- * 20-at-a-time batching lives in the client, so the committer adds the whole list once). The staging-directory
- * rename walk and the full multi-partition commit are covered by the e2e write suites.</p>
+ * 20-at-a-time batching lives in the client, so the committer adds the whole list once). Staged partition
+ * writes exercise the Hadoop local filesystem with a recording metastore.</p>
  */
 public class HiveConnectorTransactionTest {
 
@@ -174,7 +191,10 @@ public class HiveConnectorTransactionTest {
     // concrete fake is wrapped in a non-ObjFileSystem routing facade so the connector MUST call forLocation(...)
     // to narrow to the ObjFileSystem: a regression that casts getFileSystem() directly then fails instanceof.
     private HiveConnectorTransaction newTxnWithFs(HmsClient client, FileSystem concreteFs) {
-        FileSystem borrowed = new RoutingFacadeFileSystem(concreteFs);
+        return newTxnWithRouter(client, new RoutingFacadeFileSystem(concreteFs));
+    }
+
+    private HiveConnectorTransaction newTxnWithRouter(HmsClient client, RoutingFacadeFileSystem borrowed) {
         return new HiveConnectorTransaction(42L, client,
                 new FakeConnectorContext("test_catalog", CATALOG_ID, Collections.emptyMap()) {
                     @Override
@@ -185,6 +205,158 @@ public class HiveConnectorTransactionTest {
     }
 
     // ─────────────────────────────── SPI identity ───────────────────────────────
+
+    @Test
+    public void oneLakeOverwritePreservesStagedFilesInRecursiveListings() throws Exception {
+        for (String name : Arrays.asList("table_*", "table_{prod}", "table_%2F")) {
+            for (boolean oldData : Arrays.asList(false, true)) {
+                verifyOneLakeOverwrite(name, oldData, false);
+                verifyOneLakeOverwrite(name, oldData, true);
+            }
+        }
+    }
+
+    private void verifyOneLakeOverwrite(String name, boolean oldData, boolean recursiveDirectories) throws Exception {
+        String target = "abfss://workspace@onelake.dfs.fabric.microsoft.com/lake.lakehouse/Files/" + name;
+        String staging = target + "/.doris_staging";
+        String writePath = staging + "/query";
+        RecordingAzureStorage storage = new RecordingAzureStorage();
+        storage.objects.put(writePath + "/new.parquet", "new");
+        storage.objects.put(staging + "/other-query/keep.parquet", "other query");
+        storage.objects.put(target + "_sibling/keep.parquet", "other table");
+        if (oldData) {
+            storage.objects.put(target + "/old.parquet", "old");
+            storage.objects.put(target + "/nested/old.parquet", "old nested");
+            storage.objects.put(target + "/.doris_staging_backup/old.parquet", "old backup");
+        }
+        try (AzureFileSystem fs = new AzureFileSystem(storage) {
+            @Override
+            public Set<String> listDirectories(Location location) throws IOException {
+                if (recursiveDirectories && HiveWriteUtils.pathsEqual(target, location.uri())) {
+                    // Some providers expose descendant directories as well as descendant files.
+                    return Set.of(staging + "/", writePath, staging + "/other-query");
+                }
+                return super.listDirectories(location);
+            }
+        }) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = HmsTableInfo.builder().dbName(DB).tableName(TBL).tableType("MANAGED_TABLE")
+                    .location(target).columns(Collections.singletonList(col("c1", "int")))
+                    .partitionKeys(Collections.emptyList()).parameters(Collections.emptyMap()).build();
+            HiveConnectorTransaction txn = new HiveConnectorTransaction(42L, client,
+                    new FakeConnectorContext("test_catalog", CATALOG_ID, Collections.emptyMap()) {
+                        @Override
+                        public FileSystem getFileSystem(ConnectorSession session) {
+                            return fs;
+                        }
+                    });
+            try {
+                // OneLake abfss locations use FILE_HDFS and stage files beneath the target directory.
+                txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.OVERWRITE, true,
+                        Collections.emptyMap(), "query", TFileType.FILE_HDFS, writePath));
+                THivePartitionUpdate update = pu("", TUpdateMode.OVERWRITE, writePath,
+                        Collections.singletonList("new.parquet"), 3, 1);
+                update.getLocation().setTargetPath(target);
+                txn.addCommitData(serialize(update));
+                Assertions.assertDoesNotThrow(txn::commit,
+                        "overwrite must retain its source files until Azure copy-then-delete publishes them");
+            } finally {
+                txn.close();
+            }
+        }
+        Assertions.assertEquals("new", storage.objects.get(target + "/new.parquet"));
+        Assertions.assertFalse(storage.objects.containsKey(writePath + "/new.parquet"));
+        Assertions.assertEquals("other query", storage.objects.get(staging + "/other-query/keep.parquet"));
+        Assertions.assertEquals("other table", storage.objects.get(target + "_sibling/keep.parquet"));
+        Assertions.assertFalse(storage.objects.containsKey(target + "/old.parquet"));
+        Assertions.assertFalse(storage.objects.containsKey(target + "/nested/old.parquet"));
+        Assertions.assertFalse(storage.objects.containsKey(target + "/.doris_staging_backup/old.parquet"));
+    }
+
+    /** In-memory object operations; enumeration and rename behavior come from the real AzureFileSystem. */
+    private static final class RecordingAzureStorage extends AzureObjStorage {
+        private final Map<String, String> objects = new ConcurrentHashMap<>();
+
+        RecordingAzureStorage() {
+            super(Map.of("azure.account_name", "test", "azure.account_key", "test-only"));
+        }
+
+        @Override
+        public RemoteObjects listObjects(String prefix, String continuationToken) {
+            List<String> matching = objects.keySet().stream().filter(key -> key.startsWith(prefix))
+                    .filter(key -> continuationToken == null || key.compareTo(continuationToken) > 0)
+                    .sorted().collect(Collectors.toList());
+            List<String> page = matching.subList(0, Math.min(2, matching.size()));
+            List<RemoteObject> entries = page.stream().map(key -> new RemoteObject(
+                    new org.apache.hadoop.fs.Path(key).toUri().getPath().substring(1), "", "", 3, 0))
+                    .collect(Collectors.toList());
+            boolean more = matching.size() > page.size();
+            return new RemoteObjects(entries, more, more ? page.get(page.size() - 1) : null);
+        }
+
+        @Override
+        public RemoteObject headObject(String path) throws IOException {
+            if (!objects.containsKey(path)) {
+                throw new FileNotFoundException(path);
+            }
+            return new RemoteObject(path, "", "", objects.get(path).length(), 0);
+        }
+
+        @Override
+        public void putObject(String path, RequestBody body) throws IOException {
+            objects.put(path, new String(body.content().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void copyObject(String source, String target) throws IOException {
+            headObject(source);
+            objects.put(target, objects.get(source));
+        }
+
+        @Override
+        public void deleteObject(String path) {
+            objects.remove(path);
+        }
+    }
+
+    @Test
+    public void overwriteWithRelativeStagingTreatsTargetAsLiteralPath(@TempDir Path warehouse) throws Exception {
+        for (String name : Arrays.asList("table_{prod}", "table_*", "table_?", "table_[ab]")) {
+            Path parent = Files.createTempDirectory(warehouse, "case");
+            Path target = Files.createDirectory(parent.resolve(name));
+            Path other = Files.createDirectory(parent.resolve("table_prod"));
+            Files.writeString(other.resolve("unrelated.txt"), "unrelated");
+            Files.writeString(target.resolve("old.txt"), "old");
+            Path staging = Files.createDirectories(target.resolve(".doris_staging/query"));
+            Files.writeString(staging.resolve("new.txt"), "new");
+            String targetPath = target.toString();
+            String writePath = staging.toString();
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = HmsTableInfo.builder().dbName(DB).tableName(TBL).tableType("MANAGED_TABLE")
+                    .location(targetPath).columns(Collections.singletonList(col("c1", "int")))
+                    .partitionKeys(Collections.emptyList()).parameters(Collections.emptyMap()).build();
+            try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap())) {
+                HiveConnectorTransaction txn = new HiveConnectorTransaction(42L, client,
+                        new FakeConnectorContext("test_catalog", CATALOG_ID, Collections.emptyMap()) {
+                            @Override
+                            public FileSystem getFileSystem(ConnectorSession session) {
+                                return fs;
+                            }
+                        });
+                txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.OVERWRITE, true,
+                        Collections.emptyMap(), "query", TFileType.FILE_HDFS, writePath));
+                THivePartitionUpdate update = pu("", TUpdateMode.OVERWRITE, writePath,
+                        Collections.singletonList("new.txt"), 3, 1);
+                update.getLocation().setTargetPath(targetPath);
+                txn.addCommitData(serialize(update));
+                txn.commit();
+                txn.close();
+            }
+            Assertions.assertFalse(Files.exists(target.resolve("old.txt")));
+            Assertions.assertEquals("new", Files.readString(target.resolve("new.txt")));
+            Assertions.assertEquals("unrelated", Files.readString(other.resolve("unrelated.txt")));
+        }
+    }
 
     @Test
     public void testProfileLabelAndTransactionId() {
@@ -336,12 +508,809 @@ public class HiveConnectorTransactionTest {
     // ─────────────────────────────── classification / NEW→APPEND downgrade ───────────────────────────────
 
     @Test
+    public void testOverwriteNewConflictAbortsUpload() throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.partitionExists = probe -> true;
+        client.partitions = List.of(new HmsPartitionInfo(List.of("a"), "s3://bucket/db/t/dt=a",
+                client.table.getInputFormat(), client.table.getOutputFormat(),
+                client.table.getSerializationLib(), Map.of()));
+        verifyRejectedNew(client, true);
+    }
+
+    @Test
+    public void testNewProbeFailureDoesNotCreatePartition() throws TException {
+        for (boolean overwrite : List.of(false, true)) {
+            for (String reason : List.of("timeout", "permission denied", "service unavailable")) {
+                RecordingHmsClient client = new RecordingHmsClient();
+                client.table = table(true, Map.of());
+                client.probeFailure = new HmsClientException(reason);
+                DorisConnectorException failure = verifyRejectedNew(client, overwrite);
+                Assertions.assertSame(client.probeFailure, failure.getCause());
+                Assertions.assertTrue(failure.getMessage().contains(reason));
+            }
+        }
+    }
+
+    private DorisConnectorException verifyRejectedNew(RecordingHmsClient client, boolean overwrite) throws TException {
+        RecordingObjStorage storage = new RecordingObjStorage();
+        try (HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage))) {
+            txn.beginWrite(null, DB, TBL, ctx(overwrite));
+            txn.addCommitData(serialize(puWithMpu("dt=a", TUpdateMode.NEW, "s3://bucket/db/t/dt=a",
+                    "bucket", "db/t/dt=a/f1", "upload-1", Map.of(1, "etag"))));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit,
+                    () -> "HMS " + client.calls + ", storage " + storage.calls);
+            Assertions.assertTrue(failure.getMessage().contains("db.t"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains("dt=a"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains(overwrite ? "INSERT OVERWRITE" : "INSERT INTO"));
+            Assertions.assertEquals(List.of("abort:s3://bucket/db/t/dt=a/f1:upload-1"), storage.calls);
+            Assertions.assertEquals(1, client.probes);
+            Assertions.assertEquals(2, Collections.frequency(client.calls, "getTable:db.t"));
+            Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("getPartitions:")));
+            assertNoPublication(client);
+            return failure;
+        }
+    }
+
+    @Test
+    public void testMergedOverwriteChecksEveryNewReportRegardlessOfOrder(@TempDir Path root) throws Exception {
+        String name = "dt=a/region=__HIVE_DEFAULT_PARTITION__";
+        Path target = Files.createDirectories(root.resolve(name));
+        Files.writeString(target.resolve("old"), "original");
+        for (List<TUpdateMode> modes : List.of(
+                List.of(TUpdateMode.NEW, TUpdateMode.OVERWRITE),
+                List.of(TUpdateMode.OVERWRITE, TUpdateMode.NEW),
+                List.of(TUpdateMode.NEW, TUpdateMode.NEW))) {
+            RecordingHmsClient client = partitionedClient(root);
+            client.partitionExists = probe -> true;
+            Path staging = root.resolve(".staging/mine");
+            try (RecordingDfs fs = new RecordingDfs(client.calls);
+                    HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+                beginStagedWrite(txn, staging, true);
+                stage(txn, staging, root, name, modes.get(0), "1");
+                stage(txn, staging, root, name, modes.get(1), "2");
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                        txn::commit, modes::toString);
+                Assertions.assertTrue(failure.getMessage().contains("already exists in HMS"));
+            }
+            Assertions.assertEquals(1, client.probes);
+            assertNoPublication(client, staging.resolve(name).resolve("query-1_1"),
+                    staging.resolve(name).resolve("query-1_2"));
+            Assertions.assertFalse(Files.exists(staging.resolve(name).resolve("query-1_1")));
+            Assertions.assertFalse(Files.exists(staging.resolve(name).resolve("query-1_2")));
+            Assertions.assertEquals("original", Files.readString(target.resolve("old")));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"APPEND, NEW", "NEW, APPEND", "OVERWRITE, NEW", "NEW, OVERWRITE"})
+    public void testMissingPartitionWithMixedReportsCannotBeRecreated(TUpdateMode first, TUpdateMode second,
+            @TempDir Path root) throws Exception {
+        String name = "dt=a/region=__HIVE_DEFAULT_PARTITION__";
+        Path staging = root.resolve(".staging/mine");
+        RecordingHmsClient client = partitionedClient(root);
+        boolean overwrite = first == TUpdateMode.OVERWRITE || second == TUpdateMode.OVERWRITE;
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, overwrite);
+            stage(txn, staging, root, name, first, "1");
+            stage(txn, staging, root, name, second, "2");
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit,
+                    client.calls::toString);
+            Assertions.assertTrue(failure.getMessage().contains(name));
+            Assertions.assertTrue(failure.getMessage().contains("missing from HMS"));
+            Assertions.assertTrue(failure.getMessage().contains(overwrite ? "INSERT OVERWRITE" : "INSERT INTO"));
+        }
+        Assertions.assertEquals(1, client.probes);
+        assertNoPublication(client, staging.resolve(name).resolve("query-1_1"),
+                staging.resolve(name).resolve("query-1_2"));
+        Assertions.assertFalse(Files.exists(root.resolve(name)));
+        Assertions.assertTrue(Files.exists(staging));
+        Assertions.assertFalse(Files.exists(staging.resolve(name).resolve("query-1_1")));
+        Assertions.assertFalse(Files.exists(staging.resolve(name).resolve("query-1_2")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"APPEND, NEW", "NEW, APPEND"})
+    public void testMixedAppendPublishesBothFiles(TUpdateMode first, TUpdateMode second, @TempDir Path root)
+            throws Exception {
+        String name = "dt=a/region=b";
+        Path custom = root.resolve("custom");
+        Path target = Files.createDirectories(custom.resolve(name));
+        Files.writeString(target.resolve("old"), "original");
+        RecordingHmsClient client = partitionedClient(root);
+        client.partitionExists = probe -> true;
+        registerExistingPartition(client, target);
+        Path staging = root.resolve(".staging/mine");
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, false);
+            stage(txn, staging, first == TUpdateMode.NEW ? root : custom, name, first, "first");
+            stage(txn, staging, second == TUpdateMode.NEW ? root : custom, name, second, "second");
+            txn.commit();
+        }
+        Assertions.assertEquals(1, client.probes);
+        Assertions.assertFalse(Files.exists(root.resolve(name)));
+        Assertions.assertTrue(client.addedPartitions.isEmpty());
+        Assertions.assertEquals("original", Files.readString(target.resolve("old")));
+        Assertions.assertEquals("first", Files.readString(target.resolve("query-1_first")));
+        Assertions.assertEquals("second", Files.readString(target.resolve("query-1_second")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"APPEND, NEW, false", "NEW, APPEND, false", "APPEND, NEW, true", "NEW, APPEND, true"})
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testMixedAppendUpdatesStatisticsOnlyAfterBothUploads(TUpdateMode first, TUpdateMode second,
+            boolean failSecond) throws TException {
+        String dir = "s3://bucket/db/t/dt=a";
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.partitionExists = probe -> true;
+        client.partitions = List.of(new HmsPartitionInfo(List.of("a"), dir, client.table.getInputFormat(),
+                client.table.getOutputFormat(), client.table.getSerializationLib(), Map.of()));
+        RecordingObjStorage storage = new RecordingObjStorage(client.calls);
+        RuntimeException fault = new IllegalStateException("completion failed");
+        if (failSecond) {
+            storage.completeFailures = Map.of("id-" + second, fault);
+        }
+        RoutingFacadeFileSystem router = new RoutingFacadeFileSystem(new RecordingObjFileSystem(storage)) {
+            @Override
+            public boolean exists(Location location) {
+                // Rollback checks for a directory marker before aborting the pending upload.
+                Assertions.assertEquals(dir, location.uri());
+                return false;
+            }
+        };
+        try (HiveConnectorTransaction txn = newTxnWithRouter(client, router)) {
+            txn.beginWrite(null, DB, TBL, ctx(false));
+            for (TUpdateMode mode : List.of(first, second)) {
+                String file = mode.name();
+                THivePartitionUpdate update = puWithMpu("dt=a", mode, dir, "bucket", "db/t/dt=a/" + file,
+                        "id-" + file, Map.of(1, "etag-" + file));
+                update.setFileNames(List.of(file));
+                txn.addCommitData(serialize(update));
+            }
+            if (failSecond) {
+                RuntimeException error = Assertions.assertThrows(RuntimeException.class, txn::commit);
+                Assertions.assertSame(fault, error.getCause());
+                Assertions.assertTrue(error.getMessage().contains("Failed to complete MPU for " + dir + "/" + second));
+                Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("update")),
+                        client.calls::toString);
+            } else {
+                txn.commit();
+            }
+        }
+        int stats = client.calls.indexOf("updatePartitionStatistics:db.t:dt=a");
+        for (String file : List.of("APPEND", "NEW")) {
+            String call = "complete:" + dir + "/" + file + ":id-" + file + ":[1=etag-" + file + "]";
+            Assertions.assertEquals(1, Collections.frequency(client.calls, call));
+            if (!failSecond) {
+                Assertions.assertTrue(client.calls.indexOf(call) < stats, client.calls::toString);
+            }
+        }
+        if (!failSecond) {
+            Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("abort:")));
+        }
+        Assertions.assertTrue(client.addedPartitions.isEmpty());
+    }
+
+    @Test
+    public void testMixedAppendRejectsProbeAndDescriptorFailures() throws TException {
+        for (boolean failProbe : List.of(true, false)) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = table(true, Map.of());
+            client.partitionExists = probe -> true;
+            HmsClientException error = new HmsClientException("HMS unavailable");
+            if (failProbe) {
+                client.probeFailure = error;
+            } else {
+                client.descriptorFailure = error;
+            }
+            RecordingObjStorage storage = new RecordingObjStorage();
+            try (HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage))) {
+                txn.beginWrite(null, DB, TBL, ctx(false));
+                for (TUpdateMode mode : List.of(TUpdateMode.APPEND, TUpdateMode.NEW)) {
+                    txn.addCommitData(serialize(puWithMpu("dt=a", mode, "s3://bucket/db/t/dt=a",
+                            "bucket", "db/t/dt=a/" + mode, "upload-" + mode, Map.of(1, "etag"))));
+                }
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class, txn::commit);
+                Assertions.assertSame(error, failProbe ? failure.getCause() : failure);
+            }
+            Assertions.assertEquals(1, client.probes);
+            Assertions.assertEquals(!failProbe, client.calls.contains("getPartitions:[dt=a]"));
+            assertNoPublication(client);
+            Assertions.assertEquals(2, storage.calls.size());
+            Assertions.assertEquals(Set.of("abort:s3://bucket/db/t/dt=a/APPEND:upload-APPEND",
+                    "abort:s3://bucket/db/t/dt=a/NEW:upload-NEW"), Set.copyOf(storage.calls));
+        }
+    }
+
+    @Test
+    public void testLastConflictPreventsEveryMoveEvenIfUnlockFails(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = partitionedClient(root);
+        // The merge order is unspecified. Make the last probe conflict regardless of partition order.
+        client.partitionExists = probe -> probe == 2;
+        client.unlockFailure = new IllegalStateException("unlock failed");
+        Path staging = root.resolve(".staging/mine");
+        Path sibling = Files.createDirectories(root.resolve(".staging/other")).resolve("query-1_other");
+        Files.writeString(sibling, "other");
+        Path unreported = Files.createDirectories(staging.resolve("dt=a/region=b")).resolve("query-1_foreign");
+        Files.writeString(unreported, "untouched");
+        Path existing = Files.createDirectories(root.resolve("dt=old/region=z"));
+        Files.writeString(existing.resolve("old"), "original");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            stage(txn, staging, root, "dt=old/region=z", TUpdateMode.OVERWRITE, "replacement");
+            stage(txn, staging, root, "dt=a/region=b", TUpdateMode.NEW, "1");
+            stage(txn, staging, root, "dt=a/region=c", TUpdateMode.NEW, "2");
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("already exists in HMS"));
+            Assertions.assertArrayEquals(new Throwable[] {client.unlockFailure}, failure.getSuppressed());
+            List<String> afterCommit = List.copyOf(client.calls);
+            txn.rollback();
+            Assertions.assertEquals(afterCommit, client.calls);
+        }
+        Assertions.assertEquals(2, client.probes);
+        Assertions.assertTrue(client.calls.containsAll(List.of(
+                "partitionExists:[a, b]", "partitionExists:[a, c]")), client.calls::toString);
+        assertNoPublication(client, staging.resolve("dt=old/region=z/query-1_replacement"),
+                staging.resolve("dt=a/region=b/query-1_1"), staging.resolve("dt=a/region=c/query-1_2"));
+        Assertions.assertTrue(Files.exists(staging));
+        Assertions.assertEquals("untouched", Files.readString(unreported));
+        Assertions.assertFalse(Files.exists(staging.resolve("dt=old/region=z/query-1_replacement")));
+        Assertions.assertFalse(Files.exists(staging.resolve("dt=a/region=b/query-1_1")));
+        Assertions.assertFalse(Files.exists(staging.resolve("dt=a/region=c/query-1_2")));
+        int release = client.calls.indexOf("releaseLock:77");
+        Assertions.assertTrue(release >= 0);
+        Assertions.assertFalse(client.calls.subList(0, release).stream().anyMatch(c -> c.startsWith("delete")));
+        Assertions.assertEquals("other", Files.readString(sibling));
+        Assertions.assertFalse(Files.exists(root.resolve("dt=a")));
+        Assertions.assertEquals("original", Files.readString(existing.resolve("old")));
+        Assertions.assertFalse(Files.exists(existing.resolve("query-1_replacement")));
+    }
+
+    @Test
+    public void testLastConflictAbortsOnlyOwnedUploadsAfterUnlock() throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.partitionExists = probe -> probe == 2;
+        RecordingObjStorage storage = new RecordingObjStorage(client.calls);
+        storage.failAbortIds = Set.of("upload-a", "upload-b");
+        client.unlockFailure = new IllegalStateException("unlock failed");
+        try (HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage));
+                HiveConnectorTransaction other = newTxnWithFs(client, new RecordingObjFileSystem(storage))) {
+            txn.beginWrite(null, DB, TBL, ctx(true));
+            for (String value : List.of("a", "b")) {
+                txn.addCommitData(serialize(puWithMpu("dt=" + value, TUpdateMode.NEW, "s3://bucket/db/t/dt=" + value,
+                        "bucket", "db/t/dt=" + value + "/f1", "upload-" + value, Map.of(1, "etag"))));
+            }
+            other.addCommitData(serialize(puWithMpu("dt=a", TUpdateMode.NEW, "s3://bucket/db/t/dt=a",
+                    "bucket", "db/t/dt=a/f1", "other", Map.of(1, "etag"))));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("already exists in HMS"));
+            Assertions.assertEquals(2, failure.getSuppressed().length);
+            Assertions.assertSame(client.unlockFailure, failure.getSuppressed()[0]);
+            Assertions.assertEquals(2, failure.getSuppressed()[1].getCause().getSuppressed().length);
+            txn.rollback();
+            Assertions.assertEquals(2, client.probes);
+            Assertions.assertTrue(client.calls.containsAll(List.of(
+                    "partitionExists:[a]", "partitionExists:[b]")), client.calls::toString);
+            assertNoPublication(client);
+            int release = client.calls.indexOf("releaseLock:77");
+            Assertions.assertTrue(release >= 0);
+            List<String> afterUnlock = client.calls.subList(release + 1, client.calls.size());
+            Assertions.assertEquals(2, afterUnlock.size());
+            Assertions.assertEquals(Set.of("abort:s3://bucket/db/t/dt=a/f1:upload-a",
+                    "abort:s3://bucket/db/t/dt=b/f1:upload-b"), Set.copyOf(afterUnlock));
+            other.rollback();
+            Assertions.assertEquals("abort:s3://bucket/db/t/dt=a/f1:other", client.calls.get(client.calls.size() - 1));
+        }
+    }
+
+    @Test
+    public void testDefaultPartitionConflictAfterEmptyStringMiss(@TempDir Path root) throws Exception {
+        List<String> keys = List.of("dt", "region");
+        String marker = "__HIVE_DEFAULT_PARTITION__";
+        String name = HiveWriteUtils.makePartName(keys, Arrays.asList("a", null));
+        Assertions.assertEquals("dt=a/region=" + marker, name);
+        Assertions.assertEquals(name, HiveWriteUtils.makePartName(keys, List.of("a", "")));
+        Assertions.assertEquals(name, HiveWriteUtils.makePartName(keys, List.of("a", marker)));
+
+        RecordingHmsClient client = partitionedClient(root);
+        client.unlockFailure = new IllegalStateException("unlock failed after publication");
+        Files.createDirectory(root.resolve("dt=a"));
+        Path staging = root.resolve(".staging/first");
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            stage(txn, staging, root, name, TUpdateMode.NEW, "1");
+            stage(txn, staging, root, name, TUpdateMode.NEW, "1_second");
+            txn.commit();
+        }
+        Assertions.assertEquals(1, client.probes);
+        Assertions.assertEquals(1, client.addedPartitions.size());
+        Assertions.assertEquals(List.of("a", marker), client.addedPartitions.get(0).getPartitionValues());
+        // BE compares raw values even when the empty string and the marker map to the same directory.
+        client.partitionExists = probe -> true;
+        client.unlockFailure = null;
+        client.calls.clear();
+        staging = root.resolve(".staging/second");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            stage(txn, staging, root, name, TUpdateMode.NEW, "2");
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains(name));
+        }
+        Assertions.assertTrue(client.calls.contains("partitionExists:" + List.of("a", marker)), client.calls::toString);
+        assertNoPublication(client, staging.resolve(name).resolve("query-1_2"));
+        Assertions.assertEquals("1", Files.readString(root.resolve(name).resolve("query-1_1")));
+        Assertions.assertEquals("1_second", Files.readString(root.resolve(name).resolve("query-1_1_second")));
+    }
+
+    @Test
+    public void testAbortRoutesByTableRootWithoutCollapsingUploadIdentities() throws TException {
+        String root = "s3://bucket/db/t";
+        String name = "dt=cn-shanghai.oss-dls.aliyuncs.com";
+        String dir = root + "/" + name;
+        String key = "db/t/" + name + "/f1";
+        String other = "abfss://bucket@account.dfs.core.windows.net/db/t";
+        RecordingObjStorage storage = new RecordingObjStorage();
+        RecordingObjStorage nativeStorage = new RecordingObjStorage();
+        RoutingFacadeFileSystem router = new RoutingFacadeFileSystem(new RecordingObjFileSystem(storage)) {
+            @Override
+            public FileSystem forLocation(Location location) {
+                if (other.equals(location.uri())) {
+                    return new RecordingObjFileSystem(nativeStorage);
+                }
+                if (!root.equals(location.uri())) {
+                    throw new IllegalArgumentException("Unexpected MPU route: " + location);
+                }
+                return super.forLocation(location);
+            }
+        };
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.lockFailure = new IllegalStateException("lock failed");
+        try (HiveConnectorTransaction txn = newTxnWithRouter(client, router)) {
+            txn.beginWrite(null, DB, TBL, ctx(true));
+            // Vary one identity field at a time. Part ETags are not part of the abort identity.
+            for (THivePartitionUpdate update : List.of(
+                    puWithMpu(name, TUpdateMode.NEW, dir, "bucket", key, "u1", Map.of(1, "a")),
+                    puWithMpu(name, TUpdateMode.NEW, dir, "bucket", key, "u1", Map.of(2, "b")),
+                    puWithMpu(name, TUpdateMode.NEW, dir, "bucket", key, "u2", Map.of(1, "a")),
+                    puWithMpu(name, TUpdateMode.NEW, dir, "bucket", key + "2", "u1", Map.of(1, "a")),
+                    puWithMpu(name, TUpdateMode.NEW, dir, "other", key, "u1", Map.of(1, "a")),
+                    puWithMpu("", TUpdateMode.APPEND, root, "bucket", key, "u1", Map.of(1, "a")),
+                    puWithMpu(name, TUpdateMode.NEW, other, "bucket", key, "u1", Map.of(1, "a")))) {
+                txn.addCommitData(serialize(update));
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertSame(client.lockFailure, failure.getCause());
+            Assertions.assertEquals(List.of("abort:s3://bucket/" + key + ":u1"), nativeStorage.calls);
+            // The table and partition paths share a route, not an abort identity.
+            Assertions.assertEquals(5, storage.calls.size(), storage.calls::toString);
+            Assertions.assertEquals(2, Collections.frequency(storage.calls, "abort:s3://bucket/" + key + ":u1"));
+            Assertions.assertEquals(Set.of("abort:s3://bucket/" + key + ":u1", "abort:s3://bucket/" + key + ":u2",
+                    "abort:s3://bucket/" + key + "2:u1", "abort:s3://other/" + key + ":u1"),
+                    Set.copyOf(storage.calls));
+            Assertions.assertEquals(0, failure.getSuppressed().length);
+        }
+    }
+
+    @Test
+    public void testLockFailureAbortsPendingUpload() throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.lockFailure = new IllegalStateException("lock failed");
+        RecordingObjStorage storage = new RecordingObjStorage();
+        try (HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage))) {
+            txn.beginWrite(null, DB, TBL, ctx(true));
+            txn.addCommitData(serialize(puWithMpu("dt=a", TUpdateMode.NEW, "s3://bucket/db/t/dt=a",
+                    "bucket", "db/t/dt=a/f1", "upload-1", Map.of(1, "etag"))));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertSame(client.lockFailure, failure.getCause());
+            Assertions.assertFalse(client.calls.contains("releaseLock:77"));
+            Assertions.assertEquals(List.of("abort:s3://bucket/db/t/dt=a/f1:upload-1"), storage.calls);
+            txn.rollback();
+            Assertions.assertEquals(List.of("abort:s3://bucket/db/t/dt=a/f1:upload-1"), storage.calls);
+        }
+    }
+
+    @Test
+    public void testAppendAndOverwriteAtSameLocation(@TempDir Path root) throws Exception {
+        String name = "dt=a/region=b";
+        Path target = Files.createDirectories(root.resolve(name));
+        Files.writeString(target.resolve("old"), "1");
+        for (TUpdateMode mode : List.of(TUpdateMode.NEW, TUpdateMode.APPEND, TUpdateMode.OVERWRITE)) {
+            RecordingHmsClient client = partitionedClient(root);
+            client.partitionExists = probe -> true;
+            registerExistingPartition(client, target);
+            Path staging = root.resolve(".staging/" + mode);
+            boolean overwrite = mode == TUpdateMode.OVERWRITE;
+            try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                    HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+                beginStagedWrite(txn, staging, overwrite);
+                stage(txn, staging, root, name, mode, mode.toString());
+                stage(txn, staging, root, name, mode, mode + "_second");
+                txn.commit();
+            }
+            Assertions.assertEquals(3, Collections.frequency(client.calls, "getTable:db.t"));
+            Assertions.assertEquals(mode == TUpdateMode.NEW ? 1 : 0, client.probes);
+            Assertions.assertEquals(overwrite ? 0 : 1,
+                    client.calls.stream().filter(c -> c.startsWith("getPartitions:")).count());
+            Assertions.assertTrue(client.calls.contains("updatePartitionStatistics:db.t:" + name));
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+            Assertions.assertEquals(mode.toString(), Files.readString(target.resolve("query-1_" + mode)));
+            Assertions.assertEquals(mode + "_second", Files.readString(target.resolve("query-1_" + mode + "_second")));
+            Assertions.assertEquals(!overwrite, Files.exists(target.resolve("old")));
+            Assertions.assertEquals(!overwrite, Files.exists(target.resolve("query-1_NEW")));
+            Assertions.assertEquals(mode == TUpdateMode.APPEND, Files.exists(target.resolve("query-1_APPEND")));
+        }
+    }
+
+    @Test
+    public void testPublishedFileRollbackStillHoldsLock(@TempDir Path root) throws Exception {
+        String name = "dt=a/region=b";
+        Path target = Files.createDirectories(root.resolve(name));
+        Files.writeString(target.resolve("old"), "1");
+        RecordingHmsClient client = partitionedClient(root);
+        client.failStatistics = true;
+        registerExistingPartition(client, target);
+        Path staging = root.resolve(".staging/mine");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, false);
+            stage(txn, staging, root, name, TUpdateMode.APPEND, "2");
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("statistics"), failure.getMessage());
+            List<String> afterCommit = List.copyOf(client.calls);
+            txn.rollback();
+            Assertions.assertEquals(afterCommit, client.calls);
+        }
+        int update = client.calls.indexOf("updatePartitionStatistics:db.t:" + name);
+        int rollback = client.calls.indexOf("deleteFile:" + target.resolve("query-1_2"));
+        Assertions.assertTrue(update >= 0 && update < rollback && rollback < client.calls.indexOf("releaseLock:77"),
+                client.calls::toString);
+        Assertions.assertEquals("1", Files.readString(target.resolve("old")));
+        Assertions.assertFalse(Files.exists(target.resolve("query-1_2")));
+    }
+
+    @Test
+    public void testLastProbeRejectsEntireStagedBatch(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = partitionedClient(root);
+        client.partitionExists = probe -> probe == 100;
+        Path staging = root.resolve(".staging/user/0123456789abcdef0123456789abcdef");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            for (int i = 0; i < 100; i++) {
+                stage(txn, staging, root, "dt=a/region=" + i, TUpdateMode.NEW, "row");
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("already exists in HMS"));
+        }
+        Assertions.assertEquals(100, client.probes);
+        Path[] reported = new Path[100];
+        for (int i = 0; i < 100; i++) {
+            Path partition = staging.resolve("dt=a/region=" + i);
+            reported[i] = partition.resolve("query-1_row");
+            Assertions.assertTrue(Files.isDirectory(partition));
+            Assertions.assertFalse(Files.exists(reported[i]));
+        }
+        assertNoPublication(client, reported);
+        Assertions.assertFalse(Files.exists(root.resolve("dt=a")));
+    }
+
+    @Test
+    public void testRollbackRoutesByStagingRootAndChecksHdfsAuthority() throws Exception {
+        String root = "hdfs://nn:8020/stage/id";
+        String name = "dt=cn-shanghai.oss-dls.aliyuncs.com";
+        String dir = root + "/" + name;
+        String own = dir + "/query-1_own";
+        String other = dir + "/query-1_other";
+        List<String> listed = new ArrayList<>();
+        List<String> deleted = new ArrayList<>();
+        FakeFileSystem entries = new FakeFileSystem().withTree(Map.of(
+                own, List.of(FakeFileSystem.file(own, 1, 0)),
+                other, List.of(FakeFileSystem.file(other.replace("nn:8020", "other:8020"), 1, 0))));
+        FileSystem hdfs = new RoutingFacadeFileSystem(entries) {
+            @Override
+            public FileIterator list(Location file) throws IOException {
+                listed.add(file.uri());
+                return super.list(file);
+            }
+
+            @Override
+            public void delete(Location file, boolean recursive) {
+                Assertions.assertFalse(recursive);
+                deleted.add(file.uri());
+            }
+        };
+        // Routing the full file URI would mistake the partition value for an OSS-HDFS endpoint.
+        RoutingFacadeFileSystem router = new RoutingFacadeFileSystem(new FakeFileSystem()
+                .failList(new IOException("No OSS-HDFS adapter"))) {
+            @Override
+            public FileSystem forLocation(Location location) {
+                Assertions.assertEquals(root, location.uri());
+                return hdfs;
+            }
+        };
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        try (HiveConnectorTransaction txn = newTxnWithRouter(client, router)) {
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Map.of(), "query-1", TFileType.FILE_HDFS, root));
+            THivePartitionUpdate update = pu(name, TUpdateMode.NEW, dir,
+                    List.of("query-1_own", "query-1_other"), 2, 2);
+            update.getLocation().setTargetPath("hdfs://nn:8020/table/" + name);
+            txn.addCommitData(serialize(update));
+            txn.rollback();
+        }
+        Assertions.assertEquals(List.of(own, other), listed);
+        Assertions.assertEquals(List.of(own), deleted);
+    }
+
+    @Test
+    public void testHdfsFileTypeDoesNotAuthorizeCleanupOnOtherProviders() throws Exception {
+        for (String scheme : List.of("abfss", "viewfs")) {
+            String root = scheme + "://storage/table";
+            String staging = root + "/.staging/user/0123456789abcdef0123456789abcdef";
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = table(true, Map.of());
+            try (RecordingDfs fs = new RecordingDfs(client.calls);
+                    HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+                txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                        Map.of(), "query-1", TFileType.FILE_HDFS, staging));
+                THivePartitionUpdate update = pu("dt=a", TUpdateMode.NEW, staging + "/dt=a",
+                        List.of("query-1_row"), 3, 1);
+                update.getLocation().setTargetPath(root + "/dt=a");
+                txn.addCommitData(serialize(update));
+                txn.rollback();
+            }
+            Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("delete")));
+        }
+    }
+
+    @Test
+    public void testRollbackDeletesOnlyVerifiedReportsOnce(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = partitionedClient(root);
+        Path staging = root.resolve(".staging/mine");
+        String name = "dt=a/region=b%2Fc";
+        Path directory = Files.createDirectories(staging.resolve(name));
+        Path target = Files.createDirectories(root.resolve(name));
+        Path other = Files.createDirectories(root.resolve(".staging/mine-other").resolve(name));
+        Path normalized = Files.createDirectories(staging.resolve("other"));
+        String file = "query-1_reported";
+        for (Path path : List.of(directory, other, target, normalized)) {
+            Files.writeString(path.resolve(file), "row");
+        }
+        Files.writeString(directory.resolve("query-1_unreported"), "keep");
+        Files.writeString(directory.resolve("query-10_other"), "keep");
+        Files.createDirectory(directory.resolve("query-1_replaced"));
+        Files.writeString(directory.getParent().resolve("outside"), "keep");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, false);
+            for (String destination : List.of(directory.toString(), staging.toString(), ":invalid")) {
+                THivePartitionUpdate ambiguous = pu(name, TUpdateMode.NEW, directory.toString(),
+                        List.of("query-1_ambiguous"), 3, 1);
+                ambiguous.getLocation().setTargetPath(destination);
+                txn.addCommitData(serialize(ambiguous));
+            }
+            Files.writeString(directory.resolve("query-1_ambiguous"), "keep");
+            for (Path path : List.of(directory, other, target, directory)) {
+                THivePartitionUpdate update = pu(name, TUpdateMode.NEW, path.toString(),
+                        List.of(file, "query-10_other", "query-1_bad/../../outside", "/absolute",
+                                "query-1_replaced", "query-1_missing"), 3, 1);
+                update.getLocation().setTargetPath(target.toString());
+                txn.addCommitData(serialize(update));
+            }
+            THivePartitionUpdate escape = pu("dt=a/region=b/../../other", TUpdateMode.NEW,
+                    staging + "/dt=a/region=b/../../other", List.of(file), 3, 1);
+            escape.getLocation().setTargetPath(target.toString());
+            txn.addCommitData(serialize(escape));
+            txn.rollback();
+            txn.rollback();
+        }
+        Assertions.assertEquals(List.of("deleteFile:" + directory.resolve(file)), client.calls.stream()
+                .filter(c -> c.startsWith("delete")).collect(Collectors.toList()));
+        Assertions.assertFalse(Files.exists(directory.resolve(file)));
+        Assertions.assertTrue(Files.exists(target.resolve(file)));
+        Assertions.assertTrue(Files.exists(other.resolve(file)));
+        Assertions.assertEquals("row", Files.readString(normalized.resolve(file)));
+        Assertions.assertTrue(Files.exists(directory.resolve("query-1_unreported")));
+        Assertions.assertTrue(Files.exists(directory.resolve("query-1_ambiguous")));
+        Assertions.assertTrue(Files.exists(directory.resolve("query-10_other")));
+        Assertions.assertTrue(Files.isDirectory(directory.resolve("query-1_replaced")));
+        Assertions.assertTrue(Files.exists(directory.getParent().resolve("outside")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"list", "delete"})
+    public void testCleanupFailurePreservesConflictAndContinues(String operation, @TempDir Path root) throws Exception {
+        RecordingHmsClient client = partitionedClient(root);
+        client.partitionExists = probe -> true;
+        Path staging = root.resolve(".staging/mine");
+        String name = "dt=a/region=b";
+        Path blocked = staging.resolve(name).resolve("query-1_blocked");
+        IOException fault = new IOException(operation + " failed");
+        List<String> deleteAttempts = new ArrayList<>();
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of()) {
+            @Override
+            public FileIterator list(Location location) throws IOException {
+                Assertions.assertTrue(client.calls.contains("releaseLock:77"));
+                if ("list".equals(operation) && location.uri().equals(blocked.toString())) {
+                    throw fault;
+                }
+                return super.list(location);
+            }
+
+            @Override
+            public void delete(Location location, boolean recursive) throws IOException {
+                deleteAttempts.add(location.uri());
+                if ("delete".equals(operation) && location.uri().equals(blocked.toString())) {
+                    throw fault;
+                }
+                super.delete(location, recursive);
+            }
+        }; HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            stage(txn, staging, root, name, TUpdateMode.NEW, "blocked");
+            stage(txn, staging, root, name, TUpdateMode.NEW, "missing");
+            Files.delete(staging.resolve(name).resolve("query-1_missing"));
+            stage(txn, staging, root, name, TUpdateMode.NEW, "next");
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(error.getMessage().contains("already exists in HMS"));
+            Throwable cleanup = error.getSuppressed()[0].getCause();
+            Assertions.assertTrue(cleanup.getMessage().contains("failures: 1"));
+            Assertions.assertEquals(1, cleanup.getSuppressed().length);
+            Assertions.assertTrue(cleanup.getSuppressed()[0].getMessage().contains(blocked.toString()));
+            Assertions.assertSame(fault, cleanup.getSuppressed()[0].getCause());
+            txn.rollback();
+        }
+        Path next = staging.resolve(name).resolve("query-1_next");
+        Assertions.assertEquals("list".equals(operation) ? List.of(next.toString())
+                : List.of(blocked.toString(), next.toString()), deleteAttempts);
+        Assertions.assertTrue(Files.exists(blocked));
+        Assertions.assertFalse(Files.exists(next));
+    }
+
+    @Test
+    public void testUnpartitionedStagingAfterLockFailure(@TempDir Path root) throws Exception {
+        Path staging = Files.createDirectories(root.resolve(".staging/mine"));
+        String id = "138af-47d9";
+        String file = id + "_67bef8b2-55ed-4630-8687-a018ceb3a4d3-0.snappy.parquet";
+        Path reported = Files.writeString(staging.resolve(file), "x");
+        Path unreported = Files.writeString(staging.resolve(id + "_unreported"), "keep");
+        Path target = Files.writeString(root.resolve(file), "old");
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = HmsTableInfo.builder().dbName(DB).tableName(TBL).tableType("MANAGED_TABLE")
+                .location(root.toString()).columns(List.of(col("c1", "int")))
+                .partitionKeys(List.of()).parameters(Map.of()).build();
+        client.lockFailure = new IllegalStateException("lock failed");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Map.of(), id, TFileType.FILE_HDFS, staging.toString()));
+            THivePartitionUpdate update = pu("", TUpdateMode.APPEND, staging.toString(), List.of(file), 1, 1);
+            update.getLocation().setTargetPath(root.toString());
+            txn.addCommitData(serialize(update));
+            Assertions.assertSame(client.lockFailure,
+                    Assertions.assertThrows(DorisConnectorException.class, txn::commit).getCause());
+        }
+        assertNoPublication(client, reported);
+        Assertions.assertFalse(Files.exists(reported));
+        Assertions.assertEquals("old", Files.readString(target));
+        Assertions.assertEquals("keep", Files.readString(unreported));
+    }
+
+    @Test
+    public void testRollbackBeforeFirstReportLeavesStagingUntouched(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = partitionedClient(root);
+        Path staging = Files.createDirectories(root.resolve(".staging/mine"));
+        Path foreign = Files.writeString(staging.resolve("query-1_foreign"), "untouched");
+        try (RecordingDfs fs = new RecordingDfs(client.calls);
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs)) {
+            beginStagedWrite(txn, staging, true);
+            txn.rollback();
+            txn.rollback();
+        }
+        assertNoPublication(client);
+        Assertions.assertEquals("untouched", Files.readString(foreign));
+    }
+
+    @Test
+    public void testEmptyPartitionedOverwriteDoesNotProbeOrPublish() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        try (HiveConnectorTransaction txn = newTxn(client)) {
+            txn.beginWrite(null, DB, TBL, ctx(true));
+            txn.commit();
+        }
+        Assertions.assertEquals(0, client.probes);
+        assertNoPublication(client);
+    }
+
+    private static RecordingHmsClient partitionedClient(Path root) {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = HmsTableInfo.builder().dbName(DB).tableName(TBL).tableType("MANAGED_TABLE")
+                .location(root.toString()).columns(List.of(col("c1", "int")))
+                .partitionKeys(List.of(col("dt", "string"), col("region", "string"))).parameters(Map.of()).build();
+        return client;
+    }
+
+    private static void registerExistingPartition(RecordingHmsClient client, Path target) {
+        client.partitions = List.of(new HmsPartitionInfo(List.of("a", "b"), target.toString(),
+                client.table.getInputFormat(), client.table.getOutputFormat(),
+                client.table.getSerializationLib(), Map.of()));
+    }
+
+    private static void beginStagedWrite(HiveConnectorTransaction txn, Path staging, boolean overwrite) {
+        txn.beginWrite(null, DB, TBL, new HiveWriteContext(overwrite ? WriteOperation.OVERWRITE : WriteOperation.INSERT,
+                overwrite, Map.of(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+    }
+
+    private static void stage(HiveConnectorTransaction txn, Path staging, Path root, String name, TUpdateMode mode,
+            String value) throws Exception {
+        Path source = Files.createDirectories(staging.resolve(name));
+        String file = "query-1_" + value;
+        Files.writeString(source.resolve(file), value);
+        THivePartitionUpdate update = pu(name, mode, source.toString(), List.of(file), value.length(), 1);
+        update.getLocation().setTargetPath(root.resolve(name).toString());
+        txn.addCommitData(serialize(update));
+    }
+
+    private static void assertNoPublication(RecordingHmsClient client, Path... reported) {
+        Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("rename:") || c.startsWith("complete:")
+                || c.startsWith("addPartitions:") || c.startsWith("dropPartition:") || c.startsWith("update")
+                || c.equals("mkdir")), client.calls::toString);
+        Assertions.assertEquals(Arrays.stream(reported).map(file -> "deleteFile:" + file)
+                        .sorted().collect(Collectors.toList()),
+                client.calls.stream().filter(c -> c.startsWith("delete")).sorted().collect(Collectors.toList()));
+    }
+
+    private static final class RecordingDfs extends DFSFileSystem {
+        private final List<String> calls;
+
+        RecordingDfs(List<String> calls) {
+            super(Map.of());
+            this.calls = calls;
+        }
+
+        @Override
+        public void mkdirs(Location location) throws IOException {
+            calls.add("mkdir");
+            super.mkdirs(location);
+        }
+
+        @Override
+        public void delete(Location location, boolean recursive) throws IOException {
+            String path = new org.apache.hadoop.fs.Path(location.uri()).toUri().getPath();
+            calls.add((recursive ? "deleteDir:" : "deleteFile:") + path);
+            super.delete(location, recursive);
+        }
+
+        @Override
+        public void rename(Location src, Location dst) throws IOException {
+            calls.add("rename:" + src);
+            super.rename(src, dst);
+        }
+
+        @Override
+        public void renameDirectory(Location src, Location dst, Runnable whenSrcNotExists) throws IOException {
+            calls.add("rename:" + src);
+            super.renameDirectory(src, dst, whenSrcNotExists);
+        }
+    }
+
+    @Test
     public void testPartitionedNewWhenAbsentCreatesPartition() throws TException {
         // A NEW partition that HMS does NOT already have must be created: the existence probe is consulted,
         // and because it is absent we take the create branch — which needs no getPartitions() lookup.
         RecordingHmsClient client = new RecordingHmsClient();
         client.table = table(true, Collections.emptyMap());
-        client.partitionExistsResult = false;
         HiveConnectorTransaction txn = newTxn(client);
         txn.beginWrite(null, DB, TBL, ctx(false));
         txn.addCommitData(serialize(pu("dt=2024-01-01", TUpdateMode.NEW, "s3://bucket/db/t/dt=2024-01-01",
@@ -363,7 +1332,7 @@ public class HiveConnectorTransactionTest {
         // consulted to build the INSERT_EXISTING action) — instead of trying to ADD a duplicate partition.
         RecordingHmsClient client = new RecordingHmsClient();
         client.table = table(true, Collections.emptyMap());
-        client.partitionExistsResult = true;
+        client.partitionExists = probe -> true;
         client.partitions = Collections.singletonList(new HmsPartitionInfo(
                 Collections.singletonList("2024-01-01"), "s3://bucket/db/t/dt=2024-01-01",
                 "org.apache.hadoop.mapred.TextInputFormat",
@@ -376,6 +1345,7 @@ public class HiveConnectorTransactionTest {
 
         txn.finishInsertTable(nameMapping());
 
+        Assertions.assertEquals(1, client.probes);
         Assertions.assertTrue(client.calls.contains("partitionExists:[2024-01-01]"),
                 "the downgrade must first probe existence; calls=" + client.calls);
         Assertions.assertTrue(client.calls.stream().anyMatch(c -> c.startsWith("getPartitions")),
@@ -454,6 +1424,9 @@ public class HiveConnectorTransactionTest {
                 "bucket", "db/t/data", "upload-1", etags)));
 
         txn.commit();
+        List<String> afterCommit = List.copyOf(client.calls);
+        txn.rollback();
+        Assertions.assertEquals(afterCommit, client.calls);
         txn.close();
 
         Assertions.assertEquals(
@@ -528,6 +1501,206 @@ public class HiveConnectorTransactionTest {
     }
 
     @Test
+    public void testRejectedHeartbeatReleasesLockBeforeAbortingUpload() throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        RecordingObjStorage storage = new RecordingObjStorage(client.calls);
+        HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage));
+        txn.beginWrite(null, DB, TBL, ctx(true));
+        txn.addCommitData(serialize(puWithMpu("dt=a", TUpdateMode.NEW, "s3://bucket/db/t/dt=a",
+                "bucket", "db/t/dt=a/file", "upload", Map.of(1, "etag"))));
+        // Close the owned pool to force rejection of both heartbeat scheduling and asynchronous abort.
+        txn.close();
+        client.calls.clear();
+        Assertions.assertThrows(RejectedExecutionException.class, txn::commit);
+        Assertions.assertEquals(List.of("acquireExclusiveTableLock:db.t", "releaseLock:77",
+                "abort:s3://bucket/db/t/dt=a/file:upload"), client.calls);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"a, b", "b, a"})
+    public void testSecondValidationAbortsByOriginalRoute(String first, String second) throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Map.of());
+        client.partitionExists = probe -> {
+            client.table = table(true, Map.of(), 11, List.of(col("c1", "int")));
+            return false;
+        };
+        String root = "abfss://bucket@account.dfs.core.windows.net/";
+        RecordingObjStorage storageA = new RecordingObjStorage();
+        RecordingObjStorage storageB = new RecordingObjStorage();
+        RoutingFacadeFileSystem router = new RoutingFacadeFileSystem(new RecordingObjFileSystem(storageA)) {
+            @Override
+            public FileSystem forLocation(Location location) {
+                // Give each synthetic native route its own storage to catch swaps as well as duplicate aborts.
+                client.calls.add("route:" + location.uri());
+                if (location.uri().equals(root + "b")) {
+                    return new RecordingObjFileSystem(storageB);
+                }
+                return super.forLocation(location);
+            }
+        };
+        try (HiveConnectorTransaction txn = newTxnWithRouter(client, router)) {
+            txn.beginWrite(null, DB, TBL, ctx(true));
+            int part = 0;
+            for (String key : List.of(first, second, first)) {
+                txn.addCommitData(serialize(puWithMpu("dt=a", TUpdateMode.NEW, root + key,
+                        "bucket", key + "/file", "upload-" + key, Map.of(++part, "etag"))));
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("metadata changed"), failure.getMessage());
+            Assertions.assertEquals(List.of("abort:s3://bucket/a/file:upload-a"), storageA.calls);
+            Assertions.assertEquals(List.of("abort:s3://bucket/b/file:upload-b"), storageB.calls);
+            txn.rollback();
+        }
+        assertNoPublication(client);
+        Assertions.assertEquals(1, client.probes);
+        int release = client.calls.indexOf("releaseLock:77");
+        Assertions.assertTrue(release >= 0);
+        List<String> afterUnlock = client.calls.subList(release + 1, client.calls.size());
+        Assertions.assertEquals(2, afterUnlock.size());
+        Assertions.assertEquals(Set.of("route:" + root + "a", "route:" + root + "b"), Set.copyOf(afterUnlock));
+        Assertions.assertEquals(List.of("abort:s3://bucket/a/file:upload-a"), storageA.calls);
+        Assertions.assertEquals(List.of("abort:s3://bucket/b/file:upload-b"), storageB.calls);
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testAbortAuthenticationFailureDoesNotStrandOtherUpload() throws TException {
+        RecordingHmsClient client = new RecordingHmsClient();
+        RecordingObjStorage storage = new RecordingObjStorage();
+        AtomicBoolean failFirst = new AtomicBoolean(true);
+        FakeConnectorContext context = new FakeConnectorContext("test_catalog", CATALOG_ID, Map.of()) {
+            @Override
+            public <T> T executeAuthenticated(Callable<T> task) throws Exception {
+                if (failFirst.getAndSet(false)) {
+                    throw new IOException("auth failed");
+                }
+                return task.call();
+            }
+
+            @Override
+            public FileSystem getFileSystem(ConnectorSession session) {
+                return new RoutingFacadeFileSystem(new RecordingObjFileSystem(storage));
+            }
+        };
+        try (HiveConnectorTransaction txn = new HiveConnectorTransaction(42L, client, context)) {
+            for (String key : List.of("a", "b")) {
+                txn.addCommitData(serialize(puWithMpu("", TUpdateMode.APPEND, "s3://bucket/db/t",
+                        "bucket", key, "upload-" + key, Map.of(1, "etag"))));
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::rollback);
+            Assertions.assertEquals(1, failure.getSuppressed().length);
+            Assertions.assertEquals("auth failed", failure.getSuppressed()[0].getCause().getMessage());
+            Assertions.assertEquals(1, storage.calls.size());
+        }
+    }
+
+    @Test
+    public void testAbortRoutesByNativeLocationAndReportsResolutionFailures() throws TException {
+        RecordingObjStorage storage = new RecordingObjStorage();
+        String nativeRoot = "abfss://bucket@account.dfs.core.windows.net/db/t/";
+        List<String> routes = Collections.synchronizedList(new ArrayList<>());
+        RoutingFacadeFileSystem router = new RoutingFacadeFileSystem(new RecordingObjFileSystem(storage)) {
+            @Override
+            public FileSystem forLocation(Location location) {
+                routes.add(location.uri());
+                if (location.uri().equals(nativeRoot + "missing")) {
+                    throw new IllegalStateException("no adapter");
+                }
+                if (location.uri().equals(nativeRoot + "wrong")) {
+                    return this;
+                }
+                if (location.uri().equals(nativeRoot + "valid")) {
+                    return super.forLocation(location);
+                }
+                throw new IllegalArgumentException("unexpected location: " + location);
+            }
+        };
+        try (HiveConnectorTransaction txn = newTxnWithRouter(new RecordingHmsClient(), router)) {
+            for (String key : List.of("missing", "wrong", "valid")) {
+                txn.addCommitData(serialize(puWithMpu("", TUpdateMode.APPEND, nativeRoot + key,
+                        "bucket", "db/t/" + key + "/file", "upload-" + key, Map.of(1, "etag"))));
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::rollback);
+            Assertions.assertEquals(Set.of(nativeRoot + "valid", nativeRoot + "missing", nativeRoot + "wrong"),
+                    Set.copyOf(routes));
+            Assertions.assertEquals(2, failure.getSuppressed().length);
+            Map<String, String> errors = Arrays.stream(failure.getSuppressed())
+                    .collect(Collectors.toMap(Throwable::getMessage, e -> e.getCause().getMessage()));
+            Assertions.assertEquals(Map.of(
+                    "Failed to abort MPU for s3://bucket/db/t/missing/file", "no adapter",
+                    "Failed to abort MPU for s3://bucket/db/t/wrong/file", "Expected ObjFileSystem for MPU abort at "
+                            + nativeRoot + "wrong"), errors);
+            Assertions.assertEquals(List.of("abort:s3://bucket/db/t/valid/file:upload-valid"), storage.calls);
+        }
+    }
+
+    @Test
+    public void testAbortFailureCountIsExactButStackSamplesAreBounded() throws TException {
+        RecordingObjStorage storage = new RecordingObjStorage();
+        storage.failAbortIds = Set.of("a", "b", "c", "d", "e", "f", "g");
+        try (HiveConnectorTransaction txn = newTxnWithFs(new RecordingHmsClient(),
+                new RecordingObjFileSystem(storage))) {
+            for (String id : storage.failAbortIds) {
+                txn.addCommitData(serialize(puWithMpu("", TUpdateMode.APPEND, "s3://bucket/db/t",
+                        "bucket", "db/t/" + id, id, Map.of(1, "etag"))));
+            }
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::rollback);
+            Assertions.assertTrue(error.getMessage().contains("failures: 7"), error::getMessage);
+            Assertions.assertEquals(5, error.getSuppressed().length);
+            Assertions.assertEquals(7, storage.calls.size());
+        }
+    }
+
+    @Test
+    public void testZeroFileUploadIsAbortedOnRollbackAndRejectedCommit() throws TException {
+        THivePartitionUpdate update = puWithMpu("", TUpdateMode.APPEND, "s3://bucket/db/t",
+                "bucket", "db/t/f1", "id", Map.of());
+        // BE can report only the upload ID when the first part failed.
+        update.setFileNames(List.of()).setRowCount(0).setFileSize(0);
+        for (boolean commit : List.of(false, true)) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = table(false, Map.of());
+            RecordingObjStorage storage = new RecordingObjStorage();
+            try (HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage))) {
+                txn.beginWrite(null, DB, TBL, ctx(false));
+                txn.addCommitData(serialize(update));
+                if (commit) {
+                    DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                    Assertions.assertTrue(error.getMessage().contains("0 file(s) but 1 valid multipart"));
+                } else {
+                    txn.rollback();
+                }
+                Assertions.assertEquals(List.of("abort:s3://bucket/db/t/f1:id"), storage.calls);
+                txn.rollback();
+                Assertions.assertEquals(1, storage.calls.size());
+            }
+        }
+    }
+
+    @Test
+    public void testExplicitRollbackReportsEveryFailedAbort() throws TException {
+        RecordingObjStorage storage = new RecordingObjStorage();
+        storage.failAbortIds = Set.of("upload-a", "upload-b");
+        try (HiveConnectorTransaction txn = newTxnWithFs(new RecordingHmsClient(),
+                new RecordingObjFileSystem(storage))) {
+            for (String key : List.of("a", "b", "c")) {
+                txn.addCommitData(serialize(puWithMpu("", TUpdateMode.APPEND, "s3://bucket/db/t",
+                        "bucket", "db/t/" + key, "upload-" + key, Map.of(1, "etag"))));
+            }
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::rollback);
+            Assertions.assertEquals(2, failure.getSuppressed().length);
+            Assertions.assertEquals(Set.of("Failed to abort MPU for s3://bucket/db/t/a",
+                    "Failed to abort MPU for s3://bucket/db/t/b"), Arrays.stream(failure.getSuppressed())
+                    .map(Throwable::getMessage).collect(Collectors.toSet()));
+            txn.rollback();
+            Assertions.assertEquals(3, storage.calls.size());
+            Assertions.assertTrue(storage.calls.contains("abort:s3://bucket/db/t/c:upload-c"));
+        }
+    }
+
+    @Test
     public void testRollbackAbortsPendingMultipartUploads() throws TException {
         // rollback() is NOT a no-op for hive (D9): data files are staged before commit, so a rollback must
         // abort the in-flight object-store multipart uploads — otherwise they linger server-side (leaked /
@@ -575,7 +1748,6 @@ public class HiveConnectorTransactionTest {
         // multipart upload before adding HMS metadata.
         RecordingHmsClient client = new RecordingHmsClient();
         client.table = table(true, Collections.emptyMap());
-        client.partitionExistsResult = false;
         RecordingObjStorage objStorage = new RecordingObjStorage();
         HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(objStorage));
         txn.beginWrite(null, DB, TBL, ctx(false));
@@ -605,10 +1777,16 @@ public class HiveConnectorTransactionTest {
      * drive a full commit.
      */
     private static final class RecordingHmsClient implements HmsClient {
-        private final List<String> calls = new ArrayList<>();
+        private final List<String> calls = Collections.synchronizedList(new ArrayList<>());
         private final List<HmsPartitionWithStatistics> addedPartitions = new ArrayList<>();
         private HmsTableInfo table;
-        private boolean partitionExistsResult;
+        private int probes;
+        private IntPredicate partitionExists = probe -> false;
+        private RuntimeException lockFailure;
+        private RuntimeException unlockFailure;
+        private boolean failStatistics;
+        private RuntimeException probeFailure;
+        private RuntimeException descriptorFailure;
         private List<HmsPartitionInfo> partitions = Collections.emptyList();
         private long currentNotificationEventId;
         private List<HmsNotificationEvent> notificationEvents = Collections.emptyList();
@@ -655,6 +1833,9 @@ public class HiveConnectorTransactionTest {
         @Override
         public List<HmsPartitionInfo> getPartitions(String dbName, String tableName, List<String> partNames) {
             calls.add("getPartitions:" + partNames);
+            if (descriptorFailure != null) {
+                throw descriptorFailure;
+            }
             return partitions;
         }
 
@@ -666,7 +1847,11 @@ public class HiveConnectorTransactionTest {
         @Override
         public boolean partitionExists(String dbName, String tableName, List<String> partitionValues) {
             calls.add("partitionExists:" + partitionValues);
-            return partitionExistsResult;
+            probes++;
+            if (probeFailure != null) {
+                throw probeFailure;
+            }
+            return partitionExists.test(probes);
         }
 
         @Override
@@ -685,6 +1870,9 @@ public class HiveConnectorTransactionTest {
         public void updatePartitionStatistics(String dbName, String tableName, String partitionName,
                 Function<HmsPartitionStatistics, HmsPartitionStatistics> update) {
             calls.add("updatePartitionStatistics:" + dbName + "." + tableName + ":" + partitionName);
+            if (failStatistics) {
+                throw new IllegalStateException("statistics failed");
+            }
         }
 
         @Override
@@ -713,12 +1901,18 @@ public class HiveConnectorTransactionTest {
         public long acquireExclusiveTableLock(String queryId, String user, String dbName,
                 String tableName, long timeoutMs) {
             calls.add("acquireExclusiveTableLock:" + dbName + "." + tableName);
+            if (lockFailure != null) {
+                throw lockFailure;
+            }
             return 77;
         }
 
         @Override
         public void releaseLock(long lockId) {
             calls.add("releaseLock:" + lockId);
+            if (unlockFailure != null) {
+                throw unlockFailure;
+            }
         }
 
         @Override
@@ -732,18 +1926,35 @@ public class HiveConnectorTransactionTest {
      * unexpected code path surfaces immediately rather than silently no-op'ing.
      */
     private static final class RecordingObjStorage implements ObjStorage<Object> {
-        private final List<String> calls = new ArrayList<>();
+        private final List<String> calls;
+        private Map<String, RuntimeException> completeFailures = Map.of();
+        private Set<String> failAbortIds = Set.of();
+
+        RecordingObjStorage() {
+            this(Collections.synchronizedList(new ArrayList<>()));
+        }
+
+        RecordingObjStorage(List<String> calls) {
+            this.calls = calls;
+        }
 
         @Override
         public void completeMultipartUpload(String remotePath, String uploadId, List<UploadPartResult> parts) {
             String partStr = parts.stream().map(p -> p.partNumber() + "=" + p.etag())
                     .collect(Collectors.joining(", ", "[", "]"));
             calls.add("complete:" + remotePath + ":" + uploadId + ":" + partStr);
+            RuntimeException failure = completeFailures.get(uploadId);
+            if (failure != null) {
+                throw failure;
+            }
         }
 
         @Override
         public void abortMultipartUpload(String remotePath, String uploadId) {
             calls.add("abort:" + remotePath + ":" + uploadId);
+            if (failAbortIds.contains(uploadId)) {
+                throw new IllegalStateException("abort failed");
+            }
         }
 
         @Override
@@ -840,7 +2051,7 @@ public class HiveConnectorTransactionTest {
      * directly then fails {@code instanceof} here). Base operations delegate to the wrapped concrete FS;
      * {@code close()} throws to lock in the borrow contract — the connector must never close the engine FS.
      */
-    private static final class RoutingFacadeFileSystem implements FileSystem {
+    private static class RoutingFacadeFileSystem implements FileSystem {
         private final FileSystem delegate;
 
         RoutingFacadeFileSystem(FileSystem delegate) {
@@ -870,6 +2081,11 @@ public class HiveConnectorTransactionTest {
         @Override
         public void rename(Location src, Location dst) throws IOException {
             delegate.rename(src, dst);
+        }
+
+        @Override
+        public void renameDirectory(Location src, Location dst, Runnable whenSrcNotExists) throws IOException {
+            delegate.renameDirectory(src, dst, whenSrcNotExists);
         }
 
         @Override

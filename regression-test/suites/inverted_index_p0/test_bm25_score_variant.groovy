@@ -16,14 +16,16 @@
 // under the License.
 
 suite("test_bm25_score_variant", "p0") {
+    def variantV2Function = "parse_to_variant"
     if (isCloudMode()) {
         return
     }
 
     sql """ set enable_segment_limit_pushdown = true """
     sql """ set enable_match_without_inverted_index = false """
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
+    sql """ set debug_variant_enable_doc_mode = false """
 
     // A1: field_pattern exact name (MATCH_NAME)
     try {
@@ -48,9 +50,9 @@ suite("test_bm25_score_variant", "p0") {
             )
         """
         sql """ insert into test_bm25_score_variant_a1 values
-                (1, '{"host":"alpha database server"}'),
-                (2, '{"host":"beta server cluster"}'),
-                (3, '{"other":"alpha"}')
+                (1, ${variantV2Function}('{"host":"alpha database server"}')),
+                (2, ${variantV2Function}('{"host":"beta server cluster"}')),
+                (3, ${variantV2Function}('{"other":"alpha"}'))
         """
         sql " sync "
 
@@ -73,7 +75,7 @@ suite("test_bm25_score_variant", "p0") {
         sql """
             CREATE TABLE test_bm25_score_variant_c (
                 id INT,
-                v VARIANT,
+                v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "2048")>,
                 INDEX idx_v_plain (v) USING INVERTED PROPERTIES(
                     "parser"="english",
                     "support_phrase"="true"
@@ -86,8 +88,8 @@ suite("test_bm25_score_variant", "p0") {
             )
         """
         sql """ insert into test_bm25_score_variant_c values
-                (1, '{"note":"latency spike at noon"}'),
-                (2, '{"note":"all green"}')
+                (1, ${variantV2Function}('{"note":"latency spike at noon"}')),
+                (2, ${variantV2Function}('{"note":"all green"}'))
         """
         sql " sync "
 

@@ -26,6 +26,8 @@
 
 #include "common/object_pool.h"
 #include "core/data_type/data_type_string.h"
+#include "exec/scan/scanner.h"
+#include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -103,8 +105,30 @@ TEST_F(VirtualSlotRefTest, ConstructorWithSlotDescriptor) {
     auto* slot_desc = create_slot_descriptor(2, "col_name");
     VirtualSlotRef virtual_slot_ref(slot_desc);
 
+    EXPECT_EQ(virtual_slot_ref.node_type(), TExprNodeType::VIRTUAL_SLOT_REF);
     EXPECT_EQ(virtual_slot_ref.slot_id(), 2);
     EXPECT_EQ(virtual_slot_ref.column_id(), -1); // Should be -1 initially
+}
+
+TEST_F(VirtualSlotRefTest, ConditionCacheDigestIsDisabled) {
+    const VExprSPtr ref =
+            VirtualSlotRef::create_shared(create_virtual_slot_ref_node(1, "virtual_column"));
+    EXPECT_EQ(ref->get_digest(12345), 0);
+
+    const VirtualSlotRef descriptor_ref(create_slot_descriptor(2, "virtual_column"));
+    EXPECT_EQ(descriptor_ref.get_digest(12345), 0);
+}
+
+TEST_F(VirtualSlotRefTest, ConditionCacheDigestPropagatesThroughParentAndConjuncts) {
+    auto cast_node = create_virtual_slot_ref_node(1);
+    cast_node.__set_node_type(TExprNodeType::CAST_EXPR);
+    cast_node.__set_num_children(1);
+    auto cast_expr = VCastExpr::create_shared(cast_node);
+    cast_expr->add_child(VirtualSlotRef::create_shared(create_virtual_slot_ref_node(1)));
+    const auto conjunct = VExprContext::create_shared(cast_expr);
+
+    EXPECT_EQ(conjunct->get_digest(12345), 0);
+    EXPECT_EQ(Scanner::TEST_build_condition_cache_digest(12345, {conjunct}), 0);
 }
 
 TEST_F(VirtualSlotRefTest, EqualsFunction_SameObjects) {
@@ -166,7 +190,7 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_WithDifferentTypes) {
     // Create a different type of expression (mock)
     class MockVExpr : public VExpr {
     public:
-        MockVExpr() : VExpr(std::make_shared<DataTypeString>(), false) {}
+        MockVExpr() : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::FUNCTION_CALL) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }
@@ -285,9 +309,7 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_TestAllBranches) {
     // 1. Test base VExpr::equals() call - different node types should fail
     class DifferentVExpr : public VExpr {
     public:
-        DifferentVExpr() : VExpr(std::make_shared<DataTypeString>(), false) {
-            _node_type = TExprNodeType::SLOT_REF; // Different from VIRTUAL_SLOT_REF
-        }
+        DifferentVExpr() : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::SLOT_REF) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }
@@ -312,9 +334,8 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_TestAllBranches) {
     // 2. Test dynamic_cast failure with non-VirtualSlotRef
     class NonVirtualSlotRefExpr : public VExpr {
     public:
-        NonVirtualSlotRefExpr() : VExpr(std::make_shared<DataTypeString>(), false) {
-            _node_type = TExprNodeType::VIRTUAL_SLOT_REF; // Same type but different class
-        }
+        NonVirtualSlotRefExpr()
+                : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::VIRTUAL_SLOT_REF) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }

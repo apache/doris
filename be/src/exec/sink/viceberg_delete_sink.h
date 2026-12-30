@@ -22,14 +22,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
 #include "exec/sink/writer/async_result_writer.h"
+#include "exec/sink/writer/iceberg/iceberg_output_location.h"
 #include "exec/sink/writer/iceberg/viceberg_delete_file_writer.h"
 #include "exprs/vexpr_fwd.h"
 #include "roaring/roaring64map.hh"
@@ -50,10 +53,17 @@ struct IcebergFileDeletion {
     IcebergFileDeletion(int32_t spec_id, std::string data_json)
             : partition_spec_id(spec_id), partition_data_json(std::move(data_json)) {}
 
+    void add_position(uint64_t position, bool unchecked_standalone_delete);
+    int64_t merge_standalone_deletes();
+
     int32_t partition_spec_id = 0;
     std::string partition_data_json;
     roaring::Roaring64Map rows_to_delete;
+    // Only unchecked MERGE plans that can write data need to distinguish DELETE from UPDATE.
+    std::unique_ptr<roaring::Roaring64Map> standalone_deletes;
 };
+
+using IcebergFileDeletions = std::map<std::string, IcebergFileDeletion, std::less<>>;
 
 /**
  * Sink for writing Iceberg position delete files.
@@ -74,8 +84,12 @@ public:
     Status open(RuntimeState* state, RuntimeProfile* profile) override;
 
     Status write(RuntimeState* state, Block& block) override;
+    Status write(const Block& block, const IColumn* unchecked_merge_operations);
 
     Status close(Status) override;
+
+    Status close(Status close_status, std::optional<int64_t> delete_only_rows,
+                 bool count_from_files = false);
 
     void defer_file_cleanup_until_outer_close() { _defer_file_cleanup_until_outer_close = true; }
 
@@ -85,17 +99,15 @@ private:
     /**
      * Extract $row_id column from block and group by file_path.
      */
-    Status _collect_position_deletes(const Block& block,
-                                     std::map<std::string, IcebergFileDeletion>& file_deletions);
+    Status _collect_position_deletes(const Block& block, IcebergFileDeletions& file_deletions,
+                                     const IColumn* unchecked_merge_operations = nullptr);
 
     /**
      * Write grouped position deletes to delete files
      */
-    Status _write_position_delete_files(
-            const std::map<std::string, IcebergFileDeletion>& file_deletions);
+    Status _write_position_delete_files(const IcebergFileDeletions& file_deletions);
 
-    Status _write_deletion_vector_files(
-            const std::map<std::string, IcebergFileDeletion>& file_deletions);
+    Status _write_deletion_vector_files(const IcebergFileDeletions& file_deletions);
 
     struct DeletionVectorBlob {
         std::string referenced_data_file;
@@ -114,12 +126,9 @@ private:
 
     std::string _build_puffin_footer_json(const std::vector<DeletionVectorBlob>& blobs);
 
-    std::string _generate_puffin_file_path();
-
-    /**
-     * Generate unique delete file path
-     */
-    std::string _generate_delete_file_path(const std::string& referenced_data_file = "");
+    // Unique file names, relative to the data location (_output_location).
+    std::string _puffin_file_name() const;
+    std::string _delete_file_name(const std::string& referenced_data_file) const;
 
     /**
      * Get $row_id column index from block
@@ -153,7 +162,9 @@ private:
     // TODO: All deletions are held in memory until close(). Consider flushing
     //  per-file when the upstream guarantees file_path ordering, or flushing
     //  when estimated memory exceeds a threshold, to reduce peak memory usage.
-    std::map<std::string, IcebergFileDeletion> _file_deletions;
+    IcebergFileDeletions _file_deletions;
+    // A fully overlapping MERGE must report zero even after all standalone bitmaps are gone.
+    bool _saw_unchecked_standalone_deletes = false;
     std::map<std::string, std::vector<TIcebergDeleteFileDesc>> _rewritable_delete_files;
 
     // Hadoop configuration
@@ -163,9 +174,8 @@ private:
     TFileFormatType::type _file_format_type = TFileFormatType::FORMAT_PARQUET;
     TFileCompressType::type _compress_type = TFileCompressType::SNAPPYBLOCK;
 
-    // Output directory for delete files
-    std::string _output_path;
-    std::string _table_location;
+    // The data location delete files are written to and committed under, set by init_properties().
+    std::optional<IcebergOutputLocation> _output_location;
 
     TFileType::type _file_type = TFileType::FILE_HDFS;
     std::vector<TNetworkAddress> _broker_addresses;

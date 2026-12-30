@@ -2,6 +2,52 @@
 
 This file contains version of the third-party dependency libraries in the build-env image. The docker build-env image is apache/doris, and the tag is `build-env-${version}`
 
+## 20261124
+
+- Install pinned x86_64/aarch64 Flight SQL ADBC test drivers built from patched
+  ADBC 24 with a glibc 2.17 target. Ordinary Doris builds do not require Go.
+  Verify SHA-256 for both the binary archive and the extracted library, including
+  reused caches. The versioned release contains the standalone producer recipe,
+  patch, build provenance and dependency licenses. Connection-owned information maps
+  prevent native concurrent-map crashes and vendor leakage between servers. FE checks
+  the driver's connection-info isolation capability before vendor discovery;
+  operator-supplied Flight drivers need the same patch. Deploy the rebuilt library
+  to FE and BE hosts and restart processes that loaded the old library.
+
+## 20261110
+
+- Added Alibaba Cloud OSS C++ SDK V2 0.2.0 for BE and Recycler. To update an existing
+  third-party installation, run `thirdparty/build-thirdparty.sh oss_sdk`.
+
+## 20260921
+
+- Added: google-cloud-cpp 2.45.0 for OAuth2 authentication. Build static auth/common
+  REST components only, with the Google Cloud Storage SDK, examples, tests, and mocks
+  excluded.
+
+## 20260911
+
+- Modified: libunwind 1.6.2 -> 1.8.3. 1.6.2 hard-codes a 4 KiB page size in the
+  AArch64 memory validator (`mincore`/`msync` on 4 KiB-aligned addresses), so on a
+  64 KiB-page kernel every validation fails, `unw_step` falls back to a link register
+  that `getcontext_trace` never saved and dereferences it unvalidated. This crashed
+  every aarch64 BE on such kernels before `main()`, in bRPC's `backtrace()` warm-up.
+  1.8.x reads the page size at runtime, validates through the pipe-write probe only,
+  and validates addresses before the DWARF-failure fallback. The Doris PHDR-cache hook
+  patch is rebased onto 1.8.3; the test programs and man pages are no longer built.
+
+## 20260909
+
+- Modified: snappy 1.1.10 -> 1.2.1. Enable x86 SSE4.2 paths and AVX2 by default;
+  use `USE_AVX2=0` or `OFF` when building third-party libraries for a non-AVX2 BE.
+  Enable ARM CRC32 hashing through `ARM_MARCH` (default `armv8-a+crc`).
+  Retain RTTI for `SnappySlicesSource` and remove the sign-compare patch already
+  included upstream.
+
+## 20260824
+
+- Modified: thrift 0.16.0 -> 0.24.0
+
 ## 20260819
 
 - Added: `installed/include/hadoop_hdfs` and `installed/lib/hadoop_hdfs` are symlinks to
@@ -27,10 +73,6 @@ This file contains version of the third-party dependency libraries in the build-
 ## 20260816
 
 - Modified: hadoop-libs 3.4.2.3 -> 3.4.2.4
-
-## 20260814
-
-- Modified: hadoop-libs 3.4.2.2 -> 3.4.2.3
 
 ## 20260206
 

@@ -17,10 +17,10 @@
 
 package org.apache.doris.httpv2.config;
 
-import org.eclipse.jetty.ee10.servlet.security.ConstraintMapping;
-import org.eclipse.jetty.ee10.servlet.security.ConstraintSecurityHandler;
-import org.eclipse.jetty.ee10.webapp.AbstractConfiguration;
-import org.eclipse.jetty.ee10.webapp.WebAppContext;
+import org.eclipse.jetty.ee11.servlet.security.ConstraintMapping;
+import org.eclipse.jetty.ee11.servlet.security.ConstraintSecurityHandler;
+import org.eclipse.jetty.ee11.webapp.AbstractConfiguration;
+import org.eclipse.jetty.ee11.webapp.WebAppContext;
 import org.eclipse.jetty.security.Constraint;
 
 
@@ -73,11 +73,11 @@ public class HttpToHttpsJettyConfig extends AbstractConfiguration {
         mappingRest.setMethod("POST");
         handler.addConstraintMapping(mappingRest);
 
-        ConstraintMapping mappingCopy = new ConstraintMapping();
-        mappingCopy.setConstraint(constraint);
-        mappingCopy.setPathSpec("/copy/*");
-        mappingCopy.setMethod("GET");
-        handler.addConstraintMapping(mappingCopy);
+        ConstraintMapping mappingRotateToken = new ConstraintMapping();
+        mappingRotateToken.setConstraint(constraint);
+        mappingRotateToken.setPathSpec("/api/rotate_http_token");
+        mappingRotateToken.setMethod("POST");
+        handler.addConstraintMapping(mappingRotateToken);
 
         context.setSecurityHandler(handler);
     }

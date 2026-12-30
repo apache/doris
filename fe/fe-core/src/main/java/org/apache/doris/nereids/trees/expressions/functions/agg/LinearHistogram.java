@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
@@ -35,7 +36,8 @@ import java.util.List;
 /**
  * AggregateFunction 'linear_histogram'.
  */
-public class LinearHistogram extends NotNullableAggregateFunction implements ExplicitlyCastableSignature {
+public class LinearHistogram extends NotNullableAggregateFunction
+        implements ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT)
@@ -67,6 +69,9 @@ public class LinearHistogram extends NotNullableAggregateFunction implements Exp
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
+        if (getArgumentType(0).isSpatialType()) {
+            throw new AnalysisException("linear_histogram does not support spatial arguments");
+        }
         if (!(getArgument(0).getDataType() instanceof PrimitiveType)) {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
         }

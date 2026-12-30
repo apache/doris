@@ -47,7 +47,7 @@ namespace doris {
 class Block;
 
 namespace segment_v2 {
-class SegmentWriter;
+class VerticalSegmentWriter;
 } // namespace segment_v2
 
 using SegCompactionCandidates = std::vector<segment_v2::SegmentSharedPtr>;
@@ -87,7 +87,7 @@ public:
     // `seg_id` -> inverted index file writer
     Status add(int seg_id, IndexFileWriterPtr&& writer);
 
-    // Close all file writers
+    // Close all file writers that are still open
     // If the inverted index file writer is not closed, an error will be thrown during destruction
     Status begin_close();
 
@@ -117,6 +117,8 @@ public:
     BaseBetaRowsetWriter();
 
     ~BaseBetaRowsetWriter() override;
+
+    void cancel_calc_delete_bitmap(const Status& st) override;
 
     Status init(const RowsetWriterContext& rowset_writer_context) override;
 
@@ -230,9 +232,9 @@ protected:
         std::lock_guard l(_segid_statistics_map_mutex);
         return std::accumulate(_segment_num_rows.begin(), _segment_num_rows.end(), uint64_t(0));
     }
-    // Only during vertical compaction is this method called
     // Some index files are written during normal compaction and some files are written during index compaction.
     // After all index writes are completed, call this method to write the final compound index file.
+    // Index files sealed when their segment was flushed only wait for that close to finish.
     Status _close_inverted_index_file_writers() {
         RETURN_NOT_OK_STATUS_WITH_WARN(_idx_files.begin_close(),
                                        "failed to close index file when build new rowset");
@@ -253,10 +255,14 @@ protected:
     // record rows number of every segment already written, using for rowid
     // conversion when compaction in unique key with MoW model
     std::vector<uint32_t> _segment_num_rows;
+    std::vector<std::pair<int64_t, std::string>> _vertical_desc_fingerprints;
 
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
     std::optional<bool> _segments_key_bounds_truncated;
+    // True if any rowset linked via add_rowset() already carried aggregated
+    // (single [rowset_min, rowset_max]) key bounds instead of per-segment bounds.
+    bool _segments_key_bounds_aggregated = false;
 
     // counters and statistics maintained during add_rowset
     std::atomic<int64_t> _num_rows_written;
@@ -297,10 +303,10 @@ public:
     Status add_segment(uint32_t segment_id, const SegmentStatistics& segstat) override;
 
     Status flush_segment_writer_for_segcompaction(
-            std::unique_ptr<segment_v2::SegmentWriter>* writer, uint64_t index_size,
+            std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, uint64_t index_size,
             KeyBoundsPB& key_bounds);
     Status create_segment_writer_for_segcompaction(
-            std::unique_ptr<segment_v2::SegmentWriter>* writer, int64_t begin, int64_t end);
+            std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, int64_t begin, int64_t end);
 
     bool is_segcompacted() const { return _num_segcompacted > 0; }
 
@@ -338,9 +344,9 @@ private:
     std::atomic<int> _segcompaction_status {ErrorCode::OK};
 };
 
-class RowBinlogRowsetWriter : public BetaRowsetWriter {
+class ChangelogRowsetWriter : public BetaRowsetWriter {
 public:
-    RowBinlogRowsetWriter(StorageEngine& engine);
+    ChangelogRowsetWriter(StorageEngine& engine);
 };
 
 } // namespace doris

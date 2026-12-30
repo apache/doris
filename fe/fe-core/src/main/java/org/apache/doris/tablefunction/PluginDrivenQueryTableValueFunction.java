@@ -32,6 +32,7 @@ import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
 import org.apache.logging.log4j.LogManager;
@@ -60,7 +61,8 @@ public class PluginDrivenQueryTableValueFunction extends QueryTableValueFunction
     public List<Column> getTableColumns() throws AnalysisException {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalogIf;
         ConnectorSession session = pluginCatalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, pluginCatalog.getConnector());
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(
+                session, pluginCatalog.getQueryConnector(session, catalogName));
         // The factory already refused a catalog whose metadata does not implement this.
         ConnectorTableSchema schema =
                 ((ConnectorPassthroughSqlOps) metadata).getColumnsFromQuery(session, query);
@@ -73,7 +75,9 @@ public class PluginDrivenQueryTableValueFunction extends QueryTableValueFunction
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         PassthroughQueryTableHandle queryHandle = new PassthroughQueryTableHandle(query);
         return new PluginDrivenScanNode(id, desc, false, sv,
-                ScanContext.builder().clusterName(sv.resolveCloudClusterName()).build(),
-                pluginCatalog.getConnector(), session, queryHandle);
+                ScanContext.builder().clusterName(sv.resolveCloudClusterName())
+                        .beExecVersion(ConnectContext.get().getStatementContext().getBeExecVersion())
+                        .build(),
+                pluginCatalog.getQueryConnector(session, catalogName), session, queryHandle);
     }
 }

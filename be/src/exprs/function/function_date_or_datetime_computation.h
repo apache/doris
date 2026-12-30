@@ -41,6 +41,7 @@
 #include "core/block/columns_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
@@ -50,6 +51,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_time.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/pod_array_fwd.h"
@@ -62,6 +64,7 @@
 #include "exprs/function/function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/function/function_needs_to_handle_null.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function_context.h"
 #include "runtime/runtime_state.h"
 #include "util/string_parser.hpp"
@@ -74,11 +77,17 @@ namespace doris {
 
 template <TimeUnit unit, PrimitiveType ArgType, typename IntervalType>
 auto date_time_add(const typename PrimitiveTypeTraits<ArgType>::DataType::FieldType& t,
-                   IntervalType delta) {
+                   IntervalType delta, const cctz::time_zone& time_zone) {
     // e.g.: for DatatypeDatetimeV2, cast from u64 to DateV2Value<DateTimeV2ValueType>
     auto ts_value = t;
-    if constexpr ((unit == TimeUnit::DAY || unit == TimeUnit::WEEK) &&
-                  is_date_v2_or_datetime_v2(ArgType)) {
+    if constexpr (ArgType == TYPE_TIMESTAMPTZ && unit == TimeUnit::DAY) {
+        // In New York, 2024-03-09 12:00 + 1 calendar day is only 23 elapsed hours.
+        if (!ts_value.date_add_days(delta, time_zone)) [[unlikely]] {
+            throw_out_of_bound_date_int(get_time_unit_name(unit), t, delta);
+        }
+        return ts_value;
+    } else if constexpr ((unit == TimeUnit::DAY || unit == TimeUnit::WEEK) &&
+                         is_date_v2_or_datetime_v2(ArgType)) {
         // DAY / WEEK only move the date part. `date_add_days` is inline, so the whole per-row
         // computation folds into the caller's loop: no TimeInterval, no second-level arithmetic,
         // just two L1-resident dictionary lookups. The input comes from a column and is already
@@ -100,34 +109,36 @@ auto date_time_add(const typename PrimitiveTypeTraits<ArgType>::DataType::FieldT
     }
 }
 
-#define ADD_TIME_FUNCTION_IMPL(CLASS, NAME, UNIT)                                                 \
-    template <PrimitiveType PType>                                                                \
-    struct CLASS {                                                                                \
-        /* return type must be same with arg type. cast have already be planned in FE */          \
-        static constexpr PrimitiveType ArgPType = PType;                                          \
-        static constexpr PrimitiveType ReturnType = PType;                                        \
-        /* for interval <= minute, use bigint. otherwise int. */                                  \
-        static constexpr PrimitiveType IntervalPType =                                            \
-                (TimeUnit::UNIT == TimeUnit::YEAR || TimeUnit::UNIT == TimeUnit::QUARTER ||       \
-                 TimeUnit::UNIT == TimeUnit::MONTH || TimeUnit::UNIT == TimeUnit::WEEK ||         \
-                 TimeUnit::UNIT == TimeUnit::DAY || TimeUnit::UNIT == TimeUnit::HOUR)             \
-                        ? PrimitiveType::TYPE_INT                                                 \
-                        : PrimitiveType::TYPE_BIGINT;                                             \
-        using InputValueType = typename PrimitiveTypeTraits<PType>::DataType::FieldType;          \
-        using ReturnValueType = InputValueType;                                                   \
-        using IntervalDataType = typename PrimitiveTypeTraits<IntervalPType>::DataType;           \
-        using IntervalValueType = IntervalDataType::FieldType;                                    \
-                                                                                                  \
-        static constexpr auto name = #NAME;                                                       \
-        static constexpr auto is_nullable = false;                                                \
-        static inline ReturnValueType execute(const InputValueType& t, IntervalValueType delta) { \
-            return date_time_add<TimeUnit::UNIT, PType, IntervalValueType>(t, delta);             \
-        }                                                                                         \
-                                                                                                  \
-        static DataTypes get_variadic_argument_types() {                                          \
-            return {std::make_shared<typename PrimitiveTypeTraits<PType>::DataType>(),            \
-                    std::make_shared<typename PrimitiveTypeTraits<IntervalPType>::DataType>()};   \
-        }                                                                                         \
+#define ADD_TIME_FUNCTION_IMPL(CLASS, NAME, UNIT)                                                \
+    template <PrimitiveType PType>                                                               \
+    struct CLASS {                                                                               \
+        /* return type must be same with arg type. cast have already be planned in FE */         \
+        static constexpr PrimitiveType ArgPType = PType;                                         \
+        static constexpr PrimitiveType ReturnType = PType;                                       \
+        /* for interval <= minute, use bigint. otherwise int. */                                 \
+        static constexpr PrimitiveType IntervalPType =                                           \
+                (TimeUnit::UNIT == TimeUnit::YEAR || TimeUnit::UNIT == TimeUnit::QUARTER ||      \
+                 TimeUnit::UNIT == TimeUnit::MONTH || TimeUnit::UNIT == TimeUnit::WEEK ||        \
+                 TimeUnit::UNIT == TimeUnit::DAY || TimeUnit::UNIT == TimeUnit::HOUR)            \
+                        ? PrimitiveType::TYPE_INT                                                \
+                        : PrimitiveType::TYPE_BIGINT;                                            \
+        using InputValueType = typename PrimitiveTypeTraits<PType>::DataType::FieldType;         \
+        using ReturnValueType = InputValueType;                                                  \
+        using IntervalDataType = typename PrimitiveTypeTraits<IntervalPType>::DataType;          \
+        using IntervalValueType = IntervalDataType::FieldType;                                   \
+                                                                                                 \
+        static constexpr auto name = #NAME;                                                      \
+        static constexpr auto is_nullable = false;                                               \
+        static inline ReturnValueType execute(                                                   \
+                const InputValueType& t, IntervalValueType delta,                                \
+                const cctz::time_zone& time_zone = cctz::utc_time_zone()) {                      \
+            return date_time_add<TimeUnit::UNIT, PType, IntervalValueType>(t, delta, time_zone); \
+        }                                                                                        \
+                                                                                                 \
+        static DataTypes get_variadic_argument_types() {                                         \
+            return {std::make_shared<typename PrimitiveTypeTraits<PType>::DataType>(),           \
+                    std::make_shared<typename PrimitiveTypeTraits<IntervalPType>::DataType>()};  \
+        }                                                                                        \
     }
 ADD_TIME_FUNCTION_IMPL(AddMicrosecondsImpl, microseconds_add, MICROSECOND);
 ADD_TIME_FUNCTION_IMPL(AddMillisecondsImpl, milliseconds_add, MILLISECOND);
@@ -138,6 +149,47 @@ ADD_TIME_FUNCTION_IMPL(AddDaysImpl, days_add, DAY);
 ADD_TIME_FUNCTION_IMPL(AddWeeksImpl, weeks_add, WEEK);
 ADD_TIME_FUNCTION_IMPL(AddMonthsImpl, months_add, MONTH);
 ADD_TIME_FUNCTION_IMPL(AddYearsImpl, years_add, YEAR);
+
+struct AddNanosecondsImpl {
+    static constexpr PrimitiveType ArgPType = TYPE_TIMESTAMP_NS;
+    static constexpr PrimitiveType ReturnType = TYPE_TIMESTAMP_NS;
+    static constexpr PrimitiveType IntervalPType = TYPE_BIGINT;
+    using InputValueType = typename PrimitiveTypeTraits<ArgPType>::DataType::FieldType;
+    using ReturnValueType = InputValueType;
+    using IntervalValueType = typename PrimitiveTypeTraits<IntervalPType>::DataType::FieldType;
+
+    static constexpr auto name = "nanoseconds_add";
+    static constexpr auto is_nullable = false;
+
+    static inline ReturnValueType execute(const InputValueType& timestamp,
+                                          IntervalValueType delta) {
+        int64_t result;
+        if (__builtin_add_overflow(timestamp.epoch_nanos(), delta, &result)) [[unlikely]] {
+            throw Exception(ErrorCode::OUT_OF_BOUND, "Operation {} of {}, {} out of range", name,
+                            timestamp.to_string(), delta);
+        }
+        return TimeStampNsValue(result);
+    }
+
+    static DataTypes get_variadic_argument_types() {
+        return {std::make_shared<typename PrimitiveTypeTraits<ArgPType>::DataType>(),
+                std::make_shared<typename PrimitiveTypeTraits<IntervalPType>::DataType>()};
+    }
+};
+
+struct SubtractNanosecondsImpl : AddNanosecondsImpl {
+    static constexpr auto name = "nanoseconds_sub";
+
+    static inline ReturnValueType execute(const InputValueType& timestamp,
+                                          IntervalValueType delta) {
+        int64_t result;
+        if (__builtin_sub_overflow(timestamp.epoch_nanos(), delta, &result)) [[unlikely]] {
+            throw Exception(ErrorCode::OUT_OF_BOUND, "Operation {} of {}, {} out of range", name,
+                            timestamp.to_string(), delta);
+        }
+        return TimeStampNsValue(result);
+    }
+};
 
 template <TimeUnit UnionType, PrimitiveType PType>
 class AddUnionTypeImpl {
@@ -195,11 +247,15 @@ private:
         bool has_digit = false;
 
         auto advance_to_digit = [&](const char*& p) {
-            while (p < end && (*p < '0' || *p > '9')) ++p;
+            while (p < end && (*p < '0' || *p > '9')) {
+                ++p;
+            }
         };
 
         // Skip leading spaces
-        while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+        while (cur < end && (*cur == ' ' || *cur == '\t')) {
+            ++cur;
+        }
 
         // Check for negative sign
         if (cur < end && *cur == '-') {
@@ -245,6 +301,8 @@ private:
         return (cur != end) || !has_digit;
     }
 
+    // Parsing all compound interval layouts together keeps their shared sign/fraction rules aligned.
+    // NOLINTNEXTLINE(readability-function-size)
     static void get_interval_value(const IntervalValueType& delta, TimeInterval& interval) {
         // the longest expr is 'DAYS HOURS:MINUTES:SECONDS.MICROSECONDS'
         // which contains 5 parts
@@ -373,8 +431,11 @@ struct AddQuartersImpl {
 
     static constexpr auto name = "quarters_add";
     static constexpr auto is_nullable = false;
-    static inline ReturnValueType execute(const InputValueType& t, Int32 delta) {
-        return date_time_add<TimeUnit::MONTH, PType, Int32>(t, 3 * delta);
+    static inline ReturnValueType execute(
+            const InputValueType& t, Int64 delta,
+            const cctz::time_zone& time_zone = cctz::utc_time_zone()) {
+        // Preserve both the month offset and the negation of INT_MIN in quarters_sub.
+        return date_time_add<TimeUnit::MONTH, PType, Int64>(t, 3 * delta, time_zone);
     }
 
     static DataTypes get_variadic_argument_types() {
@@ -390,8 +451,10 @@ struct SubtractIntervalImpl {
     using InputValueType = typename Transform::InputValueType;
     using ReturnValueType = typename Transform::ReturnValueType;
     static constexpr auto is_nullable = false;
-    static inline ReturnValueType execute(const InputValueType& t, Int64 delta) {
-        return Transform::execute(t, -delta);
+    static inline ReturnValueType execute(
+            const InputValueType& t, Int64 delta,
+            const cctz::time_zone& time_zone = cctz::utc_time_zone()) {
+        return Transform::execute(t, -delta, time_zone);
     }
 
     static DataTypes get_variadic_argument_types() {
@@ -562,6 +625,7 @@ struct SubtractSecondMicrosecondImpl
         using ValueType = typename PrimitiveTypeTraits<DateType>::DataType::FieldType;        \
         using DateValueType = typename PrimitiveTypeTraits<DateType>::CppType;                \
         static constexpr PrimitiveType ArgPType = DateType;                                   \
+        static constexpr PrimitiveType IntervalPType = DateType;                              \
         static constexpr PrimitiveType ReturnType = PrimitiveType::RETURN_TYPE;               \
                                                                                               \
         static constexpr auto name = #FN_NAME;                                                \
@@ -579,28 +643,20 @@ struct SubtractSecondMicrosecondImpl
     };
 
 DECLARE_DATE_FUNCTIONS(DateDiffImpl, datediff, TYPE_INT, (ts0.daynr() - ts1.daynr()));
-// DECLARE_DATE_FUNCTIONS(TimeDiffImpl, timediff, DataTypeTime, ts0.datetime_diff_in_seconds(ts1));
-// Expands to below here because it use Time type which need some special deal.
+
 template <PrimitiveType DateType>
 struct TimeDiffImpl {
     static constexpr PrimitiveType ArgPType = DateType;
+    static constexpr PrimitiveType IntervalPType = DateType;
     using ValueType = typename PrimitiveTypeTraits<DateType>::CppType;
     using ArgType = typename PrimitiveTypeTraits<DateType>::DataType::FieldType;
-    //TODO: remove V1 since FE already removed it.
-    static constexpr bool UsingTimev2 =
-            is_date_v2_or_datetime_v2(DateType) || DateType == TYPE_TIMESTAMPTZ;
     static constexpr PrimitiveType ReturnType = TYPE_TIMEV2;
 
     static constexpr auto name = "timediff";
     static inline DataTypeTimeV2::FieldType execute(const ArgType& t0, const ArgType& t1) {
         const auto& ts0 = reinterpret_cast<const ValueType&>(t0);
         const auto& ts1 = reinterpret_cast<const ValueType&>(t1);
-        if constexpr (UsingTimev2) {
-            int64_t diff_m = ts0.datetime_diff_in_microseconds(ts1);
-            return TimeValue::limit_with_bound(diff_m);
-        } else {
-            return TimeValue::from_seconds_with_limit(ts0.datetime_diff_in_seconds(ts1));
-        }
+        return TimeValue::limit_with_bound(ts0.datetime_diff_in_microseconds(ts1));
     }
 
     /// both non-virtual function. for compile-time function resolution for base template FunctionTimeDiff.
@@ -610,15 +666,18 @@ struct TimeDiffImpl {
     }
 
     static DataTypePtr get_return_type_impl(const ColumnsWithTypeAndName& arguments) {
+        const auto scale =
+                std::min(std::max(arguments[0].type->get_scale(), arguments[1].type->get_scale()),
+                         DataTypeTimeV2::MAX_SCALE);
         if (arguments[0].type->is_nullable() || arguments[1].type->is_nullable()) {
-            return make_nullable(std::make_shared<DataTypeTimeV2>(arguments[0].type->get_scale()));
+            return make_nullable(std::make_shared<DataTypeTimeV2>(scale));
         }
-        return std::make_shared<DataTypeTimeV2>(arguments[0].type->get_scale());
+        return std::make_shared<DataTypeTimeV2>(scale);
     }
 };
 
-template <TimeUnit UNIT, typename T0, typename T1>
-int64_t diff_on_utc_datetime(const T0& ts1, const T1& ts0) {
+template <TimeUnit UNIT, typename T>
+int64_t diff_on_utc_datetime(const T& ts1, const T& ts0) {
     return datetime_diff<UNIT>(ts1, ts0);
 }
 
@@ -641,6 +700,30 @@ TIME_DIFF_FUNCTION_IMPL(MintuesDiffImpl, minutes_diff, MINUTE);
 TIME_DIFF_FUNCTION_IMPL(SecondsDiffImpl, seconds_diff, SECOND);
 TIME_DIFF_FUNCTION_IMPL(MilliSecondsDiffImpl, milliseconds_diff, MILLISECOND);
 TIME_DIFF_FUNCTION_IMPL(MicroSecondsDiffImpl, microseconds_diff, MICROSECOND);
+
+struct NanoSecondsDiffImpl {
+    static constexpr PrimitiveType ArgPType = TYPE_TIMESTAMP_NS;
+    static constexpr PrimitiveType IntervalPType = TYPE_TIMESTAMP_NS;
+    static constexpr PrimitiveType ReturnType = TYPE_BIGINT;
+    using ValueType = typename PrimitiveTypeTraits<ArgPType>::DataType::FieldType;
+
+    static constexpr auto name = "nanoseconds_diff";
+    static constexpr auto is_nullable = false;
+
+    static inline int64_t execute(const ValueType& left, const ValueType& right) {
+        int64_t result;
+        if (__builtin_sub_overflow(left.epoch_nanos(), right.epoch_nanos(), &result)) [[unlikely]] {
+            throw Exception(ErrorCode::OUT_OF_BOUND, "Operation {} of {}, {} out of range", name,
+                            left.to_string(), right.to_string());
+        }
+        return result;
+    }
+
+    static DataTypes get_variadic_argument_types() {
+        return {std::make_shared<typename PrimitiveTypeTraits<ArgPType>::DataType>(),
+                std::make_shared<typename PrimitiveTypeTraits<ArgPType>::DataType>()};
+    }
+};
 
 #define TIME_FUNCTION_TWO_ARGS_IMPL(CLASS, NAME, FUNCTION, RETURN_TYPE)                         \
     template <PrimitiveType DateType>                                                           \
@@ -679,6 +762,63 @@ struct DateTimeOp {
     // arg1 maybe just delta value(e.g. DataTypeInt32, not datelike type)
     constexpr static bool CastType1 = is_date_type(DataType1);
 
+    static ToType execute(const ValueType0& from, const ValueType1& delta,
+                          FunctionContext* context) {
+        if constexpr (std::is_same_v<Transform, AddMinutesImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMinutesImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^62 + 5 minutes
+            // to seconds wraps to 300, so the later calendar range check cannot catch it.
+            constexpr Int64 minute_span = static_cast<Int64>(DATE_MAX_DAYNR) * 24 * 60;
+            if (delta <= -minute_span || delta >= minute_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+        if constexpr (std::is_same_v<Transform, AddMillisecondsImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMillisecondsImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^61 + 1000 ms
+            // to microseconds wraps to one second, so the later calendar check cannot catch it.
+            constexpr Int64 millisecond_span = static_cast<Int64>(DATE_MAX_DAYNR) * 86400 * 1000;
+            if (delta <= -millisecond_span || delta >= millisecond_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+        // Date add/sub needs the session zone; diff and extract transforms take two arguments.
+        if constexpr (std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>> ||
+                      std::is_same_v<Transform, SubtractYearsImpl<TYPE_TIMESTAMPTZ>>) {
+            // Parsed UTC 0000-02-29 can become valid local February 28 in -08:00.
+            // Reject it before changing years can hide the invalid UTC source.
+            if (!from.is_valid_date()) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+            // Use the local date for calendar years. In +08:00, 2024-02-29 00:00
+            // is 2024-02-28 16:00 UTC. A year added in UTC gives March 1 locally.
+            // The DATETIME transform changes February 29 to February 28 when needed.
+            const auto& timezone = context->state()->timezone_obj();
+            DateV2Value<DateTimeV2ValueType> local;
+            const int preferred_offset = from.convert_utc_to_local(timezone, local);
+            using LocalTransform =
+                    std::conditional_t<std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>>,
+                                       AddYearsImpl<TYPE_DATETIMEV2>,
+                                       SubtractYearsImpl<TYPE_DATETIMEV2>>;
+            const auto local_result = LocalTransform::execute(local, delta);
+            TimestampTzValue result;
+            // Keep the input offset when the target time occurs twice during a DST change.
+            // This also keeps years_add(ts, 0) equal to ts in the repeated hour.
+            result.convert_local_to_utc(timezone, local_result, preferred_offset);
+            // A valid local date can exceed the UTC range, for example year 0 in +08:00.
+            if (!result.is_valid_date()) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+            return result;
+        } else if constexpr (requires {
+                                 Transform::execute(from, delta, context->state()->timezone_obj());
+                             }) {
+            return Transform::execute(from, delta, context->state()->timezone_obj());
+        } else {
+            return Transform::execute(from, delta);
+        }
+    }
+
     // Use for compatibility with TimeUnionType interval(string type)
     static inline ValueType1 get_element(const IntervalColumnType& data, size_t i) {
         if constexpr (DataType1 == TYPE_STRING) {
@@ -691,18 +831,20 @@ struct DateTimeOp {
     // execute on the null value's nested value may cause false positive exception, so use nullmaps to skip them.
     static void vector_vector(const PaddedPODArray<ValueType0>& vec_from0,
                               const IntervalColumnType& vec_from1, PaddedPODArray<ToType>& vec_to,
-                              const NullMap* nullmap0, const NullMap* nullmap1) {
+                              const NullMap* nullmap0, const NullMap* nullmap1,
+                              FunctionContext* context) {
         for (size_t i = 0; i < vec_from0.size(); ++i) {
             if ((nullmap0 && (*nullmap0)[i]) || (nullmap1 && (*nullmap1)[i])) [[unlikely]] {
                 continue;
             }
-            vec_to[i] = Transform::execute(vec_from0[i], get_element(vec_from1, i));
+            vec_to[i] = execute(vec_from0[i], get_element(vec_from1, i), context);
         }
     }
 
     static void vector_constant(const PaddedPODArray<ValueType0>& vec_from,
                                 PaddedPODArray<ToType>& vec_to, const ValueType1& delta,
-                                const NullMap* nullmap0, const NullMap* nullmap1) {
+                                const NullMap* nullmap0, const NullMap* nullmap1,
+                                FunctionContext* context) {
         if (nullmap1 && (*nullmap1)[0]) [[unlikely]] {
             return;
         }
@@ -711,13 +853,13 @@ struct DateTimeOp {
             if (nullmap0 && (*nullmap0)[i]) [[unlikely]] {
                 continue;
             }
-            vec_to[i] = Transform::execute(vec_from[i], delta);
+            vec_to[i] = execute(vec_from[i], delta, context);
         }
     }
 
     static void constant_vector(const ValueType0& from, PaddedPODArray<ToType>& vec_to,
                                 const IntervalColumnType& delta, const NullMap* nullmap0,
-                                const NullMap* nullmap1) {
+                                const NullMap* nullmap1, FunctionContext* context) {
         if (nullmap0 && (*nullmap0)[0]) [[unlikely]] {
             return;
         }
@@ -726,7 +868,7 @@ struct DateTimeOp {
             if (nullmap1 && (*nullmap1)[i]) [[unlikely]] {
                 continue;
             }
-            vec_to[i] = Transform::execute(from, get_element(delta, i));
+            vec_to[i] = execute(from, get_element(delta, i), context);
         }
     }
 };
@@ -762,11 +904,15 @@ public:
         RETURN_REAL_TYPE_FOR_DATEV2_FUNCTION(Transform::ReturnType);
     }
 
+    // Vector/constant/null dispatch stays centralized for every date computation transform.
+    // NOLINTNEXTLINE(readability-function-size)
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         using ResFieldType =
                 typename PrimitiveTypeTraits<Transform::ReturnType>::DataType::FieldType;
-        using Op = DateTimeOp<Transform::ArgPType, Transform::ArgPType, ResFieldType, Transform>;
+        using Op =
+                DateTimeOp<Transform::ArgPType, Transform::IntervalPType, ResFieldType, Transform>;
+        using RightColumnType = typename PrimitiveTypeTraits<Transform::IntervalPType>::ColumnType;
 
         //ATTN: those null maps may be nullmap of ColumnConst(only 1 row)
         // src column is always datelike type.
@@ -790,15 +936,14 @@ public:
             if (const auto* nest_col1_const = check_and_get_column<ColumnConst>(*nest_col1)) {
                 rconst = true;
                 const auto& col1_inside_const =
-                        assert_cast<const ColumnVector<Transform::ArgPType>&>(
-                                nest_col1_const->get_data_column());
+                        assert_cast<const RightColumnType&>(nest_col1_const->get_data_column());
                 Op::vector_constant(sources->get_data(), res_col->get_data(),
-                                    Op::get_element(col1_inside_const, 0), nullmap0, nullmap1);
+                                    Op::get_element(col1_inside_const, 0), nullmap0, nullmap1,
+                                    context);
             } else { // vector-vector
-                const auto& concrete_col1 =
-                        assert_cast<const ColumnVector<Transform::ArgPType>&>(*nest_col1);
+                const auto& concrete_col1 = assert_cast<const RightColumnType&>(*nest_col1);
                 Op::vector_vector(sources->get_data(), concrete_col1, res_col->get_data(), nullmap0,
-                                  nullmap1);
+                                  nullmap1, context);
             }
 
             // update result nullmap with inputs
@@ -823,10 +968,9 @@ public:
             const auto& col0_inside_const = assert_cast<const ColumnVector<Transform::ArgPType>&>(
                     sources_const->get_data_column());
             const ColumnPtr nested_col1 = remove_nullable(col1);
-            const auto& concrete_col1 =
-                    assert_cast<const ColumnVector<Transform::ArgPType>&>(*nested_col1);
+            const auto& concrete_col1 = assert_cast<const RightColumnType&>(*nested_col1);
             Op::constant_vector(col0_inside_const.get_data()[0], res_col->get_data(), concrete_col1,
-                                nullmap0, nullmap1);
+                                nullmap0, nullmap1, context);
 
             // update result nullmap with inputs
             if (result_nullable) {
@@ -883,6 +1027,8 @@ public:
         RETURN_REAL_TYPE_FOR_DATEV2_FUNCTION(Transform::ReturnType);
     }
 
+    // Vector/constant/null dispatch stays centralized for every nullable date computation.
+    // NOLINTNEXTLINE(readability-function-size)
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         using ResFieldType =
@@ -918,11 +1064,12 @@ public:
                 const auto& col1_inside_const =
                         assert_cast<const IntervalColumnType&>(nest_col1_const->get_data_column());
                 Op::vector_constant(sources->get_data(), res_col->get_data(),
-                                    Op::get_element(col1_inside_const, 0), nullmap0, nullmap1);
+                                    Op::get_element(col1_inside_const, 0), nullmap0, nullmap1,
+                                    context);
             } else { // vector-vector
                 const auto& concrete_col1 = assert_cast<const IntervalColumnType&>(*nest_col1);
                 Op::vector_vector(sources->get_data(), concrete_col1, res_col->get_data(), nullmap0,
-                                  nullmap1);
+                                  nullmap1, context);
             }
 
             // update result nullmap with inputs
@@ -949,7 +1096,7 @@ public:
             const ColumnPtr nested_col1 = remove_nullable(col1);
             const auto& concrete_col1 = assert_cast<const IntervalColumnType&>(*nested_col1);
             Op::constant_vector(col0_inside_const.get_data()[0], res_col->get_data(), concrete_col1,
-                                nullmap0, nullmap1);
+                                nullmap0, nullmap1, context);
 
             // update result nullmap with inputs
             if (result_nullable) {
@@ -1004,6 +1151,13 @@ public:
         return {};
     }
 
+    bool skip_return_type_check() const override {
+        if constexpr (requires { FunctionImpl::skip_return_type_check(); }) {
+            return FunctionImpl::skip_return_type_check();
+        }
+        return false;
+    }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         return FunctionImpl::execute(context, block, arguments, result, input_rows_count);
@@ -1014,6 +1168,9 @@ template <typename FunctionName, bool WithPrecision>
 struct CurrentDateTimeImpl {
     static constexpr auto name = FunctionName::name;
     static constexpr PrimitiveType ReturnType = TYPE_DATETIMEV2;
+    static constexpr int DATETIMEV2_MAX_SCALE = 6;
+
+    static bool skip_return_type_check() { return WithPrecision; }
 
     static DataTypes get_variadic_argument_types() {
         if constexpr (WithPrecision) {
@@ -1027,10 +1184,15 @@ struct CurrentDateTimeImpl {
                           uint32_t result, size_t input_rows_count) {
         if constexpr (WithPrecision) {
             DCHECK(block.get_by_position(result).type->get_primitive_type() == TYPE_DATETIMEV2 ||
-                   block.get_by_position(result).type->get_primitive_type() == TYPE_DATEV2);
+                   block.get_by_position(result).type->get_primitive_type() == TYPE_DATEV2 ||
+                   block.get_by_position(result).type->get_primitive_type() == TYPE_TIMESTAMP_NS);
             if (block.get_by_position(result).type->get_primitive_type() == TYPE_DATETIMEV2) {
                 return executeImpl<TYPE_DATETIMEV2>(context, block, arguments, result,
                                                     input_rows_count);
+            } else if (block.get_by_position(result).type->get_primitive_type() ==
+                       TYPE_TIMESTAMP_NS) {
+                return executeImpl<TYPE_TIMESTAMP_NS>(context, block, arguments, result,
+                                                      input_rows_count);
             } else {
                 return executeImpl<TYPE_DATEV2>(context, block, arguments, result,
                                                 input_rows_count);
@@ -1047,6 +1209,27 @@ struct CurrentDateTimeImpl {
     }
 
     template <PrimitiveType PType>
+    static void set_current_value(FunctionContext* context, int64_t scale,
+                                  typename PrimitiveTypeTraits<PType>::CppType* value) {
+        if constexpr (PType == TYPE_TIMESTAMP_NS) {
+            DCHECK_GT(scale, DATETIMEV2_MAX_SCALE);
+            DCHECK_LE(scale, TimeStampNsValue::FRACTIONAL_DIGITS);
+            const int32_t nanos = context->state()->nano_seconds();
+            const int64_t factor = common::exp10_i64(TimeStampNsValue::FRACTIONAL_DIGITS - scale);
+            const int32_t truncated_nanos = cast_set<int32_t>(nanos / factor * factor);
+            DateV2Value<DateTimeV2ValueType> local_datetime;
+            local_datetime.from_unixtime(context->state()->timestamp_ms() / 1000, nanos,
+                                         context->state()->timezone_obj(), DATETIMEV2_MAX_SCALE);
+            DCHECK(value->from_datetime(local_datetime,
+                                        cast_set<uint16_t>(truncated_nanos % 1000)));
+        } else {
+            value->from_unixtime(context->state()->timestamp_ms() / 1000,
+                                 context->state()->nano_seconds(), context->state()->timezone_obj(),
+                                 scale);
+        }
+    }
+
+    template <PrimitiveType PType>
     static Status executeImpl(FunctionContext* context, Block& block,
                               const ColumnNumbers& arguments, uint32_t result,
                               size_t input_rows_count) {
@@ -1058,9 +1241,7 @@ struct CurrentDateTimeImpl {
             if (const auto* const_column = check_and_get_column<ColumnConst>(
                         block.get_by_position(arguments[0]).column.get())) {
                 int64_t scale = const_column->get_int(0);
-                dtv.from_unixtime(context->state()->timestamp_ms() / 1000,
-                                  context->state()->nano_seconds(),
-                                  context->state()->timezone_obj(), scale);
+                set_current_value<PType>(context, scale, &dtv);
                 if constexpr (std::is_same_v<DateValueType, VecDateTimeValue>) {
                     reinterpret_cast<DateValueType*>(&dtv)->set_type(TIME_DATETIME);
                 }
@@ -1074,10 +1255,7 @@ struct CurrentDateTimeImpl {
                         nullable_column->get_nested_column_ptr().get());
                 for (int i = 0; i < input_rows_count; i++) {
                     if (!null_map[i]) {
-                        dtv.from_unixtime(context->state()->timestamp_ms() / 1000,
-                                          context->state()->nano_seconds(),
-                                          context->state()->timezone_obj(),
-                                          nested_column->get_element(i));
+                        set_current_value<PType>(context, nested_column->get_element(i), &dtv);
                         if constexpr (std::is_same_v<DateValueType, VecDateTimeValue>) {
                             reinterpret_cast<DateValueType*>(&dtv)->set_type(TIME_DATETIME);
                         }
@@ -1094,9 +1272,7 @@ struct CurrentDateTimeImpl {
                 const auto* int_column = assert_cast<const ColumnInt32*>(
                         block.get_by_position(arguments[0]).column.get());
                 for (int i = 0; i < input_rows_count; i++) {
-                    dtv.from_unixtime(context->state()->timestamp_ms() / 1000,
-                                      context->state()->nano_seconds(),
-                                      context->state()->timezone_obj(), int_column->get_element(i));
+                    set_current_value<PType>(context, int_column->get_element(i), &dtv);
                     if constexpr (std::is_same_v<DateValueType, VecDateTimeValue>) {
                         reinterpret_cast<DateValueType*>(&dtv)->set_type(TIME_DATETIME);
                     }
@@ -1197,13 +1373,22 @@ struct TimeToSecImpl {
                           uint32_t result, size_t input_rows_count) {
         auto res_col = ColumnInt32::create(input_rows_count);
         const auto& arg_col = block.get_by_position(arguments[0]).column;
-        const auto& column_data = assert_cast<const ColumnTimeV2&>(*arg_col);
-
         auto& res_data = res_col->get_data();
-        for (int i = 0; i < input_rows_count; ++i) {
-            res_data[i] =
-                    cast_set<int, int64_t, false>(static_cast<int64_t>(column_data.get_element(i)) /
-                                                  (TimeValue::ONE_SECOND_MICROSECONDS));
+        if (block.get_by_position(arguments[0]).type->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+            const auto& column_data = assert_cast<const ColumnTimeStampNs&>(*arg_col);
+            for (int i = 0; i < input_rows_count; ++i) {
+                res_data[i] = cast_set<int, int64_t, false>(
+                        column_data.get_element(i).time_part_to_seconds());
+            }
+        } else {
+            DORIS_CHECK_EQ(block.get_by_position(arguments[0]).type->get_primitive_type(),
+                           TYPE_TIMEV2);
+            const auto& column_data = assert_cast<const ColumnTimeV2&>(*arg_col);
+            for (int i = 0; i < input_rows_count; ++i) {
+                res_data[i] = cast_set<int, int64_t, false>(
+                        static_cast<int64_t>(column_data.get_element(i)) /
+                        TimeValue::ONE_SECOND_MICROSECONDS);
+            }
         }
         block.replace_by_position(result, std::move(res_col));
 
@@ -1292,12 +1477,13 @@ struct TimestampToDateTime : IFunction {
                 continue;
             }
             Int64 value = column_data.get_element(i);
-            if (value < 0) [[unlikely]] {
+            const Int64 seconds = value / Impl::ratio;
+            if (value < 0 || seconds > MAX_UNIX_TIMESTAMP_WITH_TIMEZONE) [[unlikely]] {
                 throw_out_of_bound_int(name, value);
             }
 
             auto& dt = reinterpret_cast<DateV2Value<DateTimeV2ValueType>&>(res_data[i]);
-            dt.from_unixtime(value / Impl::ratio, time_zone);
+            dt.from_unixtime(seconds, time_zone);
 
             if (!dt.is_valid_date()) [[unlikely]] {
                 throw_out_of_bound_int(name, value);
@@ -1319,6 +1505,9 @@ struct TimestampToDateTime : IFunction {
 template <PrimitiveType UTCType>
 struct UtcImpl {
     static constexpr PrimitiveType ReturnType = UTCType;
+    static constexpr int DATETIMEV2_MAX_SCALE = 6;
+
+    static bool skip_return_type_check() { return ReturnType == TYPE_DATETIMEV2; }
 
     static constexpr const char* get_function_name() {
         if constexpr (ReturnType == TYPE_DATETIMEV2 || ReturnType == TYPE_DATETIME) {
@@ -1340,6 +1529,25 @@ struct UtcImpl {
             const auto* col = assert_cast<const ColumnInt32*>(
                     block.get_by_position(arguments[0]).column.get());
             scale = col->get_element(0);
+        }
+        if constexpr (ReturnType == TYPE_DATETIMEV2) {
+            if (block.get_by_position(result).type->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+                auto col_to = ColumnTimeStampNs::create();
+                const int32_t nanos = context->state()->nano_seconds();
+                const int64_t factor =
+                        common::exp10_i64(TimeStampNsValue::FRACTIONAL_DIGITS - scale);
+                const int32_t truncated_nanos = cast_set<int32_t>(nanos / factor * factor);
+                DateV2Value<DateTimeV2ValueType> utc_datetime;
+                utc_datetime.from_unixtime(context->state()->timestamp_ms() / 1000, nanos, "+00:00",
+                                           DATETIMEV2_MAX_SCALE);
+                TimeStampNsValue timestamp;
+                DCHECK(timestamp.from_datetime(utc_datetime,
+                                               cast_set<uint16_t>(truncated_nanos % 1000)));
+                col_to->insert_value(timestamp);
+                block.get_by_position(result).column =
+                        ColumnConst::create(std::move(col_to), input_rows_count);
+                return Status::OK();
+            }
         }
         auto col_to = PrimitiveTypeTraits<ReturnType>::ColumnType::create();
         DateV2Value<DateTimeV2ValueType> dtv;
@@ -1410,6 +1618,17 @@ protected:
     }
 };
 
+template <typename DateValue>
+DateV2Value<DateV2ValueType> date_v2_from_date_like(const DateValue& value) {
+    if constexpr (std::is_same_v<DateValue, TimeStampNsValue>) {
+        return value.to_date();
+    } else {
+        DateV2Value<DateV2ValueType> date;
+        date.unchecked_set_time(value.year(), value.month(), value.day(), 0, 0, 0, 0);
+        return date;
+    }
+}
+
 class FunctionMonthsBetween : public IFunction {
 public:
     static constexpr auto name = "months_between";
@@ -1417,73 +1636,74 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 3; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::make_shared<DataTypeFloat64>());
+            }
+        }
         return std::make_shared<DataTypeFloat64>();
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         CHECK_EQ(arguments.size(), 3);
+        const auto& result_type = block.get_by_position(result).type;
+        const auto nulls = FunctionNullMap::collect<3>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(result,
+                                      result_type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
         auto res = ColumnFloat64::create();
-
-        bool date_consts[2];
-        date_consts[0] = is_column_const(*block.get_by_position(arguments[0]).column);
-        date_consts[1] = is_column_const(*block.get_by_position(arguments[1]).column);
-        ColumnPtr date_cols[2];
-        // convert const columns to full columns if necessary
-        default_preprocess_parameter_columns(date_cols, date_consts, {0, 1}, block, arguments);
-
-        const auto& [col3, col3_const] =
-                unpack_if_const(block.get_by_position(arguments[2]).column);
-
-        const auto& date1_col = *assert_cast<const ColumnDateV2*>(date_cols[0].get());
-        const auto& date2_col = *assert_cast<const ColumnDateV2*>(date_cols[1].get());
-        const auto& round_off_col = *assert_cast<const ColumnBool*>(col3.get());
-
-        if (date_consts[0] && date_consts[1]) {
-            execute_vector<true, false>(input_rows_count, date1_col, date2_col, round_off_col,
-                                        *res);
-        } else if (col3_const) {
-            execute_vector<false, true>(input_rows_count, date1_col, date2_col, round_off_col,
-                                        *res);
+        const auto& left = block.get_by_position(arguments[0]);
+        const auto& right = block.get_by_position(arguments[1]);
+        const auto date_type = remove_nullable(left.type)->get_primitive_type();
+        DORIS_CHECK_EQ(date_type, remove_nullable(right.type)->get_primitive_type());
+        auto round_off =
+                ColumnView<TYPE_BOOLEAN>::create(block.get_by_position(arguments[2]).column);
+        auto execute = [&]<PrimitiveType T>() {
+            const auto date1 = ColumnView<T>::create(left.column);
+            const auto date2 = ColumnView<T>::create(right.column);
+            if (nulls.column) {
+                execute_typed<true>(input_rows_count, date1, date2, round_off, *res);
+            } else {
+                execute_typed<false>(input_rows_count, date1, date2, round_off, *res);
+            }
+        };
+        if (date_type == TYPE_TIMESTAMP_NS) {
+            execute.template operator()<TYPE_TIMESTAMP_NS>();
         } else {
-            execute_vector<false, false>(input_rows_count, date1_col, date2_col, round_off_col,
-                                         *res);
+            DORIS_CHECK_EQ(date_type, TYPE_DATEV2);
+            execute.template operator()<TYPE_DATEV2>();
         }
 
-        block.replace_by_position(result, std::move(res));
+        if (result_type->is_nullable()) {
+            block.replace_by_position(result, nulls.wrap(std::move(res)));
+        } else {
+            block.replace_by_position(result, std::move(res));
+        }
         return Status::OK();
     }
 
 private:
-    template <bool is_date_const, bool is_round_off_const>
-    static void execute_vector(const size_t input_rows_count, const ColumnDateV2& date1_col,
-                               const ColumnDateV2& date2_col, const ColumnBool& round_off_col,
-                               ColumnFloat64& res) {
+    template <bool has_null, PrimitiveType DateType>
+    static void execute_typed(size_t input_rows_count, const ColumnView<DateType>& date1,
+                              const ColumnView<DateType>& date2,
+                              const ColumnView<TYPE_BOOLEAN>& round_off, ColumnFloat64& res) {
+        // A hidden DateV2 month can be 15. Substitute each argument independently so a
+        // NULL round_off still computes the unrounded difference of the two valid dates.
+        auto read = []<PrimitiveType T>(const ColumnView<T>& input, size_t i) {
+            return has_null && input.is_null_at(i) ? ColumnVector<T>::default_value()
+                                                   : input.value_at(i);
+        };
         res.reserve(input_rows_count);
-        double months_between;
-        bool round_off;
-
-        if constexpr (is_date_const) {
-            auto dtv1 = date1_col.get_element(0);
-            auto dtv2 = date2_col.get_element(0);
-            months_between = calc_months_between(dtv1, dtv2);
-        }
-
-        if constexpr (is_round_off_const) {
-            round_off = round_off_col.get_element(0);
-        }
-
-        for (int i = 0; i < input_rows_count; ++i) {
-            if constexpr (!is_date_const) {
-                auto dtv1 = date1_col.get_element(i);
-                auto dtv2 = date2_col.get_element(i);
-                months_between = calc_months_between(dtv1, dtv2);
-            }
-            if constexpr (!is_round_off_const) {
-                round_off = round_off_col.get_element(i);
-            }
-            if (round_off) {
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            auto months_between = calc_months_between(date_v2_from_date_like(read(date1, i)),
+                                                      date_v2_from_date_like(read(date2, i)));
+            if (read(round_off, i)) {
                 months_between = round_months_between(months_between);
             }
             res.insert_value(months_between);
@@ -1519,106 +1739,6 @@ private:
     }
 };
 
-template <bool IsPrevious>
-class FunctionRelativeDay : public IFunction {
-public:
-    static constexpr auto name = IsPrevious ? "previous_day" : "next_day";
-    static FunctionPtr create() { return std::make_shared<FunctionRelativeDay<IsPrevious>>(); }
-    String get_name() const override { return name; }
-    size_t get_number_of_arguments() const override { return 2; }
-    DataTypePtr get_return_type_impl(const ColumnsWithTypeAndName& arguments) const override {
-        return std::make_shared<DataTypeDateV2>();
-    }
-
-    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                        uint32_t result, size_t input_rows_count) const override {
-        CHECK_EQ(arguments.size(), 2);
-        auto res = ColumnDateV2::create();
-        res->reserve(input_rows_count);
-        const auto& [left_col, left_const] =
-                unpack_if_const(block.get_by_position(arguments[0]).column);
-        const auto& [right_col, right_const] =
-                unpack_if_const(block.get_by_position(arguments[1]).column);
-        const auto& date_col = *assert_cast<const ColumnDateV2*>(left_col.get());
-        const auto& week_col = *assert_cast<const ColumnString*>(right_col.get());
-        Status status;
-        if (left_const) {
-            status = execute_vector<true, false>(input_rows_count, date_col, week_col, *res);
-        } else if (right_const) {
-            status = execute_vector<false, true>(input_rows_count, date_col, week_col, *res);
-        } else {
-            status = execute_vector<false, false>(input_rows_count, date_col, week_col, *res);
-        }
-        if (!status.ok()) {
-            return status;
-        }
-        block.replace_by_position(result, std::move(res));
-        return Status::OK();
-    }
-
-private:
-    static int day_of_week(const StringRef& weekday) {
-        static const std::unordered_map<std::string, int> weekday_map = {
-                {"MO", 1}, {"MON", 1}, {"MONDAY", 1},    {"TU", 2}, {"TUE", 2}, {"TUESDAY", 2},
-                {"WE", 3}, {"WED", 3}, {"WEDNESDAY", 3}, {"TH", 4}, {"THU", 4}, {"THURSDAY", 4},
-                {"FR", 5}, {"FRI", 5}, {"FRIDAY", 5},    {"SA", 6}, {"SAT", 6}, {"SATURDAY", 6},
-                {"SU", 7}, {"SUN", 7}, {"SUNDAY", 7}};
-        auto weekday_upper = weekday.to_string();
-        std::transform(weekday_upper.begin(), weekday_upper.end(), weekday_upper.begin(),
-                       ::toupper);
-        auto it = weekday_map.find(weekday_upper);
-        if (it == weekday_map.end()) {
-            return 0;
-        }
-        return it->second;
-    }
-    static Status compute_relative_day(DateV2Value<DateV2ValueType>& dtv, const int week_day) {
-        auto delta_days = IsPrevious ? ((dtv.weekday() + 1) - week_day + 7) % 7
-                                     : (week_day - (dtv.weekday() + 1) + 7) % 7;
-        delta_days = delta_days == 0 ? 7 : delta_days;
-        dtv.date_add_interval<TimeUnit::DAY>(TimeInterval(TimeUnit::DAY, delta_days, IsPrevious));
-        return Status::OK();
-    }
-
-    template <bool left_const, bool right_const>
-    static Status execute_vector(size_t input_rows_count, const ColumnDateV2& left_col,
-                                 const ColumnString& right_col, ColumnDateV2& res_col) {
-        DateV2Value<DateV2ValueType> dtv;
-        int week_day;
-        if constexpr (left_const) {
-            dtv = left_col.get_element(0);
-        }
-        if constexpr (right_const) {
-            auto week = right_col.get_data_at(0);
-            week_day = day_of_week(week);
-            if (week_day == 0) {
-                return Status::InvalidArgument("Function {} failed to parse weekday: {}", name,
-                                               week);
-            }
-        }
-
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if constexpr (!left_const) {
-                dtv = left_col.get_element(i);
-            }
-            if constexpr (!right_const) {
-                auto week = right_col.get_data_at(i);
-                week_day = day_of_week(week);
-                if (week_day == 0) {
-                    return Status::InvalidArgument("Function {} failed to parse weekday: {}", name,
-                                                   week);
-                }
-            }
-            RETURN_IF_ERROR(compute_relative_day(dtv, week_day));
-            res_col.insert_value(dtv);
-        }
-        return Status::OK();
-    }
-};
-
-using FunctionNextDay = FunctionRelativeDay<true>;
-using FunctionPreviousDay = FunctionRelativeDay<false>;
-
 class FunctionTime : public IFunction {
 public:
     static constexpr auto name = "time";
@@ -1627,20 +1747,38 @@ public:
     size_t get_number_of_arguments() const override { return 1; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeTimeV2>(arguments[0]->get_scale());
+        return std::make_shared<DataTypeTimeV2>(
+                std::min(arguments[0]->get_scale(), DataTypeTimeV2::MAX_SCALE));
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         DCHECK_EQ(arguments.size(), 1);
-        ColumnPtr col = block.get_by_position(arguments[0]).column;
-        const auto& arg = assert_cast<const ColumnDateTimeV2&>(*col.get());
+        const auto& argument = block.get_by_position(arguments[0]);
+        if (argument.type->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+            return execute_typed<TYPE_TIMESTAMP_NS>(block, arguments[0], result, input_rows_count);
+        }
+        DORIS_CHECK_EQ(argument.type->get_primitive_type(), TYPE_DATETIMEV2);
+        return execute_typed<TYPE_DATETIMEV2>(block, arguments[0], result, input_rows_count);
+    }
+
+private:
+    template <PrimitiveType PType>
+    Status execute_typed(Block& block, uint32_t argument, uint32_t result,
+                         size_t input_rows_count) const {
+        const auto& arg = assert_cast<const typename PrimitiveTypeTraits<PType>::ColumnType&>(
+                *block.get_by_position(argument).column);
         ColumnTimeV2::MutablePtr res = ColumnTimeV2::create(input_rows_count);
         auto& res_data = res->get_data();
-        for (int i = 0; i < arg.size(); i++) {
+        for (size_t i = 0; i < arg.size(); ++i) {
             const auto& v = arg.get_element(i);
-            // the arg is datetimev2 type, it's store as uint64, so we need to get arg's hour minute second part
-            res_data[i] = TimeValue::make_time(v.hour(), v.minute(), v.second(), v.microsecond());
+            // TIMEV2 has microsecond precision, so TIMESTAMP_NS intentionally drops digits 7-9.
+            if constexpr (PType == TYPE_TIMESTAMP_NS) {
+                res_data[i] = static_cast<TimeValue::TimeType>(v.time_part_to_microsecond());
+            } else {
+                res_data[i] =
+                        TimeValue::make_time(v.hour(), v.minute(), v.second(), v.microsecond());
+            }
         }
         block.replace_by_position(result, std::move(res));
         return Status::OK();
@@ -1787,65 +1925,6 @@ public:
     }
 };
 
-class PeriodAddImpl {
-public:
-    static constexpr auto name = "period_add";
-    static size_t get_number_of_arguments() { return 2; }
-    static DataTypePtr get_return_type_impl(const DataTypes& arguments) {
-        return std::make_shared<DataTypeInt64>();
-    }
-
-    static void execute(const std::vector<ColumnWithConstAndNullMap>& cols_info,
-                        ColumnInt64::MutablePtr& res_col, PaddedPODArray<UInt8>& res_null_map_data,
-                        size_t input_rows_count) {
-        const auto& left_data =
-                assert_cast<const ColumnInt64*>(cols_info[0].nested_col)->get_data();
-        const auto& right_data =
-                assert_cast<const ColumnInt64*>(cols_info[1].nested_col)->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if (cols_info[0].is_null_at(i) || cols_info[1].is_null_at(i)) {
-                res_col->insert_default();
-                res_null_map_data[i] = 1;
-                continue;
-            }
-
-            int64_t period = left_data[index_check_const(i, cols_info[0].is_const)];
-            int64_t months = right_data[index_check_const(i, cols_info[1].is_const)];
-            res_col->insert_value(PeriodHelper::convert_month_to_period(
-                    PeriodHelper::check_and_convert_period_to_month(period) + months));
-        }
-    }
-};
-class PeriodDiffImpl {
-public:
-    static constexpr auto name = "period_diff";
-    static size_t get_number_of_arguments() { return 2; }
-    static DataTypePtr get_return_type_impl(const DataTypes& arguments) {
-        return std::make_shared<DataTypeInt64>();
-    }
-
-    static void execute(const std::vector<ColumnWithConstAndNullMap>& cols_info,
-                        ColumnInt64::MutablePtr& res_col, PaddedPODArray<UInt8>& res_null_map_data,
-                        size_t input_rows_count) {
-        const auto& left_data =
-                assert_cast<const ColumnInt64*>(cols_info[0].nested_col)->get_data();
-        const auto& right_data =
-                assert_cast<const ColumnInt64*>(cols_info[1].nested_col)->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if (cols_info[0].is_null_at(i) || cols_info[1].is_null_at(i)) {
-                res_col->insert_default();
-                res_null_map_data[i] = 1;
-                continue;
-            }
-
-            int64_t period1 = left_data[index_check_const(i, cols_info[0].is_const)];
-            int64_t period2 = right_data[index_check_const(i, cols_info[1].is_const)];
-            res_col->insert_value(PeriodHelper::check_and_convert_period_to_month(period1) -
-                                  PeriodHelper::check_and_convert_period_to_month(period2));
-        }
-    }
-};
-
 template <PrimitiveType PType, bool IsNegative>
 class AddTimeImplBase {
 public:
@@ -1885,7 +1964,16 @@ public:
             const auto& arg1 = left_data[index_check_const(i, cols_info[0].is_const)];
             const auto& arg2 = right_data[index_check_const(i, cols_info[1].is_const)];
 
-            if constexpr (PType == TYPE_DATETIMEV2 || PType == TYPE_TIMESTAMPTZ) {
+            if constexpr (PType == TYPE_TIMESTAMP_NS) {
+                auto result = arg1;
+                auto tv2 = static_cast<TimeValue::TimeType>(arg2);
+                TimeInterval interval(TimeUnit::MICROSECOND, tv2, IsNegative);
+                if (!result.template date_add_interval<TimeUnit::MICROSECOND>(interval))
+                        [[unlikely]] {
+                    throw_invalid_strings(name, arg1.to_string(), std::to_string(arg2));
+                }
+                res_col->insert_value(result);
+            } else if constexpr (PType == TYPE_DATETIMEV2 || PType == TYPE_TIMESTAMPTZ) {
                 DateV2Value<DateTimeV2ValueType> dtv1(arg1.to_date_int_val());
                 auto tv2 = static_cast<TimeValue::TimeType>(arg2);
                 TimeInterval interval(TimeUnit::MICROSECOND, tv2, IsNegative);
@@ -1907,9 +1995,11 @@ public:
 };
 
 using AddTimeDatetimeImpl = AddTimeImplBase<TYPE_DATETIMEV2, false>;
+using AddTimeTimeStampNsImpl = AddTimeImplBase<TYPE_TIMESTAMP_NS, false>;
 using AddTimeTimeImpl = AddTimeImplBase<TYPE_TIMEV2, false>;
 using AddTimeTimestamptzImpl = AddTimeImplBase<TYPE_TIMESTAMPTZ, false>;
 using SubTimeDatetimeImpl = AddTimeImplBase<TYPE_DATETIMEV2, true>;
+using SubTimeTimeStampNsImpl = AddTimeImplBase<TYPE_TIMESTAMP_NS, true>;
 using SubTimeTimeImpl = AddTimeImplBase<TYPE_TIMEV2, true>;
 using SubTimeTimestamptzImpl = AddTimeImplBase<TYPE_TIMESTAMPTZ, true>;
 #include "common/compile_check_avoid_end.h"

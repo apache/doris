@@ -60,7 +60,7 @@ public class LoadProcessor extends AbstractJobProcessor {
         this.backendFragmentTasks = Optional.empty();
 
         // only we set is report success, then the backend would report the fragment status,
-        // then we can not the fragment is finished, and we can return in the NereidsCoordinator::join
+        // then we can not the fragment is finished, and we can return in the Coordinator::join
         coordinatorContext.queryOptions.setIsReportSuccess(true);
         // the insert into statement isn't a job
         this.jobId = jobId;
@@ -114,7 +114,10 @@ public class LoadProcessor extends AbstractJobProcessor {
             for (MultiFragmentsPipelineTask fragmentsTask : executionTask.get().getChildrenTasks().values()) {
                 fragmentsTask.cancelExecute(cancelReason);
             }
-            latch.get().countDownToZero(new Status());
+            // setPipelineExecutionTask publishes this task before afterSetPipelineExecutionTask builds the
+            // latch. A cancel that crosses that publication must not throw from an empty latch, which would
+            // escape the coordinator's cleanup scope and skip the queue/scan teardown.
+            latch.ifPresent(l -> l.countDownToZero(new Status()));
         }
     }
 
@@ -161,10 +164,10 @@ public class LoadProcessor extends AbstractJobProcessor {
 
 
     @Override
-    protected void doProcessReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
+    protected boolean acceptReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
         if (params.isSetLoadedRows() && jobId != -1) {
             if (LOG.isDebugEnabled()) {
-                LOG.debug("doProcessReportExecStatus: forwarding load progress to LoadManager, "
+                LOG.debug("acceptReportExecStatus: forwarding load progress to LoadManager, "
                                 + "jobId={}, beId={}, queryId={}, loadedRows={}, loadedBytes={}, isDone={}",
                         jobId, params.getBackendId(), DebugUtil.printId(params.getQueryId()),
                         params.getLoadedRows(), params.getLoadedBytes(), params.isDone());
@@ -187,15 +190,18 @@ public class LoadProcessor extends AbstractJobProcessor {
         }
 
         if (!fragmentTask.processReportExecStatus(params, () -> acceptFinalReport(params))) {
-            if ((params.isSetHivePartitionUpdates() || params.isSetIcebergCommitDatas()
-                    || params.isSetMcCommitDatas()) && !fragmentTask.isDone()) {
+            if (CommitDataSerializer.hasCommitData(params) && !fragmentTask.isDone()) {
                 throw new IllegalStateException("External-file report was not a completed fragment report");
             }
             LOG.debug("Fragment {} is not done, ignore report status: {}",
                     params.getFragmentId(), params.toString());
-            return;
+            return false;
         }
+        return true;
+    }
 
+    @Override
+    protected void completeReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
         if (fragmentTask.isDone()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Query {} fragment {} is marked done",
@@ -246,17 +252,9 @@ public class LoadProcessor extends AbstractJobProcessor {
             loadContext.updateErrorTabletInfos(params.getErrorTabletInfos());
         }
         long txnId = loadContext.getTransactionId();
-        if (params.isSetHivePartitionUpdates() || params.isSetIcebergCommitDatas() || params.isSetMcCommitDatas()) {
+        if (CommitDataSerializer.hasCommitData(params)) {
             Transaction txn = Env.getCurrentEnv().getGlobalExternalTransactionInfoMgr().getTxnById(txnId);
-            if (params.isSetHivePartitionUpdates()) {
-                CommitDataSerializer.feed(txn, params.getHivePartitionUpdates());
-            }
-            if (params.isSetIcebergCommitDatas()) {
-                CommitDataSerializer.feed(txn, params.getIcebergCommitDatas());
-            }
-            if (params.isSetMcCommitDatas()) {
-                CommitDataSerializer.feed(txn, params.getMcCommitDatas());
-            }
+            CommitDataSerializer.feed(txn, params);
         }
     }
 

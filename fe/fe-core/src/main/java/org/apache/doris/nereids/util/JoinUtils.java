@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
@@ -58,6 +59,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * Utils for join
@@ -89,10 +91,10 @@ public class JoinUtils {
         double memLimit = sessionVariable.getMaxExecMemByte();
         double rowsLimit = sessionVariable.getBroadcastRowCountLimit();
         double brMemlimit = sessionVariable.getBroadcastHashtableMemLimitPercentage();
-        double datasize = join.getGroupExpression().get().child(1)
-                .getStatistics().computeSize(join.right().getOutput());
-        double rowCount = join.getGroupExpression().get().child(1).getStatistics().getRowCount();
-        return rowCount <= rowsLimit && datasize <= memLimit * brMemlimit;
+        Statistics build = join.getGroupExpression().get().child(1).getStatistics();
+        // A one-row fallback for a historical snapshot gives no bound on the build size.
+        return !build.hasUnknownSnapshotRowCount() && build.getRowCount() <= rowsLimit
+                && build.computeSize(join.right().getOutput()) <= memLimit * brMemlimit;
     }
 
     /**
@@ -200,8 +202,7 @@ public class JoinUtils {
     public static boolean shouldBucketShuffleJoin(AbstractPhysicalJoin<PhysicalPlan, PhysicalPlan> join) {
         if (isStorageBucketed(join.right().getPhysicalProperties())) {
             return true;
-        } else if (SessionVariable.canUseNereidsDistributePlanner()
-                && isStorageBucketed(join.left().getPhysicalProperties())) {
+        } else if (isStorageBucketed(join.left().getPhysicalProperties())) {
             return true;
         }
         return false;
@@ -345,11 +346,13 @@ public class JoinUtils {
 
     /**
      * Check whether the given join can be eliminated by pk-fk
+     * @return null means that cannot be Eliminated By Fk. non-null means can.
      */
-    public static boolean canEliminateByFk(LogicalJoin<?, ?> join, Plan primaryPlan, Plan foreignPlan) {
+    public @Nullable static Pair<Set<Slot>, Set<Slot>> canEliminateByFk(
+            LogicalJoin<?, ?> join, Plan primaryPlan, Plan foreignPlan) {
         if (!(join.getJoinType().isInnerJoin() || join.getJoinType().isAsofInnerJoin())
                 || !join.getOtherJoinConjuncts().isEmpty() || join.isMarkJoin()) {
-            return false;
+            return null;
         }
 
         ForeignKeyContext context = new ForeignKeyContext();
@@ -360,11 +363,14 @@ public class JoinUtils {
         Set<Slot> primaryKey = Sets.intersection(equalSet.getAllItemSet(), primaryPlan.getOutputSet());
         Set<Slot> foreignKey = Sets.intersection(equalSet.getAllItemSet(), foreignPlan.getOutputSet());
         if (!context.isForeignKey(foreignKey) || !context.isPrimaryKey(primaryKey)) {
-            return false;
+            return null;
         }
 
         Map<Slot, Slot> primaryToForeignKey = mapPrimaryToForeign(equalSet, foreignKey);
-        return context.satisfyConstraint(primaryToForeignKey);
+        if (context.satisfyConstraint(primaryToForeignKey)) {
+            return Pair.of(primaryKey, foreignKey);
+        }
+        return null;
     }
 
     /**

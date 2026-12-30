@@ -17,11 +17,18 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableLikeCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.GeneratedColumnDesc;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -47,6 +54,186 @@ public class CreateTableLikeTest extends TestWithFeService {
     protected void runBeforeAll() throws Exception {
         createDatabase("test");
         createDatabase("test2");
+    }
+
+    @Test
+    public void testCopyAggStateResultType() throws Exception {
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean enableAggState = session.enableAggState;
+        boolean enableDecimal256 = session.enableDecimal256;
+        try {
+            session.enableAggState = true;
+            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+            for (boolean wide : new boolean[] {false, true}) {
+                session.enableDecimal256 = wide;
+                String sourceName = "like_state_src_" + wide;
+                String targetName = "like_state_dst_" + wide;
+                createTable("create table test." + sourceName + " (k int, s agg_state<sum(decimal(18,2))> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                session.enableDecimal256 = !wide;
+                createTableLike("create table test." + targetName + " like test." + sourceName);
+                AggStateType target = (AggStateType) db.getTableOrDdlException(targetName).getColumn("s").getType();
+                Assertions.assertEquals(ScalarType.createDecimalV3Type(wide ? 76 : 38, 2), target.getResultType());
+            }
+
+            Column source = db.getTableOrDdlException("like_state_src_false").getColumn("s");
+            AggStateType saved = (AggStateType) source.getType();
+            source.setType(new AggStateType(saved.getFunctionName(), saved.getResultIsNullable(),
+                    saved.getSubTypes(), saved.getSubTypeNullables()));
+            session.enableDecimal256 = true;
+            createTableLike("create table test.like_state_from_legacy like test.like_state_src_false");
+            AggStateType target = (AggStateType) db.getTableOrDdlException("like_state_from_legacy")
+                    .getColumn("s").getType();
+            Assertions.assertEquals(ScalarType.createDecimalV3Type(38, 2), target.getResultType());
+            Assertions.assertNull(((AggStateType) source.getType()).getResultType());
+        } finally {
+            session.enableAggState = enableAggState;
+            session.enableDecimal256 = enableDecimal256;
+        }
+    }
+
+    @Test
+    public void testGeneratedColumnSessionVariables() throws Exception {
+        SessionVariable original = connectContext.getSessionVariable();
+        boolean originalDecimal256 = original.enableDecimal256;
+        try {
+            for (boolean decimal256 : new boolean[] {true, false}) {
+                String sourceName = "generated_session_src_" + decimal256;
+                String targetName = "generated_session_dst_" + decimal256;
+                original.enableDecimal256 = decimal256;
+                createTable("CREATE TABLE test." + sourceName + " ("
+                        + "a DECIMAL(20,5), b DECIMAL(21,6), "
+                        + "c DECIMAL(38,11) GENERATED ALWAYS AS (a * b) NOT NULL) "
+                        + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+                original.enableDecimal256 = !decimal256;
+                createTableLike("CREATE TABLE test." + targetName + " LIKE test." + sourceName);
+
+                Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+                Column source = db.getTableOrDdlException(sourceName).getColumn("c");
+                Column target = db.getTableOrDdlException(targetName).getColumn("c");
+                Assertions.assertEquals(source.getSessionVariables(), target.getSessionVariables());
+                Assertions.assertEquals(source.getGeneratedColumnInfo().getExpr().getType(),
+                        target.getGeneratedColumnInfo().getExpr().getType());
+                Assertions.assertEquals(source.getGeneratedColumnInfo().getExpr()
+                                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE),
+                        target.getGeneratedColumnInfo().getExpr()
+                                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE));
+                Assertions.assertSame(original, connectContext.getSessionVariable());
+                Assertions.assertEquals(!decimal256, original.enableDecimal256);
+            }
+        } finally {
+            original.enableDecimal256 = originalDecimal256;
+        }
+    }
+
+    @Test
+    public void testGeneratedColumnLikeBackslashModes() throws Exception {
+        SessionVariable original = connectContext.getSessionVariable();
+        long originalSqlMode = original.getSqlMode();
+        try {
+            for (boolean noBackslashEscapes : new boolean[] {true, false}) {
+                String sourceName = "generated_backslash_src_" + noBackslashEscapes;
+                long sourceMode = noBackslashEscapes ? SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES : 0;
+                long callerMode = noBackslashEscapes ? 0 : SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES;
+                String expression = noBackslashEscapes ? "concat(a, 'C:\\')" : "concat(a, 'C:\\\\')";
+                original.setSqlMode(sourceMode);
+                createTable("CREATE TABLE test." + sourceName + " ("
+                        + "a VARCHAR(10), c VARCHAR(30) AS (" + expression + "), "
+                        + "d VARCHAR(40) AS (concat(c, 'x'))) "
+                        + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+                Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+                Table source = db.getTableOrDdlException(sourceName);
+                String sourceDdl = getCreateTableStmt(source);
+                original.setSqlMode(callerMode);
+                String previousName = sourceName;
+                for (int copy = 0; copy < 2; copy++) {
+                    String targetName = sourceName + "_copy_" + copy;
+                    createTableLike("CREATE TABLE test." + targetName + " LIKE test." + previousName);
+                    Table target = db.getTableOrDdlException(targetName);
+                    for (String columnName : new String[] {"c", "d"}) {
+                        Column sourceColumn = source.getColumn(columnName);
+                        Column targetColumn = target.getColumn(columnName);
+                        Assertions.assertEquals(sourceColumn.getSessionVariables(), targetColumn.getSessionVariables());
+                        Assertions.assertEquals(sourceColumn.getGeneratedColumnInfo().getExprSql(),
+                                targetColumn.getGeneratedColumnInfo().getExprSql());
+                        Assertions.assertEquals(sourceColumn.getGeneratedColumnInfo().getExpr()
+                                        .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE),
+                                targetColumn.getGeneratedColumnInfo().getExpr()
+                                        .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE));
+                    }
+                    Assertions.assertSame(original, connectContext.getSessionVariable());
+                    Assertions.assertEquals(callerMode, original.getSqlMode());
+                    Assertions.assertEquals(sourceDdl, getCreateTableStmt(source));
+                    Assertions.assertEquals(sourceDdl.replace(sourceName, targetName), getCreateTableStmt(target));
+                    previousName = targetName;
+                }
+            }
+        } finally {
+            original.setSqlMode(originalSqlMode);
+        }
+    }
+
+    @Test
+    public void testDeferredGeneratedColumnRestoresSessionOnFailure() throws Exception {
+        SessionVariable original = connectContext.getSessionVariable();
+        long originalSqlMode = original.getSqlMode();
+        try {
+            original.setSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
+            GeneratedColumnDesc desc = new GeneratedColumnDesc("missing_generated_function(a, 'C:\\')");
+            desc.setSessionVariables(original.getAffectQueryResultInPlanVariables());
+            original.setSqlMode(0);
+            String sql = "CREATE TABLE test.generated_deferred_failure (a VARCHAR(10), c VARCHAR(30) AS (NULL)) "
+                    + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")";
+            CreateTableCommand command = (CreateTableCommand) new NereidsParser().parseSingle(sql);
+            command.getCreateTableInfo().getColumnDefinitions().get(1).setGeneratedColumnDesc(desc);
+            Exception failure = Assertions.assertThrows(Exception.class,
+                    () -> command.run(connectContext, new StmtExecutor(connectContext, sql)));
+            Assertions.assertTrue(failure.getMessage().contains("missing_generated_function"));
+            Assertions.assertSame(original, connectContext.getSessionVariable());
+            Assertions.assertEquals(0, original.getSqlMode());
+            Assertions.assertNull(Env.getCurrentInternalCatalog().getDbOrDdlException("test")
+                    .getTableNullable("generated_deferred_failure"));
+        } finally {
+            original.setSqlMode(originalSqlMode);
+        }
+    }
+
+    @Test
+    public void testVariantTypeIgnoresSessionDefaults() throws Exception {
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        boolean originalEnableDebugPoints = Config.enable_debug_points;
+        boolean originalDocMode = sessionVariable.defaultVariantEnableDocMode;
+        boolean originalNestedGroup = sessionVariable.defaultVariantEnableNestedGroup;
+        try {
+            Config.enable_debug_points = false;
+            createTable("CREATE TABLE test.variant_like_src (id INT, "
+                    + "v VARIANT<'a.b':INT, PROPERTIES(\"variant_max_subcolumns_count\"=\"3\")>, "
+                    + "z VARIANT<PROPERTIES(\"variant_max_subcolumns_count\"=\"0\")>, "
+                    + "d VARIANT<PROPERTIES(\"variant_enable_doc_mode\"=\"true\")>, "
+                    + "n VARIANT<PROPERTIES(\"variant_enable_nested_group\"=\"true\")>) "
+                    + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+            Table source = db.getTableOrDdlException("variant_like_src");
+            String sourceDdl = getCreateTableStmt(source);
+            // CREATE TABLE LIKE parses the DDL of the source, which prints neither a disabled doc mode nor a
+            // disabled nested group. Without debug points the session variables do not fill them in.
+            for (boolean docMode : new boolean[] {true, false}) {
+                sessionVariable.defaultVariantEnableDocMode = docMode;
+                sessionVariable.defaultVariantEnableNestedGroup = !docMode;
+                String targetName = docMode ? "variant_like_doc_mode" : "variant_like_nested_group";
+                createTableLike("CREATE TABLE test." + targetName + " LIKE test.variant_like_src");
+                Table target = db.getTableOrDdlException(targetName);
+                for (String columnName : new String[] {"v", "z", "d", "n"}) {
+                    Assertions.assertEquals(source.getColumn(columnName).getType(),
+                            target.getColumn(columnName).getType());
+                }
+                Assertions.assertEquals(sourceDdl.replace("variant_like_src", targetName), getCreateTableStmt(target));
+            }
+        } finally {
+            Config.enable_debug_points = originalEnableDebugPoints;
+            sessionVariable.defaultVariantEnableDocMode = originalDocMode;
+            sessionVariable.defaultVariantEnableNestedGroup = originalNestedGroup;
+        }
     }
 
     private void createTableLike(String sql) throws Exception {

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -37,7 +38,6 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -71,7 +71,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Iceberg MERGE INTO plan synthesizer, invoked via IcebergRowLevelDmlTransform.synthesize
+ * Position-delete MERGE INTO plan synthesizer, invoked via PositionDeleteRowLevelDmlTransform.synthesize
  * (legacy execution half removed as dead code).
  */
 public class ExternalRowLevelMergePlanBuilder {
@@ -135,7 +135,8 @@ public class ExternalRowLevelMergePlanBuilder {
             }
             Expression currentResult = new IntegerLiteral(i);
             if (clause.getCasePredicate().isPresent()) {
-                matchedLabel = new If(clause.getCasePredicate().get(), currentResult, matchedLabel);
+                matchedLabel = MergeUtils.selectBranch(
+                        clause.getCasePredicate().get(), currentResult, matchedLabel);
             } else {
                 matchedLabel = currentResult;
             }
@@ -149,13 +150,15 @@ public class ExternalRowLevelMergePlanBuilder {
             }
             Expression currentResult = new IntegerLiteral(i + matchedClauses.size());
             if (clause.getCasePredicate().isPresent()) {
-                notMatchedLabel = new If(clause.getCasePredicate().get(), currentResult, notMatchedLabel);
+                notMatchedLabel = MergeUtils.selectBranch(
+                        clause.getCasePredicate().get(), currentResult, notMatchedLabel);
             } else {
                 notMatchedLabel = currentResult;
             }
         }
 
-        return new UnboundAlias(new If(new Not(new IsNull(rowIdExpr)), matchedLabel, notMatchedLabel),
+        return new UnboundAlias(MergeUtils.selectBranch(
+                new Not(new IsNull(rowIdExpr)), matchedLabel, notMatchedLabel),
                 BRANCH_LABEL);
     }
 
@@ -304,11 +307,18 @@ public class ExternalRowLevelMergePlanBuilder {
         List<NamedExpression> output = new ArrayList<>();
         for (int i = 0; i < finalProjections.get(0).size(); i++) {
             DataType outputType = outputTypes.get(i);
+            boolean spatialTarget = outputType.toCatalogDataType().typeContainsSpatialType();
             Expression project = new NullLiteral(outputType);
             for (int j = 0; j < finalProjections.size(); j++) {
-                Expression branch = TypeCoercionUtils.castUnbound(
-                        finalProjections.get(j).get(i), outputType);
-                project = new If(new EqualTo(new UnboundSlot(BRANCH_LABEL), new IntegerLiteral(j)),
+                Expression value = finalProjections.get(j).get(i);
+                // Binding ARRAY(CAST(NULL AS INT)) to ARRAY<GEOMETRY> otherwise rejects
+                // the eager complex cast before sink NULL normalization. Retag only proven
+                // NULL leaves; retain actual values and ordinary siblings for normal validation.
+                Expression branch = spatialTarget
+                        ? ConnectorSpatialWriteNormalizer.castSpatialMergeBranch(value, outputType)
+                        : TypeCoercionUtils.castUnbound(value, outputType);
+                project = MergeUtils.selectBranch(
+                        new EqualTo(new UnboundSlot(BRANCH_LABEL), new IntegerLiteral(j)),
                         branch, project);
             }
             output.add(new UnboundAlias(project, colNames.get(i)));

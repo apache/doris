@@ -245,6 +245,15 @@ size_t LRUCache::get_capacity() {
     return _capacity;
 }
 
+size_t LRUCache::max_entry_charge(const CacheKey& key) {
+    const size_t capacity = get_capacity();
+    if (_type != LRUCacheType::SIZE) {
+        return capacity;
+    }
+    const size_t handle_size = sizeof(LRUHandle) - 1 + key.size();
+    return capacity > handle_size ? capacity - handle_size : 0;
+}
+
 size_t LRUCache::get_element_count() {
     std::lock_guard l(_mutex);
     return _table.element_count();
@@ -333,6 +342,48 @@ Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
         }
     }
     return reinterpret_cast<Cache::Handle*>(e);
+}
+
+void LRUCache::update_charge(Cache::Handle* handle, size_t charge) {
+    auto* e = reinterpret_cast<LRUHandle*>(handle);
+    LRUHandle* to_remove_head = nullptr;
+    {
+        std::lock_guard l(_mutex);
+        // Erase/replacement may have removed this entry while its handle was held.
+        if (!e->in_cache || charge <= e->charge) {
+            return;
+        }
+        DCHECK_GT(e->refs, 1);
+        size_t delta = charge - e->charge;
+        e->charge = charge;
+        e->total_size += delta;
+        _usage += delta;
+        if (e->total_size > _capacity) {
+            // This entry cannot fit even after evicting every other entry. Drop
+            // cache ownership now, while outstanding handles keep it alive.
+            bool removed = _table.remove(e);
+            DCHECK(removed);
+            e->in_cache = false;
+            _unref(e);
+            _usage -= e->total_size;
+        }
+        // Growing an existing entry does not need another element slot. The
+        // insertion eviction helpers also check count >= limit, so only call
+        // them when the updated usage exceeds the byte capacity.
+        if (_usage > _capacity) {
+            if (_cache_value_check_timestamp) {
+                _evict_from_lru_with_time(0, &to_remove_head);
+            } else {
+                _evict_from_lru(0, &to_remove_head);
+            }
+        }
+    }
+    // Cache values can release other caches; never destroy them under the shard lock.
+    while (to_remove_head != nullptr) {
+        LRUHandle* next = to_remove_head->next;
+        to_remove_head->free();
+        to_remove_head = next;
+    }
 }
 
 void LRUCache::release(Cache::Handle* handle) {
@@ -445,6 +496,11 @@ bool LRUCache::_check_element_count_limit() {
 // and key is removed from the visits list.
 // 2. Return true. If key not in visits list, insert it into visits list.
 bool LRUCache::_lru_k_insert_visits_list(size_t total_size, visits_lru_cache_key visits_key) {
+    // An entry larger than the shard capacity can never be admitted; reject before
+    // evicting existing visit history for unrelated keys.
+    if (total_size > _capacity) {
+        return true;
+    }
     if (_usage + total_size > _capacity ||
         _check_element_count_limit()) { // this line no lock required
         auto it = _visits_lru_cache_map.find(visits_key);
@@ -753,6 +809,11 @@ size_t ShardedLRUCache::get_capacity() {
     return _capacity;
 }
 
+size_t ShardedLRUCache::max_entry_charge(const CacheKey& key) {
+    const uint32_t hash = _hash_slice(key);
+    return _shards[_shard(hash)]->max_entry_charge(key);
+}
+
 Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t charge,
                                        CachePriority priority) {
     const uint32_t hash = _hash_slice(key);
@@ -767,6 +828,11 @@ Cache::Handle* ShardedLRUCache::lookup(const CacheKey& key) {
 void ShardedLRUCache::release(Handle* handle) {
     auto* h = reinterpret_cast<LRUHandle*>(handle);
     _shards[_shard(h->hash)]->release(handle);
+}
+
+void ShardedLRUCache::update_charge(Handle* handle, size_t charge) {
+    auto* h = reinterpret_cast<LRUHandle*>(handle);
+    _shards[_shard(h->hash)]->update_charge(handle, charge);
 }
 
 void ShardedLRUCache::erase(const CacheKey& key) {

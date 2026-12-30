@@ -39,7 +39,8 @@ suite("paimon_data_system_table", "p0,external") {
                 "s3.access_key" = "admin",
                 "s3.secret_key" = "password",
                 "s3.endpoint" = "http://${externalEnvIp}:${minioPort}",
-                "s3.region" = "us-east-1"
+                "s3.region" = "us-east-1",
+                "use_path_style" = "true"
             );"""
 
         logger.info("catalog " + catalogName + " created")
@@ -138,7 +139,6 @@ suite("paimon_data_system_table", "p0,external") {
         }
 
         sql """set force_jni_scanner=false"""
-        sql """set enable_paimon_cpp_reader=true"""
         // Paimon data system tables need Paimon-side semantics:
         // - binlog: pack/merge + array materialization
         // - audit_log: rowkind / sequence-number projection
@@ -151,6 +151,20 @@ suite("paimon_data_system_table", "p0,external") {
                 "select rowkind, id, name from ${tableName}\$audit_log"
                         + "@incr('startSnapshotId'=1, 'endSnapshotId'=2)",
                 "${tableName}\$audit_log incremental")
+
+        checkPaimonReaders { check ->
+            String window = "@incr('startSnapshotId'=1, 'endSnapshotId'=2)"
+            String audit = "${tableName}\$audit_log${window}"
+            String binlog = "${tableName}\$binlog${window}"
+            check("select rowkind,id,name from ${audit}", [["+U",2,"beta_v2"]], ["jni"], ["jni"])
+            check("select rowkind,id[1],id[2],name[1],name[2] from ${binlog}",
+                    [["+U",2,null,"beta_v2",null]], ["jni"], ["jni"])
+            check("select name from ${audit} where rowkind='+U' and id=2", [["beta_v2"]])
+            check("select id[1] from ${binlog} where name[2] is not null", [])
+            check("select count(*) from ${binlog}", [[1]])
+            check("select id,name from ${appendTableName}\$ro order by id",
+                    [[10,"delta"],[20,"epsilon"],[30,"zeta"]])
+        }
 
         order_qt_audit_log_incr """
                 select rowkind, id, name from ${tableName}\$audit_log
@@ -183,7 +197,6 @@ suite("paimon_data_system_table", "p0,external") {
         qt_jni_native_binlog_rows """select rowkind, id[1], id[2], name[1], name[2] from ${nativeTableName}\$binlog order by id[1]"""
         qt_jni_native_audit_log_rows """select rowkind, id, name from ${nativeTableName}\$audit_log order by id"""
     } finally {
-        sql """set enable_paimon_cpp_reader=false"""
         sql """set force_jni_scanner=false"""
     }
 }

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -104,6 +105,9 @@ namespace config {
 // Dir of custom config file
 DECLARE_String(custom_config_dir);
 
+// Operations HTTP token for node-local http_token rotation endpoints.
+DECLARE_String(http_token);
+
 // Dir of jdbc drivers
 DECLARE_String(jdbc_drivers_dir);
 
@@ -121,6 +125,10 @@ DECLARE_Int32(arrow_flight_sql_port);
 
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DECLARE_Bool(enable_arrow_input_validation);
+
+// Only permit creating low-compression quantile states after every reader has been upgraded.
+// Disabling creation does not make existing low-compression data readable by older binaries.
+DECLARE_Bool(enable_low_compression_quantile_state);
 
 // port for cdc client scan oltp cdc data
 DECLARE_Int32(cdc_client_port);
@@ -156,6 +164,9 @@ DECLARE_Int32(arrow_flight_sql_proxy_port);
 // which means the number of bthreads is #cpu-cores
 DECLARE_Int32(brpc_num_threads);
 DECLARE_Int32(brpc_idle_timeout_sec);
+
+// Maximum number of multi-dimensional bvar samples exported by /brpc_metrics.
+DECLARE_String(bvar_max_dump_multi_dimension_metric_num);
 
 // Declare a selection strategy for those servers have many ips.
 // Note that there should at most one ip match this list.
@@ -325,6 +336,20 @@ DECLARE_mInt32(report_task_interval_seconds);
 DECLARE_mInt32(report_disk_state_interval_seconds);
 // the interval time(seconds) for agent report olap table to FE
 DECLARE_mInt32(report_tablet_interval_seconds);
+// Per-list cap: a report carries at most 2 * report_active_tablet_max_num entries
+// (one top-N list for queries, one for loads).
+//
+// Sizing against fe cloud_active_partition_scheduling_topn: FE reserves only topn/2 for the
+// query bucket and backfills whatever the load bucket leaves free from the query list, so
+// one dimension can claim the whole budget. The worst case -- the cluster's entire hot set
+// on a single BE -- therefore wants this >= topn. The default is deliberately half of the
+// FE default instead: FE merges across backends, so it takes a one-BE hot set for the cap
+// to bind at all, and paying 2x the report size on every BE in every cluster to cover that
+// is not worth it. Raise it if you raise the FE value, or if a BE reports
+// report.active_tablet_truncated far above zero.
+DECLARE_mInt32(report_active_tablet_max_num);
+// Only tablets queried / loaded within this window are reported as active.
+DECLARE_mInt32(report_active_tablet_window_second);
 // the max download speed(KB/s)
 DECLARE_mInt32(max_download_speed_kbps);
 // download low speed limit(KB/s)
@@ -335,6 +360,9 @@ DECLARE_mInt32(download_low_speed_time);
 DECLARE_mBool(enable_batch_download);
 // whether to enable stream load forward endpoint for cloud group commit
 DECLARE_mBool(enable_group_commit_streamload_be_forward);
+DECLARE_mString(group_commit_stream_load_plan_mode);
+enum class GroupCommitPlanMode { ROUND_ROBIN, NON_MASTER_ROUND_ROBIN, MASTER };
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode();
 // whether to check md5sum when download
 DECLARE_mBool(enable_download_md5sum_check);
 // download binlog meta timeout
@@ -374,6 +402,12 @@ DECLARE_mInt32(dns_cache_max_consecutive_failures);
 // get() runs after this TTL expires (one such retry per host per TTL).
 // Set <= 0 to disable the negative cache.
 DECLARE_mInt32(dns_cache_negative_ttl_seconds);
+
+// DNS cache: seconds between two background lookups of every cached hostname. A hostname
+// whose connections start failing is also looked up again right away (at most once per
+// second), so this only bounds how long an IP that nobody has failed to reach yet can stay
+// stale. A new value takes effect after the current interval ends.
+DECLARE_mInt32(dns_cache_refresh_interval_seconds);
 
 // deprecated, use env var LOG_DIR in be.conf
 DECLARE_String(sys_log_dir);
@@ -545,6 +579,8 @@ DECLARE_Bool(enable_low_cardinality_cache_code);
 // so that each output block stays close to preferred_block_size_bytes.
 // When false, the fixed batch_size row behaviour is preserved.
 DECLARE_mBool(enable_adaptive_batch_size);
+// Read through BlockReader's BlockIterator implementations instead of VCollectIterator.
+DECLARE_mBool(enable_new_block_iterator);
 
 // be policy
 // whether check compaction checksum
@@ -572,9 +608,6 @@ DECLARE_mDouble(sparse_column_compaction_threshold_percent);
 DECLARE_mBool(enable_rle_batch_put_optimization);
 DECLARE_Bool(enable_bmi2_optimizations);
 
-// If enabled, segments will be flushed column by column
-DECLARE_mBool(enable_vertical_segment_writer);
-
 // In ordered data compaction, min segment size for input rowset
 DECLARE_mInt32(ordered_data_compaction_min_segment_size);
 
@@ -582,14 +615,14 @@ DECLARE_mInt32(ordered_data_compaction_min_segment_size);
 DECLARE_mInt32(max_base_compaction_threads);
 DECLARE_mInt32(max_cumu_compaction_threads);
 
-// Binlog Compaction
-DECLARE_mInt64(binlog_compaction_wait_timesec_after_visible);
-DECLARE_mInt64(binlog_compaction_goal_size_mbytes);
-DECLARE_mInt32(binlog_compaction_task_num_per_disk);
-DECLARE_mInt32(binlog_compaction_file_count_threshold);
-DECLARE_mInt32(binlog_level_compaction_max_deltas);
-DECLARE_mInt64(binlog_compaction_time_threshold_seconds);
-DECLARE_mInt32(max_binlog_compaction_threads);
+// Changelog compaction
+DECLARE_mInt64(changelog_compaction_wait_timesec_after_visible);
+DECLARE_mInt64(changelog_compaction_goal_size_mbytes);
+DECLARE_mInt32(changelog_compaction_task_num_per_disk);
+DECLARE_mInt32(changelog_compaction_file_count_threshold);
+DECLARE_mInt32(changelog_level_compaction_max_deltas);
+DECLARE_mInt64(changelog_compaction_time_threshold_seconds);
+DECLARE_mInt32(max_changelog_compaction_threads);
 
 DECLARE_Bool(enable_base_compaction_idle_sched);
 DECLARE_mInt64(base_compaction_min_rowset_num);
@@ -614,9 +647,9 @@ DECLARE_mDouble(compaction_promotion_ratio);
 DECLARE_mInt64(compaction_promotion_min_size_mbytes);
 
 // When output rowset of cumulative compaction total version count (end_version - start_version)
-// exceed this config count, the rowset will be moved to base compaction
-// NOTE: this config will work for unique key merge-on-write table only, to reduce version count
-// related cost on delete bitmap more effectively.
+// exceed this config count, the rowset will be moved to base compaction.
+// NOTE: this config only works for unique key merge-on-write tables. The default maximum value
+// disables version-count-based promotion while retaining the option to enable it when needed.
 DECLARE_mInt64(compaction_promotion_version_count);
 
 // The lower bound size to do cumulative compaction. When total disk size of candidate rowsets is less than
@@ -713,6 +746,9 @@ DECLARE_String(tls_ca_certificate_path);
 DECLARE_Int32(tls_cert_refresh_interval_seconds);
 // Comma-separated excluded server protocols: brpc,thrift,http,arrowflight
 DECLARE_String(tls_excluded_protocols);
+// Comma-separated internal TLS client protocols that skip hostname verification.
+// Certificate-chain verification is still required.
+DECLARE_String(tls_client_skip_hostname_verification_protocols);
 // Required peer certificate DNS SAN allowlist for private protocols, syntax: brpc=a.com;thrift=b.com.
 // Empty means allow all peers. Once configured, the list acts as an allowlist and only peers whose
 // DNS SAN matches at least one configured entry for that protocol are allowed.
@@ -739,8 +775,14 @@ DECLARE_mInt32(async_reply_timeout_s);
 DECLARE_Int64(load_data_reserve_hours);
 // log error log will be removed after this time
 DECLARE_mInt64(load_error_log_reserve_hours);
-// error log size limit, default 200MB
+// Bytes retained per load error record, excluding the truncation marker and newline.
 DECLARE_mInt64(load_error_log_limit_bytes);
+
+// Dedicated load cancellation workers, default 32. Must be positive; requires a restart.
+DECLARE_Int32(brpc_load_light_work_pool_threads);
+// Queue capacity for the dedicated load cancellation pool.
+// -1 selects max(1024, CPU cores * 32) queued requests. Requires a restart.
+DECLARE_Int32(brpc_load_light_work_pool_max_queue_size);
 
 // be brpc interface is classified into two categories: light and heavy
 // each category has diffrent thread number
@@ -900,14 +942,6 @@ DECLARE_mInt32(max_consumer_num_per_group);
 // the max size of thread pool for routine load task.
 // this should be larger than FE config 'max_routine_load_task_num_per_be' (default 5)
 DECLARE_Int32(max_routine_load_thread_pool_size);
-
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DECLARE_mInt32(max_memory_sink_batch_count);
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DECLARE_mInt32(scan_context_gc_interval_min);
 
 // es scroll keep-alive
 DECLARE_String(es_scroll_keepalive);
@@ -1163,6 +1197,8 @@ DECLARE_mInt32(in_memory_file_size);
 
 // Max size of parquet page header in bytes
 DECLARE_mInt32(parquet_header_max_size_mb);
+// Max size of parquet file metadata in bytes
+DECLARE_mInt64(parquet_metadata_size_limit);
 // Max buffer size for parquet row group
 DECLARE_mInt32(parquet_rowgroup_max_buffer_mb);
 // Max buffer size for parquet chunk column
@@ -1194,7 +1230,9 @@ DECLARE_Int32(min_s3_file_system_thread_num);
 DECLARE_Int32(max_s3_file_system_thread_num);
 
 // Thread pool for S3 reads in cross-CG peer winner race.
-// Max should match max_concurrent_peer_races so the pool never fills up under normal operation.
+// Effective max threads = max(max_peer_race_s3_thread_num, max_concurrent_peer_races) at startup,
+// so every race slot has a thread; setting it below max_concurrent_peer_races has no effect.
+// Changing max_concurrent_peer_races at runtime does not resize the pool.
 DECLARE_Int32(min_peer_race_s3_thread_num);
 DECLARE_Int32(max_peer_race_s3_thread_num);
 
@@ -1262,7 +1300,8 @@ DECLARE_String(python_conda_root_path);
 DECLARE_String(python_venv_root_path);
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DECLARE_String(python_venv_interpreter_paths);
-// max python processes in global shared pool, each version can have up to this many processes
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DECLARE_mInt32(max_python_process_num);
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 DECLARE_mInt64(python_udf_processes_memory_limit_bytes);
@@ -1276,6 +1315,24 @@ DECLARE_Bool(enable_debug_points);
 
 DECLARE_Int32(pipeline_executor_size);
 DECLARE_Int32(blocking_pipeline_executor_size);
+
+// Lance shared session and optional Foyer data-file cache.
+DECLARE_Int64(lance_index_cache_size_bytes);
+DECLARE_Int64(lance_metadata_cache_size_bytes);
+// Runtime BTree selection uses page metadata and preserves the explicit fragment domain.
+DECLARE_Bool(enable_lance_scalar_index_auto_selection);
+DECLARE_Bool(enable_lance_data_cache);
+DECLARE_String(lance_data_cache_path);
+DECLARE_Int64(lance_data_cache_disk_capacity_bytes);
+DECLARE_Int64(lance_data_cache_read_block_size_bytes);
+DECLARE_Int64(lance_data_cache_memory_capacity_bytes);
+
+// I/O buffering budget per Lance scanner, applied when a new scanner is created.
+DECLARE_mInt64(lance_io_buffer_size_bytes);
+
+// Read-ahead limits per Lance scanner, applied when a new scanner is created.
+DECLARE_mInt32(lance_batch_readahead);
+DECLARE_mInt32(lance_fragment_readahead);
 
 // block file cache
 DECLARE_Bool(enable_file_cache);
@@ -1306,6 +1363,14 @@ DECLARE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent);
 DECLARE_mInt32(file_cache_evict_in_advance_interval_ms);
 DECLARE_mInt64(file_cache_evict_in_advance_batch_bytes);
 DECLARE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold);
+// Max LRU entries one cache reservation examines while holding the cache lock, across all of its
+// eviction scans (the other queues by time and by size, its own queue, and the query's own queue
+// under enable_file_cache_query_limit); evict-in-advance passes are reservations too. When the
+// budget runs out before enough space is found, the reservation fails and the block is not
+// cached. A get_or_set over several blocks reserves, and gets a budget, per block. <= 0 means
+// unbounded. The startup async-load path is not bounded by it. Entries a scan skips because
+// they are in use are moved to the end of their queue, so later reservations get past them.
+DECLARE_mInt64(file_cache_evict_max_scan_entries);
 DECLARE_mBool(enable_read_cache_file_directly);
 DECLARE_Bool(file_cache_enable_evict_from_other_queue_by_size);
 DECLARE_mBool(enbale_dump_error_file);
@@ -1337,21 +1402,29 @@ DECLARE_mInt64(file_cache_background_block_lru_update_queue_max_size);
 DECLARE_mBool(enable_file_cache_async_touch_on_get_or_set);
 DECLARE_mBool(enable_reader_dryrun_when_download_file_cache);
 DECLARE_mInt64(file_cache_background_monitor_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_gc_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_info_update_interval_ms);
-DECLARE_mInt64(file_cache_background_tablet_id_flush_interval_ms);
+// How long a tablet's file cache TTL policy may go without being confirmed from its meta before
+// it is fetched again. Loaded tablets confirm it on every meta sync.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_interval_s);
+// The most tablet policies fetched per second.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_batch);
+// The queue sweep moves blocks between the TTL queue and their class queue when their tablet's
+// TTL changed or ran out. Each cache path scans at most this many blocks per one-second round.
+DECLARE_mInt64(file_cache_queue_sweep_batch_blocks);
 DECLARE_Int32(file_cache_downloader_thread_num_min);
 DECLARE_Int32(file_cache_downloader_thread_num_max);
 // used to persist lru information before be reboot and load the info back
 DECLARE_mInt64(file_cache_background_lru_dump_interval_ms);
 // dump queue only if the queue update specific times through several dump intervals
 DECLARE_mInt64(file_cache_background_lru_dump_update_cnt_threshold);
+// max LRU entries to dump for each queue, 0 disables LRU log recording, dumping and restoring
 DECLARE_mInt64(file_cache_background_lru_dump_tail_record_num);
 DECLARE_mInt64(file_cache_background_lru_log_queue_max_size);
 DECLARE_mInt64(file_cache_background_lru_log_replay_interval_ms);
 DECLARE_mBool(enable_evaluate_shadow_queue_diff);
 
 DECLARE_mBool(file_cache_enable_only_warm_up_idx);
+
+DECLARE_mDouble(file_cache_io_adaptor_skip_read_factor);
 
 // async file cache write
 DECLARE_mBool(enable_async_file_cache_write);
@@ -1372,18 +1445,73 @@ DECLARE_Bool(enable_inverted_index_cache_check_timestamp);
 DECLARE_mBool(enable_inverted_index_correct_term_write);
 DECLARE_Int32(inverted_index_fd_number_limit_percent); // 50%
 DECLARE_Int32(inverted_index_query_cache_shards);
+// When the candidate row bitmap of a segment scan is smaller than
+// num_rows * this ratio, it is pushed down into inverted index queries so
+// doc-list intersection and verification run only over the candidates
+// (see IndexQueryContext::candidate_rows). <= 0 disables the pushdown.
+DECLARE_mDouble(inverted_index_candidate_pushdown_ratio);
+double get_inverted_index_candidate_pushdown_ratio();
 
 // inverted index match bitmap cache size
 DECLARE_String(inverted_index_query_cache_limit);
 
-// Process-wide emergency switch for CommonGrams query plans.
-DECLARE_mBool(enable_common_grams_query_plan);
 // Build-only CommonGrams kill switch. Logical index writers snapshot it at construction; changing
 // it affects only writers created after the transition and never changes query/cache semantics.
-DECLARE_mBool(enable_common_grams_index_build);
 // Release-calibrated query-planner coefficients. Both remain mutable for controlled recalibration.
-DECLARE_mInt32(common_grams_plan_cost_ratio_percent);
-DECLARE_mInt32(common_grams_position_verify_factor);
+
+// Whether LIKE/REGEXP tries to compile a constant pattern into a gram boolean query pushed down
+// to a gram-family inverted index (master switch). Turning it off behaves as if the index did
+// not exist -- it only gives up the speedup, it never changes query results.
+//
+// A pattern is compiled against the gram scheme the segment itself carries, read back from the
+// core metadata of the physical index the query is about to read, so the scheme can never
+// disagree with the one the writer used -- a policy that was dropped and recreated with different
+// properties does not affect segments already written.
+DECLARE_mBool(enable_gram_index_regexp);
+
+// Cost gate for the gram boolean query, in basis points (1/10000) of a segment's rows: give up
+// pruning once the candidate set is larger than that share. 0 disables the gate, 10000 or more can
+// never fire. This is a COST switch, never a semantic one -- a gram index only produces a superset
+// of the candidate rows and the expression above re-verifies each of them, so giving up means the
+// query returns the whole docid range of the segment and prunes nothing. It can therefore only
+// cost speed, never correctness, whatever value it is set to.
+//
+// The unit is basis points rather than percent because the useful range is far below one percent.
+// Pruning only pays when the surviving candidates are sparse enough that whole pages of the column
+// can be skipped: with B rows per remote read unit and candidates spread uniformly, the fraction of
+// units still touched is 1 - (1 - C/N)^B, which is already ~1 by C/N = 1%. Measured on a 34.46M row
+// httplogs table against remote object storage, cold-read speedup by candidate count was 14.1x at
+// 2 candidates, 5.5x at 128, 1.5x at 25K, 1.2x at 46K, and turned into a regression from 56K
+// upwards, bottoming out at 0.70x. 15 bp (0.15%) is the largest share that admitted no regression
+// in that sweep while keeping every double-digit win.
+DECLARE_mInt32(gram_index_max_candidate_ratio_bp);
+
+// Row floor below which the candidate ratio gate above is not applied at all. A small segment's
+// entire gram index is a few KB and one or two requests, so giving up there saves nothing
+// measurable while throwing away the pruning the index really does deliver; the ratio only starts
+// to mean something at a size where the skipped index IO can outweigh the rows it stops
+// eliminating. The default is one Roaring container's worth of rows (65536). 0 applies the ratio
+// at every segment size.
+DECLARE_mInt32(gram_index_candidate_ratio_min_rows);
+
+// Adaptive gram density: solve the boundary rate from each segment's own bytes instead of
+// taking the rate configured on the tokenizer.
+//
+// A configured rate cannot mean the same thing on two columns. Measured at a nominal 0.25 the
+// realised grams per byte were 0.204 on log text, 0.287 on URL paths and 0.182 on agent
+// traces, and the coverage it bought ranged from 91.7% of 12-byte literals to 98.9% -- under
+// serving one column while overpaying on another, in every posting list. Solving instead
+// makes the promise the constant and the rate the variable.
+DECLARE_mBool(enable_gram_index_adaptive_density);
+// The promise the solve keeps, not a tuning pair: literals of at least this many bytes are
+// findable, for this share of the column's own windows of that length. Both are dimensionless
+// and the same on every dataset; what varies is the density they resolve to.
+DECLARE_mInt32(gram_index_min_literal_bytes);
+DECLARE_mInt32(gram_index_density_coverage_permille);
+// How much of a segment is held back to solve on. The sample is buffered rather than
+// tokenized, so this is a transient memory cost and a bound on how long the write path waits
+// before it can cut anything; the histogram behind the solve is a fixed 256 KB regardless.
+DECLARE_mInt64(gram_index_density_sample_bytes);
 
 // condition cache limit
 DECLARE_Int16(condition_cache_limit);
@@ -1396,70 +1524,44 @@ DECLARE_Int32(ann_index_result_cache_stale_sweep_time_sec);
 // inverted index
 DECLARE_mDouble(inverted_index_ram_buffer_size);
 DECLARE_mInt32(inverted_index_max_buffered_docs);
-// G16-c: whether plain positions-tier (non-scoring) SNII indexes lay out freq
-// regions. Freq serves ONLY BM25 scoring (no production caller yet), so the
-// default (false) drops the layout; scoring-config indexes always keep freq.
-// Write-side only; segments are self-describing either way.
-DECLARE_mBool(snii_positions_index_write_freq);
 // G16-h: zstd levels for SNII dict blocks / prx windows. Default 3 (the
 // all-level-3 evaluation showed level 9 buys <=6.3% index size for 17-24%
 // import CPU; see the DEFINEs in config.cpp).
 DECLARE_mInt32(snii_dict_block_zstd_level);
 DECLARE_mInt32(snii_prx_zstd_level);
+// A .prx window is stored zstd-compressed only if that frame is smaller than the PFOR one by at
+// least this percentage; 0 picks the smaller frame. Negative (the default) lets each index choose
+// within a size budget. Affects segments written from now on.
+DECLARE_mInt32(snii_prx_zstd_min_saving_percent);
 // Patch C: prx zstd level for DIRECT-LOAD segments only (default 3, cheaper
 // import); compaction rewrites at snii_prx_zstd_level so settled segments are
 // unaffected. Full contract at the DEFINE in config.cpp.
 DECLARE_mInt32(snii_prx_zstd_level_direct_load);
+// A SNII batch read of at most this many physical segments (and 256 KiB) is read on the calling
+// thread when the index file is on the local filesystem and recent small reads were fast, i.e. hit
+// the page cache. 0 always fans out to the buffered-reader prefetch pool.
+DECLARE_mInt32(snii_inline_read_max_segments);
 // G16-d: target SNII dict block size in bytes; 0 = format default (64 KiB).
 // Bigger blocks -> better per-block zstd on the dict region, larger cold
 // fetch+decompress unit per dict-block miss. Write side only.
 DECLARE_mInt32(snii_target_dict_block_bytes);
-// PROCESS-WIDE share for SNII index-build RAM, as a PERCENT of the process
-// memory limit -- the index-build analogue of
-// load_process_max_memory_limit_percent. The per-writer
-// inverted_index_ram_buffer_size is a reclaimable-buffer spill threshold, not a
-// hard cap on persistent vocabulary bytes: a concurrent load keeps (tablets x
-// concurrency) writers alive at once, none of which may reach that threshold,
-// while their SUM can still be large. Once live SNII index-build memory
-// (ingestion plus index-merge compaction) crosses this share, the writers
-// holding the largest reclaimable posting arenas are asked to spill early
-// (async-safe advisory requests, honored on each writer's own thread; output
-// stays byte-identical). Read at every decision, so a change takes effect
-// immediately for writers that are already running.
-//
-// 0 disables SNII's own share trigger; the process-level backstops (system
-// available memory below its warning water mark, process usage above the soft
-// limit) still apply.
-//
-// FLOORED AGAINST inverted_index_ram_buffer_size: the share is never less than
-// four writers' worth of the per-writer spill threshold. A smaller share would
-// put a small BE permanently over it as soon as two writers exist -- unrelievable
-// back-pressure rather than a limit -- because the per-writer threshold is what
-// one writer may hold before it spills on its own.
+// Write the SNII DICT gram summary, which lets a wildcard or regexp expansion skip the
+// dictionary blocks without the literal it must find. Write side only; segments without
+// one are walked in full.
+DECLARE_mBool(snii_dict_gram_summary);
+// Maximum process-memory share for SNII index builds. Above this share, writers with reclaimable posting arenas receive spill requests; zero disables the share trigger but keeps process-pressure backstops.
 DECLARE_mInt32(snii_index_build_max_memory_limit_percent);
-// G09 forced-spill floor: minimum reclaimable posting-arena bytes a SNII
-// writer must hold before a process-wide forced-spill request is honored, and
-// before the global limiter selects it as a spill victim. A forced spill
-// reclaims ONLY the posting arena -- the persistent vocab / pair-map
-// structures survive it -- so honoring below a real floor degenerates into a
-// storm of tiny runs whenever the memory over the share is dominated by
-// persistent bytes (each run then costs a file, a sort and a merge-fd for
-// near-zero memory relief). THIS FLOOR, not any judgement about whether the
-// overage is reachable, is what bounds forced spilling: it caps the cost at one
-// >= floor-sized run per floor of arena growth per writer. Forced spilling
-// therefore reclaims SPILLABLE memory only, never persistent memory.
-// Default 64 MiB.
+// Minimum reclaimable posting-arena size for a forced spill. Smaller requests remain pending.
 DECLARE_mInt64(snii_forced_spill_min_arena_bytes);
-// G09 run-file cap: maximum spill-run files one SNII writer may accumulate;
-// on the next spill past the cap, the existing runs are merge-compacted into
-// a single run first (term stream unchanged). Bounds the final k-way merge's
-// fan-in and, decisively, its simultaneously-open file descriptors -- every
-// run of a buffer is reopened and held open for the whole merge, so unbounded
-// run counts across ~100 concurrent writers can exhaust the BE nofile rlimit
-// ("Too many open files" at run reopen). 0 disables the cap. Default 64.
+// Additional cap on active merge inputs, with a minimum of two. Zero retains workspace and file descriptor limits.
 DECLARE_mInt32(snii_spill_max_run_files_per_buffer);
+// Shared hard posting-workspace budget, captured by new ingestion/compaction
+// reporters. Positive bytes; default 32 MiB. High ZSTD levels may need more.
+DECLARE_mInt64(snii_postings_workspace_bytes);
 // dict path for chinese analyzer
 DECLARE_String(inverted_index_dict_path);
+// The kuromoji (Japanese) analyzer
+DECLARE_mBool(enable_kuromoji_analyzer);
 DECLARE_Int32(inverted_index_read_buffer_size);
 // tree depth for bkd index
 DECLARE_Int32(max_depth_in_bkd_tree);
@@ -1471,6 +1573,20 @@ DECLARE_mBool(debug_inverted_index_compaction);
 DECLARE_mBool(inverted_index_ram_dir_enable);
 // wheather index by RAM directory when base compaction
 DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
+// Norms cost one byte per segment row, including rows that hold no value for the field. A segment
+// holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
+DECLARE_mBool(inverted_index_skip_norms_for_variant);
+// This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
+// only rows that hold the path need a norm byte. Scores stay the same.
+// Sparse norms can save space when few rows contain the path. When most rows contain it,
+// the bitmap can make sparse norms larger than dense norms.
+// Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
+// on-disk flag to read them even with the setting off. Older BEs without sparse norms support
+// see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
+// have been upgraded to support sparse norms.
+DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);
 
@@ -1504,6 +1620,8 @@ DECLARE_mInt32(estimated_mem_per_column_reader);
 
 // enable binlog
 DECLARE_Bool(enable_feature_binlog);
+// enable changelog
+DECLARE_Bool(enable_feature_changelog);
 
 // enable set in BitmapValue
 DECLARE_Bool(enable_set_in_bitmap_value);
@@ -1554,15 +1672,14 @@ DECLARE_mInt64(auto_inc_low_water_level_mark_size_ratio);
 DECLARE_mInt64(auto_inc_fetch_thread_num);
 // Max connection cache num for point lookup queries
 DECLARE_mInt64(lookup_connection_cache_capacity);
+// Number of reusable result blocks retained by each point lookup cache entry, in [1, 32].
+DECLARE_mInt32(lookup_connection_cache_block_pool_size);
+size_t get_lookup_connection_cache_block_pool_size();
 
 // level of compression when using LZ4_HC, whose defalut value is LZ4HC_CLEVEL_DEFAULT
 DECLARE_mInt64(LZ4_HC_compression_level);
 // Max json key length in bytes when parsing json into variant subcolumns/jsonb.
 DECLARE_mInt32(variant_max_json_key_length);
-// Treat invalid json format str as string, instead of throwing exception if false
-DECLARE_mBool(variant_throw_exeception_on_invalid_json);
-// Enable duplicate path check when parsing json into variant subcolumns/jsonb.
-DECLARE_mBool(variant_enable_duplicate_json_path_check);
 // Controls storage-layer parse target for plain non-doc VARIANT columns:
 // 0 = auto, 1 = force parse-time subcolumns, 2 = force doc-value KV staging.
 DECLARE_mInt32(variant_storage_parse_mode);
@@ -1583,6 +1700,10 @@ DECLARE_mBool(enable_mow_compaction_correctness_check_core);
 DECLARE_mBool(enable_mow_compaction_correctness_check_fail);
 // rowid conversion correctness check when compaction for mow table
 DECLARE_mBool(enable_rowid_conversion_correctness_check);
+// Enable compression for eligible compactions above the dense-memory threshold.
+DECLARE_mBool(enable_compressed_rowid_conversion);
+// Nonnegative byte threshold for physical input rows * 8; 0 compresses any nonempty mapping.
+DECLARE_mInt64(compressed_rowid_conversion_threshold_bytes);
 // missing rows correctness check when compaction for mow table
 DECLARE_mBool(enable_missing_rows_correctness_check);
 // When the number of missing versions is more than this value, do not directly
@@ -1601,6 +1722,8 @@ DECLARE_mBool(enable_mow_get_agg_by_cache);
 DECLARE_mBool(enable_mow_get_agg_correctness_check_core);
 DECLARE_mBool(enable_agg_and_remove_pre_rowsets_delete_bitmap);
 DECLARE_mBool(enable_check_agg_and_remove_pre_rowsets_delete_bitmap);
+DECLARE_mBool(enable_remove_agg_pre_rowsets_delete_bitmap_by_keys);
+DECLARE_mBool(enable_remove_pre_rowsets_delete_bitmap_by_keys);
 
 // The secure path with user files, used in the `local` table function.
 DECLARE_String(user_files_secure_path);
@@ -1639,6 +1762,10 @@ DECLARE_mInt32(group_commit_queue_mem_limit);
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
+// Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
+DECLARE_Bool(group_commit_wal_sync_before_ack);
+// Positive startup limit for WAL sync workers shared across all WALs on a BE (default 8).
+DECLARE_Int32(group_commit_wal_sync_max_threads);
 // Max WAL count for one table before rejecting async group commit loads. 0 means no limit.
 DECLARE_mInt32(group_commit_max_wal_num_per_table);
 // Max time(ms) to wait for creating group commit plan fragment. 0 means no timeout.
@@ -1704,19 +1831,51 @@ DECLARE_mDouble(high_disk_avail_level_diff_usages);
 // create tablet in partition random robin idx lru size, default 10000
 DECLARE_Int32(partition_disk_index_lru_size);
 DECLARE_String(spill_storage_root_path);
-// Spill storage limit specified as number of bytes
+// Spill storage limit of each local spill path, specified as number of bytes
 // ('<int>[bB]?'), megabytes ('<float>[mM]'), gigabytes ('<float>[gG]'),
 // or percentage of capaity ('<int>%').
 // Defaults to bytes if no unit is given.
 // Must larger than 0.
 // If specified as percentage, the final limit value is:
 //   disk_capacity_bytes * storage_flood_stage_usage_percent * spill_storage_limit
+// It does not apply to the object storage store of spill_storage_type=remote, which is bounded by
+// spill_storage_limit_bytes only.
 DECLARE_String(spill_storage_limit);
+// Upper bound, in bytes, of the spill data kept by each spill store: every local spill path
+// and the object storage store of spill_storage_type=remote are limited separately. For a local
+// path the effective limit is the smaller of this and spill_storage_limit, which always
+// applies. 0 means no byte limit (a local path is then bounded by spill_storage_limit only,
+// object storage is unbounded).
+DECLARE_mInt64(spill_storage_limit_bytes);
 DECLARE_mInt32(spill_gc_interval_ms);
 DECLARE_mInt32(spill_gc_work_time_ms);
 // Maximum size of each spill part file before rotation (bytes). Default 1GB.
 DECLARE_mInt64(spill_file_part_size_bytes);
 DECLARE_Int64(spill_in_paused_queue_timeout_ms);
+// Where spill data is written: "local" (spill_storage_root_path) or "remote" (the storage vault of a
+// cloud instance). Remote spill is cloud-mode only; the old "s3" value is rejected.
+DECLARE_String(spill_storage_type);
+// Remote spill settings use the spill_remote_* prefix; migrate any pre-release spill_s3_* keys.
+// Storage vault ID (not the vault name) used by spill when remote spill is enabled. When
+// empty, an instance without storage vaults uses its latest object storage and an instance
+// with storage vaults uses the S3 vault with the largest ID (the newest one), so that changing
+// the default vault does not move spill. Files already spilled stay on the vault they were
+// written to until they are deleted.
+DECLARE_String(spill_remote_storage_vault_id);
+// Back-pressure threshold for spill uploads to object storage: spill writers pause before
+// appending another serialized block to object storage while the S3 upload queue (shared with
+// every other S3 writer of this BE) holds at least this many bytes of buffers waiting for an
+// upload thread, every buffer counted as s3_write_buffer_size. It slows down a spill that
+// produces data faster than object storage takes it, but is not a hard memory limit: buffers
+// being uploaded by a thread and buffers still being filled by open writers are not counted,
+// the buffers of one block each concurrently appending writer may add after the check and the
+// final buffer of every part are queued without waiting for the check.
+DECLARE_mInt64(spill_remote_max_inflight_upload_bytes);
+// Upper bound of one object-storage read of spill data. Adjacent spilled blocks are coalesced
+// into one GET of at most this size (further capped by the query's spill_buffer_size_bytes);
+// a single block larger than it is still read whole. 0 reads the part footer exactly and
+// every block with its own GET.
+DECLARE_mInt64(spill_remote_read_coalesce_bytes);
 DECLARE_Int64(wait_cancel_release_memory_ms);
 
 DECLARE_mBool(check_segment_when_build_rowset_meta);
@@ -1766,6 +1925,11 @@ DECLARE_String(tmp_file_dir);
 // the directory for storing the trino-connector plugins.
 DECLARE_String(trino_connector_plugin_dir);
 
+DECLARE_String(jni_plugin_dir);
+DECLARE_String(jni_plugin_hadoop_conf_dir);
+DECLARE_String(jni_plugin_fs_dir);
+DECLARE_Bool(java_plugin_warmup);
+
 // the file paths(one or more) of CA cert, splite using ";" aws s3 lib use it to init s3client
 DECLARE_mString(ca_cert_file_paths);
 
@@ -1785,8 +1949,12 @@ DECLARE_mInt64(hive_sink_max_file_size);
 /** Iceberg sink configurations **/
 DECLARE_mInt64(iceberg_sink_max_file_size);
 
-/** Paimon file system configurations **/
-DECLARE_Strings(paimon_file_system_scheme_mappings);
+/** Paimon sink configurations **/
+// Hard upper bound for Doris-managed Paimon write-buffer memory per JNI writer.
+DECLARE_mInt64(paimon_jni_writer_memory_pool_limit_bytes);
+// Fixed reservation budget, not an actual-allocation or RSS limit.
+DECLARE_mInt64(paimon_rust_writer_memory_limit_bytes);
+DECLARE_mInt32(paimon_rust_writer_max_concurrency);
 
 // Number of open tries, default 1 means only try to open once.
 // Retry the Open num_retries time waiting 100 milliseconds between retries.
@@ -1794,6 +1962,9 @@ DECLARE_mInt32(thrift_client_open_num_tries);
 
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DECLARE_String(s3_client_http_scheme);
+
+// Allow the AWS SDK HTTP transport to automatically follow redirects for BE S3 clients.
+DECLARE_Bool(s3_client_follow_redirects);
 
 DECLARE_mBool(ignore_schema_change_check);
 
@@ -1812,6 +1983,34 @@ DECLARE_mInt32(segment_file_cache_consume_rowids_batch_size);
 DECLARE_mBool(enable_query_segment_file_cache_prefetch);
 // Number of blocks to prefetch ahead in segment iterator for query
 DECLARE_mInt32(query_segment_file_cache_prefetch_block_size);
+// Opt-in interval/lifecycle diagnostics, buffered and written to separate JSONL files.
+DECLARE_mBool(enable_read_io_trace);
+DECLARE_String(read_io_trace_dir);
+DECLARE_Int64(read_io_trace_flush_bytes);
+DECLARE_Int32(read_io_trace_flush_interval_ms);
+// Query-level resident read-ahead buffer limit
+DECLARE_Int64(read_ahead_max_bytes_per_query);
+// BE-level resident read-ahead buffer limit
+DECLARE_Int64(read_ahead_max_bytes_per_be);
+// Per-column eager read-ahead byte window
+DECLARE_mInt64(read_ahead_eager_window_bytes);
+// Per-column lazy read-ahead byte window
+DECLARE_mInt64(read_ahead_lazy_window_bytes);
+// Foreground file-range coalescing and cache-block completion policy
+DECLARE_mInt64(read_ahead_max_gap_bytes);
+DECLARE_mInt64(read_ahead_max_range_bytes);
+DECLARE_mDouble(read_ahead_max_read_amplification_ratio);
+DECLARE_mDouble(read_ahead_block_fill_min_coverage);
+// Background completion policy and BE-wide resource limits for partial File Cache blocks
+DECLARE_Int64(hole_fill_max_gap_bytes);
+DECLARE_Int64(hole_fill_max_range_bytes);
+DECLARE_Double(hole_fill_max_read_amplification_ratio);
+DECLARE_Int64(hole_fill_max_pending_bytes_per_be);
+DECLARE_mInt32(hole_fill_workers_per_be);
+// Pool threads for multi-range hole reads; single-range reads run on block workers.
+DECLARE_mInt32(hole_fill_remote_read_threads_per_be);
+// Minimum time queued partial blocks remain mergeable; applies to existing queued tasks.
+DECLARE_mInt32(hole_fill_merge_delay_ms);
 // Enable segment file cache block prefetch for compaction
 DECLARE_mBool(enable_compaction_segment_file_cache_prefetch);
 // Number of blocks to prefetch ahead in segment iterator for compaction
@@ -1953,16 +2152,19 @@ DECLARE_mInt64(load_reader_max_block_bytes);
 
 // Maximum number of OpenMP threads available for concurrent index builds.
 // -1 means auto: use 80% of detected CPU cores.
+// Auto sizing shares the CPU count captured on first use with ann_index_build_threads_per_task.
 DECLARE_Int32(omp_threads_limit);
+// OpenMP threads per ANN train/add call, capped by the global budget above.
+// -1 means auto: 1 thread below 32 available CPU cores, otherwise 4 threads.
+// The CPU count is captured once on first use and reused until BE restart.
+DECLARE_Int32(ann_index_build_threads_per_task);
 // The capacity of segment partial column cache, used to cache column readers for each segment.
 DECLARE_mInt32(max_segment_partial_column_cache_size);
-// Cache for ANN index IVF on-disk list data.
-// Default "70%" means 70% of total physical memory.
-DECLARE_String(ann_index_ivf_list_cache_limit);
-// Stale sweep time for ANN index IVF list cache in seconds.
-DECLARE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
+DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);
 DECLARE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction);
@@ -2116,6 +2318,17 @@ std::vector<std::vector<std::string>> get_config_info();
 Status set_fuzzy_configs();
 
 void update_config(const std::string& field, const std::string& value);
+
+void set_base_conf_path(const std::string& conf_path);
+std::string get_base_conf_path();
+void set_custom_conf_path(const std::string& conf_path);
+std::string get_custom_conf_path();
+
+// Read a single string config from the effective BE config files (be.conf overlaid by
+// be_custom.conf if present) without reloading unrelated in-memory configs.
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path = "",
+                                    const std::string& custom_conf_path = "");
 
 } // namespace config
 } // namespace doris

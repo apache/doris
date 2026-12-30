@@ -27,6 +27,7 @@
 #include "exprs/function/complex_hash_map_dictionary.h"
 #include "exprs/function/dictionary_factory.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
@@ -40,8 +41,8 @@ TEST(FunctionDictGetManyTest, test_without_dict_function) {
 
     FunctionContext fn_context {};
     fn_context._arg_types.resize(3);
-    std::vector<std::shared_ptr<doris::ColumnPtrWrapper>> constant_cols {
-            std::make_shared<doris::ColumnPtrWrapper>(
+    std::vector<std::shared_ptr<doris::ConstantExprResult>> constant_cols {
+            std::make_shared<doris::ConstantExprResult>(
                     ColumnHelper::create_column<DataTypeString>({"test"})),
     };
 
@@ -64,8 +65,8 @@ TEST(FunctionDictGetManyTest, test_without_dict_id) {
 
     FunctionContext fn_context {};
     fn_context._arg_types.resize(3);
-    std::vector<std::shared_ptr<doris::ColumnPtrWrapper>> constant_cols {
-            std::make_shared<doris::ColumnPtrWrapper>(
+    std::vector<std::shared_ptr<doris::ConstantExprResult>> constant_cols {
+            std::make_shared<doris::ConstantExprResult>(
                     ColumnHelper::create_column<DataTypeString>({"test"})),
     };
 

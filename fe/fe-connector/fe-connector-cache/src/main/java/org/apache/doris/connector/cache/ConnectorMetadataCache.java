@@ -20,14 +20,15 @@ package org.apache.doris.connector.cache;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ForkJoinPool;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
  * GENERIC (engine-agnostic) cross-query cache of a connector's derived metadata, keyed by a table identity plus
  * an optional MVCC coordinate ({@link ConnectorTableKey}) and holding an opaque value {@code V}. It is the generic
  * form of the hand-rolled iceberg caches (e.g. {@code IcebergPartitionCache}): same construction pattern (a
- * contextual-only, manual-miss-load {@link MetaCacheEntry}), same {@link CacheSpec} wiring, same invalidation style
+ * contextual-only, manual-miss-load {@link MetaCache}), same {@link CacheSpec} wiring, same invalidation style
  * — but keyed by the engine-agnostic {@link ConnectorTableKey} and holding an opaque {@code V} instead of an
  * engine-specific value, so it has no engine-specific imports and is shared by every connector. Consumers today:
  * the hive/iceberg/paimon derived partition-view caches (entry {@code "partition_view"}); a connector may hold
@@ -50,7 +51,8 @@ public final class ConnectorMetadataCache<V> {
     /** Default capacity, matching {@code IcebergPartitionCache}'s {@code DEFAULT_TABLE_CACHE_CAPACITY}. */
     static final long DEFAULT_CAPACITY = 1000L;
 
-    private final MetaCacheEntry<ConnectorTableKey, V> entry;
+    private final CatalogMetaCache owner;
+    private final MetaCache<ConnectorTableKey, V> entry;
 
     /**
      * @param engine    engine token for the {@code meta.cache.<engine>.<entry>.*} property namespace, e.g.
@@ -61,20 +63,45 @@ public final class ConnectorMetadataCache<V> {
      *                  {@code null}, treated as empty (defaults apply).
      */
     public ConnectorMetadataCache(String engine, String entryName, Map<String, String> props) {
+        this(CatalogMetaCache.unmanaged(), engine + "." + entryName, engine, entryName, props);
+    }
+
+    public ConnectorMetadataCache(
+            CatalogMetaCache owner, String cacheName, String engine, String entryName, Map<String, String> props) {
+        this(owner, cacheName, engine, entryName, props,
+                key -> ScopePath.table(key.getDb(), key.getTable()));
+    }
+
+    public ConnectorMetadataCache(CatalogMetaCache owner, String cacheName, String engine, String entryName,
+            Map<String, String> props, Function<ConnectorTableKey, ScopePath> scopeResolver) {
+        this(owner, cacheName, engine, entryName, props, scopeResolver, MetaCacheSizeEstimators.reflective());
+    }
+
+    public ConnectorMetadataCache(CatalogMetaCache owner, String cacheName, String engine, String entryName,
+            Map<String, String> props, Function<ConnectorTableKey, ScopePath> scopeResolver,
+            MetaCacheSizeEstimator<ConnectorTableKey, V> sizeEstimator) {
+        this.owner = Objects.requireNonNull(owner, "owner can not be null");
         Objects.requireNonNull(engine, "engine can not be null");
         Objects.requireNonNull(entryName, "entryName can not be null");
         Map<String, String> properties = props == null ? Collections.emptyMap() : props;
         CacheSpec spec = CacheSpec.fromProperties(properties, engine, entryName,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, DEFAULT_CAPACITY));
-        // contextual-only (loader == null, supplied per-call by get()) + manual-miss-load, no auto-refresh --
-        // identical shape to IcebergPartitionCache / MaxComputePartitionCache's entry construction.
-        this.entry = new MetaCacheEntry<>(engine + "." + entryName, null, spec,
-                ForkJoinPool.commonPool(), false, true, 0L, true);
+        MetaCacheDefinition.Builder<ConnectorTableKey, V> builder = MetaCacheDefinition
+                .<ConnectorTableKey, V>builder(cacheName, spec, scopeResolver)
+                .budgetGroup(entryName);
+        if (sizeEstimator != null) {
+            builder.sizeEstimator(sizeEstimator);
+        }
+        this.entry = owner.create(builder.build());
     }
 
     /** Caching is on only when the resolved {@link CacheSpec} is effectively enabled (see {@link #entry}'s spec). */
     public boolean isEnabled() {
-        return entry.stats().isEffectiveEnabled();
+        return entry.isEnabled();
+    }
+
+    public boolean isWeightBounded() {
+        return entry.isWeightBounded();
     }
 
     /**
@@ -87,25 +114,42 @@ public final class ConnectorMetadataCache<V> {
         return entry.get(key, ignored -> loader.get());
     }
 
+    /**
+     * Like {@link #get(ConnectorTableKey, Supplier)}, for a value derived from another cached value (its source).
+     * {@code isCurrent} tells whether a value was derived from the source the caller holds, which {@code loader}
+     * derives it from; one that was not is dropped and loaded again. So a derived value follows its source and has
+     * no freshness of its own: whatever its TTL, and however a reload or an invalidation of the source interleaves
+     * with this call, the caller gets a value of its own source. Callers holding the same source share one load.
+     */
+    public V get(ConnectorTableKey key, Predicate<V> isCurrent, Supplier<V> loader) {
+        Objects.requireNonNull(isCurrent, "isCurrent can not be null");
+        V value = get(key, loader);
+        if (isCurrent.test(value)) {
+            return value;
+        }
+        entry.compareAndSet(key, value, null);
+        V reloaded = get(key, loader);
+        // Another caller, holding another source, can have loaded meanwhile: serve this one without caching.
+        return isCurrent.test(reloaded) ? reloaded : loader.get();
+    }
+
     /** Evicts every cached snapshot/schema entry of one (db, table). Backs REFRESH TABLE / table-level invalidation. */
     public void invalidateTable(String db, String table) {
-        entry.invalidateIf(key -> key.matches(db, table));
+        owner.invalidateTable(db, table);
     }
 
     /** Evicts every cached entry of one db (all its tables). Backs REFRESH DATABASE / db-level invalidation. */
     public void invalidateDb(String db) {
-        entry.invalidateIf(key -> key.matchesDb(db));
+        owner.invalidateDatabase(db);
     }
 
     /** Evicts every cached entry. Backs REFRESH CATALOG. */
     public void invalidateAll() {
-        entry.invalidateAll();
+        owner.invalidateCatalog();
     }
 
     /** Test-only: current number of cached entries (accurate map membership, not Caffeine's estimate). */
     long size() {
-        int[] count = {0};
-        entry.forEach((key, value) -> count[0]++);
-        return count[0];
+        return entry.size();
     }
 }

@@ -175,9 +175,6 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
-            if (ctx.getConnectType() == ConnectContext.ConnectType.MYSQL && ctx.getMysqlChannel() != null) {
-                ctx.getMysqlChannel().reset();
-            }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()
                     .<PhysicalSink<?>>collect(PhysicalSink.class::isInstance)).stream().findAny();
             Preconditions.checkArgument(plan.isPresent(), "rewrite command must contain target table");
@@ -212,9 +209,9 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
         FastInsertIntoValuesPlanner planner = new FastInsertIntoValuesPlanner(
                 ctx.getStatementContext(), supportFastInsertIntoValues) {
             @Override
-            protected void doDistribute(boolean canUseNereidsDistributePlanner, ExplainLevel explainLevel) {
+            protected void doDistribute(ExplainLevel explainLevel) {
                 executorFactoryRef.set(selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf));
-                super.doDistribute(canUseNereidsDistributePlanner, explainLevel);
+                super.doDistribute(explainLevel);
             }
         };
 

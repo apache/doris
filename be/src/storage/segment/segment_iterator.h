@@ -61,7 +61,7 @@ namespace doris {
 
 class VExpr;
 class VExprContext;
-struct RowLocation;
+class SharedPredicate;
 
 namespace segment_v2 {
 
@@ -73,18 +73,13 @@ class SegmentIterator : public RowwiseIterator {
 public:
     // Within SegmentIterator, ColumnId means an ordinal in the read schema.
     // Storage UIDs and caller-visible Block positions are named explicitly.
-    SegmentIterator(std::shared_ptr<Segment> segment, ReadSchemaSPtr schema);
+    SegmentIterator(std::shared_ptr<Segment> segment, ReadSchemaSPtr schema,
+                    const StorageReadOptions& opts);
     ~SegmentIterator() override;
 
     [[nodiscard]] Status init_iterators();
     [[nodiscard]] Status init(const StorageReadOptions& opts) override;
     [[nodiscard]] Status next_batch(Block* block) override;
-
-    // Get current block row locations. This function should be called
-    // after the `next_batch` function.
-    // Only vectorized version is supported.
-    [[nodiscard]] Status current_block_row_locations(
-            std::vector<RowLocation>* block_row_locations) override;
 
     const ReadSchema& schema() const override { return *_schema; }
     uint64_t data_id() const override { return _segment->id(); }
@@ -125,8 +120,11 @@ private:
 
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
-    [[nodiscard]] Status _init_column_iterators();
+    // Bind shared query services before initializing the per-column read-ahead controllers.
+    [[nodiscard]] Status _init_column_iterators(uint64_t* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
+    // Pass the pruned row selection and dependency role to every independently planned column.
+    void _prepare_scan_read_ahead();
 
     // calculate row ranges that fall into requested key ranges using short key index
     [[nodiscard]] Status _get_row_ranges_by_keys();
@@ -144,6 +142,7 @@ private:
 
     // calculate row ranges that satisfy requested column conditions using various column index
     [[nodiscard]] Status _get_row_ranges_by_column_conditions();
+    [[nodiscard]] Status _apply_scan_restrictions();
     [[nodiscard]] Status _get_row_ranges_from_conditions(RowRanges* condition_row_ranges);
     [[nodiscard]] Status _apply_expr_zonemap_to_row_ranges(const VExprContextSPtrs& conjuncts,
                                                            rowid_t min_rowid,
@@ -154,7 +153,16 @@ private:
             std::vector<std::shared_ptr<ColumnPredicate>>& remaining_predicates,
             bool* continue_apply);
     [[nodiscard]] Status _apply_ann_topn_predicate();
+
+    Status _update_topn_runtime_filter_ranges();
+    void _reset_range_iterator();
     [[nodiscard]] Status _apply_index_expr();
+    // Publish _row_bitmap as IndexQueryContext::candidate_rows when it is
+    // below the configured engage ratio; refreshed at conjunct boundaries as
+    // earlier index conjuncts shrink the bitmap. No-op once engaged.
+    void _refresh_candidate_pushdown();
+    // Intersect an approximate result and keep its expression for row evaluation.
+    bool _apply_approx_index_result(VExprContext* expr_ctx);
     // G02: true iff answering the single pushed-down MATCH predicate by its
     // match COUNT alone is indistinguishable from the row-accurate bitmap for
     // this COUNT_ON_INDEX scan (no deletes, no other filters, full row bitmap,
@@ -189,7 +197,8 @@ private:
 
     void _init_column_states();
     void _rebuild_scan_predicate_states();
-    void _mark_common_expr_states(const VExprSPtr& expr);
+    void _mark_common_expr_states(const VExprSPtr& expr, bool runtime_generated);
+    void _mark_common_expr_column(ColumnId ordinal, bool runtime_generated);
     Status _vec_init_lazy_materialization();
 
     uint32_t segment_id() const { return _segment->id(); }
@@ -197,8 +206,6 @@ private:
 
     [[nodiscard]] Status _read_columns_by_index(const std::vector<ColumnId>& read_ordinals,
                                                 uint32_t nrows_read_limit, uint16_t& nrows_read);
-    void _replace_version_col_if_needed(const std::vector<ColumnId>& ordinals, size_t num_rows);
-    void _update_tso_col_if_needed(const std::vector<ColumnId>& ordinals, size_t num_rows);
     Status _init_current_block(Block* block, std::vector<MutableColumnPtr>& non_pred_vector,
                                uint32_t nrows_read_limit);
     uint16_t _evaluate_vectorization_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
@@ -264,6 +271,9 @@ private:
 
     void _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
                                      uint16_t select_size);
+
+    // False for MoR and AGG keys: the merge above this iterator needs the real values.
+    bool _keys_type_allows_skipping_data() const;
 
     bool _need_read_data(ColumnId cid);
     bool _prune_column(ColumnId cid, MutableColumnPtr& column, size_t num_of_defaults);
@@ -341,6 +351,13 @@ private:
         // predicates, then only residual predicates after index evaluation.
         bool has_scan_pred = false;
         bool has_common_expr = false;
+        // Set when a pushed-down common expression was generated on BE at runtime
+        // (TopN filter or runtime filter) rather than by the FE planner. FE computes
+        // predicate access paths only from planner-visible predicates, so such an
+        // expression may touch nested fields that are not predicate paths. The column
+        // must then read all of its access paths before filtering instead of splitting
+        // lazy nested-column recovery.
+        bool has_runtime_common_expr = false;
         // Index evaluation sets this to false when it fully supplies the column result.
         // _need_read_data() applies the remaining read constraints.
         bool need_read_data = true;
@@ -358,8 +375,19 @@ private:
     std::vector<std::unique_ptr<IndexIterator>> _index_iterators;
     // after init(), `_row_bitmap` contains all rowid to scan
     roaring::Roaring _row_bitmap;
+    // Cardinality cached when the range iterator is created or rebuilt after TopN pruning.
+    uint64_t _row_bitmap_cardinality = 0;
     // an iterator for `_row_bitmap` that can be used to extract row range to scan
     std::unique_ptr<BitmapRangeIterator> _range_iter;
+    struct TopNRuntimeFilter {
+        std::shared_ptr<SharedPredicate> predicate;
+        uint64_t applied_version;
+        uint64_t last_update_rows = 0;
+    };
+    std::vector<TopNRuntimeFilter> _topn_runtime_filters;
+    uint64_t _topn_rows_read = 0;
+    // Forward: first unread rowid. Reverse: exclusive upper bound of unread rowids.
+    uint64_t _topn_read_position = 0;
     // the next rowid to read
     rowid_t _cur_rowid;
     // members related to lazy materialization read
@@ -403,10 +431,6 @@ private:
     StorageReadOptions _opts;
     // Adaptive batch size predictor; null when the feature is disabled.
     std::unique_ptr<AdaptiveBlockSizePredictor> _block_size_predictor;
-    // Build the AdaptiveBlockSizePredictor for this segment based on segment footer
-    // metadata for the projected output columns. Returns nullptr if the feature is
-    // disabled or the byte budget is non-positive.
-    std::unique_ptr<AdaptiveBlockSizePredictor> _make_block_size_predictor() const;
     // Snapshot of _opts.block_row_max at init time; used as the hard upper bound so that
     // dynamic adjustments never exceed the capacity of pre-allocated buffers.
     uint32_t _initial_block_row_max = 0;
@@ -428,8 +452,9 @@ private:
 
     io::FileReaderSPtr _file_reader;
 
-    // used for compaction, record selectd rowids of current batch
+    // Number of selected rows in the current batch.
     uint16_t _selected_size;
+    // Positions of selected rows within the current batch.
     std::vector<uint16_t> _sel_rowid_idx;
 
     // Rows already produced by this iterator. Used together with
@@ -484,6 +509,14 @@ private:
     bool _count_fastpath_hit = false;
     bool _count_emit_shortcut = false;
     uint64_t _count_emit_rows_remaining = 0;
+
+    // An indexed conjunct prefix emptied _row_bitmap, proving the WHOLE
+    // pushed-down conjunction false. Set by the _apply_index_expr short
+    // circuit when it consumes (clears) the remaining conjuncts, and read
+    // where an empty conjunct list would otherwise zero the condition-cache
+    // digest: the all-false result stays valid for the full conjunction, so
+    // it must remain cacheable.
+    bool _index_conjuncts_proved_empty = false;
     // Batch size for shortcut emission: VStatisticsIterator's
     // MAX_ROW_SIZE_IN_COUNT, the largest default-rows block shape already
     // proven through every consumer above the segment iterator by the plain

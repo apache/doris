@@ -23,8 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "common/factory_creator.h"
 #include "common/status.h"
-#include "format/generic_reader.h"
 #include "format/table/deletion_vector.h"
 #include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
@@ -38,11 +38,13 @@ struct IOContext;
 } // namespace io
 
 namespace doris {
+class TFileEncryptionInfo;
+class ShardedKVCache;
+
 Status validate_iceberg_deletion_vector_read_range(int64_t offset, int64_t size,
                                                    size_t& bytes_read);
 
-Status validate_paimon_deletion_vector_read_range(int64_t offset, int64_t length,
-                                                  size_t& bytes_read);
+Status validate_paimon_deletion_vector_read_range(int64_t offset, int64_t size);
 
 struct DeleteFileDesc {
     enum class Format {
@@ -54,10 +56,13 @@ struct DeleteFileDesc {
     std::string path = "";
     std::string fs_name = "";
     int64_t start_offset = 0;
+    // Paimon bitmap32 descriptor length excludes the length prefix and checksum.
     int64_t size = 0;
     int64_t file_size = -1;
     int64_t modification_time = 0;
     Format format = Format::PAIMON;
+    // Borrowed from the immutable split; its lifetime encloses this reader and its synchronous reads.
+    const TFileEncryptionInfo* encryption_info = nullptr;
 };
 
 class DeletionVectorReader {
@@ -66,8 +71,12 @@ class DeletionVectorReader {
 public:
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const TFileRangeDesc& range,
-                         io::IOContext* io_ctx)
-            : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
+                         io::IOContext* io_ctx, ShardedKVCache* cache = nullptr)
+            : _state(state),
+              _profile(profile),
+              _params(params),
+              _parent_io_ctx(io_ctx),
+              _cache(cache) {
         _desc = DeleteFileDesc {
                 .key = "",
                 .path = range.path,
@@ -80,8 +89,12 @@ public:
     }
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const DeleteFileDesc& desc,
-                         io::IOContext* io_ctx)
-            : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
+                         io::IOContext* io_ctx, ShardedKVCache* cache = nullptr)
+            : _state(state),
+              _profile(profile),
+              _params(params),
+              _parent_io_ctx(io_ctx),
+              _cache(cache) {
         _desc = desc;
         _init_io_context();
     }
@@ -89,6 +102,8 @@ public:
     DeletionVectorReader(const DeletionVectorReader&) = delete;
     DeletionVectorReader& operator=(const DeletionVectorReader&) = delete;
     Status open();
+    size_t file_size() const;
+    Status validate_file_range(size_t offset, size_t size) const;
     Status read_at(size_t offset, Slice result);
 
     // These are deliberately exposed separately from the decoded-DV cache counters. Local I/O is
@@ -102,6 +117,8 @@ private:
     void _init_io_context();
     void _merge_io_statistics();
     Status _create_file_reader();
+    Status _open_encryption();
+    Status _read_fully(size_t offset, Slice result);
 
 private:
     RuntimeState* _state = nullptr;
@@ -118,6 +135,7 @@ private:
     io::FileSystemProperties _system_properties;
     io::FileDescription _file_description;
     io::FileReaderSPtr _file_reader;
+    ShardedKVCache* _cache = nullptr;
     bool _is_opened = false;
 };
 } // namespace doris

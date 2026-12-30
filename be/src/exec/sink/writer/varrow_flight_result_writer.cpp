@@ -21,8 +21,12 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/internal_service.pb.h>
 
+#include <utility>
+
+#include "common/cast_set.h"
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
+#include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
@@ -50,10 +54,16 @@ Status GetArrowResultBatchCtx::on_data(const std::shared_ptr<Block>& block,
         size_t uncompressed_bytes = 0, compressed_bytes = 0;
         int64_t compressed_time = 0;
         SCOPED_TIMER(arrow_buffer->_serialize_batch_ns_timer);
-        RETURN_IF_ERROR(block->serialize(arrow_buffer->_be_exec_version, _result->mutable_block(),
-                                         &uncompressed_bytes, &compressed_bytes, &compressed_time,
-                                         arrow_buffer->_fragment_transmission_compression_type,
-                                         false));
+        auto status =
+                block->serialize(arrow_buffer->_be_exec_version, _result->mutable_block(),
+                                 &uncompressed_bytes, &compressed_bytes, &compressed_time,
+                                 arrow_buffer->_fragment_transmission_compression_type, false);
+        // The waiter is no longer queued. A failed serialization must still complete this RPC.
+        if (!status.ok()) {
+            _result->clear_block();
+            on_failure(status);
+            return status;
+        }
         COUNTER_UPDATE(arrow_buffer->_uncompressed_bytes_counter, uncompressed_bytes);
         COUNTER_UPDATE(arrow_buffer->_compressed_bytes_counter, compressed_bytes);
         _result->set_packet_seq(packet_seq);
@@ -79,6 +89,7 @@ Status GetArrowResultBatchCtx::on_data(const std::shared_ptr<Block>& block,
 }
 
 Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* arrow_schema) {
+    std::lock_guard<std::mutex> lock(_lock);
     if (!_status.ok()) {
         return _status;
     }
@@ -96,15 +107,44 @@ Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* 
                                              print_id(_fragment_id), _status));
 }
 
-Status ArrowFlightResultBlockBuffer::get_arrow_batch(std::shared_ptr<Block>* result) {
+ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
+                                                           std::shared_ptr<arrow::Schema> schema,
+                                                           int buffer_size)
+        : ResultBlockBuffer<GetArrowResultBatchCtx>(id, state, buffer_size),
+          _arrow_schema(std::move(schema)),
+          _profile("ResultBlockBuffer " + print_id(_fragment_id)),
+          _timezone_obj(state->timezone_obj()),
+          _query_id(state->query_id()),
+          _query_ctx(state->get_query_ctx() ? state->get_query_ctx()->weak_from_this()
+                                            : std::weak_ptr<QueryContext> {}) {
+    _serialize_batch_ns_timer = ADD_TIMER(&_profile, "SerializeBatchNsTime");
+    _uncompressed_bytes_counter = ADD_COUNTER(&_profile, "UncompressedBytes", TUnit::BYTES);
+    _compressed_bytes_counter = ADD_COUNTER(&_profile, "CompressedBytes", TUnit::BYTES);
+}
+
+void ArrowFlightResultBlockBuffer::cancel_query(const Status& reason) {
+    cancel(reason);
+    // The result buffer can be keyed by a fragment instance id rather than the query id.
+    // Keep only a weak query reference, and cancel outside the buffer/map locks.
+    if (auto query_ctx = _query_ctx.lock()) {
+        query_ctx->cancel(reason);
+    }
+}
+
+Status ArrowFlightResultBlockBuffer::get_arrow_batch(std::shared_ptr<Block>* result, bool* eos) {
+    *result = nullptr;
+    *eos = false;
     std::unique_lock<std::mutex> l(_lock);
     Defer defer {[&]() { _update_dependency(); }};
     if (!_status.ok()) {
         return _status;
     }
 
-    while (_result_batch_queue.empty() && _status.ok() && !_is_close) {
-        _arrow_data_arrival.wait_for(l, std::chrono::milliseconds(20));
+    if (!_arrow_data_arrival.wait_for(l, std::chrono::milliseconds(20), [&] {
+            return !_result_batch_queue.empty() || !_status.ok() || _is_close;
+        })) {
+        // Let the reader check RPC cancellation without treating an empty wait as EOF.
+        return Status::OK();
     }
 
     if (!_status.ok()) {
@@ -125,6 +165,7 @@ Status ArrowFlightResultBlockBuffer::get_arrow_batch(std::shared_ptr<Block>* res
 
     // normal path end
     if (_is_close) {
+        *eos = true;
         if (!_status.ok()) {
             return _status;
         }
@@ -175,6 +216,12 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
     RETURN_IF_ERROR(VExprContext::get_output_block_after_execute_exprs(_output_vexpr_ctxs,
                                                                        input_block, &block));
 
+    // Evaluate expressions in a dry run, but do not materialize an unsent result.
+    if (_is_dry_run) {
+        _written_rows += cast_set<int64_t>(block.rows());
+        return Status::OK();
+    }
+
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_sinker->mem_tracker());
         std::unique_ptr<MutableBlock> mutable_block =
@@ -188,15 +235,10 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
         uint64_t bytes_sent = output_block->bytes();
         {
             SCOPED_TIMER(_result_send_timer);
-            // If this is a dry run task, no need to send data block
-            if (!_is_dry_run) {
-                status = _sinker->add_batch(state, output_block);
-            }
+            status = _sinker->add_batch(state, output_block);
             if (status.ok()) {
                 _written_rows += num_rows;
-                if (!_is_dry_run) {
-                    _bytes_sent += bytes_sent;
-                }
+                _bytes_sent += bytes_sent;
             } else {
                 LOG(WARNING) << "append result batch to sink failed.";
             }

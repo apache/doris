@@ -18,14 +18,22 @@
 package org.apache.doris.connector.adbc;
 
 import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.function.Supplier;
 
 /**
@@ -36,6 +44,129 @@ import java.util.function.Supplier;
  * that only compared returned values would pass against a cache that never caches.
  */
 class AdbcMetadataCacheTest {
+
+    @Test
+    void managedCachesAccountAllPayloadsAndReleaseReservations() {
+        long baseline = MetaCacheGovernance.globalEstimatedWeight();
+        for (String limit : List.of("meta.cache.max-weight", "meta.cache.adbc.metadata.max-weight")) {
+            Map<String, String> properties = Map.of(limit, "1MB");
+            try (CatalogMetaCache owner = CatalogMetaCache.managed(91002L, "adbc", properties)) {
+                AdbcMetadataCache cache = new AdbcMetadataCache(owner, properties);
+                Counting<List<AdbcNamespace>> namespaces = new Counting<>(List.of(MAIN));
+                Counting<List<String>> names = new Counting<>(List.of("t1"));
+                Counting<Schema> schema = new Counting<>(new Schema(List.of(
+                        Field.nullable("payload", new ArrowType.Utf8())), Map.of("source", "adbc")));
+                for (int i = 0; i < 2; i++) {
+                    cache.namespaces(namespaces);
+                    cache.tableNames(MAIN, names);
+                    cache.tableSchema(MAIN_T1, schema);
+                }
+                Assertions.assertEquals(1, namespaces.calls);
+                Assertions.assertEquals(1, names.calls);
+                Assertions.assertEquals(1, schema.calls);
+                Assertions.assertEquals(List.of(owner), MetaCacheGovernance.catalogCaches(91002L));
+                owner.entries().values().forEach(entry -> {
+                    Assertions.assertTrue(entry.metrics().getEstimatedWeight() > 0);
+                    Assertions.assertEquals(0L, entry.metrics().getWeightRejectCount());
+                });
+                Assertions.assertTrue(MetaCacheGovernance.globalEstimatedWeight() > baseline);
+            }
+            Assertions.assertTrue(MetaCacheGovernance.catalogCaches(91002L).isEmpty());
+            Assertions.assertEquals(baseline, MetaCacheGovernance.globalEstimatedWeight());
+        }
+    }
+
+    @Test
+    void hotListingsAndSchemasAreRefreshedByTheCatalogReads() throws Exception {
+        // Values read again after the refresh interval are reloaded in the background by the connector's catalog
+        // reads, not the statement's; a table listing finds its remote namespace by the Doris database name first.
+        // MUTATION: no autoRefresh on the definitions -> nothing queued, the first values stay -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        Schema refreshedSchema = new Schema(List.of(Field.nullable("refreshed", new ArrowType.Utf8())));
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            AdbcMetadataCache cache = new AdbcMetadataCache(owner, Map.of(), new AdbcMetadataCache.CatalogReads() {
+                @Override
+                public List<AdbcNamespace> namespaces() {
+                    return List.of(MAIN, OTHER);
+                }
+
+                @Override
+                public List<String> tableNames(AdbcNamespace namespace) {
+                    Assertions.assertEquals(MAIN, namespace);
+                    return List.of("t1", "t2");
+                }
+
+                @Override
+                public Schema tableSchema(AdbcTableHandle handle) {
+                    Assertions.assertEquals(MAIN_T1.getRemoteTable(), handle.getRemoteTable());
+                    return refreshedSchema;
+                }
+            });
+            Schema first = new Schema(List.of(Field.nullable("first", new ArrowType.Utf8())));
+            cache.namespaces(() -> List.of(MAIN));
+            cache.tableNames(MAIN, () -> List.of("t1"));
+            cache.tableSchema(MAIN_T1, () -> first);
+            Thread.sleep(2);
+            Assertions.assertEquals(List.of(MAIN), cache.namespaces(() -> List.of(OTHER)));
+            Assertions.assertEquals(List.of("t1"), cache.tableNames(MAIN, () -> List.of("statement")));
+            Assertions.assertSame(first, cache.tableSchema(MAIN_T1, () -> first));
+            Assertions.assertEquals(3, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            Assertions.assertEquals(List.of(MAIN, OTHER), cache.namespaces(() -> List.of(OTHER)));
+            Assertions.assertEquals(List.of("t1", "t2"), cache.tableNames(MAIN, () -> List.of("statement")));
+            Assertions.assertSame(refreshedSchema, cache.tableSchema(MAIN_T1, () -> first));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    void wideSchemasAndLongNameListsAreCachedUnderAWeightLimit() {
+        // A walk of the whole value ran out of the 10,000-visit budget at about 2,500 Arrow fields or 10,000 names,
+        // so such a value was asked from the source on every statement once a weight limit was set. MUTATION:
+        // estimating the value as one graph -> two calls and a rejected admission -> red.
+        Map<String, String> properties = Map.of("meta.cache.max-weight", "64MB");
+        try (CatalogMetaCache owner = CatalogMetaCache.managed(91090L, "adbc", properties)) {
+            AdbcMetadataCache cache = new AdbcMetadataCache(owner, properties);
+            List<Field> fields = new ArrayList<>();
+            for (int i = 0; i < 3_000; i++) {
+                fields.add(Field.nullable("col_" + i, new ArrowType.Int(32, true)));
+            }
+            List<String> tableNames = new ArrayList<>();
+            for (int i = 0; i < 20_000; i++) {
+                tableNames.add("table_" + i);
+            }
+            Counting<Schema> schema = new Counting<>(new Schema(fields));
+            Counting<List<String>> names = new Counting<>(tableNames);
+            for (int i = 0; i < 2; i++) {
+                cache.tableSchema(MAIN_T1, schema);
+                cache.tableNames(MAIN, names);
+            }
+
+            Assertions.assertEquals(1, schema.calls);
+            Assertions.assertEquals(1, names.calls);
+            Assertions.assertEquals(0L, owner.entries().get("adbc-table-schema").metrics().getWeightRejectCount());
+            Assertions.assertEquals(0L, owner.entries().get("adbc-table-names").metrics().getWeightRejectCount());
+        }
+    }
+
+    @Test
+    void rejectedSchemaIsReturnedWithoutBeingCached() {
+        Map<String, String> properties = Map.of("meta.cache.adbc.metadata.max-weight", "1");
+        try (CatalogMetaCache owner = CatalogMetaCache.managed(91003L, "adbc", properties)) {
+            AdbcMetadataCache cache = new AdbcMetadataCache(owner, properties);
+            Counting<Schema> source = new Counting<>(SCHEMA);
+            Assertions.assertSame(SCHEMA, cache.tableSchema(MAIN_T1, source));
+            Assertions.assertSame(SCHEMA, cache.tableSchema(MAIN_T1, source));
+            Assertions.assertEquals(2, source.calls);
+            Assertions.assertEquals(2L,
+                    owner.entries().get("adbc-table-schema").metrics().getWeightRejectCount());
+        }
+    }
 
     private static final AdbcNamespace MAIN = new AdbcNamespace("main", "");
     private static final AdbcNamespace OTHER = new AdbcNamespace("other", "");

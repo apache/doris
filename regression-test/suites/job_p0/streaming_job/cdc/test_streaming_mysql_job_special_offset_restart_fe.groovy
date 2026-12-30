@@ -101,6 +101,74 @@ suite("test_streaming_mysql_job_special_offset_restart_fe", "docker,mysql,extern
                 throw ex;
             }
 
+            // ALTER leaves a historical property; consumption must advance beyond it before recovery.
+            sql "PAUSE JOB where jobname = '${jobName}'"
+            def alteredOffset = (sql """SELECT CurrentOffset FROM jobs("type"="insert")
+                WHERE Name='${jobName}'""")[0][0] as String
+            def alteredPosition = parseJson(alteredOffset)
+            sql """ALTER JOB ${jobName} PROPERTIES("offset" = '${alteredOffset}')"""
+            sql "RESUME JOB where jobname = '${jobName}'"
+            connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+                sql """INSERT INTO ${mysqlDb}.${table1} VALUES (4, 'before_restart')"""
+            }
+
+            def comparePosition = { left, right ->
+                def fileOrder = (left.file.tokenize('.').last() as long) <=>
+                        (right.file.tokenize('.').last() as long)
+                fileOrder != 0 ? fileOrder : ((left.pos as long) <=> (right.pos as long))
+            }
+            def progressedPosition = null
+            Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
+                def offset = (sql """SELECT CurrentOffset FROM jobs("type"="insert")
+                    WHERE Name='${jobName}'""")[0][0] as String
+                if (!offset) {
+                    return false
+                }
+                def position = parseJson(offset)
+                if (comparePosition(position, alteredPosition) <= 0) {
+                    return false
+                }
+                progressedPosition = position
+                return true
+            })
+
+            def lastTaskId = {
+                (sql """SELECT MAX(CAST(TaskId AS BIGINT)) FROM tasks("type"="insert")
+                    WHERE JobName='${jobName}'""")[0][0] as long
+            }
+            def awaitFirstTaskStart = { afterTaskId, checkpoint, phase ->
+                Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
+                    def tasks = sql """SELECT TaskId, Status, RunningOffset FROM tasks("type"="insert")
+                        WHERE JobName='${jobName}' AND CAST(TaskId AS BIGINT) > ${afterTaskId}
+                        ORDER BY CAST(TaskId AS BIGINT) LIMIT 1"""
+                    if (tasks.isEmpty() || !tasks[0][2] || tasks[0][2] == "\\N") {
+                        return false
+                    }
+                    // Task completion adds endOffset without changing startOffset.
+                    def startOffset = parseJson(tasks[0][2]).startOffset
+                    assert comparePosition(startOffset, checkpoint) >= 0 :
+                            "${phase} task ${tasks[0][0]} started at ${startOffset}, before ${checkpoint}"
+                    return true
+                })
+            }
+
+            // A second resume must keep the committed checkpoint, even in cloud mode.
+            sql "PAUSE JOB where jobname = '${jobName}'"
+            def taskIdBeforeResume = lastTaskId()
+            def succeededBeforeResume = (sql """SELECT SucceedTaskCount FROM jobs("type"="insert")
+                WHERE Name='${jobName}'""")[0][0] as long
+            sql """ALTER JOB ${jobName} PROPERTIES("max_interval" = "5")"""
+            sql "RESUME JOB where jobname = '${jobName}'"
+            connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+                sql """INSERT INTO ${mysqlDb}.${table1} VALUES (5, 'after_resume')"""
+            }
+            awaitFirstTaskStart(taskIdBeforeResume, progressedPosition, "Resume")
+            Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
+                def rows = sql """SELECT Status, SucceedTaskCount FROM jobs("type"="insert")
+                    WHERE Name='${jobName}'"""
+                return rows[0][0] == "RUNNING" && (rows[0][1] as long) > succeededBeforeResume
+            })
+
             def jobInfoBefore = sql """
                 select loadStatistic, status, currentOffset from jobs("type"="insert") where Name='${jobName}'
             """
@@ -108,9 +176,25 @@ suite("test_streaming_mysql_job_special_offset_restart_fe", "docker,mysql,extern
             assert jobInfoBefore.get(0).get(1) == "RUNNING"
 
             // Restart FE
+            def taskIdBeforeRestart = lastTaskId()
             cluster.restartFrontends()
-            sleep(60000)
-            context.reconnectFe()
+            Awaitility.await().atMost(120, SECONDS).pollInterval(1, SECONDS).until({
+                try {
+                    context.reconnectFe()
+                    sql "SELECT 1"
+                    return true
+                } catch (Exception ignored) {
+                    return false
+                }
+            })
+            connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+                sql """INSERT INTO ${mysqlDb}.${table1} VALUES (3, 'charlie')"""
+            }
+            awaitFirstTaskStart(taskIdBeforeRestart, parseJson(jobInfoBefore[0][2]), "FE restart")
+            Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
+                (sql """SELECT Status FROM jobs("type"="insert")
+                    WHERE Name='${jobName}'""")[0][0] == "RUNNING"
+            })
 
             // check job is consistent after restart
             def jobInfoAfter = sql """
@@ -118,15 +202,13 @@ suite("test_streaming_mysql_job_special_offset_restart_fe", "docker,mysql,extern
             """
             log.info("jobInfoAfter: " + jobInfoAfter)
             assert jobInfoAfter.get(0).get(1) == "RUNNING"
-            assert jobInfoAfter.get(0).get(2) == jobInfoBefore.get(0).get(2)
+            assert comparePosition(parseJson(jobInfoAfter.get(0).get(2)),
+                    parseJson(jobInfoBefore.get(0).get(2))) >= 0
 
-            // insert more data and verify job still works after restart
-            connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
-                sql """INSERT INTO ${mysqlDb}.${table1} VALUES (3, 'charlie')"""
-            }
+            // Verify the rows inserted after resume and restart are committed.
             Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until({
                 def result = sql """SELECT count(*) FROM ${currentDb}.${table1}"""
-                return result[0][0] >= 3
+                return result[0][0] >= 5
             })
 
             sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""

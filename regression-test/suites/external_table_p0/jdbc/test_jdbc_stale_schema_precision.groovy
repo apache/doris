@@ -36,11 +36,13 @@ suite("test_jdbc_stale_schema_precision", "p0,external") {
         return
     }
 
+    // Schema caches are local to each FE, while INSERT is planned on the master. Prime and
+    // read the master's cache so forwarding cannot replace the deliberately stale schema.
+    context.reconnectToMasterFe()
+
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String pg_port = context.config.otherConfigs.get("pg_14_port")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
+    String driver_url = "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
 
     String catalog_name = "test_jdbc_stale_schema_precision_catalog"
     String internal_db = "regression_test_jdbc_stale_schema_precision"

@@ -18,12 +18,17 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 
+import org.apache.iceberg.aws.HttpClientProperties;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -47,13 +52,14 @@ import java.util.Optional;
  */
 public final class IcebergCatalogProperties {
 
-    /** Iceberg catalog backend type: rest, hms, glue, jdbc, hadoop, s3tables. */
+    /** Iceberg catalog backend type: rest, hms, glue, dlf, jdbc, hadoop, s3tables. */
     public static final String ICEBERG_CATALOG_TYPE = "iceberg.catalog.type";
 
     // ---- Flavor literals (the accepted iceberg.catalog.type values) ----
     public static final String TYPE_REST = "rest";
     public static final String TYPE_HMS = "hms";
     public static final String TYPE_GLUE = "glue";
+    public static final String TYPE_DLF = "dlf";
     public static final String TYPE_JDBC = "jdbc";
     public static final String TYPE_HADOOP = "hadoop";
     public static final String TYPE_S3_TABLES = "s3tables";
@@ -81,7 +87,7 @@ public final class IcebergCatalogProperties {
     public static final String EXTERNAL_CATALOG_NAME = "external_catalog.name";
 
     @ConnectorProperty(names = {ICEBERG_CATALOG_TYPE}, required = false,
-            description = "The metastore backend: rest, hms, glue, jdbc, hadoop or s3tables.")
+            description = "The metastore backend: rest, hms, glue, dlf, jdbc, hadoop or s3tables.")
     private String catalogType = "";
 
     @ConnectorProperty(names = {ENABLE_MAPPING_VARBINARY}, required = false,
@@ -97,6 +103,43 @@ public final class IcebergCatalogProperties {
     @ConnectorProperty(names = {EXTERNAL_CATALOG_NAME}, required = false,
             description = "The catalog level of a 3-level REST namespace.")
     private String externalCatalogName;
+
+    /**
+     * Whether this catalog reads Iceberg views by dialect ({@code iceberg.view.dialect-mode=true}). Only REST and
+     * HMS catalogs can; CREATE and ALTER reject the switch elsewhere, so other flavors always read views as before.
+     */
+    boolean viewDialectModeEnabled() {
+        return supportsViewDialectMode() && IcebergViewProperties.dialectModeEnabled(raw);
+    }
+
+    /**
+     * Whether this catalog writes SQL into Iceberg views ({@code ALTER VIEW ... ADD/MODIFY DIALECT}): an HMS catalog in
+     * dialect mode. Iceberg's HMS commit compares the view's metadata location under the metastore lock, so a version
+     * validated by Doris cannot overwrite one that another writer committed meanwhile
+     * ({@link IcebergViewDialectWriter}); the write refuses a catalog whose Hive configuration disables that lock
+     * ({@link IcebergConnectorMetadata#alterViewDialect}). A REST commit asserts only the view's UUID, which every
+     * version of the view shares, so REST catalogs only read views.
+     */
+    boolean viewDialectWritesEnabled() {
+        return TYPE_HMS.equals(flavor) && viewDialectModeEnabled();
+    }
+
+    /** Whether this Iceberg HMS catalog also lists and reads traditional Hive views. */
+    boolean hiveViewsEnabled() {
+        return TYPE_HMS.equals(flavor) && IcebergViewProperties.hiveViewsEnabled(raw);
+    }
+
+    List<String> compatibleViewDialects() {
+        return IcebergViewProperties.compatibleDialects(raw);
+    }
+
+    Map<String, String> viewCatalogMapping() {
+        return IcebergViewProperties.catalogMapping(raw);
+    }
+
+    private boolean supportsViewDialectMode() {
+        return TYPE_REST.equals(flavor) || TYPE_HMS.equals(flavor);
+    }
 
     private final Map<String, String> raw;
     private String flavor;
@@ -134,7 +177,24 @@ public final class IcebergCatalogProperties {
      * @return this, so the provider can call it in one expression
      */
     public IcebergCatalogProperties checkCreateTimeOnlyRules() {
-        checkMetaCacheProperties(raw);
+        return checkCreateTimeOnlyRules(raw);
+    }
+
+    public IcebergCatalogProperties checkCreateTimeOnlyRules(Map<String, String> submittedProperties) {
+        checkMetaCacheProperties(raw, submittedProperties);
+        IcebergViewProperties.validate(raw, supportsViewDialectMode(), TYPE_HMS.equals(flavor));
+        // DLF only exposes two-level namespaces; applying a synthetic root would make every lookup miss.
+        if (TYPE_DLF.equals(flavor) && externalCatalogName != null) {
+            throw new IllegalArgumentException("external_catalog.name is not supported for Iceberg DLF catalogs");
+        }
+        // iceberg-aws's "apache" client is Apache5HttpClient, which the AWS SDK Doris ships does not contain;
+        // fail here rather than with a NoClassDefFoundError on the first S3 or Glue call.
+        if (HttpClientProperties.CLIENT_TYPE_APACHE.equalsIgnoreCase(raw.get(HttpClientProperties.CLIENT_TYPE))) {
+            throw new IllegalArgumentException(HttpClientProperties.CLIENT_TYPE + "="
+                    + HttpClientProperties.CLIENT_TYPE_APACHE + " is not supported: it requires an AWS SDK newer than"
+                    + " the one Doris ships. Use " + HttpClientProperties.CLIENT_TYPE_URLCONNECTION
+                    + " (the default) instead.");
+        }
         // Selects the backend by flavor and enforces its fail-fast rules -- REST (security/creds enums,
         // OAuth2, signing, AK/SK), Glue (AK/SK-together, endpoint https, at-least-one-credential), JDBC
         // (uri/catalog_name/warehouse), the shared HMS connection checks; hadoop/s3tables are no-op (their
@@ -143,6 +203,10 @@ public final class IcebergCatalogProperties {
         // passed, and the bound instance is deliberately not kept -- it was built without storage and must
         // not be mistaken for the one the HMS catalog build needs.
         MetaStoreProviders.bindForType(flavor, raw, Collections.emptyMap()).validate();
+        // The engine's generic storage DDL validation is HMS-only; Iceberg must validate its
+        // source-resolved credentials here before CREATE/ALTER can publish an unusable catalog.
+        S3FileSystemProperties.validateCredentialTuple(raw);
+        IcebergGoogleCredentialValidator.validate(raw);
         return this;
     }
 
@@ -151,7 +215,10 @@ public final class IcebergCatalogProperties {
      * {@code enable} must be boolean, {@code ttl-second} must be a long &ge; -1 (the "no expiration"
      * sentinel), {@code capacity} must be a long &ge; 0. Absent keys are skipped.
      */
-    private static void checkMetaCacheProperties(Map<String, String> properties) {
+    private static void checkMetaCacheProperties(
+            Map<String, String> properties, Map<String, String> submittedProperties) {
+        CacheSpec.checkWeightProperties(properties, submittedProperties, "iceberg",
+                IcebergConnector.WEIGHTED_CACHE_ENTRIES);
         CacheSpec.checkBooleanProperty(properties.get(IcebergConnector.TABLE_CACHE_ENABLE),
                 IcebergConnector.TABLE_CACHE_ENABLE);
         CacheSpec.checkLongProperty(properties.get(IcebergConnector.TABLE_CACHE_TTL_SECOND),
@@ -173,11 +240,13 @@ public final class IcebergCatalogProperties {
     }
 
     public boolean isEnableMappingVarbinary() {
-        return enableMappingVarbinary;
+        // Legacy properties remain parseable, but binary values always retain their bytes.
+        return true;
     }
 
     public boolean isEnableMappingTimestampTz() {
-        return enableMappingTimestampTz;
+        // Instant types cannot be downgraded to session-local wall clocks.
+        return true;
     }
 
     /** Empty when the catalog names no extra namespace level. */

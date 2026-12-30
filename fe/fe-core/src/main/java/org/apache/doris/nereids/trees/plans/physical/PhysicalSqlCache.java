@@ -21,13 +21,13 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.CascadesContext;
-import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.BlockFuncDepsPropagation;
 import org.apache.doris.nereids.trees.plans.ComputeResultSet;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -39,7 +39,7 @@ import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.InternalService.PCacheValue;
 import org.apache.doris.qe.ResultSet;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.ImmutableList;
@@ -47,6 +47,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /** PhysicalSqlCache */
 public class PhysicalSqlCache extends PhysicalLeaf
@@ -110,6 +111,12 @@ public class PhysicalSqlCache extends PhysicalLeaf
     }
 
     @Override
+    public AbstractPhysicalPlan copyForProfile(Function<Plan, Plan> copyPlan) {
+        return AbstractPlan.copyWithSameId(this, () -> new PhysicalSqlCache(queryId, columnLabels,
+                fieldInfos, resultExprs, resultSet, cacheValues, backendAddress, planBody));
+    }
+
+    @Override
     public String toString() {
         long rowCount = 0;
         if (resultSet.isPresent()) {
@@ -168,8 +175,12 @@ public class PhysicalSqlCache extends PhysicalLeaf
     }
 
     @Override
-    public Optional<ResultSet> computeResultInFe(
-            CascadesContext cascadesContext, Optional<SqlCacheContext> sqlCacheContext, List<Slot> outputSlots) {
+    public boolean canComputeResultInFe(List<Slot> outputSlots) {
+        return resultSet.isPresent();
+    }
+
+    @Override
+    public Optional<ResultSet> computeResultInFe(CascadesContext cascadesContext, List<Slot> outputSlots) {
         return resultSet;
     }
 }

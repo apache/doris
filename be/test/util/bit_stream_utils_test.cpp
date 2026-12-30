@@ -17,15 +17,14 @@
 
 #include "util/bit_stream_utils.h"
 
-#include <gtest/gtest-message.h>
-#include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 
+#include <algorithm>
 #include <boost/utility/binary.hpp>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "gtest/gtest_pred_impl.h"
 #include "util/bit_stream_utils.inline.h"
 #include "util/bit_util.h"
 #include "util/faststring.h"
@@ -37,6 +36,37 @@ namespace doris {
 
 const int kMaxWidth = 64;
 class TestBitStreamUtil : public testing::Test {};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Compare each layout with the same bit reader.
+TEST(TestBitStreamUtil, UnpackMisalignedUint32Batches) {
+    for (int width = 1; width <= 32; ++width) {
+        for (int count : {31, 32, 33, 64, 255, 1027}) {
+            const int bytes = (count * width + 7) / 8;
+            vector<uint8_t> input(bytes + 1);
+            auto* data = input.data() + 1;
+            for (int i = 0; i < bytes; ++i) {
+                data[i] = static_cast<uint8_t>(i * 137 + width);
+            }
+            for (int length : {bytes, bytes - 1}) {
+                vector<uint32_t> buffer(count + 2, 0xdeadbeef);
+                uint32_t* output = buffer.data() + 1;
+                const auto [next, n] = BitPacking::UnpackValues(width, data, length, count, output);
+                ASSERT_EQ(n, std::min(count, length * 8 / width));
+                EXPECT_EQ(next, data + (n * width + 7) / 8);
+                EXPECT_EQ(buffer.front(), 0xdeadbeef);
+                EXPECT_EQ(output[n], 0xdeadbeef);
+                for (int i = 0; i < n; ++i) {
+                    uint32_t value = 0;
+                    for (int j = 0; j < width; ++j) {
+                        const int bit = i * width + j;
+                        value |= static_cast<uint32_t>((data[bit / 8] >> (bit % 8)) & 1) << j;
+                    }
+                    ASSERT_EQ(output[i], value) << width << " bits at index " << i;
+                }
+            }
+        }
+    }
+}
 
 TEST(TestBitStreamUtil, TestBool) {
     const int len_bytes = 2;
@@ -218,4 +248,29 @@ TEST(TestBitStreamUtil, TestUint64) {
     reader.GetValue(16, &v4);
     EXPECT_EQ(v4, 126);
 }
+// PutVlqInt() must terminate for every uint32_t. It used to take an int32_t and
+// shift it right arithmetically, so any value with the sign bit set (>= 2^31)
+// made the loop spin forever appending 0xFF.
+TEST(TestBitStreamUtil, TestPutVlqIntRoundTrip) {
+    const int max_vlq_byte_len = BitReader::MAX_VLQ_BYTE_LEN;
+    const std::vector<uint32_t> values = {
+            0,          1,          0x7F,       0x80,       0x3FFF,     0x4000,
+            0x1FFFFF,   0x200000,   0xFFFFFFF,  0x10000000, 0x7FFFFFFE, 0x7FFFFFFF,
+            0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF,
+    };
+
+    for (uint32_t value : values) {
+        faststring buffer;
+        BitWriter writer(&buffer);
+        writer.PutVlqInt(value);
+        writer.Flush();
+        EXPECT_LE(writer.bytes_written(), max_vlq_byte_len) << "value=" << value;
+
+        BitReader reader(buffer.data(), buffer.size());
+        uint32_t decoded = 0;
+        ASSERT_TRUE(reader.GetVlqInt(&decoded)) << "value=" << value;
+        EXPECT_EQ(value, decoded) << "value=" << value;
+    }
+}
+
 } // namespace doris

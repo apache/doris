@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NeedSessionVarGuard;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
@@ -61,16 +62,31 @@ public class NullIf extends ScalarFunction
     }
 
     @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        // NULLIF calls BE equality directly, so it does not pass through ComparisonPredicate.
+        for (Expression argument : getArguments()) {
+            if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+                throw new AnalysisException(getName() + " does not support spatial comparison");
+            }
+        }
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        checkLegalityBeforeTypeCoercion();
+    }
+
+    @Override
     public FunctionSignature customSignature() {
         Optional<DataType> commonType;
         try {
             commonType = TypeCoercionUtils.findWiderTypeForTwoByVariable(
-                    getArgumentType(0), getArgumentType(1), false, true);
+                    child(0), child(1), false, true);
         } catch (Exception e) {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
             return null;
         }
-        if (commonType.isPresent()) {
+        if (commonType.isPresent() && commonType.get().allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY)) {
             return FunctionSignature.ret(commonType.get()).varArgs(commonType.get());
         } else {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/Status_types.h>
 #include <gen_cpp/segment_v2.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
@@ -22,11 +23,13 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "common/config.h"
 #include "common/status.h"
 #include "core/decimal12.h"
 #include "core/uint24.h"
@@ -41,6 +44,8 @@
 #include "storage/olap_common.h"
 #include "storage/types.h"
 #include "testutil/datetime_ut_util.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris {
@@ -66,7 +71,7 @@ Status write_bloom_filter_index_file(const std::string& file_name, const void* v
                                      size_t value_count, size_t null_count,
                                      ColumnIndexMetaPB* index_meta,
                                      bool use_primary_key_bloom_filter = false, double fpp = 0.05) {
-    using CppType = typename CppTypeTraits<type>::CppType;
+    using CppType = typename StorageTypeTraits<type>::StorageType;
     std::string fname = dname + "/" + file_name;
     auto fs = io::global_local_filesystem();
     {
@@ -88,7 +93,8 @@ Status write_bloom_filter_index_file(const std::string& file_name, const void* v
         const CppType* vals = (const CppType*)values;
         for (int i = 0; i < value_count;) {
             size_t num = std::min(1024, (int)value_count - i);
-            RETURN_IF_ERROR(bloom_filter_index_writer->add_values(vals + i, num));
+            RETURN_IF_ERROR(bloom_filter_index_writer->add_values(
+                    reinterpret_cast<const uint8_t*>(vals + i), num));
             if (i == 2048) {
                 // second page
                 bloom_filter_index_writer->add_nulls(null_count);
@@ -99,7 +105,8 @@ Status write_bloom_filter_index_file(const std::string& file_name, const void* v
             i += 1024;
         }
         if (value_count == 3072) {
-            RETURN_IF_ERROR(bloom_filter_index_writer->add_values(vals + 3071, 1));
+            RETURN_IF_ERROR(bloom_filter_index_writer->add_values(
+                    reinterpret_cast<const uint8_t*>(vals + 3071), 1));
             auto bf_size = BloomFilter::optimal_bit_num(1, fpp) / 8;
             expect_size += bf_size + 1;
         }
@@ -128,7 +135,7 @@ void get_bloom_filter_reader_iter(const std::string& file_name, const ColumnInde
     auto st = (*reader)->load(true, false, nullptr);
     EXPECT_TRUE(st.ok());
 
-    st = (*reader)->new_iterator(iter, nullptr);
+    st = (*reader)->new_iterator(iter, true, nullptr);
     EXPECT_TRUE(st.ok());
 }
 
@@ -476,6 +483,141 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_datetimev2) {
     delete[] val;
 }
 
+TEST_F(BloomFilterIndexReaderWriterTest, test_timestamp_ns_write_read_filter) {
+    size_t num = 1024 * 3;
+    std::vector<int64_t> values(num);
+    for (size_t i = 0; i < num; ++i) {
+        values[i] = -1'000'000'000 + static_cast<int64_t>(i);
+    }
+
+    const std::string file_name = "bloom_filter_timestamp_ns";
+    int64_t not_exist_value = -1'000'000'001;
+    auto st =
+            test_bloom_filter_index_reader_writer_template<FieldType::OLAP_FIELD_TYPE_TIMESTAMP_NS>(
+                    file_name, values.data(), num, 1, &not_exist_value);
+    EXPECT_TRUE(st.ok());
+}
+
+TEST_F(BloomFilterIndexReaderWriterTest, test_timestamp_ns_all_null_page) {
+    const std::string file_name = "bloom_filter_timestamp_ns_all_null";
+    const std::string file_path = dname + "/" + file_name;
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()->create_file(file_path, &file_writer).ok());
+
+    BloomFilterOptions options;
+    std::unique_ptr<BloomFilterIndexWriter> writer;
+    ASSERT_TRUE(BloomFilterIndexWriter::create(options, FieldType::OLAP_FIELD_TYPE_TIMESTAMP_NS,
+                                               &writer)
+                        .ok());
+    writer->add_nulls(1024);
+    ASSERT_TRUE(writer->flush().ok());
+
+    ColumnIndexMetaPB meta;
+    ASSERT_TRUE(writer->finish(file_writer.get(), &meta).ok());
+    ASSERT_TRUE(file_writer->close().ok());
+
+    BloomFilterIndexReader* reader = nullptr;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    get_bloom_filter_reader_iter(file_name, meta, &reader, &iter);
+    std::unique_ptr<BloomFilter> bloom_filter;
+    ASSERT_TRUE(iter->read_bloom_filter(0, &bloom_filter).ok());
+    EXPECT_TRUE(bloom_filter->test_bytes(nullptr, 1));
+    delete reader;
+}
+
+DORIS_TEST_CONFIG(BloomFilterIndexReaderWriterTest, BloomPagesUseEachIteratorsCachePolicy) {
+    config::disable_storage_page_cache = false;
+}
+
+TEST_F(BloomFilterIndexReaderWriterTest, BloomPagesUseEachIteratorsCachePolicy) {
+    static std::atomic<uint64_t> run_id {0};
+    const std::string suffix = std::to_string(run_id.fetch_add(1, std::memory_order_relaxed));
+
+    // Case 1: Reader first loaded without page cache; iterators with use_page_cache=true still
+    // warm and hit the page cache, while use_page_cache=false bypasses it.
+    {
+        ScopedStoragePageCache scoped_cache;
+        const std::string file_name = "shared_bloom_cache_policy_uncached_load_" + suffix;
+        const int32_t value = 42;
+        ColumnIndexMetaPB meta;
+        ASSERT_TRUE(write_bloom_filter_index_file<FieldType::OLAP_FIELD_TYPE_INT>(file_name, &value,
+                                                                                  1, 0, &meta)
+                            .ok());
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->open_file(dname + "/" + file_name, &file_reader)
+                            .ok());
+        BloomFilterIndexReader reader(std::move(file_reader), meta.bloom_filter_index());
+        OlapReaderStatistics load_stats;
+        ASSERT_TRUE(reader.load(false, false, &load_stats).ok());
+
+        for (int pass = 0; pass < 2; ++pass) {
+            OlapReaderStatistics stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, true, &stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_EQ(stats.cached_pages_num, pass == 0 ? 0 : 1);
+        }
+
+        for (bool use_page_cache : {true, false}) {
+            SCOPED_TRACE(use_page_cache);
+            OlapReaderStatistics stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, use_page_cache, &stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+            EXPECT_EQ(stats.cached_pages_num, use_page_cache ? 1 : 0);
+        }
+    }
+
+    // Case 2: Reader first loaded with page cache enabled; iterators with use_page_cache=false
+    // must not populate or hit the page cache.
+    {
+        ScopedStoragePageCache scoped_cache;
+        const std::string file_name = "shared_bloom_cache_policy_cached_load_" + suffix;
+        const int32_t value = 99;
+        ColumnIndexMetaPB meta;
+        ASSERT_TRUE(write_bloom_filter_index_file<FieldType::OLAP_FIELD_TYPE_INT>(file_name, &value,
+                                                                                  1, 0, &meta)
+                            .ok());
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->open_file(dname + "/" + file_name, &file_reader)
+                            .ok());
+        BloomFilterIndexReader reader(std::move(file_reader), meta.bloom_filter_index());
+        OlapReaderStatistics load_stats;
+        ASSERT_TRUE(reader.load(true, false, &load_stats).ok());
+
+        for (int pass = 0; pass < 2; ++pass) {
+            OlapReaderStatistics uncached_stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, false, &uncached_stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+            EXPECT_EQ(uncached_stats.cached_pages_num, 0);
+        }
+
+        // First cached read should miss because uncached iterators did not insert the page.
+        OlapReaderStatistics first_cached_stats;
+        std::unique_ptr<BloomFilterIndexIterator> first_cached_iter;
+        std::unique_ptr<BloomFilter> first_filter;
+        ASSERT_TRUE(reader.new_iterator(&first_cached_iter, true, &first_cached_stats).ok());
+        ASSERT_TRUE(first_cached_iter->read_bloom_filter(0, &first_filter).ok());
+        EXPECT_EQ(first_cached_stats.cached_pages_num, 0);
+
+        // Second cached read hits the newly populated page cache entry.
+        OlapReaderStatistics second_cached_stats;
+        std::unique_ptr<BloomFilterIndexIterator> second_cached_iter;
+        std::unique_ptr<BloomFilter> second_filter;
+        ASSERT_TRUE(reader.new_iterator(&second_cached_iter, true, &second_cached_stats).ok());
+        ASSERT_TRUE(second_cached_iter->read_bloom_filter(0, &second_filter).ok());
+        EXPECT_EQ(second_cached_stats.cached_pages_num, 1);
+    }
+}
+
 TEST_F(BloomFilterIndexReaderWriterTest, test_timestamptz) {
     size_t num = 1024 * 3;
     auto base_dt = make_timestamptz(2025, 11, 14, 14, 37, 30, 999998);
@@ -613,6 +755,22 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_ipv6) {
     delete[] val;
 }
 
+TEST_F(BloomFilterIndexReaderWriterTest, test_uuid) {
+    size_t num = 1024 * 3;
+    uint128_t* val = new uint128_t[num];
+    for (size_t i = 0; i < num; ++i) {
+        val[i] = (uint128_t(0x01890F5C7B747000) << 64) | uint128_t(i);
+    }
+
+    std::string file_name = "bloom_filter_uuid";
+    uint128_t not_exist_value = (uint128_t(0x01890F5C7B747000) << 64) | uint128_t(999999);
+
+    auto st = test_bloom_filter_index_reader_writer_template<FieldType::OLAP_FIELD_TYPE_UUID>(
+            file_name, val, num, 1, &not_exist_value);
+    EXPECT_TRUE(st.ok());
+    delete[] val;
+}
+
 template <FieldType type>
 Status write_ngram_bloom_filter_index_file(const std::string& file_name, Slice* values,
                                            size_t num_values,
@@ -627,7 +785,7 @@ Status write_ngram_bloom_filter_index_file(const std::string& file_name, Slice* 
     size_t i = 0;
     while (i < num_values) {
         size_t num = std::min(static_cast<size_t>(1024), num_values - i);
-        st = bf_index_writer->add_values(values + i, num);
+        st = bf_index_writer->add_values(reinterpret_cast<const uint8_t*>(values + i), num);
         EXPECT_TRUE(st.ok());
         st = bf_index_writer->flush();
         EXPECT_TRUE(st.ok());

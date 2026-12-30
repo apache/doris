@@ -21,7 +21,9 @@ suite("test_pythonudf_pkg_isolation") {
     def zipB = """${context.file.parent}/udf_scripts/python_udf_pkg_b/python_udf_pkg_test.zip"""
 
     scp_udf_file_to_all_be(zipA)
+    scp_udf_file_to_all_fe(zipA)
     scp_udf_file_to_all_be(zipB)
+    scp_udf_file_to_all_fe(zipB)
 
     try {
         // Case 1: Same package, same module, different zip paths
@@ -30,17 +32,21 @@ suite("test_pythonudf_pkg_isolation") {
         sql """
             CREATE FUNCTION py_pkg_a_mod_x(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_x.evaluate",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
         sql """
             CREATE FUNCTION py_pkg_b_mod_x(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_x.evaluate",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -51,9 +57,11 @@ suite("test_pythonudf_pkg_isolation") {
         sql """
             CREATE FUNCTION py_pkg_a_mod_y(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_y.evaluate",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -64,9 +72,11 @@ suite("test_pythonudf_pkg_isolation") {
         sql """
             CREATE FUNCTION py_pkg_b_mod_y(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_y.evaluate",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 

@@ -19,6 +19,7 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
 import org.awaitility.Awaitility
 
 suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
+    def variantV2Function = "parse_to_variant"
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
@@ -43,9 +44,11 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         int max_subcolumns_count = Math.floor(Math.random() * 5)
         int max_sparse_column_statistics_size = 2
         if (max_subcolumns_count == 1) {
-            max_subcolumns_count = 0
+            max_subcolumns_count = 20
         }
-        sql """ set default_variant_enable_doc_mode = false """
+        sql """ set debug_variant_enable_doc_mode = false """
+        sql """ set debug_variant_doc_materialization_min_rows = 0 """
+        sql """ set debug_variant_enable_nested_group = false """
         def create_table = { tableName, buckets="auto", key_type="DUPLICATE" ->
             sql "DROP TABLE IF EXISTS ${tableName}"
             def var_def = "variant <properties(\"variant_max_subcolumns_count\" = \"${max_subcolumns_count}\", \"variant_max_sparse_column_statistics_size\" = \"${max_sparse_column_statistics_size}\")>"
@@ -55,27 +58,40 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             sql """
                 CREATE TABLE IF NOT EXISTS ${tableName} (
                     k bigint,
-                    v ${var_def} 
+                    v ${var_def}
                 )
                 ${key_type} KEY(`k`)
                 DISTRIBUTED BY HASH(k) BUCKETS ${buckets}
                 properties("replication_num" = "1", "disable_auto_compaction" = "true");
             """
         }
-        // check the sparse column must not be read if max_subcolumns_count is 0
-        def check_sparse_column_must_not_be_read = { tableName ->
+        // V2 count=0 keeps all dynamic paths in sparse; a budget >= all paths keeps sparse empty;
+        // budgets 2..4 exceed max_sparse_column_statistics_size=2 once segments hold >= budget+2 paths.
+        def check_sparse_column_must_not_be_read = { tableName, boolean compacted ->
             if (max_subcolumns_count == 0) {
+                try {
+                    GetDebugPoint().enableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
+                    test {
+                        sql """ select v['a'], v['b'], v['c'], v['x'], v['y'], v['z'], v['m'], v['l'], v['g'], v['z'], v['sala'], v['dddd'] from ${tableName}"""
+                        exception "exist_in_sparse_column_must_be_false"
+                    }
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
+                }
+            } else if (max_subcolumns_count >= 20) {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                     sql """ select v['a'], v['b'], v['c'], v['x'], v['y'], v['z'], v['m'], v['l'], v['g'], v['z'], v['sala'], v['dddd'] from ${tableName}"""
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                 }
-            } else if (max_subcolumns_count > 1) {
-                // here will aways false
+            } else if (compacted || max_subcolumns_count == 2) {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
-                    sql """ select v['mmm'] from ${tableName} where k = 30"""
+                    test {
+                        sql """ select v['mmm'] from ${tableName}"""
+                        exception "exceeded_sparse_column_limit_must_be_false"
+                    }
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
                 }
@@ -88,22 +104,22 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             // 1. simple cases
             create_table.call(tableName, "1", key_types[i])
             def insert = {
-                sql """insert into ${tableName} values (1,  '{"x" : [1]}'),(13,  '{"a" : 1}');"""
-                sql """insert into ${tableName} values (2,  '{"a" : "1"}'),(14,  '{"a" : [[[1]]]}');"""
-                sql """insert into ${tableName} values (3,  '{"x" : [3]}'),(15,  '{"a" : 1}')"""
-                sql """insert into ${tableName} values (4,  '{"y": 1}'),(16,  '{"a" : "1223"}');"""
-                sql """insert into ${tableName} values (5,  '{"z" : 2.0}'),(17,  '{"a" : [1]}');"""
-                sql """insert into ${tableName} values (6,  '{"x" : 111}'),(18,  '{"a" : ["1", 2, 1.1]}');"""
-                sql """insert into ${tableName} values (7,  '{"m" : 1}'),(19,  '{"a" : 1, "b" : {"c" : 1}}');"""
-                sql """insert into ${tableName} values (8,  '{"l" : 2}'),(20,  '{"a" : 1, "b" : {"c" : [{"a" : 1}]}}');"""
-                sql """insert into ${tableName} values (9,  '{"g" : 1.11}'),(21,  '{"a" : 1, "b" : {"c" : [{"a" : 1}]}}');"""
-                sql """insert into ${tableName} values (10, '{"z" : 1.1111}'),(22,  '{"a" : 1, "b" : {"c" : [{"a" : 1}]}}');"""
-                sql """insert into ${tableName} values (11, '{"sala" : 0}'),(1999,  '{"a" : 1, "b" : {"c" : 1}}'),(19921,  '{"a" : 1, "b" : 10}');"""
-                sql """insert into ${tableName} values (12, '{"dddd" : 0.1}'),(1022,  '{"a" : 1, "b" : 10}'),(1029,  '{"a" : 1, "b" : {"c" : 1}}');"""
+                sql """insert into ${tableName} values (1,  ${variantV2Function}('{"x" : [1]}')),(13,  ${variantV2Function}('{"a" : 1}'));"""
+                sql """insert into ${tableName} values (2,  ${variantV2Function}('{"a" : "1"}')),(14,  ${variantV2Function}('{"a" : [[[1]]]}'));"""
+                sql """insert into ${tableName} values (3,  ${variantV2Function}('{"x" : [3]}')),(15,  ${variantV2Function}('{"a" : 1}'))"""
+                sql """insert into ${tableName} values (4,  ${variantV2Function}('{"y": 1}')),(16,  ${variantV2Function}('{"a" : "1223"}'));"""
+                sql """insert into ${tableName} values (5,  ${variantV2Function}('{"z" : 2.0}')),(17,  ${variantV2Function}('{"a" : [1]}'));"""
+                sql """insert into ${tableName} values (6,  ${variantV2Function}('{"x" : 111}')),(18,  ${variantV2Function}('{"a" : ["1", 2, 1.1]}'));"""
+                sql """insert into ${tableName} values (7,  ${variantV2Function}('{"m" : 1}')),(19,  ${variantV2Function}('{"a" : 1, "b" : {"c" : 1}}'));"""
+                sql """insert into ${tableName} values (8,  ${variantV2Function}('{"l" : 2}')),(20,  ${variantV2Function}('{"a" : 1, "b" : {"c" : [{"a" : 1}]}}'));"""
+                sql """insert into ${tableName} values (9,  ${variantV2Function}('{"g" : 1.11}')),(21,  ${variantV2Function}('{"a" : 1, "b" : {"c" : [{"a" : 1}]}}'));"""
+                sql """insert into ${tableName} values (10, ${variantV2Function}('{"z" : 1.1111}')),(22,  ${variantV2Function}('{"a" : 1, "b" : {"c" : [{"a" : 1}]}}'));"""
+                sql """insert into ${tableName} values (11, ${variantV2Function}('{"sala" : 0}')),(1999,  ${variantV2Function}('{"a" : 1, "b" : {"c" : 1}}')),(19921,  ${variantV2Function}('{"a" : 1, "b" : 10}'));"""
+                sql """insert into ${tableName} values (12, ${variantV2Function}('{"dddd" : 0.1}')),(1022,  ${variantV2Function}('{"a" : 1, "b" : 10}')),(1029,  ${variantV2Function}('{"a" : 1, "b" : {"c" : 1}}'));"""
             }
             insert.call();
             insert.call();
-            check_sparse_column_must_not_be_read.call(tableName)
+            check_sparse_column_must_not_be_read.call(tableName, false)
             qt_sql_1 "SELECT * FROM ${tableName} ORDER BY k, cast(v as string); "
             qt_sql_2 "select k, cast(v['a'] as array<int>) from  ${tableName} where  size(cast(v['a'] as array<int>)) > 0 order by k"
             qt_sql_3 "select k, v['a'], cast(v['b'] as string) from  ${tableName} where  length(cast(v['b'] as string)) > 4 order  by k"
@@ -119,7 +135,7 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             int rowCount = 0
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                (code, out, err) = curl("GET", tablet.CompactionStatus)
+                (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())
@@ -128,7 +144,7 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
                     rowCount += Integer.parseInt(rowset.split(" ")[1])
                 }
             }
-            check_sparse_column_must_not_be_read.call(tableName)
+            check_sparse_column_must_not_be_read.call(tableName, true)
             // assert (rowCount < 8)
             qt_sql_11 "SELECT * FROM ${tableName} ORDER BY k, cast(v as string); "
             qt_sql_22 "select k, cast(v['a'] as array<int>) from  ${tableName} where  size(cast(v['a'] as array<int>)) > 0 order by k"
@@ -136,8 +152,6 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             qt_sql_55 "select cast(v['b'] as string), cast(v['b']['c'] as string) from  ${tableName} where cast(v['b'] as string) != 'null' and cast(v['b'] as string) != '{}' order by k desc limit 10;"
         }
 
-    } catch (e) {
-        logger.info("catch exception: ${e}")
     } finally {
         sql "DROP TABLE IF EXISTS simple_variant_DUPLICATE"
         sql "DROP TABLE IF EXISTS simple_variant_UNIQUE"
@@ -156,7 +170,7 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         properties("replication_num" = "1", "disable_auto_compaction" = "true");
     """
     // here will always true
-    sql """insert into tn_simple_variant_DUPLICATE values (1, '{"a" : 1, "b" : 2}');"""
+    sql """insert into tn_simple_variant_DUPLICATE values (1, ${variantV2Function}('{"a" : 1, "b" : 2}'));"""
     GetDebugPoint().enableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
     test {
         sql """ select v['a'] from tn_simple_variant_DUPLICATE where k = 1"""
@@ -165,12 +179,12 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
 
     // here will always false
     sql """ truncate table tn_simple_variant_DUPLICATE --force ; """
-    sql """insert into tn_simple_variant_DUPLICATE values (1, '{"d" : "ddd",  "s" : "fff", "da": "ddd", "m": 111}');"""
+    sql """insert into tn_simple_variant_DUPLICATE values (1, ${variantV2Function}('{"d" : "ddd",  "s" : "fff", "da": "ddd", "m": 111}'));"""
     test {
         sql """ select v['m'] from tn_simple_variant_DUPLICATE"""
         exception "exceeded_sparse_column_limit_must_be_false"
     }
 
     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
-    
+
 }

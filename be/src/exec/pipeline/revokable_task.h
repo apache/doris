@@ -17,7 +17,11 @@
 
 #pragma once
 
+#include <glog/logging.h>
+
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "common/status.h"
@@ -26,6 +30,7 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "util/uid_util.h"
 
 namespace doris {
 class RuntimeState;
@@ -35,9 +40,23 @@ class PipelineFragmentContext;
 class RevokableTask : public PipelineTask {
 public:
     RevokableTask(PipelineTaskSPtr task, std::shared_ptr<SpillContext> spill_context)
-            : _task(std::move(task)), _spill_context(std::move(spill_context)) {}
+            : PipelineTask(/*blockable_hint=*/true),
+              _task(std::move(task)),
+              _spill_context(std::move(spill_context)) {}
 
-    ~RevokableTask() override = default;
+    // The scheduler may discard a queued revocation without ever calling execute().
+    // Complete it once, when the last owner releases the wrapper.
+    ~RevokableTask() override {
+        try {
+            _spill_context->on_task_finished();
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Spill completion failed for query "
+                         << print_id(_spill_context->query_id) << ": " << e.what();
+        } catch (...) {
+            LOG(WARNING) << "Spill completion failed for query "
+                         << print_id(_spill_context->query_id);
+        }
+    }
 
     RuntimeState* runtime_state() const override { return _task->runtime_state(); }
 
@@ -47,7 +66,9 @@ public:
 
     Status finalize() override { return _task->finalize(); }
 
-    bool set_running(bool running) override { return _task->set_running(running); }
+    std::unique_lock<std::recursive_mutex> try_acquire_execution_lock() const override {
+        return _task->try_acquire_execution_lock();
+    }
 
     bool is_finalized() const override { return _task->is_finalized(); }
 
@@ -61,12 +82,11 @@ public:
 
     std::string task_name() const override { return _task->task_name(); }
 
-    Status execute(bool* done) override { return _task->do_revoke_memory(_spill_context); }
-
-    // Use blockable to make sure the task will be submiited to the blockable task queue and can be revoked when necessary.
-    bool is_blockable() const override { return true; }
+    Status execute(bool* done) override { return _task->do_revoke_memory(); }
 
 private:
+    bool _refresh_blockable_hint() override { return true; }
+
     PipelineTaskSPtr _task;
     std::shared_ptr<SpillContext> _spill_context;
 };

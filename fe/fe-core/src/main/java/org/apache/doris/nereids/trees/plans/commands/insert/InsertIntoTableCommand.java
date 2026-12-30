@@ -19,11 +19,13 @@ package org.apache.doris.nereids.trees.plans.commands.insert;
 
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
@@ -39,6 +41,7 @@ import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -51,8 +54,6 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.lineage.LineageInfoExtractor;
 import org.apache.doris.nereids.lineage.LineageUtils;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -64,7 +65,12 @@ import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor.InsertExecutorListener;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalBlackholeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
@@ -79,7 +85,6 @@ import org.apache.doris.planner.LocalExchangeNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.Backend;
@@ -88,18 +93,21 @@ import org.apache.doris.transaction.TransactionState;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.awaitility.Awaitility;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * insert into select command implementation
@@ -109,9 +117,15 @@ import java.util.function.Supplier;
  * InsertIntoTableCommand(Query())
  * ExplainCommand(Query())
  */
-public class InsertIntoTableCommand extends Command implements NeedAuditEncryption, ForwardWithSync, Explainable {
+public class InsertIntoTableCommand extends Command
+        implements NeedAuditEncryption, ForwardWithSync, Explainable, CancelableCommand {
 
     public static final Logger LOG = LogManager.getLogger(InsertIntoTableCommand.class);
+
+    private final AtomicBoolean isCancelled = new AtomicBoolean(false);
+    private final AtomicBoolean isRunning = new AtomicBoolean(false);
+    // Only the execution thread records this outcome for audit. A late cancel must not hide a completed INSERT.
+    private boolean cancelledBeforePlanning;
 
     private LogicalPlan originLogicalQuery;
     private Optional<LogicalPlan> logicalQuery;
@@ -183,6 +197,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         return logicalQuery.orElse(originLogicalQuery);
     }
 
+    /** Rewrite the original query before planning, preserving INSERT options and the WITH clause. */
+    public InsertIntoTableCommand rewriteQuery(Function<Plan, Plan> rewrite) {
+        InsertIntoTableCommand command = new InsertIntoTableCommand(
+                (LogicalPlan) originLogicalQuery.rewriteUp(rewrite), labelName, insertCtx,
+                cte, needNormalizePlan, branchName);
+        command.setJobId(jobId);
+        return command;
+    }
+
     public Optional<Plan> getParsedPlan() {
         return parsedPlan;
     }
@@ -221,13 +244,49 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        runInternal(ctx, executor);
+        runWithUpdateInfo(ctx, executor, null);
     }
 
+    @Override
+    public void cancel() {
+        isCancelled.set(true);
+    }
+
+    @Override
+    public void waitNotRunning() {
+        long waitMaxTimeSecond = 10L;
+        try {
+            Awaitility.await().atMost(waitMaxTimeSecond, TimeUnit.SECONDS).untilFalse(isRunning);
+        } catch (Exception e) {
+            LOG.warn("waiting time exceeds {} second, stop wait, labelName: {}",
+                    waitMaxTimeSecond, labelName.orElse(""), e);
+        }
+    }
+
+    /**
+     * Shared execution entrypoint for both direct statements and scheduled insert tasks
+     * (see InsertTask). The running flag and the pending-cancellation state live here so
+     * cancellation handling (KILL / waitNotRunning) is identical on both paths.
+     */
     public void runWithUpdateInfo(ConnectContext ctx, StmtExecutor executor,
                                   LoadStatistic loadStatistic) throws Exception {
-        // TODO: add coordinator statistic
-        runInternal(ctx, executor);
+        cancelledBeforePlanning = false;
+        // Consume a cancellation that arrived while this invocation was queued
+        // (cancel-before-run) and reset the flag, so a reused command instance
+        // (server-side prepared INSERT) can execute again after a cancelled run.
+        if (isCancelled.getAndSet(false)) {
+            cancelledBeforePlanning = true;
+            LOG.info("insert is cancelled before execution, queryId: {}",
+                    ctx.getQueryIdentifier());
+            return;
+        }
+        isRunning.set(true);
+        try {
+            // TODO: add coordinator statistic
+            runInternal(ctx, executor);
+        } finally {
+            isRunning.set(false);
+        }
     }
 
     // may be overridden
@@ -263,6 +322,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             // Each internal attempt must repin connector metadata; retaining the previous writer schema can
             // plan defaults and partition fields against the table version that triggered the retry.
             ctx.getStatementContext().resetConnectorStatementScope();
+            // A retry rebuilds the logical query from scratch, so the previous attempt's revoked partition-policy
+            // proofs must not block this attempt's collect/preload/lock planning.
+            ctx.getStatementContext().beginPartitionPolicyReplan();
+            ctx.getStatementContext().getInsertTargetTables().remove(qualifiedTargetTableName);
+            ctx.getStatementContext().getTables().remove(qualifiedTargetTableName);
+            ctx.getStatementContext().getOneLevelTables().remove(qualifiedTargetTableName);
             TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
             DatabaseIf<?> targetDatabase = getTargetDatabase(targetTableIf);
             // check auth
@@ -279,6 +344,10 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             try {
                 // use originLogicalQuery to build logicalQuery again.
                 buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
+            } catch (InsertTargetSchemaChangedException exception) {
+                LOG.warn("insert plan failed {} times. query id is {}. {}",
+                        retryTimes, DebugUtil.printId(ctx.queryId()), exception.getMessage());
+                continue;
             } catch (Throwable e) {
                 Throwables.throwIfInstanceOf(e, RuntimeException.class);
                 throw new IllegalStateException(e.getMessage(), e);
@@ -287,15 +356,26 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             parsedPlan = Optional.ofNullable(buildResult.planner.getParsedPlan());
             Plan analyzedPlan = buildResult.planner.getAnalyzedPlan();
             lineagePlan = Optional.ofNullable(analyzedPlan);
+            // Fast INSERT INTO VALUES does not retain an analyzed plan and cannot contain table stream scans.
+            if (analyzedPlan != null && !ctx.getStatementContext().isIvmMTMVRewrite()) {
+                for (LogicalOlapTableStreamScan streamScan : analyzedPlan
+                        .<LogicalOlapTableStreamScan>collectToList(LogicalOlapTableStreamScan.class::isInstance)) {
+                    OlapTableStreamWrapper wrapper = streamScan.getTable();
+                    if (wrapper.getName().startsWith(IvmUtil.IVM_STREAM_PREFIX)) {
+                        throw new AnalysisException("IVM internal table stream cannot be used in INSERT INTO: "
+                                + wrapper.getName());
+                    }
+                }
+            }
             if (!needBeginTransaction) {
                 return insertExecutor;
             }
 
             List<TableStreamUpdateInfo> infos = StreamConsumptionInfoExtractor.extract(analyzedPlan);
             if (!infos.isEmpty()) {
-                if (!Config.enable_feature_binlog) {
+                if (!Config.enable_feature_changelog) {
                     throw new AnalysisException("Insert plan with Table stream failed."
-                            + " should enable binlog feature in FE config.");
+                            + " should enable changelog feature in FE config.");
                 }
                 // put offset into executor
                 insertExecutor.setStreamUpdateInfos(infos);
@@ -318,34 +398,45 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
             // lock after plan and check does table's schema changed to ensure we lock table order by id.
             TableIf newestTargetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
-            newestTargetTableIf.readLock();
             try {
-                if (targetTableIf.getId() != newestTargetTableIf.getId()) {
-                    LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
-                            retryTimes, DebugUtil.printId(ctx.queryId()),
-                            targetTableIf.getId(), newestTargetTableIf.getId());
+                newestTargetTableIf.readLock();
+                try {
+                    if (targetTableIf.getId() != newestTargetTableIf.getId()) {
+                        LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
+                                retryTimes, DebugUtil.printId(ctx.queryId()),
+                                targetTableIf.getId(), newestTargetTableIf.getId());
+                        continue;
+                    }
+                    // Use the schema saved during planning as the schema of the original target table.
+                    if (!ctx.getStatementContext().getInsertTargetSchema()
+                            .equals(newestTargetTableIf.getFullSchema())) {
+                        LOG.warn("insert plan failed {} times. query id is {}. table schema changed from {} to {}",
+                                retryTimes, DebugUtil.printId(ctx.queryId()),
+                                ctx.getStatementContext().getInsertTargetSchema(),
+                                newestTargetTableIf.getFullSchema());
+                        continue;
+                    }
+                    if (insertExecutor.requiresTransaction()) {
+                        if (isCancelled.get()) {
+                            LOG.info("insert is cancelled before beginTransaction, queryId: {}",
+                                    ctx.getQueryIdentifier());
+                            throw new IllegalStateException("insert is cancelled");
+                        }
+                        insertExecutor.beginTransaction();
+                        insertExecutor.finalizeSink(
+                                buildResult.planner.getFragments().get(0), buildResult.dataSink,
+                                buildResult.physicalSink
+                        );
+                    }
+                } finally {
+                    // Single owner of the read lock: the retry-loop `continue` branches and the
+                    // cancellation throw above must not unlock again (a second unlock would raise
+                    // IllegalMonitorStateException and mask the original error before onFail runs).
                     newestTargetTableIf.readUnlock();
-                    continue;
                 }
-                // Use the schema saved during planning as the schema of the original target table.
-                if (!ctx.getStatementContext().getInsertTargetSchema().equals(newestTargetTableIf.getFullSchema())) {
-                    LOG.warn("insert plan failed {} times. query id is {}. table schema changed from {} to {}",
-                            retryTimes, DebugUtil.printId(ctx.queryId()),
-                            ctx.getStatementContext().getInsertTargetSchema(), newestTargetTableIf.getFullSchema());
-                    newestTargetTableIf.readUnlock();
-                    continue;
-                }
-                if (!insertExecutor.isEmptyInsert()) {
-                    insertExecutor.beginTransaction();
-                    insertExecutor.finalizeSink(
-                            buildResult.planner.getFragments().get(0), buildResult.dataSink,
-                            buildResult.physicalSink
-                    );
-                }
-                newestTargetTableIf.readUnlock();
             } catch (Throwable e) {
-                newestTargetTableIf.readUnlock();
-                // the abortTxn in onFail need to acquire table write lock
+                // the abortTxn in onFail need to acquire table write lock; the read lock is
+                // already released by the finally above
                 if (insertExecutor != null) {
                     insertExecutor.onFail(e);
                 }
@@ -354,23 +445,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             }
             stmtExecutor.setProfileType(ProfileType.LOAD);
             // We exposed @StmtExecutor#cancel as a unified entry point for statement interruption,
-            // so we need to set this here
+            // so executeSingleInsert publishes the coordinator at its common execution boundary.
             insertExecutor.getCoordinator().setTxnId(insertExecutor.getTxnId());
-            stmtExecutor.setCoord(insertExecutor.getCoordinator());
-            if (needsExternalDmlAuditBarrier(insertExecutor)) {
-                // The resolved executor is the invariant that distinguishes an external write;
-                // logical sink roots are rewritten and are not a stable audit classification.
-                stmtExecutor.setExternalDmlAuditCoordinator(insertExecutor.getCoordinator());
-            }
             return insertExecutor;
         }
         LOG.warn("insert plan failed {} times. query id is {}.", retryTimes, DebugUtil.printId(ctx.queryId()));
         throw new AnalysisException("Insert plan failed. Could not get target table lock.");
-    }
-
-    static boolean needsExternalDmlAuditBarrier(AbstractInsertExecutor insertExecutor) {
-        return insertExecutor instanceof BaseExternalTableInsertExecutor
-                || insertExecutor instanceof RemoteOlapInsertExecutor;
     }
 
     /**
@@ -385,13 +465,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
             StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
+        InsertUtils.pinConnectorWriteSchema(
+                ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
+        InsertUtils.checkNormalizedWriteGeneration(ctx.getStatementContext(), targetTableIf, insertCtx);
+        List<Column> normalizedTargetSchema;
         targetTableIf.readLock();
         try {
             Optional<CascadesContext> analyzeContext = Optional.of(
                     CascadesContext.initContext(ctx.getStatementContext(), originLogicalQuery, PhysicalProperties.ANY)
             );
-            InsertUtils.pinConnectorWriteSchema(
-                    ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
             if (!(this instanceof InsertIntoDictionaryCommand)) {
                 // process inline table (default values, empty values)
                 if (needNormalizePlan) {
@@ -406,13 +488,14 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             }
             OlapGroupCommitInsertExecutor.analyzeGroupCommit(
                     ctx, targetTableIf, this.logicalQuery.get(), this.insertCtx);
-
-            LogicalPlanAdapter logicalPlanAdapter
-                    = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-            return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf);
+            normalizedTargetSchema = targetTableIf.getFullSchema().stream()
+                    .map(Column::new).collect(Collectors.toList());
         } finally {
             targetTableIf.readUnlock();
         }
+        LogicalPlanAdapter logicalPlanAdapter
+                = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema);
     }
 
     static void checkCloudTableStreamPartitionLimit(List<TableStreamUpdateInfo> infos) {
@@ -450,9 +533,6 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
-            if (ctx.getConnectType() == ConnectType.MYSQL && ctx.getMysqlChannel() != null) {
-                ctx.getMysqlChannel().reset();
-            }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()
                     .<PhysicalSink<?>>collect(PhysicalSink.class::isInstance)).stream()
                     .findAny();
@@ -481,6 +561,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                                 + " when catalog use_arrow_flight is false");
                     }
                     olapTable = ((RemoteDorisExternalTable) targetTableIf).getOlapTable();
+                    if (olapTable.hasChangelog()) {
+                        throw new AnalysisException(RemoteOlapTable.CHANGELOG_WRITE_ERROR);
+                    }
                 } else {
                     olapTable = (OlapTable) targetTableIf;
                 }
@@ -564,20 +647,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                 // commit at the branch (iceberg validates it in beginWrite). The guard above already
                 // rejected @branch for connectors without supportsWriteBranch().
                 branchName.ifPresent(notUsed -> pluginCtx.setBranchName(branchName));
+                pluginCtx.setBoundTargetSchema(((PhysicalConnectorTableSink<?>) physicalSink).getBoundTargetSchema());
                 if (pluginCtx.getStaticPartitionSpec().isEmpty()
                         && originLogicalQuery instanceof UnboundConnectorTableSink) {
                     UnboundConnectorTableSink<?> pluginSink =
                             (UnboundConnectorTableSink<?>) originLogicalQuery;
                     if (pluginSink.hasStaticPartition()) {
-                        Map<String, String> staticSpec = Maps.newHashMap();
-                        for (Map.Entry<String, Expression> e
-                                : pluginSink.getStaticPartitionKeyValues().entrySet()) {
-                            if (e.getValue() instanceof Literal) {
-                                staticSpec.put(e.getKey(),
-                                        ((Literal) e.getValue()).getStringValue());
-                            }
-                        }
-                        pluginCtx.setStaticPartitionSpec(staticSpec);
+                        pluginCtx.setStaticPartitionSpecFromExpressions(
+                                pluginSink.getStaticPartitionKeyValues(),
+                                InsertUtils.connectorWriteSchema(targetTableIf, true));
                     }
                 }
                 return ExecutorFactory.from(planner, dataSink, physicalSink,
@@ -612,8 +690,10 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
-            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf) throws Throwable {
+            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf,
+            List<Column> normalizedTargetSchema) throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
+        List<String> targetQualifier = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
 
         boolean supportFastInsertIntoValues = InsertUtils.supportFastInsertIntoValues(logicalPlan, targetTableIf, ctx);
         // the key logical when use new coordinator:
@@ -630,7 +710,20 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         FastInsertIntoValuesPlanner planner = new FastInsertIntoValuesPlanner(
                 ctx.getStatementContext(), supportFastInsertIntoValues) {
             @Override
-            protected void doDistribute(boolean canUseNereidsDistributePlanner, ExplainLevel explainLevel) {
+            protected void analyze(boolean showPlanProcess) {
+                if (targetTableIf.needReadLockWhenPlan()) {
+                    TableIf lockedTarget = ctx.getStatementContext().getInsertTargetTables().get(targetQualifier);
+                    TableIf currentTarget = getTargetTableIf(ctx, targetQualifier);
+                    if (lockedTarget != targetTableIf || currentTarget.getId() != targetTableIf.getId()
+                            || !normalizedTargetSchema.equals(targetTableIf.getFullSchema())) {
+                        throw new InsertTargetSchemaChangedException(targetQualifier.get(targetQualifier.size() - 1));
+                    }
+                }
+                super.analyze(showPlanProcess);
+            }
+
+            @Override
+            protected void doDistribute(ExplainLevel explainLevel) {
                 // when enter this method, the step 1 already executed
 
                 // step 2
@@ -638,7 +731,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                         selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf)
                 );
                 // step 3
-                super.doDistribute(canUseNereidsDistributePlanner, explainLevel);
+                super.doDistribute(explainLevel);
             }
         };
 
@@ -687,14 +780,37 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
     }
 
     private void runInternal(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        if (isCancelled.get()) {
+            cancelledBeforePlanning = true;
+            LOG.info("insert is cancelled before execution, queryId: {}",
+                    ctx.getQueryIdentifier());
+            return;
+        }
         AbstractInsertExecutor insertExecutor = initPlan(ctx, executor);
-        // if the insert stmt data source is empty, directly return, no need to be executed.
-        if (insertExecutor.isEmptyInsert()) {
+        // An empty Table Stream read still needs to commit its offset update atomically.
+        if (!insertExecutor.requiresTransaction()) {
+            // Nothing is committed on this path, so a caller that asks whether the rows are durable is told
+            // they are not -- no row and no offset was written, which is what it needs before treating a
+            // cancellation or a later failure here as too late to take back.
+            // See InsertCommandContext#setCommitted.
+            insertExecutor.onSkipExecution();
             return;
         }
         if (insertExecutorListener != null) {
             insertExecutor.registerListener(insertExecutorListener);
         }
+        // Abort the transaction if cancellation arrives after execution but before commit.
+        insertExecutor.registerListener(new InsertExecutorListener() {
+            @Override
+            public void beforeComplete(AbstractInsertExecutor executor, StmtExecutor stmtExecutor, long jobId)
+                    throws Exception {
+                if (isCancelled.get()) {
+                    LOG.info("insert is cancelled before commit, queryId: {}",
+                            ctx.getQueryIdentifier());
+                    throw new IllegalStateException("insert is cancelled before commit");
+                }
+            }
+        });
         insertExecutor.executeSingleInsert(executor);
         LineageUtils.submitLineageEventIfNeeded(executor, lineagePlan, getLogicalQuery(), getClass());
     }
@@ -841,6 +957,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         }
     }
 
+    private static class InsertTargetSchemaChangedException extends RuntimeException {
+        InsertTargetSchemaChangedException(String tableName) {
+            super("Table " + tableName + " changed between INSERT normalization and planning");
+        }
+    }
+
     private static class BuildInsertExecutorResult {
         private final NereidsPlanner planner;
         private final AbstractInsertExecutor executor;
@@ -854,6 +976,28 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             this.dataSink = dataSink;
             this.physicalSink = physicalSink;
         }
+    }
+
+    /** Return the original SELECT digest for auditing, before write-side casts and defaults are added. */
+    public Optional<String> getSelectDigest() {
+        // WARM UP SELECT and dictionary loads also use this command's execution path.
+        if (type != PlanType.INSERT_INTO_TABLE_COMMAND || cancelledBeforePlanning) {
+            return Optional.empty();
+        }
+        // A WITH clause preceding INSERT already wraps the source query.
+        Plan source = cte.isPresent() ? cte.get() : originLogicalQuery.child(0);
+        return isValuesSource(source) ? Optional.empty() : Optional.of(source.toDigest());
+    }
+
+    private static boolean isValuesSource(Plan source) {
+        // Ignore wrappers only for classification. Keep them in the digest of a SELECT.
+        while (source instanceof LogicalCTE || source instanceof LogicalSort || source instanceof LogicalLimit) {
+            source = source.child(0);
+        }
+        if (source instanceof LogicalSetOperation) {
+            return source.children().stream().allMatch(InsertIntoTableCommand::isValuesSource);
+        }
+        return source instanceof InlineTable;
     }
 
     @Override

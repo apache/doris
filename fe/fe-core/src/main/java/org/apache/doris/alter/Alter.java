@@ -29,29 +29,42 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.cloud.alter.CloudSchemaChangeHandler;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.cache.NereidsSqlCacheManager;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVHookService;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.MTMVPropertyUtil;
+import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropMaterializedViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
@@ -86,6 +99,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.AlterViewInfo;
 import org.apache.doris.persist.BatchModifyPartitionsInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.ModifyCommentOperationLog;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableEngineOperationLog;
@@ -120,6 +134,15 @@ import java.util.stream.Collectors;
 
 public class Alter {
     private static final Logger LOG = LogManager.getLogger(Alter.class);
+
+    // Test hooks for the IVM excluded_trigger_tables stream transition (see
+    // alterIvmExcludedTriggerTables): when enabled, the "value" param is the number of
+    // successful stream creates/drops to allow first (e.g. "1" allows one and fails the
+    // next), independent of the base-table iteration order.
+    public static final String DEBUG_POINT_CREATE_EXCLUDED_STREAM_FAIL =
+            "Alter.alterIvmExcludedTriggerTables.create_stream_fail";
+    public static final String DEBUG_POINT_DROP_EXCLUDED_STREAM_FAIL =
+            "Alter.alterIvmExcludedTriggerTables.drop_stream_fail";
 
     private AlterHandler schemaChangeHandler;
     private AlterHandler materializedViewHandler;
@@ -162,7 +185,7 @@ public class Alter {
 
     private boolean processAlterOlapTable(AlterTableCommand command, OlapTable olapTable,
             List<AlterOp> alterOps,
-            Database db) throws UserException {
+            Database db, ReplaceTableBindings bindings) throws UserException {
         if (olapTable.getDataSortInfo() != null
                 && olapTable.getDataSortInfo().getSortType() == TSortType.ZORDER) {
             throw new UserException("z-order table can not support schema change!");
@@ -170,11 +193,11 @@ public class Alter {
 
         // check conflict alter ops first
         alterOps.addAll(command.getOps());
-        return processAlterOlapTableInternal(alterOps, olapTable, db, command.toSql());
+        return processAlterOlapTableInternal(alterOps, olapTable, db, command.toSql(), bindings);
     }
 
     private boolean processAlterOlapTableInternal(List<AlterOp> alterOps, OlapTable olapTable,
-                                                  Database db, String sql) throws UserException {
+            Database db, String sql, ReplaceTableBindings bindings) throws UserException {
         if (olapTable.getDataSortInfo() != null
                 && olapTable.getDataSortInfo().getSortType() == TSortType.ZORDER) {
             throw new UserException("z-order table can not support schema change!");
@@ -211,9 +234,9 @@ public class Alter {
             currentAlterOps.checkMTMVAllow(alterOps);
         }
 
-        // For row binlog tables, only allow operations explicitly marked as safe.
-        if (olapTable.needRowBinlog()) {
-            currentAlterOps.checkRowBinlogAllow(alterOps);
+        // For changelog tables, only allow operations explicitly marked as safe.
+        if (olapTable.hasChangelog()) {
+            currentAlterOps.checkChangelogAllow(alterOps);
         }
 
         // check cluster capacity and db quota, only need to check once.
@@ -257,6 +280,7 @@ public class Alter {
                     "Can not set UNIQUE KEY table that enables Merge-On-write"
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
+            ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, currentStoragePolicy);
             olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
@@ -272,6 +296,15 @@ public class Alter {
             }
             // TODO(Drogon): check error
             ((SchemaChangeHandler) schemaChangeHandler).updateBinlogConfig(db, olapTable, alterOps);
+        } else if (currentAlterOps.checkChangelogConfigChange(alterOps)) {
+            if (!Config.enable_feature_changelog) {
+                throw new DdlException("Changelog feature is not enabled");
+            }
+            ((SchemaChangeHandler) schemaChangeHandler).updateChangelogConfig(db, olapTable, alterOps);
+        } else if (alterOps.size() == 1 && alterOps.get(0).getProperties() != null
+                && alterOps.get(0).getProperties().containsKey(RowTtlConfig.TTL_PROPERTY)) {
+            ((SchemaChangeHandler) schemaChangeHandler).updateRowTtl(db, olapTable,
+                    alterOps.get(0).getProperties().get(RowTtlConfig.TTL_PROPERTY));
         } else if (currentAlterOps.hasSchemaChangeOp()) {
             // schema change, or change properties that need schema change(dynamic partition, storage_medium...)
             schemaChangeHandler.process(sql, alterOps, db, olapTable);
@@ -333,12 +366,11 @@ public class Alter {
             processRename(db, olapTable, alterOps);
             newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
         } else if (currentAlterOps.hasReplaceTableOp()) {
-            processReplaceTable(db, olapTable, alterOps);
-            // after replace table, olapTable may still be old name, so need set it to new name
-            ReplaceTableOp op = (ReplaceTableOp) alterOps.get(0);
-            String newTblName = op.getTblName();
+            processReplaceTable(db, olapTable, alterOps, bindings);
+            oldBaseTableInfo.setTableName(bindings.original().name());
             newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
-            newBaseTableInfo.get().setTableName(newTblName);
+            // The original object may have been dropped by a non-swap replacement.
+            newBaseTableInfo.get().setTableName(bindings.replacement().name());
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_TABLE_PROPERTY_SYNC)) {
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_DISTRIBUTION)) {
@@ -356,16 +388,47 @@ public class Alter {
             throw new DdlException("Invalid alter operations: " + currentAlterOps);
         }
         if (needChangeMTMVState(alterOps)) {
-            Env.getCurrentEnv().getMtmvService()
-                .alterTable(oldBaseTableInfo, newBaseTableInfo, currentAlterOps.hasReplaceTableOp());
+            // Which columns an operation's effect on a view turns on is the operation's to say, see
+            // AlterOp#queryJudgedColumnNames, and every clause of the alter has to name them: a batch that
+            // mixes a dropped column with a type change is decided by neither -- no query says anything
+            // about a type change -- and stays invalidated the way it was before the queries were asked at
+            // all. Each of them also has to have reached the table. A schema change that is not a light one
+            // is applied by a job, which may not have run where this hook runs: the table still holds the
+            // column the change is about, every query still analyses against it, and an invalidation
+            // decided on that answer would be about the table from before the change. What is asked is
+            // whether the change has reached the table, which is the same fact the re-analysis reads, so
+            // the two answers cannot disagree.
+            boolean judgedByQuery = haveReachedTheTable(alterOps, olapTable);
+            // The names of those columns go to the hook rather than a verdict: what the judgement is about
+            // is the column, and the hook holds the query's answer against it -- both while asking, in case
+            // the query can reach the name some other way now, and once it has answered, in case the table
+            // is no longer the one that answered. See MTMVRelationManager.
+            MTMVHookService.QueryJudgedChange queryJudgedChange = judgedByQuery
+                    ? new MTMVHookService.QueryJudgedChange(
+                            alterOps.stream().map(AlterOp::queryJudgedColumnNames).flatMap(Set::stream)
+                                    .collect(Collectors.toSet()),
+                            () -> haveReachedTheTable(alterOps, olapTable))
+                    : null;
+            Env.getCurrentEnv().getMtmvService().alterTable(oldBaseTableInfo, newBaseTableInfo,
+                    currentAlterOps.hasReplaceTableOp(), queryJudgedChange);
         }
-
-        olapTable.writeLock();
-        try {
-            NereidsSqlCacheManager sqlCacheManager = Env.getCurrentEnv().getSqlCacheManager();
-            sqlCacheManager.invalidateAboutTable(olapTable);
-        } finally {
-            olapTable.writeUnlock();
+        boolean renamedTable = currentAlterOps.hasRenameOp()
+                && alterOps.stream().anyMatch(op -> op instanceof RenameTableOp);
+        if (!renamedTable) {
+            olapTable.writeLock();
+            try {
+                Env.getCurrentEnv().onTableChanged(olapTable);
+            } finally {
+                olapTable.writeUnlock();
+            }
+        } else {
+            // Env.renameTable already fenced SQL revisions and sorted-partition entries under lock
+            // and swept obsolete SQL entries after unlock. Now that MTMV state transitions have
+            // run, perform the single terminal simple-aggregate pass (also catching any async load
+            // that completed across name reuse) and destination-name MTMV rewrite cleanup.
+            Env.getCurrentEnv().invalidateSimpleAggCache(olapTable.getId());
+            Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTable.getName());
         }
         return needProcessOutsideTableLock;
     }
@@ -388,11 +451,32 @@ public class Alter {
         Env.getCurrentEnv().getEditLog().logModifyTableProperties(info);
     }
 
+    /**
+     * Whether every clause of the alter names the columns it is judged on, and every one of them has reached
+     * the table. The columns are read under the table's read lock: a light change of another statement
+     * rebuilds the schema map, and a reader without the lock can take the map mid rebuild, when the column
+     * this clause added is not in it yet.
+     */
+    private boolean haveReachedTheTable(List<AlterOp> alterOps, OlapTable olapTable) {
+        olapTable.readLock();
+        try {
+            return alterOps.stream().allMatch(op -> !op.queryJudgedColumnNames().isEmpty()
+                    && op.hasReachedTheTable(olapTable));
+        } finally {
+            olapTable.readUnlock();
+        }
+    }
+
     private void processAlterTableForExternalTable(
             ExternalTable table, List<AlterOp> alterOps) throws UserException {
         for (AlterOp alterOp : alterOps) {
             if (alterOp instanceof ModifyTablePropertiesOp) {
-                setExternalTableAutoAnalyzePolicy(table, alterOps);
+                Map<String, String> properties = alterOp.getProperties();
+                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)) {
+                    setExternalTableAutoAnalyzePolicy(table, alterOps);
+                } else {
+                    table.getCatalog().updateTableProperties(table, properties);
+                }
             } else if (alterOp instanceof CreateOrReplaceBranchOp) {
                 table.getCatalog().createOrReplaceBranch(
                         table, ((CreateOrReplaceBranchOp) alterOp).getBranchInfo());
@@ -467,6 +551,27 @@ public class Alter {
             Env.getCurrentEnv().getEditLog().logModifyComment(op);
         } finally {
             tbl.writeUnlock();
+        }
+    }
+
+    /**
+     * Modify the comment of a table stream, e.g. ALTER STREAM s1 SET COMMENT 'new comment'.
+     * The comment of a stream is kept in the Table metadata only, so it shares the same
+     * edit log entry and the same replay path with ALTER TABLE ... MODIFY COMMENT.
+     */
+    public void processAlterStreamComment(long dbId, BaseTableStream stream, String comment) throws DdlException {
+        if (!Config.enable_table_stream) {
+            throw new DdlException("Table Stream is experimental."
+                    + " Please set enable_table_stream=true to enable it.");
+        }
+        stream.writeLockOrDdlException();
+        try {
+            stream.setComment(comment);
+            // log
+            ModifyCommentOperationLog op = ModifyCommentOperationLog.forTable(dbId, stream.getId(), comment);
+            Env.getCurrentEnv().getEditLog().logModifyComment(op);
+        } finally {
+            stream.writeUnlock();
         }
     }
 
@@ -562,15 +667,22 @@ public class Alter {
      * 1. processAlterOlapTable will trigger schemaChangeHandler.process
      * 2. as ModifyTablePropertiesClause trigger schemaChangeHandler.updateTableProperties
      */
-    public void processAlterTable(AlterTableCommand command) throws UserException {
+    public void processAlterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
         TableNameInfo dbTableName = command.getTbl();
         String ctlName = dbTableName.getCtl();
         String dbName = dbTableName.getDb();
         String tableName = dbTableName.getTbl();
-        DatabaseIf dbIf = Env.getCurrentEnv().getCatalogMgr()
-                .getCatalogOrDdlException(ctlName)
-                .getDbOrDdlException(dbName);
-        TableIf tableIf = dbIf.getTableOrDdlException(tableName);
+        DatabaseIf<?> dbIf;
+        TableIf tableIf;
+        if (bindings == null) {
+            dbIf = Env.getCurrentEnv().getCatalogMgr()
+                    .getCatalogOrDdlException(ctlName)
+                    .getDbOrDdlException(dbName);
+            tableIf = dbIf.getTableOrDdlException(tableName);
+        } else {
+            dbIf = bindings.database();
+            tableIf = bindings.original().table();
+        }
         List<AlterOp> alterOps = Lists.newArrayList();
         // some operations will take long time to process, need to be done outside the table lock
         boolean needProcessOutsideTableLock = false;
@@ -578,7 +690,8 @@ public class Alter {
             case MATERIALIZED_VIEW:
             case OLAP:
                 OlapTable olapTable = (OlapTable) tableIf;
-                needProcessOutsideTableLock = processAlterOlapTable(command, olapTable, alterOps, (Database) dbIf);
+                needProcessOutsideTableLock = processAlterOlapTable(command, olapTable, alterOps, (Database) dbIf,
+                        bindings);
                 break;
             case ODBC:
             case JDBC:
@@ -620,6 +733,8 @@ public class Alter {
                 OlapTable olapTable = (OlapTable) tableIf;
                 checkModifyPartitionStoragePolicyResource(
                         olapTable, partitionNames, properties, clause.isTempPartition());
+                ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, partitionNames,
+                        properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
                 ((SchemaChangeHandler) schemaChangeHandler).updatePartitionsProperties(
                         db, tableName, partitionNames, properties);
                 olapTable.writeLockOrDdlException();
@@ -644,26 +759,36 @@ public class Alter {
     }
 
     // entry of processing replace table
-    private void processReplaceTable(Database db, OlapTable origTable, List<AlterOp> alterOps)
-            throws UserException {
+    private void processReplaceTable(Database db, OlapTable origTable,
+            List<AlterOp> alterOps, ReplaceTableBindings bindings) throws UserException {
+        if (bindings == null) {
+            throw new DdlException("Missing authorized table bindings for REPLACE TABLE");
+        }
         ReplaceTableOp clause = (ReplaceTableOp) alterOps.get(0);
-        String newTblName = clause.getTblName();
-        Table newTable = db.getTableOrMetaException(newTblName);
+        String newTblName = bindings.replacement().name();
+        TableIf newTable = bindings.replacement().table();
         if (newTable.getType() == TableType.MATERIALIZED_VIEW) {
             throw new DdlException("replace table[" + newTblName + "] cannot be a materialized view");
         }
-        boolean swapTable = clause.isSwapTable();
-        boolean isForce = clause.isForce();
-        processReplaceTable(db, origTable, newTblName, swapTable, isForce);
+        if (newTable.getType() != TableType.OLAP) {
+            throw new MetaNotFoundException("Type of " + newTblName + " doesn't match, expected a regular OLAP table");
+        }
+        processReplaceTable(db, origTable, newTblName, clause.isSwapTable(), clause.isForce(), bindings);
     }
 
     public void processReplaceTable(Database db, OlapTable origTable, String newTblName,
                                     boolean swapTable, boolean isForce)
             throws UserException {
+        processReplaceTable(db, origTable, newTblName, swapTable, isForce, null);
+    }
+
+    private void processReplaceTable(Database db, OlapTable origTable, String newTblName,
+            boolean swapTable, boolean isForce, ReplaceTableBindings bindings) throws UserException {
         db.writeLockOrDdlException();
         try {
-            List<TableType> tableTypes = Lists.newArrayList(TableType.OLAP, TableType.MATERIALIZED_VIEW);
-            Table newTbl = db.getTableOrMetaException(newTblName, tableTypes);
+            Table newTbl = bindings == null
+                    ? db.getTableOrMetaException(newTblName, TableType.OLAP, TableType.MATERIALIZED_VIEW)
+                    : (Table) bindings.replacement().table();
             if (newTbl.isTemporary()) {
                 throw new UserException("Do not support replace with temporary table");
             }
@@ -672,12 +797,21 @@ public class Alter {
             tableList.sort((Comparator.comparing(Table::getId)));
             MetaLockUtils.writeLockTablesOrMetaException(tableList);
             try {
+                if (bindings != null) {
+                    checkReplaceTableBindings(db, bindings);
+                }
                 String oldTblName = origTable.getName();
                 // First, we need to check whether the table to be operated on can be renamed
                 olapNewTbl.checkAndSetName(oldTblName, true);
                 if (swapTable) {
                     origTable.checkAndSetName(newTblName, true);
                 }
+                // REPLACE TABLE affects dependencies of both logical names. Persist both
+                // barriers before changing the catalog or journaling the replacement.
+                Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
+                        new BaseTableInfo(origTable), "Base table replace changed IVM baseline");
+                Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
+                        new BaseTableInfo(olapNewTbl), "Base table replace changed IVM baseline");
                 replaceTableInternal(db, origTable, olapNewTbl, swapTable, false, isForce);
                 // write edit log
                 ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
@@ -690,6 +824,24 @@ public class Alter {
         } finally {
             db.writeUnlock();
         }
+    }
+
+    private void checkReplaceTableBindings(Database db, ReplaceTableBindings bindings) throws DdlException {
+        if (!bindings.databaseName().equals(db.getFullName())
+                || Env.getCurrentInternalCatalog().getDbNullable(bindings.databaseLookupName()) != db
+                || !matchesReplaceTableBinding(db, bindings.original())
+                || !matchesReplaceTableBinding(db, bindings.replacement())) {
+            throw new DdlException("Table bindings changed before REPLACE TABLE");
+        }
+    }
+
+    private boolean matchesReplaceTableBinding(Database db, ReplaceTableBinding binding) {
+        TableIf table = binding.table();
+        return table.getType() == TableType.OLAP && !table.isTemporary()
+                && binding.name().equals(table.getName())
+                && db.getTableNullable(binding.lookupName()) == table
+                && (binding.name().equals(binding.lookupName()) || db.getTableNullable(binding.name()) == table)
+                && db.getTableNullable(table.getId()) == table;
     }
 
     public void replayReplaceTable(ReplaceTableOperationLog log) throws MetaNotFoundException {
@@ -743,6 +895,10 @@ public class Alter {
             if (!isReplay) {
                 Env.getCurrentEnv().getConstraintManager().checkNoReferencingForeignKeys(origTableInfo);
             }
+            if (origTable instanceof MTMV) {
+                Env.getCurrentInternalCatalog().unprotectDropIvmStreams(
+                        db, (MTMV) origTable, isForce, isReplay);
+            }
             Env.getCurrentEnv().getConstraintManager().dropAndRenameConstraints(origTableInfo, newTableInfo);
         }
 
@@ -756,8 +912,11 @@ public class Alter {
             // rename origin table name to new table name and add it to database
             origTable.checkAndSetName(newTblName, false);
             db.registerTable(origTable);
-        } else {
-
+        }
+        // Advance revisions after the name mapping changes, retaining both original dependency identities.
+        Env.getCurrentEnv().onTableChanged(origTable, oldTblName);
+        Env.getCurrentEnv().onTableChanged(newTbl, newTblName);
+        if (!swapTable) {
             // not swap, the origin table is not used anymore, need to drop all its tablets.
             // put original table to recycle bin.
             if (isForce) {
@@ -787,6 +946,8 @@ public class Alter {
 
     private void modifyViewDef(Database db, View view, String inlineViewDef, Map<String, String> variables,
                                List<Column> newFullSchema, String comment) throws DdlException {
+        FullTableName viewFullName;
+        boolean definitionChanged = !Strings.isNullOrEmpty(inlineViewDef);
         db.writeLockOrDdlException();
         try {
             view.writeLockOrDdlException();
@@ -795,12 +956,17 @@ public class Alter {
                     view.setComment(comment);
                 }
                 // when do alter view modify comment, inlineViewDef and newFullSchema will be empty.
-                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                if (definitionChanged) {
                     view.setInlineViewDefWithSessionVariables(inlineViewDef, variables);
                     view.setNewFullSchema(newFullSchema);
                 }
                 String viewName = view.getName();
+                viewFullName = new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), viewName);
                 db.unregisterTable(viewName);
+                if (definitionChanged) {
+                    Env.getCurrentEnv().getSqlCacheManager()
+                            .invalidateMetadataVersionsAboutTable(view.getId(), viewFullName);
+                }
                 db.registerTable(view);
                 AlterViewInfo alterViewInfo = new AlterViewInfo(db.getId(), view.getId(),
                         inlineViewDef, newFullSchema, variables, comment);
@@ -812,6 +978,12 @@ public class Alter {
             }
         } finally {
             db.writeUnlock();
+        }
+        if (definitionChanged) {
+            // alterView() above already invalidated dependent MTMV rewrite plans under the view and
+            // database locks, so only defer the SQL cache sweep here to avoid discarding fresh plans
+            // produced by an MV refresh after unlock.
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(view.getId(), viewFullName);
         }
     }
 
@@ -1267,29 +1439,48 @@ public class Alter {
     public void processAlterMTMV(AlterMTMV alterMTMV, boolean isReplay) {
         TableNameInfo tbl = alterMTMV.getMvName();
         MTMV mtmv = null;
-        boolean alterSuccess = true;
+        // ALTER_REFRESH_INFO and ALTER_STATUS journal themselves from inside the MV write lock that
+        // applies them: mutation and enqueue have to be the same step, or a record submitted in
+        // between can be replayed on either side of this one. Their journal write is awaited after the
+        // lock is released, like the other journaled MTMV changes.
+        EditLogItem editLogItem = null;
         try {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(tbl.getDb());
             mtmv = (MTMV) db.getTableOrMetaException(tbl.getTbl(), TableType.MATERIALIZED_VIEW);
             switch (alterMTMV.getOpType()) {
                 case ALTER_REFRESH_INFO:
-                    mtmv.alterRefreshInfo(alterMTMV.getRefreshInfo());
+                    editLogItem = mtmv.alterRefreshInfo(alterMTMV, isReplay);
                     break;
                 case ALTER_STATUS:
-                    mtmv.alterStatus(alterMTMV.getStatus());
+                    editLogItem = mtmv.alterStatus(alterMTMV, isReplay);
                     break;
                 case ALTER_PROPERTY:
-                    mtmv.alterMvProperties(alterMTMV.getMvProperties());
-                    break;
+                    // Live ALTER PROPERTY statements call processAlterMTMVProperty directly
+                    // (see Env.alterMTMVProperty) so that failures surface to the client;
+                    // this path only replays the journaled op, where errors stay tolerated.
+                    processAlterMTMVProperty(alterMTMV, isReplay);
+                    return;
                 case ADD_TASK:
-                    alterSuccess = mtmv.addTaskResult(alterMTMV.getTask(), alterMTMV.getRelation(),
-                            alterMTMV.getPartitionSnapshots(),
-                            isReplay);
+                    if (!mtmv.addTaskResult(alterMTMV, isReplay)) {
+                        return;
+                    }
                     // If it is not a replay thread, it means that the current service is already a new version
                     // and does not require compatibility
                     if (isReplay) {
                         mtmv.compatible(Env.getCurrentEnv().getCatalogMgr());
                     }
+                    return;
+                case ALTER_IVM_INFO:
+                    // Live IVM changes are journaled inside MTMV; this branch applies the journal snapshot.
+                    mtmv.alterIvmInfo(alterMTMV.getIvmInfo());
+                    break;
+                case ALTER_PARTITION_STATES:
+                    // Replay only, like ALTER_IVM_INFO: a live change journals itself from inside MTMV.
+                    // The states and the snapshot removal land in one lock acquisition: a reader that saw
+                    // the new requirement but still found the snapshot could let a transparent rewrite
+                    // serve rows the rebuild has not replaced yet.
+                    mtmv.replayAlterPartitionStates(alterMTMV.getPartitionStates(),
+                            alterMTMV.getRemovedSnapshotPartitions(), alterMTMV.isMergePartitionStates());
                     break;
                 default:
                     throw new RuntimeException("Unknown type value: " + alterMTMV.getOpType());
@@ -1297,13 +1488,196 @@ public class Alter {
             if (alterMTMV.isNeedRebuildJob()) {
                 Env.getCurrentEnv().getMtmvService().alterJob(mtmv, isReplay);
             }
-            // 4. log it and replay it in the follower
-            if (!isReplay && alterSuccess) {
-                Env.getCurrentEnv().getEditLog().logAlterMTMV(alterMTMV);
+            if (editLogItem != null) {
+                editLogItem.await();
             }
         } catch (UserException e) {
             // if MTMV has been dropped, ignore this exception
             LOG.warn(e);
+        }
+    }
+
+    /**
+     * Applies an ALTER PROPERTY op. Live statements call this method directly through
+     * {@code Env.alterMTMVProperty} so that a failure (e.g. a partial IVM stream
+     * transition) propagates to the client instead of being swallowed; the replay path
+     * runs it through {@link #processAlterMTMV} where errors are tolerated.
+     */
+    public void processAlterMTMVProperty(AlterMTMV alterMTMV, boolean isReplay) throws UserException {
+        MTMV mtmv;
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(alterMTMV.getMvName().getDb());
+        // Fail before touching anything when the database is being dropped: a later step
+        // (e.g. the stream drop under the db write lock) would otherwise fail after the
+        // property was already applied.
+        if (db.isDropped()) {
+            throw new DdlException("unknown db, dbName=" + db.getFullName());
+        }
+        mtmv = (MTMV) db.getTableOrMetaException(alterMTMV.getMvName().getTbl(), TableType.MATERIALIZED_VIEW);
+        if (mtmv.isIvm() && alterMTMV.getMvProperties().containsKey(
+                PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)) {
+            Set<TableNameInfo> oldExcludedTriggerTables = mtmv.getExcludedTriggerTables();
+            Set<TableNameInfo> newExcludedTriggerTables = MTMVPropertyUtil.parseTableNameInfos(
+                    alterMTMV.getMvProperties().get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
+            alterIvmExcludedTriggerTables(db, mtmv, oldExcludedTriggerTables,
+                    newExcludedTriggerTables, alterMTMV, isReplay);
+            return;
+        }
+        mtmv.alterMvProperties(alterMTMV, isReplay);
+    }
+
+    private void alterIvmExcludedTriggerTables(Database db, MTMV mtmv,
+            Set<TableNameInfo> oldExcludedTriggerTables, Set<TableNameInfo> newExcludedTriggerTables,
+            AlterMTMV alterMTMV, boolean isReplay) throws UserException {
+        // Step 1: create streams for base tables leaving the excluded set (skipped on
+        // replay, each create journals itself). A mid-loop failure is compensated by
+        // dropping exactly the streams created here, leaving the previous property in
+        // effect without stray streams.
+        List<String> createdStreamNames = new ArrayList<>();
+        if (!isReplay) {
+            try {
+                createStreamsForUnExcludedTables(db, mtmv, oldExcludedTriggerTables,
+                        newExcludedTriggerTables, createdStreamNames);
+            } catch (UserException e) {
+                try {
+                    dropStreamsByNames(db, createdStreamNames, false);
+                } catch (UserException compensateException) {
+                    // Keep the original failure for the client; a failed compensation
+                    // leaves stray streams that the idempotent retry of the ALTER
+                    // cleans up.
+                    LOG.error("failed to compensate streams created for mv={} after create failure",
+                            mtmv.getName(), compensateException);
+                }
+                throw e;
+            }
+        }
+        // Step 2: apply the property, the source of truth for refresh.
+        mtmv.alterMvProperties(alterMTMV, isReplay);
+        // Step 3: drop streams of base tables that just joined the excluded set. This
+        // runs after the property on purpose: a failed drop then only leaks the stream
+        // of a table that is already excluded (harmless, and stream leaks are a
+        // pre-existing risk), whereas dropping first could remove the stream of a table
+        // that is still active under the old property.
+        try {
+            dropStreamsForExcludedTables(db, mtmv, newExcludedTriggerTables, isReplay);
+        } catch (UserException e) {
+            LOG.warn("failed to drop IVM streams for excluded trigger tables of mv={}, "
+                    + "the streams may leak: {}", mtmv.getName(), e.getMessage());
+        }
+    }
+
+    private void createStreamsForUnExcludedTables(Database db, MTMV mtmv,
+            Set<TableNameInfo> oldExcludedTriggerTables, Set<TableNameInfo> newExcludedTriggerTables,
+            List<String> createdStreamNames) throws UserException {
+        MTMVRelation relation = mtmv.getRelation();
+        if (relation == null || relation.getBaseTables() == null) {
+            return;
+        }
+        int createdCount = 0;
+        for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
+                    baseTableInfo.getDbName(), baseTableInfo.getTableName());
+            if (!MTMVPartitionUtil.isTableExcluded(oldExcludedTriggerTables, baseTableName)
+                    || MTMVPartitionUtil.isTableExcluded(newExcludedTriggerTables, baseTableName)) {
+                continue;
+            }
+            failCreateStreamIfDebugPointed(createdCount);
+            TableIf baseTable = MTMVUtil.getTable(baseTableInfo);
+            CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable);
+            createdStreamNames.add(IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers()));
+            createdCount++;
+        }
+    }
+
+    /** Fails before the (allowedCreates+1)-th create when the create debug point is enabled. */
+    private void failCreateStreamIfDebugPointed(int createdCount) throws DdlException {
+        String allowCreates = DebugPointUtil.getDebugParamOrDefault(DEBUG_POINT_CREATE_EXCLUDED_STREAM_FAIL, "");
+        if (!allowCreates.isEmpty() && createdCount >= Integer.parseInt(allowCreates)) {
+            throw new DdlException("debug point: creating IVM stream for an excluded-trigger base table "
+                    + "failed after " + allowCreates + " successful create(s)");
+        }
+    }
+
+    /** Drops the named stream tables under the db write lock; missing/non-stream tables are skipped. */
+    private void dropStreamsByNames(Database db, List<String> streamNames, boolean isReplay)
+            throws UserException {
+        if (streamNames.isEmpty()) {
+            return;
+        }
+        db.writeLockOrDdlException();
+        try {
+            for (String streamName : streamNames) {
+                TableIf streamTable = db.getTableNullable(streamName);
+                if (!(streamTable instanceof BaseTableStream)) {
+                    continue;
+                }
+                Table table = (Table) streamTable;
+                table.writeLock();
+                try {
+                    Env.getCurrentEnv().unprotectDropTable(db, table, true, isReplay, 0L);
+                } finally {
+                    table.writeUnlock();
+                }
+                LOG.info("dropped IVM stream {}", streamName);
+            }
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
+    private void dropStreamsForExcludedTables(Database db, MTMV mtmv,
+            Set<TableNameInfo> newExcludedTriggerTables, boolean isReplay) throws UserException {
+        MTMVRelation relation = mtmv.getRelation();
+        if (relation == null || relation.getBaseTables() == null) {
+            return;
+        }
+        Set<BaseTableInfo> baseTables = relation.getBaseTables();
+        int droppedCount = 0;
+        db.writeLockOrDdlException();
+        try {
+            for (BaseTableInfo baseTableInfo : baseTables) {
+                TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
+                        baseTableInfo.getDbName(), baseTableInfo.getTableName());
+                if (!MTMVPartitionUtil.isTableExcluded(newExcludedTriggerTables, baseTableName)) {
+                    continue;
+                }
+                failDropStreamIfDebugPointed(droppedCount);
+                List<String> baseTableFullQualifiers = baseTableInfo.toList();
+                String streamName = IvmUtil.streamName(mtmv.getId(), baseTableFullQualifiers);
+                TableIf streamTable = db.getTableNullable(streamName);
+                if (streamTable == null) {
+                    continue;
+                }
+                if (!(streamTable instanceof BaseTableStream)) {
+                    LOG.warn("skip dropping IVM stream candidate {} because it is not a stream", streamName);
+                    continue;
+                }
+                if (!IvmUtil.isStreamOwnedBy((BaseTableStream) streamTable, baseTableFullQualifiers)) {
+                    LOG.warn("skip dropping IVM stream candidate {} because it belongs to another base table",
+                            streamName);
+                    continue;
+                }
+                Table table = (Table) streamTable;
+                table.writeLock();
+                try {
+                    Env.getCurrentEnv().unprotectDropTable(db, table, true, isReplay, 0L);
+                } finally {
+                    table.writeUnlock();
+                }
+                LOG.info("dropped IVM stream {} because its base table is excluded from MTMV",
+                        streamName);
+                droppedCount++;
+            }
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
+    /** Fails before the (allowedDrops+1)-th drop when the drop debug point is enabled. */
+    private void failDropStreamIfDebugPointed(int droppedCount) throws DdlException {
+        String allowDrops = DebugPointUtil.getDebugParamOrDefault(DEBUG_POINT_DROP_EXCLUDED_STREAM_FAIL, "");
+        if (!allowDrops.isEmpty() && droppedCount >= Integer.parseInt(allowDrops)) {
+            throw new DdlException("debug point: dropping an IVM stream of an excluded-trigger base table "
+                    + "failed after " + allowDrops + " successful drop(s)");
         }
     }
 }

@@ -17,13 +17,16 @@
 
 package org.apache.doris.jdbc;
 
-import org.apache.doris.cloud.security.SecurityChecker;
-import org.apache.doris.common.jni.JniScanner;
-import org.apache.doris.common.jni.vec.ColumnType;
-import org.apache.doris.common.jni.vec.ColumnValueConverter;
+import org.apache.doris.jni.spi.JniScanner;
+import org.apache.doris.jni.spi.vec.ColumnType;
+import org.apache.doris.jni.spi.vec.ColumnValueConverter;
+import org.apache.doris.jni.toolkit.jdbc.JdbcDriverUtils;
+import org.apache.doris.jni.toolkit.jdbc.JdbcExceptionUtils;
+import org.apache.doris.jni.toolkit.jdbc.JdbcIOException;
 
 import com.zaxxer.hikari.HikariDataSource;
-import org.apache.log4j.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.lang.reflect.Array;
@@ -52,6 +55,7 @@ import java.util.Map;
  *   <li>jdbc_password - database password</li>
  *   <li>jdbc_driver_class - JDBC driver class name</li>
  *   <li>jdbc_driver_url - path to driver JAR</li>
+ *   <li>jdbc_driver_checksum - MD5 of that JAR; verified once per jar, skipped when empty</li>
  *   <li>query_sql - the SELECT SQL to execute</li>
  *   <li>catalog_id - catalog ID for connection pool keying</li>
  *   <li>table_type - database type (MYSQL, ORACLE, POSTGRESQL, etc.)</li>
@@ -65,13 +69,14 @@ import java.util.Map;
  * </ul>
  */
 public class JdbcJniScanner extends JniScanner {
-    private static final Logger LOG = Logger.getLogger(JdbcJniScanner.class);
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcJniScanner.class);
 
     private final String jdbcUrl;
     private final String jdbcUser;
     private final String jdbcPassword;
     private final String jdbcDriverClass;
     private final String jdbcDriverUrl;
+    private final String jdbcDriverChecksum;
     private final String querySql;
     private final long catalogId;
     private final int connectionPoolMinSize;
@@ -94,6 +99,10 @@ public class JdbcJniScanner extends JniScanner {
 
     // Read state
     private boolean resultSetOpened = false;
+    private boolean abortAttempted = false;
+    private boolean connectionUnusable = false;
+    private boolean connectionAborted = false;
+    private boolean resultSetExhausted = false;
     private List<Object[]> block = null;
     // Per-column replace strings for special type handling (bitmap, hll)
     private String[] replaceStringList;
@@ -111,6 +120,7 @@ public class JdbcJniScanner extends JniScanner {
         this.jdbcPassword = params.getOrDefault("jdbc_password", "");
         this.jdbcDriverClass = params.getOrDefault("jdbc_driver_class", "");
         this.jdbcDriverUrl = params.getOrDefault("jdbc_driver_url", "");
+        this.jdbcDriverChecksum = params.getOrDefault("jdbc_driver_checksum", "");
         this.querySql = params.getOrDefault("query_sql", "");
         this.catalogId = Long.parseLong(params.getOrDefault("catalog_id", "0"));
         this.connectionPoolMinSize = Integer.parseInt(
@@ -126,7 +136,7 @@ public class JdbcJniScanner extends JniScanner {
 
         // Select database-specific type handler
         String tableType = params.getOrDefault("table_type", "");
-        this.typeHandler = JdbcTypeHandlerFactory.create(tableType);
+        this.typeHandler = JdbcTypeHandlerFactory.create(tableType, jdbcPassword, jdbcUrl);
 
         String requiredFields = params.getOrDefault("required_fields", "");
         String columnsTypes = params.getOrDefault("columns_types", "");
@@ -156,7 +166,7 @@ public class JdbcJniScanner extends JniScanner {
     }
 
     @Override
-    public void open() throws IOException {
+    protected void openInternal() throws IOException {
         ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();
         try {
             // HikariCP's setDriverClassName() uses the thread context classloader
@@ -164,6 +174,10 @@ public class JdbcJniScanner extends JniScanner {
             initializeClassLoaderAndDataSource();
 
             conn = hikariDataSource.getConnection();
+            abortAttempted = false;
+            connectionAborted = false;
+            connectionUnusable = false;
+            resultSetExhausted = false;
 
             // Use type handler to create the statement with database-specific settings
             stmt = typeHandler.initializeStatement(conn, querySql, batchSize);
@@ -207,8 +221,7 @@ public class JdbcJniScanner extends JniScanner {
                 outputConverters[i] = typeHandler.getOutputConverter(types[i], replaceStr);
             }
         } catch (Exception e) {
-            LOG.warn("JdbcJniScanner " + jdbcUrl + " open failed: " + e.getMessage(), e);
-            throw new IOException("JdbcJniScanner open failed: " + e.getMessage(), e);
+            throw new JdbcIOException("JdbcJniScanner open failed", closeResources(e), jdbcPassword, jdbcUrl);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
@@ -247,6 +260,7 @@ public class JdbcJniScanner extends JniScanner {
             int curRows = 0;
             while (curRows < batchSize) {
                 if (!resultSet.next()) {
+                    resultSetExhausted = true;
                     break;
                 }
                 for (int col = 0; col < types.length; col++) {
@@ -290,57 +304,90 @@ public class JdbcJniScanner extends JniScanner {
             readRows += curRows;
             return curRows;
         } catch (Exception e) {
-            LOG.warn("JdbcJniScanner getNext failed: " + e.getMessage(), e);
-            throw new IOException("JdbcJniScanner getNext failed: " + e.getMessage(), e);
+            throw new JdbcIOException("JdbcJniScanner getNext failed", e, jdbcPassword, jdbcUrl);
         }
     }
 
     @Override
-    public void close() throws IOException {
-        try {
-            // Use type handler for database-specific connection abort
-            if (conn != null && resultSet != null) {
-                typeHandler.abortReadConnection(conn, resultSet);
-            }
-        } catch (Exception e) {
-            LOG.warn("JdbcJniScanner abort connection error: " + e.getMessage(), e);
+    protected void closeInternal() throws IOException {
+        Exception failure = closeResources(null);
+        if (failure != null) {
+            throw new JdbcIOException("JdbcJniScanner close failed", failure, jdbcPassword, jdbcUrl);
         }
-        try {
-            if (resultSet != null && !resultSet.isClosed()) {
+    }
+
+    private Exception closeResources(Exception failure) {
+        resultSetOpened = false;
+        resultSetMetaData = null;
+        // isAfterLast() can be false even at EOF for an empty SQLServer result.
+        if (conn != null && resultSet != null && !resultSetExhausted && !abortAttempted) {
+            abortAttempted = true;
+            failure = JdbcCleanup.attempt(failure, () -> {
+                connectionAborted = typeHandler.abortReadConnection(conn, resultSet);
+                if (connectionAborted) {
+                    // Successful physical abort terminates its statements/results too.
+                    resultSet = null;
+                    stmt = null;
+                }
+            });
+        }
+        if (resultSet != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
                 resultSet.close();
-            }
-            if (stmt != null && !stmt.isClosed()) {
-                stmt.close();
-            }
-            if (conn != null && !conn.isClosed()) {
-                conn.close();
-            }
-        } catch (Exception e) {
-            LOG.warn("JdbcJniScanner close error: " + e.getMessage(), e);
-        } finally {
-            resultSet = null;
-            stmt = null;
-            conn = null;
-            if (connectionPoolMinSize == 0 && hikariDataSource != null) {
-                hikariDataSource.close();
-                JdbcDataSource.getDataSource().getSourcesMap().remove(createCacheKey());
-                hikariDataSource = null;
-            }
+                resultSet = null;
+            });
         }
+        if (stmt != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                stmt.close();
+                stmt = null;
+            });
+        }
+        connectionUnusable |= failure != null || connectionAborted;
+        if (conn != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                // A failed statement close may already have removed it from Hikari's tracking.
+                // Failed open/cleanup and physical abort must never recycle this borrow.
+                // Preserve zero-idle per-borrow retirement without shutting down the shared pool:
+                // Hikari can recycle before an unrecognized proxy-close error escapes.
+                if (connectionUnusable || connectionPoolMinSize == 0) {
+                    hikariDataSource.evictConnection(conn);
+                }
+                // Eviction ends a zero-idle borrow; do not reset its detached pool entry.
+                if (connectionPoolMinSize != 0) {
+                    conn.close();
+                }
+                conn = null;
+                // Returning the parent connection ends this borrow, including its children.
+                resultSet = null;
+                stmt = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        // The cached pool is shared, even with minimumIdle=0; its owner manages shutdown.
+        return failure;
     }
 
     @Override
-    public Map<String, String> getStatistics() {
+    protected Map<String, String> collectStatistics() {
         Map<String, String> stats = new HashMap<>();
         stats.put("counter:ReadRows", String.valueOf(readRows));
         stats.put("timer:ReadTime", String.valueOf(readTime));
         return stats;
     }
 
-    private void initializeClassLoaderAndDataSource() throws Exception {
-        java.net.URL[] urls = {new java.net.URL(jdbcDriverUrl)};
-        ClassLoader parent = getClass().getClassLoader();
-        this.classLoader = java.net.URLClassLoader.newInstance(urls, parent);
+    private void initializeClassLoaderAndDataSource() {
+        // Before the driver classes are loaded, because that is when they read these. Both
+        // properties this sets are there to keep a driver's own cleanup thread from pinning the
+        // classloader that loaded it - which matters more now than it did, not less: every plugin
+        // has a classloader of its own, and a driver thread holding one keeps a whole plugin alive.
+        typeHandler.setSystemProperties();
+        // The checksum the catalog was defined with, checked once per driver jar - when its
+        // classloader is created, not on every scan. A driver jar replaced in place at the same
+        // URL is otherwise served from the cache until BE restarts, and a jar that is not the one
+        // the catalog names is a silent wrong answer rather than an error.
+        this.classLoader = JdbcDriverUtils.driverClassLoader(jdbcDriverUrl, getClass().getClassLoader(),
+                JdbcDriverUtils.checksumVerifier(jdbcDriverChecksum));
         // Must set thread context classloader BEFORE creating HikariDataSource,
         // because HikariCP's setDriverClassName() loads the driver class from
         // the thread context classloader.
@@ -354,7 +401,13 @@ public class JdbcJniScanner extends JniScanner {
                 if (hikariDataSource == null) {
                     HikariDataSource ds = new HikariDataSource();
                     ds.setDriverClassName(jdbcDriverClass);
-                    ds.setJdbcUrl(SecurityChecker.getInstance().getSafeJdbcUrl(jdbcUrl));
+                    // The url is used exactly as FE sent it, and nothing here re-checks it. FE's
+                    // configurable url check (SecurityChecker.getSafeJdbcUrl) is applied to FE's
+                    // OWN datasource in JdbcClient, not to the url on its way down, so this is not
+                    // "already checked" - it is unchecked on both sides of the wire. Running it
+                    // here is not possible either: it is switched on by a field of fe.conf, and
+                    // nothing ever loads fe.conf into BE's JVM.
+                    ds.setJdbcUrl(jdbcUrl);
                     ds.setUsername(jdbcUser);
                     ds.setPassword(jdbcPassword);
                     ds.setMinimumIdle(connectionPoolMinSize);
@@ -367,9 +420,9 @@ public class JdbcJniScanner extends JniScanner {
                     if (connectionPoolKeepAlive) {
                         ds.setKeepaliveTime(connectionPoolMaxLifeTime / 5L);
                     }
-                    hikariDataSource = ds;
-                    JdbcDataSource.getDataSource().putSource(cacheKey, hikariDataSource);
-                    LOG.info("JdbcJniScanner: Created connection pool for " + jdbcUrl);
+                    hikariDataSource = JdbcDataSource.getDataSource().putSourceIfAbsent(cacheKey, ds);
+                    String safeJdbcUrl = JdbcExceptionUtils.redact(jdbcUrl, jdbcPassword, jdbcUrl);
+                    LOG.info("JdbcJniScanner: Created connection pool for " + safeJdbcUrl);
                 }
             }
         }
@@ -377,7 +430,8 @@ public class JdbcJniScanner extends JniScanner {
 
     private String createCacheKey() {
         return JdbcDataSource.createCacheKey(catalogId, jdbcUrl, jdbcUser, jdbcPassword,
-                jdbcDriverUrl, jdbcDriverClass, connectionPoolMinSize, connectionPoolMaxSize,
-                connectionPoolMaxLifeTime, connectionPoolMaxWaitTime, connectionPoolKeepAlive);
+                jdbcDriverUrl, jdbcDriverClass, jdbcDriverChecksum, connectionPoolMinSize,
+                connectionPoolMaxSize, connectionPoolMaxLifeTime, connectionPoolMaxWaitTime,
+                connectionPoolKeepAlive);
     }
 }

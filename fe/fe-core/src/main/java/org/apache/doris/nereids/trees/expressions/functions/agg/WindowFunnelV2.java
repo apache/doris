@@ -19,8 +19,10 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
@@ -29,6 +31,7 @@ import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
@@ -43,13 +46,16 @@ import java.util.List;
  * as (timestamp, event_index) pairs, dramatically reducing memory usage compared to V1.
  */
 public class WindowFunnelV2 extends NullableAggregateFunction
-        implements ExplicitlyCastableSignature {
+        implements ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
 
     public static final int MAX_EVENT_CONDITIONS = 127;
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(IntegerType.INSTANCE)
                     .varArgs(BigIntType.INSTANCE, StringType.INSTANCE, TimeStampTzType.WILDCARD,
+                            BooleanType.INSTANCE),
+            FunctionSignature.ret(IntegerType.INSTANCE)
+                    .varArgs(BigIntType.INSTANCE, StringType.INSTANCE, TimeStampNsType.INSTANCE,
                             BooleanType.INSTANCE),
             FunctionSignature.ret(IntegerType.INSTANCE)
                     .varArgs(BigIntType.INSTANCE, StringType.INSTANCE, DateTimeV2Type.WILDCARD,
@@ -98,9 +104,22 @@ public class WindowFunnelV2 extends NullableAggregateFunction
         if (!getArgumentType(1).isStringLikeType()) {
             throw new AnalysisException("The mode params of " + functionName + " function must be string");
         }
+        if (!getArgument(0).isConstant()) {
+            throw new AnalysisException("The window parameter of " + functionName + " must be a constant");
+        }
+        // A negative window is invalid even when every event is false or the input is pruned.
+        Expression window = FoldConstantRuleOnFE.evaluateWithoutContext(getArgument(0));
+        if (window instanceof IntegerLikeLiteral
+                && !((IntegerLikeLiteral) window).isValueInRange(0, Long.MAX_VALUE)) {
+            throw new AnalysisException("the sliding time window must be a positive integer, but got: "
+                    + window.toSql());
+        }
+        if (!getArgument(1).isConstant()) {
+            throw new AnalysisException("The mode parameter of " + functionName + " must be a constant");
+        }
         if (!getArgumentType(2).isDateLikeType()) {
             throw new AnalysisException("The 3rd param of " + functionName
-                    + " function must be DATE, DATETIME or TIMESTAMPTZ");
+                    + " function must be DATE, DATETIME, TIMESTAMP_NS or TIMESTAMPTZ");
         }
         for (int i = 3; i < arity(); i++) {
             if (!getArgumentType(i).isBooleanType()) {

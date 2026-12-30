@@ -29,16 +29,19 @@ import org.apache.doris.connector.spi.ddl.TagChange;
 
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,6 +49,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,6 +207,61 @@ public class CatalogBackedIcebergCatalogOpsDdlTest {
         Assertions.assertThrows(Exception.class, () -> ops.renameTable("db1", "ghost", "t2"));
     }
 
+    // ---------- setTableProperties: one UpdateProperties commit on a real catalog ----------
+
+    @Test
+    public void testSetTablePropertiesCommitsWholeMapAsOneMetadataVersion() {
+        ops.createDatabase("db1", Collections.emptyMap());
+        ops.createTable("db1", "t1", schema(), PartitionSpec.unpartitioned(), null,
+                IcebergSchemaBuilder.buildTableProperties(Collections.emptyMap()));
+        int versions = metadataVersions("t1");
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "134217728");
+        properties.put(TableProperties.MANIFEST_MIN_MERGE_COUNT, "50");
+
+        ops.setTableProperties("db1", "t1", properties);
+
+        Map<String, String> actual = ops.loadTable("db1", "t1").properties();
+        Assertions.assertEquals("134217728", actual.get(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES));
+        Assertions.assertEquals("50", actual.get(TableProperties.MANIFEST_MIN_MERGE_COUNT));
+        Assertions.assertEquals(versions + 1, metadataVersions("t1"), "the whole map must be one commit");
+
+        // A later SET replaces the named property and keeps the others.
+        ops.setTableProperties("db1", "t1",
+                Collections.singletonMap(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "268435456"));
+        actual = ops.loadTable("db1", "t1").properties();
+        Assertions.assertEquals("268435456", actual.get(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES));
+        Assertions.assertEquals("50", actual.get(TableProperties.MANIFEST_MIN_MERGE_COUNT));
+    }
+
+    @Test
+    public void testSetTablePropertiesRejectedMapCommitsNothing() {
+        ops.createDatabase("db1", Collections.emptyMap());
+        ops.createTable("db1", "t1", schema(), PartitionSpec.unpartitioned(), null,
+                IcebergSchemaBuilder.buildTableProperties(Collections.emptyMap()));
+        int versions = metadataVersions("t1");
+        // The valid entry goes first: committing the entries one at a time would write it before the
+        // downgrade fails.
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "536870912");
+        properties.put(TableProperties.FORMAT_VERSION, "1");
+
+        IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> ops.setTableProperties("db1", "t1", properties));
+
+        Assertions.assertTrue(e.getMessage().contains("Cannot downgrade"), e.getMessage());
+        Table table = ops.loadTable("db1", "t1");
+        Assertions.assertEquals(2, ((HasTableOperations) table).operations().current().formatVersion());
+        Assertions.assertFalse(table.properties().containsKey(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES),
+                "the valid entry of a rejected map must not be committed on its own");
+        Assertions.assertEquals(versions, metadataVersions("t1"));
+    }
+
+    private int metadataVersions(String tableName) {
+        Table table = ops.loadTable("db1", tableName);
+        return ((HasTableOperations) table).operations().current().previousFiles().size();
+    }
+
     // ---------- Branch / tag (B4): real ManageSnapshots round-trips on an InMemoryCatalog ----------
 
     /** Creates db1.t1 and seeds {@code snapshots} consecutive snapshots; returns the current snapshot id. */
@@ -246,13 +305,14 @@ public class CatalogBackedIcebergCatalogOpsDdlTest {
     @Test
     public void testCreateBranchAppliesRetentionOptions() {
         long snap = createTableWithSnapshots("t1", 1);
+        long maxRefAgeMs = 86400000L;
+        long maxSnapshotAgeMs = 172800000L;
         ops.createOrReplaceBranch("db1", "t1",
-                new BranchChange("b1", true, false, false, snap, 86400000L, 5, 172800000L));
+                new BranchChange("b1", true, false, false, snap, maxSnapshotAgeMs, 5, maxRefAgeMs));
         SnapshotRef r = ref("t1", "b1");
-        // retain -> maxSnapshotAgeMs, numSnapshots -> minSnapshotsToKeep, retention -> maxRefAgeMs (legacy mapping).
-        Assertions.assertEquals(86400000L, r.maxSnapshotAgeMs());
+        Assertions.assertEquals(maxSnapshotAgeMs, r.maxSnapshotAgeMs());
         Assertions.assertEquals(5, r.minSnapshotsToKeep());
-        Assertions.assertEquals(172800000L, r.maxRefAgeMs());
+        Assertions.assertEquals(maxRefAgeMs, r.maxRefAgeMs());
     }
 
     @Test
@@ -450,6 +510,35 @@ public class CatalogBackedIcebergCatalogOpsDdlTest {
         ops.addPartitionField("db1", "t1", add(null, null, "id", null));
         Assertions.assertTrue(hasLiveField("t1", "id"));
         Assertions.assertFalse(ops.loadTable("db1", "t1").spec().isUnpartitioned());
+    }
+
+    @Test
+    public void testSpatialPartitionEvolutionRejectsBeforeCommit() {
+        ops.createDatabase("db1", Collections.emptyMap());
+        for (Type spatial : Arrays.asList(Types.GeometryType.crs84(), Types.GeographyType.crs84())) {
+            String tableName = spatial.typeId().name();
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "shape", spatial),
+                    Types.NestedField.optional(3, "payload", Types.StructType.of(
+                            Types.NestedField.optional(4, "shape", spatial))));
+            ops.createTable("db1", tableName, schema, PartitionSpec.unpartitioned(), null,
+                    Collections.singletonMap(TableProperties.FORMAT_VERSION, "3"));
+            ops.addPartitionField("db1", tableName, add(null, null, "id", "p_id"));
+            PartitionSpec original = ops.loadTable("db1", tableName).spec();
+            for (String source : Arrays.asList("shape", "payload.shape")) {
+                IllegalArgumentException addError = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ops.addPartitionField("db1", tableName, add(null, null, source, "p_shape")));
+                Assertions.assertTrue(addError.getMessage().contains("Unsupported type for identity"),
+                        addError.getMessage());
+                IllegalArgumentException replaceError = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ops.replacePartitionField("db1", tableName,
+                                new PartitionFieldChange(null, null, source, "p_shape",
+                                        "p_id", null, null, null)));
+                Assertions.assertTrue(replaceError.getMessage().contains("Unsupported type for identity"),
+                        replaceError.getMessage());
+                Assertions.assertEquals(original, ops.loadTable("db1", tableName).spec());
+            }
+        }
     }
 
     @Test

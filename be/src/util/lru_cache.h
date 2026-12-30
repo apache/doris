@@ -193,6 +193,10 @@ public:
     // REQUIRES: handle must have been returned by a method on *this.
     virtual void release(Handle* handle) = 0;
 
+    // Grow an entry's eviction charge after lazy initialization, without changing its
+    // memory tracker. The caller must hold a live handle. Stale smaller charges are ignored.
+    virtual void update_charge(Handle* handle, size_t charge) = 0;
+
     // Return the value encapsulated in a handle returned by a
     // successful lookup().
     // REQUIRES: handle must not have been released yet.
@@ -229,6 +233,9 @@ public:
 
     virtual PrunedInfo set_capacity(size_t capacity) = 0;
     virtual size_t get_capacity() = 0;
+
+    // Effective max charge accepted by the target shard for `key` (excluding handle overhead).
+    virtual size_t max_entry_charge(const CacheKey& key) { return 0; }
 
     virtual size_t get_element_count() = 0;
 
@@ -348,6 +355,7 @@ public:
                           CachePriority priority = CachePriority::NORMAL);
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
     void release(Cache::Handle* handle);
+    void update_charge(Cache::Handle* handle, size_t charge);
     void erase(const CacheKey& key, uint32_t hash);
     PrunedInfo prune();
     PrunedInfo prune_if(CachePrunePredicate pred, bool lazy_mode = false);
@@ -363,6 +371,7 @@ public:
 
     size_t get_usage();
     size_t get_capacity();
+    size_t max_entry_charge(const CacheKey& key);
     size_t get_element_count();
 
 private:
@@ -420,6 +429,7 @@ public:
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override;
     void release(Handle* handle) override;
+    void update_charge(Handle* handle, size_t charge) override;
     void erase(const CacheKey& key) override;
     void* value(Handle* handle) override;
     uint64_t new_id() override;
@@ -430,6 +440,7 @@ public:
     size_t get_element_count() override;
     PrunedInfo set_capacity(size_t capacity) override;
     size_t get_capacity() override;
+    size_t max_entry_charge(const CacheKey& key) override;
 
 private:
     // LRUCache can only be created and managed with LRUCachePolicy.
@@ -484,6 +495,7 @@ public:
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override { return nullptr; };
     void release(Handle* handle) override;
+    void update_charge(Handle* handle, size_t charge) override {}
     void erase(const CacheKey& key) override {};
     void* value(Handle* handle) override;
     uint64_t new_id() override { return 0; };

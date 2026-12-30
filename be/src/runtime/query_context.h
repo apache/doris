@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,6 +38,7 @@
 #include "exec/common/memory.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/scan/scanner_scheduler.h"
+#include "io/cache/block_file_cache.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_predicate.h"
@@ -48,9 +50,11 @@
 namespace doris {
 
 namespace io {
+struct IOContext;
 class RemoteScanCacheWriteLimiter;
 } // namespace io
 
+class AIExecutionStatistics;
 class PipelineFragmentContext;
 class PipelineTask;
 class QueryTaskController;
@@ -78,7 +82,6 @@ enum class QuerySource {
     STREAM_LOAD,
     GROUP_COMMIT_LOAD,
     ROUTINE_LOAD,
-    EXTERNAL_CONNECTOR,
     EXTERNAL_FRONTEND
 };
 
@@ -105,9 +108,12 @@ public:
 
     ~QueryContext();
 
-    void init_query_task_controller();
-
     ExecEnv* exec_env() const { return _exec_env; }
+    // Definitions are installed before fragments start and remain query-owned after scanner EOF.
+    Status init_blob_read_resources(std::map<int32_t, TBlobReadResource> resources_by_source_id);
+    const std::map<int32_t, TBlobReadResource>& get_blob_read_resources() const {
+        return _blob_read_resources;
+    }
 
     bool is_timeout(timespec now) const {
         if (_timeout_second <= 0) {
@@ -136,11 +142,12 @@ public:
 
     [[nodiscard]] bool is_cancelled() const { return !_exec_status.ok(); }
 
-    void cancel_all_pipeline_context(const Status& reason, int fragment_id = -1);
     std::string print_all_pipeline_context();
     void set_pipeline_context(const int fragment_id,
                               std::shared_ptr<PipelineFragmentContext> pip_ctx);
-    void cancel(Status new_status, int fragment_id = -1);
+    // The sole entry point for query cancellation. Only the first error is accepted; it is then
+    // propagated to every PipelineFragmentContext for fragment-local cleanup.
+    void cancel(Status new_status);
 
     [[nodiscard]] Status exec_status() { return _exec_status.status(); }
 
@@ -159,11 +166,7 @@ public:
         return _runtime_predicates.find(source_node_id)->second;
     }
 
-    void init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs) {
-        for (auto desc : topn_filter_descs) {
-            _runtime_predicates.try_emplace(desc.source_node_id, desc);
-        }
-    }
+    void init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs);
 
     Status set_workload_group(WorkloadGroupPtr& wg);
 
@@ -217,8 +220,12 @@ public:
 
     ScannerScheduler* get_remote_scan_scheduler() { return _remote_scan_task_scheduler; }
 
-    Dependency* get_execution_dependency() { return _execution_dependency.get(); }
-    Dependency* get_memory_sufficient_dependency() { return _memory_sufficient_dependency.get(); }
+    const std::shared_ptr<Dependency>& get_execution_dependency() const {
+        return _execution_dependency;
+    }
+    const std::shared_ptr<Dependency>& get_memory_sufficient_dependency() const {
+        return _memory_sufficient_dependency;
+    }
 
     doris::TaskScheduler* get_pipe_exec_scheduler();
 
@@ -256,9 +263,12 @@ public:
 
     std::shared_ptr<ResourceContext> resource_ctx() { return _resource_ctx; }
 
-    io::RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter() const {
-        return _remote_scan_cache_write_limiter.get();
+    const std::shared_ptr<io::RemoteScanCacheWriteLimiter>& remote_scan_cache_write_limiter()
+            const {
+        return _io_context->remote_scan_cache_write_limiter;
     }
+
+    const io::IOContext& io_context() const;
 
     // plan node id -> TFileScanRangeParams
     // only for file scan node
@@ -281,6 +291,10 @@ public:
         _ai_resources =
                 std::make_shared<std::map<std::string, TAIResource>>(std::move(ai_resources));
     }
+
+    // Shared by every AI evaluator in a fragment; profile collection must not create it.
+    std::shared_ptr<AIExecutionStatistics> get_ai_statistics(int fragment_id);
+    std::shared_ptr<AIExecutionStatistics> find_ai_statistics(int fragment_id) const;
 
     const std::shared_ptr<std::map<std::string, TAIResource>>& get_ai_resources() const {
         return _ai_resources;
@@ -355,9 +369,9 @@ private:
     ScannerScheduler* _scan_task_scheduler = nullptr;
     ScannerScheduler* _remote_scan_task_scheduler = nullptr;
     // This dependency indicates if the 2nd phase RPC received from FE.
-    std::unique_ptr<Dependency> _execution_dependency;
+    std::shared_ptr<Dependency> _execution_dependency;
     // This dependency indicates if memory is sufficient to execute.
-    std::unique_ptr<Dependency> _memory_sufficient_dependency;
+    std::shared_ptr<Dependency> _memory_sufficient_dependency;
 
     // This shared ptr is never used. It is just a reference to hold the object.
     // There is a weak ptr in runtime filter manager to reference this object.
@@ -396,6 +410,9 @@ private:
     std::unordered_map<int, std::shared_ptr<TRuntimeProfileTree>> _load_channel_profile_map;
 
     std::shared_ptr<std::map<std::string, TAIResource>> _ai_resources;
+    mutable std::mutex _ai_statistics_mutex;
+    std::unordered_map<int, std::shared_ptr<AIExecutionStatistics>> _ai_statistics;
+    std::map<int32_t, TBlobReadResource> _blob_read_resources;
 
     void _report_query_profile();
 
@@ -414,7 +431,7 @@ private:
     std::map<std::pair<TUniqueId, int>, RecCTEScanLocalState*> _cte_scan;
     std::mutex _cte_scan_lock;
     std::shared_ptr<MemShareArbitrator> _mem_arb = nullptr;
-    std::unique_ptr<io::RemoteScanCacheWriteLimiter> _remote_scan_cache_write_limiter;
+    std::unique_ptr<io::IOContext> _io_context;
 
 public:
     // when fragment of pipeline is closed, it will register its profile to this map by using add_fragment_profile

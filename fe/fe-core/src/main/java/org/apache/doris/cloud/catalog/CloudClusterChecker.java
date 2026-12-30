@@ -27,6 +27,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.metric.MetricRepo;
@@ -53,8 +54,6 @@ public class CloudClusterChecker extends MasterDaemon {
     private CloudSystemInfoService cloudSystemInfoService;
 
     private final Object checkLock = new Object();
-
-    boolean isUpdateCloudUniqueId = false;
 
     public CloudClusterChecker(CloudSystemInfoService cloudSystemInfoService) {
         super("cloud cluster check", Config.cloud_cluster_check_interval_second * 1000L);
@@ -146,19 +145,22 @@ public class CloudClusterChecker extends MasterDaemon {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("begin to drop clusterId: {}", delId);
                 }
-                String delClusterName = cloudSystemInfoService.getClusterNameByClusterId(delId);
-                if (delClusterName.isEmpty()) {
-                    return;
-                }
-                ((CloudEnv) Env.getCurrentEnv()).getCacheHotspotMgr().cancelTableFilterJobsForClusterChange(
-                        delClusterName, "system cancel: compute group " + delClusterName + " dropped");
                 List<Backend> toDel =
                         new ArrayList<>(finalClusterIdToBackend.getOrDefault(delId, new ArrayList<>()));
+                // The name index may already belong to a same-name replacement. Use the
+                // obsolete group's own BE tags, and never skip ID cleanup for a missing name.
+                String delClusterName = toDel.stream().map(Backend::getCloudClusterName).findFirst()
+                        .orElseGet(() -> cloudSystemInfoService.getClusterNameByClusterId(delId));
+                // Name-scoped jobs may already belong to the replacement group.
+                if (delId.equals(cloudSystemInfoService.getCloudClusterIdByName(delClusterName))) {
+                    ((CloudEnv) Env.getCurrentEnv()).getCacheHotspotMgr().cancelTableFilterJobsForClusterChange(
+                            delClusterName, "system cancel: compute group " + delClusterName + " dropped");
+                }
                 cloudSystemInfoService.updateCloudBackends(new ArrayList<>(), toDel);
                 // del clusterName
                 // del clusterID
                 MetricRepo.unregisterCloudMetrics(delId, delClusterName, toDel);
-                cloudSystemInfoService.dropCluster(delId, delClusterName);
+                cloudSystemInfoService.removeComputeGroup(delId, delClusterName);
             }
         );
     }
@@ -185,14 +187,14 @@ public class CloudClusterChecker extends MasterDaemon {
             }
 
             if (status == Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONING) {
-                if (!be.isDecommissioned()) {
-                    LOG.info("decommissioned backend: {} status: {}", be, status);
+                if (!be.isDecommissioning()) {
+                    LOG.info("decommissioning backend: {} status: {}", be, status);
                     try {
                         ((CloudEnv) Env.getCurrentEnv()).getCloudUpgradeMgr().registerWaterShedTxnId(be.getId());
+                        be.setDecommissioning(true);
                     } catch (UserException e) {
                         LOG.warn("failed to register water shed txn id, decommission be {}", be.getId(), e);
                     }
-                    be.setDecommissioning(true);
                 }
             }
 
@@ -212,33 +214,80 @@ public class CloudClusterChecker extends MasterDaemon {
         }
     }
 
-    private void updateIfComputeNodeEndpointChanged(ClusterPB remoteClusterPb, Cloud.NodeInfoPB node, Backend be) {
-        // check PublicEndpoint、PrivateEndpoint is changed?
-        boolean netChanged = false;
+    private static FrontendNodeType frontendRole(Cloud.NodeInfoPB node) {
+        return node.getNodeType() == Cloud.NodeInfoPB.NodeType.FE_OBSERVER
+                ? FrontendNodeType.OBSERVER : FrontendNodeType.FOLLOWER;
+    }
+
+    // Package-private for unit tests. Syncs rotated cloud_unique_id from MS into existing
+    // Frontend objects and persists updates via EditLog so DROP and failover stay consistent.
+    static void syncFrontendCloudUniqueIds(List<Frontend> currentFes, List<Cloud.NodeInfoPB> expectedFes) {
+        for (Frontend fe : currentFes) {
+            for (Cloud.NodeInfoPB node : expectedFes) {
+                if (fe.getHost().equals(Config.enable_fqdn_mode ? node.getHost() : node.getIp())
+                        && fe.getEditLogPort() == node.getEditLogPort()
+                        && fe.getRole() == frontendRole(node)) {
+                    String remoteCloudUniqueId = node.getCloudUniqueId();
+                    if (!Strings.isNullOrEmpty(remoteCloudUniqueId)
+                            && !remoteCloudUniqueId.equals(fe.getCloudUniqueId())) {
+                        fe.setCloudUniqueId(remoteCloudUniqueId);
+                        Env.getCurrentEnv().getEditLog().logModifyFrontend(fe);
+                        LOG.info("synced cloud_unique_id for frontend {}:{}",
+                                fe.getHost(), fe.getEditLogPort());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    void updateIfComputeNodeEndpointChanged(ClusterPB remoteClusterPb, Cloud.NodeInfoPB node, Backend be) {
+        // check PublicEndpoint、PrivateEndpoint、cloud_unique_id tag is changed?
+        Map<String, String> currentTagMap = be.getTagMap();
+        Map<String, String> updatedTagMap = null;
         String remotePublicEndpoint = node.hasPublicEndpoint() && !node.getPublicEndpoint().isEmpty()
                 ? node.getPublicEndpoint()
                 : remoteClusterPb.getPublicEndpoint();
-        String localPublicEndpoint = be.getTagMap().get(Tag.PUBLIC_ENDPOINT);
+        String localPublicEndpoint = currentTagMap.get(Tag.PUBLIC_ENDPOINT);
         if ((localPublicEndpoint == null && !Strings.isNullOrEmpty(remotePublicEndpoint))
                 || (localPublicEndpoint != null && !localPublicEndpoint.equals(remotePublicEndpoint))) {
             LOG.info("be {} has changed public_endpoint from {} to {}",
                     be, localPublicEndpoint, remotePublicEndpoint);
-            be.getTagMap().put(Tag.PUBLIC_ENDPOINT, remotePublicEndpoint);
-            netChanged = true;
+            updatedTagMap = new HashMap<>(currentTagMap);
+            updatedTagMap.put(Tag.PUBLIC_ENDPOINT, remotePublicEndpoint);
         }
 
         String remotePrivateEndpoint = node.hasPrivateEndpoint() && !node.getPrivateEndpoint().isEmpty()
                 ? node.getPrivateEndpoint()
                 : remoteClusterPb.getPrivateEndpoint();
-        String localPrivateEndpoint = be.getTagMap().get(Tag.PRIVATE_ENDPOINT);
+        String localPrivateEndpoint = currentTagMap.get(Tag.PRIVATE_ENDPOINT);
         if (localPrivateEndpoint == null && !Strings.isNullOrEmpty(remotePrivateEndpoint)
                 || (localPrivateEndpoint != null && !localPrivateEndpoint.equals(remotePrivateEndpoint))) {
             LOG.info("be {} has changed private_endpoint from {} to {}",
                     be, localPrivateEndpoint, remotePrivateEndpoint);
-            be.getTagMap().put(Tag.PRIVATE_ENDPOINT, remotePrivateEndpoint);
-            netChanged = true;
+            if (updatedTagMap == null) {
+                updatedTagMap = new HashMap<>(currentTagMap);
+            }
+            updatedTagMap.put(Tag.PRIVATE_ENDPOINT, remotePrivateEndpoint);
         }
-        if (netChanged) {
+        String remoteCloudUniqueId = node.getCloudUniqueId();
+        String localCloudUniqueId = currentTagMap.get(Tag.CLOUD_UNIQUE_ID);
+        // ADD_CLUSTER may omit status. Only sync a retiring backend's ID if MS also reports decommission.
+        Cloud.NodeStatusPB status = node.getStatus();
+        boolean staleDecommission = (be.isDecommissioning() || be.isDecommissioned())
+                && status != Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONING
+                && status != Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONED;
+        if (!staleDecommission && !Strings.isNullOrEmpty(remoteCloudUniqueId)
+                && !remoteCloudUniqueId.equals(localCloudUniqueId)) {
+            LOG.info("be {}:{} cloud_unique_id changed in MetaService, syncing tag",
+                    be.getHost(), be.getHeartbeatPort());
+            if (updatedTagMap == null) {
+                updatedTagMap = new HashMap<>(currentTagMap);
+            }
+            updatedTagMap.put(Tag.CLOUD_UNIQUE_ID, remoteCloudUniqueId);
+        }
+        if (updatedTagMap != null) {
+            be.setTagMap(updatedTagMap);
             // edit log
             Env.getCurrentEnv().getEditLog().logModifyBackend(be);
         }
@@ -463,21 +512,7 @@ public class CloudClusterChecker extends MasterDaemon {
         List<Frontend> toDel = new ArrayList<>();
         List<Cloud.NodeInfoPB> expectedFes = cpb.getNodesList();
 
-        if (!isUpdateCloudUniqueId) {
-            // Just run once and number of fes is small, so iterating is ok.
-            // newly addde fe has cloudUniqueId.
-            for (Frontend fe : currentFes) {
-                for (Cloud.NodeInfoPB node : expectedFes) {
-                    if (fe.getHost().equals(Config.enable_fqdn_mode ? node.getHost() : node.getIp())
-                            && fe.getEditLogPort() == node.getEditLogPort()) {
-                        fe.setCloudUniqueId(node.getCloudUniqueId());
-                        LOG.info("update cloud unique id result {}", fe);
-                        break;
-                    }
-                }
-            }
-            isUpdateCloudUniqueId = true;
-        }
+        syncFrontendCloudUniqueIds(currentFes, expectedFes);
 
         diffNodes(toAdd, toDel, () -> {
             // memory
@@ -508,10 +543,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 if (selfNode.equals(endpoint)) {
                     continue;
                 }
-                Cloud.NodeInfoPB.NodeType type = node.getNodeType();
-                FrontendNodeType role = type == Cloud.NodeInfoPB.NodeType.FE_OBSERVER
-                        ? FrontendNodeType.OBSERVER :  FrontendNodeType.FOLLOWER;
-                Frontend fe = new Frontend(role,
+                Frontend fe = new Frontend(frontendRole(node),
                         CloudEnv.genFeNodeNameFromMeta(host, node.getEditLogPort(),
                         node.getCtime() * 1000), host, node.getEditLogPort());
                 fe.setCloudUniqueId(node.getCloudUniqueId());
@@ -539,6 +571,11 @@ public class CloudClusterChecker extends MasterDaemon {
     }
 
     private void checkCloudBackends() {
+        if (DebugPointUtil.isEnable("CloudClusterChecker.checkCloudBackends.pause")) {
+            LOG.info("CloudClusterChecker.checkCloudBackends.pause phase={}", DebugPointUtil.getDebugParamOrDefault(
+                    "CloudClusterChecker.checkCloudBackends.pause", "phase", ""));
+            return;
+        }
         Map<String, List<Backend>> clusterIdToBackend = cloudSystemInfoService.getCloudClusterIdToBackend(false);
         //rpc to ms, to get mysql user can use cluster_id
         // NOTE: rpc args all empty, use cluster_unique_id to get a instance's all cluster info.
@@ -573,6 +610,8 @@ public class CloudClusterChecker extends MasterDaemon {
             }
             // clusterID local == remote, diff nodes
             checkDiffNode(remoteClusterIdToPB, clusterIdToBackend);
+
+            cloudSystemInfoService.refreshComputeGroupNames(remoteClusterIdToPB.values());
 
             // check mem map
             checkFeNodesMapValid();

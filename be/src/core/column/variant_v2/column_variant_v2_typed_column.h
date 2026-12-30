@@ -19,7 +19,6 @@
 
 #include <array>
 #include <cstdint>
-#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -33,8 +32,10 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/value/large_int_value.h"
+#include "core/value/uuid_value.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "core/value/variant/variant_scalar.h"
+#include "core/value/vdatetime_value.h"
 #include "exec/common/format_ip.h"
 
 namespace doris {
@@ -42,15 +43,17 @@ namespace doris {
 bool is_supported_variant_typed_identity(PrimitiveType type);
 
 template <typename DateValue>
-int32_t variant_days_since_epoch(const DateValue& value, size_t row, std::string_view description) {
+int64_t variant_checked_daynr(const DateValue& value, size_t row, std::string_view description) {
     if (!value.is_valid_date()) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Cannot encode invalid {} value at row {} as Variant", description, row);
     }
-    const int64_t days = value.daynr() - static_cast<int64_t>(calc_daynr(1970, 1, 1));
-    DCHECK_GE(days, std::numeric_limits<int32_t>::min());
-    DCHECK_LE(days, std::numeric_limits<int32_t>::max());
-    return static_cast<int32_t>(days);
+    return value.daynr();
+}
+
+template <typename DateValue>
+int32_t variant_days_since_epoch(const DateValue& value, size_t row, std::string_view description) {
+    return daynr_to_epoch_days(variant_checked_daynr(value, row, description));
 }
 
 template <typename DateTimeValue>
@@ -58,7 +61,8 @@ int64_t variant_timestamp_micros(const DateTimeValue& value, size_t row,
                                  std::string_view description) {
     constexpr int64_t MICROS_PER_SECOND = 1'000'000;
     constexpr int64_t SECONDS_PER_DAY = 86'400;
-    const int64_t days = variant_days_since_epoch(value, row, description);
+    // Preserve the existing timestamp encoding. DATE uses Gregorian epoch days.
+    const int64_t days = variant_checked_daynr(value, row, description) - DAYNR_OF_UNIX_EPOCH;
     const int64_t seconds =
             days * SECONDS_PER_DAY + value.hour() * 3600 + value.minute() * 60 + value.second();
     return seconds * MICROS_PER_SECOND + value.microsecond();
@@ -117,6 +121,8 @@ void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
     } else if constexpr (Type == TYPE_DATETIMEV2) {
         const int64_t value = variant_timestamp_micros(column.get_data()[row], row, "DATETIMEV2");
         callback(VariantScalarRef::timestamp_micros(value, false));
+    } else if constexpr (Type == TYPE_TIMESTAMP_NS) {
+        callback(VariantScalarRef::timestamp_nanos(column.get_data()[row].epoch_nanos(), false));
     } else if constexpr (Type == TYPE_TIMESTAMPTZ) {
         const int64_t value = variant_timestamp_micros(column.get_data()[row], row, "TIMESTAMPTZ");
         callback(VariantScalarRef::timestamp_micros(value, true));
@@ -137,6 +143,8 @@ void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
         format_ipv6(reinterpret_cast<unsigned char*>(&address), end);
         const StringRef text(buffer.data(), end - buffer.data());
         callback(VariantScalarRef::string(text));
+    } else if constexpr (Type == TYPE_UUID) {
+        callback(VariantScalarRef::uuid(UUIDValue::to_big_endian(column.get_data()[row])));
     }
 }
 

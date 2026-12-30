@@ -316,6 +316,15 @@ suite("string_functions_all") {
     testFoldConst("SELECT INITCAP('the quick brown fox'), INITCAP('DATABASE management SYSTEM');")
     qt_initcap_128 "SELECT INITCAP('word1 word2--word3'), INITCAP('hello, world! how are you?');"
     testFoldConst("SELECT INITCAP('word1 word2--word3'), INITCAP('hello, world! how are you?');")
+    qt_initcap_uffff_1 "SELECT HEX(INITCAP(UNHEX('61EFBFBF62')));"
+    testFoldConst("SELECT HEX(INITCAP(UNHEX('61EFBFBF62')));")
+    qt_initcap_uffff_2 "SELECT HEX(INITCAP(UNHEX('EFBFBF616263')));"
+    testFoldConst("SELECT HEX(INITCAP(UNHEX('EFBFBF616263')));")
+    qt_initcap_uffff_3 "SELECT HEX(INITCAP(UNHEX('68656C6C6FEFBFBF')));"
+    testFoldConst("SELECT HEX(INITCAP(UNHEX('68656C6C6FEFBFBF')));")
+    qt_initcap_uffff_4 "SELECT HEX(INITCAP(UNHEX('EFBFBFEFBFBF')));"
+    testFoldConst("SELECT HEX(INITCAP(UNHEX('EFBFBFEFBFBF')));")
+    qt_initcap_uffff_5 "SELECT number, HEX(INITCAP(CONCAT(CAST(number AS STRING), UNHEX('61EFBFBF62')))) FROM numbers('number'='2') ORDER BY number;"
 
     // INSTR tests
     qt_instr_129 "SELECT INSTR('abc', 'b'), INSTR('abc', 'd');"

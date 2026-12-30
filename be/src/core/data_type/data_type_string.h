@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -63,11 +62,7 @@ public:
     MutableColumnPtr create_column() const override;
     Status check_column(const IColumn& column) const override;
 
-    Field get_field(const TExprNode& node) const override {
-        DCHECK_EQ(node.node_type, TExprNodeType::STRING_LITERAL);
-        DCHECK(node.__isset.string_literal);
-        return Field::create_field<TYPE_STRING>(node.string_literal.value);
-    }
+    Field get_field(const TExprNode& node) const override;
 
     FieldWithDataType get_field_with_data_type(const IColumn& column,
                                                size_t row_num) const override;
@@ -79,17 +74,10 @@ public:
     };
     bool is_char_type() const { return _primitive_type == PrimitiveType::TYPE_CHAR; }
     int len() const { return _len; }
-    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override {
-        if (_primitive_type == TYPE_CHAR || _primitive_type == TYPE_VARCHAR) {
-            scalar_type->set_len(_len);
-        }
-    }
+    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override;
 #ifdef BE_TEST
-    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override {
-        IDataType::to_thrift(thrift_type, node);
-        TScalarType& scalar_type = node.scalar_type;
-        scalar_type.__set_len(_len);
-    }
+    // Defined in the .cpp so the thrift headers stay out of this header.
+    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override;
 #endif
 
 private:

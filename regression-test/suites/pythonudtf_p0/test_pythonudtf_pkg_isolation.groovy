@@ -21,7 +21,9 @@ suite("test_pythonudtf_pkg_isolation") {
     def zipB = """${context.file.parent}/udtf_scripts/python_udtf_pkg_b/python_udtf_pkg_test.zip"""
 
     scp_udf_file_to_all_be(zipA)
+    scp_udf_file_to_all_fe(zipA)
     scp_udf_file_to_all_be(zipB)
+    scp_udf_file_to_all_fe(zipB)
 
     sql """DROP TABLE IF EXISTS py_udtf_pkg_tbl"""
     sql """
@@ -43,9 +45,11 @@ suite("test_pythonudtf_pkg_isolation") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_x.process",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
         sql """
@@ -53,9 +57,11 @@ suite("test_pythonudtf_pkg_isolation") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_x.process",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -74,9 +80,11 @@ suite("test_pythonudtf_pkg_isolation") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_y.process",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -95,9 +103,11 @@ suite("test_pythonudtf_pkg_isolation") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_y.process",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 

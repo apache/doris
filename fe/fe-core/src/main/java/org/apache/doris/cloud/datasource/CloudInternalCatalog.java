@@ -18,7 +18,6 @@
 package org.apache.doris.cloud.datasource;
 
 import org.apache.doris.analysis.DataSortInfo;
-import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ColumnToProtobuf;
 import org.apache.doris.catalog.DataProperty;
@@ -39,41 +38,41 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.proto.Cloud;
-import org.apache.doris.cloud.proto.Cloud.CopyJobPB;
-import org.apache.doris.cloud.proto.Cloud.FinishCopyRequest.Action;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
-import org.apache.doris.cloud.proto.Cloud.ObjectFilePB;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.cloud.rpc.VersionHelper;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.ColumnsUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.proto.OlapCommon;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.proto.OlapFile.EncryptionAlgorithmPB;
 import org.apache.doris.proto.Types;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TSortType;
@@ -124,8 +123,28 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
         OlapTableStream olapStream = (OlapTableStream) stream;
         OlapTable olapBaseTable = (OlapTable) baseTable;
+        Map<Long, PartitionStreamState> initialRowCounts = Maps.newHashMap();
+        olapBaseTable.readLock();
+        try {
+            for (Long id : basePartitionIds) {
+                if (olapBaseTable.getPartition(id) != null) {
+                    initialRowCounts.put(id, PartitionStreamState.initial().withRowCounts(olapBaseTable, id));
+                }
+            }
+        } finally {
+            olapBaseTable.readUnlock();
+        }
         List<Cloud.TableStreamOffsetPB> initialOffsets = captureTableStreamInitialOffsets(
                 olapStream, olapBaseTable, basePartitionIds);
+        initialOffsets = initialOffsets.stream().map(offset -> {
+            PartitionStreamState sample = initialRowCounts.get(offset.getPartitionId());
+            if (sample == null) {
+                return offset;
+            }
+            return offset.toBuilder()
+                    .setBaseRowCount(sample.getBaseRowCount())
+                    .setChangelogRowCount(sample.getChangelogRowCount()).build();
+        }).collect(Collectors.toList());
         Set<Long> basePartitionIdSet = new HashSet<>(basePartitionIds);
         Set<Long> offsetPartitionIds = initialOffsets.stream()
                 .map(Cloud.TableStreamOffsetPB::getPartitionId)
@@ -312,7 +331,7 @@ public class CloudInternalCatalog extends InternalCatalog {
                                                    TTabletType tabletType,
                                                    String storagePolicy,
                                                    IdGeneratorBuffer idGeneratorBuffer,
-                                                   BinlogConfig binlogConfig,
+                                                   TabletBinlogConfig binlogConfig,
                                                    boolean isStorageMediumSpecified)
             throws DdlException {
         // create base index first.
@@ -324,6 +343,8 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
 
         MaterializedIndex baseIndex = new MaterializedIndex(tbl.getBaseIndexId(), IndexState.NORMAL);
+        TInvertedIndexFileStorageFormat partitionInvertedIndexFileStorageFormat =
+                tbl.getPartitionInvertedIndexFileStorageFormat();
 
         LOG.info("begin create cloud partition");
         // create partition with base index
@@ -331,7 +352,7 @@ public class CloudInternalCatalog extends InternalCatalog {
                 distributionInfo, dbId, tbl.getId());
 
         // add to index map
-        // Use LinkedHashMap so the base index is processed before the row-binlog companion index.
+        // Use LinkedHashMap so the base index is processed before the changelog companion index.
         Map<Long, MaterializedIndex> indexMap = Maps.newLinkedHashMap();
         indexMap.put(tbl.getBaseIndexId(), baseIndex);
 
@@ -342,7 +363,7 @@ public class CloudInternalCatalog extends InternalCatalog {
             }
 
             MaterializedIndex rollup = new MaterializedIndex(indexId, IndexState.NORMAL);
-            rollup.setIsRowBinlog(indexIdToMeta.get(indexId).isRowBinlogIndex());
+            rollup.setIsChangelog(indexIdToMeta.get(indexId).isChangelogIndex());
             indexMap.put(indexId, rollup);
         }
 
@@ -353,14 +374,14 @@ public class CloudInternalCatalog extends InternalCatalog {
             long indexId = entry.getKey();
             MaterializedIndex index = entry.getValue();
             MaterializedIndexMeta indexMeta = indexIdToMeta.get(indexId);
-            boolean isRowBinlogIndex = indexMeta.isRowBinlogIndex();
+            boolean isChangelogIndex = indexMeta.isChangelogIndex();
 
             // create tablets
             int schemaHash = indexMeta.getSchemaHash();
             TabletMeta tabletMeta = new TabletMeta(dbId, tbl.getId(), partitionId,
-                    indexId, schemaHash, dataProperty.getStorageMedium());
-            if (isRowBinlogIndex) {
-                createCloudRowBinlogTablets(index, baseIndex, version, tabletMeta, tabletIdSet);
+                    indexId, schemaHash, dataProperty.getStorageMedium(), isChangelogIndex);
+            if (isChangelogIndex) {
+                createCloudChangelogTablets(index, baseIndex, version, tabletMeta, tabletIdSet);
             } else {
                 createCloudTablets(index, ReplicaState.NORMAL, distributionInfo, version, replicaAlloc,
                         tabletMeta, tabletIdSet);
@@ -370,7 +391,7 @@ public class CloudInternalCatalog extends InternalCatalog {
             // TStorageType storageType = indexMeta.getStorageType();
             List<Column> columns = indexMeta.getSchema();
             KeysType keysType = indexMeta.getKeysType();
-            boolean enableUniqueKeyMergeOnWrite = !isRowBinlogIndex && tbl.getEnableUniqueKeyMergeOnWrite();
+            boolean enableUniqueKeyMergeOnWrite = !isChangelogIndex && tbl.getEnableUniqueKeyMergeOnWrite();
 
             List<Index> indexes;
             if (index.getId() == tbl.getBaseIndexId()) {
@@ -378,8 +399,8 @@ public class CloudInternalCatalog extends InternalCatalog {
             } else {
                 indexes = Lists.newArrayList();
             }
-            OlapFile.TabletRolePB tabletRole = isRowBinlogIndex
-                    ? OlapFile.TabletRolePB.TABLET_ROLE_ROW_BINLOG : OlapFile.TabletRolePB.TABLET_ROLE_DATA;
+            OlapFile.TabletRolePB tabletRole = isChangelogIndex
+                    ? OlapFile.TabletRolePB.TABLET_ROLE_CHANGELOG : OlapFile.TabletRolePB.TABLET_ROLE_DATA;
             List<Integer> clusterKeyUids = null;
             if (indexId == tbl.getBaseIndexId()) {
                 // only base and shadow index need cluster key unique column ids
@@ -395,6 +416,7 @@ public class CloudInternalCatalog extends InternalCatalog {
                         bfColumns, tbl.getBfFpp(), indexes, columns, tbl.getDataSortInfo(),
                         tbl.getCompressionType(), tbl.getStorageFormat(), storagePolicy, isInMemory, false,
                         tbl.getName(), tbl.getTTLSeconds(),
+                        tbl.getRowTtlConfig(), tbl.getRowTtlTimeZoneOffsetSeconds(),
                         enableUniqueKeyMergeOnWrite, tbl.storeRowColumn(), indexMeta.getSchemaVersion(),
                         binlogConfig, tbl.getCompactionPolicy(), tbl.getTimeSeriesCompactionGoalSizeMbytes(),
                         tbl.getTimeSeriesCompactionFileCountThreshold(),
@@ -403,9 +425,9 @@ public class CloudInternalCatalog extends InternalCatalog {
                         tbl.getTimeSeriesCompactionLevelThreshold(),
                         tbl.disableAutoCompaction(),
                         tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
-                        tbl.getInvertedIndexFileStorageFormat(),
+                        indexId == tbl.getBaseIndexId() ? partitionInvertedIndexFileStorageFormat : null,
                         tbl.rowStorePageSize(),
-                        tbl.variantEnableFlattenNested(), clusterKeyUids,
+                        tbl.variantEnableFlattenNested(), tbl.getVariantEscapeDotsInKeys(), clusterKeyUids,
                         tbl.storagePageSize(), tbl.getTDEAlgorithmPB(),
                         tbl.storageDictPageSize(), true,
                         tbl.getColumnSeqMapping(),
@@ -434,14 +456,16 @@ public class CloudInternalCatalog extends InternalCatalog {
             short shortKeyColumnCount, Set<String> bfColumns, double bfFpp, List<Index> indexes,
             List<Column> schemaColumns, DataSortInfo dataSortInfo, TCompressionType compressionType,
             TStorageFormat storageFormat, String storagePolicy, boolean isInMemory, boolean isShadow,
-            String tableName, long ttlSeconds, boolean enableUniqueKeyMergeOnWrite,
-            boolean storeRowColumn, int schemaVersion, BinlogConfig binlogConfig, String compactionPolicy,
+            String tableName, long ttlSeconds, RowTtlConfig rowTtlConfig,
+            int rowTtlTimeZoneOffsetSeconds,
+            boolean enableUniqueKeyMergeOnWrite,
+            boolean storeRowColumn, int schemaVersion, TabletBinlogConfig binlogConfig, String compactionPolicy,
             Long timeSeriesCompactionGoalSizeMbytes, Long timeSeriesCompactionFileCountThreshold,
             Long timeSeriesCompactionTimeThresholdSeconds, Long timeSeriesCompactionEmptyRowsetsThreshold,
             Long timeSeriesCompactionLevelThreshold, boolean disableAutoCompaction,
             List<Integer> rowStoreColumnUniqueIds,
             TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat, long pageSize,
-            boolean variantEnableFlattenNested, List<Integer> clusterKeyUids,
+            boolean variantEnableFlattenNested, boolean variantEscapeDotsInKeys, List<Integer> clusterKeyUids,
             long storagePageSize, EncryptionAlgorithmPB encryptionAlgorithm, long storageDictPageSize,
             boolean createInitialRowset, Map<String, List<String>> columnSeqMapping,
             int verticalCompactionNumColumnsPerGroup, OlapFile.TabletRolePB tabletRole) throws DdlException {
@@ -477,8 +501,8 @@ public class CloudInternalCatalog extends InternalCatalog {
         builder.setReplicaId(tablet.getReplicas().get(0).getId());
         builder.setEnableUniqueKeyMergeOnWrite(enableUniqueKeyMergeOnWrite);
 
-        builder.setCompactionPolicy(tabletRole == OlapFile.TabletRolePB.TABLET_ROLE_ROW_BINLOG
-                ? PropertyAnalyzer.BINLOG_COMPACTION_POLICY : compactionPolicy);
+        builder.setCompactionPolicy(tabletRole == OlapFile.TabletRolePB.TABLET_ROLE_CHANGELOG
+                ? PropertyAnalyzer.CHANGELOG_COMPACTION_POLICY : compactionPolicy);
         builder.setTimeSeriesCompactionGoalSizeMbytes(timeSeriesCompactionGoalSizeMbytes);
         builder.setTimeSeriesCompactionFileCountThreshold(timeSeriesCompactionFileCountThreshold);
         builder.setTimeSeriesCompactionTimeThresholdSeconds(timeSeriesCompactionTimeThresholdSeconds);
@@ -529,6 +553,11 @@ public class CloudInternalCatalog extends InternalCatalog {
         schemaBuilder.setCommitTsoColIdx(commitTsoCol);
         schemaBuilder.setRowLsnColIdx(rowLsnCol);
         schemaBuilder.setStoreRowColumn(storeRowColumn);
+        if (rowTtlConfig.getDurationUs() >= 0 && schemaColumns.stream().anyMatch(Column::isTtlColumn)) {
+            builder.setRowTtlConfig(rowTtlConfig.toPb());
+        }
+        setRowTtlSchemaFields(schemaBuilder, schemaColumns, rowTtlConfig.getDurationUs(),
+                rowTtlTimeZoneOffsetSeconds);
 
         if (dataSortInfo.getSortType() == TSortType.LEXICAL) {
             schemaBuilder.setSortType(OlapFile.SortType.LEXICAL);
@@ -551,6 +580,9 @@ public class CloudInternalCatalog extends InternalCatalog {
                 break;
             case LZ4F:
                 schemaBuilder.setCompressionType(SegmentV2.CompressionTypePB.LZ4F);
+                break;
+            case LZ4HC:
+                schemaBuilder.setCompressionType(SegmentV2.CompressionTypePB.LZ4HC);
                 break;
             case ZLIB:
                 schemaBuilder.setCompressionType(SegmentV2.CompressionTypePB.ZLIB);
@@ -629,6 +661,7 @@ public class CloudInternalCatalog extends InternalCatalog {
         schemaBuilder.setStoragePageSize(storagePageSize);
         schemaBuilder.setStorageDictPageSize(storageDictPageSize);
         schemaBuilder.setEnableVariantFlattenNested(variantEnableFlattenNested);
+        schemaBuilder.setVariantEscapeDotsInKeys(variantEscapeDotsInKeys);
         if (!CollectionUtils.isEmpty(clusterKeyUids)) {
             schemaBuilder.addAllClusterKeyUids(clusterKeyUids);
         }
@@ -647,6 +680,12 @@ public class CloudInternalCatalog extends InternalCatalog {
 
         OlapFile.TabletSchemaCloudPB schema = schemaBuilder.build();
         builder.setSchema(schema);
+        // schema KV is shared by (index_id, schema_version). Persist the physical tablet format
+        // separately only after partition-level format rollout is enabled.
+        if (Config.enable_partition_inverted_index_storage_format_rollout
+                && schema.hasInvertedIndexStorageFormat()) {
+            builder.setInvertedIndexStorageFormat(schema.getInvertedIndexStorageFormat());
+        }
         if (createInitialRowset) {
             // rowset
             OlapFile.RowsetMetaCloudPB.Builder rowsetBuilder = createInitialRowset(tablet, partitionId,
@@ -655,6 +694,24 @@ public class CloudInternalCatalog extends InternalCatalog {
             builder.setEncryptionAlgorithm(encryptionAlgorithm);
         }
         return builder;
+    }
+
+    static void setRowTtlSchemaFields(OlapFile.TabletSchemaCloudPB.Builder schemaBuilder,
+            List<Column> schemaColumns, long rowTtlDurationMicros,
+            int rowTtlTimeZoneOffsetSeconds) {
+        int ttlCol = -1;
+        for (int i = 0; i < schemaColumns.size(); i++) {
+            if (schemaColumns.get(i).isTtlColumn()) {
+                Preconditions.checkState(ttlCol == -1, "multiple row TTL columns");
+                ttlCol = i;
+            }
+        }
+        if (ttlCol < 0) {
+            return;
+        }
+        schemaBuilder.setTtlColIdx(ttlCol);
+        schemaBuilder.setRowTtlDurationUs(rowTtlDurationMicros);
+        schemaBuilder.setRowTtlTimeZoneOffsetSeconds(rowTtlTimeZoneOffsetSeconds);
     }
 
     private OlapFile.RowsetMetaCloudPB.Builder createInitialRowset(Tablet tablet, long partitionId,
@@ -683,6 +740,10 @@ public class CloudInternalCatalog extends InternalCatalog {
         rowsetBuilder.setRowsetIdV2(rowsetIdV2Str);
 
         rowsetBuilder.setTabletSchema(schema);
+        if (Config.enable_partition_inverted_index_storage_format_rollout
+                && schema.hasInvertedIndexStorageFormat()) {
+            rowsetBuilder.setInvertedIndexStorageFormat(schema.getInvertedIndexStorageFormat());
+        }
         return rowsetBuilder;
     }
 
@@ -710,27 +771,27 @@ public class CloudInternalCatalog extends InternalCatalog {
         index.appendTablets(bucketTablets);
     }
 
-    private void createCloudRowBinlogTablets(MaterializedIndex rowBinlogIndex, MaterializedIndex baseIndex,
+    private void createCloudChangelogTablets(MaterializedIndex changelogIndex, MaterializedIndex baseIndex,
             long version, TabletMeta tabletMeta, Set<Long> tabletIdSet) {
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         List<Tablet> baseTablets = baseIndex.getTablets();
-        List<Tablet> rowBinlogTablets = new ArrayList<>(baseTablets.size());
+        List<Tablet> changelogTablets = new ArrayList<>(baseTablets.size());
         for (int i = 0; i < baseTablets.size(); ++i) {
             Tablet baseTablet = baseTablets.get(i);
-            Tablet rowBinlogTablet = EnvFactory.getInstance().createTablet(Env.getCurrentEnv().getNextId());
-            baseTablet.setRowBinlogTabletId(rowBinlogTablet.getId());
-            rowBinlogTablet.setRowBinlogBaseTabletId(baseTablet.getId());
-            invertedIndex.addTablet(rowBinlogTablet.getId(), tabletMeta);
-            rowBinlogTablets.add(rowBinlogTablet);
-            tabletIdSet.add(rowBinlogTablet.getId());
+            Tablet changelogTablet = EnvFactory.getInstance().createTablet(Env.getCurrentEnv().getNextId());
+            baseTablet.setChangelogTabletId(changelogTablet.getId());
+            changelogTablet.setChangelogBaseTabletId(baseTablet.getId());
+            invertedIndex.addTablet(changelogTablet.getId(), tabletMeta);
+            changelogTablets.add(changelogTablet);
+            tabletIdSet.add(changelogTablet.getId());
 
             long replicaId = Env.getCurrentEnv().getNextId();
             Replica replica = new CloudReplica(replicaId, null, ReplicaState.NORMAL, version,
                     tabletMeta.getOldSchemaHash(), tabletMeta.getDbId(), tabletMeta.getTableId(),
                     tabletMeta.getPartitionId(), tabletMeta.getIndexId(), i);
-            rowBinlogTablet.addReplica(replica);
+            changelogTablet.addReplica(replica);
         }
-        rowBinlogIndex.appendTablets(rowBinlogTablets);
+        changelogIndex.appendTablets(changelogTablets);
     }
 
     @Override
@@ -1288,6 +1349,11 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
     }
 
+    @Override
+    public void onCreateTableConflict(long dbId, OlapTable table) throws DdlException {
+        dropMaterializedIndex(dbId, table.getId(), table.getIndexIdList(true), true);
+    }
+
     public void dropMaterializedIndex(long dbId, long tableId, List<Long> indexIds, boolean dropTable)
             throws DdlException {
         if (Config.enable_check_compatibility_mode) {
@@ -1378,6 +1444,83 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
     }
 
+    // The three private helpers below are each independently callable (one per catalog level), so this
+    // guard is checked in every one of them rather than once at the top -- a config flip mid-sweep then
+    // takes effect at the next db/table/partition boundary instead of only on the next whole-catalog call.
+    private static boolean routeCleanupDisabled() {
+        return Config.isNotCloudMode() || !Config.enable_cloud_replica_stale_route_clean
+                || FeConstants.runningUnitTest;
+    }
+
+    /**
+     * @param systemInfo the backend set to judge staleness against. Must come from the same Env this
+     *                    catalog belongs to (the serving Env during replay/rebalancing, or the checkpoint's
+     *                    private Env while generating an image) -- never resolved internally via
+     *                    Env.getCurrentSystemInfo(), so a caller cannot accidentally sweep this catalog's
+     *                    replicas against a different Env's backend set.
+     */
+    public long removeInvalidCloudReplicaRoutes(SystemInfoService systemInfo) {
+        if (routeCleanupDisabled()) {
+            return 0;
+        }
+        long start = System.currentTimeMillis();
+        long removed = 0;
+        for (Long dbId : getDbIds()) {
+            Database db = getDbNullable(dbId);
+            if (db == null) {
+                continue; // The database can be dropped concurrently on the serving Env.
+            }
+            removed += removeInvalidCloudReplicaRoutes(db, systemInfo);
+        }
+        LOG.info("swept stale cloud routes, entries dropped {}, cost {} ms",
+                removed, System.currentTimeMillis() - start);
+        return removed;
+    }
+
+    private static long removeInvalidCloudReplicaRoutes(Database db, SystemInfoService systemInfo) {
+        if (routeCleanupDisabled()) {
+            return 0;
+        }
+        long removed = 0;
+        for (Table table : db.getTables()) {
+            removed += removeInvalidCloudReplicaRoutes(table, systemInfo);
+        }
+        return removed;
+    }
+
+    private static long removeInvalidCloudReplicaRoutes(Table table, SystemInfoService systemInfo) {
+        if (routeCleanupDisabled() || !table.isManagedTable()) {
+            return 0;
+        }
+        long removed = 0;
+        table.readLock();
+        try {
+            for (Partition partition : ((OlapTable) table).getAllPartitions()) {
+                removed += removeInvalidCloudReplicaRoutes(partition, systemInfo);
+            }
+        } finally {
+            table.readUnlock();
+        }
+        return removed;
+    }
+
+    private static long removeInvalidCloudReplicaRoutes(Partition partition, SystemInfoService systemInfo) {
+        if (routeCleanupDisabled()) {
+            return 0;
+        }
+        long removed = 0;
+        for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.ALL, true)) {
+            for (Tablet tablet : index.getTablets()) {
+                for (Replica replica : tablet.getReplicas()) {
+                    if (replica instanceof CloudReplica) {
+                        removed += ((CloudReplica) replica).removeInvalidRoutes(systemInfo);
+                    }
+                }
+            }
+        }
+        return removed;
+    }
+
     private void unprotectUpdateCloudReplica(OlapTable olapTable, UpdateCloudReplicaInfo info) {
         Partition partition = olapTable.getPartition(info.getPartitionId());
         if (partition == null) {
@@ -1397,15 +1540,15 @@ public class CloudInternalCatalog extends InternalCatalog {
                 Replica replica = tablet.getReplicaById(info.getReplicaId());
                 Preconditions.checkNotNull(replica, info);
 
+                CloudSystemInfoService systemInfo = (CloudSystemInfoService) Env.getCurrentSystemInfo();
                 String clusterId = info.getClusterId();
-                String realClusterId = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
-                        .getCloudClusterIdByName(clusterId);
+                String realClusterId = systemInfo.getCloudClusterIdByName(clusterId);
                 LOG.debug("cluster Id {}, real cluster Id {}", clusterId, realClusterId);
                 if (!Strings.isNullOrEmpty(realClusterId)) {
                     clusterId = realClusterId;
                 }
 
-                ((CloudReplica) replica).updateClusterToPrimaryBe(clusterId, info.getBeId());
+                ((CloudReplica) replica).replayUpdateClusterToPrimaryBe(clusterId, info.getBeId(), systemInfo);
 
                 LOG.debug("update single cloud replica cluster {} replica {} be {}", info.getClusterId(),
                         replica.getId(), info.getBeId());
@@ -1421,9 +1564,9 @@ public class CloudInternalCatalog extends InternalCatalog {
                     }
                     Preconditions.checkNotNull(replica, info);
 
+                    CloudSystemInfoService systemInfo = (CloudSystemInfoService) Env.getCurrentSystemInfo();
                     String clusterId = info.getClusterId();
-                    String realClusterId = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
-                            .getCloudClusterIdByName(clusterId);
+                    String realClusterId = systemInfo.getCloudClusterIdByName(clusterId);
                     LOG.debug("cluster Id {}, real cluster Id {}", clusterId, realClusterId);
                     if (!Strings.isNullOrEmpty(realClusterId)) {
                         clusterId = realClusterId;
@@ -1431,7 +1574,8 @@ public class CloudInternalCatalog extends InternalCatalog {
 
                     LOG.debug("update cloud replica cluster {} replica {} be {}", info.getClusterId(),
                             replica.getId(), info.getBeIds().get(i));
-                    ((CloudReplica) replica).updateClusterToPrimaryBe(clusterId, info.getBeIds().get(i));
+                    ((CloudReplica) replica).replayUpdateClusterToPrimaryBe(clusterId, info.getBeIds().get(i),
+                            systemInfo);
                 }
             }
         } catch (Exception e) {
@@ -1439,361 +1583,4 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
     }
 
-    public void createStage(Cloud.StagePB stagePB, boolean ifNotExists) throws DdlException {
-        if (Config.enable_check_compatibility_mode) {
-            LOG.info("skip creating stage in checking compatibility mode");
-            return;
-        }
-
-        Cloud.CreateStageRequest createStageRequest = Cloud.CreateStageRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStage(stagePB)
-                .build();
-        Cloud.CreateStageResponse response = null;
-        int retryTime = 0;
-        while (retryTime++ < 3) {
-            try {
-                response = MetaServiceProxy.getInstance().createStage(createStageRequest);
-                LOG.debug("create stage, stage: {}, {}, response: {}", stagePB, ifNotExists, response);
-                if (ifNotExists && response.getStatus().getCode() == MetaServiceCode.ALREADY_EXISTED) {
-                    LOG.info("stage already exists, stage_name: {}", stagePB.getName());
-                    return;
-                }
-                if (response.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT
-                        && response.getStatus().getCode() != MetaServiceCode.KV_TXN_COMMIT_ERR) {
-                    break;
-                }
-            } catch (RpcException e) {
-                LOG.warn("createStage response: {} ", response);
-            }
-            // sleep random millis [20, 200] ms, avoid txn conflict
-            int randomMillis = 20 + (int) (Math.random() * (200 - 20));
-            LOG.debug("randomMillis:{}", randomMillis);
-            try {
-                Thread.sleep(randomMillis);
-            } catch (InterruptedException e) {
-                LOG.info("InterruptedException: ", e);
-            }
-        }
-
-        if (response == null) {
-            LOG.warn("createStage failed.");
-            throw new DdlException("createStage failed");
-        }
-
-        if (response.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.warn("createStage response: {} ", response);
-            throw new DdlException(response.getStatus().getMsg());
-        }
-    }
-
-    public List<Cloud.StagePB> getStage(Cloud.StagePB.StageType stageType, String userName,
-                                  String stageName, String userId) throws DdlException {
-        Cloud.GetStageResponse response = getStageRpc(stageType, userName, stageName, userId);
-        if (response.getStatus().getCode() == MetaServiceCode.OK) {
-            return response.getStageList();
-        }
-
-        if (stageType == Cloud.StagePB.StageType.EXTERNAL) {
-            if (response.getStatus().getCode() == MetaServiceCode.STAGE_NOT_FOUND) {
-                LOG.info("Stage does not exist: {}", stageName);
-                throw new DdlException("Stage does not exist: " + stageName);
-            }
-            LOG.warn("internal error, try later");
-            throw new DdlException("internal error, try later");
-        }
-
-        if (response.getStatus().getCode() == MetaServiceCode.STATE_ALREADY_EXISTED_FOR_USER
-                || response.getStatus().getCode() == MetaServiceCode.STAGE_NOT_FOUND) {
-            Cloud.StagePB.Builder createStageBuilder = Cloud.StagePB.newBuilder();
-            createStageBuilder.addMysqlUserName(ConnectContext.get().getCurrentUserIdentity().getQualifiedUser())
-                .setStageId(UUID.randomUUID().toString())
-                .setType(Cloud.StagePB.StageType.INTERNAL).addMysqlUserId(userId);
-
-            boolean isAba = false;
-            if (response.getStatus().getCode() == MetaServiceCode.STATE_ALREADY_EXISTED_FOR_USER) {
-                List<Cloud.StagePB> stages = response.getStageList();
-                if (stages.isEmpty() || stages.get(0).getMysqlUserIdCount() == 0) {
-                    LOG.warn("impossible here, internal stage this err code must have one stage.");
-                    throw new DdlException("internal error, try later");
-                }
-                String toDropMysqlUserId = stages.get(0).getMysqlUserId(0);
-                // ABA user
-                // 1. drop user
-                isAba = true;
-                String reason = String.format("get stage deal with err user [%s:%s] %s, step %s msg %s now userid [%s]",
-                        userName, userId, "aba user", "1", "drop old stage", toDropMysqlUserId);
-                LOG.info(reason);
-                dropStage(Cloud.StagePB.StageType.INTERNAL, userName, toDropMysqlUserId, null, reason, true);
-            }
-            // stage not found just create and get
-            // 2. create a new internal stage
-            LOG.info("get stage deal with err user [{}:{}] {}, step {} msg {}", userName, userId,
-                    isAba ? "aba user" : "not found", isAba ? "2" : "1",  "create a new internal stage");
-            createStage(createStageBuilder.build(), true);
-            // 3. get again
-            // sleep random millis [20, 200] ms, avoid multiple call get stage.
-            int randomMillis = 20 + (int) (Math.random() * (200 - 20));
-            LOG.debug("randomMillis:{}", randomMillis);
-            try {
-                Thread.sleep(randomMillis);
-            } catch (InterruptedException e) {
-                LOG.info("InterruptedException: ", e);
-            }
-            LOG.info("get stage deal with err user [{}:{}] {}, step {} msg {}", userName, userId,
-                    isAba ? "aba user" : "not found", isAba ? "3" : "2",  "get stage");
-            response = getStageRpc(stageType, userName, stageName, userId);
-            if (response.getStatus().getCode() == MetaServiceCode.OK) {
-                return response.getStageList();
-            }
-        }
-        return null;
-    }
-
-    private Cloud.GetStageResponse getStageRpc(Cloud.StagePB.StageType stageType, String userName,
-                                                      String stageName, String userId) throws DdlException {
-        Cloud.GetStageRequest.Builder builder = Cloud.GetStageRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setType(stageType);
-        if (userName != null) {
-            builder.setMysqlUserName(userName);
-        }
-        if (stageName != null) {
-            builder.setStageName(stageName);
-        }
-        if (userId != null) {
-            builder.setMysqlUserId(userId);
-        }
-        Cloud.GetStageResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getStage(builder.build());
-            LOG.debug("get stage, stageType={}, userName={}, userId= {}, stageName:{}, response: {}",
-                    stageType, userName, userId, stageName, response);
-        } catch (RpcException e) {
-            LOG.warn("getStage rpc exception: {} ", e.getMessage(), e);
-            throw new DdlException("internal error, try later");
-        }
-
-        return response;
-    }
-
-    public void dropStage(Cloud.StagePB.StageType stageType, String userName, String userId,
-                          String stageName, String reason, boolean ifExists)
-            throws DdlException {
-        if (Config.enable_check_compatibility_mode) {
-            LOG.info("skip dropping stage in checking compatibility mode");
-            return;
-        }
-
-        Cloud.DropStageRequest.Builder builder = Cloud.DropStageRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setType(stageType);
-        if (userName != null) {
-            builder.setMysqlUserName(userName);
-        }
-        if (userId != null) {
-            builder.setMysqlUserId(userId);
-        }
-        if (stageName != null) {
-            builder.setStageName(stageName);
-        }
-        if (reason != null) {
-            builder.setReason(reason);
-        }
-        Cloud.DropStageResponse response = null;
-        int retryTime = 0;
-        while (retryTime++ < 3) {
-            try {
-                response = MetaServiceProxy.getInstance().dropStage(builder.build());
-                LOG.info("drop stage, stageType:{}, userName:{}, userId:{}, stageName:{}, reason:{}, "
-                        + "retry:{}, response: {}", stageType, userName, userId, stageName, reason, retryTime,
-                        response);
-                // just retry kv conflict
-                if (response.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT) {
-                    break;
-                }
-            } catch (RpcException e) {
-                LOG.warn("dropStage response: {} ", response);
-            }
-            // sleep random millis [20, 200] ms, avoid txn conflict
-            int randomMillis = 20 + (int) (Math.random() * (200 - 20));
-            LOG.debug("randomMillis:{}", randomMillis);
-            try {
-                Thread.sleep(randomMillis);
-            } catch (InterruptedException e) {
-                LOG.info("InterruptedException: ", e);
-            }
-        }
-
-        if (response == null || !response.hasStatus()) {
-            throw new DdlException("metaService exception");
-        }
-
-        if (response.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.warn("dropStage response: {} ", response);
-            if (response.getStatus().getCode() == MetaServiceCode.STAGE_NOT_FOUND) {
-                if (ifExists) {
-                    return;
-                } else {
-                    throw new DdlException("Stage does not exists: " + stageName);
-                }
-            }
-            throw new DdlException("internal error, try later");
-        }
-    }
-
-    public List<ObjectFilePB> beginCopy(String stageId, Cloud.StagePB.StageType stageType, long tableId,
-                                        String copyJobId, int groupId, long startTime, long timeoutTime,
-                                        List<ObjectFilePB> objectFiles,
-                                        long sizeLimit, int fileNumLimit, int fileMetaSizeLimit) throws DdlException {
-        Cloud.BeginCopyRequest request = Cloud.BeginCopyRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id).setStageId(stageId).setStageType(stageType)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setTableId(tableId).setCopyId(copyJobId).setGroupId(groupId).setStartTimeMs(startTime)
-                .setTimeoutTimeMs(timeoutTime).addAllObjectFiles(objectFiles).setFileNumLimit(fileNumLimit)
-                .setFileSizeLimit(sizeLimit).setFileMetaSizeLimit(fileMetaSizeLimit).build();
-        Cloud.BeginCopyResponse response = null;
-        try {
-            int retry = 0;
-            while (true) {
-                response = MetaServiceProxy.getInstance().beginCopy(request);
-                if (response.getStatus().getCode() == Cloud.MetaServiceCode.OK) {
-                    return response.getFilteredObjectFilesList();
-                }
-                if (retry < Config.cloud_copy_txn_conflict_error_retry_num
-                        && response.getStatus().getCode() == Cloud.MetaServiceCode.KV_TXN_CONFLICT) {
-                    LOG.warn("begin copy error with kv txn conflict, tableId={}, stageId={}, queryId={}, retry={}",
-                            tableId, stageId, copyJobId, retry);
-                    retry++;
-                    continue;
-                }
-                LOG.warn("beginCopy response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-        } catch (RpcException e) {
-            LOG.warn("beginCopy response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public Cloud.GetIamResponse getIam() throws DdlException {
-        Cloud.GetIamRequest.Builder builder = Cloud.GetIamRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached());
-        Cloud.GetIamResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getIam(builder.build());
-        } catch (RpcException e) {
-            LOG.warn("getStage rpc exception: {} ", e.getMessage(), e);
-            throw new DdlException("internal error, try later");
-        }
-        return response;
-    }
-
-    public void finishCopy(String stageId, Cloud.StagePB.StageType stageType, long tableId, String copyJobId,
-                           int groupId, Action action) throws DdlException {
-        Cloud.FinishCopyRequest request = Cloud.FinishCopyRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id).setStageId(stageId).setStageType(stageType)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setTableId(tableId).setCopyId(copyJobId).setGroupId(groupId)
-                .setAction(action).setFinishTimeMs(System.currentTimeMillis()).build();
-        Cloud.FinishCopyResponse response = null;
-        try {
-            int retry = 0;
-            while (true) {
-                response = MetaServiceProxy.getInstance().finishCopy(request);
-                if (response.getStatus().getCode() == Cloud.MetaServiceCode.OK) {
-                    return;
-                }
-                if (response.getStatus().getCode() == MetaServiceCode.COPY_JOB_NOT_FOUND) {
-                    if (action == Action.COMMIT) {
-                        LOG.warn("finish copy error with copy job not found, tableId={}, stageId={}, queryId={}",
-                                tableId, stageId, copyJobId);
-                        throw new DdlException(response.getStatus().getMsg());
-                    } else {
-                        return;
-                    }
-                }
-                if (retry < Config.cloud_copy_txn_conflict_error_retry_num
-                        && response.getStatus().getCode() == Cloud.MetaServiceCode.KV_TXN_CONFLICT) {
-                    LOG.warn("finish copy error with kv txn conflict, tableId={}, stageId={}, queryId={}, retry={}",
-                            tableId, stageId, copyJobId, retry);
-                    retry++;
-                    continue;
-                }
-                LOG.warn("finishCopy response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-        } catch (RpcException e) {
-            LOG.warn("finishCopy response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public CopyJobPB getCopyJob(String stageId, long tableId, String copyJobId, int groupId) throws DdlException {
-        Cloud.GetCopyJobRequest request = Cloud.GetCopyJobRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId).setCopyId(copyJobId)
-                .setGroupId(groupId).build();
-        Cloud.GetCopyJobResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getCopyJob(request);
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("getCopyJob response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.hasCopyJob() ? response.getCopyJob() : null;
-        } catch (RpcException e) {
-            LOG.warn("getCopyJob response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public List<ObjectFilePB> getCopyFiles(String stageId, long tableId) throws DdlException {
-        Cloud.GetCopyFilesRequest.Builder builder = Cloud.GetCopyFilesRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId);
-        Cloud.GetCopyFilesResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getCopyFiles(builder.build());
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("getCopyFiles response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.getObjectFilesList();
-        } catch (RpcException e) {
-            LOG.warn("getCopyFiles response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public List<ObjectFilePB> filterCopyFiles(String stageId, long tableId, List<RemoteObject> objectFiles)
-            throws DdlException {
-        Cloud.FilterCopyFilesRequest.Builder builder = Cloud.FilterCopyFilesRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId);
-        for (RemoteObject objectFile : objectFiles) {
-            builder.addObjectFiles(
-                    ObjectFilePB.newBuilder().setRelativePath(objectFile.getRelativePath())
-                            .setEtag(objectFile.getEtag()).setSize(objectFile.getSize()).build());
-        }
-        Cloud.FilterCopyFilesResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().filterCopyFiles(builder.build());
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("filterCopyFiles response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.getObjectFilesList();
-        } catch (RpcException e) {
-            LOG.warn("filterCopyFiles response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
 }

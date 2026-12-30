@@ -17,7 +17,11 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
+import org.apache.doris.connector.cache.MetaCache;
+import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.hms.CachingHmsClient;
 import org.apache.doris.connector.hms.HmsClient;
 import org.apache.doris.connector.hms.HmsClientConfig;
@@ -31,10 +35,10 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
-import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.event.ConnectorEventSource;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
@@ -52,6 +56,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
@@ -69,22 +74,12 @@ public class HiveConnector implements Connector {
 
     private static final Logger LOG = LogManager.getLogger(HiveConnector.class);
 
-    // The sibling connector type a flipped hms gateway delegates iceberg-on-HMS tables to. A string literal
-    // (not the iceberg plugin's own type constant, which is child-first and invisible from the hive loader);
-    // matches the type name IcebergConnectorProvider registers.
-    private static final String ICEBERG_CONNECTOR_TYPE = "iceberg";
-
-    // The sibling connector type a flipped hms gateway delegates hudi-on-HMS tables to. A string literal (hudi
-    // has NO user-facing catalog type — it is served only via createSiblingConnector); matches the "hudi" type
-    // string HudiConnectorProvider registers, which declares isStandaloneCatalogType() == false so that the
-    // engine can never build a hudi catalog. Sibling lookup does not consult that flag, so this stays valid.
-    private static final String HUDI_CONNECTOR_TYPE = "hudi";
-
     private final Map<String, String> properties;
     // Bound + validated once here: an existing HiveConnector always has usable catalog properties. Built on
     // every (re)build of the connector, including the lazy one an FE does after replaying the edit log.
     private final HiveCatalogProperties props;
     private final ConnectorContext context;
+    private final CatalogMetaCache metaCache;
     private volatile HmsClient hmsClient;
 
     // Lazily-built plugin-side Kerberos authenticator (single-owner auth), null for a non-Kerberos catalog.
@@ -93,52 +88,55 @@ public class HiveConnector implements Connector {
     private volatile HadoopAuthenticator pluginAuth;
     private volatile boolean pluginAuthComputed;
 
-    // Read-transaction manager for transactional (ACID) Hive scans. One per connector, keyed by query.
-    // Plugin-owned; live since the read cutover wired its query-finish commit (see the manager).
-    private final HiveReadTransactionManager readTxnManager = new HiveReadTransactionManager();
-
     // Connector-owned directory-listing cache, shared by the (per-call) scan provider and metadata. One per
-    // connector (like readTxnManager above) — the scan provider / metadata are rebuilt per query, so the cache
+    // connector — the scan provider / metadata are rebuilt per query, so the cache
     // must live on the long-lived connector to survive across scans. Built from catalog props. Its
     // metastore-metadata sibling is the CachingHmsClient wrapping the HmsClient.
     private final HiveFileListingCache fileListingCache;
 
     // PERF-06 (S6): cross-query DERIVED partition-view cache ("cache A", the generic ConnectorMetadataCache
     // from fe-connector-cache), layered ABOVE the raw per-name HMS listing served by CachingHmsClient: it
-    // memoizes the BUILT List<ConnectorPartitionInfo> (HiveConnectorMetadata#listPartitionsUncached's per-name
+    // memoizes the BUILT List<ConnectorPartitionInfo> (HiveConnectorMetadata#buildPartitionView's per-name
     // HiveWriteUtils.toPartitionValues parse + ConnectorPartitionInfo construction), keyed by
     // (db, table, -1, -1) — hive is snapshot-less (beginQuerySnapshot always pins -1) and its handle carries no
-    // schema version, so every query for a table shares ONE entry, invalidated by the hooks below + TTL. ONE
+    // schema version, so every query for a table shares ONE entry, rebuilt when the cached names change
+    // (HivePartitionView) and invalidated by the hooks below + TTL. ONE
     // typed field (like paimon): hive's getMvccPartitionView returns the SPI default (Optional.empty()) for a
     // real hive handle, so listPartitions is the only enumeration hook to wrap. Unlike iceberg, hive has NO
     // session=user / per-user credential-isolation cache-disabling convention (its per-catalog caches —
     // CachingHmsClient, HiveFileListingCache — are already built unconditionally below), so this is constructed
     // unconditionally too.
-    private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache;
+    private final ConnectorMetadataCache<HivePartitionView> partitionViewCache;
 
-    // Embedded iceberg SIBLING connector: a flipped hms gateway delegates its iceberg-on-HMS tables to it. Built
-    // once per gateway connector (lazily) in the iceberg plugin's OWN child-first classloader via
-    // context.createSiblingConnector — never co-packaged into the hive zip (a second AWS SDK would poison S3
-    // JVM-wide). Held ONLY as the parent-first Connector interface and NEVER cast: its concrete type is invisible
-    // to the hive loader, so a cast would CCE across the loader split.
-    private volatile Connector icebergSibling;
-
-    // Embedded hudi SIBLING connector: a flipped hms gateway delegates its hudi-on-HMS tables to it. Same
-    // lifecycle/classloader contract as icebergSibling above — built once per gateway (lazily) in the hudi
-    // plugin's OWN child-first classloader via context.createSiblingConnector, never co-packaged into the hive
-    // zip (a second AWS SDK would poison S3 JVM-wide). Held ONLY as the parent-first Connector interface and
-    // NEVER cast (a cast would CCE across the loader split).
-    private volatile Connector hudiSibling;
+    // Publish an immutable snapshot on the first use of each format. Routing and invalidation only
+    // inspect already built plugins. Construction and detachment serialize on the catalog monitor.
+    private volatile Map<HiveTableType, SiblingConnector> siblings = Collections.emptyMap();
+    private volatile boolean closed;
 
     public HiveConnector(Map<String, String> properties, ConnectorContext context) {
         HmsConfHelper.initializeHadoopConfigDir(context);
         this.props = HiveCatalogProperties.of(properties);
         this.properties = props.getRaw();
         this.context = context;
-        this.fileListingCache = new HiveFileListingCache(props);
-        // Reads its own meta.cache.hive.partition_view.(enable|ttl-second|capacity) from the catalog properties
-        // via the framework's CacheSpec (default ON / 24h / 1000).
-        this.partitionViewCache = new ConnectorMetadataCache<>("hive", "partition_view", this.properties);
+        this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hive", this.properties);
+        this.fileListingCache = new HiveFileListingCache(metaCache, props, context);
+        // The derived view inherits the partition-name TTL when no view TTL is specified, so that disabling the names
+        // cache (partition.cache.ttl-second=0) disables the view too. The view's TTL only limits how long the parsed
+        // form is kept: a read serves it only for the cached names it was built from (HivePartitionView), which is
+        // also why it needs no background refresh of its own.
+        this.partitionViewCache = new ConnectorMetadataCache<>(metaCache, "hive-partition-view",
+                "hive", "partition_view", partitionViewProperties(this.properties),
+                key -> ScopePath.partitionCollection(key.getDb(), key.getTable()),
+                HivePartitionViewSizeEstimator::estimateEntry);
+    }
+
+    private static Map<String, String> partitionViewProperties(Map<String, String> properties) {
+        String partitionNamesTtl = CacheSpec.metaCacheTtlKey("hive", "partition_names");
+        String partitionViewTtl = CacheSpec.metaCacheTtlKey("hive", "partition_view");
+        Map<String, String> withLegacyTtl = CacheSpec.applyCompatibilityMap(properties,
+                Collections.singletonMap("partition.cache.ttl-second", partitionNamesTtl));
+        return CacheSpec.applyCompatibilityMap(withLegacyTtl,
+                Collections.singletonMap(partitionNamesTtl, partitionViewTtl));
     }
 
     @Override
@@ -176,87 +174,36 @@ public class HiveConnector implements Connector {
         return message == null ? cause.toString() : message;
     }
 
-    /**
-     * Builds the connector's metadata with its sibling seams wired in. Extracted (package-private) from
-     * {@link #getMetadata} so a unit test can assert the wiring WITHOUT {@link #getOrCreateClient()} building a
-     * real ThriftHmsClient (whose Hadoop stack is absent from connector unit tests). The seams:
-     * <ul>
-     *   <li>getOrCreateIcebergSibling / getOrCreateHudiSibling (by-TYPE, force-build): only the getTableHandle
-     *       ICEBERG / HUDI diverts use them, to build+ask the matching sibling for a table detected as iceberg/hudi
-     *       (no handle exists yet to route by). These two args share the static type {@code Supplier<Connector>},
-     *       so a transposition would compile clean &mdash; HiveConnectorThreeWayRoutingTest pins the pairing.</li>
-     *   <li>resolveSiblingOwner (by-HANDLE, peek): every per-handle site routes a foreign handle to whichever
-     *       ALREADY-BUILT sibling owns it. Passing the resolver (not a built sibling) keeps a pure-hive query from
-     *       ever building/throwing a sibling.</li>
-     * </ul>
-     */
     HiveConnectorMetadata newMetadata(HmsClient client) {
         return new HiveConnectorMetadata(client, props, context,
-                this::getOrCreateIcebergSibling, this::getOrCreateHudiSibling, this::resolveSiblingOwnerLabeled,
-                fileListingCache, partitionViewCache);
+                this::getOrCreateSibling, this::resolveSiblingOwner, fileListingCache, partitionViewCache);
     }
 
-    /**
-     * Resolves which embedded sibling connector OWNS a foreign (non-hive) table handle AND its stable owner label,
-     * for the per-handle gateway seams (the connector-level {@code get*Provider(handle)} below and the
-     * guard-and-forward methods in {@link HiveConnectorMetadata}). Asks each sibling's {@link Connector#ownsHandle}
-     * — the sibling tests its OWN in-loader handle type, which is invisible to the hive loader across the plugin
-     * split, so the gateway can never {@code instanceof} the foreign handle itself. The MATCHED ARM supplies the
-     * label ({@link SiblingOwner#ICEBERG_LABEL} / {@link SiblingOwner#HUDI_LABEL}), so a per-handle forward keys the
-     * per-statement metadata funnel by owner without a force-build or an identity comparison against the suppliers.
-     *
-     * <p>Consults only ALREADY-BUILT siblings (a plain field read, never {@code getOrCreate*}). The owning
-     * sibling is always already built: a foreign handle can only originate from {@code getTableHandle}'s divert,
-     * which force-builds that sibling before producing the handle. Reading the field (not force-building) avoids
-     * demanding an UNRELATED plugin merely to classify a handle — e.g. a hudi-only hms catalog with no iceberg
-     * plugin must still route its hudi handles without building an iceberg sibling. Fails loud when no built
-     * sibling owns the handle (an orphan handle is a bug, not a route), naming the catalog.
-     */
-    SiblingOwner resolveSiblingOwnerLabeled(ConnectorTableHandle handle) {
-        Connector iceberg = icebergSibling;
-        if (iceberg != null && iceberg.ownsHandle(handle)) {
-            return new SiblingOwner(iceberg, SiblingOwner.ICEBERG_LABEL);
-        }
-        Connector hudi = hudiSibling;
-        if (hudi != null && hudi.ownsHandle(handle)) {
-            return new SiblingOwner(hudi, SiblingOwner.HUDI_LABEL);
+    private SiblingConnector resolveSiblingOwner(ConnectorTableHandle handle) {
+        for (SiblingConnector sibling : siblings.values()) {
+            if (sibling.ownsHandle(handle)) {
+                return sibling;
+            }
         }
         throw new DorisConnectorException("Cannot route a foreign table handle in catalog '"
                 + context.getCatalogName() + "': no embedded sibling connector owns it");
     }
 
-    /**
-     * The owning sibling {@link Connector} alone (label dropped) for the connector-level per-handle provider seams
-     * ({@code get*Provider(handle)} below), which route by owner but never touch the metadata funnel. Delegates to
-     * {@link #resolveSiblingOwnerLabeled} so the 3-way ownsHandle dispatch has a single implementation.
-     */
-    private Connector resolveSiblingOwner(ConnectorTableHandle handle) {
-        return resolveSiblingOwnerLabeled(handle).connector();
-    }
-
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        return new HiveScanPlanProvider(getOrCreateClient(), props, context, readTxnManager, fileListingCache);
+        return new HiveScanPlanProvider(getOrCreateClient(), props, context, fileListingCache);
     }
 
-    /**
-     * Selects the scan provider for a given table handle — the gateway seam a flipped hms catalog uses to serve
-     * its iceberg-on-HMS tables from the embedded iceberg sibling. A hive handle (the gateway's OWN hive-loader
-     * type) runs the hive scan provider; any foreign handle (the raw iceberg handle the sibling's getTableHandle
-     * produced) is delegated to the sibling's per-handle scan provider. Because the returned sibling provider is
-     * built in the iceberg plugin's classloader, {@code PluginDrivenScanNode.onPluginClassLoader} auto-pins the
-     * scan-thread TCCL to the iceberg loader for free (it keys off {@code provider.getClass().getClassLoader()}),
-     * so no pinning is needed here. The foreign handle is passed through UNMODIFIED and NEVER cast (its concrete
-     * sibling type is invisible across the loader split — a cast would CCE). A HUDI table (once its divert lands)
-     * routes to the hudi sibling by the 3-way {@link #resolveSiblingOwner} — a HUDI-stamped HiveTableHandle stays
-     * hive. Pairs with the getTableHandle diverts.
-     */
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider(ConnectorTableHandle handle) {
         if (handle instanceof HiveTableHandle) {
-            return getScanPlanProvider();
+            ConnectorScanPlanProvider provider = getScanPlanProvider();
+            if (provider instanceof HiveScanPlanProvider) {
+                ((HiveScanPlanProvider) provider).recordPruningProfile((HiveTableHandle) handle);
+            }
+            return provider;
         }
-        return resolveSiblingOwner(handle).getScanPlanProvider(handle);
+        return resolveSiblingOwner(handle).call(owner -> owner.getScanPlanProvider(handle));
     }
 
     @Override
@@ -264,40 +211,20 @@ public class HiveConnector implements Connector {
         return new HiveWritePlanProvider(getOrCreateClient(), props, context);
     }
 
-    /**
-     * Per-table write provider: a hive handle uses the hive write provider; a foreign handle is delegated to the
-     * OWNING sibling's per-handle write provider (resolved 3-way by {@link #resolveSiblingOwner}). The foreign
-     * handle is passed through UNMODIFIED and NEVER cast (its concrete sibling type is invisible across the loader
-     * split — a cast would CCE). A HUDI-stamped HiveTableHandle stays on the hive write path. Mirrors {@link
-     * #getScanPlanProvider(ConnectorTableHandle)}. The returned sibling
-     * provider's planWrite runs on fe-core threads, but the write-path TCCL pin is already carried by the sibling's
-     * own {@code TcclPinningConnectorContext} (e.g. {@code IcebergConnector} wraps {@code executeAuthenticated},
-     * classloader-thread-independent), so no additional pin is needed here — verified, not an open flip-time gap.
-     * The iceberg-on-HMS write path is e2e-owed on a heterogeneous HMS catalog.
-     */
     @Override
     public ConnectorWritePlanProvider getWritePlanProvider(ConnectorTableHandle handle) {
         if (handle instanceof HiveTableHandle) {
             return getWritePlanProvider();
         }
-        return resolveSiblingOwner(handle).getWritePlanProvider(handle);
+        return resolveSiblingOwner(handle).call(owner -> owner.getWritePlanProvider(handle));
     }
 
-    /**
-     * Per-table procedure ops for {@code ALTER TABLE ... EXECUTE}: a hive handle has NO procedures — it inherits
-     * the connector-level {@code null} (plain-hive exposes none) — while a foreign handle is delegated to the
-     * OWNING sibling's per-handle procedure ops (resolved 3-way by {@link #resolveSiblingOwner}), so an
-     * iceberg-on-HMS table gains the native iceberg procedures (rollback_to_snapshot, rewrite_data_files, ...).
-     * The foreign handle is passed through UNMODIFIED and NEVER cast (its concrete sibling type is invisible
-     * across the loader split — a cast would CCE). A HUDI-stamped HiveTableHandle stays hive and inherits the
-     * null (no procedures), same as plain-hive. Mirrors {@link #getWritePlanProvider(ConnectorTableHandle)}.
-     */
     @Override
     public ConnectorProcedureOps getProcedureOps(ConnectorTableHandle handle) {
         if (handle instanceof HiveTableHandle) {
             return getProcedureOps();
         }
-        return resolveSiblingOwner(handle).getProcedureOps(handle);
+        return resolveSiblingOwner(handle).call(owner -> owner.getProcedureOps(handle));
     }
 
     @Override
@@ -341,15 +268,21 @@ public class HiveConnector implements Connector {
         //    column tree (SlotTypeReplacer rewrites nested access to field-ids; without them BE reads NULL leaves).
         //    Restore it as a per-table marker once hive field-ids are verified. (An iceberg-on-HMS table DOES get
         //    it, via the sibling-capability reflection above, because the iceberg sibling carries field-ids.)
-        return EnumSet.of(
+        //  - SUPPORTS_VIEW_METADATA: only with iceberg.view.dialect-mode=true, which moves view reads to the
+        //    engine's dialect-aware path; an Iceberg view is then read through the iceberg sibling.
+        EnumSet<ConnectorCapability> capabilities = EnumSet.of(
                 ConnectorCapability.SUPPORTS_VIEW,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT);
+        if (props.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
+        return capabilities;
     }
 
     /**
      * REFRESH TABLE hook: drop this table's connector-owned scan caches. Clears BOTH cache layers for the table —
-     * the metastore-metadata entries ({@link CachingHmsClient#flush}: table meta, partition names, partition
+     * the metastore-metadata entries (table meta, partition names, partition
      * objects, column stats) AND the {@link HiveFileListingCache} directory listings — because a hive table's
      * schema, partitions AND files are all mutable, so a REFRESH must re-read all of them (unlike iceberg, whose
      * manifests are immutable and kept across REFRESH TABLE). fe-core already routes {@code REFRESH TABLE} to
@@ -358,66 +291,32 @@ public class HiveConnector implements Connector {
      */
     @Override
     public void invalidateTable(String dbName, String tableName) {
-        // Read the client field WITHOUT building it (getOrCreateClient would force a real ThriftHmsClient just to
-        // flush an empty cache): a never-built client means no metastore cache exists to flush. The file cache is
-        // a final field and always present.
-        invalidateTable(hmsClient, dbName, tableName);
+        metaCache.invalidateTable(dbName, tableName);
         forEachBuiltSibling(sibling -> sibling.invalidateTable(dbName, tableName));
-    }
-
-    // Package-private seam: the metastore half needs an observable CachingHmsClient, which a unit test can build
-    // via wrapWithCache (the hmsClient field is otherwise only set by getOrCreateClient building a real client).
-    void invalidateTable(HmsClient client, String dbName, String tableName) {
-        if (client instanceof CachingHmsClient) {
-            ((CachingHmsClient) client).flush(dbName, tableName);
-        }
-        fileListingCache.invalidateTable(dbName, tableName);
-        // PERF-06: also drop this table's cached derived partition-view entry, so the next listPartitions
-        // re-derives live.
-        partitionViewCache.invalidateTable(dbName, tableName);
     }
 
     /**
      * REFRESH DATABASE hook: drop the connector-owned scan caches for EVERY table in this database — both cache
-     * layers ({@link CachingHmsClient#flushDb} metastore-metadata + {@link HiveFileListingCache#invalidateDb}
+     * layers (metastore-metadata + {@link HiveFileListingCache#invalidateDb}
      * directory listings). Same no-force-build read of the client as {@link #invalidateTable(String, String)}.
      * fe-core routes {@code REFRESH DATABASE} to {@code connector.invalidateDb} for a plugin-driven catalog.
      * Also forwarded to the already-built embedded siblings — see {@link #forEachBuiltSibling}.
      */
     @Override
     public void invalidateDb(String dbName) {
-        invalidateDb(hmsClient, dbName);
+        metaCache.invalidateDatabase(dbName);
         forEachBuiltSibling(sibling -> sibling.invalidateDb(dbName));
-    }
-
-    // Package-private seam (see invalidateTable above).
-    void invalidateDb(HmsClient client, String dbName) {
-        if (client instanceof CachingHmsClient) {
-            ((CachingHmsClient) client).flushDb(dbName);
-        }
-        fileListingCache.invalidateDb(dbName);
-        partitionViewCache.invalidateDb(dbName);
     }
 
     /**
      * REFRESH CATALOG hook: drop ALL of this catalog's connector-owned scan caches — every metastore-metadata
-     * entry ({@link CachingHmsClient#flushAll}) and every directory listing. Same no-force-build read of the
-     * client as {@link #invalidateTable(String, String)}.
+     * entry and every directory listing.
      * Also forwarded to the already-built embedded siblings — see {@link #forEachBuiltSibling}.
      */
     @Override
     public void invalidateAll() {
-        invalidateAll(hmsClient);
+        metaCache.invalidateCatalog();
         forEachBuiltSibling(Connector::invalidateAll);
-    }
-
-    // Package-private seam (see invalidateTable above).
-    void invalidateAll(HmsClient client) {
-        if (client instanceof CachingHmsClient) {
-            ((CachingHmsClient) client).flushAll();
-        }
-        fileListingCache.invalidateAll();
-        partitionViewCache.invalidateAll();
     }
 
     /**
@@ -425,7 +324,7 @@ public class HiveConnector implements Connector {
      * {@code HiveExternalMetaCache}'s per-partition invalidation. The partition NAMES are parsed into VALUES
      * purely ({@link HiveWriteUtils#toPartitionValues}, no metastore round-trip), which key both connector
      * caches: the directory-listing cache ({@link HiveFileListingCache#invalidatePartitions}) and the metastore
-     * partition-metadata cache ({@link CachingHmsClient#invalidatePartitions}). Deriving values from the name
+     * partition-metadata cache. Deriving values from the name
      * (rather than looking the partition up) is exactly what stops an evicted partition-metadata entry from
      * leaving a stale file listing — the #65334 failure mode. Table-level column stats and the table object are
      * intentionally left intact (legacy did not drop them on a partition-level refresh). Also forwarded to the
@@ -433,23 +332,12 @@ public class HiveConnector implements Connector {
      */
     @Override
     public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
-        invalidatePartition(hmsClient, dbName, tableName, partitionNames);
-        forEachBuiltSibling(sibling -> sibling.invalidatePartition(dbName, tableName, partitionNames));
-    }
-
-    // Package-private seam (mirrors invalidateTable): the metastore half needs an observable CachingHmsClient.
-    void invalidatePartition(HmsClient client, String dbName, String tableName, List<String> partitionNames) {
         Set<List<String>> partitionValues = new HashSet<>();
         for (String name : partitionNames) {
             partitionValues.add(HiveWriteUtils.toPartitionValues(name));
         }
-        if (client instanceof CachingHmsClient) {
-            ((CachingHmsClient) client).invalidatePartitions(dbName, tableName, partitionValues);
-        }
-        fileListingCache.invalidatePartitions(dbName, tableName, partitionValues);
-        // PERF-06: cache A's key carries no partition-name axis (only db/table/-1/-1), so a partition-level
-        // change cannot be scoped finer than the whole table's single cached entry — invalidate it wholesale.
-        partitionViewCache.invalidateTable(dbName, tableName);
+        metaCache.invalidatePartitions(dbName, tableName, partitionValues);
+        forEachBuiltSibling(sibling -> sibling.invalidatePartition(dbName, tableName, partitionNames));
     }
 
     /**
@@ -469,23 +357,9 @@ public class HiveConnector implements Connector {
         return new HmsEventSource(getOrCreateClient(), props.getHmsEventsBatchSizePerRpc());
     }
 
-    /**
-     * Runs one invalidation action on each ALREADY-BUILT embedded sibling (iceberg, hudi). fe-core routes
-     * {@code REFRESH TABLE/DATABASE/CATALOG} only to a catalog's PRIMARY connector, so the gateway must
-     * propagate invalidation to the sibling-owned caches — e.g. the iceberg sibling's latest-snapshot pin,
-     * whose ACCESS-based expiry keeps a continuously-queried stale entry alive indefinitely, making an explicit
-     * REFRESH the only way to unpin an iceberg-on-HMS table's staleness. Mirrors {@link #close()}: plain
-     * volatile reads, never force-builds (a never-built sibling has no cache to drop, and building one just to
-     * flush it could fail-loud spuriously on a catalog whose sibling plugin is absent).
-     */
     private void forEachBuiltSibling(Consumer<Connector> action) {
-        Connector iceberg = icebergSibling;
-        if (iceberg != null) {
-            action.accept(iceberg);
-        }
-        Connector hudi = hudiSibling;
-        if (hudi != null) {
-            action.accept(hudi);
+        for (SiblingConnector sibling : siblings.values()) {
+            sibling.run(action);
         }
     }
 
@@ -494,14 +368,23 @@ public class HiveConnector implements Connector {
         return fileListingCache;
     }
 
+    /** Test-only: one of this catalog's metadata caches, by its name. */
+    MetaCache<?, ?> metaCacheEntryForTest(String name) {
+        return metaCache.entries().get(name);
+    }
+
     /** Test-only: the derived listPartitions view cache (PERF-06). Never null (hive has no session=user gate). */
-    ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCacheForTest() {
+    ConnectorMetadataCache<HivePartitionView> partitionViewCacheForTest() {
         return partitionViewCache;
     }
 
     private HmsClient getOrCreateClient() {
         if (hmsClient == null) {
             synchronized (this) {
+                // Re-checked INSIDE the monitor, which is what makes it exclusive with close(): either this
+                // build completes and close() (which takes the same monitor before it detaches anything)
+                // finds the client and closes it, or close() wins and this throws. See the `closed` field.
+                throwIfClosed();
                 if (hmsClient == null) {
                     hmsClient = createClient();
                 }
@@ -511,77 +394,55 @@ public class HiveConnector implements Connector {
     }
 
     /**
-     * Lazily builds and memoizes the embedded iceberg <em>sibling</em> connector this hive gateway delegates its
-     * iceberg-on-HMS tables to. There is exactly ONE sibling per gateway connector (not per table): the iceberg
-     * connector holds per-catalog caches (latest-snapshot, manifest, scan&rarr;write delete stash) shared across
-     * its tables, which a per-op sibling would fragment. The sibling is built through
-     * {@link ConnectorContext#createSiblingConnector} so its concrete class is loaded by the iceberg plugin's own
-     * child-first classloader, sharing this gateway catalog's id/auth/storage; it is therefore held ONLY as the
-     * parent-first {@link Connector} interface and MUST NOT be cast (a cast would CCE across the loader split).
-     *
-     * <p>Fails loud when no iceberg provider is available (e.g. the plugin is not installed). The failure is NOT
-     * memoized (a null sibling leaves the field unset), so a later-available plugin recovers on the next access.
+     * Fails a lazy build that arrived after {@link #close()}. Called under {@code this} by every holder, so
+     * the check cannot pass while close() is detaching. The message is deliberately actionable: the only way
+     * to reach it is a statement that outlived the catalog definition it resolved against, and re-running it
+     * resolves the replacement connector.
      */
-    Connector getOrCreateIcebergSibling() {
-        if (icebergSibling == null) {
-            synchronized (this) {
-                if (icebergSibling == null) {
-                    Connector sibling = context.createSiblingConnector(
-                            ICEBERG_CONNECTOR_TYPE, IcebergSiblingProperties.synthesize(properties));
-                    if (sibling == null) {
-                        throw new DorisConnectorException(
-                                "Cannot serve iceberg-on-HMS tables in catalog '" + context.getCatalogName()
-                                        + "': the iceberg connector plugin is not available");
-                    }
-                    // Fail-loud invariant guard for the cache-isolation security track: the hive gateway FRONT
-                    // DOOR never declares SUPPORTS_USER_SESSION, so fe-core keys its per-user schema/name cache
-                    // bypass off THIS (front-door) connector's capabilities and would NOT bypass for a delegated
-                    // sibling. The iceberg sibling is forced iceberg.catalog.type=hms (IcebergSiblingProperties
-                    // .synthesize) and can never be REST session=user, so this must hold today. If a future change
-                    // ever let the sibling be session=user, the front-door-only bypass would silently leak
-                    // cross-user metadata — fail here instead.
-                    if (sibling.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION)) {
-                        throw new DorisConnectorException(
-                                "iceberg-on-HMS sibling in catalog '" + context.getCatalogName()
-                                        + "' unexpectedly declares SUPPORTS_USER_SESSION: the hive gateway front "
-                                        + "door is not session=user, so fe-core's per-user schema/name cache bypass "
-                                        + "would not trigger and cross-user metadata would leak. The sibling must "
-                                        + "stay iceberg.catalog.type=hms (never REST session=user).");
-                    }
-                    icebergSibling = sibling;
-                }
-            }
+    private void throwIfClosed() {
+        if (closed) {
+            throw new DorisConnectorException("catalog '" + context.getCatalogName()
+                    + "' was closed (dropped or altered) while this statement was running; retry the statement");
         }
-        return icebergSibling;
     }
 
-    /**
-     * Lazily builds and memoizes the embedded hudi <em>sibling</em> connector this hive gateway delegates its
-     * hudi-on-HMS tables to. Mirrors {@link #getOrCreateIcebergSibling()}: exactly ONE sibling per gateway
-     * connector (not per table), built through {@link ConnectorContext#createSiblingConnector} so its concrete
-     * class is loaded by the hudi plugin's own child-first classloader, sharing this gateway catalog's
-     * id/auth/storage; it is therefore held ONLY as the parent-first {@link Connector} interface and MUST NOT be
-     * cast (a cast would CCE across the loader split).
-     *
-     * <p>Fails loud when no hudi provider is available (e.g. the plugin is not installed). The failure is NOT
-     * memoized (a null sibling leaves the field unset), so a later-available plugin recovers on the next access.
-     */
-    Connector getOrCreateHudiSibling() {
-        if (hudiSibling == null) {
-            synchronized (this) {
-                if (hudiSibling == null) {
-                    Connector sibling = context.createSiblingConnector(
-                            HUDI_CONNECTOR_TYPE, HudiSiblingProperties.synthesize(properties));
-                    if (sibling == null) {
-                        throw new DorisConnectorException(
-                                "Cannot serve hudi-on-HMS tables in catalog '" + context.getCatalogName()
-                                        + "': the hudi connector plugin is not available");
-                    }
-                    hudiSibling = sibling;
-                }
-            }
+    /** A missing plugin is only an error when that format is used. Failed builds can be retried. */
+    SiblingConnector getOrCreateSibling(HiveTableType format) {
+        SiblingConnector existing = siblings.get(format);
+        if (existing != null) {
+            return existing;
         }
-        return hudiSibling;
+        synchronized (this) {
+            throwIfClosed();
+            existing = siblings.get(format);
+            if (existing != null) {
+                return existing;
+            }
+            String type = format.connectorType();
+            Connector connector = context.createSiblingConnector(type,
+                    format.siblingProperties(props.getHmsClientProperties()));
+            if (connector == null) {
+                throw new DorisConnectorException("Cannot serve " + type + "-on-HMS tables in catalog '"
+                        + context.getCatalogName() + "': the " + type + " connector plugin is not available");
+            }
+            SiblingConnector sibling = new SiblingConnector(type, connector);
+            // The engine only consults the gateway when deciding to bypass shared name/schema caches.
+            if (sibling.call(Connector::getCapabilities).contains(ConnectorCapability.SUPPORTS_USER_SESSION)) {
+                DorisConnectorException failure = new DorisConnectorException(type + "-on-HMS sibling in catalog '"
+                        + context.getCatalogName() + "' unexpectedly declares SUPPORTS_USER_SESSION");
+                try {
+                    sibling.close();
+                } catch (Exception e) {
+                    failure.addSuppressed(e);
+                }
+                throw failure;
+            }
+            Map<HiveTableType, SiblingConnector> updated = new EnumMap<>(HiveTableType.class);
+            updated.putAll(siblings);
+            updated.put(format, sibling);
+            siblings = Collections.unmodifiableMap(updated);
+            return sibling;
+        }
     }
 
     private HmsClient createClient() {
@@ -610,6 +471,9 @@ public class HiveConnector implements Connector {
                     return auth.doAs(callable::call);
                 }
             };
+        } else if (HmsClientConfig.isDlfOnlyMetastore(props.getHmsClientProperties())) {
+            // DLF-only calls must not inherit storage authentication from the catalog context.
+            authAction = Callable::call;
         } else {
             authAction = context::executeAuthenticated;
         }
@@ -654,7 +518,7 @@ public class HiveConnector implements Connector {
      * {@code HiveConnector}, and {@link #createClient()} wraps its {@code ThriftHmsClient} here.
      */
     HmsClient wrapWithCache(HmsClient raw) {
-        return new CachingHmsClient(raw, properties);
+        return new CachingHmsClient(metaCache, raw, properties);
     }
 
     /**
@@ -702,6 +566,10 @@ public class HiveConnector implements Connector {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(HiveConnector.class.getClassLoader());
+            // DLF_ONLY signs requests without HMS login; other proxy modes also open a Thrift client.
+            if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
+                return null;
+            }
             AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
                     HmsClientConfig.METASTORE_TYPE_HMS, properties, Collections.emptyMap());
             Optional<KerberosAuthSpec> spec = hms.kerberos();
@@ -735,25 +603,55 @@ public class HiveConnector implements Connector {
         return HmsConfHelper.createHadoopConfWithResources(hms.getConfResources(), hms.toHiveConfOverrides(""));
     }
 
+    /** Detach under the monitor and close outside it. A failed close must not strand other plugins. */
     @Override
     public void close() throws IOException {
-        HmsClient c = hmsClient;
-        if (c != null) {
-            c.close();
+        HmsClient client;
+        Map<HiveTableType, SiblingConnector> detached;
+        synchronized (this) {
+            closed = true;
+            client = hmsClient;
             hmsClient = null;
+            detached = siblings;
+            siblings = Collections.emptyMap();
         }
-        // Forward close to the embedded iceberg sibling: the engine closes only a catalog's PRIMARY connector,
-        // so the gateway owns the sibling's lifecycle. No-op when the sibling was never built (dormant path).
-        Connector sibling = icebergSibling;
-        if (sibling != null) {
-            sibling.close();
-            icebergSibling = null;
+        IOException failure = closeStage(metaCache, "metadata cache", null);
+        failure = closeStage(client, "hive metastore client", failure);
+        for (SiblingConnector sibling : detached.values()) {
+            failure = closeStage(sibling, sibling.type() + "-on-HMS sibling connector", failure);
         }
-        // Same for the embedded hudi sibling — the gateway owns its lifecycle too. No-op when never built.
-        Connector hudi = hudiSibling;
-        if (hudi != null) {
-            hudi.close();
-            hudiSibling = null;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /**
+     * Closes one stage of {@link #close()} and folds its failure into the running one, so that a failing
+     * stage never costs the stages after it. Returns {@code running} unchanged when the stage was never built
+     * or closed cleanly; otherwise the first failure, naming the stage, with every later one attached to it
+     * as suppressed.
+     *
+     * <p>{@code LinkageError} is caught alongside {@code Exception} for the same reason
+     * {@code HudiConnector.releaseFileSystemScope} catches it: a sibling closes classes loaded child-first by
+     * its own plugin loader, so a loader split surfaces as an {@code Error} rather than an exception, and
+     * that must not be the thing that strands a filesystem scope. Harder errors (OOM, StackOverflow) are left
+     * to propagate — at that point the FE has bigger problems than an orderly catalog teardown.
+     */
+    private IOException closeStage(AutoCloseable stage, String what, IOException running) {
+        if (stage == null) {
+            return running;
+        }
+        try {
+            stage.close();
+            return running;
+        } catch (Exception | LinkageError t) {
+            IOException named = new IOException("failed to close the " + what + " of hive catalog '"
+                    + context.getCatalogName() + "'", t);
+            if (running == null) {
+                return named;
+            }
+            running.addSuppressed(named);
+            return running;
         }
     }
 }

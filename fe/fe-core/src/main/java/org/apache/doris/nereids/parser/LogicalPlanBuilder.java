@@ -32,7 +32,6 @@ import org.apache.doris.analysis.ResourcePattern;
 import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.Separator;
 import org.apache.doris.analysis.SetType;
-import org.apache.doris.analysis.StageAndPattern;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.TableScanParams;
@@ -57,17 +56,16 @@ import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.info.TagOptions;
 import org.apache.doris.cloud.OnTablesFilter.TableFilterRule;
-import org.apache.doris.cloud.stage.StageUtil;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
 import org.apache.doris.dictionary.LayoutType;
 import org.apache.doris.info.TableRefInfo;
-import org.apache.doris.info.TableValuedFunctionRefInfo;
 import org.apache.doris.job.common.IntervalUnit;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
@@ -77,6 +75,7 @@ import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
 import org.apache.doris.mtmv.MTMVRefreshSchedule;
 import org.apache.doris.mtmv.MTMVRefreshTriggerInfo;
+import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.AddBackendClauseContext;
 import org.apache.doris.nereids.DorisParser.AddBrokerClauseContext;
@@ -123,12 +122,13 @@ import org.apache.doris.nereids.DorisParser.AlterTableClauseContext;
 import org.apache.doris.nereids.DorisParser.AlterTableContext;
 import org.apache.doris.nereids.DorisParser.AlterTableDropRollupContext;
 import org.apache.doris.nereids.DorisParser.AlterViewContext;
+import org.apache.doris.nereids.DorisParser.AlterViewDialectContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadGroupContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadPolicyContext;
 import org.apache.doris.nereids.DorisParser.ArithmeticBinaryContext;
 import org.apache.doris.nereids.DorisParser.ArithmeticUnaryContext;
+import org.apache.doris.nereids.DorisParser.ArrayAccessContext;
 import org.apache.doris.nereids.DorisParser.ArrayLiteralContext;
-import org.apache.doris.nereids.DorisParser.ArraySliceContext;
 import org.apache.doris.nereids.DorisParser.BaseTableRefContext;
 import org.apache.doris.nereids.DorisParser.BooleanExpressionContext;
 import org.apache.doris.nereids.DorisParser.BooleanLiteralContext;
@@ -216,12 +216,14 @@ import org.apache.doris.nereids.DorisParser.DropTableContext;
 import org.apache.doris.nereids.DorisParser.DropUserContext;
 import org.apache.doris.nereids.DorisParser.DropWorkloadGroupContext;
 import org.apache.doris.nereids.DorisParser.DropWorkloadPolicyContext;
-import org.apache.doris.nereids.DorisParser.ElementAtContext;
 import org.apache.doris.nereids.DorisParser.EnableFeatureClauseContext;
 import org.apache.doris.nereids.DorisParser.ExceptContext;
 import org.apache.doris.nereids.DorisParser.ExceptOrReplaceContext;
 import org.apache.doris.nereids.DorisParser.ExistContext;
 import org.apache.doris.nereids.DorisParser.ExplainContext;
+import org.apache.doris.nereids.DorisParser.ExplainRefreshMTMVContext;
+import org.apache.doris.nereids.DorisParser.ExplainableDmlStatementContext;
+import org.apache.doris.nereids.DorisParser.ExplainableStatementContext;
 import org.apache.doris.nereids.DorisParser.ExportContext;
 import org.apache.doris.nereids.DorisParser.ExpressionWithEofContext;
 import org.apache.doris.nereids.DorisParser.ExpressionWithOrderContext;
@@ -300,6 +302,8 @@ import org.apache.doris.nereids.DorisParser.PlanTypeContext;
 import org.apache.doris.nereids.DorisParser.PositionContext;
 import org.apache.doris.nereids.DorisParser.PredicateContext;
 import org.apache.doris.nereids.DorisParser.PredicatedContext;
+import org.apache.doris.nereids.DorisParser.PrimaryExpressionContext;
+import org.apache.doris.nereids.DorisParser.PrimaryExpressionSuffixContext;
 import org.apache.doris.nereids.DorisParser.PrimitiveDataTypeContext;
 import org.apache.doris.nereids.DorisParser.PropertyClauseContext;
 import org.apache.doris.nereids.DorisParser.PropertyItemContext;
@@ -318,6 +322,7 @@ import org.apache.doris.nereids.DorisParser.RefreshCatalogContext;
 import org.apache.doris.nereids.DorisParser.RefreshDatabaseContext;
 import org.apache.doris.nereids.DorisParser.RefreshDictionaryContext;
 import org.apache.doris.nereids.DorisParser.RefreshMTMVContext;
+import org.apache.doris.nereids.DorisParser.RefreshMTMVDryRunContext;
 import org.apache.doris.nereids.DorisParser.RefreshMethodContext;
 import org.apache.doris.nereids.DorisParser.RefreshScheduleContext;
 import org.apache.doris.nereids.DorisParser.RefreshTableContext;
@@ -433,7 +438,6 @@ import org.apache.doris.nereids.DorisParser.ShowRowPolicyContext;
 import org.apache.doris.nereids.DorisParser.ShowSmallFilesContext;
 import org.apache.doris.nereids.DorisParser.ShowSnapshotContext;
 import org.apache.doris.nereids.DorisParser.ShowSqlBlockRuleContext;
-import org.apache.doris.nereids.DorisParser.ShowStagesContext;
 import org.apache.doris.nereids.DorisParser.ShowStatusContext;
 import org.apache.doris.nereids.DorisParser.ShowStorageEnginesContext;
 import org.apache.doris.nereids.DorisParser.ShowStoragePolicyContext;
@@ -447,6 +451,7 @@ import org.apache.doris.nereids.DorisParser.ShowTriggersContext;
 import org.apache.doris.nereids.DorisParser.ShowUserPropertiesContext;
 import org.apache.doris.nereids.DorisParser.ShowVariablesContext;
 import org.apache.doris.nereids.DorisParser.ShowViewContext;
+import org.apache.doris.nereids.DorisParser.ShowViewDialectsContext;
 import org.apache.doris.nereids.DorisParser.ShowWarningErrorCountContext;
 import org.apache.doris.nereids.DorisParser.ShowWarningErrorsContext;
 import org.apache.doris.nereids.DorisParser.ShowWhitelistContext;
@@ -455,17 +460,15 @@ import org.apache.doris.nereids.DorisParser.SimpleColumnDefsContext;
 import org.apache.doris.nereids.DorisParser.SingleStatementContext;
 import org.apache.doris.nereids.DorisParser.SortClauseContext;
 import org.apache.doris.nereids.DorisParser.SortItemContext;
+import org.apache.doris.nereids.DorisParser.SpatialDataTypeContext;
 import org.apache.doris.nereids.DorisParser.SpecifiedPartitionContext;
 import org.apache.doris.nereids.DorisParser.StarContext;
-import org.apache.doris.nereids.DorisParser.StatementDefaultContext;
 import org.apache.doris.nereids.DorisParser.StatementScopeContext;
 import org.apache.doris.nereids.DorisParser.StepPartitionDefContext;
 import org.apache.doris.nereids.DorisParser.StringLiteralContext;
 import org.apache.doris.nereids.DorisParser.StructLiteralContext;
 import org.apache.doris.nereids.DorisParser.SubqueryContext;
-import org.apache.doris.nereids.DorisParser.SubqueryExpressionContext;
 import org.apache.doris.nereids.DorisParser.SubstringContext;
-import org.apache.doris.nereids.DorisParser.SupportedUnsetStatementContext;
 import org.apache.doris.nereids.DorisParser.SwitchCatalogContext;
 import org.apache.doris.nereids.DorisParser.SyncContext;
 import org.apache.doris.nereids.DorisParser.SystemVariableContext;
@@ -479,6 +482,7 @@ import org.apache.doris.nereids.DorisParser.TypeConstructorContext;
 import org.apache.doris.nereids.DorisParser.UninstallPluginContext;
 import org.apache.doris.nereids.DorisParser.UnitIdentifierContext;
 import org.apache.doris.nereids.DorisParser.UnlockTablesContext;
+import org.apache.doris.nereids.DorisParser.UnsetStatementContext;
 import org.apache.doris.nereids.DorisParser.UnsupportedStartTransactionContext;
 import org.apache.doris.nereids.DorisParser.UpdateAssignmentContext;
 import org.apache.doris.nereids.DorisParser.UpdateAssignmentSeqContext;
@@ -665,12 +669,14 @@ import org.apache.doris.nereids.trees.plans.commands.AlterRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSqlBlockRuleCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterStoragePolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterStorageVaultCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterStreamCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemRenameComputeGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterViewDialectCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeDatabaseCommand;
@@ -690,7 +696,6 @@ import org.apache.doris.nereids.trees.plans.commands.CleanAllProfileCommand;
 import org.apache.doris.nereids.trees.plans.commands.CleanQueryStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.Constraint;
-import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateAuthenticationIntegrationCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateCatalogCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
@@ -712,7 +717,6 @@ import org.apache.doris.nereids.trees.plans.commands.CreateResourceCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateRoleMappingCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateStageCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateStorageVaultCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -751,7 +755,6 @@ import org.apache.doris.nereids.trees.plans.commands.DropRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropRoleMappingCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropRowPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.DropStageCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStoragePolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStreamCommand;
@@ -768,6 +771,9 @@ import org.apache.doris.nereids.trees.plans.commands.ExportCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantResourcePrivilegeCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantTablePrivilegeCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboDeleteStaleStatisticsCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboShowStatisticsCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboStatisticsCommand;
 import org.apache.doris.nereids.trees.plans.commands.HelpCommand;
 import org.apache.doris.nereids.trees.plans.commands.InstallPluginCommand;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
@@ -781,7 +787,6 @@ import org.apache.doris.nereids.trees.plans.commands.RecoverDatabaseCommand;
 import org.apache.doris.nereids.trees.plans.commands.RecoverPartitionCommand;
 import org.apache.doris.nereids.trees.plans.commands.RecoverTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.RefreshMTMVCommand;
-import org.apache.doris.nereids.trees.plans.commands.ReplayCommand;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
 import org.apache.doris.nereids.trees.plans.commands.ResumeJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.ResumeMTMVCommand;
@@ -812,7 +817,6 @@ import org.apache.doris.nereids.trees.plans.commands.ShowColumnsCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowConfigCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowConstraintsCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowConvertLSCCommand;
-import org.apache.doris.nereids.trees.plans.commands.ShowCopyCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowCreateCatalogCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowCreateDatabaseCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowCreateFunctionCommand;
@@ -876,7 +880,6 @@ import org.apache.doris.nereids.trees.plans.commands.ShowRowPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSmallFilesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSnapshotCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.ShowStagesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStatusCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStorageEnginesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStoragePolicyCommand;
@@ -942,8 +945,6 @@ import org.apache.doris.nereids.trees.plans.commands.info.BuildIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ColocateGroupName;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
-import org.apache.doris.nereids.trees.plans.commands.info.CopyFromDesc;
-import org.apache.doris.nereids.trees.plans.commands.info.CopyIntoInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateJobInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
@@ -1001,6 +1002,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.PartitionDefinition.Ma
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenamePartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameRollupOp;
@@ -1086,6 +1088,8 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
@@ -1103,11 +1107,16 @@ import org.apache.doris.policy.PolicyTypeEnum;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadActionMeta;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadConditionMeta;
-import org.apache.doris.statistics.AnalysisInfo;
+import org.apache.doris.statistics.analysis.AnalysisInfo;
 import org.apache.doris.system.NodeType;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.tablefunction.FullTextSearchTableValuedFunction;
+import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -1119,6 +1128,7 @@ import com.google.common.collect.Maps;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.RuleContext;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.tree.ErrorNode;
 import org.antlr.v4.runtime.tree.ParseTree;
 import org.antlr.v4.runtime.tree.RuleNode;
 import org.antlr.v4.runtime.tree.TerminalNode;
@@ -1156,6 +1166,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private static String DEFAULT_NESTED_COLUMN_NAME = "unnest";
     private static String DEFAULT_ORDINALITY_COLUMN_NAME = "ordinality";
+    // The built-in values of the debug_variant_* session variables.
+    private static final SessionVariable BUILT_IN_SESSION_VARIABLE = new SessionVariable();
 
     private static class ColumnDefinitionWithPath {
         private final ColumnDefinition columnDefinition;
@@ -1229,14 +1241,24 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public LogicalPlan visitStatementDefault(StatementDefaultContext ctx) {
-        LogicalPlan plan = plan(ctx.query());
+    public LogicalPlan visitExplainableStatement(ExplainableStatementContext ctx) {
+        if (ctx.dmlStatementBody() != null) {
+            return plan(ctx.dmlStatementBody());
+        }
+        LogicalPlan plan = ParserUtils.withOrigin(
+                ctx.cteContext != null ? ctx.cteContext : ctx.queryTerm(),
+                () -> withCte(buildQuery(ctx.queryTerm(), ctx.organization), ctx.cteContext));
         if (ctx.outFileClause() != null) {
             plan = withOutFile(plan, ctx.outFileClause());
         } else {
             plan = new UnboundResultSink<>(plan);
         }
-        return withExplain(plan, ctx.explain());
+        return withExplain(plan, ctx.explainContext);
+    }
+
+    @Override
+    public LogicalPlan visitExplainableDmlStatement(ExplainableDmlStatementContext ctx) {
+        return plan(ctx.dmlStatementBody());
     }
 
     @Override
@@ -1254,7 +1276,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ? Maps.newHashMap(visitPropertyClause(ctx.jobProperties)) : Maps.newHashMap();
         String comment =
                 visitCommentSpec(ctx.commentSpec());
-        String executeSql = ctx.supportedDmlStatement() == null ? "" : getOriginSql(ctx.supportedDmlStatement());
+        String executeSql = ctx.dmlStatement() == null ? "" : getOriginSql(ctx.dmlStatement());
         JobFromToClauseContext jobFromToClauseCtx = ctx.jobFromToClause();
         String sourceType = null;
         String targetDb = null;
@@ -1273,7 +1295,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return new CreateJobCommand(createJobInfo);
     }
 
-    private void checkJobNameKey(String key, String keyFormat, DorisParser.SupportedJobStatementContext parseContext) {
+    private void checkJobNameKey(String key, String keyFormat, ParserRuleContext parseContext) {
         if (key.isEmpty() || !key.equalsIgnoreCase(keyFormat)) {
             throw new ParseException(keyFormat + " should be: '" + keyFormat + "'", parseContext);
         }
@@ -1283,7 +1305,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public LogicalPlan visitAlterJob(DorisParser.AlterJobContext ctx) {
         Map<String, String> properties = ctx.propertyClause() != null
                 ? Maps.newHashMap(visitPropertyClause(ctx.propertyClause())) : Maps.newHashMap();
-        String executeSql = ctx.supportedDmlStatement() != null ? getOriginSql(ctx.supportedDmlStatement()) : "";
+        String executeSql = ctx.dmlStatement() != null ? getOriginSql(ctx.dmlStatement()) : "";
         String sourceType = null;
         String targetDb = null;
         Map<String, String> sourceProperties = Maps.newHashMap();
@@ -1326,83 +1348,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         String jobName = stripQuotes(ctx.jobNameValue.getText());
         Long taskId = Long.valueOf(ctx.taskIdValue.getText());
         return new CancelJobTaskCommand(jobName, taskId);
-    }
-
-    private StageAndPattern getStageAndPattern(DorisParser.StageAndPatternContext ctx) {
-        String stage = ctx.stage == null ? StageUtil.INTERNAL_STAGE : stripQuotes(ctx.stage.getText());
-        if (ctx.pattern != null) {
-            return new StageAndPattern(stage, stripQuotes(ctx.pattern.getText()));
-        } else {
-            return new StageAndPattern(stage, null);
-        }
-    }
-
-    @Override
-    public LogicalPlan visitCopyInto(DorisParser.CopyIntoContext ctx) {
-        ImmutableList.Builder<String> tableName = ImmutableList.builder();
-        if (null != ctx.name) {
-            List<String> nameParts = visitMultipartIdentifier(ctx.name);
-            tableName.addAll(nameParts);
-        }
-        List<String> columns = (null != ctx.columns) ? visitIdentifierList(ctx.columns) : null;
-        StageAndPattern stageAndPattern = getStageAndPattern(ctx.stageAndPattern());
-        CopyFromDesc copyFromDesc = null;
-        if (null != ctx.SELECT()) {
-            List<NamedExpression> projects = getNamedExpressions(ctx.selectColumnClause().namedExpressionSeq());
-            Optional<Expression> where = Optional.empty();
-            if (ctx.whereClause() != null) {
-                where = Optional.of(getExpression(ctx.whereClause().booleanExpression()));
-            }
-            copyFromDesc = new CopyFromDesc(stageAndPattern, projects, where);
-        } else {
-            copyFromDesc = new CopyFromDesc(stageAndPattern);
-        }
-        Map<String, String> properties = visitPropertyClause(ctx.properties);
-        copyFromDesc.setTargetColumns(columns);
-        CopyIntoInfo copyInfoInfo = null;
-        if (null != ctx.selectHint()) {
-            if ((selectHintMap == null) || selectHintMap.isEmpty()) {
-                throw new AnalysisException("hint should be in right place: " + ctx.getText());
-            }
-            List<ParserRuleContext> selectHintContexts = Lists.newArrayList();
-            for (Integer key : selectHintMap.keySet()) {
-                if (key > ctx.getStart().getStopIndex() && key < ctx.getStop().getStartIndex()) {
-                    selectHintContexts.add(selectHintMap.get(key));
-                }
-            }
-            if (selectHintContexts.size() != 1) {
-                throw new AnalysisException("only one hint is allowed in: " + ctx.getText());
-            }
-            SelectHintContext selectHintContext = (SelectHintContext) selectHintContexts.get(0);
-            Map<String, String> parameterNames = Maps.newLinkedHashMap();
-            for (HintStatementContext hintStatement : selectHintContext.hintStatements) {
-                String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
-                if (!hintName.equalsIgnoreCase("set_var")) {
-                    throw new AnalysisException("only set_var hint is allowed in: " + ctx.getText());
-                }
-                for (HintAssignmentContext kv : hintStatement.parameters) {
-                    if (kv.key != null) {
-                        String parameterName = visitIdentifierOrText(kv.key);
-                        Optional<String> value = Optional.empty();
-                        if (kv.constantValue != null) {
-                            Literal literal = (Literal) visit(kv.constantValue);
-                            value = Optional.ofNullable(literal.toLegacyLiteral().getStringValue());
-                        } else if (kv.identifierValue != null) {
-                            // maybe we should throw exception when the identifierValue is quoted identifier
-                            value = Optional.ofNullable(kv.identifierValue.getText());
-                        }
-                        parameterNames.put(parameterName, value.get());
-                    }
-                }
-            }
-            Map<String, Map<String, String>> setVarHint = Maps.newLinkedHashMap();
-            setVarHint.put("set_var", parameterNames);
-            copyInfoInfo = new CopyIntoInfo(tableName.build(), copyFromDesc, properties, setVarHint);
-        } else {
-            copyInfoInfo = new CopyIntoInfo(tableName.build(), copyFromDesc, properties, null);
-        }
-
-        return new CopyIntoCommand(copyInfoInfo);
     }
 
     @Override
@@ -1451,12 +1396,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 tvfName, properties, DMLCommandType.INSERT, plan);
 
         Optional<LogicalPlan> cte = Optional.empty();
-        if (ctx.cte() != null) {
-            cte = Optional.ofNullable(withCte(plan, ctx.cte()));
+        if (ctx.cteContext != null) {
+            cte = Optional.ofNullable(withCte(plan, ctx.cteContext));
         }
 
         LogicalPlan command = new InsertIntoTVFCommand(sink, labelName, cte);
-        return withExplain(command, ctx.explain());
+        return withExplain(command, ctx.explainContext);
     }
 
     /**
@@ -1507,8 +1452,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 plan,
                 partitionSpec.isStaticPartition() ? partitionSpec.getStaticPartitionValues() : null);
         Optional<LogicalPlan> cte = Optional.empty();
-        if (ctx.cte() != null) {
-            cte = Optional.ofNullable(withCte(plan, ctx.cte()));
+        if (ctx.cteContext != null) {
+            cte = Optional.ofNullable(withCte(plan, ctx.cteContext));
         }
         LogicalPlan command;
         if (isOverwrite) {
@@ -1525,12 +1470,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 command = new InsertIntoTableCommand(sink, labelName, Optional.empty(), cte, true, branchName);
             }
         }
-        return withExplain(command, ctx.explain());
+        return withExplain(command, ctx.explainContext);
     }
 
     @Override
     public Object visitMergeInto(MergeIntoContext ctx) {
-        return ParserUtils.withOrigin(ctx, () -> {
+        ParserRuleContext originContext = ctx.explainContext != null
+                ? ctx.explainContext : ctx.cteContext != null ? ctx.cteContext : ctx;
+        return ParserUtils.withOrigin(originContext, () -> {
             List<String> targetNameParts = visitMultipartIdentifier(ctx.targetTable);
             Optional<String> targetAlias = Optional.ofNullable(
                     ctx.identifier() != null ? ctx.identifier().getText() : null);
@@ -1540,11 +1487,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<MergeNotMatchedClause> notMatchedClauses = visit(ctx.mergeNotMatchedClause(),
                     MergeNotMatchedClause.class);
             Optional<LogicalPlan> cte = Optional.empty();
-            if (ctx.cte() != null) {
-                cte = Optional.ofNullable(withCte(source, ctx.cte()));
+            if (ctx.cteContext != null) {
+                cte = Optional.ofNullable(withCte(source, ctx.cteContext));
             }
             return withExplain(new MergeIntoCommand(targetNameParts, targetAlias, cte,
-                    source, onClause, matchedClauses, notMatchedClauses), ctx.explain());
+                    source, onClause, matchedClauses, notMatchedClauses), ctx.explainContext);
         });
     }
 
@@ -1604,7 +1551,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
      * - Static partition with values: PARTITION (col='val', ...)
      * - No partition specified
      */
-    private InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
+    protected InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
         if (ctx == null) {
             return InsertPartitionSpec.none();
         }
@@ -1647,7 +1594,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Command visitCreateMTMV(CreateMTMVContext ctx) {
-        if (ctx.buildMode() == null && ctx.refreshMethod() == null && ctx.refreshTrigger() == null
+        if (ctx.buildMode() == null && ctx.refreshPolicy() == null && ctx.refreshTrigger() == null
                 && ctx.cols == null && ctx.keys == null
                 && ctx.HASH() == null && ctx.RANDOM() == null && ctx.BUCKETS() == null) {
             return visitCreateSyncMvCommand(ctx);
@@ -1655,7 +1602,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
         BuildMode buildMode = visitBuildMode(ctx.buildMode());
-        RefreshMethod refreshMethod = visitRefreshMethod(ctx.refreshMethod());
+        ParsedRefreshPolicy refreshPolicy = visitRefreshPolicy(ctx.refreshPolicy());
         MTMVRefreshTriggerInfo refreshTriggerInfo = visitRefreshTrigger(ctx.refreshTrigger());
         LogicalPlan logicalPlan = visitQuery(ctx.query());
         String querySql = getOriginSql(ctx.query());
@@ -1664,12 +1611,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.INTEGER_VALUE() != null) {
             bucketNum = Integer.parseInt(ctx.INTEGER_VALUE().getText());
         }
-        DistributionDescriptor desc;
+        DistributionDescriptor desc = null;
         if (ctx.HASH() != null) {
             desc = new DistributionDescriptor(true, ctx.AUTO() != null, bucketNum,
                     visitIdentifierList(ctx.hashKeys));
-        } else {
-            desc = new DistributionDescriptor(false, ctx.AUTO() != null, bucketNum, null);
+        } else if (ctx.RANDOM() != null || ctx.BUCKETS() != null || ctx.AUTO() != null) {
+            desc = new DistributionDescriptor(false, ctx.AUTO() != null || ctx.BUCKETS() == null, bucketNum, null);
         }
 
         Map<String, String> properties = ctx.propertyClause() != null
@@ -1681,7 +1628,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ctx.keys != null ? visitIdentifierList(ctx.keys) : ImmutableList.of(),
                 comment,
                 desc, properties, logicalPlan, querySql,
-                new MTMVRefreshInfo(buildMode, refreshMethod, refreshTriggerInfo),
+                new MTMVRefreshInfo(buildMode, refreshPolicy.refreshMethod,
+                        refreshPolicy.allowFallback, refreshTriggerInfo),
                 ctx.cols == null ? Lists.newArrayList() : visitSimpleColumnDefs(ctx.cols),
                 visitMTMVPartitionInfo(ctx.mvPartition()),
                 ConnectContextUtil.getAffectQueryResultInPlanVariables(ConnectContext.get())
@@ -1693,7 +1641,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         LogicalPlan logicalPlan = new UnboundResultSink<>(visitQuery(ctx.query()));
         Map<String, String> properties = ctx.propertyClause() != null
                 ? Maps.newHashMap(visitPropertyClause(ctx.propertyClause())) : Maps.newHashMap();
-        return new CreateMaterializedViewCommand(new TableNameInfo(nameParts), logicalPlan, properties);
+        return new CreateMaterializedViewCommand(ctx.EXISTS() != null, new TableNameInfo(nameParts),
+                logicalPlan, properties);
     }
 
     /**
@@ -1765,12 +1714,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public ReplayCommand visitReplay(DorisParser.ReplayContext ctx) {
-        LogicalPlan plan = plan(ctx.replayCommand().replayType().query());
-        return new ReplayCommand(PlanType.REPLAY_COMMAND, plan);
-    }
-
-    @Override
     public MTMVRefreshSchedule visitRefreshSchedule(RefreshScheduleContext ctx) {
         int interval = Integer.parseInt(ctx.INTEGER_VALUE().getText());
         String startTime = ctx.STARTS() == null ? null
@@ -1806,6 +1749,26 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
+    public ParsedRefreshPolicy visitRefreshPolicy(DorisParser.RefreshPolicyContext ctx) {
+        RefreshMethod refreshMethod = visitRefreshMethod(ctx == null ? null : ctx.refreshMethod());
+        // Missing policy on CREATE means AUTO, and AUTO keeps its historical
+        // implicit fallback. Non-AUTO methods require an explicit FALLBACK token.
+        boolean allowFallback = ctx != null && ctx.refreshFallback() != null
+                ? true : MTMVRefreshInfo.defaultAllowFallback(refreshMethod);
+        return new ParsedRefreshPolicy(refreshMethod, allowFallback);
+    }
+
+    private static class ParsedRefreshPolicy {
+        private final RefreshMethod refreshMethod;
+        private final boolean allowFallback;
+
+        private ParsedRefreshPolicy(RefreshMethod refreshMethod, boolean allowFallback) {
+            this.refreshMethod = refreshMethod;
+            this.allowFallback = allowFallback;
+        }
+    }
+
+    @Override
     public BuildMode visitBuildMode(BuildModeContext ctx) {
         if (ctx == null) {
             return BuildMode.IMMEDIATE;
@@ -1819,7 +1782,21 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public RefreshMTMVCommand visitRefreshMTMV(RefreshMTMVContext ctx) {
+    public LogicalPlan visitExplainRefreshMTMV(ExplainRefreshMTMVContext ctx) {
+        List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
+        boolean incremental = ctx.explainRefreshPolicy().INCREMENTAL() != null;
+        RefreshMode refreshMode = incremental ? RefreshMode.INCREMENTAL : RefreshMode.COMPLETE;
+        boolean includeExhaustedStreams = ctx.explainRefreshPolicy().ALL() != null;
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
+        RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(
+                new TableNameInfo(nameParts), ImmutableList.of(), refreshMode,
+                RefreshMTMVInfo.defaultAllowFallback(refreshMode), sessionVariables);
+        return withExplain(new RefreshMTMVCommand(refreshMTMVInfo, includeExhaustedStreams), ctx.explain());
+    }
+
+    @Override
+    public LogicalPlan visitRefreshMTMV(RefreshMTMVContext ctx) {
         List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
         List<String> partitions = ImmutableList.of();
         if (ctx.partitionSpec() != null) {
@@ -1832,8 +1809,231 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 partitions = visitIdentifierList(ctx.partitionSpec().partitions);
             }
         }
-        return new RefreshMTMVCommand(new RefreshMTMVInfo(new TableNameInfo(nameParts),
-                partitions, ctx.COMPLETE() != null));
+        ParsedRefreshPolicy refreshPolicy = ctx.partitionSpec() == null
+                ? visitRefreshPolicy(ctx.refreshPolicy())
+                // Legacy REFRESH ... PARTITION(S) is an exact partition request,
+                // not the PARTITIONS refresh strategy with fallback.
+                : new ParsedRefreshPolicy(RefreshMethod.PARTITIONS, false);
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
+        RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(new TableNameInfo(nameParts), partitions,
+                RefreshMode.valueOf(refreshPolicy.refreshMethod.name()), refreshPolicy.allowFallback,
+                sessionVariables);
+        return new RefreshMTMVCommand(refreshMTMVInfo);
+    }
+
+    @Override
+    public LogicalPlan visitRefreshMTMVDryRun(RefreshMTMVDryRunContext ctx) {
+        List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
+        RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(
+                new TableNameInfo(nameParts), ImmutableList.of(), RefreshMode.INCREMENTAL,
+                RefreshMTMVInfo.defaultAllowFallback(RefreshMode.INCREMENTAL), sessionVariables);
+        Optional<IvmDryRunLimit> dryRunLimit = Optional.empty();
+        if (ctx.limitClause() != null) {
+            Pair<Long, Long> limitAndOffset = parseLimitClause(ctx.limitClause());
+            dryRunLimit = Optional.of(new IvmDryRunLimit(limitAndOffset.second, limitAndOffset.first));
+        }
+        return new RefreshMTMVCommand(refreshMTMVInfo, false, true, dryRunLimit);
+    }
+
+    private Map<String, String> extractRefreshSetVarHints(ParserRuleContext stmtCtx,
+            TerminalNode refreshToken, TerminalNode materializedToken) {
+        if (selectHintMap == null || selectHintMap.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        Pair<Integer, Integer> statementBounds = getStatementHintBounds(stmtCtx);
+        int stmtLowerBound = statementBounds.first;
+        int stmtUpperBound = statementBounds.second;
+        int refreshStopIndex = refreshToken.getSymbol().getStopIndex();
+        int materializedStartIndex = materializedToken.getSymbol().getStartIndex();
+
+        List<Map.Entry<Integer, ParserRuleContext>> sortedHints = new ArrayList<>(selectHintMap.entrySet());
+        sortedHints.sort(Map.Entry.comparingByKey());
+
+        Map<String, String> sessionVariables = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = Maps.newHashMap();
+        for (Map.Entry<Integer, ParserRuleContext> entry : sortedHints) {
+            int hintStartIndex = entry.getKey();
+            if (hintStartIndex <= stmtLowerBound || hintStartIndex >= stmtUpperBound) {
+                continue;
+            }
+            if (hintStartIndex <= refreshStopIndex || hintStartIndex >= materializedStartIndex) {
+                throw new AnalysisException(
+                        "Hint must be placed right after REFRESH in REFRESH MATERIALIZED VIEW");
+            }
+            ParserRuleContext hintCtx = entry.getValue();
+            if (!(hintCtx instanceof SelectHintContext)) {
+                throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
+            }
+            collectStrictSetVarHints((SelectHintContext) hintCtx, sessionVariables, originalKeyByLower);
+        }
+        return sessionVariables;
+    }
+
+    /**
+     * Extract strict {@code SET_VAR} hint assignments from a parsed {@link SelectHintContext}.
+     * Used by both {@code REFRESH /*+ SET_VAR(...) *\/ MATERIALIZED VIEW} and the MTMV
+     * {@code refresh_hints} property.
+     */
+    public Map<String, String> extractStrictSetVarHints(SelectHintContext selectHintContext) {
+        Map<String, String> sessionVariables = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = Maps.newHashMap();
+        collectStrictSetVarHints(selectHintContext, sessionVariables, originalKeyByLower);
+        return sessionVariables;
+    }
+
+    private void collectStrictSetVarHints(SelectHintContext selectHintContext,
+            Map<String, String> sessionVariables, Map<String, String> originalKeyByLower) {
+        if (hasParseError(selectHintContext) || selectHintContext.HINT_END() == null
+                || selectHintContext.hintStatements.isEmpty()) {
+            throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
+        }
+        for (HintStatementContext hintStatement : selectHintContext.hintStatements) {
+            if (hintStatement.USE_MV() != null || hintStatement.NO_USE_MV() != null
+                    || hintStatement.hintName() == null
+                    || !hintStatement.hintName().getText().equalsIgnoreCase("set_var")) {
+                throw new AnalysisException(
+                        "Only SET_VAR hint is supported in REFRESH MATERIALIZED VIEW");
+            }
+            SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, true);
+            for (Map.Entry<String, Optional<String>> kv : setVar.getParameters().entrySet()) {
+                String parameterName = kv.getKey();
+                String lowerKey = parameterName.toLowerCase(Locale.ROOT);
+                String prevKey = originalKeyByLower.put(lowerKey, parameterName);
+                if (prevKey != null) {
+                    sessionVariables.remove(prevKey);
+                }
+                sessionVariables.put(parameterName, kv.getValue().get());
+            }
+        }
+    }
+
+    /**
+     * Parse and construct a {@link SelectHintSetVar} without applying it to the current statement.
+     * Callers that want statement-level application invoke {@link SelectHintSetVar#setVarOnceInSql}
+     * separately. When {@code strict} is true (used by REFRESH MATERIALIZED VIEW), empty parameter
+     * lists, keyless constants, missing values, and null values are rejected explicitly.
+     */
+    private SelectHintSetVar buildSelectHintSetVar(HintStatementContext hintStatement, boolean strict) {
+        if (strict && hintStatement.parameters.isEmpty()) {
+            throw new AnalysisException(
+                    "SET_VAR hint requires at least one parameter in REFRESH MATERIALIZED VIEW");
+        }
+        String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
+        Map<String, Optional<String>> parameters = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = strict ? Maps.newHashMap() : null;
+        for (HintAssignmentContext kv : hintStatement.parameters) {
+            if (kv.key == null) {
+                if (strict) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
+                }
+                continue;
+            }
+            if (strict && kv.skew != null) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter: skew is not supported in SET_VAR");
+            }
+            if (strict && kv.constantValue == null && kv.identifierValue == null) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
+            }
+            String parameterName = visitIdentifierOrText(kv.key);
+            Optional<String> value = Optional.empty();
+            if (kv.constantValue != null) {
+                if (strict && !(kv.constantValue instanceof DorisParser.TypeConstructorContext
+                        || kv.constantValue instanceof DorisParser.NumericLiteralContext
+                        || kv.constantValue instanceof DorisParser.BooleanLiteralContext
+                        || kv.constantValue instanceof DorisParser.StringLiteralContext)) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                }
+                Object visited = visit(kv.constantValue);
+                if (strict && !(visited instanceof Literal)) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                }
+                value = Optional.ofNullable(((Literal) visited).toLegacyLiteral().getStringValue());
+            } else if (kv.identifierValue != null) {
+                // maybe we should throw exception when the identifierValue is quoted identifier
+                value = Optional.ofNullable(kv.identifierValue.getText());
+            }
+            if (strict && !value.isPresent()) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+            }
+            // In strict REFRESH mode, remove any prior case-variant entry so LinkedHashMap moves
+            // the repeated key to its final source position; preserve existing SELECT in-place order.
+            if (strict) {
+                String lowerKey = parameterName.toLowerCase(Locale.ROOT);
+                String prevKey = originalKeyByLower.put(lowerKey, parameterName);
+                if (prevKey != null) {
+                    parameters.remove(prevKey);
+                }
+            }
+            parameters.put(parameterName, value);
+        }
+        return new SelectHintSetVar(hintName, parameters);
+    }
+
+    private Pair<Integer, Integer> getStatementHintBounds(ParserRuleContext ctx) {
+        ParserRuleContext current = ctx;
+        while (current != null && !(current instanceof DorisParser.StatementContext)) {
+            current = current.getParent();
+        }
+        if (current == null || current.getParent() == null) {
+            return Pair.of(ctx.getStart().getStartIndex() - 1, ctx.getStop().getStopIndex() + 1);
+        }
+        ParserRuleContext parent = current.getParent();
+        if (parent instanceof SingleStatementContext) {
+            return Pair.of(Integer.MIN_VALUE, Integer.MAX_VALUE);
+        }
+        if (parent instanceof MultiStatementsContext) {
+            int lowerBound = Integer.MIN_VALUE;
+            int upperBound = Integer.MAX_VALUE;
+            int selfIdx = -1;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                if (parent.getChild(i) == current) {
+                    selfIdx = i;
+                    break;
+                }
+            }
+            if (selfIdx >= 0) {
+                for (int i = selfIdx - 1; i >= 0; i--) {
+                    ParseTree sibling = parent.getChild(i);
+                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
+                        lowerBound = ((TerminalNode) sibling).getSymbol().getStopIndex();
+                        break;
+                    }
+                }
+                for (int i = selfIdx + 1; i < parent.getChildCount(); i++) {
+                    ParseTree sibling = parent.getChild(i);
+                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
+                        upperBound = ((TerminalNode) sibling).getSymbol().getStartIndex();
+                        break;
+                    }
+                }
+            }
+            return Pair.of(lowerBound, upperBound);
+        }
+        return Pair.of(current.getStart().getStartIndex() - 1, current.getStop().getStopIndex() + 1);
+    }
+
+    private boolean hasParseError(ParseTree tree) {
+        if (tree instanceof ErrorNode) {
+            return true;
+        }
+        if (tree instanceof ParserRuleContext && ((ParserRuleContext) tree).exception != null) {
+            return true;
+        }
+        for (int i = 0; i < tree.getChildCount(); i++) {
+            if (hasParseError(tree.getChild(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private DropMTMVCommand visitDropMTMV(DropMVContext ctx) {
@@ -1923,19 +2123,22 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public AdminCompactTableCommand visitAdminCompactTable(AdminCompactTableContext ctx) {
         TableRefInfo tableRefInfo = visitBaseTableRefContext(ctx.baseTableRef());
-        EqualTo equalTo = null;
-        if (ctx.WHERE() != null) {
-            StringLiteral left = new StringLiteral(stripQuotes(ctx.TYPE().getText()));
-            StringLiteral right = new StringLiteral(stripQuotes(ctx.STRING_LITERAL().getText()));
-            equalTo = new EqualTo(left, right);
-        }
-        return new AdminCompactTableCommand(tableRefInfo, equalTo);
+        return new AdminCompactTableCommand(tableRefInfo, parseCompactionType(ctx.compactionTypeClause()));
     }
 
     @Override
     public AdminCompactTabletCommand visitAdminCompactTablet(AdminCompactTabletContext ctx) {
-        String compactionType = stripQuotes(ctx.STRING_LITERAL().getText());
-        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()), compactionType);
+        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()),
+                parseCompactionType(ctx.compactionTypeClause()));
+    }
+
+    private String parseCompactionType(DorisParser.CompactionTypeClauseContext ctx) {
+        PropertyItemContext property = ctx.propertyItem();
+        String key = parsePropertyKey(property.key);
+        if (!PropertyAnalyzer.PROPERTIES_TYPE.equalsIgnoreCase(key)) {
+            throw new ParseException("Unknown compaction property '" + key + "'. Expected 'type'", ctx);
+        }
+        return parsePropertyValue(property.value);
     }
 
     @Override
@@ -1948,8 +2151,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     new TableNameInfo(visitMultipartIdentifier(ctx.renameNewName)));
         } else if (ctx.REFRESH() != null) {
             MTMVRefreshInfo refreshInfo = new MTMVRefreshInfo();
-            if (ctx.refreshMethod() != null) {
-                refreshInfo.setRefreshMethod(visitRefreshMethod(ctx.refreshMethod()));
+            if (ctx.refreshPolicy() != null) {
+                ParsedRefreshPolicy refreshPolicy = visitRefreshPolicy(ctx.refreshPolicy());
+                refreshInfo.setRefreshMethod(refreshPolicy.refreshMethod);
+                // Store fallback only when the method is present. ALTER REFRESH
+                // trigger-only statements must leave the existing fallback policy
+                // untouched.
+                refreshInfo.setAllowFallback(refreshPolicy.allowFallback);
             }
             if (ctx.refreshTrigger() != null) {
                 refreshInfo.setRefreshTriggerInfo(visitRefreshTrigger(ctx.refreshTrigger()));
@@ -1989,6 +2197,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ctx.cols == null ? Lists.newArrayList() : visitSimpleColumnDefs(ctx.cols));
         }
         return new AlterViewCommand(info);
+    }
+
+    @Override
+    public LogicalPlan visitAlterViewDialect(AlterViewDialectContext ctx) {
+        List<String> nameParts = visitMultipartIdentifier(ctx.name);
+        if (nameParts.size() > 3) {
+            throw new AnalysisException("nameParts in alter view should be [ctl.][db.]tbl");
+        }
+        return new AlterViewDialectCommand(new TableNameInfo(nameParts),
+                ctx.operation.getType() == DorisParser.ADD
+                        ? ConnectorViewDialectChange.Operation.ADD : ConnectorViewDialectChange.Operation.MODIFY,
+                getOriginSql(ctx.query()));
     }
 
     @Override
@@ -2070,18 +2290,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             query = withRelations(query, ((FromRelationsContext) ctx.fromClause()).relations().relation());
         }
         query = withFilter(query, Optional.ofNullable(ctx.whereClause()));
-        query = withQueryOrganization(query, ctx.queryOrganization());
+        query = withQueryOrganization(query, ctx.organization);
         query = convertSortOrdinalsToUnboundSlot(query);
         String tableAlias = null;
         if (ctx.tableAlias().strictIdentifier() != null) {
             tableAlias = ctx.tableAlias().strictIdentifier().getText();
         }
         Optional<LogicalPlan> cte = Optional.empty();
-        if (ctx.cte() != null) {
-            cte = Optional.ofNullable(withCte(query, ctx.cte()));
+        if (ctx.cteContext != null) {
+            cte = Optional.ofNullable(withCte(query, ctx.cteContext));
         }
         return withExplain(new UpdateCommand(visitMultipartIdentifier(ctx.tableName), tableAlias,
-                visitUpdateAssignmentSeq(ctx.updateAssignmentSeq()), query, cte), ctx.explain());
+                visitUpdateAssignmentSeq(ctx.updateAssignmentSeq()), query, cte), ctx.explainContext);
     }
 
     @Override
@@ -2102,11 +2322,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             tableAlias = ctx.tableAlias().strictIdentifier().getText();
         }
 
-        boolean hasQueryOrganization = ctx.queryOrganization() != null
-                && (ctx.queryOrganization().sortClause() != null
-                        || ctx.queryOrganization().limitClause() != null);
+        boolean hasQueryOrganization = ctx.organization != null;
         Command deleteCommand;
-        if (ctx.USING() == null && ctx.cte() == null && !hasQueryOrganization) {
+        if (ctx.USING() == null && ctx.cteContext == null && !hasQueryOrganization) {
             query = withFilter(query, Optional.ofNullable(ctx.whereClause()));
             deleteCommand = new DeleteFromCommand(tableName, tableAlias, partitionSpec.first,
                     partitionSpec.second, query);
@@ -2116,17 +2334,17 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 query = withRelations(query, ctx.relations().relation());
             }
             query = withFilter(query, Optional.ofNullable(ctx.whereClause()));
-            query = withQueryOrganization(query, ctx.queryOrganization());
+            query = withQueryOrganization(query, ctx.organization);
             query = convertSortOrdinalsToUnboundSlot(query);
             Optional<LogicalPlan> cte = Optional.empty();
-            if (ctx.cte() != null) {
-                cte = Optional.ofNullable(withCte(query, ctx.cte()));
+            if (ctx.cteContext != null) {
+                cte = Optional.ofNullable(withCte(query, ctx.cteContext));
             }
             deleteCommand = new DeleteFromUsingCommand(tableName, tableAlias,
                     partitionSpec.first, partitionSpec.second, query, cte, hasQueryOrganization);
         }
-        if (ctx.explain() != null) {
-            return withExplain(deleteCommand, ctx.explain());
+        if (ctx.explainContext != null) {
+            return withExplain(deleteCommand, ctx.explainContext);
         } else {
             return deleteCommand;
         }
@@ -2404,7 +2622,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     /**
      * process CTE and store the results in a logical plan node LogicalCTE
      */
-    private LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
+    protected LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
         if (ctx == null) {
             return plan;
         }
@@ -2510,7 +2728,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 mergeType = LoadTask.MergeType.MERGE;
             }
         }
-        String comment = visitCommentSpec(ctx.commentSpec());
+        // Read as a string literal, as column comments are, so that the COMMENT that SHOW CREATE ROUTINE LOAD
+        // prints reads back unchanged
+        String comment = ctx.commentSpec() == null ? ""
+                : SqlLiteralUtils.parseStringLiteral(ctx.commentSpec().STRING_LITERAL().getText());
         Map<String, LoadProperty> loadPropertyMap = new HashMap<>();
         for (DorisParser.LoadPropertyContext oneLoadPropertyCOntext : ctx.loadProperty()) {
             LoadProperty loadProperty = visitLoadProperty(oneLoadPropertyCOntext);
@@ -2538,7 +2759,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ctx.EXISTS() != null, new TableNameInfo(nameParts), Optional.of(filterType),
                 ctx.user == null ? null : visitUserIdentify(ctx.user),
                 ctx.roleName == null ? null : ctx.roleName.getText(),
-                Optional.of(getExpression(ctx.booleanExpression())), ImmutableMap.of());
+                Optional.of(getExpression(ctx.booleanExpression())),
+                // The predicate is kept as the user wrote it, because that text - not a rendering of the
+                // parsed tree - is what the authorization layer hands back to the planner.
+                getOriginSql(ctx.booleanExpression()), ImmutableMap.of());
     }
 
     @Override
@@ -2548,7 +2772,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 : Maps.newHashMap();
         return new CreatePolicyCommand(PolicyTypeEnum.STORAGE, ctx.name.getText(),
                 ctx.EXISTS() != null, null, Optional.empty(),
-                null, null, Optional.empty(), properties);
+                null, null, Optional.empty(), null, properties);
     }
 
     @Override
@@ -2596,10 +2820,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public LogicalPlan visitQuery(QueryContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             // TODO: need to add withQueryResultClauses and withCTE
-            LogicalPlan query = plan(ctx.queryTerm());
-            query = withQueryOrganization(query, ctx.queryOrganization());
-            return withCte(query, ctx.cte());
+            return withCte(buildQuery(ctx.queryTerm(), ctx.organization), ctx.cte());
         });
+    }
+
+    private LogicalPlan buildQuery(QueryTermContext queryTerm, QueryOrganizationContext queryOrganization) {
+        LogicalPlan query = plan(queryTerm);
+        return withQueryOrganization(query, queryOrganization);
     }
 
     @Override
@@ -2701,7 +2928,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Optional.ofNullable(ctx.aggClause()),
                     Optional.ofNullable(ctx.havingClause()),
                     Optional.ofNullable(ctx.qualifyClause()));
-            selectPlan = withQueryOrganization(selectPlan, ctx.queryOrganization());
+            selectPlan = withQueryOrganization(selectPlan, ctx.organization);
             if ((selectHintMap == null) || selectHintMap.isEmpty()) {
                 return selectPlan;
             }
@@ -2854,11 +3081,42 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.tvfName.getText();
 
-            Map<String, String> map = visitPropertyItemList(ctx.properties);
+            Map<String, Placeholder> parameters = new LinkedHashMap<>();
+            Map<String, String> map;
+            if (isSearchTableFunction(functionName) && ctx.properties != null) {
+                // A search function's argument can be a parameter of a prepared statement; whether that
+                // argument may vary between executions is the connector's to decide when the search is bound.
+                map = new HashMap<>();
+                Set<String> keys = new HashSet<>();
+                for (PropertyItemContext argument : ctx.properties.properties) {
+                    if (argument.key.constant() instanceof DorisParser.PlaceholderContext) {
+                        throw new AnalysisException(functionName + " property names must be constant");
+                    }
+                    String key = parsePropertyKey(argument.key).toLowerCase(Locale.ROOT);
+                    if (!keys.add(key)) {
+                        throw new AnalysisException("Duplicate " + functionName + " property: " + key);
+                    }
+                    if (argument.value.constant() instanceof DorisParser.PlaceholderContext) {
+                        if (ExternalSearchTableValuedFunction.TABLE.equals(key)) {
+                            throw new AnalysisException(functionName + " property 'table' must be constant");
+                        }
+                        parameters.put(key, (Placeholder) visit(argument.value.constant()));
+                    } else {
+                        map.put(key, parsePropertyValue(argument.value));
+                    }
+                }
+            } else {
+                map = visitPropertyItemList(ctx.properties);
+            }
             LogicalPlan relation = new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(),
-                    functionName, new Properties(map));
+                    functionName, new Properties(map), parameters);
             return withTableAlias(relation, ctx.tableAlias());
         });
+    }
+
+    private static boolean isSearchTableFunction(String functionName) {
+        return VectorSearchTableValuedFunction.NAME.equalsIgnoreCase(functionName)
+                || FullTextSearchTableValuedFunction.NAME.equalsIgnoreCase(functionName);
     }
 
     @Override
@@ -3121,7 +3379,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         ImmutableList<String> args = ctx.args.stream()
                 .map(RuleContext::getText)
                 .collect(ImmutableList.toImmutableList());
-        Expression body = (Expression) visit(ctx.body);
+        // A tuple Lambda body such as (k, v) -> (k * 3, v + 1) is shorthand for
+        // (k, v) -> struct(k * 3, v + 1)
+        Expression body = ctx.body == null
+                ? new UnboundFunction("struct", visit(ctx.bodyItems, Expression.class))
+                : (Expression) visit(ctx.body);
         return new Lambda(args, body);
     }
 
@@ -3300,7 +3562,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     /**
-     * Create a value based [[CaseWhen]] expression. This has the following SQL form:
+     * Create a condition or value based [[CaseWhen]] expression. This has the following SQL form:
      * {{{
      * CASE [expression]
      * WHEN [value] THEN [expression]
@@ -3310,29 +3572,22 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
      * }}}
      */
     @Override
+    public Expression visitCaseExpressionBase(DorisParser.CaseExpressionBaseContext context) {
+        return typedVisit(context.caseExpression());
+    }
+
+    @Override
     public Expression visitSimpleCase(DorisParser.SimpleCaseContext context) {
-        Expression e = getExpression(context.value);
+        Expression value = getExpression(context.value);
         List<WhenClause> whenClauses = context.whenClause().stream()
                 .map(w -> new WhenClause(getExpression(w.condition), getExpression(w.result)))
                 .collect(ImmutableList.toImmutableList());
         if (context.elseExpression == null) {
-            return new CaseWhen(e, whenClauses);
+            return new CaseWhen(value, whenClauses);
         }
-        return new CaseWhen(e, whenClauses, getExpression(context.elseExpression));
+        return new CaseWhen(value, whenClauses, getExpression(context.elseExpression));
     }
 
-    /**
-     * Create a condition based [[CaseWhen]] expression. This has the following SQL syntax:
-     * {{{
-     * CASE
-     * WHEN [predicate] THEN [expression]
-     * ...
-     * ELSE [expression]
-     * END
-     * }}}
-     *
-     * @param context the parse tree
-     */
     @Override
     public Expression visitSearchedCase(DorisParser.SearchedCaseContext context) {
         List<WhenClause> whenClauses = context.whenClause().stream()
@@ -3396,13 +3651,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public Expression visitConvertCharSet(DorisParser.ConvertCharSetContext ctx) {
-        return ParserUtils.withOrigin(ctx,
-                () -> new ConvertTo(getExpression(ctx.argument), new StringLiteral(ctx.charSet.getText())));
-    }
-
-    @Override
-    public Expression visitConvertType(DorisParser.ConvertTypeContext ctx) {
+    public Expression visitConvertExpression(DorisParser.ConvertExpressionContext ctx) {
+        if (ctx.charSet != null) {
+            return ParserUtils.withOrigin(ctx,
+                    () -> new ConvertTo(getExpression(ctx.argument), new StringLiteral(ctx.charSet.getText())));
+        }
         return ParserUtils.withOrigin(ctx, () -> processCast(getExpression(ctx.argument), ctx.castDataType()));
     }
 
@@ -3687,33 +3940,42 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public Expression visitDereference(DereferenceContext ctx) {
-        return ParserUtils.withOrigin(ctx, () -> {
-            Expression e = getExpression(ctx.base);
-            if (e instanceof UnboundSlot) {
-                UnboundSlot unboundAttribute = (UnboundSlot) e;
+    public Expression visitPrimaryExpression(PrimaryExpressionContext ctx) {
+        Expression expression = typedVisit(ctx.primaryExpressionBase());
+        for (PrimaryExpressionSuffixContext suffix : ctx.primaryExpressionSuffix()) {
+            if (suffix instanceof ArrayAccessContext) {
+                ArrayAccessContext arrayAccess = (ArrayAccessContext) suffix;
+                if (arrayAccess.COLON() == null) {
+                    expression = new ElementAt(expression, typedVisit(arrayAccess.begin));
+                } else if (arrayAccess.end == null) {
+                    expression = new ArraySlice(expression, typedVisit(arrayAccess.begin));
+                } else {
+                    expression = new ArraySlice(
+                            expression, typedVisit(arrayAccess.begin), typedVisit(arrayAccess.end));
+                }
+            } else if (suffix instanceof DereferenceContext) {
+                expression = buildDereference(expression, (DereferenceContext) suffix, ctx);
+            } else {
+                // COLLATE is accepted syntactically but does not change the Nereids expression.
+                Preconditions.checkState(suffix instanceof CollateContext);
+            }
+        }
+        return expression;
+    }
+
+    protected Expression buildDereference(
+            Expression base, DereferenceContext ctx, PrimaryExpressionContext originContext) {
+        return ParserUtils.withOrigin(originContext, () -> {
+            if (base instanceof UnboundSlot) {
+                UnboundSlot unboundAttribute = (UnboundSlot) base;
                 List<String> nameParts = Lists.newArrayList(unboundAttribute.getNameParts());
                 nameParts.add(ctx.fieldName.getText());
                 UnboundSlot slot = new UnboundSlot(nameParts, Optional.empty());
                 return slot;
             } else {
-                return new DereferenceExpression(e, new StringLiteral(ctx.identifier().getText()));
+                return new DereferenceExpression(base, new StringLiteral(ctx.identifier().getText()));
             }
         });
-    }
-
-    @Override
-    public Expression visitElementAt(ElementAtContext ctx) {
-        return new ElementAt(typedVisit(ctx.value), typedVisit(ctx.index));
-    }
-
-    @Override
-    public Expression visitArraySlice(ArraySliceContext ctx) {
-        if (ctx.end != null) {
-            return new ArraySlice(typedVisit(ctx.value), typedVisit(ctx.begin), typedVisit(ctx.end));
-        } else {
-            return new ArraySlice(typedVisit(ctx.value), typedVisit(ctx.begin));
-        }
     }
 
     @Override
@@ -3754,7 +4016,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitStringLiteral(StringLiteralContext ctx) {
-        String s = SqlLiteralUtils.parseStringLiteral(ctx.STRING_LITERAL().getText());
+        String s = decodeStringLiteral(ctx);
         int strLength = Utils.containChinese(s) ? s.length() * StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH : s.length();
         if (strLength > ScalarType.MAX_VARCHAR_LENGTH) {
             return new StringLiteral(s);
@@ -3841,6 +4103,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Expression visitParenthesizedExpression(ParenthesizedExpressionContext ctx) {
+        if (ctx.query() != null) {
+            return ParserUtils.withOrigin(ctx, () -> new ScalarSubquery(typedVisit(ctx.query())));
+        }
         return getExpression(ctx.expression());
     }
 
@@ -3988,8 +4253,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.REPLACE() != null && ctx.EXISTS() != null) {
             throw new AnalysisException("[OR REPLACE] and [IF NOT EXISTS] cannot used at the same time");
         }
-        String comment = ctx.STRING_LITERAL() == null ? "" : LogicalPlanBuilderAssistant.escapeBackSlash(
-                ctx.STRING_LITERAL().getText().substring(1, ctx.STRING_LITERAL().getText().length() - 1));
+        String comment = ctx.STRING_LITERAL() == null ? ""
+                : SqlLiteralUtils.parseStringLiteral(ctx.STRING_LITERAL().getText());
         Map<String, String> properties = ctx.properties != null
                 // NOTICE: we should not generate immutable map here, because it will be modified when analyzing.
                 ? Maps.newHashMap(visitPropertyClause(ctx.properties))
@@ -4162,13 +4427,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public ColumnDefinition visitColumnDef(ColumnDefContext ctx) {
         String colName = ctx.colName.getText();
-        DataType colType = ctx.type instanceof PrimitiveDataTypeContext
-                ? visitPrimitiveDataType(((PrimitiveDataTypeContext) ctx.type))
-                : ctx.type instanceof ComplexDataTypeContext
-                        ? visitComplexDataType((ComplexDataTypeContext) ctx.type)
-                    : ctx.type instanceof VariantPredefinedFieldsContext
-                            ? visitVariantPredefinedFields((VariantPredefinedFieldsContext) ctx.type)
-                        : visitAggStateDataType((AggStateDataTypeContext) ctx.type);
+        DataType colType = typedVisit(ctx.type);
         colType = colType.conversion();
         boolean isKey = ctx.KEY() != null;
         ColumnNullableType nullableType = ColumnNullableType.DEFAULT;
@@ -4203,7 +4462,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 } else {
                     defaultValue = Optional.of(DefaultValue
                             .currentTimeStampDefaultValueWithPrecision(
-                                    Long.valueOf(ctx.defaultValuePrecision.getText())));
+                                    Long.valueOf(ctx.defaultValuePrecision.getText()), colType));
                 }
             } else if (ctx.CURRENT_DATE() != null) {
                 defaultValue = Optional.of(DefaultValue.CURRENT_DATE_DEFAULT_VALUE);
@@ -4213,6 +4472,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 defaultValue = Optional.of(DefaultValue.E_NUM_DEFAULT_VALUE);
             } else if (ctx.BITMAP_EMPTY() != null) {
                 defaultValue = Optional.of(DefaultValue.BITMAP_EMPTY_DEFAULT_VALUE);
+            } else if (ctx.defaultFunction != null) {
+                defaultValue = Optional.of(DefaultValue.uuidDefaultValue(ctx.defaultFunction.getText()));
             }
         }
         if (ctx.UPDATE() != null) {
@@ -4221,7 +4482,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             } else {
                 onUpdateDefaultValue = Optional.of(DefaultValue
                         .currentTimeStampDefaultValueWithPrecision(
-                                Long.valueOf(ctx.onUpdateValuePrecision.getText())));
+                                Long.valueOf(ctx.onUpdateValuePrecision.getText()), colType));
             }
         }
         AggregateType aggType = null;
@@ -4267,13 +4528,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 .map(RuleContext::getText)
                 .collect(Collectors.toList()));
         String colName = columnPath.getLeafName();
-        DataType colType = ctx.type instanceof PrimitiveDataTypeContext
-                ? visitPrimitiveDataType(((PrimitiveDataTypeContext) ctx.type))
-                : ctx.type instanceof ComplexDataTypeContext
-                        ? visitComplexDataType((ComplexDataTypeContext) ctx.type)
-                    : ctx.type instanceof VariantPredefinedFieldsContext
-                            ? visitVariantPredefinedFields((VariantPredefinedFieldsContext) ctx.type)
-                        : visitAggStateDataType((AggStateDataTypeContext) ctx.type);
+        DataType colType = typedVisit(ctx.type);
         colType = colType.conversion();
         boolean isKey = ctx.KEY() != null;
         ColumnNullableType nullableType = ColumnNullableType.DEFAULT;
@@ -4447,28 +4702,33 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             return inputPlan;
         }
         return ParserUtils.withOrigin(ctx, () -> {
-            ExplainLevel explainLevel = ExplainLevel.NORMAL;
-
-            if (ctx.planType() != null) {
-                if (ctx.level == null || !ctx.level.getText().equalsIgnoreCase("plan")) {
-                    throw new ParseException("Only explain plan can use plan type: " + ctx.planType().getText(), ctx);
-                }
-            }
-
-            boolean showPlanProcess = false;
-            if (ctx.level != null) {
-                if (!ctx.level.getText().equalsIgnoreCase("plan")) {
-                    explainLevel = ExplainLevel.valueOf(ctx.level.getText().toUpperCase(Locale.ROOT));
-                } else {
-                    explainLevel = parseExplainPlanType(ctx.planType());
-
-                    if (ctx.PROCESS() != null) {
-                        showPlanProcess = true;
-                    }
-                }
-            }
-            return new ExplainCommand(explainLevel, inputPlan, showPlanProcess);
+            Pair<ExplainLevel, Boolean> explainInfo = parseExplain(ctx);
+            return new ExplainCommand(explainInfo.first, inputPlan, explainInfo.second);
         });
+    }
+
+    private Pair<ExplainLevel, Boolean> parseExplain(ExplainContext ctx) {
+        ExplainLevel explainLevel = ExplainLevel.NORMAL;
+
+        if (ctx.planType() != null) {
+            if (ctx.level == null || !ctx.level.getText().equalsIgnoreCase("plan")) {
+                throw new ParseException("Only explain plan can use plan type: " + ctx.planType().getText(), ctx);
+            }
+        }
+
+        boolean showPlanProcess = false;
+        if (ctx.level != null) {
+            if (!ctx.level.getText().equalsIgnoreCase("plan")) {
+                explainLevel = ExplainLevel.valueOf(ctx.level.getText().toUpperCase(Locale.ROOT));
+            } else {
+                explainLevel = parseExplainPlanType(ctx.planType());
+
+                if (ctx.PROCESS() != null) {
+                    showPlanProcess = true;
+                }
+            }
+        }
+        return Pair.of(explainLevel, showPlanProcess);
     }
 
     private LogicalPlan withOutFile(LogicalPlan plan, OutFileClauseContext ctx) {
@@ -4518,9 +4778,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<OrderKey> newOrderKeys = sort.getOrderKeys().stream()
                     .map(key -> {
                         if (key.getExpr() instanceof IntegerLikeLiteral) {
-                            return key.withExpression(
-                                    new UnboundSlot(String.valueOf(
-                                            ((IntegerLikeLiteral) key.getExpr()).getIntValue())));
+                            // The slot is named after the literal, so narrowing it renames it:
+                            // getIntValue() truncates to the low 32 bits, turning
+                            // `order by 4294967297` into a reference to "1". Keep the digits
+                            // the user wrote.
+                            return key.withExpression(new UnboundSlot(
+                                    ((IntegerLikeLiteral) key.getExpr())
+                                            .getBigDecimalValue().toBigIntegerExact().toString()));
                         }
                         return key;
                     })
@@ -4538,17 +4802,23 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private LogicalPlan withLimit(LogicalPlan input, Optional<LimitClauseContext> limitCtx) {
         return input.optionalMap(limitCtx, () -> {
-            long limit = Long.parseLong(limitCtx.get().limit.getText());
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number", limitCtx.get());
-            }
-            long offset = 0;
-            Token offsetToken = limitCtx.get().offset;
-            if (offsetToken != null) {
-                offset = Long.parseLong(offsetToken.getText());
-            }
-            return new LogicalLimit<>(limit, offset, LimitPhase.ORIGIN, input);
+            Pair<Long, Long> limitAndOffset = parseLimitClause(limitCtx.get());
+            return new LogicalLimit<>(limitAndOffset.first, limitAndOffset.second, LimitPhase.ORIGIN, input);
         });
+    }
+
+    // Parse a LIMIT clause into (limit, offset). Supports "LIMIT n", "LIMIT n OFFSET m" and "LIMIT m, n".
+    private Pair<Long, Long> parseLimitClause(LimitClauseContext limitCtx) {
+        long limit = Long.parseLong(limitCtx.limit.getText());
+        if (limit < 0) {
+            throw new ParseException("Limit requires non-negative number", limitCtx);
+        }
+        long offset = 0;
+        Token offsetToken = limitCtx.offset;
+        if (offsetToken != null) {
+            offset = Long.parseLong(offsetToken.getText());
+        }
+        return Pair.of(limit, offset);
     }
 
     /**
@@ -4803,22 +5073,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
                     switch (hintName) {
                         case "set_var":
-                            Map<String, Optional<String>> parameters = Maps.newLinkedHashMap();
-                            for (HintAssignmentContext kv : hintStatement.parameters) {
-                                if (kv.key != null) {
-                                    String parameterName = visitIdentifierOrText(kv.key);
-                                    Optional<String> value = Optional.empty();
-                                    if (kv.constantValue != null) {
-                                        Literal literal = (Literal) visit(kv.constantValue);
-                                        value = Optional.ofNullable(literal.toLegacyLiteral().getStringValue());
-                                    } else if (kv.identifierValue != null) {
-                                        // maybe we should throw exception when the identifierValue is quoted identifier
-                                        value = Optional.ofNullable(kv.identifierValue.getText());
-                                    }
-                                    parameters.put(parameterName, value);
-                                }
-                            }
-                            SelectHintSetVar setVar = new SelectHintSetVar(hintName, parameters);
+                            SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, false);
                             setVar.setVarOnceInSql(ConnectContext.get().getStatementContext());
                             hints.add(setVar);
                             break;
@@ -5068,6 +5323,20 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     /**
+     * Parse the VALUE token of an hbo set statistics statement. Only the syntax is checked here: whether
+     * the number is acceptable depends on TYPE, and the type is resolved by the command. A row count has
+     * to be an exact integer and a fan-out factor only has to be finite and positive, so the command
+     * receives the token as well as the parsed value and applies the check its type requires.
+     */
+    private static double parseHboSetValue(String text) {
+        try {
+            return Double.parseDouble(text);
+        } catch (NumberFormatException e) {
+            throw new ParseException("hbo statistics VALUE out of range: " + text);
+        }
+    }
+
+    /**
      * match predicate type and generate different predicates.
      *
      * @param ctx PredicateContext
@@ -5187,11 +5456,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public Expression visitSubqueryExpression(SubqueryExpressionContext subqueryExprCtx) {
-        return ParserUtils.withOrigin(subqueryExprCtx, () -> new ScalarSubquery(typedVisit(subqueryExprCtx.query())));
-    }
-
-    @Override
     public Expression visitExist(ExistContext context) {
         return ParserUtils.withOrigin(context, () -> new Exists(typedVisit(context.query()), false));
     }
@@ -5223,18 +5487,38 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         }
     }
 
-    private String parsePropertyKey(PropertyKeyContext item) {
-        if (item.constant() != null) {
-            return parseConstant(item.constant()).trim();
-        }
-        return item.getText().trim();
+    protected String parsePropertyKey(PropertyKeyContext item) {
+        visitPropertyConstant(item.constant());
+        return decodePropertyKey(item);
     }
 
     private String parsePropertyValue(PropertyValueContext item) {
-        if (item.constant() != null) {
-            return parseConstant(item.constant());
+        visitPropertyConstant(item.constant());
+        return decodePropertyValue(item);
+    }
+
+    static String decodePropertyKey(PropertyKeyContext item) {
+        return decodeProperty(item, item.constant()).trim();
+    }
+
+    static String decodePropertyValue(PropertyValueContext item) {
+        return decodeProperty(item, item.constant());
+    }
+
+    private static String decodeProperty(ParserRuleContext item, ConstantContext constant) {
+        return constant instanceof StringLiteralContext
+                ? decodeStringLiteral((StringLiteralContext) constant) : item.getText();
+    }
+
+    private static String decodeStringLiteral(StringLiteralContext constant) {
+        return SqlLiteralUtils.parseStringLiteral(constant.STRING_LITERAL().getText());
+    }
+
+    private void visitPropertyConstant(ConstantContext constant) {
+        // Keep execution-time validation and placeholder registration for non-string constants.
+        if (constant != null && !(constant instanceof StringLiteralContext)) {
+            visit(constant);
         }
-        return item.getText();
     }
 
     private boolean containsPropertyKeyIgnoreCase(Iterable<String> propertyKeys, String expectedKey) {
@@ -5291,13 +5575,29 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<Boolean> nullables = dataTypeWithNullables.stream()
                     .map(dt -> dt.second)
                     .collect(ImmutableList.toImmutableList());
-            String functionName = ctx.functionNameIdentifier().getText();
+            String functionName = ctx.functionNameIdentifier().getText().toLowerCase(Locale.ROOT);
             if (!BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.containsKey(functionName)) {
                 // TODO use function binder to check function exists
                 throw new ParseException("Can not found function '" + functionName + "'", ctx);
             }
-            return new AggStateType(functionName, dataTypes, nullables,
+            return AggStateType.declaration(functionName, dataTypes, nullables,
                     BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.get(functionName));
+        });
+    }
+
+    @Override
+    public DataType visitSpatialDataType(SpatialDataTypeContext ctx) {
+        return ParserUtils.withOrigin(ctx, () -> {
+            String crs = ctx.crs == null ? "OGC:CRS84" : SqlLiteralUtils.parseStringLiteral(ctx.crs.getText());
+            if (ctx.spatialType.getType() == DorisParser.GEOMETRY) {
+                if (ctx.algorithm != null) {
+                    throw new AnalysisException("GEOMETRY does not accept an edge algorithm");
+                }
+                return new GeometryType(crs);
+            }
+            String algorithm = ctx.algorithm == null ? "spherical"
+                    : SqlLiteralUtils.parseStringLiteral(ctx.algorithm.getText());
+            return new GeographyType(crs, algorithm);
         });
     }
 
@@ -5341,29 +5641,31 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ? visitVariantSubColTypeList(variantCtx.variantSubColTypeList()) : Lists.newArrayList();
         Map<String, String> properties = variantCtx.properties != null
                 ? Maps.newHashMap(visitPropertyClause(variantCtx.properties)) : Maps.newHashMap();
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS)) {
+            throw new NotSupportedException("variant_escape_dots_in_keys is a table property; "
+                    + "use CREATE TABLE PROPERTIES(\"variant_escape_dots_in_keys\"=\"true\")");
+        }
 
-        int variantMaxSubcolumnsCount = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantMaxSubcolumnsCount();
-        boolean enableTypedPathsToSparse = ConnectContext.get() == null ? false :
-                ConnectContext.get().getSessionVariable().getDefaultEnableTypedPathsToSparse();
-        int variantMaxSparseColumnStatisticsSize = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantMaxSparseColumnStatisticsSize();
-        // default no bucketing
-        int variantSparseHashShardCount = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantSparseHashShardCount();
+        // The debug_variant_* session variables only drive the tests, which run with debug points enabled.
+        // Elsewhere, and without a session, the properties a DDL leaves out take the built-in values, whatever the
+        // session holds (a fuzzed session, or a global value set while debug points were enabled), so a DDL text,
+        // such as the one CREATE TABLE LIKE prints and parses, creates the same column in every session.
+        SessionVariable variantDefaults = getVariantDefaults(ConnectContext.get());
+        int variantMaxSubcolumnsCount = variantDefaults.getDefaultVariantMaxSubcolumnsCount();
+        boolean enableTypedPathsToSparse = variantDefaults.getDefaultEnableTypedPathsToSparse();
+        int variantMaxSparseColumnStatisticsSize = variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize();
+        // The shard count in either mode. It is stored in the field of the column's mode, variantDocShardCount with
+        // doc mode and variantSparseHashShardCount without, as each mode had its own property before.
+        int variantDocHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
 
-        boolean enableVariantDocMode = ConnectContext.get() == null ? false :
-                ConnectContext.get().getSessionVariable().getDefaultVariantEnableDocMode();
-        long variantDocMaterializationMinRows = ConnectContext.get() == null ? 0L :
-                ConnectContext.get().getSessionVariable().getDefaultVariantDocMaterializationMinRows();
-        int variantDocHashShardCount = ConnectContext.get() == null ? 128 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantDocHashShardCount();
+        boolean enableVariantDocMode = variantDefaults.getDefaultVariantEnableDocMode();
+        // The row threshold of subcolumn extraction, with or without doc mode
+        long variantDocMaterializationMinRows = variantDefaults.getDefaultVariantDocMaterializationMinRows();
 
-        boolean enableNestedGroup = ConnectContext.get() == null ? true :
-                ConnectContext.get().getSessionVariable().getDefaultVariantEnableNestedGroup();
+        boolean enableNestedGroup = variantDefaults.getDefaultVariantEnableNestedGroup();
 
         try {
-            // validate properties: variant_enable_doc_mode cannot be set together with other properties
+            // validate the combinations of properties
             PropertyAnalyzer.validateVariantProperties(properties);
 
             variantMaxSubcolumnsCount = PropertyAnalyzer
@@ -5372,8 +5674,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                         .analyzeEnableTypedPathsToSparse(properties, enableTypedPathsToSparse);
             variantMaxSparseColumnStatisticsSize = PropertyAnalyzer.analyzeVariantMaxSparseColumnStatisticsSize(
                                         properties, variantMaxSparseColumnStatisticsSize);
-            variantSparseHashShardCount =
-                    PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, variantSparseHashShardCount);
+            // The DDL of older versions sets the shard count without doc mode with it; variant_doc_hash_shard_count
+            // sets the shard count in either mode now, so the value is ignored.
+            PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, 0);
             enableVariantDocMode = PropertyAnalyzer
                     .analyzeEnableVariantDocMode(properties, enableVariantDocMode);
             variantDocMaterializationMinRows = PropertyAnalyzer
@@ -5386,21 +5689,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             throw new NotSupportedException(e.getMessage());
         }
 
-        if (enableNestedGroup) {
-            enableVariantDocMode = false;
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
-        }
-
-        // When doc mode is enabled, disable subcolumn extraction and sparse column features
-        if (enableVariantDocMode) {
-            // Disable sparse column features
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
+        // Doc mode keeps the whole document beside the subcolumns; the subcolumn count, the row threshold
+        // and the shard count apply as without it
+        if (!enableNestedGroup && enableVariantDocMode) {
             // Validate that all typed fields use data types supported in doc mode
             // document mode only supports string, integral, float, and boolean types
             for (VariantField field : fields) {
@@ -5417,28 +5708,65 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             + " is not supported when variant_enable_doc_mode is true");
                 }
             }
-        } else {
-            // When doc mode is disabled, clear doc mode specific settings
-            variantDocMaterializationMinRows = 0;
-            variantDocHashShardCount = 0;
         }
 
         if (!properties.isEmpty()) {
             throw new NotSupportedException("only support for "
-                    + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
+                    + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_DOC_MODE
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_NESTED_GROUP);
         }
 
+        return buildStorageVariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantDocHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, enableNestedGroup);
+    }
+
+    /** Fresh V2 storage VARIANT type with default properties for derived CTAS/MV columns. */
+    public static VariantType defaultStorageVariantType(ConnectContext ctx) {
+        SessionVariable variantDefaults = getVariantDefaults(ctx);
+        return buildStorageVariantType(ImmutableList.of(),
+                variantDefaults.getDefaultVariantMaxSubcolumnsCount(),
+                variantDefaults.getDefaultEnableTypedPathsToSparse(),
+                variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize(),
+                variantDefaults.getDefaultVariantDocHashShardCount(),
+                variantDefaults.getDefaultVariantEnableDocMode(),
+                variantDefaults.getDefaultVariantDocMaterializationMinRows(),
+                variantDefaults.getDefaultVariantEnableNestedGroup());
+    }
+
+    private static VariantType buildStorageVariantType(List<VariantField> fields,
+            int variantMaxSubcolumnsCount, boolean enableTypedPathsToSparse,
+            int variantMaxSparseColumnStatisticsSize, int variantDocHashShardCount,
+            boolean enableVariantDocMode, long variantDocMaterializationMinRows,
+            boolean enableNestedGroup) {
+        if (enableNestedGroup) {
+            enableVariantDocMode = false;
+            variantMaxSubcolumnsCount = 0;
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+            variantDocHashShardCount = 0;
+            variantDocMaterializationMinRows = 0;
+        } else if (enableVariantDocMode) {
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+        }
         return new VariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
-                    variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
-                    enableVariantDocMode, variantDocMaterializationMinRows, variantDocHashShardCount,
-                    enableNestedGroup);
+                variantMaxSparseColumnStatisticsSize, enableVariantDocMode ? 0 : variantDocHashShardCount,
+                enableVariantDocMode, variantDocMaterializationMinRows,
+                enableVariantDocMode ? variantDocHashShardCount : 0,
+                // internal, not a property: a declared column is always new, and only old metadata is V1
+                enableNestedGroup, TVariantSerializeType.V2);
+    }
+
+    public static SessionVariable getVariantDefaults(ConnectContext ctx) {
+        if (Config.enable_debug_points && ctx != null) {
+            return ctx.getSessionVariable();
+        }
+        return BUILT_IN_SESSION_VARIABLE;
     }
 
     private static boolean isSupportedVariantDocModeType(DataType type) {
@@ -5453,13 +5781,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public VariantField visitVariantSubColType(VariantSubColTypeContext ctx) {
-        String comment;
-        if (ctx.commentSpec() != null) {
-            comment = ctx.commentSpec().STRING_LITERAL().getText();
-            comment = LogicalPlanBuilderAssistant.escapeBackSlash(comment.substring(1, comment.length() - 1));
-        } else {
-            comment = "";
-        }
+        String comment = ctx.commentSpec() == null ? ""
+                : SqlLiteralUtils.parseStringLiteral(ctx.commentSpec().STRING_LITERAL().getText());
         String pattern = ctx.STRING_LITERAL().getText();
         pattern = pattern.substring(1, pattern.length() - 1);
         if (ctx.variantSubColMatchType() != null) {
@@ -5481,19 +5804,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                         ctx.commentSpec().STRING_LITERAL().getText());
         return new StructField(ctx.identifier().getText(), typedVisit(ctx.dataType()), true,
                 comment, ctx.commentSpec() != null);
-    }
-
-    private String parseConstant(ConstantContext context) {
-        Object constant = visit(context);
-        if (constant instanceof Literal && ((Literal) constant).isStringLikeLiteral()) {
-            return ((Literal) constant).getStringValue();
-        }
-        return context.getText();
-    }
-
-    @Override
-    public Object visitCollate(CollateContext ctx) {
-        return visit(ctx.primaryExpression());
     }
 
     @Override
@@ -5568,7 +5878,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public LogicalPlan visitSupportedUnsetStatement(SupportedUnsetStatementContext ctx) {
+    public LogicalPlan visitUnsetStatement(UnsetStatementContext ctx) {
         if (ctx.DEFAULT() != null && ctx.STORAGE() != null && ctx.VAULT() != null) {
             return new UnsetDefaultStorageVaultCommand();
         }
@@ -5606,12 +5916,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         boolean isAggFunction = ctx.AGGREGATE() != null;
         boolean isTableFunction = ctx.TABLES() != null;
         FunctionName function = visitFunctionIdentifier(ctx.functionIdentifier());
-        FunctionArgTypesInfo functionArgTypesInfo;
-        if (ctx.functionArguments() != null) {
-            functionArgTypesInfo = visitFunctionArguments(ctx.functionArguments());
-        } else {
-            functionArgTypesInfo = new FunctionArgTypesInfo(new ArrayList<>(), false);
-        }
+        List<DataType> argTypes = ctx.dataTypeList() == null
+                ? new ArrayList<>() : visitDataTypeList(ctx.dataTypeList());
+        FunctionArgTypesInfo functionArgTypesInfo = new FunctionArgTypesInfo(argTypes, false);
         DataType returnType = typedVisit(ctx.returnType);
         returnType = returnType.conversion();
         DataType intermediateType = ctx.intermediateType != null ? typedVisit(ctx.intermediateType) : null;
@@ -5632,12 +5939,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         SetType statementScope = visitStatementScope(ctx.statementScope());
         boolean ifNotExists = ctx.EXISTS() != null;
         FunctionName function = visitFunctionIdentifier(ctx.functionIdentifier());
-        FunctionArgTypesInfo functionArgTypesInfo;
-        if (ctx.functionArguments() != null) {
-            functionArgTypesInfo = visitFunctionArguments(ctx.functionArguments());
-        } else {
-            functionArgTypesInfo = new FunctionArgTypesInfo(new ArrayList<>(), false);
-        }
+        List<DataType> argTypes = ctx.dataTypeList() == null
+                ? new ArrayList<>() : visitDataTypeList(ctx.dataTypeList());
+        FunctionArgTypesInfo functionArgTypesInfo = new FunctionArgTypesInfo(argTypes, false);
         List<String> parameters = ctx.parameters != null ? visitIdentifierSeq(ctx.parameters) : new ArrayList<>();
         Expression originFunction = getExpression(ctx.expression());
         return new CreateFunctionCommand(statementScope, ifNotExists, false, true, false,
@@ -5809,7 +6113,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             userIdentity = visitUserIdentify(ctx.userIdentify());
         }
         passwordText = stripQuotes(ctx.STRING_LITERAL().getText());
-        return new SetPassVarOp(userIdentity, new PassVar(passwordText, ctx.isPlain != null));
+        return new SetPassVarOp(userIdentity, new PassVar(passwordText, ctx.isPlain != null),
+                ctx.retainCurrent != null);
     }
 
     @Override
@@ -5969,14 +6274,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             loadIdPath = stripQuotes(ctx.loadIdPath.getText());
         }
 
-        long limit = 20;
-        if (ctx.limitClause() != null) {
-            limit = Long.parseLong(ctx.limitClause().limit.getText());
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number, got " + String.valueOf(limit));
-            }
-        }
-        return new ShowLoadProfileCommand(loadIdPath, limit);
+        Pair<Long, Long> limitAndOffset = ctx.limitClause() == null ? Pair.of(20L, 0L)
+                : parseLimitClause(ctx.limitClause());
+        return new ShowLoadProfileCommand(loadIdPath, limitAndOffset.first, limitAndOffset.second);
     }
 
     @Override
@@ -7011,6 +7311,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
+    public LogicalPlan visitShowViewDialects(ShowViewDialectsContext ctx) {
+        return new ShowCreateViewCommand(new TableNameInfo(visitMultipartIdentifier(ctx.name)), true);
+    }
+
+    @Override
     public LogicalPlan visitShowCreateView(ShowCreateViewContext ctx) {
         List<String> nameParts = visitMultipartIdentifier(ctx.name);
         return new ShowCreateViewCommand(new TableNameInfo(nameParts));
@@ -7082,7 +7387,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public LogicalPlan visitShowCharset(ShowCharsetContext ctx) {
-        return new ShowCharsetCommand();
+        if (ctx.wildWhere() != null) {
+            if (ctx.wildWhere().LIKE() != null) {
+                return new ShowCharsetCommand(
+                        SqlLiteralUtils.parseStringLiteral(ctx.wildWhere().STRING_LITERAL().getText()), null);
+            }
+            return new ShowCharsetCommand(null, getExpression(ctx.wildWhere().expression()));
+        }
+        return new ShowCharsetCommand(null, null);
     }
 
     @Override
@@ -7107,6 +7419,141 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             NodeType.FRONTEND,
             configs,
             applyToAll);
+    }
+
+    @Override
+    public LogicalPlan visitHboSetStatistics(DorisParser.HboSetStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        Double value = null;
+        String valueText = null;
+        String typeName = null;
+        String fingerprint = null;
+        String structCanonical = null;
+        String literalModeName = null;
+        for (DorisParser.HboSetParamContext param : ctx.hboSetParam()) {
+            if (param instanceof DorisParser.HboSetValueContext) {
+                if (value != null) {
+                    throw new ParseException("VALUE is given twice in hbo set statistics statement");
+                }
+                valueText = ((DorisParser.HboSetValueContext) param).value.getText();
+                value = parseHboSetValue(valueText);
+            } else if (param instanceof DorisParser.HboSetTypeContext) {
+                if (typeName != null) {
+                    throw new ParseException("TYPE is given twice in hbo set statistics statement");
+                }
+                typeName = ((DorisParser.HboSetTypeContext) param).typeName.getText();
+            } else if (param instanceof DorisParser.HboSetStructContext) {
+                if (structCanonical != null) {
+                    throw new ParseException("STRUCT is given twice in hbo set statistics statement");
+                }
+                structCanonical = SqlLiteralUtils.parseStringLiteral(
+                        ((DorisParser.HboSetStructContext) param).structCanonical.getText());
+            } else if (param instanceof DorisParser.HboSetFingerprintContext) {
+                DorisParser.HboSetFingerprintContext fingerprintParam =
+                        (DorisParser.HboSetFingerprintContext) param;
+                if (!isHboWord(fingerprintParam.fingerprintWord, "FINGERPRINT")) {
+                    throw unknownHboParameter(fingerprintParam.fingerprintWord);
+                }
+                if (fingerprint != null) {
+                    throw new ParseException("FINGERPRINT is given twice in hbo set statistics statement");
+                }
+                fingerprint = stripQuotes(fingerprintParam.fingerprint.getText());
+            } else if (param instanceof DorisParser.HboSetWordContext) {
+                DorisParser.HboSetWordContext wordParam = (DorisParser.HboSetWordContext) param;
+                if (isHboWord(wordParam.valueWord, "FINGERPRINT")) {
+                    // a bare FINGERPRINT value can not be lexed reliably (a hex fingerprint may start
+                    // with a digit), so it has to be quoted
+                    throw new ParseException("the FINGERPRINT value must be quoted: FINGERPRINT='<64 hex>'");
+                }
+                if (!isHboWord(wordParam.valueWord, "LITERAL_MODE")) {
+                    // this alternative is also matched by an unknown parameter whose value happens to
+                    // be an identifier (LITERAL_MODE=NO_LITERAL is the only one that takes one), so
+                    // report the parameter name instead of claiming LITERAL_MODE was expected
+                    throw unknownHboParameter(wordParam.valueWord);
+                }
+                if (literalModeName != null) {
+                    throw new ParseException("LITERAL_MODE is given twice in hbo set statistics statement");
+                }
+                literalModeName = wordParam.valueName.getText();
+            } else if (param instanceof DorisParser.HboSetUnknownContext) {
+                throw unknownHboParameter(((DorisParser.HboSetUnknownContext) param).unknownWord);
+            }
+        }
+        if (value == null) {
+            throw new ParseException("expect 'VALUE=<number>' in hbo set statistics statement");
+        }
+        if (fingerprint == null) {
+            throw new ParseException("expect \"FINGERPRINT='<fingerprint>'\" in hbo set statistics statement");
+        }
+        return new HboStatisticsCommand(HboStatisticsCommand.Op.SET,
+                ctx.scope == null ? null : ctx.scope.getText(),
+                fingerprint,
+                value,
+                valueText,
+                typeName,
+                structCanonical == null ? "" : structCanonical,
+                literalModeName);
+    }
+
+    @Override
+    public LogicalPlan visitHboDeleteStaleStatistics(DorisParser.HboDeleteStaleStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        checkHboWord(ctx.staleWord, "STALE");
+        Long olderThanSeconds = null;
+        if (ctx.olderWord != null && ctx.olderThan != null) {
+            checkHboWord(ctx.olderWord, "OLDER_THAN");
+            try {
+                olderThanSeconds = Long.parseLong(ctx.olderThan.getText());
+            } catch (NumberFormatException e) {
+                throw new ParseException(
+                        "hbo delete stale statistics OLDER_THAN out of range: " + ctx.olderThan.getText());
+            }
+        }
+        return new HboDeleteStaleStatisticsCommand(olderThanSeconds);
+    }
+
+    @Override
+    public LogicalPlan visitHboDeleteStatistics(DorisParser.HboDeleteStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        checkHboWord(ctx.fingerprintWord, "FINGERPRINT");
+        return new HboStatisticsCommand(HboStatisticsCommand.Op.DELETE,
+                ctx.scope == null ? null : ctx.scope.getText(),
+                stripQuotes(ctx.fingerprint.getText()), 0, null, "", null);
+    }
+
+    @Override
+    public LogicalPlan visitHboShowStatistics(DorisParser.HboShowStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        String scope = ctx.scope == null ? null : ctx.scope.getText();
+        String likePattern = ctx.likePattern == null
+                ? null : SqlLiteralUtils.parseStringLiteral(ctx.likePattern.getText());
+        return new HboShowStatisticsCommand(scope, ctx.FULL() != null, likePattern);
+    }
+
+    private void checkHboWord(org.antlr.v4.runtime.ParserRuleContext word, String expected) {
+        if (!isHboWord(word, expected)) {
+            throw new ParseException("expect '" + expected + "' keyword in hbo statement, but got "
+                    + (word == null ? "nothing" : word.getText()));
+        }
+    }
+
+    /** Whether the word is the expected one (case insensitive). */
+    private static boolean isHboWord(org.antlr.v4.runtime.ParserRuleContext word, String expected) {
+        return word != null && expected.equalsIgnoreCase(word.getText());
+    }
+
+    /** The error of a named parameter which is not one of the parameters of the statement. */
+    private static ParseException unknownHboParameter(org.antlr.v4.runtime.ParserRuleContext word) {
+        return new ParseException("unknown parameter '"
+                + (word == null ? "" : word.getText())
+                + "' in hbo set statistics statement, expect VALUE / TYPE / FINGERPRINT /"
+                + " STRUCT / LITERAL_MODE");
+    }
+
+    private void checkHboStatementWords(org.antlr.v4.runtime.ParserRuleContext statisticsWord) {
+        if (statisticsWord == null || !"statistics".equalsIgnoreCase(statisticsWord.getText())) {
+            throw new ParseException("expect 'STATISTICS' keyword in hbo statement");
+        }
     }
 
     @Override
@@ -7256,6 +7703,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
+    public LogicalPlan visitAlterStreamComment(DorisParser.AlterStreamCommentContext ctx) {
+        TableNameInfo streamName = new TableNameInfo(visitMultipartIdentifier(ctx.name));
+        String comment = SqlLiteralUtils.parseStringLiteral(ctx.comment.getText());
+        return new AlterStreamCommand(streamName, AlterStreamCommand.AlterType.SET_COMMENT, comment);
+    }
+
+    @Override
     public LogicalPlan visitAlterDatabaseRename(AlterDatabaseRenameContext ctx) {
         String dbName = Optional.ofNullable(ctx.name)
                 .map(ParserRuleContext::getText)
@@ -7324,11 +7778,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             grantedRoles.add(visitIdentifierOrText(grantedRole));
         }
         return new CreateRoleMappingCommand.RoleMappingRule(condition, grantedRoles);
-    }
-
-    @Override
-    public LogicalPlan visitShowStages(ShowStagesContext ctx) {
-        return new ShowStagesCommand();
     }
 
     @Override
@@ -7862,14 +8311,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             queryIdPath = stripQuotes(ctx.queryIdPath.getText());
         }
 
-        long limit = 20;
-        if (ctx.limitClause() != null) {
-            limit = Long.parseLong(ctx.limitClause().limit.getText());
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number, got " + String.valueOf(limit));
-            }
-        }
-        return new ShowQueryProfileCommand(queryIdPath, limit);
+        Pair<Long, Long> limitAndOffset = ctx.limitClause() == null ? Pair.of(20L, 0L)
+                : parseLimitClause(ctx.limitClause());
+        return new ShowQueryProfileCommand(queryIdPath, limitAndOffset.first, limitAndOffset.second);
     }
 
     @Override
@@ -8662,32 +9106,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         String alias = visitTableAlias(ctx.tableAlias());
         Map<String, String> params = visitPropertyItemList(ctx.properties);
 
-        TableValuedFunctionRefInfo tableValuedFunctionRefInfo = null;
-        try {
-            tableValuedFunctionRefInfo = new TableValuedFunctionRefInfo(tvfName, alias, params);
-        } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException(e.getDetailMessage());
-        }
-        return new DescribeCommand(tableValuedFunctionRefInfo);
-    }
-
-    @Override
-    public LogicalPlan visitCreateStage(DorisParser.CreateStageContext ctx) {
-        String stageName = stripQuotes(ctx.name.getText());
-        Map<String, String> properties = visitPropertyClause(ctx.properties);
-
-        return new CreateStageCommand(
-                ctx.IF() != null,
-                stageName,
-                properties
-        );
-    }
-
-    @Override
-    public LogicalPlan visitDropStage(DorisParser.DropStageContext ctx) {
-        return new DropStageCommand(
-                ctx.IF() != null,
-                stripQuotes(ctx.name.getText()));
+        return new DescribeCommand(tvfName, alias, params);
     }
 
     @Override
@@ -8697,7 +9116,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         PasswordOptions passwordOptions = visitPasswordOption(ctx.passwordOption());
         String comment = ctx.commentSpec() == null ? null : visitCommentSpec(ctx.commentSpec());
         TlsOptions tlsOptions = visitRequireClause(ctx.requireClause());
-        AlterUserInfo alterUserInfo = new AlterUserInfo(ifExist, userDesc, passwordOptions, comment, tlsOptions);
+        boolean retainCurrentPassword = ctx.retainCurrent != null;
+        boolean discardOldPassword = ctx.discardOld != null;
+        AlterUserInfo alterUserInfo = new AlterUserInfo(ifExist, userDesc, passwordOptions, comment, tlsOptions,
+                retainCurrentPassword, discardOldPassword);
         return new AlterUserCommand(alterUserInfo);
     }
 
@@ -9104,35 +9526,28 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return new TransactionRollbackCommand();
     }
 
+    /**
+     * The object of a table privilege is db, db.tbl or ctl.db.tbl; TablePattern.analyze() checks its wildcards.
+     */
+    private TablePattern parsePrivilegeTablePattern(DorisParser.MultipartIdentifierOrAsteriskContext ctx) {
+        List<String> parts = visitMultipartIdentifierOrAsterisk(ctx);
+        switch (parts.size()) {
+            case 1:
+                return new TablePattern(parts.get(0), "");
+            case 2:
+                return new TablePattern(parts.get(0), parts.get(1));
+            case 3:
+                return new TablePattern(parts.get(0), parts.get(1), parts.get(2));
+            default:
+                throw new ParseException("Privilege object name should be db, db.tbl or ctl.db.tbl, but got: "
+                        + String.join(".", parts), ctx);
+        }
+    }
+
     @Override
     public LogicalPlan visitGrantTablePrivilege(DorisParser.GrantTablePrivilegeContext ctx) {
         List<AccessPrivilegeWithCols> accessPrivilegeWithCols = visitPrivilegeList(ctx.privilegeList());
-
-        List<String> parts = visitMultipartIdentifierOrAsterisk(ctx.multipartIdentifierOrAsterisk());
-        int size = parts.size();
-
-        if (size < 1) {
-            throw new AnalysisException("grant table privilege statement missing parameters");
-        }
-
-        TablePattern tablePattern = null;
-        if (size == 1) {
-            String db = parts.get(size - 1);
-            tablePattern = new TablePattern(db, "");
-        }
-
-        if (size == 2) {
-            String db = parts.get(size - 2);
-            String tbl = parts.get(size - 1);
-            tablePattern = new TablePattern(db, tbl);
-        }
-
-        if (size == 3) {
-            String ctl = parts.get(size - 3);
-            String db = parts.get(size - 2);
-            String tbl = parts.get(size - 1);
-            tablePattern = new TablePattern(ctl, db, tbl);
-        }
+        TablePattern tablePattern = parsePrivilegeTablePattern(ctx.multipartIdentifierOrAsterisk());
 
         Optional<UserIdentity> userIdentity = Optional.empty();
         Optional<String> role = Optional.empty();
@@ -9160,8 +9575,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         if (ctx.CLUSTER() != null || ctx.COMPUTE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.CLUSTER));
-        } else if (ctx.STAGE() != null) {
-            resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STAGE));
         } else if (ctx.STORAGE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STORAGE_VAULT));
         } else if (ctx.RESOURCE() != null) {
@@ -9248,8 +9661,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         if (ctx.CLUSTER() != null || ctx.COMPUTE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.CLUSTER));
-        } else if (ctx.STAGE() != null) {
-            resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STAGE));
         } else if (ctx.STORAGE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STORAGE_VAULT));
         } else if (ctx.RESOURCE() != null) {
@@ -9278,28 +9689,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public LogicalPlan visitRevokeTablePrivilege(DorisParser.RevokeTablePrivilegeContext ctx) {
         List<AccessPrivilegeWithCols> accessPrivilegeWithCols = visitPrivilegeList(ctx.privilegeList());
-
-        List<String> parts = visitMultipartIdentifierOrAsterisk(ctx.multipartIdentifierOrAsterisk());
-        int size = parts.size();
-
-        TablePattern tablePattern = null;
-        if (size == 1) {
-            String db = parts.get(size - 1);
-            tablePattern = new TablePattern(db, "");
-        }
-
-        if (size == 2) {
-            String db = parts.get(size - 2);
-            String tbl = parts.get(size - 1);
-            tablePattern = new TablePattern(db, tbl);
-        }
-
-        if (size == 3) {
-            String ctl = parts.get(size - 3);
-            String db = parts.get(size - 2);
-            String tbl = parts.get(size - 1);
-            tablePattern = new TablePattern(ctl, db, tbl);
-        }
+        TablePattern tablePattern = parsePrivilegeTablePattern(ctx.multipartIdentifierOrAsterisk());
 
         Optional<UserIdentity> userIdentity = Optional.empty();
         Optional<String> role = Optional.empty();
@@ -9495,7 +9885,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.IDENTIFIED() == null) {
             return new UserDesc(userIdentity);
         }
-        String password = stripQuotes(ctx.STRING_LITERAL().getText());
+        if (ctx.integration != null) {
+            return new UserDesc(userIdentity, stripQuotes(ctx.integration.getText()),
+                    ctx.identity == null ? null : SqlLiteralUtils.parseStringLiteral(ctx.identity.getText()));
+        }
+        String password = stripQuotes(ctx.pwd.getText());
         boolean isPlain = ctx.PASSWORD() == null;
         return new UserDesc(userIdentity, new PassVar(password, isPlain));
     }
@@ -9989,42 +10383,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             likePattern = stripQuotes(ctx.STRING_LITERAL().getText());
         }
         return new ShowWorkloadGroupsCommand(likePattern);
-    }
-
-    @Override
-    public LogicalPlan visitShowCopy(DorisParser.ShowCopyContext ctx) {
-        String dbName = null;
-        if (ctx.database != null) {
-            dbName = ctx.database.getText();
-        }
-
-        Expression whereClause = null;
-        if (ctx.whereClause() != null) {
-            whereClause = getExpression(ctx.whereClause().booleanExpression());
-        }
-
-        List<OrderKey> orderKeys = new ArrayList<>();
-        if (ctx.sortClause() != null) {
-            orderKeys = visit(ctx.sortClause().sortItem(), OrderKey.class);
-        }
-
-        long limit = -1L;
-        long offset = 0L;
-        if (ctx.limitClause() != null) {
-            limit = ctx.limitClause().limit != null
-                    ? Long.parseLong(ctx.limitClause().limit.getText())
-                    : 0;
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number", ctx.limitClause());
-            }
-            offset = ctx.limitClause().offset != null
-                    ? Long.parseLong(ctx.limitClause().offset.getText())
-                    : 0;
-            if (offset < 0) {
-                throw new ParseException("Offset requires non-negative number", ctx.limitClause());
-            }
-        }
-        return new ShowCopyCommand(dbName, orderKeys, whereClause, limit, offset);
     }
 
     @Override

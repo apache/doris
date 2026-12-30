@@ -17,17 +17,45 @@
 
 package org.apache.doris.plugin.audit;
 
+import org.apache.doris.analysis.ColumnDef;
+import org.apache.doris.catalog.InternalSchema;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.qe.GlobalVariable;
 
-import org.junit.Assert;
-import org.junit.Test;
+import com.google.common.base.Splitter;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 public class AuditLoaderTest {
+
+    @Test
+    public void testLargestValidIntervalKeepsPendingBatch() {
+        // One byte is enough to reach the time check. Keep the size threshold above it.
+        // The largest valid interval must not flush this batch or call the stream loader.
+        AuditLoader loader = new AuditLoader();
+        long originalInterval = GlobalVariable.auditPluginMaxBatchInternalSec;
+        long originalBytes = GlobalVariable.auditPluginMaxBatchBytes;
+        try {
+            GlobalVariable.auditPluginMaxBatchInternalSec = 9223372036854775L;
+            GlobalVariable.auditPluginMaxBatchBytes = 2;
+            Deencapsulation.setField(loader, "auditLogBuffer", new StringBuilder("x"));
+            loader.loadIfNecessary(false);
+            Assertions.assertEquals("x", getAuditLogBuffer(loader));
+        } finally {
+            GlobalVariable.auditPluginMaxBatchInternalSec = originalInterval;
+            GlobalVariable.auditPluginMaxBatchBytes = originalBytes;
+        }
+    }
 
     @Test
     public void testAssembleAuditIsSerializedWithLoadLock() throws Exception {
@@ -51,17 +79,41 @@ public class AuditLoaderTest {
 
         synchronized (auditLoader) {
             assembleThread.start();
-            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
-            Assert.assertTrue(waitForBlocked(assembleThread));
-            Assert.assertFalse(getAuditLogBuffer(auditLoader).contains(auditEvent.queryId));
+            Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(waitForBlocked(assembleThread));
+            Assertions.assertFalse(getAuditLogBuffer(auditLoader).contains(auditEvent.queryId));
         }
 
         assembleThread.join(5000);
-        Assert.assertFalse(assembleThread.isAlive());
+        Assertions.assertFalse(assembleThread.isAlive());
         if (error.get() != null) {
             throw new AssertionError("failed to assemble audit event", error.get());
         }
-        Assert.assertTrue(getAuditLogBuffer(auditLoader).contains(auditEvent.queryId));
+        Assertions.assertTrue(getAuditLogBuffer(auditLoader).contains(auditEvent.queryId));
+    }
+
+    // enable_audit_plugin=false makes the loader drop events, unless query_audit_always_on is on.
+    @Test
+    public void testAlwaysOnLoadsEventsWhenAuditPluginIsDisabled() {
+        AuditLoader auditLoader = new AuditLoader();
+        BlockingQueue<AuditEvent> queue = new LinkedBlockingDeque<>();
+        Deencapsulation.setField(auditLoader, "auditEventQueue", queue);
+        AuditEvent auditEvent = new AuditEvent.AuditEventBuilder().setQueryId("always-on").setStmt("select 1").build();
+        boolean enableAuditLoader = GlobalVariable.enableAuditLoader;
+        boolean alwaysOn = Config.query_audit_always_on;
+        try {
+            GlobalVariable.enableAuditLoader = false;
+            Config.query_audit_always_on = false;
+            auditLoader.exec(auditEvent);
+            Assertions.assertTrue(queue.isEmpty());
+
+            Config.query_audit_always_on = true;
+            auditLoader.exec(auditEvent);
+            Assertions.assertSame(auditEvent, queue.poll());
+        } finally {
+            GlobalVariable.enableAuditLoader = enableAuditLoader;
+            Config.query_audit_always_on = alwaysOn;
+        }
     }
 
     private boolean waitForBlocked(Thread thread) throws InterruptedException {
@@ -110,13 +162,11 @@ public class AuditLoaderTest {
                 evil);
 
         // Exactly one row, and the same number of columns as the clean event.
-        Assert.assertEquals("injected 0x1E must not add rows",
-                count(clean, line), count(evil, line));
-        Assert.assertEquals("one row per event", 1, count(evil, line));
-        Assert.assertEquals("injected 0x1F must not add columns",
-                count(clean, col), count(evil, col));
+        Assertions.assertEquals(count(clean, line), count(evil, line), "injected 0x1E must not add rows");
+        Assertions.assertEquals(1, count(evil, line), "one row per event");
+        Assertions.assertEquals(count(clean, col), count(evil, col), "injected 0x1F must not add columns");
         // The forged tokens survive only as inert text, never as framing bytes.
-        Assert.assertTrue(evil.toString().contains("DROP TABLE finance.ledger"));
+        Assertions.assertTrue(evil.toString().contains("DROP TABLE finance.ledger"));
     }
 
     // The sanitizer must be a no-op for ordinary statements: no data loss, no mutation.
@@ -129,8 +179,41 @@ public class AuditLoaderTest {
                         .setUser("bob").setDb("sales")
                         .setStmt("select * from t where a = 1 and b = 'x'").build(),
                 buffer);
-        Assert.assertTrue(buffer.toString().contains("select * from t where a = 1 and b = 'x'"));
-        Assert.assertEquals(1, count(buffer, AuditLoader.AUDIT_TABLE_LINE_DELIMITER));
+        Assertions.assertTrue(buffer.toString().contains("select * from t where a = 1 and b = 'x'"));
+        Assertions.assertEquals(1, count(buffer, AuditLoader.AUDIT_TABLE_LINE_DELIMITER));
+    }
+
+    // The row written for the audit_log table is read by position, under the columns of
+    // InternalSchema.AUDIT_SCHEMA: it must have exactly those columns, in that order.
+    @Test
+    public void testRowHasTheColumnsOfTheAuditSchemaInOrder() {
+        AuditLoader auditLoader = new AuditLoader();
+        StringBuilder buffer = new StringBuilder();
+        Deencapsulation.invoke(auditLoader, "fillLogBuffer",
+                new AuditEvent.AuditEventBuilder()
+                        .setUser("alice").setCloudCluster("cg1").setProtocol("ArrowFlightSQL")
+                        .setSpillWriteBytesToLocalStorage(11L)
+                        .setSpillReadBytesFromLocalStorage(12L)
+                        .setSpillWriteBytesToRemoteStorage(13L)
+                        .setSpillReadBytesFromRemoteStorage(14L)
+                        .setStmt("select 1").build(),
+                buffer);
+        String row = buffer.toString();
+        Assertions.assertEquals(AuditLoader.AUDIT_TABLE_LINE_DELIMITER, row.charAt(row.length() - 1));
+        List<String> columns = Splitter.on(AuditLoader.AUDIT_TABLE_COL_SEPARATOR)
+                .splitToList(row.substring(0, row.length() - 1));
+        List<String> names = InternalSchema.AUDIT_SCHEMA.stream().map(ColumnDef::getName)
+                .collect(Collectors.toList());
+        Assertions.assertEquals(names.size(), columns.size(), "columns of the row: " + columns);
+        Assertions.assertEquals("alice", columns.get(names.indexOf("user")));
+        Assertions.assertEquals("cg1", columns.get(names.indexOf("compute_group")));
+        Assertions.assertEquals("ArrowFlightSQL", columns.get(names.indexOf("protocol")));
+        Assertions.assertEquals("11", columns.get(names.indexOf("spill_write_bytes_from_local_storage")));
+        Assertions.assertEquals("12", columns.get(names.indexOf("spill_read_bytes_from_local_storage")));
+        Assertions.assertEquals("13", columns.get(names.indexOf("spill_write_bytes_to_remote_storage")));
+        Assertions.assertEquals("14", columns.get(names.indexOf("spill_read_bytes_from_remote_storage")));
+        Assertions.assertEquals("select 1", columns.get(names.indexOf("stmt")));
+        Assertions.assertEquals(names.size() - 1, names.indexOf("stmt"));
     }
 
     private static int count(CharSequence s, char c) {

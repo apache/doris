@@ -43,8 +43,10 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format_v2/parquet/parquet_column_schema.h"
+#include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/reader/native/block_split_bloom_filter.h"
+#include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/selection_vector.h" // count_range_rows
 #include "format_v2/timestamp_statistics.h"
@@ -52,6 +54,7 @@
 #include "storage/index/bloom_filter/bloom_filter.h"
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
+#include "util/coding.h"
 #include "util/thrift_util.h"
 #include "util/unaligned.h"
 
@@ -135,7 +138,7 @@ namespace {
 bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
                                   const ParquetColumnSchema& column_schema, size_t page_idx,
                                   int64_t page_rows, ParquetColumnStatistics* page_statistics,
-                                  const cctz::time_zone* timezone);
+                                  const cctz::time_zone* timezone, bool null_count_trusted);
 
 enum class ParquetRowGroupPruneReason {
     NONE,         // cannot prune; must read
@@ -144,11 +147,93 @@ enum class ParquetRowGroupPruneReason {
     BLOOM_FILTER, // excluded by bloom filter
 };
 
+Status read_encrypted_bloom_module(const io::FileReaderSPtr& file, io::IOContext* io_ctx,
+                                   size_t offset, size_t available, ParquetColumnCrypto* crypto,
+                                   ParquetMetadataModule module, DorisVector<uint8_t>* plaintext,
+                                   size_t* wire_size) {
+    if (available < 4) {
+        return Status::Corruption("File encryption [INVALID_MODULE_SIZE]");
+    }
+    uint8_t prefix[4];
+    size_t read = 0;
+    RETURN_IF_ERROR(file->read_at(offset, Slice(prefix, sizeof(prefix)), &read, io_ctx));
+    if (read != sizeof(prefix)) {
+        return Status::Corruption("File encryption [INVALID_MODULE_SIZE]");
+    }
+    const uint64_t length = static_cast<uint64_t>(decode_fixed32_le(prefix)) + 4;
+    if (length > available || length > MAX_ENCRYPTED_PARQUET_MODULE_BYTES) {
+        return Status::Corruption("File encryption [INVALID_MODULE_SIZE]");
+    }
+    DorisVector<uint8_t> bytes(static_cast<size_t>(length));
+    RETURN_IF_ERROR(file->read_at(offset, Slice(bytes.data(), bytes.size()), &read, io_ctx));
+    if (read != bytes.size()) {
+        return Status::Corruption("File encryption [INVALID_MODULE_SIZE]");
+    }
+    RETURN_IF_ERROR(crypto->decrypt_metadata(module, bytes, plaintext));
+    *wire_size = bytes.size();
+    return Status::OK();
+}
+
+Status read_encrypted_bloom_filter(const tparquet::ColumnMetaData& metadata,
+                                   const io::FileReaderSPtr& file, io::IOContext* io_ctx,
+                                   ParquetColumnCrypto* crypto,
+                                   std::unique_ptr<native::BlockSplitBloomFilter>* result) {
+    if (metadata.bloom_filter_offset < 0 ||
+        std::cmp_greater_equal(metadata.bloom_filter_offset, file->size())) {
+        return Status::Corruption("File encryption [INVALID_BLOOM_RANGE]");
+    }
+    const auto offset = static_cast<size_t>(metadata.bloom_filter_offset);
+    size_t available = file->size() - offset;
+    if (metadata.__isset.bloom_filter_length) {
+        if (metadata.bloom_filter_length <= 0 ||
+            std::cmp_greater(metadata.bloom_filter_length, available)) {
+            return Status::Corruption("File encryption [INVALID_BLOOM_RANGE]");
+        }
+        available = static_cast<size_t>(metadata.bloom_filter_length);
+    }
+    DorisVector<uint8_t> plaintext;
+    size_t header_wire_size = 0;
+    RETURN_IF_ERROR(read_encrypted_bloom_module(file, io_ctx, offset, available, crypto,
+                                                ParquetMetadataModule::BLOOM_FILTER_HEADER,
+                                                &plaintext, &header_wire_size));
+    tparquet::BloomFilterHeader header;
+    uint32_t consumed = 0;
+    RETURN_IF_ERROR(deserialize_crypto_metadata(plaintext, &consumed, &header));
+    RETURN_IF_ERROR(validate_crypto_metadata_padding(plaintext, consumed));
+    if (!header.algorithm.__isset.BLOCK || !header.compression.__isset.UNCOMPRESSED ||
+        !header.hash.__isset.XXHASH) {
+        return Status::NotSupported("Unsupported Parquet Bloom filter encoding");
+    }
+    if (std::cmp_less(header.numBytes, segment_v2::BloomFilter::MINIMUM_BYTES) ||
+        header.numBytes % 32 != 0 ||
+        std::cmp_greater(header.numBytes, MAX_ENCRYPTED_PARQUET_MODULE_BYTES - 32)) {
+        return Status::Corruption("File encryption [INVALID_BLOOM_SIZE]");
+    }
+    size_t bitset_wire_size = 0;
+    // Header and bitset are independently framed/authenticated. Never interpret the encrypted
+    // header's byte length as its decoded Thrift length when locating the following bitset.
+    RETURN_IF_ERROR(read_encrypted_bloom_module(
+            file, io_ctx, offset + header_wire_size, available - header_wire_size, crypto,
+            ParquetMetadataModule::BLOOM_FILTER_BITSET, &plaintext, &bitset_wire_size));
+    if (std::cmp_not_equal(plaintext.size(), header.numBytes)) {
+        return Status::Corruption("File encryption [INVALID_BLOOM_SIZE]");
+    }
+    auto bloom = std::make_unique<native::BlockSplitBloomFilter>();
+    RETURN_IF_ERROR(bloom->init(reinterpret_cast<const char*>(plaintext.data()), plaintext.size(),
+                                segment_v2::HashStrategyPB::XX_HASH_64));
+    *result = std::move(bloom);
+    return Status::OK();
+}
+
 Status read_native_bloom_filter(const tparquet::ColumnMetaData& metadata,
                                 const io::FileReaderSPtr& file, io::IOContext* io_ctx,
-                                std::unique_ptr<native::BlockSplitBloomFilter>* result) {
+                                std::unique_ptr<native::BlockSplitBloomFilter>* result,
+                                ParquetColumnCrypto* crypto = nullptr) {
     if (result == nullptr || file == nullptr || !metadata.__isset.bloom_filter_offset) {
         return Status::NotSupported("Parquet Bloom filter is unavailable");
+    }
+    if (crypto != nullptr) {
+        return read_encrypted_bloom_filter(metadata, file, io_ctx, crypto, result);
     }
     constexpr size_t MAX_BLOOM_HEADER_BYTES = 64;
     if (metadata.bloom_filter_offset < 0 ||
@@ -456,9 +541,9 @@ const ParquetColumnSchema* resolve_local_leaf_schema(
     return column_schema;
 }
 
-const ParquetColumnSchema* resolve_bloom_filter_leaf_schema(
+const ParquetColumnSchema* resolve_metadata_leaf_schema(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& schema,
-        const format::LocalColumnId file_column_id, const expr_zonemap::BloomFilterProbe& probe) {
+        const format::LocalColumnId file_column_id, const expr_zonemap::MetadataProbe& probe) {
     if (probe.path.empty()) {
         return resolve_local_leaf_schema(schema, file_column_id);
     }
@@ -472,7 +557,7 @@ const ParquetColumnSchema* resolve_bloom_filter_leaf_schema(
         if (column_schema == nullptr) {
             return nullptr;
         }
-        if (path_element.kind == expr_zonemap::BloomFilterPathKind::STRUCT_FIELD) {
+        if (path_element.kind == expr_zonemap::MetadataPathKind::STRUCT_FIELD) {
             if (column_schema->kind != ParquetColumnSchemaKind::STRUCT) {
                 return nullptr;
             }
@@ -666,7 +751,7 @@ const ParquetColumnSchema* child_named(const ParquetColumnSchema& parent, std::s
 }
 
 struct ResolvedVariantShredding {
-    std::vector<const ParquetColumnSchema*> fallback_values;
+    const ParquetColumnSchema* fallback_value = nullptr;
     const ParquetColumnSchema* typed_value = nullptr;
 };
 
@@ -768,7 +853,7 @@ std::optional<ResolvedVariantShredding> resolve_variant_shredding(
     if (wrapper == nullptr || wrapper->kind != ParquetColumnSchemaKind::VARIANT) {
         return std::nullopt;
     }
-    std::vector<const ParquetColumnSchema*> fallbacks;
+    const ParquetColumnSchema* fallback = nullptr;
     for (const auto& component : predicate.path) {
         const auto* typed_object = child_named(*wrapper, "typed_value");
         if (typed_object == nullptr || typed_object->kind != ParquetColumnSchemaKind::STRUCT) {
@@ -778,19 +863,18 @@ std::optional<ResolvedVariantShredding> resolve_variant_shredding(
         if (wrapper == nullptr || wrapper->kind != ParquetColumnSchemaKind::STRUCT) {
             return std::nullopt;
         }
-        const auto* fallback = child_named(*wrapper, "value");
+        fallback = child_named(*wrapper, "value");
         if (fallback == nullptr || fallback->kind != ParquetColumnSchemaKind::PRIMITIVE) {
             return std::nullopt;
         }
-        // A residual at any wrapper can contribute to the descendant path, so deepest-leaf
-        // bounds are safe only when every fallback encountered during descent is absent.
-        fallbacks.push_back(fallback);
     }
+    // A shredded object's residual cannot contain keys represented by its typed_value fields.
+    // Only the terminal wrapper's residual can supply the requested leaf.
     const auto* typed = child_named(*wrapper, "typed_value");
     const auto typed_primitive = typed == nullptr || typed->type == nullptr
                                          ? INVALID_TYPE
                                          : remove_nullable(typed->type)->get_primitive_type();
-    if (fallbacks.empty() || typed == nullptr ||
+    if (fallback == nullptr || typed == nullptr ||
         typed->kind != ParquetColumnSchemaKind::PRIMITIVE || typed->max_repetition_level != 0 ||
         // Parquet float statistics do not prove that a page contains no NaN. Min/max pruning in
         // the presence of NaN is not order preserving, so keep those pages until such proof exists.
@@ -799,7 +883,7 @@ std::optional<ResolvedVariantShredding> resolve_variant_shredding(
         !expr_zonemap::data_types_compatible(predicate.comparison_type, predicate.literal_type)) {
         return std::nullopt;
     }
-    return ResolvedVariantShredding {.fallback_values = std::move(fallbacks), .typed_value = typed};
+    return ResolvedVariantShredding {.fallback_value = fallback, .typed_value = typed};
 }
 
 bool fallback_is_all_null(const tparquet::RowGroup& row_group,
@@ -813,13 +897,6 @@ bool fallback_is_all_null(const tparquet::RowGroup& row_group,
            chunk.meta_data.num_values == row_group.num_rows && chunk.meta_data.__isset.statistics &&
            chunk.meta_data.statistics.__isset.null_count &&
            chunk.meta_data.statistics.null_count == chunk.meta_data.num_values;
-}
-
-bool fallbacks_are_all_null(const tparquet::RowGroup& row_group,
-                            const std::vector<const ParquetColumnSchema*>& fallbacks) {
-    return std::ranges::all_of(fallbacks, [&](const auto* fallback) {
-        return fallback != nullptr && fallback_is_all_null(row_group, *fallback);
-    });
 }
 
 bool variant_statistics_exclude(const VariantShreddedPredicate& predicate,
@@ -861,6 +938,36 @@ bool has_expr_zonemap_filter(const format::FileScanRequest& request, const Runti
         }
     }
     return has_variant_shredded_filter(request);
+}
+
+bool can_evaluate_native_page_index(const VExprSPtr& expr) {
+    if (expr == nullptr || !expr->can_evaluate_zonemap_filter()) {
+        return false;
+    }
+    if (const auto impl = expr->get_impl(); impl != nullptr) {
+        // RuntimeFilterExpr keeps its predicate outside the inherited child list. Unwrap only for
+        // shape classification; pruning still evaluates the original wrapper and its semantics.
+        return can_evaluate_native_page_index(impl);
+    }
+    if (expr->op() == TExprOpcode::COMPOUND_AND) {
+        return std::ranges::any_of(expr->children(), can_evaluate_native_page_index);
+    }
+    if (expr->op() == TExprOpcode::COMPOUND_OR) {
+        return !expr->children().empty() &&
+               std::ranges::all_of(expr->children(), can_evaluate_native_page_index);
+    }
+    const auto probe = expr_zonemap::extract_zonemap_filter_predicate_probe(expr);
+    return probe.has_value() && probe->path.empty();
+}
+
+bool has_native_page_index_filter(const format::FileScanRequest& request) {
+    const auto conjuncts = metadata_pruning_conjuncts(request);
+    return std::ranges::any_of(conjuncts,
+                               [](const auto& conjunct) {
+                                   return conjunct != nullptr &&
+                                          can_evaluate_native_page_index(conjunct->root());
+                               }) ||
+           has_variant_shredded_filter(request);
 }
 
 std::set<int> collect_expr_zonemap_slot_indexes(const VExprContextSPtrs& conjuncts) {
@@ -911,14 +1018,13 @@ std::shared_ptr<segment_v2::ZoneMap> make_zonemap_from_statistics(
 }
 
 void add_slot_zonemap(ZoneMapEvalContext* ctx, int slot_index, const DataTypePtr& data_type,
-                      std::shared_ptr<segment_v2::ZoneMap> zone_map) {
+                      std::shared_ptr<segment_v2::ZoneMap> zone_map, bool has_zero_nan_count) {
     DORIS_CHECK(ctx != nullptr);
     ZoneMapEvalContext::SlotZoneMap slot_zone_map;
-    slot_zone_map.data_type = data_type;
+    slot_zone_map.set_data_type_from_parquet(data_type);
+    // A finite min=max=1 alone cannot exclude NaN > 1; a validated zero count can.
+    slot_zone_map.floating_nan_count_unknown &= !has_zero_nan_count;
     slot_zone_map.zone_map = std::move(zone_map);
-    const auto primitive_type = remove_nullable(data_type)->get_primitive_type();
-    slot_zone_map.floating_nan_count_unknown =
-            primitive_type == TYPE_FLOAT || primitive_type == TYPE_DOUBLE;
     ctx->slots.emplace(slot_index, std::move(slot_zone_map));
 }
 
@@ -933,9 +1039,10 @@ void accumulate_zonemap_stats(const ZoneMapEvalContext& ctx, ParquetPruningStats
 
 } // namespace
 
-bool can_use_parquet_page_index(const format::FileScanRequest& request,
-                                const RuntimeState* runtime_state) {
-    return config::enable_parquet_page_index && has_expr_zonemap_filter(request, runtime_state);
+bool can_use_parquet_page_index(const format::FileScanRequest& request, const RuntimeState*) {
+    // Footer-only repeated paths cannot map physical value pages back to parent rows, so they must
+    // not trigger Page Index I/O unless another predicate can actually use the loaded indexes.
+    return config::enable_parquet_page_index && has_native_page_index_filter(request);
 }
 
 std::shared_ptr<segment_v2::ZoneMap> ParquetStatisticsUtils::MakeZoneMap(
@@ -945,13 +1052,14 @@ std::shared_ptr<segment_v2::ZoneMap> ParquetStatisticsUtils::MakeZoneMap(
 
 ParquetColumnStatistics ParquetStatisticsUtils::TransformColumnStatistics(
         const ParquetColumnSchema& column_schema, const tparquet::Statistics* statistics,
-        int64_t column_value_count, const cctz::time_zone* timezone) {
+        int64_t column_value_count, const cctz::time_zone* timezone, bool null_count_trusted) {
     ParquetColumnStatistics result;
     if (statistics == nullptr || column_value_count < 0) {
         return result;
     }
 
-    if (statistics->__isset.null_count && statistics->null_count > column_value_count) {
+    if (null_count_trusted && statistics->__isset.null_count &&
+        statistics->null_count > column_value_count) {
         // An impossible null count makes all derived min/max and all-null flags untrustworthy;
         // disable pruning instead of turning corrupt footer metadata into false negatives.
         return result;
@@ -959,7 +1067,8 @@ ParquetColumnStatistics ParquetStatisticsUtils::TransformColumnStatistics(
 
     const bool has_null_count = statistics->__isset.null_count && statistics->null_count >= 0;
     const int64_t null_count = has_null_count ? statistics->null_count : 0;
-    const bool has_not_null = has_null_count ? column_value_count > null_count : true;
+    const bool has_not_null =
+            has_null_count && null_count_trusted ? column_value_count > null_count : true;
     const std::string* min_value = statistics->__isset.min_value
                                            ? &statistics->min_value
                                            : (statistics->__isset.min ? &statistics->min : nullptr);
@@ -977,13 +1086,22 @@ ParquetColumnStatistics ParquetStatisticsUtils::TransformColumnStatistics(
     // Footer statistics and page indexes share the same little-endian physical encoding. Reusing
     // one decoder keeps native row-group and page pruning identical for logical types and NaNs.
     if (!build_native_page_statistics(index, column_schema, 0, column_value_count, &result,
-                                      timezone)) {
+                                      timezone, null_count_trusted)) {
         return {};
     }
-    if (!has_null_count) {
+    if (!has_null_count || !null_count_trusted) {
         result.has_null_count = false;
         result.has_null = true;
     }
+    // Accept only an explicit zero in consistent floating statistics. Missing/positive/invalid
+    // counts, impossible null counts, and NaN or unordered bounds cannot establish this proof.
+    const auto physical_type = column_schema.type_descriptor.physical_type;
+    result.has_zero_nan_count =
+            (physical_type == tparquet::Type::FLOAT || physical_type == tparquet::Type::DOUBLE) &&
+            statistics->__isset.nan_count && statistics->nan_count == 0 &&
+            (!statistics->__isset.null_count ||
+             (statistics->null_count >= 0 && statistics->null_count <= column_value_count)) &&
+            (result.has_min_max || !result.has_not_null);
     return result;
 }
 
@@ -1003,6 +1121,49 @@ bool ParquetStatisticsUtils::NativeBloomFilterExcludes(
 }
 
 namespace {
+
+ParquetColumnStatistics native_footer_column_statistics(const tparquet::FileMetaData& metadata,
+                                                        const tparquet::RowGroup& row_group,
+                                                        const ParquetColumnSchema& column_schema,
+                                                        const cctz::time_zone* timezone,
+                                                        bool null_count_trusted) {
+    if (column_schema.leaf_column_id < 0 ||
+        std::cmp_greater_equal(column_schema.leaf_column_id, row_group.columns.size())) {
+        return {};
+    }
+    const auto& chunk = row_group.columns[column_schema.leaf_column_id];
+    if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
+        return {};
+    }
+    const auto& column = chunk.meta_data;
+    const auto statistics = detail::sanitize_native_footer_statistics(
+            column_schema.type_descriptor, column.statistics,
+            detail::has_supported_type_defined_order(metadata, column_schema.leaf_column_id));
+    return ParquetStatisticsUtils::TransformColumnStatistics(
+            column_schema, &statistics, column.num_values, timezone, null_count_trusted);
+}
+
+bool native_footer_has_zero_nan_count(const tparquet::FileMetaData& metadata,
+                                      const tparquet::RowGroup& row_group,
+                                      const ParquetColumnSchema& column_schema,
+                                      const cctz::time_zone* timezone, bool null_count_trusted) {
+    const auto physical = column_schema.type_descriptor.physical_type;
+    if ((physical != tparquet::Type::FLOAT && physical != tparquet::Type::DOUBLE) ||
+        column_schema.leaf_column_id < 0 ||
+        std::cmp_greater_equal(column_schema.leaf_column_id, row_group.columns.size())) {
+        return false;
+    }
+    const auto& chunk = row_group.columns[column_schema.leaf_column_id];
+    // Avoid decoding footer bounds again for integer/string columns and legacy floating files.
+    if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics ||
+        !chunk.meta_data.statistics.__isset.nan_count ||
+        chunk.meta_data.statistics.nan_count != 0) {
+        return false;
+    }
+    return native_footer_column_statistics(metadata, row_group, column_schema, timezone,
+                                           null_count_trusted)
+            .has_zero_nan_count;
+}
 
 void collect_filtered_leaf_ids(const ParquetColumnSchema& column_schema,
                                const format::LocalColumnIndex* projection,
@@ -1041,6 +1202,11 @@ bool variant_metadata_predicate_is_type_safe(const ParquetColumnSchema& column_s
         return false;
     }
     const auto& descriptor = column_schema.type_descriptor;
+    // Raw epoch-day INT32 storage is re-tagged as Variant DATE before residual casts.
+    // Numeric bounds cannot stand in for those DATE comparisons.
+    if (descriptor.is_variant_date) {
+        return false;
+    }
     // An ordinary raw-binary STRING slot preserves its bytes, but Variant reconstruction renders
     // the binary identity before the residual STRING cast and therefore changes the domain.
     return !descriptor.is_string_like || descriptor.is_string_annotation;
@@ -1050,9 +1216,56 @@ bool check_native_statistics(const tparquet::FileMetaData& metadata,
                              const tparquet::RowGroup& row_group,
                              const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
                              const format::FileScanRequest& request,
-                             ParquetPruningStats* pruning_stats, const cctz::time_zone* timezone) {
+                             ParquetPruningStats* pruning_stats, const cctz::time_zone* timezone,
+                             bool null_count_trusted) {
     const auto conjuncts = metadata_pruning_conjuncts(request);
-    const auto slot_indexes = collect_expr_zonemap_slot_indexes(conjuncts);
+    const auto add_column_zonemap = [&](ZoneMapEvalContext* ctx, int slot_index,
+                                        const ParquetColumnSchema* column_schema) {
+        DORIS_CHECK(ctx != nullptr);
+        if (column_schema == nullptr || column_schema->type == nullptr ||
+            !native_metadata_predicate_is_type_safe(*column_schema) ||
+            column_schema->leaf_column_id >= static_cast<int>(row_group.columns.size())) {
+            return;
+        }
+        const auto statistics = native_footer_column_statistics(metadata, row_group, *column_schema,
+                                                                timezone, null_count_trusted);
+        add_slot_zonemap(ctx, slot_index, column_schema->type,
+                         ParquetStatisticsUtils::MakeZoneMap(statistics),
+                         statistics.has_zero_nan_count);
+    };
+
+    VExprContextSPtrs direct_conjuncts;
+    for (const auto& conjunct : conjuncts) {
+        if (conjunct == nullptr || conjunct->root() == nullptr ||
+            !conjunct->root()->can_evaluate_zonemap_filter()) {
+            direct_conjuncts.push_back(conjunct);
+            continue;
+        }
+        const auto probe = expr_zonemap::extract_zonemap_filter_predicate_probe(conjunct->root());
+        if (!probe.has_value() || probe->path.empty()) {
+            direct_conjuncts.push_back(conjunct);
+            continue;
+        }
+        const auto file_column_id = file_column_id_by_block_position(request, probe->slot_index);
+        // Row-group statistics safely summarize every repeated LIST value. Page-index pruning keeps
+        // using top-level leaves because repeated values do not preserve page-to-parent-row bounds.
+        const auto* column_schema =
+                file_column_id.has_value()
+                        ? resolve_metadata_leaf_schema(file_schema, *file_column_id, *probe)
+                        : nullptr;
+        ZoneMapEvalContext nested_ctx;
+        if (column_schema != nullptr &&
+            expr_zonemap::data_types_compatible(column_schema->type, probe->value_type)) {
+            add_column_zonemap(&nested_ctx, probe->slot_index, column_schema);
+        }
+        const auto result = VExprContext::evaluate_zonemap_filter({conjunct}, nested_ctx);
+        accumulate_zonemap_stats(nested_ctx, pruning_stats);
+        if (result == ZoneMapFilterResult::kNoMatch) {
+            return true;
+        }
+    }
+
+    const auto slot_indexes = collect_expr_zonemap_slot_indexes(direct_conjuncts);
     if (slot_indexes.empty()) {
         return false;
     }
@@ -1063,31 +1276,9 @@ bool check_native_statistics(const tparquet::FileMetaData& metadata,
             continue;
         }
         const auto* column_schema = resolve_local_leaf_schema(file_schema, *file_column_id);
-        if (column_schema == nullptr || column_schema->type == nullptr ||
-            !native_metadata_predicate_is_type_safe(*column_schema) ||
-            column_schema->leaf_column_id >= static_cast<int>(row_group.columns.size())) {
-            continue;
-        }
-        const auto& chunk = row_group.columns[column_schema->leaf_column_id];
-        std::shared_ptr<segment_v2::ZoneMap> zone_map;
-        if (chunk.__isset.meta_data) {
-            const auto& column_metadata = chunk.meta_data;
-            std::optional<tparquet::Statistics> safe_statistics;
-            if (column_metadata.__isset.statistics) {
-                safe_statistics = detail::sanitize_native_footer_statistics(
-                        column_schema->type_descriptor, column_metadata.statistics,
-                        detail::has_supported_type_defined_order(metadata,
-                                                                 column_schema->leaf_column_id));
-            }
-            zone_map = ParquetStatisticsUtils::MakeZoneMap(
-                    ParquetStatisticsUtils::TransformColumnStatistics(
-                            *column_schema,
-                            safe_statistics.has_value() ? &*safe_statistics : nullptr,
-                            column_metadata.num_values, timezone));
-        }
-        add_slot_zonemap(&ctx, slot_index, column_schema->type, std::move(zone_map));
+        add_column_zonemap(&ctx, slot_index, column_schema);
     }
-    const auto result = VExprContext::evaluate_zonemap_filter(conjuncts, ctx);
+    const auto result = VExprContext::evaluate_zonemap_filter(direct_conjuncts, ctx);
     accumulate_zonemap_stats(ctx, pruning_stats);
     return result == ZoneMapFilterResult::kNoMatch;
 }
@@ -1095,7 +1286,8 @@ bool check_native_statistics(const tparquet::FileMetaData& metadata,
 bool check_shredded_variant_statistics(
         const tparquet::FileMetaData& metadata, const tparquet::RowGroup& row_group,
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
-        const format::FileScanRequest& request, const cctz::time_zone* timezone) {
+        const format::FileScanRequest& request, const cctz::time_zone* timezone,
+        bool null_count_trusted) {
     for (const auto& conjunct : metadata_pruning_conjuncts(request)) {
         const auto predicate = extract_variant_shredded_predicate(conjunct);
         if (!predicate.has_value()) {
@@ -1104,7 +1296,7 @@ bool check_shredded_variant_statistics(
         const auto shredding = resolve_variant_shredding(file_schema, request, *predicate);
         if (!shredding.has_value() || shredding->typed_value->leaf_column_id < 0 ||
             shredding->typed_value->leaf_column_id >= static_cast<int>(row_group.columns.size()) ||
-            !fallbacks_are_all_null(row_group, shredding->fallback_values) ||
+            !fallback_is_all_null(row_group, *shredding->fallback_value) ||
             !variant_metadata_predicate_is_type_safe(*shredding->typed_value) ||
             !detail::has_supported_type_defined_order(metadata,
                                                       shredding->typed_value->leaf_column_id)) {
@@ -1125,7 +1317,7 @@ bool check_shredded_variant_statistics(
         }
         const auto statistics = ParquetStatisticsUtils::TransformColumnStatistics(
                 *shredding->typed_value, safe_statistics.has_value() ? &*safe_statistics : nullptr,
-                column_metadata.num_values, timezone);
+                column_metadata.num_values, timezone, null_count_trusted);
         const auto normalized =
                 normalize_variant_statistics(*predicate, *shredding->typed_value, statistics);
         if (normalized.has_value() && variant_statistics_exclude(*predicate, *normalized)) {
@@ -1259,8 +1451,58 @@ ParquetRowGroupPruneReason native_dictionary_prune_reason(
     return ParquetRowGroupPruneReason::NONE;
 }
 
-ParquetRowGroupPruneReason native_bloom_filter_prune_reason(
-        const tparquet::RowGroup& row_group,
+Result<std::unique_ptr<native::BlockSplitBloomFilter>> read_row_group_bloom_filter(
+        const tparquet::ColumnChunk& chunk, int row_group_idx, int leaf_column_id,
+        ParquetFileContext* file_context, ParquetPruningStats* pruning_stats) {
+    if (!chunk.meta_data.__isset.bloom_filter_offset) {
+        // A missing Bloom filter is optional even in an encrypted file. Only a present module
+        // must authenticate successfully before it can participate in pruning.
+        if (pruning_stats != nullptr) {
+            ++pruning_stats->bloom_filter_conservative_fallbacks;
+        }
+        return std::unique_ptr<native::BlockSplitBloomFilter>();
+    }
+    std::shared_ptr<ParquetColumnCrypto> crypto;
+    if (file_context->native_metadata != nullptr &&
+        file_context->native_metadata->encryption() != nullptr) {
+        RETURN_IF_ERROR_RESULT(file_context->native_metadata->encryption()->column_crypto(
+                chunk, row_group_idx, leaf_column_id, &crypto));
+    }
+    std::unique_ptr<native::BlockSplitBloomFilter> bloom_filter;
+    Status bloom_status;
+    int64_t timer_sink = 0;
+    {
+        SCOPED_RAW_TIMER(pruning_stats == nullptr ? &timer_sink
+                                                  : &pruning_stats->bloom_filter_read_time);
+        bloom_status =
+                read_native_bloom_filter(chunk.meta_data, file_context->native_file,
+                                         file_context->native_io_ctx, &bloom_filter, crypto.get());
+        if (!bloom_status.ok()) {
+            bloom_filter.reset();
+        }
+    }
+    if (crypto != nullptr && !bloom_status.ok()) {
+        // Authentication failures are query failures, not optional-index misses. Retaining
+        // rows here would hide a swapped or modified Bloom module from the encrypted scan.
+        return unexpected(std::move(bloom_status));
+    }
+    if (bloom_filter == nullptr) {
+        if (pruning_stats != nullptr) {
+            ++pruning_stats->bloom_filter_conservative_fallbacks;
+            if (bloom_status.is<ErrorCode::CORRUPTION>()) {
+                ++pruning_stats->bloom_filter_corrupt_rejections;
+            }
+        }
+        return std::unique_ptr<native::BlockSplitBloomFilter>();
+    }
+    if (pruning_stats != nullptr) {
+        ++pruning_stats->bloom_filter_probe_successes;
+    }
+    return bloom_filter;
+}
+
+Result<ParquetRowGroupPruneReason> native_bloom_filter_prune_reason(
+        const tparquet::RowGroup& row_group, int row_group_idx,
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request, ParquetFileContext* file_context,
         ParquetPruningStats* pruning_stats) {
@@ -1316,9 +1558,7 @@ ParquetRowGroupPruneReason native_bloom_filter_prune_reason(
             continue;
         }
         const auto* column_schema =
-                probe->path.empty()
-                        ? resolve_local_leaf_schema(file_schema, *file_column_id)
-                        : resolve_bloom_filter_leaf_schema(file_schema, *file_column_id, *probe);
+                resolve_metadata_leaf_schema(file_schema, *file_column_id, *probe);
         if (column_schema == nullptr ||
             !expr_zonemap::data_types_compatible(column_schema->type, probe->value_type)) {
             continue;
@@ -1338,30 +1578,14 @@ ParquetRowGroupPruneReason native_bloom_filter_prune_reason(
             }
             continue;
         }
-        std::unique_ptr<native::BlockSplitBloomFilter> bloom_filter;
-        Status bloom_status;
-        int64_t timer_sink = 0;
-        {
-            SCOPED_RAW_TIMER(pruning_stats == nullptr ? &timer_sink
-                                                      : &pruning_stats->bloom_filter_read_time);
-            bloom_status = read_native_bloom_filter(row_group.columns[leaf_column_id].meta_data,
-                                                    file_context->native_file,
-                                                    file_context->native_io_ctx, &bloom_filter);
-            if (!bloom_status.ok()) {
-                bloom_filter.reset();
-            }
+        auto bloom_filter_result = read_row_group_bloom_filter(chunk, row_group_idx, leaf_column_id,
+                                                               file_context, pruning_stats);
+        if (!bloom_filter_result.has_value()) {
+            return unexpected(std::move(bloom_filter_result.error()));
         }
+        auto bloom_filter = std::move(*bloom_filter_result);
         if (bloom_filter == nullptr) {
-            if (pruning_stats != nullptr) {
-                ++pruning_stats->bloom_filter_conservative_fallbacks;
-                if (bloom_status.is<ErrorCode::CORRUPTION>()) {
-                    ++pruning_stats->bloom_filter_corrupt_rejections;
-                }
-            }
             continue;
-        }
-        if (pruning_stats != nullptr) {
-            ++pruning_stats->bloom_filter_probe_successes;
         }
         // Keep at most one decoded payload live while reusing it for every predicate on this leaf.
         for (const auto& probe : leaf_group.probes) {
@@ -1377,21 +1601,25 @@ ParquetRowGroupPruneReason native_bloom_filter_prune_reason(
 int64_t native_requested_compressed_bytes(
         const tparquet::RowGroup& row_group,
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
-        const format::FileScanRequest& request) {
+        const format::FileScanRequest& request, const std::unordered_set<int>* requested_leaf_ids) {
     std::set<int> leaf_column_ids;
-    auto collect_projection = [&](const format::LocalColumnIndex& projection) {
-        const int32_t local_id = projection.local_id();
-        if (local_id < 0 || local_id >= static_cast<int32_t>(file_schema.size()) ||
-            file_schema[local_id] == nullptr) {
-            return;
+    if (requested_leaf_ids != nullptr) {
+        leaf_column_ids.insert(requested_leaf_ids->begin(), requested_leaf_ids->end());
+    } else {
+        auto collect_projection = [&](const format::LocalColumnIndex& projection) {
+            const int32_t local_id = projection.local_id();
+            if (local_id < 0 || local_id >= static_cast<int32_t>(file_schema.size()) ||
+                file_schema[local_id] == nullptr) {
+                return;
+            }
+            collect_filtered_leaf_ids(*file_schema[local_id], &projection, &leaf_column_ids);
+        };
+        for (const auto& projection : request.predicate_columns) {
+            collect_projection(projection);
         }
-        collect_filtered_leaf_ids(*file_schema[local_id], &projection, &leaf_column_ids);
-    };
-    for (const auto& projection : request.predicate_columns) {
-        collect_projection(projection);
-    }
-    for (const auto& projection : request.non_predicate_columns) {
-        collect_projection(projection);
+        for (const auto& projection : request.non_predicate_columns) {
+            collect_projection(projection);
+        }
     }
     int64_t bytes = 0;
     for (const int leaf_column_id : leaf_column_ids) {
@@ -1416,7 +1644,7 @@ Status select_row_groups_by_metadata(
         ParquetPruningStats* pruning_stats, const cctz::time_zone* timezone,
         const RuntimeState* runtime_state, ParquetFileContext* file_context,
         const ParquetColumnReaderProfile& column_reader_profile,
-        ParquetMetadataProbeMode probe_mode) {
+        ParquetMetadataProbeMode probe_mode, const std::unordered_set<int>* requested_leaf_ids) {
     int64_t timer_sink = 0;
     SCOPED_RAW_TIMER(pruning_stats == nullptr ? &timer_sink
                                               : &pruning_stats->row_group_filter_time);
@@ -1435,6 +1663,9 @@ Status select_row_groups_by_metadata(
                                           DORIS_CHECK(column != nullptr);
                                           return column->contains_variant;
                                       });
+    const bool null_count_trusted =
+            native::parquet_reader_compat(metadata.__isset.created_by ? metadata.created_by : "")
+                    .null_count_trusted;
     selected_row_groups->reserve(candidate_size);
     for (size_t candidate_idx = 0; candidate_idx < candidate_size; ++candidate_idx) {
         const int row_group_idx = candidate_row_groups == nullptr
@@ -1460,21 +1691,30 @@ Status select_row_groups_by_metadata(
         if (probe_mode != ParquetMetadataProbeMode::EXPENSIVE_ONLY &&
             has_expr_zonemap_filter(request, runtime_state) &&
             (check_native_statistics(metadata, row_group, file_schema, request, pruning_stats,
-                                     timezone) ||
-             (contains_variant && check_shredded_variant_statistics(
-                                          metadata, row_group, file_schema, request, timezone)))) {
+                                     timezone, null_count_trusted) ||
+             (contains_variant &&
+              check_shredded_variant_statistics(metadata, row_group, file_schema, request, timezone,
+                                                null_count_trusted)))) {
             prune_reason = ParquetRowGroupPruneReason::STATISTICS;
         }
+        // Dictionary probes currently treat reader errors as optional misses. Keep encrypted
+        // dictionaries on the ordinary decode path, where an authentication error fails the scan.
         if (probe_mode != ParquetMetadataProbeMode::FOOTER_ONLY &&
-            prune_reason == ParquetRowGroupPruneReason::NONE) {
+            prune_reason == ParquetRowGroupPruneReason::NONE &&
+            (file_context == nullptr || file_context->native_metadata == nullptr ||
+             file_context->native_metadata->encryption() == nullptr)) {
             prune_reason =
                     native_dictionary_prune_reason(row_group, row_group_idx, file_schema, request,
                                                    timezone, file_context, column_reader_profile);
         }
         if (probe_mode != ParquetMetadataProbeMode::FOOTER_ONLY &&
             prune_reason == ParquetRowGroupPruneReason::NONE && enable_bloom_filter) {
-            prune_reason = native_bloom_filter_prune_reason(row_group, file_schema, request,
-                                                            file_context, pruning_stats);
+            auto bloom_reason = native_bloom_filter_prune_reason(
+                    row_group, row_group_idx, file_schema, request, file_context, pruning_stats);
+            if (!bloom_reason.has_value()) {
+                return std::move(bloom_reason).error();
+            }
+            prune_reason = *bloom_reason;
         }
         if (prune_reason == ParquetRowGroupPruneReason::NONE) {
             selected_row_groups->push_back(row_group_idx);
@@ -1482,8 +1722,8 @@ Status select_row_groups_by_metadata(
         }
         if (pruning_stats != nullptr) {
             pruning_stats->filtered_group_rows += row_group.num_rows;
-            pruning_stats->filtered_bytes +=
-                    native_requested_compressed_bytes(row_group, file_schema, request);
+            pruning_stats->filtered_bytes += native_requested_compressed_bytes(
+                    row_group, file_schema, request, requested_leaf_ids);
             if (prune_reason == ParquetRowGroupPruneReason::STATISTICS) {
                 ++pruning_stats->filtered_row_groups_by_statistics;
             } else if (prune_reason == ParquetRowGroupPruneReason::DICTIONARY) {
@@ -1644,6 +1884,16 @@ bool set_native_page_scalar_min_max(const tparquet::ColumnIndex& column_index,
     }
     const auto min_value = unaligned_load<ValueType>(column_index.min_values[page_idx].data());
     const auto max_value = unaligned_load<ValueType>(column_index.max_values[page_idx].data());
+    if constexpr (std::is_same_v<ValueType, int32_t>) {
+        if (remove_nullable(column_schema.type)->get_primitive_type() == TYPE_DATEV2 &&
+            !epoch_days_range_is_representable(min_value, max_value)) {
+            // An invalid interior DATE errors in strict mode and becomes NULL otherwise.
+            // Neither min/max nor physical null counts prove the materialized result here.
+            // Retain this page without discarding usable statistics on the other pages.
+            *page_statistics = {};
+            return true;
+        }
+    }
     if constexpr (std::is_integral_v<ValueType>) {
         if (remove_nullable(column_schema.type)->get_primitive_type() == TYPE_TIMEV2) {
             int64_t units_per_day = 0;
@@ -1717,7 +1967,7 @@ bool set_native_page_boolean_min_max(const tparquet::ColumnIndex& column_index,
 bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
                                   const ParquetColumnSchema& column_schema, size_t page_idx,
                                   int64_t page_rows, ParquetColumnStatistics* page_statistics,
-                                  const cctz::time_zone* timezone) {
+                                  const cctz::time_zone* timezone, bool null_count_trusted) {
     DORIS_CHECK(page_statistics != nullptr);
     *page_statistics = {};
     if (!column_index.__isset.null_counts || page_idx >= column_index.null_pages.size() ||
@@ -1726,14 +1976,14 @@ bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
     }
     const int64_t null_count = column_index.null_counts[page_idx];
     const bool all_null = column_index.null_pages[page_idx];
-    if (page_rows < 0 || null_count < 0 || null_count > page_rows ||
-        all_null != (null_count == page_rows)) {
+    if (page_rows < 0 || (null_count_trusted && (null_count < 0 || null_count > page_rows ||
+                                                 all_null != (null_count == page_rows)))) {
         // The caller supplies the exact flat page or row-group span. Contradictory optional null
         // metadata must disable pruning instead of turning a partial span into an all-null proof.
         return false;
     }
-    page_statistics->has_null_count = true;
-    page_statistics->has_null = null_count > 0;
+    page_statistics->has_null_count = null_count_trusted;
+    page_statistics->has_null = !null_count_trusted || null_count > 0;
     page_statistics->has_not_null = !all_null;
     if (!page_statistics->has_not_null) {
         return true;
@@ -1805,18 +2055,21 @@ RowRange native_page_row_range(const tparquet::OffsetIndex& offset_index, size_t
 class NativePageIndexPredicateEvaluator {
 public:
     NativePageIndexPredicateEvaluator(
-            const tparquet::FileMetaData& metadata,
+            const tparquet::FileMetaData& metadata, const tparquet::RowGroup& row_group,
             const std::unordered_map<int, NativeParquetPageIndex>& page_indexes,
             const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
             const format::FileScanRequest& request, int64_t row_group_rows,
-            ParquetPruningStats* pruning_stats, const cctz::time_zone* timezone)
+            ParquetPruningStats* pruning_stats, const cctz::time_zone* timezone,
+            bool null_count_trusted)
             : _metadata(metadata),
+              _row_group(row_group),
               _page_indexes(page_indexes),
               _file_schema(file_schema),
               _request(request),
               _row_group_rows(row_group_rows),
               _pruning_stats(pruning_stats),
-              _timezone(timezone) {}
+              _timezone(timezone),
+              _null_count_trusted(null_count_trusted) {}
 
     std::optional<std::vector<RowRange>> evaluate(const VExprSPtr& expr) const {
         if (expr == nullptr || !expr->can_evaluate_zonemap_filter()) {
@@ -1834,6 +2087,7 @@ public:
 private:
     struct SlotPageZoneMaps {
         DataTypePtr data_type;
+        bool has_zero_nan_count = false;
         std::vector<RowRange> ranges;
         std::vector<std::shared_ptr<segment_v2::ZoneMap>> zone_maps;
     };
@@ -1886,7 +2140,8 @@ private:
         std::vector<RowRange> ranges;
         for (size_t page_idx = 0; page_idx < pages->ranges.size(); ++page_idx) {
             ZoneMapEvalContext ctx;
-            add_slot_zonemap(&ctx, slot_index, pages->data_type, pages->zone_maps[page_idx]);
+            add_slot_zonemap(&ctx, slot_index, pages->data_type, pages->zone_maps[page_idx],
+                             pages->has_zero_nan_count);
             if (expr->evaluate_zonemap_filter(ctx) != ZoneMapFilterResult::kNoMatch) {
                 append_row_range(pages->ranges[page_idx], &ranges);
             }
@@ -1921,6 +2176,10 @@ private:
         const auto& indexes = index_it->second;
         SlotPageZoneMaps pages;
         pages.data_type = column_schema->type;
+        // The owning column chunk's zero covers all its pages. A count from another row group or
+        // column would be unsafe, e.g. if this column has finite bounds but also contains a NaN.
+        pages.has_zero_nan_count = native_footer_has_zero_nan_count(
+                _metadata, _row_group, *column_schema, _timezone, _null_count_trusted);
         pages.ranges.reserve(indexes.offset_index.page_locations.size());
         pages.zone_maps.reserve(indexes.offset_index.page_locations.size());
         for (size_t page_idx = 0; page_idx < indexes.offset_index.page_locations.size();
@@ -1929,7 +2188,8 @@ private:
                     native_page_row_range(indexes.offset_index, page_idx, _row_group_rows);
             ParquetColumnStatistics statistics;
             if (!build_native_page_statistics(indexes.column_index, *column_schema, page_idx,
-                                              page_range.length, &statistics, _timezone)) {
+                                              page_range.length, &statistics, _timezone,
+                                              _null_count_trusted)) {
                 _slot_page_zone_maps.emplace(slot_index, std::nullopt);
                 return nullptr;
             }
@@ -1941,12 +2201,14 @@ private:
     }
 
     const tparquet::FileMetaData& _metadata;
+    const tparquet::RowGroup& _row_group;
     const std::unordered_map<int, NativeParquetPageIndex>& _page_indexes;
     const std::vector<std::unique_ptr<ParquetColumnSchema>>& _file_schema;
     const format::FileScanRequest& _request;
     int64_t _row_group_rows;
     ParquetPruningStats* _pruning_stats;
     const cctz::time_zone* _timezone;
+    bool _null_count_trusted;
     mutable std::unordered_map<int, std::optional<SlotPageZoneMaps>> _slot_page_zone_maps;
 };
 
@@ -1976,6 +2238,9 @@ Status select_row_group_ranges_by_native_page_index(
     if (pruning_stats != nullptr) {
         ++pruning_stats->page_index_read_calls;
     }
+    const bool null_count_trusted =
+            native::parquet_reader_compat(metadata.__isset.created_by ? metadata.created_by : "")
+                    .null_count_trusted;
 
     std::map<int, VExprContextSPtrs> conjuncts_by_slot;
     VExprContextSPtrs multi_slot_conjuncts;
@@ -2005,6 +2270,8 @@ Status select_row_group_ranges_by_native_page_index(
             continue;
         }
         const auto& indexes = index_it->second;
+        const bool has_zero_nan_count = native_footer_has_zero_nan_count(
+                metadata, row_group, *column_schema, timezone, null_count_trusted);
         std::vector<RowRange> filter_ranges;
         bool usable = true;
         for (size_t page_idx = 0; page_idx < indexes.offset_index.page_locations.size();
@@ -2013,13 +2280,14 @@ Status select_row_group_ranges_by_native_page_index(
                     native_page_row_range(indexes.offset_index, page_idx, row_group_rows);
             ParquetColumnStatistics statistics;
             if (!build_native_page_statistics(indexes.column_index, *column_schema, page_idx,
-                                              page_range.length, &statistics, timezone)) {
+                                              page_range.length, &statistics, timezone,
+                                              null_count_trusted)) {
                 usable = false;
                 break;
             }
             ZoneMapEvalContext ctx;
             add_slot_zonemap(&ctx, slot_index, column_schema->type,
-                             ParquetStatisticsUtils::MakeZoneMap(statistics));
+                             ParquetStatisticsUtils::MakeZoneMap(statistics), has_zero_nan_count);
             if (VExprContext::evaluate_zonemap_filter(conjuncts, ctx) !=
                 ZoneMapFilterResult::kNoMatch) {
                 append_row_range(page_range, &filter_ranges);
@@ -2039,8 +2307,9 @@ Status select_row_group_ranges_by_native_page_index(
         }
     }
 
-    NativePageIndexPredicateEvaluator evaluator(metadata, page_indexes, file_schema, request,
-                                                row_group_rows, pruning_stats, timezone);
+    NativePageIndexPredicateEvaluator evaluator(metadata, row_group, page_indexes, file_schema,
+                                                request, row_group_rows, pruning_stats, timezone,
+                                                null_count_trusted);
     for (const auto& conjunct : multi_slot_conjuncts) {
         auto conjunct_ranges = evaluator.evaluate(conjunct->root());
         if (!conjunct_ranges.has_value()) {
@@ -2063,7 +2332,7 @@ Status select_row_group_ranges_by_native_page_index(
         }
         const auto shredding = resolve_variant_shredding(file_schema, request, *predicate);
         if (!shredding.has_value() || shredding->typed_value->leaf_column_id < 0 ||
-            !fallbacks_are_all_null(row_group, shredding->fallback_values) ||
+            !fallback_is_all_null(row_group, *shredding->fallback_value) ||
             !variant_metadata_predicate_is_type_safe(*shredding->typed_value) ||
             !detail::has_supported_type_defined_order(metadata,
                                                       shredding->typed_value->leaf_column_id)) {
@@ -2082,7 +2351,8 @@ Status select_row_group_ranges_by_native_page_index(
                     native_page_row_range(indexes.offset_index, page_idx, row_group_rows);
             ParquetColumnStatistics statistics;
             if (!build_native_page_statistics(indexes.column_index, *shredding->typed_value,
-                                              page_idx, page_range.length, &statistics, timezone)) {
+                                              page_idx, page_range.length, &statistics, timezone,
+                                              null_count_trusted)) {
                 usable = false;
                 break;
             }

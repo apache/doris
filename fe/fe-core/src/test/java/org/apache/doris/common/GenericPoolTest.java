@@ -40,12 +40,6 @@ import org.apache.doris.thrift.TPythonPackageInfo;
 import org.apache.doris.thrift.TQueryIngestBinlogRequest;
 import org.apache.doris.thrift.TQueryIngestBinlogResult;
 import org.apache.doris.thrift.TRoutineLoadTask;
-import org.apache.doris.thrift.TScanBatchResult;
-import org.apache.doris.thrift.TScanCloseParams;
-import org.apache.doris.thrift.TScanCloseResult;
-import org.apache.doris.thrift.TScanNextBatchParams;
-import org.apache.doris.thrift.TScanOpenParams;
-import org.apache.doris.thrift.TScanOpenResult;
 import org.apache.doris.thrift.TSnapshotRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStreamLoadRecordResult;
@@ -62,10 +56,10 @@ import org.apache.commons.pool2.impl.GenericKeyedObjectPoolConfig;
 import org.apache.thrift.TException;
 import org.apache.thrift.TProcessor;
 import org.apache.thrift.transport.TSocket;
-import org.junit.AfterClass;
-import org.junit.Assert;
-import org.junit.BeforeClass;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.List;
@@ -86,7 +80,7 @@ public class GenericPoolTest {
         }
     }
 
-    @BeforeClass
+    @BeforeAll
     public static void beforeClass() throws IOException {
         try {
             GenericKeyedObjectPoolConfig config = new GenericKeyedObjectPoolConfig();
@@ -110,7 +104,7 @@ public class GenericPoolTest {
         }
     }
 
-    @AfterClass
+    @AfterAll
     public static void afterClass() throws IOException {
         close();
     }
@@ -167,21 +161,6 @@ public class GenericPoolTest {
         @Override
         public TStatus submitRoutineLoadTask(List<TRoutineLoadTask> tasks) throws TException {
             // TODO Auto-generated method stub
-            return null;
-        }
-
-        @Override
-        public TScanOpenResult openScanner(TScanOpenParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanBatchResult getNext(TScanNextBatchParams params) throws TException {
-            return null;
-        }
-
-        @Override
-        public TScanCloseResult closeScanner(TScanCloseParams params) throws TException {
             return null;
         }
 
@@ -282,15 +261,15 @@ public class GenericPoolTest {
             flag = true;
             // pass
         } catch (Exception e) {
-            Assert.fail();
+            Assertions.fail();
         }
-        Assert.assertTrue(flag);
+        Assertions.assertTrue(flag);
 
         // fourth success, because we drop the object1
         backendService.returnObject(address, object1);
         object3 = null;
         object3 = backendService.borrowObject(address);
-        Assert.assertTrue(object3 != null);
+        Assertions.assertTrue(object3 != null);
 
         backendService.returnObject(address, object2);
         backendService.returnObject(address, object3);
@@ -304,15 +283,15 @@ public class GenericPoolTest {
 
         // Verify the high timeout is set
         TSocket socket = (TSocket) client.getOutputProtocol().getTransport();
-        Assert.assertTrue(socket.isOpen());
+        Assertions.assertTrue(socket.isOpen());
 
         // reopen should succeed and restore the provided timeout
         int savedConnectTimeout = Config.thrift_rpc_connect_timeout_ms;
         Config.thrift_rpc_connect_timeout_ms = 5000;
         try {
             boolean ok = backendService.reopen(client, 60000);
-            Assert.assertTrue(ok);
-            Assert.assertTrue(client.getOutputProtocol().getTransport().isOpen());
+            Assertions.assertTrue(ok);
+            Assertions.assertTrue(client.getOutputProtocol().getTransport().isOpen());
         } finally {
             Config.thrift_rpc_connect_timeout_ms = savedConnectTimeout;
         }
@@ -329,8 +308,8 @@ public class GenericPoolTest {
         Config.thrift_rpc_connect_timeout_ms = 5000;
         try {
             boolean ok = backendService.reopen(client);
-            Assert.assertTrue(ok);
-            Assert.assertTrue(client.getOutputProtocol().getTransport().isOpen());
+            Assertions.assertTrue(ok);
+            Assertions.assertTrue(client.getOutputProtocol().getTransport().isOpen());
         } finally {
             Config.thrift_rpc_connect_timeout_ms = savedConnectTimeout;
         }
@@ -348,11 +327,11 @@ public class GenericPoolTest {
 
         // reopenOrClear should succeed and NOT clear the pool
         boolean ok = backendService.reopenOrClear(address, client1, 60000);
-        Assert.assertTrue(ok);
+        Assertions.assertTrue(ok);
 
         // The other idle connection should still be available
         BackendService.Client client3 = backendService.borrowObject(address);
-        Assert.assertNotNull(client3);
+        Assertions.assertNotNull(client3);
 
         backendService.returnObject(address, client1);
         backendService.returnObject(address, client3);
@@ -377,12 +356,69 @@ public class GenericPoolTest {
             // For now just verify the API contract: reopenOrClear calls clearPool on the given address.
             boolean ok = backendService.reopenOrClear(address, client2, 60000);
             // reopen to the same running server should succeed
-            Assert.assertTrue(ok);
+            Assertions.assertTrue(ok);
         } finally {
             Config.thrift_rpc_connect_timeout_ms = savedConnectTimeout;
         }
 
         backendService.returnObject(address, client2);
+    }
+
+    @Test
+    public void testReopenOrClearReopensUnderThriftTls() {
+        // The built-in TLS transport (TlsThriftSocket) opens a fresh authenticated socket on every open(),
+        // so a stale pooled client is reopened in place under TLS exactly as it is in plaintext.
+        boolean oldEnableTls = Config.enable_tls;
+        String oldExcludedProtocols = Config.tls_excluded_protocols;
+        try {
+            ClearTrackingGenericPool pool = new ClearTrackingGenericPool();
+            TNetworkAddress address = new TNetworkAddress(ip, port);
+            Config.enable_tls = true;
+            Config.tls_excluded_protocols = "";
+
+            Assertions.assertTrue(pool.reopenOrClear(address, null, 60000));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+
+            pool.reset();
+            Assertions.assertTrue(pool.reopenOrClear(address, null));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+        } finally {
+            Config.enable_tls = oldEnableTls;
+            Config.tls_excluded_protocols = oldExcludedProtocols;
+        }
+    }
+
+    private static class ClearTrackingGenericPool extends GenericPool<BackendService.Client> {
+        private TNetworkAddress clearedAddress;
+        private boolean reopenCalled;
+
+        ClearTrackingGenericPool() {
+            super("BackendService", new GenericKeyedObjectPoolConfig(), 0);
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object, int timeoutMs) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public void clearPool(TNetworkAddress addr) {
+            clearedAddress = addr;
+        }
+
+        void reset() {
+            clearedAddress = null;
+            reopenCalled = false;
+        }
     }
 
     @Test
@@ -395,8 +431,8 @@ public class GenericPoolTest {
         Config.thrift_rpc_connect_timeout_ms = 0;
         try {
             boolean ok = backendService.reopen(client, 60000);
-            Assert.assertTrue(ok);
-            Assert.assertTrue(client.getOutputProtocol().getTransport().isOpen());
+            Assertions.assertTrue(ok);
+            Assertions.assertTrue(client.getOutputProtocol().getTransport().isOpen());
         } finally {
             Config.thrift_rpc_connect_timeout_ms = savedConnectTimeout;
         }
@@ -415,7 +451,7 @@ public class GenericPoolTest {
         } catch (NullPointerException e) {
             flag = true;
         }
-        Assert.assertTrue(flag);
+        Assertions.assertTrue(flag);
         flag = false;
         // return twice
         object = backendService.borrowObject(address);
@@ -425,6 +461,6 @@ public class GenericPoolTest {
         } catch (java.lang.IllegalStateException e) {
             flag = true;
         }
-        Assert.assertTrue(flag);
+        Assertions.assertTrue(flag);
     }
 }

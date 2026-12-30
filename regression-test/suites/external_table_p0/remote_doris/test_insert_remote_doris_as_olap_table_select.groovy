@@ -16,6 +16,7 @@
 // under the License.
 
 suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,external_docker,external_docker_doris") {
+    def variantV2Function = "parse_to_variant"
     String remote_doris_host = context.config.otherConfigs.get("extArrowFlightSqlHost")
     String remote_doris_arrow_port = context.config.otherConfigs.get("extArrowFlightSqlPort")
     String remote_doris_http_port = context.config.otherConfigs.get("extArrowFlightHttpPort")
@@ -85,6 +86,20 @@ suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,extern
                 'use_arrow_flight' = 'false'
         );
     """
+
+    if (sql("SHOW FRONTEND CONFIG LIKE '%enable_feature_changelog'").any { it[1] == "true" }) {
+        sql """CREATE TABLE `${db_name}`.`remote_changelog_target` (k INT, v INT)
+               DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+               PROPERTIES ("replication_num" = "1", "changelog.enable" = "true")"""
+        test {
+            sql "INSERT INTO `${catalog_name}`.`${db_name}`.`remote_changelog_target` VALUES (1, 2)"
+            exception "Writing to a changelog-enabled table through a Doris catalog is not supported"
+        }
+        test {
+            sql "INSERT INTO `${catalog_name}`.`${db_name}`.`remote_changelog_target` SELECT 1, 2 WHERE FALSE"
+            exception "Writing to a changelog-enabled table through a Doris catalog is not supported"
+        }
+    }
 
     sql """
         INSERT INTO `${catalog_name}`.`${db_name}`.`test_remote_doris_all_types_select_t` values('2025-05-18 01:00:00.000', true, -128, -32768, -2147483648, -9223372036854775808, -1234567890123456790, -123.456, -123456.789, -123457, -123456789012346, -1234567890123456789012345678, '1970-01-01', '0000-01-01 00:00:00', 'A', 'Hello', 'Hello, Doris!', '["apple", "banana", "orange"]', {"Emily":101,"age":25} , {11, 3.14, "Emily"})
@@ -308,7 +323,7 @@ suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,extern
         (2,'2023-01-02','reason2'),
         (3,'2023-01-03','reason3');
     """
- 
+
     sql """
         CREATE TABLE `${db_name}`.`right_remote_table_partition` (
           log_time        DATE       NOT NULL,
@@ -361,12 +376,13 @@ suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,extern
     """
     sql """
         INSERT INTO `${catalog_name}`.`${db_name}`.`remote_json_variant` VALUES
-        (1,'{"id":1,"message":"hello"}','{"id":1,"message":"hello","tags":["tag1","tag2"]}'),
-        (2,'{"id":2,"message":"world"}','{"id":2,"message":"world","tags":["tag3","tag4"]}'),
-        (3,'{"id":3,"message":"doris"}','{"id":3,"message":"doris","tags":["tag5","tag6"]}');
+        (1,'{"id":1,"message":"hello"}',${variantV2Function}('{"id":1,"message":"hello","tags":["tag1","tag2"]}')),
+        (2,'{"id":2,"message":"world"}',${variantV2Function}('{"id":2,"message":"world","tags":["tag3","tag4"]}')),
+        (3,'{"id":3,"message":"doris"}',${variantV2Function}('{"id":3,"message":"doris","tags":["tag5","tag6"]}'));
     """
     qt_json_variant """
-        select id, c_json, c_variant from `${catalog_name}`.`${db_name}`.`remote_json_variant` order by id
+        select id, c_json, json_parse(cast(c_variant as string))
+        from `${catalog_name}`.`${db_name}`.`remote_json_variant` order by id
     """
     qt_json_variant_function """
         select id,  JSON_EXTRACT_INT(c_json, '\$.id') as json_id, cast(c_variant['message'] as string) as v_msg from `${catalog_name}`.`${db_name}`.`remote_json_variant` order by id
@@ -445,7 +461,7 @@ suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,extern
     """
 
     sql """
-        INSERT INTO `${catalog_name}`.`${db_name}`.`remote_table_unique_mor` 
+        INSERT INTO `${catalog_name}`.`${db_name}`.`remote_table_unique_mor`
         select * from `${catalog_name}`.`${db_name}`.`right_remote_table_unique`
     """
 
@@ -486,7 +502,7 @@ suite("test_insert_remote_doris_as_olap_table_select", "p0,external,doris,extern
             join `${catalog_name}`.`${db_name}`.`right_remote_table_aggregate` b on a.`log_type` = b.`log_type` group by b.`log_type` order by b.`log_type`
     """
 
-   
+
     sql """ DROP CATALOG IF EXISTS `${catalog_name}` """
 
     def catalog_name2 = "test_insert_remote_doris_arrow_flight_catalog_not_support"

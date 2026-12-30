@@ -22,17 +22,24 @@ import java.util.UUID
 // default Apache Doris CI pipeline, so the case can be skipped or may not run
 // end-to-end there. That is expected. The case still serves as a valuable
 // reference for manual validation of the table-names refresh non-blocking behavior.
-suite("test_jdbc_refresh_catalog_table_names_refresh_non_blocking", "p0,external") {
+// It is therefore opt-in: set enableJdbcRefreshNonBlockingTest=true in
+// regression-conf.groovy to run it. It is nonConcurrent because it injects FE
+// debug points.
+suite("test_jdbc_refresh_catalog_table_names_refresh_non_blocking", "p0,external,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
+        return
+    }
+    // Manual validation only (see above): no regression pipeline sets this switch.
+    String manualEnabled = context.config.otherConfigs.get("enableJdbcRefreshNonBlockingTest")
+    if (manualEnabled == null || !manualEnabled.equalsIgnoreCase("true")) {
+        logger.info("skip: enableJdbcRefreshNonBlockingTest is not true (manual validation case)")
         return
     }
 
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String mysqlPort = context.config.otherConfigs.get("mysql_57_port")
-    String s3Endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driverUrl = "https://${bucket}.${s3Endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driverUrl = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String nameSuffix = UUID.randomUUID().toString().replace("-", "")
     String catalogName = "jdbc_table_names_refresh_" + nameSuffix
     String remoteDbName = "jdbc_table_names_refresh_db_" + nameSuffix.substring(0, 12)

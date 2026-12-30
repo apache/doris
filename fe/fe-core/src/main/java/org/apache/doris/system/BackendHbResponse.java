@@ -51,6 +51,16 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean isShutDown = false;
     // The physical memory available for use by BE.
     private long beMemory = 0;
+    @SerializedName("supportsPaimonRustReader")
+    private boolean supportsPaimonRustReader;
+    @SerializedName("supportsNativeFileEncryption")
+    private boolean supportsNativeFileEncryption;
+    @SerializedName("supportsLanceApproxMode")
+    private boolean supportsLanceApproxMode;
+    @SerializedName("nativeFileEncryptionVersion")
+    private int nativeFileEncryptionVersion;
+    @SerializedName("supportsNativeAvroReader")
+    private boolean supportsNativeAvroReader;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -150,6 +160,46 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public long getBeMemory() {
         return beMemory;
+    }
+
+    public boolean isPaimonRustReaderSupported() {
+        return supportsPaimonRustReader;
+    }
+
+    public void setPaimonRustReaderSupported(boolean supported) {
+        this.supportsPaimonRustReader = supported;
+    }
+
+    public boolean isLanceApproxModeSupported() {
+        return supportsLanceApproxMode;
+    }
+
+    public void setLanceApproxModeSupported(boolean supported) {
+        this.supportsLanceApproxMode = supported;
+    }
+
+    public boolean isNativeFileEncryptionSupported() {
+        return supportsNativeFileEncryption;
+    }
+
+    public int getNativeFileEncryptionVersion() {
+        return nativeFileEncryptionVersion;
+    }
+
+    public void setNativeFileEncryptionVersion(int version) {
+        nativeFileEncryptionVersion = version;
+    }
+
+    public boolean isNativeAvroReaderSupported() {
+        return supportsNativeAvroReader;
+    }
+
+    public void setNativeAvroReaderSupported(boolean supported) {
+        supportsNativeAvroReader = supported;
+    }
+
+    public void setNativeFileEncryptionSupported(boolean supported) {
+        supportsNativeFileEncryption = supported;
     }
 
     @Override

@@ -70,6 +70,9 @@ suite("test_external_sql_block_rule", "p0,external") {
     assertEquals("4", baseRows[3][0].toString())
     assertEquals("y", baseRows[3][3].toString())
 
+    // Cardinality limits need a known estimate; a cold file listing has no complete size hint.
+    sql """analyze table ${catalog_name}.${db_name}.${table_name} (id) with sync"""
+
     // Clean up existing rules and users
     sql """drop sql_block_rule if exists hive_partition_rule"""
     sql """drop sql_block_rule if exists hive_split_rule"""
@@ -147,6 +150,13 @@ suite("test_external_sql_block_rule", "p0,external") {
     connect('hive_block_user3', '', context.config.jdbcUrl) {
         test {
             sql """select * from ${catalog_name}.${db_name}.${table_name} order by id limit 10;"""
+            exception """sql hits sql block rule: hive_cardinality_rule, reach cardinality : 3"""
+        }
+        // A scan limit below or at the rule threshold should allow the query.
+        sql """select * from ${catalog_name}.${db_name}.${table_name} limit 1"""
+        // The aggregate still needs to scan all input rows. Its LIMIT only bounds the output.
+        test {
+            sql """select sum(id) from ${catalog_name}.${db_name}.${table_name} limit 1"""
             exception """sql hits sql block rule: hive_cardinality_rule, reach cardinality : 3"""
         }
         // Test EXPLAIN should not be blocked

@@ -22,7 +22,9 @@
 
 #include <ctype.h>
 #include <fmt/format.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
+#include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 #include <string.h>
 
@@ -246,5 +248,33 @@ size_t DataTypeStruct::get_size_of_value_in_memory() const {
     }
     return res;
 }
+
+void DataTypeStruct::to_protobuf(PTypeDesc* ptype, PTypeNode* node,
+                                 PScalarType* scalar_type) const {
+    node->set_type(TTypeNodeType::STRUCT);
+    for (size_t i = 0; i < elems.size(); ++i) {
+        auto field = node->add_struct_fields();
+        field->set_name(get_element_name(i));
+        field->set_contains_null(elems[i]->is_nullable());
+    }
+    for (const auto& child : elems) {
+        child->to_protobuf(ptype);
+    }
+}
+
+#ifdef BE_TEST
+void DataTypeStruct::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    node.type = TTypeNodeType::STRUCT;
+    node.__set_struct_fields(std::vector<TStructField>());
+    for (size_t i = 0; i < get_elements().size(); i++) {
+        node.struct_fields.push_back(TStructField());
+        node.struct_fields.back().name = get_element_name(i);
+        node.struct_fields.back().contains_null = get_element(i)->is_nullable();
+    }
+    for (size_t i = 0; i < get_elements().size(); i++) {
+        get_element(i)->to_thrift(thrift_type);
+    }
+}
+#endif
 
 } // namespace doris

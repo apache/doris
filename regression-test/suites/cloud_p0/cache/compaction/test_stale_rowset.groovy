@@ -39,7 +39,7 @@ suite("test_stale_rowset") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func
@@ -51,24 +51,7 @@ suite("test_stale_rowset") {
     }
 
     backend_id = backendId_to_backendIP.keySet()[0]
-    StringBuilder showConfigCommand = new StringBuilder();
-    Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-    def protocol = enableTls ? "https" : "http" 
-    showConfigCommand.append("curl -X GET ${protocol}://")
-    showConfigCommand.append(backendId_to_backendIP.get(backend_id))
-    showConfigCommand.append(":")
-    showConfigCommand.append(backendId_to_backendHttpPort.get(backend_id))
-    showConfigCommand.append("/api/show_config")
-    if (enableTls) {
-        showConfigCommand.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-        showConfigCommand.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-        showConfigCommand.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-    }
-    logger.info(showConfigCommand.toString())
-    def process = showConfigCommand.toString().execute()
-    int code = process.waitFor()
-    String err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-    String out = process.getText()
+    def (code, out, err) = show_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
     logger.info("Show config: code=" + code + ", out=" + out + ", err=" + err)
     assertEquals(code, 0)
     def configList = parseJson(out.trim())
@@ -132,7 +115,7 @@ suite("test_stale_rowset") {
                 sb.append("/vars/*file_cache_cache_size")
                 String command = sb.toString()
                 logger.info(command);
-                process = command.execute()
+                def process = command.execute()
                 code = process.waitFor()
                 err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
                 out = process.getText()
@@ -171,13 +154,20 @@ suite("test_stale_rowset") {
     select count(*) from ${tableName};
     """
 
-    sleep(60000);
-    def backendIdToAfterCompactionCacheSize = getCurCacheSize()
-    for (String[] backend in backends) {
-        if (backend[9].equals("true") && backend[19].contains("regression_cluster_name1")) {
-            assertTrue(backendIdToAfterLoadCacheSize.get(backend[0]) >
-                backendIdToAfterCompactionCacheSize.get(backend[0]))
+    // The cache of the input rowsets is removed only when the BE sweeps the stale rowsets, and the
+    // file_cache_cache_size metric is refreshed every few seconds after that. So poll until it
+    // shrinks instead of reading it once after a fixed wait.
+    def backendIdToAfterCompactionCacheSize = [:]
+    def shrunk = false
+    long deadline = System.currentTimeMillis() + 180000
+    while (!shrunk && System.currentTimeMillis() < deadline) {
+        sleep(5000)
+        backendIdToAfterCompactionCacheSize = getCurCacheSize()
+        shrunk = backendIdToAfterLoadCacheSize.every { id, size ->
+            size > backendIdToAfterCompactionCacheSize.get(id)
         }
     }
+    assertTrue(shrunk, "file cache did not shrink after compaction, after load: " +
+            "${backendIdToAfterLoadCacheSize}, after compaction: ${backendIdToAfterCompactionCacheSize}")
     sql new File("""${context.file.parent}/../ddl/${table}_delete.sql""").text
 }

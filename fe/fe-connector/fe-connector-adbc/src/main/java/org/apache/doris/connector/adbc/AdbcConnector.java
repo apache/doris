@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.adbc;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -26,6 +27,7 @@ import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -46,6 +48,7 @@ public class AdbcConnector implements Connector {
     private final AdbcSchemaStrategy schemaStrategy = new AdbcSchemaStrategy();
     private final AdbcPartitionedReadSupport partitionedRead = new AdbcPartitionedReadSupport();
     private final AdbcDialectSelector dialectSelector;
+    private final CatalogMetaCache metaCache;
     private final AdbcMetadataCache metadataCache;
 
     private volatile AdbcClient client;
@@ -65,13 +68,41 @@ public class AdbcConnector implements Connector {
         // The raw map, because the cache knobs are the shared framework's keys rather than this
         // connector's: CacheSpec owns their names, and mirroring them as fields here would give the
         // validator and the reader two things to drift apart.
-        this.metadataCache = new AdbcMetadataCache(props.getRaw());
+        this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "adbc", props.getRaw());
+        try {
+            this.metadataCache = new AdbcMetadataCache(metaCache, props.getRaw(), new CatalogReads());
+        } catch (RuntimeException | Error e) {
+            metaCache.close();
+            throw e;
+        }
     }
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session) {
+        return newMetadata();
+    }
+
+    private AdbcConnectorMetadata newMetadata() {
         return new AdbcConnectorMetadata(getOrCreateClient(), schemaStrategy,
                 () -> dialectSelector.select(this::getOrCreateClient), metadataCache);
+    }
+
+    /** The background refresh of {@link #metadataCache}: the reads a statement's miss makes, with no session. */
+    private final class CatalogReads implements AdbcMetadataCache.CatalogReads {
+        @Override
+        public List<AdbcNamespace> namespaces() {
+            return newMetadata().readNamespaces();
+        }
+
+        @Override
+        public List<String> tableNames(AdbcNamespace namespace) {
+            return newMetadata().readTableNames(namespace);
+        }
+
+        @Override
+        public Schema tableSchema(AdbcTableHandle handle) {
+            return newMetadata().fetchArrowSchema(handle);
+        }
     }
 
     /**
@@ -212,6 +243,7 @@ public class AdbcConnector implements Connector {
     @Override
     public synchronized void close() throws IOException {
         closed = true;
+        metaCache.close();
         if (client != null) {
             client.close();
             client = null;

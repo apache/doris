@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <boost/iterator/iterator_facade.hpp>
 #include <cstddef>
 #include <memory>
@@ -40,8 +38,10 @@ class IColumn;
 
 class DataTypeTimeV2 final : public DataTypeNumberBase<PrimitiveType::TYPE_TIMEV2> {
 public:
+    static constexpr UInt32 MAX_SCALE = 6;
+
     DataTypeTimeV2(int scale = 0) : _scale(scale) {
-        if (UNLIKELY(scale > 6)) {
+        if (UNLIKELY(scale > static_cast<int>(MAX_SCALE))) {
             throw doris::Exception(ErrorCode::INTERNAL_ERROR, "Scale {} is out of bounds", scale);
         }
         if (scale == -1) {

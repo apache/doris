@@ -159,8 +159,8 @@ public:
                                      const char enclose, const char escape, const bool keep_cr_,
                                      const bool skip_utf8_bom_ = false)
             : BaseTextLineReaderContext(line_delimiter_, line_delimiter_len_, keep_cr_),
-              _enclose(enclose),
-              _escape(escape),
+              _enclose(static_cast<uint8_t>(enclose)),
+              _escape(static_cast<uint8_t>(escape)),
               _skip_utf8_bom(skip_utf8_bom_),
               _column_sep_len(column_sep_len_),
               _column_sep(std::move(column_sep_)) {
@@ -210,8 +210,8 @@ private:
     void _on_match_enclose(const uint8_t* start, size_t& len);
 
     ReaderStateWrapper _state;
-    const char _enclose;
-    const char _escape;
+    const uint8_t _enclose;
+    const uint8_t _escape;
     // Only V2 readers starting at file offset zero enable this. The line reader must recognize the
     // BOM before deciding whether the first field is enclosed; the format reader later removes the
     // same bytes from the returned Slice and adjusts the recorded separator positions.
@@ -247,6 +247,12 @@ public:
 
     Status read_line(const uint8_t** ptr, size_t* size, bool* eof,
                      const io::IOContext* io_ctx) override;
+
+    // Called before the first read of a non-first plain-text split. Discard records owned by the
+    // preceding split, preserving greedy delimiter matching. Not suitable for enclosed CSV:
+    // finding a delimiter synchronization point does not recover quote/escape state.
+    Status skip_split_prefix(size_t split_start, const std::string& delimiter, bool* eof,
+                             const io::IOContext* io_ctx, size_t* skipped_lines = nullptr);
 
     inline TextLineReaderCtxPtr text_line_reader_ctx() { return _line_reader_ctx; }
 

@@ -22,28 +22,19 @@ import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Pins the HMS-cutover embedded-sibling holders: a flipped hms gateway lazily builds ONE embedded iceberg
- * connector and ONE embedded hudi connector (each via
- * {@link org.apache.doris.connector.spi.ConnectorContext#createSiblingConnector}) that it delegates its
- * iceberg-on-HMS / hudi-on-HMS tables to, and forwards {@code close()} to both.
- *
- * <p>Live since the hms flip: {@code getTableHandle} builds the iceberg/hudi siblings via
- * {@code getOrCreateIcebergSibling()} / {@code getOrCreateHudiSibling()}, so these assertions are a Rule-9
- * guard that each holder's contract (single sibling per gateway, correctly synthesized props — hms-flavor for
- * iceberg, verbatim for hudi — fail-loud when the plugin is absent, independent lifecycle forwarding) stays
- * correct.
- */
+/** Verifies lazy construction, retries, invalidation, isolation and close for a mixed HMS catalog. */
 public class HiveConnectorSiblingTest {
 
     @Test
@@ -55,7 +46,7 @@ public class HiveConnectorSiblingTest {
         RecordingSiblingContext context = new RecordingSiblingContext(sibling);
         HiveConnector connector = new HiveConnector(catalogProps, context);
 
-        Connector built = connector.getOrCreateIcebergSibling();
+        Connector built = connector.getOrCreateSibling(HiveTableType.ICEBERG).call(owner -> owner);
 
         Assertions.assertSame(sibling, built, "the accessor must return the context-built sibling");
         // The sibling is always an iceberg connector — the delegate type must reach the seam verbatim.
@@ -75,8 +66,8 @@ public class HiveConnectorSiblingTest {
         RecordingSiblingContext context = new RecordingSiblingContext(new FakeSibling());
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
 
-        Connector first = connector.getOrCreateIcebergSibling();
-        Connector second = connector.getOrCreateIcebergSibling();
+        SiblingConnector first = connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        SiblingConnector second = connector.getOrCreateSibling(HiveTableType.ICEBERG);
 
         Assertions.assertSame(first, second, "repeated access must return the same single sibling");
         Assertions.assertEquals(1, context.buildCount, "the sibling must be built exactly once per gateway");
@@ -90,7 +81,7 @@ public class HiveConnectorSiblingTest {
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
 
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
-                connector::getOrCreateIcebergSibling);
+                () -> connector.getOrCreateSibling(HiveTableType.ICEBERG));
         Assertions.assertTrue(ex.getMessage().contains("test_catalog"),
                 "the failure must name the catalog it could not serve");
     }
@@ -101,11 +92,12 @@ public class HiveConnectorSiblingTest {
         // clears) must be picked up on the next access, not permanently poison the gateway.
         RecordingSiblingContext context = new RecordingSiblingContext(null);
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        Assertions.assertThrows(DorisConnectorException.class, connector::getOrCreateIcebergSibling);
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.ICEBERG));
 
         FakeSibling sibling = new FakeSibling();
         context.siblingToReturn = sibling;
-        Assertions.assertSame(sibling, connector.getOrCreateIcebergSibling(),
+        Assertions.assertSame(sibling, connector.getOrCreateSibling(HiveTableType.ICEBERG).call(owner -> owner),
                 "a later-available sibling must be built after an earlier fail-loud");
         Assertions.assertEquals(2, context.buildCount, "the failed build must be retried, not memoized");
     }
@@ -117,7 +109,7 @@ public class HiveConnectorSiblingTest {
         FakeSibling sibling = new FakeSibling();
         RecordingSiblingContext context = new RecordingSiblingContext(sibling);
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        connector.getOrCreateIcebergSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
 
         connector.close();
         connector.close();
@@ -136,6 +128,21 @@ public class HiveConnectorSiblingTest {
         Assertions.assertEquals(0, context.buildCount, "close must not trigger a sibling build");
     }
 
+    @Test
+    public void closePreventsLateSiblingCreation() throws Exception {
+        RecordingSiblingContext context = new RecordingSiblingContext(new FakeSibling());
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
+
+        connector.close();
+
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.ICEBERG));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.HUDI));
+        Assertions.assertEquals(0, context.buildCount,
+                "a closed gateway must not publish a new managed sibling cache owner");
+    }
+
     // ---- hudi sibling holder (mirrors the iceberg cases above; hudi synthesizes props verbatim, no flavor) ----
 
     @Test
@@ -147,7 +154,7 @@ public class HiveConnectorSiblingTest {
         RecordingSiblingContext context = new RecordingSiblingContext(sibling);
         HiveConnector connector = new HiveConnector(catalogProps, context);
 
-        Connector built = connector.getOrCreateHudiSibling();
+        Connector built = connector.getOrCreateSibling(HiveTableType.HUDI).call(owner -> owner);
 
         Assertions.assertSame(sibling, built, "the accessor must return the context-built sibling");
         // The sibling is always a hudi connector — the delegate type must reach the seam verbatim.
@@ -165,8 +172,8 @@ public class HiveConnectorSiblingTest {
         RecordingSiblingContext context = new RecordingSiblingContext(new FakeSibling());
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
 
-        Connector first = connector.getOrCreateHudiSibling();
-        Connector second = connector.getOrCreateHudiSibling();
+        SiblingConnector first = connector.getOrCreateSibling(HiveTableType.HUDI);
+        SiblingConnector second = connector.getOrCreateSibling(HiveTableType.HUDI);
 
         Assertions.assertSame(first, second, "repeated access must return the same single sibling");
         Assertions.assertEquals(1, context.buildCount, "the sibling must be built exactly once per gateway");
@@ -178,7 +185,7 @@ public class HiveConnectorSiblingTest {
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
 
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
-                connector::getOrCreateHudiSibling);
+                () -> connector.getOrCreateSibling(HiveTableType.HUDI));
         Assertions.assertTrue(ex.getMessage().contains("test_catalog"),
                 "the failure must name the catalog it could not serve");
         Assertions.assertTrue(ex.getMessage().contains("hudi"),
@@ -189,11 +196,12 @@ public class HiveConnectorSiblingTest {
     public void hudiFailLoudIsNotMemoized() {
         RecordingSiblingContext context = new RecordingSiblingContext(null);
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        Assertions.assertThrows(DorisConnectorException.class, connector::getOrCreateHudiSibling);
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.HUDI));
 
         FakeSibling sibling = new FakeSibling();
         context.siblingToReturn = sibling;
-        Assertions.assertSame(sibling, connector.getOrCreateHudiSibling(),
+        Assertions.assertSame(sibling, connector.getOrCreateSibling(HiveTableType.HUDI).call(owner -> owner),
                 "a later-available sibling must be built after an earlier fail-loud");
         Assertions.assertEquals(2, context.buildCount, "the failed build must be retried, not memoized");
     }
@@ -203,7 +211,7 @@ public class HiveConnectorSiblingTest {
         FakeSibling sibling = new FakeSibling();
         RecordingSiblingContext context = new RecordingSiblingContext(sibling);
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.HUDI);
 
         connector.close();
         connector.close();
@@ -225,13 +233,133 @@ public class HiveConnectorSiblingTest {
             }
         };
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
 
         connector.close();
 
         Assertions.assertEquals(1, icebergSibling.closeCount, "close must forward to the iceberg sibling once");
         Assertions.assertEquals(1, hudiSibling.closeCount, "close must forward to the hudi sibling once");
+    }
+
+    // ---- close(): the gateway is the ONLY release of a sibling, so nothing may skip a stage ----------------
+
+    @Test
+    public void everyStageIsClosedEvenWhenAnEarlierOneThrows() throws Exception {
+        // The hudi stage is the only release of HudiConnector's shared FS_SCOPES reference count, and it runs
+        // LAST. A throwing iceberg close() - one dead REST/HTTP connection is enough - used to return before
+        // it, stranding the UGI and every FileSystem cached under it for the life of the FE, with no retry
+        // (PluginDrivenExternalCatalog.closeResources swallows the throw and nulls its connector field).
+        // MUTATION: close the stages sequentially without folding -> hudi.closeCount == 0 -> red.
+        IOException boom = new IOException("iceberg REST session teardown failed");
+        FakeSibling iceberg = new FakeSibling().failingOnClose(boom);
+        FakeSibling hudi = new FakeSibling();
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(),
+                siblingsByType(iceberg, hudi));
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
+
+        IOException thrown = Assertions.assertThrows(IOException.class, connector::close);
+
+        Assertions.assertEquals(1, hudi.closeCount,
+                "a throwing iceberg stage must not cost the hudi stage - it is the only FS_SCOPES release");
+        Assertions.assertSame(boom, thrown.getCause(), "the original failure must survive as the cause");
+        Assertions.assertTrue(thrown.getMessage().contains("iceberg-on-HMS sibling connector"),
+                "the failure must name the stage that failed");
+        Assertions.assertTrue(thrown.getMessage().contains("test_catalog"),
+                "the failure must name the catalog it was closing");
+    }
+
+    @Test
+    public void laterStageFailuresAreSuppressedOntoTheFirst() throws Exception {
+        // Both stages fail: the first is thrown and the second rides along as suppressed. A nested
+        // try/finally would have dropped the primary instead (finally-throw wins), which is why the stages
+        // fold rather than nest.
+        IOException icebergBoom = new IOException("iceberg down");
+        IOException hudiBoom = new IOException("hudi down");
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(),
+                siblingsByType(new FakeSibling().failingOnClose(icebergBoom),
+                        new FakeSibling().failingOnClose(hudiBoom)));
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
+
+        IOException thrown = Assertions.assertThrows(IOException.class, connector::close);
+
+        Assertions.assertSame(icebergBoom, thrown.getCause(), "the FIRST failure is the one thrown");
+        Assertions.assertEquals(1, thrown.getSuppressed().length, "the later failure must not be lost");
+        Assertions.assertSame(hudiBoom, thrown.getSuppressed()[0].getCause(),
+                "the later failure must ride along as suppressed, not replace the first");
+    }
+
+    @Test
+    public void stageThatThrewIsStillDetachedAndNotClosedTwice() throws Exception {
+        // The fields are nulled under the monitor BEFORE any close runs, so a failed teardown cannot be
+        // retried against an object the gateway no longer owns.
+        FakeSibling iceberg = new FakeSibling().failingOnClose(new IOException("iceberg down"));
+        FakeSibling hudi = new FakeSibling();
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(),
+                siblingsByType(iceberg, hudi));
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
+        Assertions.assertThrows(IOException.class, connector::close);
+
+        connector.close();
+
+        Assertions.assertEquals(1, iceberg.closeCount, "a stage that threw must not be closed again");
+        Assertions.assertEquals(1, hudi.closeCount, "a stage that succeeded must not be closed again");
+    }
+
+    // ---- close() is terminal: a closed gateway must never build a sibling nothing can release --------------
+
+    @Test
+    public void closedGatewayRefusesToRebuildASibling() throws Exception {
+        // close() nulls the sibling fields, so without a `closed` flag a later access is neither a failure nor
+        // a no-op: it REBUILDS. The rebuilt hudi sibling takes a hold on the static FS_SCOPES entry that no
+        // later close() can reach (this gateway is already detached from the catalog), leaking the UGI, every
+        // FileSystem cached under it and their SDK executor threads for the life of the FE. It takes no error
+        // to get here - a statement that resolved this catalog before an ALTER CATALOG and touches a
+        // hudi-on-HMS table after it reaches the holder through its statement-cached metadata instance.
+        // MUTATION: drop throwIfClosed() from the holders -> buildCount becomes 4 -> red.
+        RecordingSiblingContext context = new RecordingSiblingContext(new FakeSibling());
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
+        connector.close();
+
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.HUDI),
+                "a closed gateway must not build a hudi sibling whose FS_SCOPES hold nothing can release");
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.ICEBERG),
+                "same for the iceberg sibling, which would leak its own Catalog / REST session");
+        Assertions.assertEquals(2, context.buildCount,
+                "the two builds before close() are the only ones - close() is terminal");
+    }
+
+    @Test
+    public void theClosedGatewayFailureNamesTheCatalogAndIsActionable() throws Exception {
+        // The only way to reach it is a statement that outlived the catalog definition it resolved against,
+        // so the message has to say which catalog went away and that re-running the statement fixes it.
+        HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(),
+                new RecordingSiblingContext(new FakeSibling()));
+        connector.close();
+
+        DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getOrCreateSibling(HiveTableType.HUDI));
+        Assertions.assertTrue(ex.getMessage().contains("test_catalog"),
+                "the failure must name the catalog that was closed");
+        Assertions.assertTrue(ex.getMessage().contains("retry"),
+                "the failure must tell the user the statement can simply be re-run");
+    }
+
+    /** A context handing out a distinct sibling per delegate type, so the two close arms stay separable. */
+    private static FakeConnectorContext siblingsByType(Connector iceberg, Connector hudi) {
+        return new FakeConnectorContext() {
+            @Override
+            public Connector createSiblingConnector(String catalogType, Map<String, String> properties) {
+                return "hudi".equals(catalogType) ? hudi : iceberg;
+            }
+        };
     }
 
     /** Records the {@code createSiblingConnector} call and returns a configurable (possibly null) sibling. */
@@ -269,8 +397,8 @@ public class HiveConnectorSiblingTest {
             }
         };
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), context);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
 
         connector.invalidateTable("db1", "t1");
         connector.invalidateDb("db2");
@@ -310,7 +438,7 @@ public class HiveConnectorSiblingTest {
         HiveConnector connector =
                 new HiveConnector(HiveTestProperties.minimalMap(), new RecordingSiblingContext(plainSibling));
 
-        Assertions.assertSame(plainSibling, connector.getOrCreateIcebergSibling(),
+        Assertions.assertSame(plainSibling, connector.getOrCreateSibling(HiveTableType.ICEBERG).call(owner -> owner),
                 "a sibling without SUPPORTS_USER_SESSION must be accepted");
     }
 
@@ -327,7 +455,7 @@ public class HiveConnectorSiblingTest {
                 new HiveConnector(HiveTestProperties.minimalMap(), new RecordingSiblingContext(userSessionSibling));
 
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
-                connector::getOrCreateIcebergSibling);
+                () -> connector.getOrCreateSibling(HiveTableType.ICEBERG));
         Assertions.assertTrue(ex.getMessage().contains("SUPPORTS_USER_SESSION"),
                 "the failure must name the broken session=user invariant");
     }
@@ -341,6 +469,9 @@ public class HiveConnectorSiblingTest {
         int invalidateAllCount;
         String lastInvalidatedTable;
         String lastInvalidatedDb;
+        // Models the real iceberg sibling, whose close() tears down a live Catalog / REST session and is
+        // declared to throw: one dead HTTP connection is all it takes.
+        IOException closeFailure;
         private final Set<ConnectorCapability> capabilities;
 
         FakeSibling() {
@@ -349,6 +480,11 @@ public class HiveConnectorSiblingTest {
 
         FakeSibling(Set<ConnectorCapability> capabilities) {
             this.capabilities = capabilities;
+        }
+
+        FakeSibling failingOnClose(IOException failure) {
+            this.closeFailure = failure;
+            return this;
         }
 
         @Override
@@ -362,8 +498,11 @@ public class HiveConnectorSiblingTest {
         }
 
         @Override
-        public void close() {
+        public void close() throws IOException {
             closeCount++;
+            if (closeFailure != null) {
+                throw closeFailure;
+            }
         }
 
         @Override

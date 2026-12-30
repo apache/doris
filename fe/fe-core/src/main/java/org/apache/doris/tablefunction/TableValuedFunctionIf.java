@@ -22,6 +22,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.FunctionGenTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.ConnectorFactory;
+import org.apache.doris.connector.PluginMetadataTableFunction;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
@@ -30,6 +32,7 @@ import org.apache.doris.qe.SessionVariable;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public abstract class TableValuedFunctionIf {
     private FunctionGenTable table = null;
@@ -69,6 +72,8 @@ public abstract class TableValuedFunctionIf {
                 return new MvInfosTableValuedFunction(params);
             case PartitionsTableValuedFunction.NAME:
                 return new PartitionsTableValuedFunction(params);
+            case IndexDiskUsageTableValuedFunction.NAME:
+                return new IndexDiskUsageTableValuedFunction(params);
             case JobsTableValuedFunction.NAME:
                 return new JobsTableValuedFunction(params);
             case TasksTableValuedFunction.NAME:
@@ -100,9 +105,18 @@ public abstract class TableValuedFunctionIf {
                 return new FileTableValuedFunction(params);
             case HttpTableValuedFunction.NAME:
                 return new HttpTableValuedFunction(params);
-            case TableBinlogFunction.NAME:
-                return new TableBinlogFunction(params);
+            case TableChangelogFunction.NAME:
+                return new TableChangelogFunction(params);
+            case VectorSearchTableValuedFunction.NAME:
+                return new VectorSearchTableValuedFunction(params);
+            case FullTextSearchTableValuedFunction.NAME:
+                return new FullTextSearchTableValuedFunction(params);
             default:
+                Optional<PluginMetadataTableFunction> pluginFunction =
+                        ConnectorFactory.getMetadataTableFunction(funcName);
+                if (pluginFunction.isPresent()) {
+                    return new PluginMetadataTableValuedFunction(pluginFunction.get(), params);
+                }
                 throw new AnalysisException("Could not find table function " + funcName);
         }
     }

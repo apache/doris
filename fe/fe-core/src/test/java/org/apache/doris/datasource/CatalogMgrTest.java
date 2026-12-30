@@ -61,6 +61,7 @@ public class CatalogMgrTest {
         addCatalog(catalogMgr, catalog);
 
         Map<String, String> oldProperties = ImmutableMap.of("read.batch-size", "1024");
+        Mockito.when(catalog.getProperties()).thenReturn(oldProperties);
         Map<String, String> newProperties = ImmutableMap.of("read.batch-size", "0");
         CatalogLog log = new CatalogLog();
         log.setCatalogId(catalogId);
@@ -129,7 +130,7 @@ public class CatalogMgrTest {
 
         CountDownLatch cleanupStarted = new CountDownLatch(1);
         CountDownLatch allowCleanup = new CountDownLatch(1);
-        Mockito.when(blockingCatalog.modifyCatalogPropsWithDeferredAccessControllerCleanup(Mockito.anyMap()))
+        Mockito.when(blockingCatalog.modifyCatalogPropsWithDeferredResourceCleanup(Mockito.anyMap()))
                 .thenReturn(() -> {
                     cleanupStarted.countDown();
                     try {
@@ -141,7 +142,7 @@ public class CatalogMgrTest {
                         throw new IllegalStateException(e);
                     }
                 });
-        Mockito.when(otherCatalog.modifyCatalogPropsWithDeferredAccessControllerCleanup(Mockito.anyMap()))
+        Mockito.when(otherCatalog.modifyCatalogPropsWithDeferredResourceCleanup(Mockito.anyMap()))
                 .thenReturn(() -> { });
 
         CatalogLog blockingLog = new CatalogLog();

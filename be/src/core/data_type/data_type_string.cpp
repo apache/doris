@@ -20,6 +20,9 @@
 
 #include "core/data_type/data_type_string.h"
 
+#include <gen_cpp/Exprs_types.h>
+#include <gen_cpp/Types_types.h>
+#include <gen_cpp/types.pb.h>
 #include <lz4/lz4.h>
 #include <streamvbyte.h>
 
@@ -185,6 +188,27 @@ FieldWithDataType DataTypeString::get_field_with_data_type(const IColumn& column
     return FieldWithDataType {
             .field = Field::create_field<TYPE_STRING>(column_data.get_data_at(row_num).to_string()),
             .base_scalar_type_id = get_primitive_type()};
+}
+
+void DataTypeString::to_protobuf(PTypeDesc* ptype, PTypeNode* node,
+                                 PScalarType* scalar_type) const {
+    if (_primitive_type == TYPE_CHAR || _primitive_type == TYPE_VARCHAR) {
+        scalar_type->set_len(_len);
+    }
+}
+
+#ifdef BE_TEST
+void DataTypeString::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    IDataType::to_thrift(thrift_type, node);
+    TScalarType& scalar_type = node.scalar_type;
+    scalar_type.__set_len(_len);
+}
+#endif
+
+Field DataTypeString::get_field(const TExprNode& node) const {
+    DCHECK_EQ(node.node_type, TExprNodeType::STRING_LITERAL);
+    DCHECK(node.__isset.string_literal);
+    return Field::create_field<TYPE_STRING>(node.string_literal.value);
 }
 
 } // namespace doris

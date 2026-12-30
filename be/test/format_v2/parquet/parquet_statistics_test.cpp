@@ -28,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -47,6 +48,7 @@
 #include "exprs/function/functions_comparison.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/hybrid_set_min_max.h"
+#include "exprs/runtime_filter_expr.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -152,7 +154,8 @@ public:
             : BloomInExpr(probe, hybrid_set_from_fields(probe->data_type(), values)) {}
 
     BloomInExpr(VExprSPtr probe, std::shared_ptr<HybridSetBase> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _values(std::move(values)) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
+              _values(std::move(values)) {
         add_child(std::move(probe));
     }
 
@@ -181,7 +184,7 @@ private:
 class BloomEqExpr final : public VExpr {
 public:
     BloomEqExpr(int column_id, DataTypePtr data_type, Field value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot(VSlotRef::create_shared(0, column_id, -1, std::move(data_type), "c0")),
               _value(std::move(value)) {}
 
@@ -214,7 +217,7 @@ public:
     enum class Mode { EQ, IN, NE, GT, GE, REVERSED_LT, REVERSED_LE, NOT_IN };
 
     MetadataFloatingEqualityExpr(int column_id, DataTypePtr data_type, Field nan_value, Mode mode)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot(VSlotRef::create_shared(0, column_id, -1, data_type, "c0")),
               _nan_literal(VLiteral::create_shared(create_texpr_node_from(
                       nan_value, remove_nullable(data_type)->get_primitive_type(), 0, 0))),
@@ -299,7 +302,7 @@ private:
 class MetadataAccessorExpr final : public VExpr {
 public:
     MetadataAccessorExpr(DataTypePtr result_type, VExprSPtr parent, VExprSPtr selector)
-            : VExpr(std::move(result_type), false) {
+            : VExpr(std::move(result_type), TExprNodeType::FUNCTION_CALL) {
         _fn.name.function_name = "element_at";
         add_child(std::move(parent));
         add_child(std::move(selector));
@@ -316,9 +319,42 @@ private:
     const std::string _expr_name = "MetadataAccessorExpr";
 };
 
+class MetadataArrayContainsExpr final : public VExpr {
+public:
+    MetadataArrayContainsExpr(DataTypePtr array_type, int32_t value)
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL) {
+        _fn.name.function_name = "array_contains";
+        add_child(VSlotRef::create_shared(0, 0, -1, std::move(array_type), "items"));
+        add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
+                                          Field::create_field<TYPE_INT>(value)));
+    }
+
+    const std::string& expr_name() const override { return _expr_name; }
+
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
+                               ColumnPtr&) const override {
+        return Status::InternalError("MetadataArrayContainsExpr is metadata-only");
+    }
+
+    bool can_evaluate_zonemap_filter() const override {
+        return expr_zonemap::can_evaluate_array_contains_zonemap(_children);
+    }
+
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        return expr_zonemap::evaluate_array_contains_zonemap(ctx, _children);
+    }
+
+    void collect_slot_column_ids(std::set<int>& column_ids) const override {
+        get_child(0)->collect_slot_column_ids(column_ids);
+    }
+
+private:
+    const std::string _expr_name = "MetadataArrayContainsExpr";
+};
+
 class DictionaryStringInExpr final : public VExpr {
 public:
-    DictionaryStringInExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    DictionaryStringInExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     const std::string& expr_name() const override { return _expr_name; }
 
@@ -342,7 +378,12 @@ private:
 class MetadataInt32GreaterThanExpr final : public VExpr {
 public:
     explicit MetadataInt32GreaterThanExpr(int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(value) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE), _value(value) {
+        _fn.name.function_name = "gt";
+        add_child(VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "c0"));
+        add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
+                                          Field::create_field<TYPE_INT>(value)));
+    }
 
     const std::string& expr_name() const override { return _expr_name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -369,10 +410,33 @@ private:
     const std::string _expr_name = "MetadataInt32GreaterThanExpr";
 };
 
+class MetadataIsNullExpr final : public VExpr {
+public:
+    MetadataIsNullExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL) {}
+
+    const std::string& expr_name() const override { return _expr_name; }
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
+                               ColumnPtr&) const override {
+        return Status::InternalError("MetadataIsNullExpr is metadata-only");
+    }
+    bool can_evaluate_zonemap_filter() const override { return true; }
+    void collect_slot_column_ids(std::set<int>& column_ids) const override { column_ids.insert(0); }
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        const auto zone_map = ctx.zone_map(0);
+        if (zone_map == nullptr) {
+            return unsupported_zonemap_filter(ctx);
+        }
+        return zone_map->has_null ? ZoneMapFilterResult::kMayMatch : ZoneMapFilterResult::kNoMatch;
+    }
+
+private:
+    const std::string _expr_name = "MetadataIsNullExpr";
+};
+
 class MetadataSlotInt32GreaterThanExpr final : public VExpr {
 public:
     MetadataSlotInt32GreaterThanExpr(int slot_index, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot_index(slot_index),
               _value(value) {}
 
@@ -407,7 +471,7 @@ private:
 class MetadataBoundsProbeExpr final : public VExpr {
 public:
     explicit MetadataBoundsProbeExpr(bool require_false_boolean = false)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _require_false_boolean(require_false_boolean) {}
 
     const std::string& expr_name() const override { return _expr_name; }
@@ -440,9 +504,7 @@ class VariantPathTestExpr final : public VExpr {
 public:
     VariantPathTestExpr(std::string name, DataTypePtr type,
                         TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL)
-            : VExpr(std::move(type), false), _name(std::move(name)) {
-        set_node_type(node_type);
-    }
+            : VExpr(std::move(type), node_type), _name(std::move(name)) {}
 
     const std::string& expr_name() const override { return _name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -563,7 +625,7 @@ VExprContextSPtr variant_path_string_gt_conjunct(std::string literal_value) {
 
 class UnsafeMetadataExpr final : public VExpr {
 public:
-    UnsafeMetadataExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    UnsafeMetadataExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     const std::string& expr_name() const override { return _expr_name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -710,6 +772,57 @@ TEST(NativeParquetStatisticsTest, FloatingNanEqualityKeepsFiniteOnlyFooterAndPag
                                                                 uint32_t {0x7fc00002U});
     check_type.template operator()<TYPE_DOUBLE, DataTypeFloat64>(tparquet::Type::DOUBLE,
                                                                  uint64_t {0x7ff8000000000002ULL});
+}
+
+TEST(NativeParquetStatisticsTest, ZeroNanCountRequiresConsistentFloatingStatistics) {
+    const auto check = []<PrimitiveType Type, typename DataType>(tparquet::Type::type physical) {
+        using T = typename PrimitiveTypeTraits<Type>::CppType;
+        format::parquet::ParquetColumnSchema schema;
+        schema.type = std::make_shared<DataType>();
+        schema.type_descriptor.doris_type = schema.type;
+        schema.type_descriptor.physical_type = physical;
+        const T one = 1;
+        tparquet::Statistics stats;
+        stats.__set_null_count(0);
+        stats.__set_min_value(std::string(reinterpret_cast<const char*>(&one), sizeof(T)));
+        stats.__set_max_value(stats.min_value);
+        const auto transform = [&](const tparquet::Statistics& input, int64_t rows = 2,
+                                   bool trust_nulls = true) {
+            return format::parquet::ParquetStatisticsUtils::TransformColumnStatistics(
+                    schema, &input, rows, nullptr, trust_nulls);
+        };
+        EXPECT_FALSE(transform(stats).has_zero_nan_count);
+        for (const int64_t count : {-1, 0, 1, 3}) {
+            stats.__set_nan_count(count);
+            EXPECT_EQ(transform(stats).has_zero_nan_count, count == 0);
+        }
+        stats.__set_nan_count(0);
+        EXPECT_FALSE(transform(stats, -1).has_zero_nan_count);
+        auto missing_null_count = stats;
+        missing_null_count.__isset.null_count = false;
+        EXPECT_TRUE(transform(missing_null_count).has_zero_nan_count);
+        for (const int64_t nulls : {-1, 3}) {
+            auto invalid = stats;
+            invalid.__set_null_count(nulls);
+            EXPECT_FALSE(transform(invalid).has_zero_nan_count);
+            EXPECT_FALSE(transform(invalid, 2, false).has_zero_nan_count);
+        }
+        auto all_null = stats;
+        all_null.__set_null_count(2);
+        EXPECT_TRUE(transform(all_null).has_zero_nan_count);
+        EXPECT_FALSE(transform(all_null).has_not_null);
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        auto invalid_bounds = stats;
+        invalid_bounds.__set_min_value(std::string(reinterpret_cast<const char*>(&nan), sizeof(T)));
+        EXPECT_FALSE(transform(invalid_bounds).has_zero_nan_count);
+        const T zero = 0;
+        invalid_bounds = stats;
+        invalid_bounds.__set_max_value(
+                std::string(reinterpret_cast<const char*>(&zero), sizeof(T)));
+        EXPECT_FALSE(transform(invalid_bounds).has_zero_nan_count);
+    };
+    check.template operator()<TYPE_FLOAT, DataTypeFloat32>(tparquet::Type::FLOAT);
+    check.template operator()<TYPE_DOUBLE, DataTypeFloat64>(tparquet::Type::DOUBLE);
 }
 
 TEST(NativeParquetStatisticsTest, InvalidNullableDecimalBoundsDisableMinMax) {
@@ -1635,7 +1748,7 @@ TEST(NativeParquetStatisticsTest, EmptyDictionaryRowGroupIsSkippedBeforeMetadata
     thrift_metadata.__set_row_groups({row_group});
 
     format::parquet::NativeParquetMetadata native_metadata(thrift_metadata, 0);
-    ASSERT_TRUE(native_metadata.init_schema(false, false).ok());
+    ASSERT_TRUE(native_metadata.init_schema(false).ok());
     format::parquet::ParquetFileContext file_context;
     file_context.native_file =
             std::make_shared<StatisticsMemoryFileReader>(std::vector<uint8_t> {});
@@ -1818,6 +1931,254 @@ TEST(NativeParquetStatisticsTest, TypeDefinedBoundsRequireSupportedColumnOrder) 
                         &selected_ranges, &skip_plans, nullptr)
                         .ok());
     EXPECT_TRUE(selected_ranges.empty());
+}
+
+TEST(NativeParquetStatisticsTest, WriterVersionControlsNullCountPruningTrust) {
+    const auto encode_int32 = [](int32_t value) {
+        std::string bytes(sizeof(value), '\0');
+        memcpy(bytes.data(), &value, sizeof(value));
+        return bytes;
+    };
+
+    auto column_schema = std::make_unique<format::parquet::ParquetColumnSchema>();
+    column_schema->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+    column_schema->local_id = 0;
+    column_schema->leaf_column_id = 0;
+    column_schema->type = make_nullable(std::make_shared<DataTypeInt32>());
+    column_schema->type_descriptor.doris_type = column_schema->type;
+    column_schema->type_descriptor.physical_type = tparquet::Type::INT32;
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+    schema.push_back(std::move(column_schema));
+
+    tparquet::Statistics statistics;
+    statistics.__set_min_value(encode_int32(1));
+    statistics.__set_max_value(encode_int32(3));
+    statistics.__set_null_count(0);
+    tparquet::ColumnMetaData column_metadata;
+    column_metadata.__set_type(tparquet::Type::INT32);
+    column_metadata.__set_num_values(3);
+    column_metadata.__set_statistics(statistics);
+    tparquet::ColumnChunk chunk;
+    chunk.__set_meta_data(column_metadata);
+    tparquet::RowGroup row_group;
+    row_group.__set_columns({chunk});
+    row_group.__set_num_rows(3);
+    tparquet::ColumnOrder order;
+    order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+    tparquet::FileMetaData metadata;
+    metadata.__set_column_orders({order});
+    metadata.__set_row_groups({row_group});
+
+    format::FileScanRequest request;
+    request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+    request.conjuncts = {VExprContext::create_shared(std::make_shared<MetadataIsNullExpr>())};
+
+    format::parquet::NativeParquetPageIndex page_index;
+    page_index.column_index.__set_min_values({encode_int32(1)});
+    page_index.column_index.__set_max_values({encode_int32(3)});
+    page_index.column_index.__set_null_pages({false});
+    page_index.column_index.__set_null_counts({0});
+    tparquet::PageLocation location;
+    location.__set_offset(0);
+    location.__set_compressed_page_size(10);
+    location.__set_first_row_index(0);
+    page_index.offset_index.__set_page_locations({location});
+    std::unordered_map<int, format::parquet::NativeParquetPageIndex> page_indexes;
+    page_indexes.emplace(0, std::move(page_index));
+
+    const auto check_writer = [&](const std::string& created_by, bool expect_selected) {
+        SCOPED_TRACE(created_by);
+        metadata.__set_created_by(created_by);
+        std::vector<int> selected_row_groups;
+        ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(metadata, schema, request,
+                                                                   nullptr, &selected_row_groups,
+                                                                   false, nullptr)
+                            .ok());
+        EXPECT_EQ(!selected_row_groups.empty(), expect_selected);
+
+        std::vector<format::parquet::RowRange> selected_ranges;
+        std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+        ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                            metadata, metadata.row_groups[0], page_indexes, schema, request, 3,
+                            &selected_ranges, &skip_plans, nullptr)
+                            .ok());
+        EXPECT_EQ(!selected_ranges.empty(), expect_selected);
+    };
+
+    check_writer("parquet-mr version 1.9.0-cdh6.3.2 (build test)", true);
+    check_writer("parquet-mr version 1.13.1 (build test)", false);
+    check_writer("parquet-cpp version 1.2.8 (build test)", true);
+    check_writer("parquet-cpp version 1.5.1-SNAPSHOT", true);
+    check_writer("parquet-cpp-arrow version 4.0.1", true);
+    check_writer("parquet-cpp-arrow version 5.0.0", true);
+    check_writer("parquet-cpp-arrow version 6.0.0", false);
+    check_writer("custom-writer version 1.0.0 (build test)", false);
+    check_writer("", false);
+}
+
+TEST(NativeParquetStatisticsTest, RuntimeFilterWrapperKeepsScalarPageIndexPruning) {
+    auto encode_int32 = [](int32_t value) {
+        std::string bytes(sizeof(value), '\0');
+        memcpy(bytes.data(), &value, sizeof(value));
+        return bytes;
+    };
+
+    auto column_schema = std::make_unique<format::parquet::ParquetColumnSchema>();
+    column_schema->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+    column_schema->local_id = 0;
+    column_schema->leaf_column_id = 0;
+    column_schema->type = std::make_shared<DataTypeInt32>();
+    column_schema->type_descriptor.doris_type = column_schema->type;
+    column_schema->type_descriptor.physical_type = tparquet::Type::INT32;
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+    schema.push_back(std::move(column_schema));
+
+    tparquet::ColumnChunk chunk;
+    tparquet::ColumnMetaData column_metadata;
+    column_metadata.__set_type(tparquet::Type::INT32);
+    column_metadata.__set_num_values(1);
+    chunk.__set_meta_data(column_metadata);
+    tparquet::RowGroup row_group;
+    row_group.__set_columns({chunk});
+    row_group.__set_num_rows(1);
+    tparquet::ColumnOrder order;
+    order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+    tparquet::FileMetaData metadata;
+    metadata.__set_column_orders({order});
+    metadata.__set_row_groups({row_group});
+
+    TExprNode runtime_filter_node;
+    runtime_filter_node.__set_type(std::make_shared<DataTypeUInt8>()->to_thrift());
+    runtime_filter_node.__set_is_nullable(false);
+    auto runtime_filter = RuntimeFilterExpr::create_shared(
+            runtime_filter_node, std::make_shared<MetadataInt32GreaterThanExpr>(100), 0.0, false,
+            7);
+    format::FileScanRequest request;
+    request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+    request.conjuncts = {VExprContext::create_shared(std::move(runtime_filter))};
+    EXPECT_TRUE(format::parquet::can_use_parquet_page_index(request, nullptr));
+
+    format::parquet::NativeParquetPageIndex page_index;
+    page_index.column_index.__set_min_values({encode_int32(1)});
+    page_index.column_index.__set_max_values({encode_int32(2)});
+    page_index.column_index.__set_null_pages({false});
+    page_index.column_index.__set_null_counts({0});
+    tparquet::PageLocation location;
+    location.__set_offset(0);
+    location.__set_compressed_page_size(10);
+    location.__set_first_row_index(0);
+    page_index.offset_index.__set_page_locations({location});
+    std::unordered_map<int, format::parquet::NativeParquetPageIndex> page_indexes;
+    page_indexes.emplace(0, std::move(page_index));
+    std::vector<format::parquet::RowRange> selected_ranges;
+    std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+    ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                        metadata, metadata.row_groups[0], page_indexes, schema, request, 1,
+                        &selected_ranges, &skip_plans, nullptr)
+                        .ok());
+    EXPECT_TRUE(selected_ranges.empty());
+}
+
+TEST(NativeParquetStatisticsTest, ArrayContainsUsesRepeatedLeafFooterStatisticsOnly) {
+    const auto encode_int32 = [](int32_t value) {
+        std::string bytes(sizeof(value), '\0');
+        memcpy(bytes.data(), &value, sizeof(value));
+        return bytes;
+    };
+
+    const auto leaf_type = std::make_shared<DataTypeInt32>();
+    const auto array_type = std::make_shared<DataTypeArray>(leaf_type);
+    auto root_schema = std::make_unique<format::parquet::ParquetColumnSchema>();
+    root_schema->kind = format::parquet::ParquetColumnSchemaKind::LIST;
+    root_schema->local_id = 0;
+    root_schema->name = "items";
+    root_schema->type = array_type;
+    root_schema->max_repetition_level = 1;
+    auto leaf_schema = std::make_unique<format::parquet::ParquetColumnSchema>();
+    leaf_schema->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+    leaf_schema->local_id = 0;
+    leaf_schema->name = "element";
+    leaf_schema->leaf_column_id = 0;
+    leaf_schema->type = leaf_type;
+    leaf_schema->type_descriptor.doris_type = leaf_type;
+    leaf_schema->type_descriptor.physical_type = tparquet::Type::INT32;
+    leaf_schema->max_repetition_level = 1;
+    root_schema->children.push_back(std::move(leaf_schema));
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+    schema.push_back(std::move(root_schema));
+
+    tparquet::Statistics statistics;
+    statistics.__set_min_value(encode_int32(10));
+    statistics.__set_max_value(encode_int32(20));
+    statistics.__set_null_count(0);
+    tparquet::ColumnMetaData column_metadata;
+    column_metadata.__set_type(tparquet::Type::INT32);
+    column_metadata.__set_num_values(2);
+    column_metadata.__set_statistics(statistics);
+    tparquet::ColumnChunk chunk;
+    chunk.__set_meta_data(column_metadata);
+    tparquet::RowGroup row_group;
+    row_group.__set_columns({chunk});
+    row_group.__set_num_rows(1);
+    tparquet::ColumnOrder order;
+    order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+    tparquet::FileMetaData metadata;
+    metadata.__set_column_orders({order});
+    metadata.__set_row_groups({row_group});
+
+    const auto select_for_value = [&](int32_t value,
+                                      format::parquet::ParquetPruningStats* pruning_stats) {
+        format::FileScanRequest request;
+        request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+        request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+        request.conjuncts = {VExprContext::create_shared(
+                std::make_shared<MetadataArrayContainsExpr>(array_type, value))};
+        std::vector<int> selected_row_groups;
+        EXPECT_TRUE(format::parquet::select_row_groups_by_metadata(metadata, schema, request,
+                                                                   nullptr, &selected_row_groups,
+                                                                   false, pruning_stats)
+                            .ok());
+        return selected_row_groups;
+    };
+
+    format::parquet::ParquetPruningStats disjoint_stats;
+    EXPECT_TRUE(select_for_value(7, &disjoint_stats).empty());
+    EXPECT_EQ(disjoint_stats.filtered_row_groups_by_statistics, 1);
+    format::parquet::ParquetPruningStats overlap_stats;
+    EXPECT_EQ(select_for_value(15, &overlap_stats), std::vector<int>({0}));
+    metadata.row_groups[0].columns[0].meta_data.__isset.statistics = false;
+    format::parquet::ParquetPruningStats missing_stats;
+    EXPECT_EQ(select_for_value(7, &missing_stats), std::vector<int>({0}));
+    EXPECT_EQ(missing_stats.expr_zonemap_unusable_evals, 1);
+
+    format::FileScanRequest page_request;
+    page_request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    page_request.conjuncts = {VExprContext::create_shared(
+            std::make_shared<MetadataArrayContainsExpr>(array_type, 7))};
+    EXPECT_FALSE(format::parquet::can_use_parquet_page_index(page_request, nullptr));
+    format::parquet::NativeParquetPageIndex page_index;
+    page_index.column_index.__set_min_values({encode_int32(10)});
+    page_index.column_index.__set_max_values({encode_int32(20)});
+    page_index.column_index.__set_null_pages({false});
+    page_index.column_index.__set_null_counts({0});
+    tparquet::PageLocation location;
+    location.__set_offset(0);
+    location.__set_compressed_page_size(10);
+    location.__set_first_row_index(0);
+    page_index.offset_index.__set_page_locations({location});
+    std::unordered_map<int, format::parquet::NativeParquetPageIndex> page_indexes;
+    page_indexes.emplace(0, std::move(page_index));
+    std::vector<format::parquet::RowRange> selected_ranges;
+    std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+    ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                        metadata, metadata.row_groups[0], page_indexes, schema, page_request, 1,
+                        &selected_ranges, &skip_plans, nullptr)
+                        .ok());
+    ASSERT_EQ(selected_ranges.size(), 1);
+    EXPECT_EQ(selected_ranges[0].start, 0);
+    EXPECT_EQ(selected_ranges[0].length, 1);
 }
 
 TEST(NativeParquetStatisticsTest, ZonemapPruningIgnoresDisabledSessionSwitch) {
@@ -2095,7 +2456,23 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantTypedValueDrivesPageFiltering) 
                         .ok());
     EXPECT_EQ(selected_row_groups, std::vector<int>({0}));
 
+    // An unrelated root residual is outside the demand-driven leaf projection and does not disable
+    // typed statistics for a complete terminal field.
+    footer_only_metadata = metadata;
+    footer_only_metadata.row_groups[0].columns[3].meta_data.statistics.__set_max_value(
+            encode_int32(2));
+    footer_only_metadata.row_groups[0].columns[1].meta_data.statistics.__set_null_count(99);
+    ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
+                        footer_only_metadata, schema, request, nullptr, &selected_row_groups, false,
+                        nullptr, nullptr, nullptr, nullptr, {},
+                        format::parquet::ParquetMetadataProbeMode::FOOTER_ONLY)
+                        .ok());
+    EXPECT_TRUE(selected_row_groups.empty());
+
     // A contradictory non-repeated value count cannot prove that every row lacks fallback bytes.
+    footer_only_metadata = metadata;
+    footer_only_metadata.row_groups[0].columns[3].meta_data.statistics.__set_max_value(
+            encode_int32(2));
     footer_only_metadata.row_groups[0].columns[2].meta_data.__set_num_values(99);
     footer_only_metadata.row_groups[0].columns[2].meta_data.statistics.__set_null_count(99);
     ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
@@ -2150,6 +2527,16 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantTypedValueDrivesPageFiltering) 
     EXPECT_EQ(selected_ranges[0].start, 0);
     EXPECT_EQ(selected_ranges[0].length, 100);
     request.metadata_pruning_safe_conjunct_count = request.conjuncts.size();
+
+    auto row_group_with_root_residual = metadata.row_groups[0];
+    row_group_with_root_residual.columns[1].meta_data.statistics.__set_null_count(99);
+    ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                        metadata, row_group_with_root_residual, page_indexes, schema, request, 100,
+                        &selected_ranges, &skip_plans, nullptr)
+                        .ok());
+    ASSERT_EQ(selected_ranges.size(), 1);
+    EXPECT_EQ(selected_ranges[0].start, 50);
+    EXPECT_EQ(selected_ranges[0].length, 50);
 
     // Direct Variant numeric comparisons coerce integral literals to a wide DECIMAL domain.
     request.conjuncts = {variant_path_gt_conjunct(50, false, true)};
@@ -2278,7 +2665,7 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantTypedValueDrivesPageFiltering) 
     EXPECT_EQ(selected_ranges[0].length, 100);
 }
 
-TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning) {
+TEST(NativeParquetStatisticsTest, ShreddedVariantPruningUsesOnlyTerminalFallback) {
     auto encode_int32 = [](int32_t value) {
         std::string bytes(sizeof(value), '\0');
         memcpy(bytes.data(), &value, sizeof(value));
@@ -2333,11 +2720,13 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning
     std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
     schema.push_back(std::move(variant));
 
-    auto chunk = [&](tparquet::Type::type type, int64_t null_count,
+    auto chunk = [&](tparquet::Type::type type, std::optional<int64_t> null_count,
                      std::optional<int32_t> min_value = std::nullopt,
                      std::optional<int32_t> max_value = std::nullopt) {
         tparquet::Statistics statistics;
-        statistics.__set_null_count(null_count);
+        if (null_count.has_value()) {
+            statistics.__set_null_count(*null_count);
+        }
         if (min_value.has_value() && max_value.has_value()) {
             statistics.__set_min_value(encode_int32(*min_value));
             statistics.__set_max_value(encode_int32(*max_value));
@@ -2367,35 +2756,225 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning
     request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
     request.conjuncts = {nested_variant_path_gt_conjunct(50)};
 
-    std::vector<int> selected_row_groups;
-    ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
-                        metadata, schema, request, nullptr, &selected_row_groups, false, nullptr,
-                        nullptr, nullptr, nullptr, {},
-                        format::parquet::ParquetMetadataProbeMode::FOOTER_ONLY)
-                        .ok());
-    EXPECT_EQ(selected_row_groups, std::vector<int>({0}));
-
     format::parquet::NativeParquetPageIndex typed_pages;
-    typed_pages.column_index.__set_min_values({encode_int32(1)});
-    typed_pages.column_index.__set_max_values({encode_int32(2)});
-    typed_pages.column_index.__set_null_pages({false});
-    typed_pages.column_index.__set_null_counts({0});
+    typed_pages.column_index.__set_min_values({encode_int32(1), encode_int32(51)});
+    typed_pages.column_index.__set_max_values({encode_int32(2), encode_int32(52)});
+    typed_pages.column_index.__set_null_pages({false, false});
+    typed_pages.column_index.__set_null_counts({0, 0});
     tparquet::PageLocation location;
     location.__set_offset(0);
     location.__set_compressed_page_size(10);
     location.__set_first_row_index(0);
-    typed_pages.offset_index.__set_page_locations({location});
+    auto second_location = location;
+    second_location.__set_offset(10);
+    second_location.__set_first_row_index(50);
+    typed_pages.offset_index.__set_page_locations({location, second_location});
     std::unordered_map<int, format::parquet::NativeParquetPageIndex> page_indexes;
     page_indexes.emplace(4, std::move(typed_pages));
-    std::vector<format::parquet::RowRange> selected_ranges;
-    std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
-    ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
-                        metadata, metadata.row_groups[0], page_indexes, schema, request, 100,
-                        &selected_ranges, &skip_plans, nullptr)
-                        .ok());
-    ASSERT_EQ(selected_ranges.size(), 1);
-    EXPECT_EQ(selected_ranges[0].start, 0);
-    EXPECT_EQ(selected_ranges[0].length, 100);
+
+    for (const auto null_count :
+         std::initializer_list<std::optional<int64_t>> {100, 99, std::nullopt}) {
+        SCOPED_TRACE(null_count.value_or(-1));
+        const bool may_prune = null_count == 100;
+        auto& columns = metadata.row_groups[0].columns;
+        columns[3] = chunk(tparquet::Type::BYTE_ARRAY, null_count);
+        columns[4] = chunk(tparquet::Type::INT32, 0, 1, 2);
+
+        std::vector<int> selected_row_groups;
+        ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
+                            metadata, schema, request, nullptr, &selected_row_groups, false,
+                            nullptr, nullptr, nullptr, nullptr, {},
+                            format::parquet::ParquetMetadataProbeMode::FOOTER_ONLY)
+                            .ok());
+        EXPECT_EQ(selected_row_groups, may_prune ? std::vector<int> {} : std::vector<int> {0});
+
+        // The second page matches the predicate, so the row group cannot be removed at the footer.
+        columns[4] = chunk(tparquet::Type::INT32, 0, 1, 52);
+        std::vector<format::parquet::RowRange> selected_ranges;
+        std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+        ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                            metadata, metadata.row_groups[0], page_indexes, schema, request, 100,
+                            &selected_ranges, &skip_plans, nullptr)
+                            .ok());
+        ASSERT_EQ(selected_ranges.size(), 1);
+        EXPECT_EQ(selected_ranges[0].start, may_prune ? 50 : 0);
+        EXPECT_EQ(selected_ranges[0].length, may_prune ? 50 : 100);
+    }
+}
+
+TEST(NativeParquetStatisticsTest, DateInteriorLeapDayInvalidatesPhysicalNullStatistics) {
+    format::parquet::ParquetColumnSchema schema;
+    schema.type = make_nullable(std::make_shared<DataTypeDateV2>());
+    schema.type_descriptor.doris_type = schema.type;
+    schema.type_descriptor.physical_type = tparquet::Type::INT32;
+    auto encode = [](int32_t value) {
+        return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    for (const auto& [min, max, safe] :
+         std::vector<std::tuple<int32_t, int32_t, bool>> {{-719528, -719468, false},
+                                                          {-719469, -719469, false},
+                                                          {-719528, -719470, true},
+                                                          {-719468, 19723, true}}) {
+        tparquet::Statistics stats;
+        stats.__set_null_count(0);
+        stats.__set_min_value(encode(min));
+        stats.__set_max_value(encode(max));
+        const auto decoded = format::parquet::ParquetStatisticsUtils::TransformColumnStatistics(
+                schema, &stats, 3, nullptr);
+        EXPECT_EQ(safe, decoded.has_min_max);
+        EXPECT_EQ(safe, decoded.has_null_count);
+    }
+}
+
+class DateStatisticsPredicate final : public VExpr {
+public:
+    explicit DateStatisticsPredicate(bool is_null, int slot = 0)
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _is_null(is_null),
+              _slot(slot) {}
+    const std::string& expr_name() const override { return _name; }
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
+                               ColumnPtr&) const override {
+        return Status::InternalError("Metadata-only predicate");
+    }
+    bool can_evaluate_zonemap_filter() const override { return true; }
+    void collect_slot_column_ids(std::set<int>& ids) const override { ids.insert(_slot); }
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        const auto map = ctx.zone_map(_slot);
+        if (map == nullptr) {
+            return ZoneMapFilterResult::kMayMatch;
+        }
+        if (_is_null) {
+            return map->has_null ? ZoneMapFilterResult::kMayMatch : ZoneMapFilterResult::kNoMatch;
+        }
+        DateV2Value<DateV2ValueType> bound;
+        bound.unchecked_set_time(1, 1, 1, 0, 0, 0, 0);
+        return map->has_not_null && map->max_value >= Field::create_field<TYPE_DATEV2>(bound)
+                       ? ZoneMapFilterResult::kMayMatch
+                       : ZoneMapFilterResult::kNoMatch;
+    }
+
+private:
+    bool _is_null;
+    int _slot;
+    const std::string _name = "DateStatisticsPredicate";
+};
+
+TEST(NativeParquetStatisticsTest, UnsafeDatePageDoesNotDisableSafePagePruning) {
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+    format::FileScanRequest request;
+    for (int slot = 0; slot < 2; ++slot) {
+        auto column = std::make_unique<format::parquet::ParquetColumnSchema>();
+        column->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+        column->local_id = column->leaf_column_id = slot;
+        column->type = make_nullable(std::make_shared<DataTypeDateV2>());
+        column->type_descriptor.doris_type = column->type;
+        column->type_descriptor.physical_type = tparquet::Type::INT32;
+        schema.push_back(std::move(column));
+        request.local_positions.emplace(format::LocalColumnId(slot), format::LocalIndex(slot));
+        request.predicate_columns.push_back(format::LocalColumnIndex::local(slot));
+    }
+    auto encode = [](int32_t value) {
+        return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    format::parquet::NativeParquetPageIndex index;
+    index.column_index.__set_min_values({encode(-719528), encode(-719528), encode(19723)});
+    index.column_index.__set_max_values({encode(-719470), encode(-719468), encode(19724)});
+    index.column_index.__set_null_pages({false, false, false});
+    index.column_index.__set_null_counts({0, 0, 0});
+    for (int page = 0; page < 3; ++page) {
+        tparquet::PageLocation location;
+        location.__set_offset(page * 10);
+        location.__set_compressed_page_size(10);
+        location.__set_first_row_index(page * 3);
+        index.offset_index.page_locations.push_back(location);
+    }
+    std::unordered_map<int, format::parquet::NativeParquetPageIndex> indexes;
+    indexes.emplace(0, index);
+    indexes.emplace(1, index);
+    tparquet::ColumnOrder order;
+    order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+    tparquet::FileMetaData metadata;
+    metadata.__set_column_orders({order, order});
+    tparquet::RowGroup group;
+    group.__set_num_rows(9);
+    for (bool is_null : {false, true}) {
+        for (bool compound : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "is_null=" << is_null << " compound=" << compound);
+            VExprSPtr predicate = std::make_shared<DateStatisticsPredicate>(is_null);
+            if (compound) {
+                TExprNode node;
+                node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+                node.__set_opcode(TExprOpcode::COMPOUND_OR);
+                node.__set_type(std::make_shared<DataTypeUInt8>()->to_thrift());
+                node.__set_num_children(2);
+                node.__set_is_nullable(false);
+                auto either = VCompoundPred::create_shared(node);
+                either->add_child(predicate);
+                either->add_child(std::make_shared<DateStatisticsPredicate>(is_null, 1));
+                predicate = either;
+            }
+            request.conjuncts = {VExprContext::create_shared(predicate)};
+            std::vector<format::parquet::RowRange> ranges;
+            std::map<int, format::parquet::ParquetPageSkipPlan> plans;
+            ASSERT_TRUE(
+                    format::parquet::select_row_group_ranges_by_native_page_index(
+                            metadata, group, indexes, schema, request, 9, &ranges, &plans, nullptr)
+                            .ok());
+            ASSERT_EQ(ranges.size(), 1);
+            EXPECT_EQ(ranges[0].start, 3);
+            EXPECT_EQ(ranges[0].length, is_null ? 3 : 6);
+        }
+    }
+}
+
+TEST(NativeParquetStatisticsTest, DateInteriorLeapDayKeepsPageCandidates) {
+    auto column = std::make_unique<format::parquet::ParquetColumnSchema>();
+    column->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+    column->local_id = 0;
+    column->leaf_column_id = 0;
+    column->type = make_nullable(std::make_shared<DataTypeDateV2>());
+    column->type_descriptor.doris_type = column->type;
+    column->type_descriptor.physical_type = tparquet::Type::INT32;
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+    schema.push_back(std::move(column));
+    auto encode = [](int32_t value) {
+        return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    format::parquet::NativeParquetPageIndex index;
+    index.column_index.__set_min_values({encode(-719528)});
+    index.column_index.__set_max_values({encode(-719468)});
+    index.column_index.__set_null_pages({false});
+    index.column_index.__set_null_counts({0});
+    tparquet::PageLocation location;
+    location.__set_offset(0);
+    location.__set_compressed_page_size(10);
+    location.__set_first_row_index(0);
+    index.offset_index.__set_page_locations({location});
+    std::unordered_map<int, format::parquet::NativeParquetPageIndex> indexes;
+    indexes.emplace(0, std::move(index));
+    tparquet::ColumnOrder order;
+    order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+    tparquet::FileMetaData metadata;
+    metadata.__set_column_orders({order});
+    tparquet::RowGroup group;
+    group.__set_num_rows(3);
+    for (bool is_null : {false, true}) {
+        format::FileScanRequest request;
+        request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+        request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+        request.conjuncts = {
+                VExprContext::create_shared(std::make_shared<DateStatisticsPredicate>(is_null))};
+        std::vector<format::parquet::RowRange> ranges;
+        std::map<int, format::parquet::ParquetPageSkipPlan> plans;
+        ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                            metadata, group, indexes, schema, request, 3, &ranges, &plans, nullptr)
+                            .ok());
+        EXPECT_EQ(ranges.size(), 1);
+        if (ranges.size() == 1) {
+            EXPECT_EQ(ranges[0].length, 3);
+        }
+    }
 }
 
 } // namespace

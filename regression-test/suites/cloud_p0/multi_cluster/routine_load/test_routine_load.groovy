@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 suite("test_routine_load") {
+    withRestoredMultiClusterState(false) {
     def topic = "test-topic"
     List<String> ipList = new ArrayList<>()
     List<String> hbPortList = new ArrayList<>()
@@ -51,14 +52,14 @@ suite("test_routine_load") {
     println("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
             }
         }
     }
-    wait_cluster_change()
+    sleep(20000)
 
     List<List<Object>> result  = sql "show clusters"
     assertTrue(result.size() == 0);
@@ -67,7 +68,7 @@ suite("test_routine_load") {
                      "regression_cluster_name0", "regression_cluster_id0");
     add_cluster.call(beUniqueIdList[1], ipList[1], hbPortList[1],
                      "regression_cluster_name1", "regression_cluster_id1");
-    wait_cluster_change()
+    sleep(20000)
 
     result  = sql "show clusters"
     assertEquals(result.size(), 2);
@@ -146,6 +147,7 @@ suite("test_routine_load") {
 
     sleep(1000);
 
+    def checkWrites = captureMultiClusterWrites([tableName], ipList, httpPortList)
     long timestamp = System.currentTimeMillis()
     String job_name = "routine_load_test_" + String.valueOf(timestamp);
     sql """
@@ -179,11 +181,11 @@ suite("test_routine_load") {
     def after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_load_rows == after_cluster0_load_rows)
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites(1)
 
     assertTrue(before_cluster1_load_rows != after_cluster1_load_rows)
     assertTrue(before_cluster1_flush != after_cluster1_flush)
     sql """ DROP TABLE IF EXISTS ${tableName}; """
+    }
 }
 

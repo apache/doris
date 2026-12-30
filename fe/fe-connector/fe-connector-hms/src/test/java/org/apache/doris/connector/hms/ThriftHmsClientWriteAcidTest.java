@@ -18,7 +18,6 @@
 package org.apache.doris.connector.hms;
 
 import org.apache.hadoop.hive.common.StatsSetupConst;
-import org.apache.hadoop.hive.common.ValidReadTxnList;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.DataOperationType;
 import org.apache.hadoop.hive.metastore.api.LockComponent;
@@ -29,23 +28,23 @@ import org.apache.hadoop.hive.metastore.api.LockType;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.hadoop.hive.metastore.api.Partition;
 import org.apache.hadoop.hive.metastore.api.Table;
-import org.apache.hadoop.hive.metastore.api.TableValidWriteIds;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import shade.doris.hive.org.apache.thrift.TApplicationException;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.BitSet;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Tests the write / read-ACID primitives added to {@link ThriftHmsClient} — the SPI-clean port of
@@ -61,29 +60,6 @@ import java.util.Set;
  * depends on (Rule 9).</p>
  */
 public class ThriftHmsClientWriteAcidTest {
-
-    // ---- openTxn / commitTxn --------------------------------------------------------------------
-
-    @Test
-    public void testOpenTxnForwardsUserAndReturnsId() {
-        RecordingClient fake = new RecordingClient().stub("openTxn", 42L);
-        ThriftHmsClient client = newClient(fake);
-
-        long txnId = client.openTxn("alice");
-
-        Assertions.assertEquals(42L, txnId);
-        Assertions.assertEquals("alice", argsOf(fake, "openTxn")[0]);
-    }
-
-    @Test
-    public void testCommitTxnForwardsId() {
-        RecordingClient fake = new RecordingClient();
-        ThriftHmsClient client = newClient(fake);
-
-        client.commitTxn(7L);
-
-        Assertions.assertEquals(7L, argsOf(fake, "commitTxn")[0]);
-    }
 
     // ---- dropPartition / partitionExists --------------------------------------------------------
 
@@ -203,6 +179,174 @@ public class ThriftHmsClientWriteAcidTest {
     // ---- table / partition statistics -----------------------------------------------------------
 
     @Test
+    public void testGetPartitionsUsesConfiguredPhysicalBatches() {
+        RecordingClient fake = new RecordingClient().answer("getPartitionsByNames", args -> {
+            @SuppressWarnings("unchecked")
+            List<String> names = (List<String>) args[2];
+            List<Partition> partitions = new ArrayList<>(names.size());
+            for (String name : names) {
+                Partition partition = new Partition();
+                partition.setValues(partitionValues(name));
+                partitions.add(partition);
+            }
+            return partitions;
+        });
+        Map<String, String> properties = new HashMap<>();
+        properties.put(HmsClientConfig.PARTITION_BATCH_SIZE_KEY, "2");
+        AtomicInteger clientCreates = new AtomicInteger();
+        ThriftHmsClient client = newClient(fake, properties, clientCreates);
+
+        List<HmsPartitionInfo> result = client.getPartitions(
+                "db", "t", Arrays.asList("p=1", "p=2", "p=3", "p=4", "p=5"));
+
+        Assertions.assertEquals(5, result.size());
+        List<Integer> batchSizes = new ArrayList<>();
+        for (int i = 0; i < fake.methodNames.size(); i++) {
+            if ("getPartitionsByNames".equals(fake.methodNames.get(i))) {
+                batchSizes.add(((List<?>) fake.argsList.get(i)[2]).size());
+            }
+        }
+        Assertions.assertEquals(Arrays.asList(2, 2, 1), batchSizes);
+        Assertions.assertEquals(1, clientCreates.get());
+        Assertions.assertEquals(1, fake.closeCalls);
+    }
+
+    @Test
+    public void testUnpooledPartitionFallbackReplacesOnlyFailedClient() {
+        RecordingClient fake = new RecordingClient().answer("getPartitionsByNames", args -> {
+            @SuppressWarnings("unchecked")
+            List<String> names = (List<String>) args[2];
+            if (names.size() > 2) {
+                throw new shade.doris.hive.org.apache.thrift.TException(
+                        "Number of partitions scanned exceeds limit: "
+                                + "hive.metastore.limit.partition.request");
+            }
+            List<Partition> partitions = new ArrayList<>(names.size());
+            for (String name : names) {
+                Partition partition = new Partition();
+                partition.setValues(partitionValues(name));
+                partitions.add(partition);
+            }
+            return partitions;
+        });
+        Map<String, String> properties = new HashMap<>();
+        properties.put(HmsClientConfig.PARTITION_BATCH_SIZE_KEY, "4");
+        AtomicInteger clientCreates = new AtomicInteger();
+        ThriftHmsClient client = newClient(fake, properties, clientCreates);
+
+        Assertions.assertEquals(4, client.getPartitions("db", "t", names("p", 4)).size());
+        Assertions.assertEquals(2, clientCreates.get());
+        Assertions.assertEquals(2, fake.closeCalls);
+    }
+
+    @Test
+    public void testUnpooledPartitionFallbackPreservesRemoteFailureWhenCloseFails() {
+        RecordingClient fake = new RecordingClient().answer("getPartitionsByNames", args -> {
+            @SuppressWarnings("unchecked")
+            List<String> names = (List<String>) args[2];
+            if (names.size() > 2) {
+                throw new shade.doris.hive.org.apache.thrift.TException(
+                        "Number of partitions scanned exceeds limit: "
+                                + "hive.metastore.limit.partition.request");
+            }
+            List<Partition> partitions = new ArrayList<>(names.size());
+            for (String name : names) {
+                Partition partition = new Partition();
+                partition.setValues(partitionValues(name));
+                partitions.add(partition);
+            }
+            return partitions;
+        }).failCloseTimes(1);
+        Map<String, String> properties = new HashMap<>();
+        properties.put(HmsClientConfig.PARTITION_BATCH_SIZE_KEY, "4");
+        AtomicInteger clientCreates = new AtomicInteger();
+        ThriftHmsClient client = newClient(fake, properties, clientCreates);
+
+        Assertions.assertEquals(4, client.getPartitions("db", "t", names("p", 4)).size());
+        Assertions.assertEquals(2, clientCreates.get(),
+                "the oversize failure must remain visible to adaptive fallback when cleanup also fails");
+        Assertions.assertEquals(2, fake.closeCalls);
+    }
+
+    @Test
+    public void testUnpooledExactPartitionCloseFailureCarriesCompletedStats() {
+        RecordingClient fake = partitionEchoClient().failCloseTimes(1);
+        Map<String, String> properties = new HashMap<>();
+        properties.put(HmsClientConfig.PARTITION_BATCH_SIZE_KEY, "2");
+        ThriftHmsClient client = newClient(fake, properties);
+
+        HmsClientException failure = Assertions.assertThrows(HmsClientException.class,
+                () -> client.getPartitionsWithStats("db", "t", names("p", 3)));
+
+        assertCompletedCloseFailure(failure);
+        Assertions.assertEquals(1, fake.closeCalls);
+    }
+
+    @Test
+    public void testUnpooledExistingPartitionCloseFailureCarriesCompletedStats() {
+        RecordingClient fake = partitionEchoClient().failCloseTimes(1);
+        Map<String, String> properties = new HashMap<>();
+        properties.put(HmsClientConfig.PARTITION_BATCH_SIZE_KEY, "2");
+        ThriftHmsClient client = newClient(fake, properties);
+
+        HmsClientException failure = Assertions.assertThrows(HmsClientException.class,
+                () -> client.getExistingPartitionsWithStats("db", "t", names("p", 3)));
+
+        assertCompletedCloseFailure(failure);
+        Assertions.assertEquals(1, fake.closeCalls);
+    }
+
+    @Test
+    public void testEmptyPartitionBatchFailsAfterClientCloseWithAndWithoutPooling() throws IOException {
+        for (int poolSize : Arrays.asList(0, 1)) {
+            RecordingClient fake = partitionEchoClient();
+            AtomicInteger clientCreates = new AtomicInteger();
+            ThriftHmsClient client = newClient(fake, Collections.emptyMap(), clientCreates, poolSize);
+            client.close();
+
+            Assertions.assertThrows(HmsClientException.class,
+                    () -> client.getPartitionsWithStats("db", "t", Collections.emptyList()));
+            Assertions.assertThrows(HmsClientException.class,
+                    () -> client.getExistingPartitionsWithStats("db", "t", Collections.emptyList()));
+            Assertions.assertEquals(0, clientCreates.get(),
+                    "a closed client must reject an empty request before opening a transport");
+        }
+    }
+
+    private static RecordingClient partitionEchoClient() {
+        return new RecordingClient().answer("getPartitionsByNames", args -> {
+            @SuppressWarnings("unchecked")
+            List<String> partitionNames = (List<String>) args[2];
+            List<Partition> partitions = new ArrayList<>(partitionNames.size());
+            for (String partitionName : partitionNames) {
+                Partition partition = new Partition();
+                partition.setValues(partitionValues(partitionName));
+                partitions.add(partition);
+            }
+            return partitions;
+        });
+    }
+
+    private static void assertCompletedCloseFailure(HmsClientException failure) {
+        Assertions.assertEquals(
+                "Failed to close unpooled HMS client after partition batch completed", failure.getMessage());
+        Assertions.assertEquals("injected close failure", failure.getCause().getMessage());
+        HmsPartitionBatchStats stats = failure.getPartitionBatchStats();
+        Assertions.assertNotNull(stats);
+        Assertions.assertEquals(3, stats.getRequestedItems());
+        Assertions.assertEquals(2, stats.getTransportInvocations());
+        Assertions.assertEquals(3, stats.getTransportItems());
+        Assertions.assertEquals(2, stats.getLargestBatchSize());
+        Assertions.assertEquals(1, stats.getSmallestBatchSize());
+        Assertions.assertEquals(0, stats.getFallbackCount());
+    }
+
+    private static List<String> partitionValues(String partitionName) {
+        return new HmsPartitionRequest("db", "table", Collections.singletonList(partitionName))
+                .getPartitions().get(0).getValues();
+    }
+
+    @Test
     public void testUpdateTableStatisticsRebuildsParamsAndAlters() {
         RecordingClient fake = new RecordingClient();
         Table origin = new Table();
@@ -249,116 +393,6 @@ public class ThriftHmsClientWriteAcidTest {
         Assertions.assertThrows(HmsClientException.class, () ->
                 client.updatePartitionStatistics("db", "t", "dt=2024",
                         current -> HmsPartitionStatistics.EMPTY));
-    }
-
-    // ---- getValidWriteIds -----------------------------------------------------------------------
-
-    @Test
-    public void testGetValidWriteIdsSuccessPathEmitsSnapshotThenWriteIds() {
-        // Primary read-ACID path: a compatible metastore returns exactly one write-id list. A
-        // distinctive snapshot (high-watermark 100, NOT the fallback's Long.MAX_VALUE) makes this test
-        // fail if the code silently degrades to the fallback branch.
-        ValidReadTxnList snapshot = new ValidReadTxnList(new long[0], new BitSet(), 100L, 5L);
-        TableValidWriteIds writeIds = new TableValidWriteIds(
-                "db.t", 100L, Collections.emptyList(), ByteBuffer.allocate(0));
-        RecordingClient fake = new RecordingClient()
-                .stub("getValidTxns", snapshot)
-                .stub("getValidWriteIds", Collections.singletonList(writeIds));
-        ThriftHmsClient client = newClient(fake);
-
-        Map<String, String> conf = client.getValidWriteIds("db.t", 42L);
-
-        // (a) The recent snapshot string — NOT currentTransactionId (42) — drives the write-id lookup.
-        Object[] gvwiArgs = argsOf(fake, "getValidWriteIds");
-        Assertions.assertEquals(Collections.singletonList("db.t"), gvwiArgs[0]);
-        Assertions.assertEquals(snapshot.toString(), gvwiArgs[1]);
-        // (b) VALID_TXNS_KEY carries the txn snapshot; VALID_WRITEIDS_KEY carries the write-id list —
-        // no key swap. Both are the SUCCESS values (snapshot watermark 100), not the fallback watermark.
-        Assertions.assertEquals(snapshot.writeToString(), conf.get(HmsAcidConstants.VALID_TXNS_KEY));
-        Assertions.assertTrue(conf.get(HmsAcidConstants.VALID_WRITEIDS_KEY).contains("db.t"));
-        Assertions.assertNotEquals(conf.get(HmsAcidConstants.VALID_TXNS_KEY),
-                conf.get(HmsAcidConstants.VALID_WRITEIDS_KEY));
-    }
-
-    @Test
-    public void testGetValidWriteIdsFallsBackToMaxWatermark() {
-        // An incompatible metastore returns an unexpected write-id list; rather than fail the scan,
-        // getValidWriteIds must degrade to a max watermark and still emit both config keys.
-        ValidReadTxnList snapshot = new ValidReadTxnList();
-        RecordingClient fake = new RecordingClient()
-                .stub("getValidTxns", snapshot)
-                .stub("getValidWriteIds", new ArrayList<>()); // size 0 -> triggers fallback
-        ThriftHmsClient client = newClient(fake);
-
-        Map<String, String> conf = client.getValidWriteIds("db.t", 5L);
-
-        // The recent snapshot (not currentTransactionId) was still forwarded before the size guard threw.
-        Object[] gvwiArgs = argsOf(fake, "getValidWriteIds");
-        Assertions.assertEquals(Collections.singletonList("db.t"), gvwiArgs[0]);
-        Assertions.assertEquals(snapshot.toString(), gvwiArgs[1]);
-        // Both BE-contract keys are present, and the fallback write-id list is scoped to the table.
-        Assertions.assertNotNull(conf.get(HmsAcidConstants.VALID_TXNS_KEY));
-        Assertions.assertNotNull(conf.get(HmsAcidConstants.VALID_WRITEIDS_KEY));
-        Assertions.assertTrue(conf.get(HmsAcidConstants.VALID_WRITEIDS_KEY).contains("db.t"));
-    }
-
-    // ---- acquireSharedLock ----------------------------------------------------------------------
-
-    @Test
-    public void testAcquireSharedLockBuildsSharedReadComponentsAndReturnsWhenAcquired() {
-        RecordingClient fake = new RecordingClient()
-                .stub("lock", new LockResponse(1L, LockState.ACQUIRED));
-        ThriftHmsClient client = newClient(fake);
-
-        client.acquireSharedLock("q1", 5L, "alice", "db", "t",
-                Collections.emptyList(), 1000L);
-
-        LockRequest request = (LockRequest) argsOf(fake, "lock")[0];
-        Assertions.assertEquals(1, request.getComponent().size());
-        LockComponent component = request.getComponent().get(0);
-        Assertions.assertEquals("db", component.getDbname());
-        Assertions.assertEquals("t", component.getTablename());
-        Assertions.assertEquals(LockType.SHARED_READ, component.getType());
-        Assertions.assertEquals(DataOperationType.SELECT, component.getOperationType());
-    }
-
-    @Test
-    public void testAcquireSharedLockOneComponentPerPartition() {
-        RecordingClient fake = new RecordingClient()
-                .stub("lock", new LockResponse(1L, LockState.ACQUIRED));
-        ThriftHmsClient client = newClient(fake);
-
-        client.acquireSharedLock("q1", 5L, "alice", "db", "t",
-                java.util.Arrays.asList("dt=1", "dt=2"), 1000L);
-
-        LockRequest request = (LockRequest) argsOf(fake, "lock")[0];
-        Assertions.assertEquals(2, request.getComponent().size());
-        Assertions.assertEquals("dt=1", request.getComponent().get(0).getPartitionname());
-        Assertions.assertEquals("dt=2", request.getComponent().get(1).getPartitionname());
-    }
-
-    @Test
-    public void testAcquireSharedLockPollsUntilAcquired() {
-        RecordingClient fake = new RecordingClient()
-                .stub("lock", new LockResponse(2L, LockState.WAITING))
-                .stub("checkLock", new LockResponse(2L, LockState.ACQUIRED));
-        ThriftHmsClient client = newClient(fake);
-
-        client.acquireSharedLock("q", 5L, "u", "db", "t", Collections.emptyList(), 5000L);
-
-        Assertions.assertTrue(fake.methodNames.contains("checkLock"));
-    }
-
-    @Test
-    public void testAcquireSharedLockTimesOut() {
-        RecordingClient fake = new RecordingClient()
-                .stub("lock", new LockResponse(3L, LockState.WAITING))
-                .stub("checkLock", new LockResponse(3L, LockState.WAITING));
-        ThriftHmsClient client = newClient(fake);
-
-        // timeoutMs = -1 => the elapsed guard trips on the first poll iteration, deterministically.
-        Assertions.assertThrows(HmsClientException.class, () ->
-                client.acquireSharedLock("q", 5L, "u", "db", "t", Collections.emptyList(), -1L));
     }
 
     @Test
@@ -411,13 +445,37 @@ public class ThriftHmsClientWriteAcidTest {
     // ---- harness --------------------------------------------------------------------------------
 
     private static ThriftHmsClient newClient(RecordingClient handler) {
+        return newClient(handler, Collections.emptyMap());
+    }
+
+    private static ThriftHmsClient newClient(RecordingClient handler, Map<String, String> properties) {
+        return newClient(handler, properties, new AtomicInteger());
+    }
+
+    private static ThriftHmsClient newClient(
+            RecordingClient handler, Map<String, String> properties, AtomicInteger clientCreates) {
+        return newClient(handler, properties, clientCreates, 0);
+    }
+
+    private static ThriftHmsClient newClient(
+            RecordingClient handler, Map<String, String> properties, AtomicInteger clientCreates, int poolSize) {
         IMetaStoreClient fake = (IMetaStoreClient) Proxy.newProxyInstance(
                 IMetaStoreClient.class.getClassLoader(),
                 new Class<?>[] {IMetaStoreClient.class},
                 handler);
-        // poolSize 0 -> no pool: every call creates a fresh client via the provider (our fake).
-        HmsClientConfig config = new HmsClientConfig(new HashMap<>(), 0);
-        return new ThriftHmsClient(config, null, hiveConf -> fake, HmsTypeMapping.Options.DEFAULT);
+        HmsClientConfig config = new HmsClientConfig(properties, poolSize);
+        return new ThriftHmsClient(config, null, hiveConf -> {
+            clientCreates.incrementAndGet();
+            return fake;
+        }, HmsTypeMapping.Options.DEFAULT);
+    }
+
+    private static List<String> names(String key, int count) {
+        List<String> names = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            names.add(key + "=" + i);
+        }
+        return names;
     }
 
     private static Object[] argsOf(RecordingClient handler, String method) {
@@ -436,9 +494,21 @@ public class ThriftHmsClientWriteAcidTest {
         private final List<String> methodNames = new ArrayList<>();
         private final List<Object[]> argsList = new ArrayList<>();
         private final Map<String, Object> responses = new HashMap<>();
+        private int closeCalls;
+        private int closeFailuresRemaining;
 
         RecordingClient stub(String method, Object value) {
             responses.put(method, value);
+            return this;
+        }
+
+        RecordingClient answer(String method, InvocationAnswer answer) {
+            responses.put(method, answer);
+            return this;
+        }
+
+        RecordingClient failCloseTimes(int count) {
+            closeFailuresRemaining = count;
             return this;
         }
 
@@ -458,6 +528,11 @@ public class ThriftHmsClientWriteAcidTest {
                 }
             }
             if ("close".equals(name)) {
+                closeCalls++;
+                if (closeFailuresRemaining > 0) {
+                    closeFailuresRemaining--;
+                    throw new IllegalStateException("injected close failure");
+                }
                 return null;
             }
             methodNames.add(name);
@@ -466,6 +541,9 @@ public class ThriftHmsClientWriteAcidTest {
                 Object value = responses.get(name);
                 if (value instanceof Throwable) {
                     throw (Throwable) value;
+                }
+                if (value instanceof InvocationAnswer) {
+                    return ((InvocationAnswer) value).answer(args);
                 }
                 return value;
             }
@@ -499,5 +577,10 @@ public class ThriftHmsClientWriteAcidTest {
             }
             return 0d;
         }
+    }
+
+    @FunctionalInterface
+    private interface InvocationAnswer {
+        Object answer(Object[] args) throws Throwable;
     }
 }

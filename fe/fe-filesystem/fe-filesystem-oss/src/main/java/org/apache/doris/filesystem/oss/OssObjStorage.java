@@ -25,6 +25,7 @@ import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
 import org.apache.doris.filesystem.spi.StsCredentials;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import com.aliyun.oss.ClientBuilderConfiguration;
 import com.aliyun.oss.ClientException;
@@ -34,9 +35,6 @@ import com.aliyun.oss.OSSClientBuilder;
 import com.aliyun.oss.OSSException;
 import com.aliyun.oss.common.auth.Credentials;
 import com.aliyun.oss.common.auth.CredentialsProvider;
-import com.aliyun.oss.common.auth.DefaultCredentials;
-import com.aliyun.oss.common.utils.HttpHeaders;
-import com.aliyun.oss.internal.OSSHeaders;
 import com.aliyun.oss.model.AbortMultipartUploadRequest;
 import com.aliyun.oss.model.CompleteMultipartUploadRequest;
 import com.aliyun.oss.model.CopyObjectRequest;
@@ -58,6 +56,7 @@ import com.aliyuncs.auth.StaticCredentialsProvider;
 import com.aliyuncs.auth.sts.AssumeRoleRequest;
 import com.aliyuncs.auth.sts.AssumeRoleResponse;
 import com.aliyuncs.profile.DefaultProfile;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -86,14 +85,13 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     private static final int SESSION_EXPIRE_SECONDS = 3600;
     private static final int DELETE_BATCH_SIZE = 1000;
-    private static final Credentials ANONYMOUS_CREDENTIALS =
-            new DefaultCredentials("anonymous", "anonymous");
     // A bucket name that can serve as a virtual-hosted subdomain: 3-63 chars, lowercase
     // letters/digits/hyphens, must start and end with an alphanumeric.
     private static final java.util.regex.Pattern VIRTUAL_HOST_BUCKET_NAME =
             java.util.regex.Pattern.compile("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]");
 
     private final OssFileSystemProperties properties;
+    private final CredentialsProvider environmentCredentialsProvider;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile OSS ossClient;
 
@@ -102,7 +100,12 @@ public class OssObjStorage implements ObjStorage<OSS> {
     }
 
     public OssObjStorage(OssFileSystemProperties properties) {
+        this(properties, new OssEnvironmentCredentialsProvider());
+    }
+
+    OssObjStorage(OssFileSystemProperties properties, CredentialsProvider environmentCredentialsProvider) {
         this.properties = properties;
+        this.environmentCredentialsProvider = environmentCredentialsProvider;
     }
 
     /** Whether path-style (vs virtual-hosted-style) bucket access is explicitly configured. */
@@ -113,6 +116,23 @@ public class OssObjStorage implements ObjStorage<OSS> {
     /** Returns the URI schemes this provider accepts (e.g. {@code {oss, s3, s3a}}). */
     public Set<String> getSupportedSchemes() {
         return properties.getSupportedSchemes();
+    }
+
+    ObjectStorageUri parseUri(String path) {
+        ObjectStorageUri uri = ObjectStorageUri.parse(path, isUsePathStyle(), getSupportedSchemes());
+        if (path.regionMatches(true, 0, "http://", 0, 7)
+                || path.regionMatches(true, 0, "https://", 0, 8)) {
+            return uri;
+        }
+        int dot = uri.bucket().indexOf('.');
+        if (dot <= 0) {
+            return uri;
+        }
+        // HMS can retain legacy bucket.endpoint locations even when BE paths are normalized.
+        // Rewrite only in the OSS provider: S3 bucket names may contain dots. Preserve raw keys
+        // so encoded partition separators and literal '+' characters still identify the same objects.
+        return ObjectStorageUri.parse("oss://" + uri.bucket().substring(0, dot) + "/" + uri.key(),
+                isUsePathStyle(), getSupportedSchemes());
     }
 
     @Override
@@ -175,16 +195,15 @@ public class OssObjStorage implements ObjStorage<OSS> {
     }
 
     protected OSS buildOssClient(boolean pathStyle) throws IOException {
-        String endpoint = properties.getEndpoint();
+        String endpoint = ObjectStorageEndpoint.resolveForPlugin(properties.getEndpoint(), null);
+        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
+        if (!properties.hasStaticCredentials()) {
+            return new OSSClientBuilder().build(endpoint, environmentCredentialsProvider, config);
+        }
         String accessKey = properties.getAccessKey();
         String secretKey = properties.getSecretKey();
-        if (!hasText(accessKey)) {
-            return new OSSClientBuilder().build(endpoint, anonymousCredentialsProvider(),
-                    anonymousClientConfiguration(pathStyle));
-        }
-        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
         String token = properties.getSessionToken();
-        if (hasText(token)) {
+        if (StringUtils.isNotBlank(token)) {
             return new OSSClientBuilder().build(endpoint, accessKey, secretKey, token, config);
         }
         return new OSSClientBuilder().build(endpoint, accessKey, secretKey, config);
@@ -199,7 +218,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public RemoteObjects listObjectsWithOptions(String remotePath, ObjectListOptions options) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         ListObjectsRequest request = new ListObjectsRequest(uri.bucket());
         request.setPrefix(uri.key());
         if (options != null) {
@@ -233,7 +252,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public RemoteObject headObject(String remotePath) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try {
             ObjectMetadata metadata = getClient(uri.bucket()).getObjectMetadata(uri.bucket(), uri.key());
             return new RemoteObject(uri.key(), uri.key(), metadata.getETag(), metadata.getContentLength(),
@@ -250,7 +269,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public void putObject(String remotePath, RequestBody requestBody) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         ObjectMetadata metadata = new ObjectMetadata();
         metadata.setContentLength(requestBody.contentLength());
         try (InputStream content = requestBody.content()) {
@@ -264,7 +283,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public void deleteObject(String remotePath) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try {
             getClient(uri.bucket()).deleteObject(uri.bucket(), uri.key());
         } catch (OSSException e) {
@@ -279,8 +298,8 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public void copyObject(String srcPath, String dstPath) throws IOException {
-        ObjectStorageUri src = ObjectStorageUri.parse(srcPath, isUsePathStyle(), getSupportedSchemes());
-        ObjectStorageUri dst = ObjectStorageUri.parse(dstPath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri src = parseUri(srcPath);
+        ObjectStorageUri dst = parseUri(dstPath);
         try {
             getClient(src.bucket()).copyObject(new CopyObjectRequest(
                     src.bucket(), src.key(), dst.bucket(), dst.key()));
@@ -292,7 +311,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public String initiateMultipartUpload(String remotePath) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try {
             InitiateMultipartUploadResult result = getClient(uri.bucket()).initiateMultipartUpload(
                     new InitiateMultipartUploadRequest(uri.bucket(), uri.key()));
@@ -306,7 +325,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
     @Override
     public UploadPartResult uploadPart(String remotePath, String uploadId, int partNum,
             RequestBody body) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try (InputStream content = body.content()) {
             com.aliyun.oss.model.UploadPartRequest request = new com.aliyun.oss.model.UploadPartRequest();
             request.setBucketName(uri.bucket());
@@ -326,7 +345,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
     @Override
     public void completeMultipartUpload(String remotePath, String uploadId,
             List<UploadPartResult> parts) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         List<PartETag> partEtags = parts.stream()
                 .map(part -> new PartETag(part.partNumber(), part.etag()))
                 .collect(Collectors.toList());
@@ -341,7 +360,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public void abortMultipartUpload(String remotePath, String uploadId) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try {
             getClient(uri.bucket()).abortMultipartUpload(new AbortMultipartUploadRequest(
                     uri.bucket(), uri.key(), uploadId));
@@ -353,7 +372,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     @Override
     public InputStream openInputStreamAt(String remotePath, long fromByte) throws IOException {
-        ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
+        ObjectStorageUri uri = parseUri(remotePath);
         try {
             GetObjectRequest request = new GetObjectRequest(uri.bucket(), uri.key());
             if (fromByte > 0) {
@@ -428,6 +447,13 @@ public class OssObjStorage implements ObjStorage<OSS> {
     @Override
     public String getPresignedUrl(String objectKey) throws IOException {
         String bucket = requireProperty(properties.getBucket(), "OSS_BUCKET", "OSS bucket for presigned URL");
+        if (!properties.hasStaticCredentials()) {
+            Credentials creds = environmentCredentialsProvider.getCredentials();
+            if (creds == null || StringUtils.isBlank(creds.getAccessKeyId())
+                    || StringUtils.isBlank(creds.getSecretAccessKey())) {
+                throw new IOException("Failed to generate OSS presigned URL: no OSS credentials configured");
+            }
+        }
         try {
             Date expiration = new Date(System.currentTimeMillis() + (long) SESSION_EXPIRE_SECONDS * 1000);
             GeneratePresignedUrlRequest request = new GeneratePresignedUrlRequest(bucket, objectKey, HttpMethod.PUT);
@@ -556,32 +582,10 @@ public class OssObjStorage implements ObjStorage<OSS> {
         return value != null && !value.isEmpty();
     }
 
-    private static CredentialsProvider anonymousCredentialsProvider() {
-        return new CredentialsProvider() {
-            @Override
-            public void setCredentials(Credentials credentials) {
-            }
-
-            @Override
-            public Credentials getCredentials() {
-                return ANONYMOUS_CREDENTIALS;
-            }
-        };
-    }
-
     private static ClientBuilderConfiguration clientConfiguration(boolean pathStyle) {
         ClientBuilderConfiguration config = new ClientBuilderConfiguration();
         // SLD (second-level-domain) access is the OSS SDK's name for path-style addressing.
         config.setSLDEnabled(pathStyle);
-        return config;
-    }
-
-    static ClientBuilderConfiguration anonymousClientConfiguration(boolean pathStyle) {
-        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
-        config.setSignerHandlers(Collections.singletonList(request -> {
-            request.getHeaders().remove(HttpHeaders.AUTHORIZATION);
-            request.getHeaders().remove(OSSHeaders.OSS_SECURITY_TOKEN);
-        }));
         return config;
     }
 }

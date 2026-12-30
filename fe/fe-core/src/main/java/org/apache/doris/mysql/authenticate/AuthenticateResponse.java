@@ -32,7 +32,11 @@ public class AuthenticateResponse {
     private boolean success;
     private UserIdentity userIdentity;
     private boolean isTemp = false;
+    private boolean passwordResetRequired;
     private Principal principal;
+    private String authenticationIntegration;
+    private String boundIdentity;
+
     private Set<String> authenticatedRoles = Collections.emptySet();
     private AuthenticationFailureSummary failureSummary;
     private DelegatedCredential delegatedCredential;
@@ -73,6 +77,14 @@ public class AuthenticateResponse {
         return success;
     }
 
+    public boolean isPasswordResetRequired() {
+        return passwordResetRequired;
+    }
+
+    public void setPasswordResetRequired(boolean passwordResetRequired) {
+        this.passwordResetRequired = passwordResetRequired;
+    }
+
     public void setSuccess(boolean success) {
         this.success = success;
     }
@@ -91,6 +103,22 @@ public class AuthenticateResponse {
 
     public void setTemp(boolean temp) {
         isTemp = temp;
+    }
+
+    public String getBoundIdentity() {
+        return boundIdentity;
+    }
+
+    public void setBoundIdentity(String identity) {
+        boundIdentity = identity;
+    }
+
+    public String getAuthenticationIntegration() {
+        return authenticationIntegration;
+    }
+
+    public void setAuthenticationIntegration(String integration) {
+        authenticationIntegration = integration;
     }
 
     public Principal getPrincipal() {

@@ -17,9 +17,11 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -66,8 +68,8 @@ public class PaimonConnectorProvider implements ConnectorProvider {
      * statement -- the meta-cache knobs, the dead-knob warning, the paimon table options, and the
      * backend's own fail-fast rules -- which is why none of them run on the connector build path.
      *
-     * <p>This also serves ALTER through the SPI default {@code validatePropertiesForUpdate}, which
-     * merges and calls back here. Throws {@link IllegalArgumentException}, which the caller
+     * <p>ALTER validates the merged candidate separately to tolerate persisted unknown cache entries and
+     * legacy reader options. Throws {@link IllegalArgumentException}, which the caller
      * ({@code PluginDrivenExternalCatalog.checkProperties}) wraps into a DdlException.
      */
     @Override
@@ -94,7 +96,17 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 candidate.put(key, value);
             }
         });
-        validateProperties(candidate);
+        PaimonCatalogProperties.of(candidate).checkCreateTimeOnlyRules(updatedProperties);
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface() {
+        // paimon.jdbc.driver_url (documented alias: jdbc.driver_url) is a jar the connector loads, but only
+        // live on a jdbc-flavored catalog (paimon.catalog.type = jdbc); otherwise it is dead config.
+        // The secrets are those of every metastore flavor: the engine masks by key name alone.
+        return ConnectorSecuritySurface.ofJdbcDriverUrls(
+                "paimon.catalog.type", "paimon.jdbc.driver_url", "jdbc.driver_url")
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 
 }

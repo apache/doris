@@ -18,6 +18,10 @@
 #include "exec/sink/writer/iceberg/viceberg_table_writer.h"
 
 #include <algorithm>
+#include <boost/uuid/string_generator.hpp>
+#include <cmath>
+#include <new>
+#include <string_view>
 
 #include "common/exception.h"
 #include "core/block/block.h"
@@ -28,10 +32,13 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "exec/common/hash_table/hash.h"
+#include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
-#include "exec/sink/writer/iceberg/iceberg_writer_compatibility.h"
+#include "exec/sink/writer/iceberg/iceberg_write_validator.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
 #include "exec/sink/writer/iceberg/viceberg_sort_writer.h"
@@ -41,14 +48,14 @@
 #include "format/table/iceberg/schema_parser.h"
 #include "io/fs/file_system.h"
 #include "runtime/runtime_state.h"
+#include "util/hash_util.hpp"
+#include "util/url_coding.h"
 
 namespace doris {
 
 VIcebergTableWriter::VIcebergTableWriter(const TDataSink& t_sink,
-                                         const VExprContextSPtrs& output_expr_ctxs,
-                                         std::shared_ptr<Dependency> dep,
-                                         std::shared_ptr<Dependency> fin_dep)
-        : AsyncResultWriter(output_expr_ctxs, dep, fin_dep), _t_sink(t_sink) {
+                                         const VExprContextSPtrs& output_expr_ctxs)
+        : _vec_output_expr_ctxs(output_expr_ctxs), _t_sink(t_sink) {
     DCHECK(_t_sink.__isset.iceberg_table_sink);
     _active_writers.store(std::make_shared<ActiveWriterSnapshot>());
 }
@@ -57,7 +64,19 @@ Status VIcebergTableWriter::open(RuntimeState* state, RuntimeProfile* profile) {
     _state = state;
     _operator_profile = profile;
 
-    RETURN_IF_ERROR(validate_iceberg_external_file_report_ack(state->query_options()));
+    RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
+
+    // Every FE version sends both forms of the data location (see IcebergOutputLocation). A plan
+    // without the table's own form leaves no path to commit the files under: the commit used to
+    // record a relative path such as /p=1/xxx.parquet that no engine can open.
+    const auto& iceberg_sink = _t_sink.iceberg_table_sink;
+    if (iceberg_sink.output_path.empty() || iceberg_sink.original_output_path.empty()) {
+        return Status::InternalError(
+                "Iceberg table sink must carry output_path and original_output_path, got '{}' "
+                "and '{}'",
+                iceberg_sink.output_path, iceberg_sink.original_output_path);
+    }
+    _output_location.emplace(iceberg_sink.output_path, iceberg_sink.original_output_path);
 
     // Get target file size from query options
     // If value is 0 or not set, use config::iceberg_sink_max_file_size
@@ -130,6 +149,14 @@ VIcebergTableWriter::_to_iceberg_partition_columns() {
     std::vector<IcebergPartitionColumn> partition_columns;
 
     for (const auto& partition_field : _partition_spec->fields()) {
+        if (partition_field.transform() == "void") {
+            // A void field is NULL for every row. A v1 table keeps one for each dropped partition
+            // field and may drop its source column later, so the source is not resolved.
+            partition_columns.emplace_back(partition_field, TYPE_NULL, -1, std::vector<size_t> {},
+                                           std::make_unique<VoidPartitionColumnTransform>(
+                                                   std::make_shared<DataTypeString>()));
+            continue;
+        }
         const auto* field_path = _schema->find_field_path(partition_field.source_id());
         if (field_path == nullptr || field_path->empty()) {
             throw Exception(
@@ -243,6 +270,7 @@ void VIcebergTableWriter::_init_static_partition_values() {
 
     size_t num_cols = _iceberg_partition_columns.size();
     _partition_column_static_values.resize(num_cols);
+    _partition_column_static_path_values.resize(num_cols);
     _partition_column_is_static.assign(num_cols, 0);
 
     size_t dynamic_count = 0;
@@ -251,7 +279,74 @@ void VIcebergTableWriter::_init_static_partition_values() {
         auto it = static_values_map.find(col_name);
         if (it != static_values_map.end()) {
             _partition_column_static_values[i] = it->second;
+            _partition_column_static_path_values[i] = it->second;
             _partition_column_is_static[i] = 1;
+            auto type =
+                    _iceberg_partition_columns[i].partition_column_transform().get_result_type();
+            if (iceberg_sink.static_partition_null_keys.contains(col_name)) {
+                // SQL NULL is not a UUID/hex string, and must not share the empty-byte path.
+                _partition_column_static_values[i] =
+                        _iceberg_partition_columns[i]
+                                .partition_column_transform()
+                                .get_partition_value(type, std::any {});
+                _partition_column_static_path_values[i] =
+                        _partition_value_to_human_string(i, std::any {});
+                continue;
+            }
+            if (type->get_primitive_type() == TYPE_VARBINARY) {
+                // Static and dynamic partitions share typed hex commit values, but Iceberg paths
+                // render binary as base64 (UUID as canonical text). Decode before rendering.
+                // Nullable SerDe turns malformed bytes into NULL. Non-null wire values must fail
+                // validation instead of being silently rendered as an empty binary partition.
+                auto non_null_type = remove_nullable(type);
+                auto column = non_null_type->create_column();
+                auto& encoded = _partition_column_static_values[i];
+                if (_schema->find_type(_iceberg_partition_columns[i].field().source_id())
+                                    ->type_id() == iceberg::TypeID::UUID &&
+                    !encoded.starts_with("0x")) {
+                    // Preserve the canonical UUID string input accepted before VARBINARY mapping.
+                    boost::uuids::uuid uuid;
+                    try {
+                        uuid = boost::uuids::string_generator()(encoded);
+                    } catch (const std::runtime_error&) {
+                        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                        "Invalid UUID partition value");
+                    }
+                    encoded = _iceberg_partition_columns[i]
+                                      .partition_column_transform()
+                                      .get_partition_value(type,
+                                                           std::string(uuid.begin(), uuid.end()));
+                }
+                StringRef value(encoded.data(), encoded.size());
+                DataTypeSerDe::FormatOptions options;
+                auto status = non_null_type->get_serde()->from_string(value, *column, options);
+                if (!status.ok()) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid binary partition: {}",
+                                    status.to_string());
+                }
+                _partition_column_static_path_values[i] =
+                        _partition_value_to_human_string(i, column->get_data_at(0).to_string());
+            } else if (type->get_primitive_type() == TYPE_TIMESTAMPTZ) {
+                // Static literals and dynamic rows must commit the same UTC value even if their
+                // input offsets differ. Unqualified static literals still use the insert session.
+                auto non_null_type = remove_nullable(type);
+                auto column = non_null_type->create_column();
+                auto& encoded = _partition_column_static_values[i];
+                StringRef input(encoded.data(), encoded.size());
+                DataTypeSerDe::FormatOptions options;
+                options.timezone = &_state->timezone_obj();
+                auto status = non_null_type->get_serde()->from_string(input, *column, options);
+                if (!status.ok()) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid timestamp partition: {}",
+                                    status.to_string());
+                }
+                const auto value = assert_cast<const ColumnTimeStampTz&>(*column).get_data()[0];
+                encoded = _iceberg_partition_columns[i]
+                                  .partition_column_transform()
+                                  .get_partition_value(type, value);
+                _partition_column_static_path_values[i] =
+                        _partition_value_to_human_string(i, value);
+            }
         } else {
             dynamic_count++;
         }
@@ -265,7 +360,17 @@ void VIcebergTableWriter::_init_static_partition_values() {
 
     // For full static mode, build complete partition value list
     if (_is_full_static_partition) {
-        _static_partition_value_list = _partition_column_static_values;
+        _static_partition_value_list.clear();
+        _static_partition_value_list.reserve(num_cols);
+        for (size_t i = 0; i < num_cols; ++i) {
+            // The textual placeholder for a static SQL NULL is also a valid STRING value.
+            if (iceberg_sink.static_partition_null_keys.contains(
+                        _iceberg_partition_columns[i].field().name())) {
+                _static_partition_value_list.emplace_back(std::nullopt);
+            } else {
+                _static_partition_value_list.emplace_back(_partition_column_static_values[i]);
+            }
+        }
     }
 }
 
@@ -285,7 +390,7 @@ std::string VIcebergTableWriter::_build_static_partition_path() {
             }
             first = false;
             ss << _escape(_iceberg_partition_columns[i].field().name()) << "="
-               << _escape(_partition_column_static_values[i]);
+               << _escape(_partition_column_static_path_values[i]);
         }
     }
     return ss.str();
@@ -330,11 +435,129 @@ Status VIcebergTableWriter::_process_row_lineage_columns(Block& block) {
     return Status::OK();
 }
 
+VIcebergTableWriter::PartitionRouteIndex::PartitionRouteIndex(const Block& block) : _block(block) {
+    static_assert(sizeof(PartitionRouteIndex) <= 3 * 1024);
+    size_t dynamic = 0;
+    Field key {};
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _describe(i);
+        if (i < _fields.size()) {
+            _fields[i] = field;
+        }
+        if (field.values) {
+            key = field;
+            ++dynamic;
+        }
+    }
+    if (dynamic == 1) {
+        _ints = check_and_get_column<ColumnInt32>(key.values);
+        _nulls = key.nulls;
+    }
+}
+
+void VIcebergTableWriter::PartitionRouteIndex::insert(const Lookup& result, PartitionRows& group) {
+    if (result.vacant && _used < _entries.size()) {
+        _entries[_used] = {result.tag, &group};
+        _children[_used] = {};
+        ++_used;
+        *result.vacant = static_cast<uint8_t>(_used);
+    }
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Lookup VIcebergTableWriter::PartitionRouteIndex::find(
+        size_t row) {
+    const uint64_t tag = _ints ? _int_key(row) : _hash(row);
+    const uint64_t hash = _ints ? int_hash64(tag) : tag;
+    auto* link = &_roots[hash % _roots.size()];
+    // The low bits select a root. Each descent consumes one more bit.
+    // Even identical full hashes cannot turn a bucket into an unbounded scan.
+    for (unsigned bit = ROOT_BITS; *link; ++bit) {
+        const auto index = *link - 1;
+        const auto& entry = _entries[index];
+        if (entry.tag == tag && (_ints || _equal(entry.group->positions[0], row))) {
+            return {entry.group, nullptr, tag};
+        }
+        if (bit == 64) {
+            return {nullptr, nullptr, tag};
+        }
+        link = &_children[index][(hash >> bit) & 1];
+    }
+    return {nullptr, link, tag};
+}
+
+std::optional<StringRef> VIcebergTableWriter::PartitionRouteIndex::Field::at(size_t row) const {
+    if (nulls && nulls[row]) {
+        return std::nullopt;
+    }
+    // Iceberg formats every NaN as "NaN". Empty bytes are unambiguous
+    // within a fixed-width float field. Preserve the sign of zero.
+    if ((floating == Floating::FLOAT64 &&
+         std::isnan(static_cast<const ColumnFloat64*>(values)->get_data()[row])) ||
+        (floating == Floating::FLOAT32 &&
+         std::isnan(static_cast<const ColumnFloat32*>(values)->get_data()[row]))) {
+        return StringRef("", 0);
+    }
+    return values->get_data_at(row);
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Field VIcebergTableWriter::PartitionRouteIndex::_describe(
+        size_t i) const {
+    const auto* column = _block.get_by_position(i).column.get();
+    // Static and retained void fields are constant within the block.
+    if (is_column_const(*column)) {
+        return {};
+    }
+    const UInt8* nulls = nullptr;
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+        nulls = nullable->get_null_map_data().data();
+        column = &nullable->get_nested_column();
+    }
+    auto type = is_column<ColumnFloat64>(column)   ? Field::Floating::FLOAT64
+                : is_column<ColumnFloat32>(column) ? Field::Floating::FLOAT32
+                                                   : Field::Floating::NONE;
+    return {column, nulls, type};
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Field VIcebergTableWriter::PartitionRouteIndex::_field(
+        size_t i) const {
+    return i < _fields.size() ? _fields[i] : _describe(i);
+}
+
+uint64_t VIcebergTableWriter::PartitionRouteIndex::_int_key(size_t row) const {
+    return _nulls && _nulls[row] ? (1ULL << 32) : static_cast<uint32_t>(_ints->get_data()[row]);
+}
+
+uint64_t VIcebergTableWriter::PartitionRouteIndex::_hash(size_t row) const {
+    size_t seed = 0;
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _field(i);
+        if (!field.values) {
+            continue;
+        }
+        auto value = field.at(row);
+        HashUtil::hash_combine(seed, value ? value->size : std::string_view::npos);
+        if (value && value->size) {
+            seed = HashUtil::xxHash64WithSeed(value->data, value->size, seed);
+        }
+    }
+    return seed;
+}
+
+bool VIcebergTableWriter::PartitionRouteIndex::_equal(size_t a, size_t b) const {
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _field(i);
+        if (field.values && field.at(a) != field.at(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     RETURN_IF_ERROR(_process_row_lineage_columns(output_block));
+    RETURN_IF_ERROR(iceberg::validate_write_block(*_schema, output_block));
 
-    std::unordered_map<std::shared_ptr<IPartitionWriterBase>, IColumn::Permutation>
-            writer_positions;
+    std::unordered_map<std::shared_ptr<IPartitionWriterBase>, PartitionRows> writer_positions;
     _row_count += output_block.rows();
 
     // Case 1: Full static partition - all data goes to a single partition
@@ -428,7 +651,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     }
 
     // Case 3: Partitioned table - handle multiple partitions
-    {
+    try {
         Block transformed_block;
         SCOPED_RAW_TIMER(&_partition_writers_dispatch_ns);
         transformed_block.reserve(_iceberg_partition_columns.size());
@@ -437,14 +660,32 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
             if (_has_static_partition && _partition_column_is_static[i]) {
                 auto result_type =
                         iceberg_partition_columns.partition_column_transform().get_result_type();
+                const bool is_null = _t_sink.iceberg_table_sink.static_partition_null_keys.contains(
+                        iceberg_partition_columns.field().name());
+                if (is_null) {
+                    result_type = make_nullable(result_type);
+                }
                 auto data_col = result_type->create_column();
-                StringRef str_ref(_partition_column_static_values[i].data(),
-                                  _partition_column_static_values[i].size());
-                DataTypeSerDe::FormatOptions options;
-                RETURN_IF_ERROR(result_type->get_serde()->from_string(str_ref, *data_col, options));
+                if (is_null) {
+                    // The wire placeholder is not a textual value to parse in hybrid routing.
+                    data_col->insert_default();
+                } else {
+                    StringRef str_ref(_partition_column_static_values[i].data(),
+                                      _partition_column_static_values[i].size());
+                    DataTypeSerDe::FormatOptions options;
+                    RETURN_IF_ERROR(
+                            result_type->get_serde()->from_string(str_ref, *data_col, options));
+                }
                 auto col = ColumnConst::create(std::move(data_col), output_block.rows());
                 transformed_block.insert(
                         {std::move(col), result_type, iceberg_partition_columns.field().name()});
+            } else if (iceberg_partition_columns.source_idx() < 0) {
+                // A retained void field is NULL for every row, even without its source column.
+                auto result_type = make_nullable(
+                        iceberg_partition_columns.partition_column_transform().get_result_type());
+                transformed_block.insert(
+                        {result_type->create_column_const_with_default_value(output_block.rows()),
+                         result_type, iceberg_partition_columns.field().name()});
             } else {
                 Block source_block;
                 source_block.insert(
@@ -454,33 +695,24 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                                                                                      0));
             }
         }
+        PartitionRouteIndex routes(transformed_block);
         for (int i = 0; i < output_block.rows(); ++i) {
-            std::optional<IcebergPartitionData> partition_data;
-            try {
-                partition_data = _get_partition_data(&transformed_block, i);
-            } catch (doris::Exception& e) {
-                return e.to_status();
+            auto route = routes.find(i);
+            if (route.match) {
+                route.match->positions.push_back(i);
+                continue;
             }
-            std::string partition_name;
-            try {
-                partition_name = _partition_to_path(partition_data.value());
-            } catch (doris::Exception& e) {
-                return e.to_status();
-            }
+
+            const auto partition_name =
+                    _partition_to_writer_key(_get_partition_data(&transformed_block, i));
             auto create_and_open_writer =
-                    [&](const std::string& partition_name, int position,
-                        const std::string* file_name, int file_name_index,
-                        std::shared_ptr<IPartitionWriterBase>& writer_ptr) -> Status {
-                try {
-                    auto writer = _create_partition_writer(&transformed_block, position, file_name,
-                                                           file_name_index);
-                    RETURN_IF_ERROR(writer->open(_state, _operator_profile, _row_desc));
-                    _partitions_to_writers.insert({partition_name, writer});
-                    _publish_active_writers();
-                    writer_ptr = writer;
-                } catch (doris::Exception& e) {
-                    return e.to_status();
-                }
+                    [&](const std::string* file_name, int file_name_index,
+                        std::shared_ptr<IPartitionWriterBase>& writer) -> Status {
+                writer =
+                        _create_partition_writer(&transformed_block, i, file_name, file_name_index);
+                RETURN_IF_ERROR(writer->open(_state, _operator_profile, _row_desc));
+                _partitions_to_writers.emplace(partition_name, writer);
+                _publish_active_writers();
                 return Status::OK();
             };
 
@@ -489,42 +721,60 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
             if (writer_iter == _partitions_to_writers.end()) {
                 if (_partitions_to_writers.size() + 1 >
                     config::table_sink_partition_write_max_partition_nums_per_writer) {
-                    return Status::InternalError(
-                            "Too many open partitions {}",
+                    return Status::InvalidArgument(
+                            "Too many open partitions for Iceberg writer: open partitions={}, "
+                            "attempted partitions={}, limit={}. This is a per-writer limit "
+                            "controlled by BE configuration "
+                            "'table_sink_partition_write_max_partition_nums_per_writer'. "
+                            "Split the write into multiple statements or increase this "
+                            "configuration.",
+                            _partitions_to_writers.size(), _partitions_to_writers.size() + 1,
                             config::table_sink_partition_write_max_partition_nums_per_writer);
                 }
-                RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
+                RETURN_IF_ERROR(create_and_open_writer(nullptr, 0, writer));
             } else {
-                if (writer_iter->second->written_len() > _target_file_size_bytes) {
+                // Keep writers with pending rows open until the write loop below, even if
+                // the file header alone exceeds the target during dispatch.
+                if (writer_iter->second->written_len() > _target_file_size_bytes &&
+                    !writer_positions.contains(writer_iter->second)) {
                     std::string file_name(writer_iter->second->file_name());
                     int file_name_index = writer_iter->second->file_name_index();
                     {
                         SCOPED_RAW_TIMER(&_close_ns);
                         RETURN_IF_ERROR(writer_iter->second->close(Status::OK()));
                     }
-                    writer_positions.erase(writer_iter->second);
                     _partitions_to_writers.erase(writer_iter);
                     _publish_active_writers();
-                    RETURN_IF_ERROR(create_and_open_writer(partition_name, i, &file_name,
-                                                           file_name_index + 1, writer));
+                    RETURN_IF_ERROR(
+                            create_and_open_writer(&file_name, file_name_index + 1, writer));
                 } else {
                     writer = writer_iter->second;
                 }
             }
-            auto writer_pos_iter = writer_positions.find(writer);
-            if (writer_pos_iter == writer_positions.end()) {
-                IColumn::Permutation rows {static_cast<size_t>(i)};
-                writer_positions.insert({writer, std::move(rows)});
+            auto [it, inserted] = writer_positions.try_emplace(writer, i);
+            if (inserted) {
+                routes.insert(route, it->second);
             } else {
-                writer_pos_iter->second.push_back(static_cast<size_t>(i));
+                // Different encodings can resolve to the same writer. Keep its
+                // original representative without consuming another index slot.
+                it->second.positions.push_back(i);
             }
         }
+    } catch (const doris::Exception& e) {
+        // Match the pipeline scheduler's error for a failed row list allocation.
+        if (e.code() == ErrorCode::MEM_ALLOC_FAILED) {
+            return Status::MemoryLimitExceeded("{}", e.to_string());
+        }
+        return e.to_status();
+    } catch (const std::bad_alloc&) {
+        return Status::MemoryAllocFailed(
+                "Failed to allocate memory during Iceberg partition dispatch");
     }
     SCOPED_RAW_TIMER(&_partition_writers_write_ns);
     output_block.erase(_non_write_columns_indices);
     for (auto it = writer_positions.begin(); it != writer_positions.end(); ++it) {
         Block selected_block;
-        RETURN_IF_ERROR(_select_block(output_block, it->second, &selected_block));
+        RETURN_IF_ERROR(_select_block(output_block, it->second.positions, &selected_block));
         RETURN_IF_ERROR(it->first->write(selected_block));
     }
     return Status::OK();
@@ -626,8 +876,45 @@ void VIcebergTableWriter::_cleanup_closed_files() {
     _closed_files.clear();
 }
 
+std::string VIcebergTableWriter::_partition_value_to_human_string(size_t index,
+                                                                  const std::any& value) {
+    auto& partition = _iceberg_partition_columns[index];
+    auto& transform = partition.partition_column_transform();
+    auto type = transform.get_result_type();
+    if (type->get_primitive_type() != TYPE_VARBINARY || !value.has_value()) {
+        return transform.to_human_string(type, value);
+    }
+    const auto& bytes = std::any_cast<const std::string&>(value);
+    if (_schema->find_type(partition.field().source_id())->type_id() == iceberg::TypeID::UUID) {
+        if (bytes.size() != 16) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "UUID partition requires 16 bytes");
+        }
+        boost::uuids::uuid uuid;
+        std::copy(bytes.begin(), bytes.end(), uuid.begin());
+        return boost::uuids::to_string(uuid);
+    }
+    std::string encoded;
+    base64_encode(bytes, &encoded);
+    return encoded;
+}
+
+std::string VIcebergTableWriter::_partition_to_writer_key(const doris::iceberg::StructLike& data) {
+    std::string key = _partition_to_path(data);
+    // Iceberg paths encode both NULL and binary 0x9ee965 as "null". Keep their writers and
+    // commit metadata separate without changing the standard, externally visible path.
+    key.push_back('\0');
+    for (size_t i = 0; i < _iceberg_partition_columns.size(); ++i) {
+        // Static fields are constant for this writer; only dynamic fields can collide.
+        key.push_back((_has_static_partition && _partition_column_is_static[i]) ||
+                                      data.get(i).has_value()
+                              ? '1'
+                              : '0');
+    }
+    return key;
+}
+
 std::string VIcebergTableWriter::_partition_to_path(const doris::iceberg::StructLike& data) {
-    std::stringstream ss;
+    std::string path;
     for (size_t i = 0; i < _iceberg_partition_columns.size(); i++) {
         auto& iceberg_partition_column = _iceberg_partition_columns[i];
         const std::string& col_name = iceberg_partition_column.field().name();
@@ -636,38 +923,46 @@ std::string VIcebergTableWriter::_partition_to_path(const doris::iceberg::Struct
         // In hybrid mode, check if this column is statically specified
         if (_has_static_partition && _partition_column_is_static[i]) {
             // Use static partition value
-            value_string = _partition_column_static_values[i];
+            value_string = _partition_column_static_path_values[i];
         } else {
             // Compute from data (dynamic partition)
-            value_string = iceberg_partition_column.partition_column_transform().to_human_string(
-                    iceberg_partition_column.partition_column_transform().get_result_type(),
-                    data.get(i));
+            value_string = _partition_value_to_human_string(i, data.get(i));
         }
 
         if (i > 0) {
-            ss << "/";
+            path.push_back('/');
         }
-        ss << _escape(col_name) << '=' << _escape(value_string);
+        path.append(_escape(col_name));
+        path.push_back('=');
+        path.append(_escape(value_string));
     }
 
-    return ss.str();
+    return path;
 }
 
 std::string VIcebergTableWriter::_escape(const std::string& path) {
     return IcebergPartitionPath::escape(path);
 }
 
-std::vector<std::string> VIcebergTableWriter::_partition_values(
+std::vector<std::optional<std::string>> VIcebergTableWriter::_partition_values(
         const doris::iceberg::StructLike& data) {
-    std::vector<std::string> partition_values;
+    std::vector<std::optional<std::string>> partition_values;
     partition_values.reserve(_iceberg_partition_columns.size());
     for (size_t i = 0; i < _iceberg_partition_columns.size(); i++) {
         auto& iceberg_partition_column = _iceberg_partition_columns[i];
 
         // In hybrid mode, check if this column is statically specified
         if (_has_static_partition && _partition_column_is_static[i]) {
-            // Use static partition value
-            partition_values.emplace_back(_partition_column_static_values[i]);
+            // Static fields have empty placeholders in data; their NULL state comes from the sink.
+            if (_t_sink.iceberg_table_sink.static_partition_null_keys.contains(
+                        iceberg_partition_column.field().name())) {
+                partition_values.emplace_back(std::nullopt);
+            } else {
+                partition_values.emplace_back(_partition_column_static_values[i]);
+            }
+        } else if (!data.get(i).has_value()) {
+            // Preserve SQL NULL before human rendering can turn it into the literal "null".
+            partition_values.emplace_back(std::nullopt);
         } else {
             // Compute from data (dynamic partition)
             partition_values.emplace_back(
@@ -682,47 +977,29 @@ std::vector<std::string> VIcebergTableWriter::_partition_values(
 
 std::shared_ptr<IPartitionWriterBase> VIcebergTableWriter::_create_partition_writer(
         Block* transformed_block, int position, const std::string* file_name, int file_name_index) {
+    DORIS_CHECK(_output_location.has_value());
     auto& iceberg_table_sink = _t_sink.iceberg_table_sink;
-    std::vector<std::string> partition_values;
-    const std::string& output_path = iceberg_table_sink.output_path;
-    std::string write_path;
-    std::string original_write_path;
-    std::string target_path;
+    std::vector<std::optional<std::string>> partition_values;
+    // Relative to the data location, e.g. "year=2023/month=12"; empty when the file goes to the
+    // data location itself.
+    std::string partition_path;
 
     // Case 1: Full static partition - use pre-computed static partition path and values
     if (_is_full_static_partition) {
         partition_values = _static_partition_value_list;
-        if (!_static_partition_path.empty()) {
-            original_write_path = fmt::format("{}/{}", iceberg_table_sink.original_output_path,
-                                              _static_partition_path);
-            target_path = fmt::format("{}/{}", output_path, _static_partition_path);
-            write_path = fmt::format("{}/{}", output_path, _static_partition_path);
-        } else {
-            original_write_path = iceberg_table_sink.original_output_path;
-            target_path = output_path;
-            write_path = output_path;
-        }
+        partition_path = _static_partition_path;
     } else if (transformed_block != nullptr) {
         // Case 2: Dynamic partition or Hybrid mode (partial static + partial dynamic)
         // _partition_to_path and _partition_values already handle hybrid mode internally
         IcebergPartitionData partition_data = _get_partition_data(transformed_block, position);
-        std::string partition_path = _partition_to_path(partition_data);
+        partition_path = _partition_to_path(partition_data);
         partition_values = _partition_values(partition_data);
-        original_write_path =
-                fmt::format("{}/{}", iceberg_table_sink.original_output_path, partition_path);
-        target_path = fmt::format("{}/{}", output_path, partition_path);
-        write_path = fmt::format("{}/{}", output_path, partition_path);
-    } else {
-        // Case 3: Non-partitioned table
-        original_write_path = iceberg_table_sink.original_output_path;
-        target_path = output_path;
-        write_path = output_path;
     }
+    // Case 3: Non-partitioned table, written to the data location itself
 
     IPartitionWriterBase::WriteInfo write_info = {
-            .write_path = std::move(write_path),
-            .original_write_path = std::move(original_write_path),
-            .target_path = std::move(target_path),
+            .location = partition_path.empty() ? *_output_location
+                                               : _output_location->subdirectory(partition_path),
             .file_type = iceberg_table_sink.file_type,
             .broker_addresses = {}};
     if (iceberg_table_sink.__isset.broker_addresses) {
@@ -774,12 +1051,11 @@ IcebergPartitionData VIcebergTableWriter::_get_partition_data(Block* transformed
         } else {
             const ColumnWithTypeAndName& partition_column =
                     transformed_block->get_by_position(column_idx);
-            auto value = _get_iceberg_partition_value(
+            values.emplace_back(_get_iceberg_partition_value(
                     iceberg_partition_column.partition_column_transform()
                             .get_result_type()
                             ->get_primitive_type(),
-                    partition_column, position);
-            values.emplace_back(value);
+                    partition_column, position));
         }
         ++column_idx;
     }
@@ -789,23 +1065,22 @@ IcebergPartitionData VIcebergTableWriter::_get_partition_data(Block* transformed
 std::any VIcebergTableWriter::_get_iceberg_partition_value(
         const PrimitiveType& type_desc, const ColumnWithTypeAndName& partition_column,
         int position) {
-    //1) get the partition column ptr
-    ColumnPtr col_ptr = partition_column.column->convert_to_full_column_if_const();
-    CHECK(col_ptr);
-    if (is_column_nullable(*col_ptr)) {
-        const auto* nullable_column = reinterpret_cast<const ColumnNullable*>(col_ptr.get());
-        const auto* __restrict null_map_data = nullable_column->get_null_map_data().data();
-        if (null_map_data[position]) {
+    const auto& [column, is_const] = unpack_if_const(partition_column.column);
+    if (is_const) {
+        position = 0;
+    }
+    const IColumn* col_ptr = column.get();
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(col_ptr)) {
+        if (nullable->is_null_at(position)) {
             return {};
         }
-        col_ptr = nullable_column->get_nested_column_ptr();
+        col_ptr = &nullable->get_nested_column();
     }
 
-    //2) get parition field data from paritionblock
     auto [item, size] = col_ptr->get_data_at(position);
     switch (type_desc) {
     case TYPE_BOOLEAN: {
-        Field field = assert_cast<const ColumnUInt8*>(col_ptr.get())->operator[](position);
+        Field field = assert_cast<const ColumnUInt8*>(col_ptr)->operator[](position);
         return field.get<TYPE_BOOLEAN>();
     }
     case TYPE_TINYINT: {
@@ -826,6 +1101,10 @@ std::any VIcebergTableWriter::_get_iceberg_partition_value(
     case TYPE_DOUBLE: {
         return *reinterpret_cast<const Float64*>(item);
     }
+    case TYPE_UUID:
+        // Identity partition paths and commit metadata use canonical UUID text.
+        return UUIDValue::to_string(assert_cast<const ColumnUUID&>(*col_ptr).get_data()[position]);
+    case TYPE_VARBINARY:
     case TYPE_VARCHAR:
     case TYPE_CHAR:
     case TYPE_STRING: {
@@ -842,6 +1121,12 @@ std::any VIcebergTableWriter::_get_iceberg_partition_value(
     }
     case TYPE_DATETIMEV2: {
         return binary_cast<uint64_t, DateV2Value<DateTimeV2ValueType>>(*(int64_t*)item);
+    }
+    case TYPE_TIMESTAMP_NS:
+        return assert_cast<const ColumnTimeStampNs&>(*col_ptr).get_data()[position];
+    case TYPE_TIMESTAMPTZ: {
+        // Keep the UTC carrier typed through identity routing and FE commit serialization.
+        return assert_cast<const ColumnTimeStampTz&>(*col_ptr).get_data()[position];
     }
     case TYPE_DECIMALV2: {
         return *(Decimal128V2*)(item);

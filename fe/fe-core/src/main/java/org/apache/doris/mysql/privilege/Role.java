@@ -38,6 +38,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -48,6 +49,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.UnaryOperator;
 
 public class Role implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(Role.class);
@@ -312,7 +314,7 @@ public class Role implements GsonPostProcessable {
             return true;
         }
         // if user has any privs of databases or tables in this catalog, and the wanted priv is SHOW, return true
-        if (ctl != null && wanted == PrivPredicate.SHOW && checkAnyPrivWithinCatalog(ctl)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyPrivWithinCatalog(ctl)) {
             return true;
         }
         if (LOG.isDebugEnabled()) {
@@ -358,7 +360,7 @@ public class Role implements GsonPostProcessable {
         }
 
         // if user has any privs of table in this db, and the wanted priv is SHOW, return true
-        if (ctl != null && db != null && wanted == PrivPredicate.SHOW && checkAnyPrivWithinDb(ctl, db)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyPrivWithinDb(ctl, db)) {
             return true;
         }
 
@@ -416,16 +418,20 @@ public class Role implements GsonPostProcessable {
     }
 
     public boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
+        return checkTblPriv(ctl, db, tbl, wanted, savedPrivs, null);
+    }
+
+    boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkCatalogInternal(ctl, wanted, savedPrivs)
                 || checkDbInternal(ctl, db, wanted, savedPrivs)
-                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs)) {
+                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs, tableNameKey)) {
             return true;
         }
 
         // if user has any privs of col in this table, and the wanted priv is SHOW, return true
-        if (ctl != null && db != null && tbl != null && wanted == PrivPredicate.SHOW && checkAnyColPrivWithinTbl(ctl,
-                db, tbl)) {
+        if (wanted == PrivPredicate.SHOW && checkAnyColPrivWithinTbl(ctl, db, tbl)) {
             return true;
         }
 
@@ -472,8 +478,13 @@ public class Role implements GsonPostProcessable {
         return false;
     }
 
-    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
-        tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
+        if (tableNameKey == null) {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+        } else {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs, tableNameKey);
+        }
         return Privilege.satisfy(savedPrivs, wanted);
     }
 
@@ -770,22 +781,22 @@ public class Role implements GsonPostProcessable {
     public void revokePrivs(TablePattern tblPattern, PrivBitSet privs, Map<ColPrivilegeKey, Set<String>> colPrivileges,
             boolean errOnNonExist)
             throws DdlException {
-        if (!colPrivileges.isEmpty()) {
-            revokeCols(colPrivileges);
-        } else {
+        if (!privs.isEmpty() || MapUtils.isEmpty(colPrivileges)) {
             PrivBitSet existingPriv = tblPatternToPrivs.get(tblPattern);
             if (existingPriv == null) {
                 if (errOnNonExist) {
                     throw new DdlException(tblPattern + " does not exist in role " + roleName);
                 }
-                return;
+            } else {
+                // Validate and update the privilege table before changing the persisted grants.
+                revokePrivs(tblPattern, privs);
+                existingPriv.remove(privs);
+                if (existingPriv.isEmpty()) {
+                    tblPatternToPrivs.remove(tblPattern);
+                }
             }
-            existingPriv.remove(privs);
-            if (existingPriv.isEmpty()) {
-                tblPatternToPrivs.remove(tblPattern);
-            }
-            revokePrivs(tblPattern, privs);
         }
+        revokeCols(colPrivileges);
     }
 
     private void revokeCols(Map<ColPrivilegeKey, Set<String>> colPrivileges) {

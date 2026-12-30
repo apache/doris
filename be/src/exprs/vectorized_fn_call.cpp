@@ -24,7 +24,6 @@
 #include <gen_cpp/Types_types.h>
 
 #include <memory>
-#include <optional>
 #include <ostream>
 #include <set>
 
@@ -36,23 +35,27 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
+#include "core/call_on_type_index.h"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_array.h"
 #include "core/types.h"
 #include "exec/common/util.hpp"
 #include "exec/pipeline/pipeline_task.h"
 #include "exprs/function/array/function_array_distance.h"
 #include "exprs/function/function_agg_state.h"
+#include "exprs/function/function_agg_state_finalize.h"
 #include "exprs/function/function_fake.h"
 #include "exprs/function/function_java_udf.h"
 #include "exprs/function/function_python_udf.h"
 #include "exprs/function/function_rpc.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
@@ -77,6 +80,7 @@ class TExprNode;
 namespace doris {
 
 const std::string AGG_STATE_SUFFIX = "_state";
+const std::string AGG_FINALIZE_SUFFIX = "_finalize";
 
 // Now left child is a function call, we need to check if it is a distance function
 const static std::set<std::string> DISTANCE_FUNCS = {L2DistanceApproximate::name,
@@ -87,42 +91,6 @@ const static std::set<TExprOpcode::type> OPS_FOR_ANN_RANGE_SEARCH = {
 namespace {
 
 using simd::RawComparisonOp;
-
-std::optional<RawComparisonOp> raw_comparison_op(std::string_view function_name, bool reverse) {
-    RawComparisonOp op;
-    if (function_name == "eq" || function_name == "eq_for_null") {
-        op = RawComparisonOp::EQ;
-    } else if (function_name == "ne") {
-        op = RawComparisonOp::NE;
-    } else if (function_name == "lt") {
-        op = RawComparisonOp::LT;
-    } else if (function_name == "le") {
-        op = RawComparisonOp::LE;
-    } else if (function_name == "gt") {
-        op = RawComparisonOp::GT;
-    } else if (function_name == "ge") {
-        op = RawComparisonOp::GE;
-    } else {
-        return std::nullopt;
-    }
-    if (!reverse || op == RawComparisonOp::EQ || op == RawComparisonOp::NE) {
-        return op;
-    }
-    switch (op) {
-    case RawComparisonOp::LT:
-        return RawComparisonOp::GT;
-    case RawComparisonOp::LE:
-        return RawComparisonOp::GE;
-    case RawComparisonOp::GT:
-        return RawComparisonOp::LT;
-    case RawComparisonOp::GE:
-        return RawComparisonOp::LE;
-    case RawComparisonOp::EQ:
-    case RawComparisonOp::NE:
-        break;
-    }
-    __builtin_unreachable();
-}
 
 bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
     switch (op) {
@@ -142,74 +110,31 @@ bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
     __builtin_unreachable();
 }
 
-template <typename T, PrimitiveType PT>
-void execute_raw_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                            RawComparisonOp op, uint8_t* matches) {
-    const T rhs = literal.get<PT>();
-    simd::raw_compare(values, num_values, rhs, op, matches);
-}
-
-template <typename T>
-bool raw_scalar_comparison_matches(const T& lhs, const T& rhs, RawComparisonOp op) {
-    switch (op) {
-    case RawComparisonOp::EQ:
-        return lhs == rhs;
-    case RawComparisonOp::NE:
-        return lhs != rhs;
-    case RawComparisonOp::LT:
-        return lhs < rhs;
-    case RawComparisonOp::LE:
-        return lhs <= rhs;
-    case RawComparisonOp::GT:
-        return lhs > rhs;
-    case RawComparisonOp::GE:
-        return lhs >= rhs;
+Status create_agg_state_finalize_function(const std::string& function_name,
+                                          const DataTypes& argument_types,
+                                          const DataTypePtr& return_type,
+                                          FunctionBasePtr& function) {
+    if (argument_types.size() != 1 ||
+        remove_nullable(argument_types[0])->get_primitive_type() != TYPE_AGG_STATE) {
+        return Status::InternalError("Finalize function requires one AGG_STATE argument");
     }
-    __builtin_unreachable();
-}
-
-template <PrimitiveType PT>
-void execute_raw_scalar_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                                   RawComparisonOp op, uint8_t* matches) {
-    using T = typename PrimitiveTypeTraits<PT>::CppType;
-    const T& rhs = literal.get<PT>();
-    for (size_t row = 0; row < num_values; ++row) {
-        T lhs;
-        std::memcpy(&lhs, values + row * sizeof(T), sizeof(T));
-        matches[row] &= raw_scalar_comparison_matches(lhs, rhs, op) ? 1 : 0;
+    const auto state_type = remove_nullable(argument_types[0]);
+    const auto* agg_state = assert_cast<const DataTypeAggState*>(state_type.get());
+    if (agg_state->get_function_name() + AGG_FINALIZE_SUFFIX != function_name) {
+        return Status::InternalError("{} does not match function {}", state_type->get_name(),
+                                     function_name);
     }
-}
-
-size_t raw_comparison_value_size(PrimitiveType primitive_type) {
-    switch (primitive_type) {
-#define RETURN_RAW_COMPARISON_SIZE(TYPE) \
-    case TYPE:                           \
-        return sizeof(typename PrimitiveTypeTraits<TYPE>::CppType)
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BOOLEAN);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TINYINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_SMALLINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_INT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BIGINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_LARGEINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_FLOAT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DOUBLE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIME);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMESTAMPTZ);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL32);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL64);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMALV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL128I);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL256);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV4);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV6);
-#undef RETURN_RAW_COMPARISON_SIZE
-    default:
-        return 0;
+    const auto& nested = agg_state->get_nested_function();
+    auto expected_type = nested->get_return_type();
+    if (argument_types[0]->is_nullable()) {
+        expected_type = make_nullable(expected_type);
     }
+    if (!expected_type->equals(*return_type)) {
+        return Status::InternalError("{} expects return type {}, but got {}", function_name,
+                                     expected_type->get_name(), return_type->get_name());
+    }
+    function = FunctionAggStateFinalize::create(argument_types, return_type, nested);
+    return Status::OK();
 }
 
 } // namespace
@@ -290,8 +215,11 @@ Status VectorizedFnCall::prepare(RuntimeState* state, const RowDescriptor& desc,
             _function = FunctionAggState::create(
                     argument_types, _data_type,
                     assert_cast<const DataTypeAggState*>(_data_type.get())->get_nested_function());
+        } else if (match_suffix(_fn.name.function_name, AGG_FINALIZE_SUFFIX)) {
+            RETURN_IF_ERROR(create_agg_state_finalize_function(
+                    _fn.name.function_name, argument_types, _data_type, _function));
         } else {
-            return Status::InternalError("Function {} is not endwith '_state'", _fn.signature);
+            return Status::InternalError("Unsupported AggState function {}", _fn.signature);
         }
     } else {
         // get the function. won't prepare function.
@@ -326,10 +254,10 @@ Status VectorizedFnCall::open(RuntimeState* state, VExprContext* context,
         RETURN_IF_ERROR(i->open(state, context, scope));
     }
     RETURN_IF_ERROR(VExpr::init_function_context(state, context, scope, _function));
-    if (scope == FunctionContext::FRAGMENT_LOCAL) {
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
-    _open_finished = true;
+    _mark_open_finished(scope);
     return Status::OK();
 }
 
@@ -476,92 +404,26 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
 
 bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
                                                        int column_id) const {
-    if (data_type == nullptr || !raw_comparison_op(_function_name, false).has_value()) {
-        return false;
-    }
-    auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
-    if (!slot_literal.has_value() || slot_literal->slot_index != column_id ||
-        slot_literal->literal.is_null()) {
-        return false;
-    }
-    const auto raw_type = remove_nullable(data_type);
-    if (!remove_nullable(slot_literal->slot_type)->equals(*raw_type) ||
-        !remove_nullable(slot_literal->literal_type)->equals(*raw_type)) {
-        return false;
-    }
-    return raw_comparison_value_size(raw_type->get_primitive_type()) != 0;
+    return extract_raw_fixed_comparison(*this, data_type, column_id).has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    if (!can_execute_on_raw_fixed_values(data_type, column_id)) {
+    const auto comparison = extract_raw_fixed_comparison(*this, data_type, column_id);
+    if (!comparison.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());
     }
-    DORIS_CHECK(values != nullptr || num_values == 0);
-    DORIS_CHECK(matches != nullptr || num_values == 0);
-    const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
-    DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
-    const auto primitive_type = remove_nullable(data_type)->get_primitive_type();
-    const size_t expected_width = raw_comparison_value_size(primitive_type);
-    if (value_width != expected_width) {
-        return Status::Corruption("Raw expression width {} does not match expected {}", value_width,
-                                  expected_width);
-    }
-    switch (primitive_type) {
-    case TYPE_INT:
-        execute_raw_comparison<int32_t, TYPE_INT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
-        break;
-    case TYPE_BIGINT:
-        execute_raw_comparison<int64_t, TYPE_BIGINT>(values, num_values, slot_literal->literal, *op,
-                                                     matches);
-        break;
-    case TYPE_FLOAT:
-        execute_raw_comparison<float, TYPE_FLOAT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
-        break;
-    case TYPE_DOUBLE:
-        execute_raw_comparison<double, TYPE_DOUBLE>(values, num_values, slot_literal->literal, *op,
-                                                    matches);
-        break;
-#define EXECUTE_RAW_SCALAR_COMPARISON(TYPE)                                                 \
-    case TYPE:                                                                              \
-        execute_raw_scalar_comparison<TYPE>(values, num_values, slot_literal->literal, *op, \
-                                            matches);                                       \
-        break
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_BOOLEAN);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TINYINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_SMALLINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_LARGEINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATE);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIME);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMESTAMPTZ);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL32);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL64);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMALV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL128I);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL256);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV4);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV6);
-#undef EXECUTE_RAW_SCALAR_COMPARISON
-    default:
-        __builtin_unreachable();
-    }
-    return Status::OK();
+    return execute_raw_fixed_comparison(*comparison, values, num_values, value_width, matches);
 }
 
 bool VectorizedFnCall::can_execute_on_raw_binary_values(const DataTypePtr& data_type,
                                                         int column_id) const {
     if (data_type == nullptr || !is_string_type(remove_nullable(data_type)->get_primitive_type()) ||
-        !raw_comparison_op(_function_name, false).has_value()) {
+        _fn.binary_type != TFunctionBinaryType::BUILTIN ||
+        !raw_comparison_op(op(), false).has_value()) {
         return false;
     }
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
@@ -581,13 +443,14 @@ Status VectorizedFnCall::execute_on_raw_binary_values(const StringRef* values, s
     DORIS_CHECK(matches != nullptr || num_values == 0);
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
     DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
+    const auto comparison_op = raw_comparison_op(op(), slot_literal->literal_on_left);
+    DORIS_CHECK(comparison_op.has_value());
     const auto& literal = slot_literal->literal.get<TYPE_STRING>();
     const StringRef literal_ref(literal.data(), literal.size());
     for (size_t row = 0; row < num_values; ++row) {
         matches[row] &=
-                raw_string_comparison_matches(values[row].compare(literal_ref), *op) ? 1 : 0;
+                raw_string_comparison_matches(values[row].compare(literal_ref), *comparison_op) ? 1
+                                                                                                : 0;
     }
     return Status::OK();
 }
@@ -665,8 +528,9 @@ bool VectorizedFnCall::can_push_down_to_index() const {
 }
 
 bool VectorizedFnCall::is_deterministic() const {
+    // array_shuffle gives the rows of a block different orders, even with a seed.
     static const std::set<std::string> NON_DETERMINISTIC_FUNCTIONS = {
-            "random", "rand", "random_bytes", "uuid", "uuid_numeric"};
+            "random", "rand", "random_bytes", "uuid", "uuid_numeric", "array_shuffle", "shuffle"};
     return !NON_DETERMINISTIC_FUNCTIONS.contains(_function_name) && VExpr::is_deterministic();
 }
 
@@ -684,13 +548,35 @@ bool VectorizedFnCall::is_safe_to_execute_on_selected_rows() const {
                                                                     "is_not_null_pred",
                                                                     "element_at",
                                                                     "struct_element"};
+    bool function_is_total = TOTAL_PREDICATE_FUNCTIONS.contains(_function_name);
+    if (_function_name == "array_contains" && get_num_children() == 2) {
+        const auto& left_child_type = get_child(0)->data_type();
+        const auto& right_child_type = get_child(1)->data_type();
+        if (left_child_type != nullptr && right_child_type != nullptr) {
+            const auto array_type = remove_nullable(left_child_type);
+            const auto right_type = remove_nullable(right_child_type);
+            if (array_type->get_primitive_type() == TYPE_ARRAY) {
+                const auto element_type = remove_nullable(
+                        assert_cast<const DataTypeArray&>(*array_type).get_nested_type());
+                const auto element_primitive_type = element_type->get_primitive_type();
+                const auto right_primitive_type = right_type->get_primitive_type();
+                const bool types_match = element_primitive_type == right_primitive_type ||
+                                         (is_string_type(element_primitive_type) &&
+                                          is_string_type(right_primitive_type));
+                // Match the executable dispatch domain so metadata pruning cannot hide an
+                // unsupported-signature error from a row rejected by a later predicate.
+                function_is_total =
+                        types_match && dispatch_switch_all(element_primitive_type,
+                                                           [](const auto&) { return true; });
+            }
+        }
+    }
     // Selected-row execution may hide data-dependent errors in rows rejected by an earlier
     // predicate. Keep function calls unsafe by default and opt in only operations that are total
-    // for their input domain. Accessors return NULL for absent elements, so admitting them keeps
-    // nested metadata predicates reachable without crossing an error-producing child such as
-    // gt(mod(x, -1), 0).
-    return TOTAL_PREDICATE_FUNCTIONS.contains(_function_name) &&
-           VExpr::is_safe_to_execute_on_selected_rows();
+    // for their input domain. Accessors return NULL for absent elements, and supported membership
+    // signatures are total, so admitting them keeps nested metadata predicates reachable without
+    // crossing an error-producing child such as gt(mod(x, -1), 0).
+    return function_is_total && VExpr::is_safe_to_execute_on_selected_rows();
 }
 
 bool VectorizedFnCall::equals(const VExpr& other) {
@@ -758,6 +644,8 @@ void VectorizedFnCall::prepare_ann_range_search(
 
     range_search_runtime.is_le_or_lt =
             (this->op() == TExprOpcode::LE || this->op() == TExprOpcode::LT);
+    range_search_runtime.include_boundary =
+            (this->op() == TExprOpcode::LE || this->op() == TExprOpcode::GE);
 
     DCHECK(_children.size() == 2);
 
@@ -851,6 +739,12 @@ void VectorizedFnCall::prepare_ann_range_search(
     }
     range_search_runtime.query_value = extract_result.value();
     range_search_runtime.dim = range_search_runtime.query_value->size();
+    // A NULL/[] query yields NULL distances, so let scalar predicates apply SQL NULL semantics.
+    // for example,WHERE l2_distance_approximate(vec, []) < 10, should not use ann index to do filter
+    if (range_search_runtime.dim == 0) {
+        mark_unsuitable("Missing query vector requires scalar evaluation.");
+        return;
+    }
 
     // ========== Step 3: Check right child - must be a float/double literal ==========
     auto right_literal = std::dynamic_pointer_cast<VLiteral>(right_child);
@@ -954,13 +848,12 @@ Status VectorizedFnCall::evaluate_ann_range_search(
     }
 
     const auto& user_params = range_search_runtime.user_params;
-    if (user_params.should_fallback_ann_index_by_small_candidate(origin_num, rows_of_segment)) {
+    if (user_params.should_fallback_by_distance_budget(origin_num, range_search_runtime.dim)) {
         VLOG_DEBUG << fmt::format(
-                "Ann range search input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                origin_num, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN range search for {} candidates among {} rows of dimension {} "
+                "within distance budget {}",
+                origin_num, rows_of_segment, range_search_runtime.dim,
+                user_params.ann_index_max_distance_computations);
         ann_index_stats.fall_back_brute_force_cnt += 1;
         ann_index_stats.range_fallback_by_small_candidate_cnt += 1;
         ann_index_stats.range_fallback_small_candidate_rows += origin_num;
@@ -971,12 +864,16 @@ Status VectorizedFnCall::evaluate_ann_range_search(
     // Track load index timing
     {
         SCOPED_TIMER(&(stats->load_index_costs_ns));
-        if (!ann_index_iterator->try_load_index()) {
-            VLOG_DEBUG << "ANN range search skipped: "
-                       << fmt::format("Failed to load ANN index for column {}", src_col_idx);
+        Status load_status = ann_index_iterator->load_index();
+        // A segment without the ANN index still evaluates this predicate on its vectors.
+        // Other load failures must not silently turn into a brute-force range search.
+        if (load_status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) {
+            VLOG_DEBUG << "ANN range search skipped: index is missing for column " << src_col_idx
+                       << ": " << load_status;
             ann_index_stats.fall_back_brute_force_cnt += 1;
             return Status::OK();
         }
+        RETURN_IF_ERROR(load_status);
         double load_costs_ms = static_cast<double>(stats->load_index_costs_ns.value()) / 1000000.0;
         DorisMetrics::instance()->ann_index_load_costs_ms->increment(
                 static_cast<int64_t>(load_costs_ms));
@@ -1028,7 +925,9 @@ Status VectorizedFnCall::evaluate_ann_range_search(
             for (size_t i = 0; i < size; ++i) {
                 dst[i] = src[i];
             }
-            virtual_column_iterator->prepare_materialization(std::move(distance_col),
+            // Approximate distances are nullable; indexed rows all have non-empty vectors.
+            ColumnPtr materialized_distance = make_nullable(std::move(distance_col));
+            virtual_column_iterator->prepare_materialization(std::move(materialized_distance),
                                                              std::move(result.row_ids));
             dist_fulfilled = true;
         } else {

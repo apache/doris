@@ -471,7 +471,7 @@ private:
             return assert_cast<const InputCol*, TypeCheckOnRelease::DISABLE>(
                     nullable_column.get_nested_column_ptr().get());
         } else {
-            return assert_cast<const InputCol*, TypeCheckOnRelease::DISABLE>(col->get_ptr().get());
+            return assert_cast<const InputCol*, TypeCheckOnRelease::DISABLE>(col);
         }
     }
 };
@@ -493,6 +493,10 @@ public:
 
     DataTypePtr get_return_type() const override {
         return make_nullable(std::make_shared<DataTypeFloat64>());
+    }
+
+    bool is_empty_state(ConstAggregateDataPtr place) const override {
+        return this->data(place).n() == 0;
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {

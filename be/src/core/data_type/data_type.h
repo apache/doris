@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Exprs_types.h>
-#include <gen_cpp/Types_types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -38,12 +36,18 @@
 #include "core/cow.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
-#include "core/data_type/storage_field_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/types.h"
 
 namespace doris {
+enum class FieldType;
+class TExprNode;
+class TTypeDesc;
+class TTypeNode;
 class PColumnMeta;
+class PTypeDesc;
+class PTypeNode;
+class PScalarType;
 enum PGenericType_TypeId : int;
 
 class IDataType;
@@ -165,47 +169,20 @@ public:
     [[nodiscard]] virtual UInt32 get_precision() const { return 0; }
     [[nodiscard]] virtual UInt32 get_scale() const { return 0; }
     virtual void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const {}
-    void to_protobuf(PTypeDesc* ptype) const {
-        auto node = ptype->add_types();
-        node->set_type(TTypeNodeType::SCALAR);
-        auto scalar_type = node->mutable_scalar_type();
-        scalar_type->set_type(doris::to_thrift(get_primitive_type()));
-        to_protobuf(ptype, node, scalar_type);
-    }
+    // Defined in data_type.cpp: the body dereferences the protobuf types, and
+    // keeping it out of line keeps gen_cpp/types.pb.h out of this header.
+    void to_protobuf(PTypeDesc* ptype) const;
 #ifdef BE_TEST
     // only used in beut
     Status from_string(StringRef& str, IColumn* column) const {
         return get_serde()->default_from_string(str, *column);
     }
 
-    TTypeDesc to_thrift() const {
-        TTypeDesc thrift_type;
-        to_thrift(thrift_type);
-        return thrift_type;
-    }
-    void to_thrift(TTypeDesc& thrift_type) const {
-        thrift_type.types.push_back(TTypeNode());
-        TTypeNode& node = thrift_type.types.back();
-        to_thrift(thrift_type, node);
-    }
-    virtual void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
-        if (!is_complex_type(get_primitive_type())) {
-            node.type = TTypeNodeType::SCALAR;
-            node.__set_scalar_type(TScalarType());
-            TScalarType& scalar_type = node.scalar_type;
-            scalar_type.__set_type(doris::to_thrift(get_primitive_type()));
-            if (get_primitive_type() == TYPE_DECIMALV2 || get_primitive_type() == TYPE_DECIMAL32 ||
-                get_primitive_type() == TYPE_DECIMAL64 ||
-                get_primitive_type() == TYPE_DECIMAL128I ||
-                get_primitive_type() == TYPE_DECIMAL256) {
-                scalar_type.__set_precision(get_precision());
-                scalar_type.__set_scale(get_scale());
-            } else if (get_primitive_type() == TYPE_DATETIMEV2 ||
-                       get_primitive_type() == TYPE_TIMESTAMPTZ) {
-                scalar_type.__set_scale(get_scale());
-            }
-        }
-    }
+    // Test-only thrift conversions, defined in data_type.cpp so the thrift headers stay out of
+    // this header.
+    TTypeDesc to_thrift() const;
+    void to_thrift(TTypeDesc& thrift_type) const;
+    virtual void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const;
 
     void to_string_batch(const IColumn& column, ColumnString& column_to) const {
         auto serde = get_serde();

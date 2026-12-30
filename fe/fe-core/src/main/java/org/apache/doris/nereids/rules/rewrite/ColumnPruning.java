@@ -88,8 +88,17 @@ import java.util.function.Function;
  *                                                              plan
  */
 public class ColumnPruning extends DefaultPlanRewriter<PruneContext> implements CustomRewriter {
+    private final boolean requireSupportedFallback;
     private Set<Slot> keys;
     private JobContext jobContext;
+
+    public ColumnPruning() {
+        this(true);
+    }
+
+    protected ColumnPruning(boolean requireSupportedFallback) {
+        this.requireSupportedFallback = requireSupportedFallback;
+    }
 
     /**
      * collect all columns used in expressions, which should not be pruned
@@ -209,7 +218,12 @@ public class ColumnPruning extends DefaultPlanRewriter<PruneContext> implements 
     @Override
     public Plan visitLogicalUnion(LogicalUnion union, PruneContext context) {
         if (union.getQualifier() == Qualifier.DISTINCT) {
-            return skipPruneThis(union);
+            // A DISTINCT union is rewritten to Agg + UNION ALL after this stage, and all of its
+            // child output columns are read. skipPruneThis() derives the required child columns
+            // from LogicalUnion.getExpressions(), which only contains the constant rows, so the
+            // real child columns would be pruned away; CheckPrivileges reuses this pruning and
+            // would then check at most one pruned column (column privilege bypass).
+            return skipPruneThisAndFirstLevelChildren(union);
         }
         LogicalUnion prunedOutputUnion = pruneUnionOutput(union, context);
         // start prune children of union
@@ -382,12 +396,14 @@ public class ColumnPruning extends DefaultPlanRewriter<PruneContext> implements 
                 );
 
         if (prunedOutputs.isEmpty()) {
-            List<NamedExpression> candidates = Lists.newArrayList(originOutput);
-            candidates.retainAll(keys);
+            // Discarded expressions can leave unreadable keys that must not hide readable non-key outputs.
+            List<NamedExpression> candidates = Utils.filterImmutableList(originOutput,
+                    output -> keys.contains(output)
+                            && (!requireSupportedFallback || !output.getDataType().typeContainsUnsupported()));
             if (candidates.isEmpty()) {
                 candidates = originOutput;
             }
-            NamedExpression minimumColumn = ExpressionUtils.selectMinimumColumn(candidates);
+            NamedExpression minimumColumn = ExpressionUtils.selectMinimumColumn(candidates, requireSupportedFallback);
             prunedOutputs = ImmutableList.of(minimumColumn);
         }
 

@@ -88,7 +88,7 @@ public class PaimonTableHandleScanOptionsTest {
                 "withScanOptions must preserve primaryKeys");
         Assertions.assertNull(pinned.getSysTableName(),
                 "withScanOptions must preserve sysTableName (null for a normal handle)");
-        Assertions.assertFalse(pinned.isForceJni(),
+        Assertions.assertFalse(pinned.requiresPaimonSdkReader(),
                 "withScanOptions must preserve forceJni");
         Assertions.assertSame(table, pinned.getPaimonTable(),
                 "withScanOptions must carry over the transient Table");
@@ -110,7 +110,7 @@ public class PaimonTableHandleScanOptionsTest {
         Assertions.assertTrue(pinned.isSystemTable(),
                 "withScanOptions must preserve sys-table identity");
         Assertions.assertEquals("binlog", pinned.getSysTableName());
-        Assertions.assertTrue(pinned.isForceJni(),
+        Assertions.assertTrue(pinned.requiresPaimonSdkReader(),
                 "withScanOptions must preserve the forceJni hint");
     }
 
@@ -323,7 +323,7 @@ public class PaimonTableHandleScanOptionsTest {
 
         // Sanity: columns still resolved (the schema build itself is unaffected by the key flip).
         List<ConnectorColumn> columns = schema.getColumns();
-        Assertions.assertEquals(3, columns.size(),
-                "all columns must still be mapped from the row type");
+        Assertions.assertEquals(5, columns.size(),
+                "data-file metadata columns must be appended");
     }
 }

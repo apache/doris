@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -42,16 +43,17 @@
 #include "core/column/column.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
-#include "exec/scan/file_scanner.h"
-#include "format/orc/vorc_reader.h"
-#include "format/parquet/vparquet_reader.h"
+#include "exec/scan/file_scanner_v2.h"
+#include "format_v2/table/lance_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"      // ExecEnv
 #include "runtime/fragment_mgr.h"  // FragmentMgr
 #include "runtime/runtime_state.h" // RuntimeState
+#include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "semaphore"
+#include "service/backend_options.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/segment/column_reader.h"
@@ -59,6 +61,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "util/jsonb/serialize.h"
+#include "util/pretty_printer.h"
 
 namespace doris {
 
@@ -130,21 +133,19 @@ struct HashOfIteratorKey {
 };
 
 struct IteratorItem {
+    explicit IteratorItem(OlapReaderStatistics& stats) : storage_read_options(stats) {}
+
     std::unique_ptr<ColumnIterator> iterator;
     SegmentSharedPtr segment;
     // for holding the reference of storage read options to avoid use after release
     StorageReadOptions storage_read_options;
 };
 
-static void set_slot_access_paths(const SlotDescriptor& slot, const TabletSchema& schema,
+// read_column is what slot resolves to, or its variant parent column for a subpath slot.
+static void set_slot_access_paths(const SlotDescriptor& slot, const TabletColumn& read_column,
                                   StorageReadOptions& storage_read_options) {
-    int32_t unique_id = slot.col_unique_id();
-    const int field_index =
-            unique_id >= 0 ? schema.field_index(unique_id) : schema.field_index(slot.col_name());
-    if (field_index >= 0) {
-        const auto& column = schema.column(field_index);
-        unique_id = column.unique_id() >= 0 ? column.unique_id() : column.parent_unique_id();
-    }
+    const int32_t unique_id =
+            read_column.unique_id() >= 0 ? read_column.unique_id() : read_column.parent_unique_id();
     if (unique_id < 0) {
         return;
     }
@@ -196,6 +197,43 @@ static void scatter_scan_blocks_to_result_block(
     }
 }
 
+ScannerScheduler* RowIdStorageReader::select_scan_scheduler(const PMultiGetRequestV2& request,
+                                                            ScannerScheduler* local,
+                                                            ScannerScheduler* remote) {
+    auto files = ExecEnv::GetInstance()->get_id_manager()->get_id_file_map(request.query_id());
+    if (!files) {
+        return remote;
+    }
+
+    // Match OLAP and file scan scheduling, regardless of where the rowset is stored.
+    // As in read_by_rowids(), each block represents one relation, so its first file
+    // identifies the scan type. An external relation keeps the whole RPC on the remote pool.
+    bool has_rows = false;
+    for (const auto& block : request.request_block_descs()) {
+        // A reused descriptor with no rows can retain the previous batch's version.
+        if (block.row_id_size() == 0) {
+            continue;
+        }
+        if (block.file_id_size() != block.row_id_size() ||
+            block.row_location_version() != static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID)) {
+            return remote;
+        }
+        auto mapping = files->get_file_mapping(block.file_id(0));
+        if (!mapping || mapping->type != FileMappingType::INTERNAL) {
+            return remote;
+        }
+        has_rows = true;
+    }
+    return has_rows ? local : remote;
+}
+
+void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& request,
+                                                PMultiGetResponseV2* response) {
+    Status st = Status::OK();
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = read_by_rowids(request, response), st);
+    st.to_protobuf(response->mutable_status());
+}
+
 Status RowIdStorageReader::read_by_rowids(const PMultiGetRequestV2& request,
                                           PMultiGetResponseV2* response) {
     if (request.request_block_descs_size()) {
@@ -237,6 +275,27 @@ Status RowIdStorageReader::read_by_rowids(const PMultiGetRequestV2& request,
             const auto& request_block_desc = request.request_block_descs(i);
             PMultiGetBlockV2* pblock = response->add_blocks();
             if (request_block_desc.row_id_size() >= 1) {
+                // Every row is addressed by the pair (file_id(j), row_id(j)). A sender that
+                // appended 2 row IDs but 1 file ID would make the per-row lookups below read
+                // file_id(1), which does not exist.
+                if (request_block_desc.file_id_size() != request_block_desc.row_id_size()) {
+                    return Status::InvalidArgument(
+                            "Row-id fetch has mismatched file_id and row_id counts: "
+                            "file_ids={}, row_ids={}",
+                            request_block_desc.file_id_size(), request_block_desc.row_id_size());
+                }
+                // A version this binary does not know (for example 2 from a newer sender) may use
+                // a different row ID meaning; reading it as FILE_LOCAL_ROW_ID would return
+                // unrelated rows instead of failing.
+                const auto row_location_version = request_block_desc.row_location_version();
+                switch (row_location_version) {
+                case static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID):
+                case static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID):
+                    break;
+                default:
+                    return Status::NotSupported("unsupported row location version in fetch: {}",
+                                                row_location_version);
+                }
                 // Since this block belongs to the same table, we only need to take the first type for judgment.
                 auto first_file_id = request_block_desc.file_id(0);
                 auto first_file_mapping = id_file_map->get_file_mapping(first_file_id);
@@ -245,6 +304,14 @@ Status RowIdStorageReader::read_by_rowids(const PMultiGetRequestV2& request,
                             "Backend:{} file_mapping not found, query_id: {}, file_id: {}",
                             BackendOptions::get_localhost(), print_id(request.query_id()),
                             first_file_id);
+                }
+                // Only a Lance scan produces LANCE_DATASET_ROW_ID, and Lance mappings are external.
+                // An internal segment never has a dataset row ID to take.
+                if (first_file_mapping->type != FileMappingType::EXTERNAL &&
+                    row_location_version ==
+                            static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
+                    return Status::InvalidArgument(
+                            "Lance dataset row IDs require an external file mapping");
                 }
                 file_type_counts[first_file_mapping->type] += request_block_desc.row_id_size();
 
@@ -324,20 +391,19 @@ Status RowIdStorageReader::read_batch_doris_format_row(
     if (result_block.is_empty_column()) [[likely]] {
         result_block = Block(slots, request_block_desc.row_id_size());
     }
-    TabletSchema full_read_schema;
+    std::vector<TabletColumn> fetch_columns;
+    fetch_columns.reserve(request_block_desc.column_descs_size());
     for (const ColumnPB& column_pb : request_block_desc.column_descs()) {
-        full_read_schema.append_column(TabletColumn(column_pb));
+        fetch_columns.emplace_back(column_pb);
     }
 
     std::unordered_map<IteratorKey, IteratorItem, HashOfIteratorKey> iterator_map;
     std::unordered_map<SegKey, SegItem, HashOfSegKey> seg_map;
-    std::string row_store_buffer;
-    RowStoreReadStruct row_store_read_struct(row_store_buffer);
+    RowStoreReadStruct row_store;
     if (request_block_desc.fetch_row_store()) {
         for (int i = 0; i < request_block_desc.slots_size(); ++i) {
-            row_store_read_struct.serdes.emplace_back(slots[i].get_data_type_ptr()->get_serde());
-            row_store_read_struct.col_uid_to_idx[slots[i].col_unique_id()] = i;
-            row_store_read_struct.default_values.emplace_back(slots[i].col_default_value());
+            row_store.serdes.emplace_back(slots[i].type()->get_serde());
+            row_store.col_uid_to_idx[slots[i].col_unique_id()] = i;
         }
     }
 
@@ -351,6 +417,13 @@ Status RowIdStorageReader::read_batch_doris_format_row(
     std::vector<std::pair<size_t, size_t>> row_id_block_idx(request_block_desc.row_id_size());
     for (int j = 0; j < request_block_desc.row_id_size(); ++j) {
         auto file_id = request_block_desc.file_id(j);
+        // The wire row ID is uint64 for every row location version. An internal segment ordinal
+        // is a FILE_LOCAL_ROW_ID that the sender zero-extended from uint32, so a value such as
+        // 2^32 can only come from a malformed request and must not be truncated to row 0.
+        const auto row_id = request_block_desc.row_id(j);
+        if (row_id > std::numeric_limits<segment_v2::rowid_t>::max()) {
+            return Status::InvalidArgument("internal row id exceeds uint32 range: {}", row_id);
+        }
         auto file_mapping = id_file_map->get_file_mapping(file_id);
         if (!file_mapping) {
             return Status::InternalError(
@@ -369,8 +442,8 @@ Status RowIdStorageReader::read_batch_doris_format_row(
             scan_batches.back().file_mapping = file_mapping;
         }
         // Record (row_id, original_request_index) for later sorting and scattering.
-        scan_batches[it->second].row_ids_with_positions.emplace_back(request_block_desc.row_id(j),
-                                                                     j);
+        scan_batches[it->second].row_ids_with_positions.emplace_back(
+                static_cast<segment_v2::rowid_t>(row_id), j);
     }
 
     // Phase 2: For each segment, sort row_ids ascending (required by ColumnIterator),
@@ -399,10 +472,10 @@ Status RowIdStorageReader::read_batch_doris_format_row(
 
         scan_blocks[batch_idx] = Block(slots, row_ids.size());
         RETURN_IF_ERROR(read_doris_format_row(
-                id_file_map, scan_batch.file_mapping, row_ids, slots, full_read_schema,
-                row_store_read_struct, stats, acquire_tablet_ms, acquire_rowsets_ms,
-                acquire_segments_ms, lookup_row_data_ms, seg_map, iterator_map,
-                file_cache_miss_policy, scan_blocks[batch_idx]));
+                id_file_map, scan_batch.file_mapping, row_ids, slots, fetch_columns,
+                request_block_desc.fetch_row_store() ? &row_store : nullptr, stats,
+                acquire_tablet_ms, acquire_rowsets_ms, acquire_segments_ms, lookup_row_data_ms,
+                seg_map, iterator_map, file_cache_miss_policy, scan_blocks[batch_idx]));
     }
 
     scatter_scan_blocks_to_result_block(row_id_block_idx, scan_blocks, result_block);
@@ -414,6 +487,17 @@ const std::string RowIdStorageReader::ScannersRunningTimeProfile = "ScannersRunn
 const std::string RowIdStorageReader::InitReaderAvgTimeProfile = "InitReaderAvgTime";
 const std::string RowIdStorageReader::GetBlockAvgTimeProfile = "GetBlockAvgTime";
 const std::string RowIdStorageReader::FileReadLinesProfile = "FileReadLines";
+const std::string RowIdStorageReader::LanceDatasetOpenTimeProfile = "LanceDatasetOpenTime";
+const std::string RowIdStorageReader::LanceRowIdTakeReadTimeProfile = "LanceRowIdTakeReadTime";
+const std::string RowIdStorageReader::LanceArrowToDorisBlockTimeProfile =
+        "LanceArrowToDorisBlockTime";
+const std::string RowIdStorageReader::LanceRowIdFetchTotalTimeProfile = "LanceRowIdFetchTotalTime";
+const std::map<std::string, TUnit::type> RowIdStorageReader::LanceFetchCountersProfile = {
+        {"LanceRowIdFetchRows", TUnit::UNIT},
+        {"LanceRowIdFetchCalls", TUnit::UNIT},
+        {"LanceDataCacheBytesReadFromCache", TUnit::BYTES},
+        {"LanceDataCacheBytesReadFromRemote", TUnit::BYTES},
+};
 const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseLocalIOCount =
         "TopNLazyMaterializationSecondPhaseLocalIOCount";
 const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseLocalIOBytes =
@@ -437,8 +521,74 @@ const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseRowsRead
 const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseSegmentsRead =
         "TopNLazyMaterializationSecondPhaseSegmentsRead";
 
+TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDesc& source_range) {
+    // Rows were selected after delete filtering. Preserve the original path and row lineage
+    // needed by virtual columns, and do not mutate the FileMapping shared by other fetches.
+    auto range = source_range;
+    range.table_format_params.iceberg_params.__set_delete_files({});
+    return range;
+}
+
+Status RowIdStorageReader::read_lance_rows_by_row_ids(
+        const TFileRangeDesc& scan_range_desc, const std::vector<uint64_t>& row_ids,
+        const std::vector<SlotDescriptor>& slots, RuntimeState* runtime_state,
+        RuntimeProfile* runtime_profile, const TFileScanRangeParams& scan_params, Block* block,
+        RowIdStorageReader::ExternalFetchStatistics* fetch_statistics) {
+    // Unlike Parquet/ORC, a Lance row ID is a native uint64 ID in a fixed dataset snapshot,
+    // rather than a row ordinal interpreted by a reader for one physical file range. Phase-two
+    // fetch therefore opens that dataset snapshot and uses dataset-level take_rows directly. It
+    // does not create a FileScanner or rescan the fragment split that produced the row ID.
+    std::vector<format::ColumnDefinition> projected_columns;
+    projected_columns.reserve(slots.size());
+    for (const auto& slot : slots) {
+        format::ColumnDefinition column;
+        column.identifier = Field::create_field<TYPE_STRING>(slot.col_name());
+        column.name = slot.col_name();
+        column.type = slot.type();
+        projected_columns.emplace_back(std::move(column));
+    }
+
+    format::lance::LanceTableReader reader;
+    auto lance_scan_params = scan_params;
+    RETURN_IF_ERROR(scope_timer_run(
+            [&]() {
+                return reader.init({
+                        .projected_columns = projected_columns,
+                        .conjuncts = {},
+                        .format = format::FileFormat::LANCE,
+                        .scan_params = &lance_scan_params,
+                        .io_ctx = nullptr,
+                        .runtime_state = runtime_state,
+                        .scanner_profile = runtime_profile,
+                });
+            },
+            &fetch_statistics->init_reader_ms));
+    RETURN_IF_ERROR(scope_timer_run(
+            [&]() { return reader.read_by_row_ids(scan_range_desc, row_ids, block); },
+            &fetch_statistics->get_block_ms));
+    RETURN_IF_ERROR(reader.close());
+
+    const auto collect_lance_fetch_time = [&](const std::string& timer_name) {
+        if (const auto* counter = runtime_profile->get_counter(timer_name); counter != nullptr) {
+            fetch_statistics->lance_fetch_times_ns.emplace(timer_name, counter->value());
+        }
+    };
+    collect_lance_fetch_time(LanceDatasetOpenTimeProfile);
+    collect_lance_fetch_time(LanceRowIdTakeReadTimeProfile);
+    collect_lance_fetch_time(LanceArrowToDorisBlockTimeProfile);
+    collect_lance_fetch_time(LanceRowIdFetchTotalTimeProfile);
+    // close() publishes dataset-handle cache statistics; collect after it and preserve the
+    // units across the RPC instead of formatting byte/count values as nanoseconds.
+    for (const auto& [name, unit] : LanceFetchCountersProfile) {
+        if (const auto* counter = runtime_profile->get_counter(name); counter != nullptr) {
+            fetch_statistics->lance_fetch_counters.emplace(name, counter->value());
+        }
+    }
+    return Status::OK();
+}
+
 Status RowIdStorageReader::read_external_row_from_file_mapping(
-        size_t idx, const std::multimap<segment_v2::rowid_t, size_t>& row_ids,
+        size_t idx, const std::multimap<uint64_t, size_t>& row_ids,
         const std::shared_ptr<FileMapping>& file_mapping,
         const std::vector<SlotDescriptor>& scan_slots, const TUniqueId& query_id,
         const std::shared_ptr<RuntimeState>& runtime_state, std::vector<Block>& scan_blocks,
@@ -455,8 +605,8 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     // the caller, so the status is always published before the waiter is woken.
     Defer defer([&] { semaphore.release(); });
 
-    std::list<int64_t> read_ids;
-    //Generate an ordered list with the help of the orderliness of the map.
+    std::vector<uint64_t> read_ids;
+    // Generate an ordered, deduplicated list with the help of the multimap ordering.
     for (const auto& [row_id, result_block_idx] : row_ids) {
         if (read_ids.empty() || read_ids.back() != row_id) {
             read_ids.emplace_back(row_id);
@@ -467,24 +617,32 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     scan_blocks[idx] = Block(scan_slots, read_ids.size());
 
     auto& external_info = file_mapping->get_external_file_info();
-    auto& scan_range_desc = external_info.scan_range_desc;
-
-    // Clear to avoid reading iceberg position delete file...
-    scan_range_desc.table_format_params.iceberg_params = TIcebergFileDesc {};
-
-    // Clear to avoid reading hive transactional delete delta file...
-    scan_range_desc.table_format_params.transactional_hive_params = TTransactionalHiveDesc {};
+    auto scan_range_desc = build_external_fetch_range(external_info.scan_range_desc);
 
     std::unique_ptr<RuntimeProfile> sub_runtime_profile =
             std::make_unique<RuntimeProfile>("ExternalRowIDFetcher");
-    {
-        std::unique_ptr<FileScanner> vfile_scanner_ptr =
-                FileScanner::create_unique(runtime_state.get(), sub_runtime_profile.get(),
-                                           &rpc_scan_params, &colname_to_slot_id, &tuple_desc);
-
-        RETURN_IF_ERROR(vfile_scanner_ptr->prepare_for_read_lines(scan_range_desc));
-        RETURN_IF_ERROR(vfile_scanner_ptr->read_lines_from_range(
-                scan_range_desc, read_ids, &scan_blocks[idx], external_info,
+    const auto format_type = scan_range_desc.__isset.format_type ? scan_range_desc.format_type
+                                                                 : rpc_scan_params.format_type;
+    if (format_type == TFileFormatType::FORMAT_LANCE) {
+        RETURN_IF_ERROR(read_lance_rows_by_row_ids(scan_range_desc, read_ids, scan_slots,
+                                                   runtime_state.get(), sub_runtime_profile.get(),
+                                                   rpc_scan_params, &scan_blocks[idx],
+                                                   &fetch_statistics[idx]));
+    } else {
+        // Parquet/ORC IDs remain signed physical file positions; Lance keeps native uint64 IDs.
+        std::list<int64_t> legacy_read_ids;
+        for (const auto row_id : read_ids) {
+            if (row_id > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return Status::InvalidArgument("legacy external row id exceeds int64 range: {}",
+                                               row_id);
+            }
+            legacy_read_ids.emplace_back(static_cast<int64_t>(row_id));
+        }
+        auto file_scanner =
+                FileScannerV2::create_unique(runtime_state.get(), sub_runtime_profile.get(),
+                                             &rpc_scan_params, &colname_to_slot_id, &tuple_desc);
+        RETURN_IF_ERROR(file_scanner->read_by_rows(
+                scan_range_desc, legacy_read_ids, &scan_blocks[idx],
                 &fetch_statistics[idx].init_reader_ms, &fetch_statistics[idx].get_block_ms));
     }
 
@@ -506,7 +664,7 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     }
 
     auto file_read_bytes_counter =
-            sub_runtime_profile->get_counter(FileScanner::FileReadBytesProfile);
+            sub_runtime_profile->get_counter(FileScannerV2::FileReadBytesProfile);
 
     if (file_read_bytes_counter != nullptr) {
         fetch_statistics[idx].file_read_bytes = PrettyPrinter::print(
@@ -514,7 +672,7 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     }
 
     auto file_read_times_counter =
-            sub_runtime_profile->get_counter(FileScanner::FileReadTimeProfile);
+            sub_runtime_profile->get_counter(FileScannerV2::FileReadTimeProfile);
     if (file_read_times_counter != nullptr) {
         fetch_statistics[idx].file_read_times = PrettyPrinter::print(
                 file_read_times_counter->value(), file_read_times_counter->type());
@@ -609,6 +767,68 @@ Status RowIdStorageReader::submit_external_scan_tasks(
     return scan_status.ok() ? Status::OK() : scan_status.status();
 }
 
+TFileScanRangeParams RowIdStorageReader::build_external_scan_params(
+        const TFileScanRangeParams& source_params, const TFileRangeDesc& range,
+        const std::vector<SlotDescriptor>& scan_slots,
+        const std::vector<uint32_t>& scan_column_idxs) {
+    DORIS_CHECK(scan_slots.size() == scan_column_idxs.size());
+    auto params = source_params;
+    params.required_slots.clear();
+    params.column_idxs.clear();
+    params.slot_name_to_schema_pos.clear();
+    const std::set partition_names(range.columns_from_path_keys.begin(),
+                                   range.columns_from_path_keys.end());
+    for (size_t slot_idx = 0; slot_idx < scan_slots.size(); ++slot_idx) {
+        const auto& slot = scan_slots[slot_idx];
+        const auto column_idx = scan_column_idxs[slot_idx];
+        TFileScanSlotInfo slot_info;
+        slot_info.__set_slot_id(slot.id());
+        // Hive V2 checks the Thrift presence bit before trusting is_file_slot. Without it,
+        // partition columns consume physical file indexes and invalidate the rebuilt projection.
+        bool is_file_slot = !partition_names.contains(slot.col_name());
+        if (source_params.__isset.column_name_to_category) {
+            // Lazy metadata slots may be absent from phase one's required_slots and have new
+            // slot IDs here. The pinned schema's name map preserves their original categories.
+            const auto it = source_params.column_name_to_category.find(slot.col_name());
+            const auto category = it != source_params.column_name_to_category.end()
+                                          ? it->second
+                                          : TColumnCategory::REGULAR;
+            slot_info.__set_category(category);
+            is_file_slot =
+                    category == TColumnCategory::REGULAR || category == TColumnCategory::GENERATED;
+        }
+        slot_info.__set_is_file_slot(is_file_slot);
+        if (is_file_slot) {
+            params.column_idxs.emplace_back(column_idx);
+        }
+        params.default_value_of_src_slot.emplace(slot.id(), TExpr {});
+        params.required_slots.emplace_back(slot_info);
+        params.slot_name_to_schema_pos.emplace(slot.col_name(), column_idx);
+    }
+    return params;
+}
+
+void RowIdStorageReader::add_external_fetch_avg_time_profile(
+        const std::vector<ExternalFetchStatistics>& fetch_statistics,
+        RuntimeProfile* runtime_profile, int64_t* init_reader_avg_ms, int64_t* get_block_avg_ms) {
+    // read_by_rowids() reads a request block only when it has a row ID, and every row ID lands
+    // in a scan range, so there is at least one range to average over.
+    DORIS_CHECK(!fetch_statistics.empty());
+    int64_t init_reader_total_ms = 0;
+    int64_t get_block_total_ms = 0;
+    for (const auto& statistics : fetch_statistics) {
+        init_reader_total_ms += statistics.init_reader_ms;
+        get_block_total_ms += statistics.get_block_ms;
+    }
+    const auto range_count = static_cast<int64_t>(fetch_statistics.size());
+    *init_reader_avg_ms = init_reader_total_ms / range_count;
+    *get_block_avg_ms = get_block_total_ms / range_count;
+    runtime_profile->add_info_string(InitReaderAvgTimeProfile,
+                                     std::to_string(*init_reader_avg_ms) + "ms");
+    runtime_profile->add_info_string(GetBlockAvgTimeProfile,
+                                     std::to_string(*get_block_avg_ms) + "ms");
+}
+
 Status RowIdStorageReader::read_batch_external_row(
         const uint64_t workload_group_id, const PRequestBlockDesc& request_block_desc,
         std::shared_ptr<IdFileMap> id_file_map, std::vector<SlotDescriptor>& slots,
@@ -641,15 +861,19 @@ Status RowIdStorageReader::read_batch_external_row(
 
         DCHECK(id_file_map->get_external_scan_params().contains(plan_node_id));
         const auto* old_scan_params = &(id_file_map->get_external_scan_params().at(plan_node_id));
-        rpc_scan_params = *old_scan_params;
-
-        rpc_scan_params.required_slots.clear();
-        rpc_scan_params.column_idxs.clear();
-        rpc_scan_params.slot_name_to_schema_pos.clear();
-
-        std::set partition_name_set(first_scan_range_desc.columns_from_path_keys.begin(),
-                                    first_scan_range_desc.columns_from_path_keys.end());
-
+        // A Lance dataset row ID is meaningful only to Lance take_rows. Paired with a Parquet or
+        // ORC mapping it would be read as a physical row position of that file.
+        if (request_block_desc.row_location_version() ==
+            static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
+            const auto format_type = first_scan_range_desc.__isset.format_type
+                                             ? first_scan_range_desc.format_type
+                                             : old_scan_params->format_type;
+            if (format_type != TFileFormatType::FORMAT_LANCE) {
+                return Status::InvalidArgument(
+                        "Lance dataset row IDs cannot be fetched with file format {}",
+                        static_cast<int>(format_type));
+            }
+        }
         std::unordered_map<std::string, size_t> source_column_to_scan_idx;
 
         result_column_to_scan_column.reserve(slots.size());
@@ -668,24 +892,12 @@ Status RowIdStorageReader::read_batch_external_row(
             }
         }
 
-        for (auto slot_idx = 0; slot_idx < scan_slots.size(); ++slot_idx) {
-            auto& slot = scan_slots[slot_idx];
+        for (auto& slot : scan_slots) {
             tuple_desc.add_slot(&slot);
             colname_to_slot_id[slot.col_name()] = slot.id();
-            TFileScanSlotInfo slot_info;
-            slot_info.slot_id = slot.id();
-            auto column_idx = scan_column_idxs[slot_idx];
-            if (partition_name_set.contains(slot.col_name())) {
-                //This is partition column.
-                slot_info.is_file_slot = false;
-            } else {
-                rpc_scan_params.column_idxs.emplace_back(column_idx);
-                slot_info.is_file_slot = true;
-            }
-            rpc_scan_params.default_value_of_src_slot.emplace(slot.id(), TExpr {});
-            rpc_scan_params.required_slots.emplace_back(slot_info);
-            rpc_scan_params.slot_name_to_schema_pos.emplace(slot.col_name(), column_idx);
         }
+        rpc_scan_params = build_external_scan_params(*old_scan_params, first_scan_range_desc,
+                                                     scan_slots, scan_column_idxs);
 
         const auto& query_options = id_file_map->get_query_options();
         const auto& query_globals = id_file_map->get_query_globals();
@@ -704,9 +916,9 @@ Status RowIdStorageReader::read_batch_external_row(
     }
 
     // Hash(TFileRangeDesc) => { all the rows that need to be read and their positions in the result block. } +  file mapping
-    // std::multimap<segment_v2::rowid_t, size_t> : The reason for using multimap is: may need the same row of data multiple times.
-    std::map<std::string,
-             std::pair<std::multimap<segment_v2::rowid_t, size_t>, std::shared_ptr<FileMapping>>>
+    // The multimap retains duplicate row IDs because the same source row can appear more than once
+    // in the materialized result.
+    std::map<std::string, std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>>
             scan_rows;
 
     // Block corresponding to the order of `scan_rows` map.
@@ -718,7 +930,21 @@ Status RowIdStorageReader::read_batch_external_row(
     // Count the time/bytes it takes to read each TFileRangeDesc. (for profile)
     std::vector<ExternalFetchStatistics> fetch_statistics;
 
-    auto hash_file_range = [](const TFileRangeDesc& file_range_desc) {
+    auto hash_file_range = [&rpc_scan_params](const ExternalFileMappingInfo& external_info) {
+        const auto& file_range_desc = external_info.scan_range_desc;
+        const auto format_type = file_range_desc.__isset.format_type ? file_range_desc.format_type
+                                                                     : rpc_scan_params.format_type;
+        if (format_type == TFileFormatType::FORMAT_LANCE) {
+            // Parquet and ORC row IDs are offsets within a physical file range, so their fetch
+            // path must keep each path/start_offset pair separate. Lance row IDs instead belong
+            // to a fixed dataset snapshot. Although phase one registers one file mapping per
+            // fragment split, phase two uses dataset-level take_rows and can fetch row IDs from
+            // all of those fragments together. Group the mappings by scan node, snapshot, and
+            // dataset URI; the plan node keeps independent scans of the same snapshot isolated.
+            const auto& lance_params = file_range_desc.table_format_params.lance_params;
+            return fmt::format("lance:{}:{}:{}", external_info.plan_node_id, lance_params.version,
+                               lance_params.dataset_uri);
+        }
         std::string value;
         value.resize(file_range_desc.path.size() + sizeof(file_range_desc.start_offset));
         auto* ptr = value.data();
@@ -739,14 +965,12 @@ Status RowIdStorageReader::read_batch_external_row(
         }
 
         const auto& external_info = file_mapping->get_external_file_info();
-        const auto& scan_range_desc = external_info.scan_range_desc;
-
-        auto scan_range_hash = hash_file_range(scan_range_desc);
+        const auto& scan_range_hash = hash_file_range(external_info);
         if (scan_rows.contains(scan_range_hash)) {
             scan_rows.at(scan_range_hash).first.emplace(request_block_desc.row_id(j), j);
         } else {
-            std::multimap<segment_v2::rowid_t, size_t> tmp {{request_block_desc.row_id(j), j}};
-            scan_rows.emplace(scan_range_hash, std::make_pair(tmp, file_mapping));
+            std::multimap<uint64_t, size_t> rows {{request_block_desc.row_id(j), j}};
+            scan_rows.emplace(scan_range_hash, std::make_pair(std::move(rows), file_mapping));
         }
     }
 
@@ -770,8 +994,8 @@ Status RowIdStorageReader::read_batch_external_row(
                 //semaphore: Limit the number of scan tasks submitted at one time
                 std::counting_semaphore semaphore {max_file_scanners};
 
-                std::vector<std::pair<std::multimap<segment_v2::rowid_t, size_t>,
-                                      std::shared_ptr<FileMapping>>>
+                std::vector<
+                        std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>>
                         scan_info_list;
                 scan_info_list.reserve(scan_rows.size());
                 for (const auto& [_, scan_info] : scan_rows) {
@@ -844,13 +1068,19 @@ Status RowIdStorageReader::read_batch_external_row(
         fmt::memory_buffer file_read_times_buffer;
         format_to(file_read_times_buffer, "[");
 
+        std::map<std::string, int64_t> lance_fetch_times_ns;
+        std::map<std::string, int64_t> lance_fetch_counters;
         size_t idx = 0;
         for (const auto& [_, scan_info] : scan_rows) {
             format_to(file_read_lines_buffer, "{}, ", scan_info.first.size());
-            *init_reader_avg_ms = fetch_statistics[idx].init_reader_ms;
-            *get_block_avg_ms += fetch_statistics[idx].get_block_ms;
             format_to(file_read_bytes_buffer, "{}, ", fetch_statistics[idx].file_read_bytes);
             format_to(file_read_times_buffer, "{}, ", fetch_statistics[idx].file_read_times);
+            for (const auto& [time_name, time_value] : fetch_statistics[idx].lance_fetch_times_ns) {
+                lance_fetch_times_ns[time_name] += time_value;
+            }
+            for (const auto& [name, value] : fetch_statistics[idx].lance_fetch_counters) {
+                lance_fetch_counters[name] += value;
+            }
             idx++;
         }
 
@@ -858,18 +1088,22 @@ Status RowIdStorageReader::read_batch_external_row(
         format_to(file_read_bytes_buffer, "]");
         format_to(file_read_times_buffer, "]");
 
-        *init_reader_avg_ms /= fetch_statistics.size();
-        *get_block_avg_ms /= fetch_statistics.size();
-        runtime_profile->add_info_string(InitReaderAvgTimeProfile,
-                                         std::to_string(*init_reader_avg_ms) + "ms");
-        runtime_profile->add_info_string(GetBlockAvgTimeProfile,
-                                         std::to_string(*init_reader_avg_ms) + "ms");
+        add_external_fetch_avg_time_profile(fetch_statistics, runtime_profile.get(),
+                                            init_reader_avg_ms, get_block_avg_ms);
         runtime_profile->add_info_string(FileReadLinesProfile,
                                          fmt::to_string(file_read_lines_buffer));
-        runtime_profile->add_info_string(FileScanner::FileReadBytesProfile,
+        runtime_profile->add_info_string(FileScannerV2::FileReadBytesProfile,
                                          fmt::to_string(file_read_bytes_buffer));
-        runtime_profile->add_info_string(FileScanner::FileReadTimeProfile,
+        runtime_profile->add_info_string(FileScannerV2::FileReadTimeProfile,
                                          fmt::to_string(file_read_times_buffer));
+        for (const auto& [name, value] : lance_fetch_counters) {
+            runtime_profile->add_info_string(
+                    name, PrettyPrinter::print(value, LanceFetchCountersProfile.at(name)));
+        }
+        for (const auto& [time_name, time_value] : lance_fetch_times_ns) {
+            runtime_profile->add_info_string(time_name,
+                                             PrettyPrinter::print(time_value, TUnit::TIME_NS));
+        }
     }
 
     runtime_profile->to_proto(pprofile, 2);
@@ -882,10 +1116,10 @@ Status RowIdStorageReader::read_batch_external_row(
 Status RowIdStorageReader::read_doris_format_row(
         const std::shared_ptr<IdFileMap>& id_file_map,
         const std::shared_ptr<FileMapping>& file_mapping, const std::vector<uint32_t>& row_ids,
-        std::vector<SlotDescriptor>& slots, const TabletSchema& full_read_schema,
-        RowStoreReadStruct& row_store_read_struct, OlapReaderStatistics& stats,
-        int64_t* acquire_tablet_ms, int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms,
-        int64_t* lookup_row_data_ms, std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
+        std::vector<SlotDescriptor>& slots, const std::vector<TabletColumn>& fetch_columns,
+        RowStoreReadStruct* row_store, OlapReaderStatistics& stats, int64_t* acquire_tablet_ms,
+        int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms, int64_t* lookup_row_data_ms,
+        std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
         std::unordered_map<IteratorKey, IteratorItem, HashOfIteratorKey>& iterator_map,
         io::FileCacheMissPolicy file_cache_miss_policy, Block& result_block) {
     auto [tablet_id, rowset_id, segment_id] = file_mapping->get_doris_format_info();
@@ -949,56 +1183,70 @@ Status RowIdStorageReader::read_doris_format_row(
         segment = seg_item.segment;
     }
 
-    // if row_store_read_struct not empty, means the line we should read from row_store
-    if (!row_store_read_struct.default_values.empty()) {
+    auto result_columns_guard = result_block.mutate_columns_scoped();
+    MutableColumns& result_columns = result_columns_guard.mutable_columns();
+    if (row_store) {
         if (!tablet->tablet_schema()->has_row_store_for_all_columns()) {
             return Status::InternalError("Tablet {} does not have row store for all columns",
                                          tablet->tablet_id());
         }
-        auto result_columns_guard = result_block.mutate_columns_scoped();
-        MutableColumns& result_columns = result_columns_guard.mutable_columns();
         io::IOContext io_ctx;
         io_ctx.reader_type = ReaderType::READER_QUERY;
         io_ctx.file_cache_stats = &stats.file_cache_stats;
         io_ctx.file_cache_miss_policy = file_cache_miss_policy;
         for (auto row_id : row_ids) {
             RowLocation loc(rowset_id, segment->id(), cast_set<uint32_t>(row_id));
-            row_store_read_struct.row_store_buffer.clear();
+            row_store->row_store_buffer.clear();
             RETURN_IF_ERROR(scope_timer_run(
                     [&]() {
                         return tablet->lookup_row_data({}, loc, rowset, stats,
-                                                       row_store_read_struct.row_store_buffer,
-                                                       false, &io_ctx);
+                                                       row_store->row_store_buffer, false, &io_ctx);
                     },
                     lookup_row_data_ms));
 
-            RETURN_IF_ERROR(JsonbSerializeUtil::jsonb_to_columns(
-                    row_store_read_struct.serdes, row_store_read_struct.row_store_buffer.data(),
-                    row_store_read_struct.row_store_buffer.size(),
-                    row_store_read_struct.col_uid_to_idx, result_columns,
-                    row_store_read_struct.default_values, {}));
+            DORIS_TRY(JsonbSerializeUtil::append_present_columns(
+                    row_store->serdes, row_store->row_store_buffer.data(),
+                    row_store->row_store_buffer.size(), row_store->col_uid_to_idx, result_columns,
+                    {}));
         }
-    } else {
-        for (int x = 0; x < slots.size(); ++x) {
-            auto column_guard = result_block.mutate_column_scoped(x);
-            MutableColumnPtr& column = column_guard.mutable_column();
-            IteratorKey iterator_key {.tablet_id = tablet_id,
-                                      .rowset_id = rowset_id,
-                                      .segment_id = segment_id,
-                                      .slot_id = slots[x].id()};
-            IteratorItem& iterator_item = iterator_map[iterator_key];
-            if (iterator_item.segment == nullptr) {
-                iterator_map[iterator_key].segment = segment;
-                iterator_item.storage_read_options.stats = &stats;
-                iterator_item.storage_read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
-                iterator_item.storage_read_options.io_ctx.file_cache_miss_policy =
-                        file_cache_miss_policy;
+    }
+
+    for (size_t x = 0; x < slots.size(); ++x) {
+        MutableColumnPtr& column = result_columns[x];
+        if (row_store) {
+            if (column->size() == row_ids.size()) {
+                continue;
             }
-            set_slot_access_paths(slots[x], full_read_schema, iterator_item.storage_read_options);
-            RETURN_IF_ERROR(segment->seek_and_read_by_rowid(
-                    full_read_schema, &slots[x], row_ids, column,
-                    iterator_item.storage_read_options, iterator_item.iterator));
+            // A missing UID leaves a shorter column. Read it in row-id order so the segment
+            // reader resolves stored values and schema defaults just as a normal scan does.
+            column->clear();
         }
+        IteratorKey iterator_key {.tablet_id = tablet_id,
+                                  .rowset_id = rowset_id,
+                                  .segment_id = segment_id,
+                                  .slot_id = slots[x].id()};
+        IteratorItem& iterator_item = iterator_map.try_emplace(iterator_key, stats).first->second;
+        if (iterator_item.segment == nullptr) {
+            iterator_item.segment = segment;
+            iterator_item.storage_read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+            iterator_item.storage_read_options.io_ctx.file_cache_miss_policy =
+                    file_cache_miss_policy;
+            // A rowid fetch bypasses TabletReader, so copy the rowset context it would have
+            // supplied. For example, a rowset with commit_tso=100 must expose 100 through
+            // __DORIS_COMMIT_TSO_COL__ instead of its on-disk placeholder 0.
+            iterator_item.storage_read_options.version = rowset->version();
+            iterator_item.storage_read_options.commit_tso = rowset->commit_tso();
+        }
+        if (x >= fetch_columns.size()) {
+            return Status::InternalError(
+                    "fetch request carries {} column descs for {} slots, slot {} has none",
+                    fetch_columns.size(), slots.size(), slots[x].col_name());
+        }
+        const TabletColumn& read_column = fetch_columns[x];
+        set_slot_access_paths(slots[x], read_column, iterator_item.storage_read_options);
+        RETURN_IF_ERROR(segment->seek_and_read_by_rowid(read_column, &slots[x], row_ids, column,
+                                                        iterator_item.storage_read_options,
+                                                        iterator_item.iterator));
     }
     return Status::OK();
 }

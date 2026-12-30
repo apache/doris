@@ -53,10 +53,12 @@ public:
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
 
 protected:
-    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs);
+    Status _hash_table_init(const ColumnRawPtrs& raw_ptrs, const uint8_t* null_map,
+                            bool short_circuit);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
     Status _do_evaluate(Block& block, VExprContextSPtrs& exprs,
-                        RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids);
+                        RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids,
+                        bool is_mock = false);
     std::vector<uint16_t> _convert_block_to_null(Block& block);
     Status _extract_join_column(Block& block, ColumnUInt8::MutablePtr& null_map,
                                 ColumnRawPtrs& raw_ptrs, const std::vector<int>& res_col_ids);
@@ -86,6 +88,7 @@ protected:
      */
     bool _build_side_has_external_nullmap = false;
     std::vector<int> _build_col_ids;
+    int _asof_build_col_id = -1;
     std::shared_ptr<CountedFinishDependency> _finish_dependency;
 
     RuntimeProfile::Counter* _build_table_timer = nullptr;
@@ -132,12 +135,16 @@ public:
                                               ._should_build_hash_table;
     }
 
-    DataDistribution required_data_distribution(RuntimeState* /*state*/) const override {
+    DataDistribution required_data_distribution(RuntimeState* state) const override {
         if (_join_op == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN) {
             return {TLocalPartitionType::NOOP};
         } else if (_is_broadcast_join) {
-            return _child->is_serial_operator() ? DataDistribution(TLocalPartitionType::PASS_TO_ONE)
-                                                : DataDistribution(TLocalPartitionType::NOOP);
+            if (!_child->is_serial_operator()) {
+                return {TLocalPartitionType::NOOP};
+            }
+            return state->enable_share_hash_table_for_broadcast_join()
+                           ? DataDistribution(TLocalPartitionType::PASS_TO_ONE)
+                           : DataDistribution(TLocalPartitionType::BROADCAST);
         }
         return _join_distribution == TJoinDistributionType::BUCKET_SHUFFLE ||
                                _join_distribution == TJoinDistributionType::COLOCATE
@@ -188,9 +195,6 @@ private:
     std::vector<SlotId> _hash_output_slot_ids;
     std::vector<bool> _should_keep_column_flags;
     bool _should_keep_hash_key_column = false;
-    // if build side has variant column and need output variant column
-    // need to finalize variant column to speed up the join op
-    bool _need_finalize_variant_column = false;
 
     // ASOF JOIN: build-side expression extracted from MATCH_CONDITION's right child
     // Prepared against build child's row_desc directly (no intermediate tuple needed)
@@ -214,25 +218,15 @@ struct ProcessHashTableBuild {
               _batch_size(batch_size),
               _state(state) {}
 
-    template <int JoinOpType>
-    Status run(HashTableContext& hash_table_ctx, ConstNullMapPtr null_map, bool* has_null_key,
-               bool short_circuit_for_null, bool with_other_conjuncts) {
-        if (null_map) {
-            // first row is mocked and is null
-            if (simd::contain_one(null_map->data() + 1, _rows - 1)) {
-                *has_null_key = true;
-            }
-            if (short_circuit_for_null && *has_null_key) {
-                return Status::OK();
-            }
-        }
-
+    template <TJoinOp::type JoinOpType>
+    Status run(HashTableContext& hash_table_ctx, ConstNullMapPtr null_map, bool has_null_key,
+               bool with_other_conjuncts) {
         SCOPED_TIMER(_parent->_build_table_insert_timer);
         hash_table_ctx.hash_table->template prepare_build<JoinOpType>(
-                _rows, _batch_size, *has_null_key, hash_table_ctx.direct_mapping_range());
+                _rows, _batch_size, has_null_key, hash_table_ctx.direct_mapping_range());
 
         // In order to make the null keys equal when using single null eq, all null keys need to be set to default value.
-        if (_build_raw_ptrs.size() == 1 && null_map && *has_null_key) {
+        if (_build_raw_ptrs.size() == 1 && has_null_key) {
             const_cast<IColumn*>(_build_raw_ptrs[0])->replace_column_null_data(null_map->data());
         }
 
@@ -257,10 +251,15 @@ struct ProcessHashTableBuild {
             keep_null_key = true;
         }
 
-        hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
-                                         _rows, keep_null_key);
-        hash_table_ctx.bucket_nums.resize(_batch_size);
-        hash_table_ctx.bucket_nums.shrink_to_fit();
+        if constexpr (is_asof_join_op_v<JoinOpType>) {
+            // build_asof_index consumes the prepared bucket numbers when inserting groups.
+            hash_table_ctx.hash_table->init_asof_build(hash_table_ctx.keys, keep_null_key);
+        } else {
+            hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
+                                             _rows, keep_null_key);
+            hash_table_ctx.bucket_nums.resize(_batch_size);
+            hash_table_ctx.bucket_nums.shrink_to_fit();
+        }
 
         COUNTER_SET(_parent->_hash_table_memory_usage,
                     (int64_t)hash_table_ctx.hash_table->get_byte_size());

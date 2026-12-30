@@ -17,16 +17,19 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageMedium;
 
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.io.DataInputStream;
@@ -49,7 +52,7 @@ public class MaterializedIndexTest {
 
     private FakeEnv fakeEnv;
 
-    @Before
+    @BeforeEach
     public void setUp() {
         indexId = 10000;
 
@@ -64,7 +67,7 @@ public class MaterializedIndexTest {
         FakeEnv.setMetaVersion(FeConstants.meta_version);
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
         if (fakeEnv != null) {
             fakeEnv.close();
@@ -73,24 +76,214 @@ public class MaterializedIndexTest {
 
     @Test
     public void getMethodTest() {
-        Assert.assertEquals(indexId, index.getId());
+        Assertions.assertEquals(indexId, index.getId());
+    }
+
+    @Test
+    public void testChangelogPartialCountsAndVisibleCommitIdempotence() {
+        Assertions.assertEquals(-1, index.getRowCount());
+        index.addChangelogRows(2, 0);
+        Assertions.assertEquals(-1, index.getRowCount());
+        index.addChangelogRows(4, 7);
+        index.addChangelogRows(3, 5);
+        index.addChangelogRows(4, 7);
+        Assertions.assertEquals(12, index.getRowCount());
+        Assertions.assertFalse(index.getRowCountReported());
+        index.setChangelogReportedRowCount(2, false, 4, 4);
+        index.addChangelogRows(3, 5);
+        Assertions.assertEquals(12, index.getRowCount());
+        index.setChangelogReportedRowCount(0, true, 4, 4);
+        index.addChangelogRows(3, 5);
+        Assertions.assertEquals(0, index.getRowCount());
+        index.addChangelogRows(5, 3);
+        Assertions.assertEquals(3, index.getRowCount());
+
+        // Restore can keep the index ID while replacing its data and resetting version numbers.
+        index.clearTabletsForRestore();
+        Assertions.assertEquals(-1, index.getRowCount());
+        index.addChangelogRows(2, 4);
+        Assertions.assertEquals(4, index.getRowCount());
+        MaterializedIndex restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(index), MaterializedIndex.class);
+        Assertions.assertFalse(restored.getRowCountReported());
+        restored.addChangelogRows(3, 2);
+        Assertions.assertEquals(6, restored.getRowCount());
+    }
+
+    @Test
+    public void testIncompleteOrRegressingReportPreservesVisibleChangelogDelta() {
+        index.setIsChangelog(true);
+        index.setChangelogReportedRowCount(2, true, 2, 3);
+        index.addChangelogRows(4, 10);
+        index.setChangelogReportedRowCount(0, false, 4, 4);
+        index.setChangelogReportedRowCount(0, true, -1, -1);
+        index.setChangelogReportedRowCount(0, true, 1, 3);
+        index.setChangelogReportedRowCount(0, true, 2, 2);
+        index.addChangelogRows(4, 10);
+        Assertions.assertEquals(12, index.getRowCount());
+
+        index.setChangelogReportedRowCount(1, true, 2, 3);
+        index.addChangelogRows(4, 10);
+        Assertions.assertEquals(1, index.getRowCount());
+        Assertions.assertTrue(index.getRowCountReported());
+    }
+
+    @Test
+    public void testLaggingChangelogReportsKeepCalibratingDuringWrites() {
+        for (boolean cloud : new boolean[] {false, true}) {
+            MaterializedIndex changelog = new MaterializedIndex(1L, IndexState.NORMAL);
+            changelog.setIsChangelog(true);
+            changelog.setChangelogReportedRowCount(100, true, 100, 100);
+            for (long version = 101; version <= 105; version++) {
+                if (cloud) {
+                    changelog.addChangelogRows(version, 10);
+                    changelog.addChangelogRows(version, 10);
+                } else {
+                    changelog.addChangelogRowsFromPublish(version, 6);
+                    changelog.addChangelogRowsFromPublish(version, 4);
+                }
+                Assertions.assertEquals(110L, changelog.getRowCount(), "cloud=" + cloud + ", version=" + version);
+                changelog.setChangelogReportedRowCount(100, true, version - 1, version - 1);
+                Assertions.assertEquals(100L, changelog.getRowCount(), "cloud=" + cloud + ", version=" + version);
+            }
+        }
+    }
+
+    @Test
+    public void testChangelogDeltaLimitPausesUntilCompleteReport() {
+        for (long version = 2; version <= 128; version++) {
+            index.addChangelogRows(version, 1);
+        }
+        Assertions.assertEquals(127, index.getRowCount());
+        index.addChangelogRows(129, 1);
+        Assertions.assertEquals(128, index.getRowCount());
+        index.addChangelogRows(130, 10);
+        Assertions.assertEquals(128, index.getRowCount());
+        Assertions.assertEquals(130, index.getChangelogStatsRefreshVersion());
+
+        index.setChangelogReportedRowCount(5, false, 129, 129);
+        index.addChangelogRows(131, 1);
+        Assertions.assertEquals(128, index.getRowCount());
+        index.setChangelogReportedRowCount(50, true, 128, 128);
+        Assertions.assertEquals(50, index.getRowCount());
+        Assertions.assertEquals(131, index.getChangelogStatsRefreshVersion());
+
+        // Both the counted write and the write skipped at capacity may be retried.
+        index.addChangelogRows(129, 1);
+        index.addChangelogRows(130, 10);
+        Assertions.assertEquals(50, index.getRowCount());
+        index.addChangelogRows(133, 3);
+        index.addChangelogRows(132, 2);
+        index.addChangelogRows(133, 3);
+        Assertions.assertEquals(55, index.getRowCount());
+    }
+
+    @Test
+    public void testConsecutivePublishVersionsAreBoundedAndResumeAfterLaggingReport() {
+        for (long version = 2; version <= 129; version++) {
+            index.addChangelogRowsFromPublish(version, 1);
+        }
+        index.addChangelogRowsFromPublish(129, 4);
+        index.addChangelogRowsFromPublish(130, 10);
+        Assertions.assertEquals(132, index.getRowCount());
+
+        index.setChangelogReportedRowCount(50, true, 128, 128);
+        index.addChangelogRowsFromPublish(129, 4);
+        Assertions.assertEquals(50, index.getRowCount());
+        index.addChangelogRowsFromPublish(131, 1);
+        Assertions.assertEquals(51, index.getRowCount());
+    }
+
+    @Test
+    public void testChangelogReportSupersedesOverlappingPublishDeltas() {
+        // A mixed report already includes part of a subtransaction's aggregated publish delta.
+        index.addChangelogRowsFromPublish(5, 5);
+        index.setChangelogReportedRowCount(12, true, 3, 4);
+        Assertions.assertEquals(12, index.getRowCount());
+        index.addChangelogRowsFromPublish(5, 5);
+        Assertions.assertEquals(12, index.getRowCount());
+
+        // Shared-nothing tablet rows can include rowsets above the contiguous report version.
+        index.clearTabletsForRestore();
+        index.addChangelogRowsFromPublish(5, 10);
+        index.addChangelogRowsFromPublish(4, 10);
+        index.setChangelogReportedRowCount(110, true, 3, 3);
+        Assertions.assertEquals(110, index.getRowCount());
+        index.setChangelogReportedRowCount(120, true, 5, 5);
+        Assertions.assertEquals(120, index.getRowCount());
+
+        // Cloud tablet rows can already include a lazy commit above the sampled partition version.
+        index.clearTabletsForRestore();
+        index.addChangelogRows(4, 10);
+        index.setChangelogReportedRowCount(110, true, 3, 3);
+        Assertions.assertEquals(110, index.getRowCount());
+        index.addChangelogRows(4, 10);
+        Assertions.assertEquals(110, index.getRowCount());
+    }
+
+    @Test
+    public void testChangelogFlagGsonUpgradeCompatibility() {
+        MaterializedIndex changelogIndex = new MaterializedIndex(1L, IndexState.NORMAL);
+        Assertions.assertFalse(changelogIndex.isChangelog());
+        changelogIndex.setIsChangelog(true);
+
+        JsonObject currentJson = JsonParser.parseString(GsonUtils.GSON.toJson(changelogIndex)).getAsJsonObject();
+        MaterializedIndex deserializedChangelogIndex = GsonUtils.GSON.fromJson(currentJson, MaterializedIndex.class);
+        Assertions.assertTrue(deserializedChangelogIndex.isChangelog());
+
+        currentJson.remove("isRowBinlog");
+        MaterializedIndex deserializedLegacyIndex = GsonUtils.GSON.fromJson(currentJson, MaterializedIndex.class);
+        Assertions.assertFalse(deserializedLegacyIndex.isChangelog());
+    }
+
+    @Test
+    public void testPartitionIncludesIndependentChangelogIndexForStats() {
+        MaterializedIndex baseIndex = new MaterializedIndex(1L, IndexState.NORMAL);
+        LocalTablet baseTablet = new LocalTablet(10L);
+        LocalReplica baseReplica = new LocalReplica(100L, 1000L, 1L, 0, 100L, 0L, 1L,
+                Replica.ReplicaState.NORMAL, -1L, 1L);
+        baseTablet.addReplica(baseReplica, true);
+        baseIndex.addTablet(baseTablet, null, true);
+        Partition partition = new Partition(1L, "p1", baseIndex, null);
+        String checksumWithoutChangelog = partition.getMetaChecksum();
+
+        MaterializedIndex changelogIndex = new MaterializedIndex(2L, IndexState.NORMAL);
+        changelogIndex.setIsChangelog(true);
+        LocalTablet changelogTablet = new LocalTablet(20L);
+        changelogTablet.addReplica(new LocalReplica(200L, 1000L, 1L, 0, 20L, 0L, 1L,
+                Replica.ReplicaState.NORMAL, -1L, 1L), true);
+        changelogIndex.addTablet(changelogTablet, null, true);
+        partition.createRollupIndex(changelogIndex);
+
+        Assertions.assertEquals(1, partition.getMaterializedIndices(IndexExtState.VISIBLE).size());
+        Assertions.assertEquals(2, partition.getMaterializedIndices(IndexExtState.VISIBLE, true).size());
+        Assertions.assertEquals(1, partition.getMaterializedIndices(IndexExtState.ALL).size());
+        Assertions.assertEquals(2, partition.getMaterializedIndices(IndexExtState.ALL, true).size());
+        Assertions.assertEquals(0L, baseIndex.getChangelogSize());
+        Assertions.assertEquals(20L, changelogIndex.getChangelogSize());
+        Assertions.assertEquals(120L, partition.getDataSize(false));
+        Assertions.assertEquals(120L, partition.getDataSizeExcludeEmptyReplica(false));
+        Assertions.assertEquals(20L, partition.getChangelogDataSize());
+        Assertions.assertEquals(2L, partition.getReplicaCount());
+        Assertions.assertEquals(2L, partition.getAllReplicaCount());
+        Assertions.assertNotEquals(checksumWithoutChangelog, partition.getMetaChecksum());
     }
 
     @Test
     public void testGetTabletsReturnsImmutableSnapshot() {
-        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD);
+        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD,
+                false /* isChangelog */);
         index.addTablet(new LocalTablet(1L), tabletMeta, true);
 
         List<Tablet> snapshot = index.getTablets();
-        Assert.assertEquals(1, snapshot.size());
+        Assertions.assertEquals(1, snapshot.size());
 
         // A write after the snapshot was taken must not be visible in it (copy-on-write).
         index.addTablet(new LocalTablet(2L), tabletMeta, true);
-        Assert.assertEquals(1, snapshot.size());
-        Assert.assertEquals(2, index.getTablets().size());
+        Assertions.assertEquals(1, snapshot.size());
+        Assertions.assertEquals(2, index.getTablets().size());
 
         // The returned snapshot is read-only.
-        Assert.assertThrows(UnsupportedOperationException.class, () -> snapshot.add(new LocalTablet(3L)));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> snapshot.add(new LocalTablet(3L)));
     }
 
     @Test
@@ -110,7 +303,7 @@ public class MaterializedIndexTest {
         long pinnedVisibleVersionTime = firstPartition.getVisibleVersionTime();
         Partition deserializedPartition = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(firstPartition),
                 Partition.class);
-        Assert.assertEquals(firstPartition.getMetaChecksum(), deserializedPartition.getMetaChecksum());
+        Assertions.assertEquals(firstPartition.getMetaChecksum(), deserializedPartition.getMetaChecksum());
 
         MaterializedIndex reorderedIndex = new MaterializedIndex(1L, IndexState.NORMAL);
         LocalTablet reorderedSecondTablet = new LocalTablet(11L);
@@ -124,7 +317,7 @@ public class MaterializedIndexTest {
         reorderedPartition.setVisibleVersionAndTime(reorderedPartition.getVisibleVersion(), pinnedVisibleVersionTime);
         reorderedPartition.createRollupIndex(createIndex(3L, 30L, 300L, 3000L));
         reorderedPartition.createRollupIndex(createIndex(2L, 20L, 200L, 2000L));
-        Assert.assertEquals(firstPartition.getMetaChecksum(), reorderedPartition.getMetaChecksum());
+        Assertions.assertEquals(firstPartition.getMetaChecksum(), reorderedPartition.getMetaChecksum());
 
         MaterializedIndex movedIndex = new MaterializedIndex(1L, IndexState.NORMAL);
         LocalTablet movedTablet = new LocalTablet(10L);
@@ -136,10 +329,10 @@ public class MaterializedIndexTest {
         movedPartition.setVisibleVersionAndTime(movedPartition.getVisibleVersion(), pinnedVisibleVersionTime);
         movedPartition.createRollupIndex(createIndex(2L, 20L, 200L, 2000L));
         movedPartition.createRollupIndex(createIndex(3L, 30L, 300L, 3000L));
-        Assert.assertNotEquals(firstPartition.getMetaChecksum(), movedPartition.getMetaChecksum());
+        Assertions.assertNotEquals(firstPartition.getMetaChecksum(), movedPartition.getMetaChecksum());
 
         firstPartition.setRemoteMetaChecksum(firstPartition.getMetaChecksum());
-        Assert.assertEquals(firstPartition.getMetaChecksum(), firstPartition.getRemoteMetaChecksum());
+        Assertions.assertEquals(firstPartition.getMetaChecksum(), firstPartition.getRemoteMetaChecksum());
     }
 
     @Test
@@ -155,32 +348,55 @@ public class MaterializedIndexTest {
 
         // 1) lastFailedVersion change must invalidate the checksum.
         replica.updateLastFailedVersion(5L);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
         replica.updateLastFailedVersion(-1L);
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // 2) state change must invalidate the checksum.
         replica.setState(Replica.ReplicaState.DECOMMISSION);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
         replica.setState(Replica.ReplicaState.NORMAL);
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // 3) bad flag change must invalidate the checksum.
-        Assert.assertTrue(replica.setBad(true));
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
-        Assert.assertTrue(replica.setBad(false));
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertTrue(replica.setBad(true));
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertTrue(replica.setBad(false));
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
-        // 4) pathHash change must invalidate the checksum.
+        // 4) pathHash must not change the checksum. Only the master learns it from tablet
+        // reports (followers keep -1), and it is not sent to the remote cluster.
         replica.setPathHash(99L);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
         replica.setPathHash(-1L);
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // 5) version change must invalidate the checksum. Replica.updateVersion()
         // refuses to roll back, so this is asserted last with a one-way change.
         replica.updateVersion(7L);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
+    }
+
+    @Test
+    public void testPartitionMetaChecksumSameOnMasterAndFollower() {
+        // The master sets pathHash from tablet reports; a follower that replayed the same
+        // metadata keeps -1. Both must return the same checksum, or a remote Doris catalog
+        // that reaches different FEs refreshes every partition on each switch.
+        MaterializedIndex masterIndex = new MaterializedIndex(1L, IndexState.NORMAL);
+        LocalTablet masterTablet = new LocalTablet(10L);
+        LocalReplica masterReplica = new LocalReplica(100L, 1000L, Replica.ReplicaState.NORMAL, 1L, 1);
+        masterReplica.setPathHash(12345L);
+        masterTablet.addReplica(masterReplica, true);
+        masterIndex.addTablet(masterTablet, null, true);
+        Partition masterPartition = new Partition(1L, "p1", masterIndex, null);
+
+        Partition followerPartition = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(masterPartition),
+                Partition.class);
+        Replica followerReplica = followerPartition.getBaseIndex().getTablets().get(0).getReplicas().get(0);
+        // pathHash is not serialized, so the copy sent to a remote cluster never carries it.
+        Assertions.assertEquals(-1L, followerReplica.getPathHash());
+
+        Assertions.assertEquals(masterPartition.getMetaChecksum(), followerPartition.getMetaChecksum());
     }
 
     @Test
@@ -196,27 +412,27 @@ public class MaterializedIndexTest {
         // RENAME PARTITION only mutates the partition name, with no visible version change;
         // the checksum must still change so the remote cache can detect the rename.
         partition.setName("p1_renamed");
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
         partition.setName("p1");
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // PartitionState changes (e.g. RESTORE) must invalidate the checksum.
         partition.setState(Partition.PartitionState.RESTORE);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
         partition.setState(Partition.PartitionState.NORMAL);
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // DistributionInfo bucket-num change must invalidate the checksum.
         int oldBucketNum = distributionInfo.getBucketNum();
         distributionInfo.setBucketNum(oldBucketNum + 2);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
         distributionInfo.setBucketNum(oldBucketNum);
-        Assert.assertEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
 
         // nextVersion changes must invalidate the checksum (asserted last;
         // setNextVersion() can't be reverted to its original value safely).
         partition.setNextVersion(partition.getNextVersion() + 1);
-        Assert.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertNotEquals(original, partition.getMetaChecksum());
     }
 
     private MaterializedIndex createIndex(long indexId, long tabletId, long replicaId, long backendId) {
@@ -232,7 +448,8 @@ public class MaterializedIndexTest {
         // A reader repeatedly snapshots and iterates getTablets() while a writer keeps
         // adding tablets. Copy-on-write guarantees the reader never observes a partially
         // built list or throws ConcurrentModificationException.
-        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD);
+        TabletMeta tabletMeta = new TabletMeta(10, 20, 30, 40, 1, TStorageMedium.HDD,
+                false /* isChangelog */);
         AtomicReference<Throwable> error = new AtomicReference<>();
         AtomicBoolean stop = new AtomicBoolean(false);
 
@@ -268,7 +485,7 @@ public class MaterializedIndexTest {
         writer.join();
 
         if (error.get() != null) {
-            Assert.fail("getTablets() iteration threw under concurrent mutation: " + error.get());
+            Assertions.fail("getTablets() iteration threw under concurrent mutation: " + error.get());
         }
     }
 
@@ -286,7 +503,7 @@ public class MaterializedIndexTest {
         // 2. Read objects from file
         DataInputStream dis = new DataInputStream(Files.newInputStream(path));
         MaterializedIndex rIndex = GsonUtils.GSON.fromJson(Text.readString(dis), MaterializedIndex.class);
-        Assert.assertEquals(index, rIndex);
+        Assertions.assertEquals(index, rIndex);
 
         // 3. delete files
         dis.close();

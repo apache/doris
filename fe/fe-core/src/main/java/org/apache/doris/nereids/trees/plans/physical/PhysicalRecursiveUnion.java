@@ -33,7 +33,7 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -193,7 +193,7 @@ public class PhysicalRecursiveUnion<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TY
             Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalRecursiveUnion<>(cteName, qualifier, outputs,
-                regularChildrenOutputs, groupExpression, logicalProperties.get(), left(), right()));
+                regularChildrenOutputs, groupExpression, logicalProperties.get(), children.get(0), children.get(1)));
     }
 
     @Override
@@ -206,8 +206,9 @@ public class PhysicalRecursiveUnion<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TY
 
     @Override
     public PhysicalRecursiveUnion<Plan, Plan> resetLogicalProperties() {
-        return new PhysicalRecursiveUnion<>(cteName, qualifier, outputs, regularChildrenOutputs,
-                Optional.empty(), null, physicalProperties, statistics, left(), right());
+        return rebuildKeepingStates(this,
+                new PhysicalRecursiveUnion<>(cteName, qualifier, outputs, regularChildrenOutputs,
+                Optional.empty(), null, physicalProperties, statistics, left(), right()));
     }
 
     @Override

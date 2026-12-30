@@ -34,6 +34,8 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.httpv2.client.InternalHttpClientProvider;
+import org.apache.doris.httpv2.client.InternalHttpClientProviderFactory;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.statistics.query.QueryStatsUtil;
 import org.apache.doris.system.Backend;
@@ -67,7 +69,7 @@ public class TabletsProcDir implements ProcDirInterface {
                 .add("VisibleVersionCount").add("VersionCount").add("QueryHits").add("WindowAccessCount")
                 .add("LastAccessTime").add("PathHash").add("Path")
                 .add("MetaUrl").add("CompactionStatus")
-                .add("CooldownReplicaId").add("CooldownMetaId").add("IsRowBinlog");
+                .add("CooldownReplicaId").add("CooldownMetaId").add("IsChangelog");
         if (Config.isCloudMode()) {
             builder.add("PrimaryBackendId");
         }
@@ -157,7 +159,7 @@ public class TabletsProcDir implements ProcDirInterface {
                     tabletInfo.add(FeConstants.null_string); // compaction status
                     tabletInfo.add(-1); // cooldown replica id
                     tabletInfo.add(""); // cooldown meta id
-                    tabletInfo.add(index.isRowBinlog()); // is row binlog
+                    tabletInfo.add(index.isChangelog()); // is changelog
                     if (Config.isCloudMode()) {
                         tabletInfo.add(-1L); // primary backend id
                     }
@@ -174,13 +176,13 @@ public class TabletsProcDir implements ProcDirInterface {
                     }
                     for (Replica replica : tablet.getReplicas()) {
                         long beId = replica.getBackendIdWithoutException();
-                        if ((version > -1 && replica.getVersion() != version)
+                        long displayVersion = ProcReplicaVersionDisplay.getDisplayReplicaVersion(
+                                replica, partitionVisibleVersion);
+                        if ((version > -1 && displayVersion != version)
                                 || (backendId > -1 && beId != backendId)
                                 || (state != null && replica.getState() != state)) {
                             continue;
                         }
-                        long displayVersion = ProcReplicaVersionDisplay.getDisplayReplicaVersion(
-                                replica, partitionVisibleVersion);
                         long displayLastSuccessVersion = ProcReplicaVersionDisplay.getDisplayReplicaLastSuccessVersion(
                                 replica, partitionVisibleVersion);
                         List<Comparable> tabletInfo = new ArrayList<Comparable>();
@@ -214,10 +216,13 @@ public class TabletsProcDir implements ProcDirInterface {
                         String host = (be == null ? Backend.DUMMY_IP : be.getHost());
                         int port = (be == null ? 0 : be.getHttpPort());
                         String hostPort = NetUtils.getHostPortInAccessibleFormat(host, port);
-                        String metaUrl = String.format("http://" + hostPort + "/api/meta/header/%d", tabletId);
+                        String metaUrl = InternalHttpClientProviderFactory.getProvider().normalizeInternalUrl(
+                                String.format("http://" + hostPort + "/api/meta/header/%d", tabletId),
+                                InternalHttpClientProvider.Target.BE);
                         tabletInfo.add(metaUrl);
-                        String compactionUrl = String.format(
-                                "http://" + hostPort + "/api/compaction/show?tablet_id=%d", tabletId);
+                        String compactionUrl = InternalHttpClientProviderFactory.getProvider().normalizeInternalUrl(
+                                String.format("http://" + hostPort + "/api/compaction/show?tablet_id=%d", tabletId),
+                                InternalHttpClientProvider.Target.BE);
                         tabletInfo.add(compactionUrl);
                         tabletInfo.add(tablet.getCooldownReplicaId());
                         if (replica.getCooldownMetaId() == null) {
@@ -225,7 +230,7 @@ public class TabletsProcDir implements ProcDirInterface {
                         } else {
                             tabletInfo.add(replica.getCooldownMetaId().toString());
                         }
-                        tabletInfo.add(index.isRowBinlog());
+                        tabletInfo.add(index.isChangelog());
                         if (Config.isCloudMode()) {
                             tabletInfo.add(((CloudReplica) replica).getPrimaryBackendId());
                         }

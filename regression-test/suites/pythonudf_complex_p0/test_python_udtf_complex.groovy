@@ -21,6 +21,7 @@ suite("test_python_udtf_complex") {
 
     def pyPath = """${context.file.parent}/py_udf_complex_scripts/py_udf_complex.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python zip path: ${pyPath}".toString())
 
@@ -36,6 +37,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_date_range",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -76,6 +79,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_time_slots",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -98,6 +103,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_json_array",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -138,6 +145,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_json_object_keys",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -177,6 +186,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.flatten_nested_json",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -215,6 +226,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_histogram_bins",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -237,6 +250,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_quartile_distribution",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -259,6 +274,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_ngrams",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -297,6 +314,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_sentences",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -319,6 +338,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_order_items",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -358,6 +379,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_user_events",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -396,6 +419,8 @@ suite("test_python_udtf_complex") {
             "file" = "file://${pyPath}",
             "symbol" = "complex_udtf.expand_bbox_to_tiles",
             "type" = "PYTHON_UDF",
+            "pool_size" = "1",
+            "auto_suspend" = "0",
             "runtime_version" = "${runtime_version}"
         );
         """

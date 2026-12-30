@@ -18,18 +18,22 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TScalarType;
 import org.apache.doris.thrift.TTypeDesc;
 import org.apache.doris.thrift.TTypeNode;
 import org.apache.doris.thrift.TTypeNodeType;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -43,6 +47,9 @@ import java.util.Objects;
  *   indicating that any decimal type is a subtype of the decimal type.
  */
 public class ScalarType extends Type {
+    private static final ImmutableSet<String> SPATIAL_EDGE_ALGORITHMS =
+            ImmutableSet.of("spherical", "vincenty", "thomas", "andoyer", "karney");
+
     // We use a fixed-length decimal type to represent a date time.
     public static final int DATETIME_PRECISION = 18;
 
@@ -81,6 +88,8 @@ public class ScalarType extends Type {
     public static final int MAX_DECIMAL256_PRECISION = 76;
     public static final int DEFAULT_MIN_AVG_DECIMAL128_SCALE = 4;
     public static final int MAX_DATETIMEV2_SCALE = 6;
+    public static final int TIMESTAMP_NS_PRECISION = 29;
+    public static final int TIMESTAMP_NS_SCALE = 9;
     public static final int MAX_PRECISION = MAX_DECIMAL256_PRECISION;
 
     private long byteSize = -1;
@@ -115,6 +124,11 @@ public class ScalarType extends Type {
     @SerializedName(value = "scale")
     private int scale;
 
+    @SerializedName(value = "spatialCrs")
+    private String spatialCrs;
+    @SerializedName(value = "spatialAlgorithm")
+    private String spatialAlgorithm;
+
     // Only used for alias function decimal
     @SerializedName(value = "precisionStr")
     private String precisionStr;
@@ -146,12 +160,18 @@ public class ScalarType extends Type {
                 return createDecimalType(precision, scale);
             case DATETIMEV2:
                 return createDatetimeV2Type(scale);
+            case TIMESTAMP_NS:
+                return createTimeStampNsType();
             case TIMEV2:
                 return createTimeV2Type(scale);
             case TIMESTAMPTZ:
                 return createTimeStampTzType(scale);
             case VARBINARY:
                 return createVarbinaryType(len);
+            case GEOMETRY:
+                return createGeometryType();
+            case GEOGRAPHY:
+                return createGeographyType();
             default:
                 return createType(type);
         }
@@ -205,6 +225,8 @@ public class ScalarType extends Type {
                 return DATEV2;
             case DATETIMEV2:
                 return DEFAULT_DATETIMEV2;
+            case TIMESTAMP_NS:
+                return Type.TIMESTAMP_NS;
             case TIMEV2:
                 return TIMEV2;
             case TIMESTAMPTZ:
@@ -225,8 +247,14 @@ public class ScalarType extends Type {
                 return IPV4;
             case IPV6:
                 return IPV6;
+            case UUID:
+                return UUID;
             case VARBINARY:
                 return VARBINARY;
+            case GEOMETRY:
+                return createGeometryType();
+            case GEOGRAPHY:
+                return createGeographyType();
             default:
                 LOG.warn("type={}", type);
                 Preconditions.checkState(false, "type.name()=" + type.name());
@@ -281,6 +309,8 @@ public class ScalarType extends Type {
                 return DATEV2;
             case "DATETIMEV2":
                 return DATETIMEV2;
+            case "TIMESTAMP_NS":
+                return TIMESTAMP_NS;
             case "TIME":
             case "TIMEV2":
                 return TIMEV2;
@@ -291,6 +321,8 @@ public class ScalarType extends Type {
                 return createDecimalV3Type();
             case "LARGEINT":
                 return LARGEINT;
+            case "UUID":
+                return UUID;
             default:
                 LOG.warn("type={}", type);
                 Preconditions.checkState(false);
@@ -452,6 +484,11 @@ public class ScalarType extends Type {
     }
 
     @SuppressWarnings("checkstyle:MissingJavadocMethod")
+    public static ScalarType createTimeStampNsType() {
+        return new ScalarType(PrimitiveType.TIMESTAMP_NS);
+    }
+
+    @SuppressWarnings("checkstyle:MissingJavadocMethod")
     public static ScalarType createTimeV2Type(int scale) {
         ScalarType type = new ScalarType(PrimitiveType.TIMEV2);
         type.precision = DATETIME_PRECISION;
@@ -539,6 +576,50 @@ public class ScalarType extends Type {
         return type;
     }
 
+    public static ScalarType createGeometryType() {
+        return createGeometryType("OGC:CRS84");
+    }
+
+    public static ScalarType createGeometryType(String crs) {
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(crs), "Spatial CRS must not be empty");
+        ScalarType result = new ScalarType(PrimitiveType.GEOMETRY);
+        result.spatialCrs = normalizeSpatialCrs(crs);
+        return result;
+    }
+
+    public static ScalarType createGeographyType() {
+        return createGeographyType("OGC:CRS84", "spherical");
+    }
+
+    public static ScalarType createGeographyType(String crs, String algorithm) {
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(crs), "Spatial CRS must not be empty");
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(algorithm), "Geography algorithm must not be empty");
+        String normalizedAlgorithm = algorithm.toLowerCase(Locale.ROOT);
+        Preconditions.checkArgument(SPATIAL_EDGE_ALGORITHMS.contains(normalizedAlgorithm),
+                "Unsupported Geography algorithm: %s", algorithm);
+        ScalarType result = new ScalarType(PrimitiveType.GEOGRAPHY);
+        result.spatialCrs = normalizeSpatialCrs(crs);
+        result.spatialAlgorithm = normalizedAlgorithm;
+        return result;
+    }
+
+    private static String normalizeSpatialCrs(String crs) {
+        // Default CRS case aliases are equivalent; custom CRS/property references keep their spelling.
+        return "OGC:CRS84".equalsIgnoreCase(crs) ? "OGC:CRS84" : crs;
+    }
+
+    public String getSpatialCrs() {
+        return spatialCrs;
+    }
+
+    public String getSpatialAlgorithm() {
+        return spatialAlgorithm;
+    }
+
+    public boolean isSpatialType() {
+        return type == PrimitiveType.GEOMETRY || type == PrimitiveType.GEOGRAPHY;
+    }
+
     public static ScalarType createVarcharType(int len) {
         // length checked in analysis
         ScalarType type = new ScalarType(PrimitiveType.VARCHAR);
@@ -595,6 +676,9 @@ public class ScalarType extends Type {
 
     @Override
     public String toString() {
+        if (isSpatialType()) {
+            return toSql(0);
+        }
         if (type == PrimitiveType.CHAR) {
             if (isWildcardChar()) {
                 return "character(" + MAX_CHAR_LENGTH + ")";
@@ -605,13 +689,15 @@ public class ScalarType extends Type {
                 return "decimal(*,*)";
             }
             return "decimal(" + precision + "," + scale + ")";
-        } else  if (type.isDecimalV3Type()) {
+        } else if (type.isDecimalV3Type()) {
             if (isWildcardDecimal()) {
                 return "decimalv3(*,*)";
             }
             return "decimalv3(" + precision + "," + scale + ")";
-        } else  if (type == PrimitiveType.DATETIMEV2) {
+        } else if (type == PrimitiveType.DATETIMEV2) {
             return "datetimev2(" + scale + ")";
+        } else if (type == PrimitiveType.TIMESTAMP_NS) {
+            return "timestamp_ns";
         } else if (type == PrimitiveType.TIMEV2) {
             return "timev2(" + scale + ")";
         } else if (type == PrimitiveType.TIMESTAMPTZ) {
@@ -630,7 +716,23 @@ public class ScalarType extends Type {
     }
 
     @Override
+    public String toSql(int depth, boolean noBackslashEscapes) {
+        // Nonspatial subclasses (notably VariantType) own their SQL representation and properties.
+        if (!isSpatialType()) {
+            return toSql(depth);
+        }
+        // Under NO_BACKSLASH_ESCAPES, doubling a CRS backslash changes its identity on reparse.
+        return type.name() + "(" + SqlUtils.quoteSingleQuotedStringLiteral(spatialCrs, noBackslashEscapes)
+                + (type == PrimitiveType.GEOGRAPHY
+                        ? ", " + SqlUtils.quoteSingleQuotedStringLiteral(spatialAlgorithm, noBackslashEscapes)
+                        : "") + ")";
+    }
+
+    @Override
     public String toSql(int depth) {
+        if (isSpatialType()) {
+            return toSql(depth, false);
+        }
         StringBuilder stringBuilder = new StringBuilder();
         switch (type) {
             case CHAR:
@@ -680,6 +782,9 @@ public class ScalarType extends Type {
             case DATETIMEV2:
                 stringBuilder.append("datetimev2").append("(").append(scale).append(")");
                 break;
+            case TIMESTAMP_NS:
+                stringBuilder.append("timestamp_ns");
+                break;
             case TIMEV2:
                 stringBuilder.append("time").append("(").append(scale).append(")");
                 break;
@@ -702,6 +807,8 @@ public class ScalarType extends Type {
                 return "ipv4";
             case IPV6:
                 return "ipv6";
+            case UUID:
+                return "uuid";
             case FLOAT:
             case DOUBLE:
             case DATE:
@@ -749,6 +856,12 @@ public class ScalarType extends Type {
         node.setType(TTypeNodeType.SCALAR);
         TScalarType scalarType = new TScalarType();
         scalarType.setType(type.toThrift());
+        if (isSpatialType()) {
+            scalarType.setSpatialCrs(spatialCrs);
+            if (type == PrimitiveType.GEOGRAPHY) {
+                scalarType.setSpatialAlgorithm(spatialAlgorithm);
+            }
+        }
         container.setByteSize(byteSize);
 
         switch (type) {
@@ -837,11 +950,11 @@ public class ScalarType extends Type {
 
     // add scalar infix to override with getPrecision
     public int getScalarScale() {
-        return scale;
+        return type == PrimitiveType.TIMESTAMP_NS ? TIMESTAMP_NS_SCALE : scale;
     }
 
     public int getScalarPrecision() {
-        return precision;
+        return type == PrimitiveType.TIMESTAMP_NS ? TIMESTAMP_NS_PRECISION : precision;
     }
 
     public String getScalarPrecisionStr() {
@@ -966,6 +1079,10 @@ public class ScalarType extends Type {
         if (type != other.type) {
             return false;
         }
+        if (isSpatialType()) {
+            return Objects.equals(spatialCrs, other.spatialCrs)
+                    && Objects.equals(spatialAlgorithm, other.spatialAlgorithm);
+        }
         if (type == PrimitiveType.CHAR) {
             return len == other.len;
         }
@@ -993,11 +1110,20 @@ public class ScalarType extends Type {
             thrift.setPrecision(precision);
             thrift.setScale(scale);
         }
+        if (isSpatialType()) {
+            thrift.setSpatialCrs(spatialCrs);
+            if (type == PrimitiveType.GEOGRAPHY) {
+                thrift.setSpatialAlgorithm(spatialAlgorithm);
+            }
+        }
         return thrift;
     }
 
     @Override
     public int hashCode() {
+        if (isSpatialType()) {
+            return Objects.hash(type, spatialCrs, spatialAlgorithm);
+        }
         int result = 0;
         result = 31 * result + Objects.hashCode(type);
         result = 31 * result + precision;
@@ -1065,6 +1191,15 @@ public class ScalarType extends Type {
         }
         // Backward-compatible default bucket count used by BE doc snapshot writer/reader.
         return 128;
+    }
+
+    public TVariantSerializeType getVariantSerializeType() {
+        // In the past, variant metadata used the ScalarType type.
+        // Now, we use VariantType, which inherits from ScalarType, as the new metadata storage.
+        if (this instanceof VariantType) {
+            return ((VariantType) this).getVariantSerializeType();
+        }
+        return TVariantSerializeType.V1; // The old variant type predates the field.
     }
 
     public boolean getVariantEnableNestedGroup() {

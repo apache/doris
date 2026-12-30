@@ -18,15 +18,19 @@
 #pragma once
 
 #include <cstring>
+#include <orc/Type.hh>
 #include <orc/Vector.hh>
 #include <vector>
 
 #include "core/arena.h"
 #include "core/column/column_array.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/value/vdatetime_value.h"
 
 namespace doris {
 namespace orc_serde_utils {
+
+bool has_nanosecond_timestamp(const ::orc::Type& type);
 
 size_t orc_decode_row_count(size_t rows, const std::vector<size_t>* selected_rows);
 size_t orc_source_row_at(size_t row, const std::vector<size_t>* selected_rows);
@@ -40,6 +44,10 @@ struct RoundedOrcTimestamp {
 
 Status round_orc_timestamp_to_microseconds(int64_t seconds, int64_t nanoseconds,
                                            RoundedOrcTimestamp* result);
+
+Status orc_timestamp_to_datetime(int64_t seconds, uint64_t microseconds,
+                                 const cctz::time_zone& timezone, bool carry_in_civil_time,
+                                 DateV2Value<DateTimeV2ValueType>* value);
 
 DecodedColumnView make_orc_decoded_view(const OrcDecodedColumnView& orc_view,
                                         DecodedValueKind value_kind);
@@ -60,8 +68,10 @@ OrcDecodedColumnView make_child_orc_view(const OrcDecodedColumnView& parent_view
                                          const ::orc::ColumnVectorBatch* batch, size_t rows,
                                          const std::vector<size_t>* selected_rows);
 
-Status read_orc_child_column(const DataTypeSerDeSPtr& child_serde, MutableColumnPtr& child_column,
-                             const OrcDecodedColumnView& child_view);
+// Dispatch both top-level fields and children of STRUCT, LIST and MAP. An ORC STRUCT
+// selected without any children carries presence only, even inside a collection.
+Status read_orc_column(const DataTypeSerDeSPtr& serde, MutableColumnPtr& column,
+                       const OrcDecodedColumnView& view);
 
 inline void copy_orc_string_data_to_arena(orc::ColumnVectorBatch* batch, Arena& arena) {
     if (auto* strings = dynamic_cast<orc::StringVectorBatch*>(batch)) {

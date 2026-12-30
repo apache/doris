@@ -16,12 +16,12 @@
 // under the License.
 
 suite("test_variant_predefine_type_multi_index", "p0"){
-    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    def variantV2Function = "parse_to_variant"
     sql """ set describe_extend_variant_column = true """
     sql """ set enable_match_without_inverted_index = false """
     sql """ set enable_segment_limit_pushdown = true """
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
-    sql """ set default_variant_doc_materialization_min_rows = 0 """
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
 
     def tableName = "test_variant_predefine_type_multi_index"
     sql "DROP TABLE IF EXISTS ${tableName}"

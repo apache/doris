@@ -38,6 +38,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.event.MetastoreChangeDescriptor;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.filesystem.FileEntry;
+import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.filesystem.Location;
@@ -59,6 +60,7 @@ import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -78,20 +80,23 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
  * Hive non-ACID write transaction ported from the legacy fe-core {@code HMSTransaction} onto the
  * connector {@link ConnectorTransaction} SPI (design P7.3). It accumulates the BE-reported commit
  * fragments ({@link THivePartitionUpdate}, fed via {@link #addCommitData}), classifies each partition
- * update into a table/partition action (APPEND / NEW / OVERWRITE, with a NEW&rarr;APPEND downgrade on an
- * HMS existence probe), and drives the {@link HmsCommitter}: staging&rarr;target renames, object-store
+ * update into a table/partition action (APPEND / NEW / OVERWRITE, with NEW&rarr;APPEND allowed only
+ * for INSERT INTO), and drives the {@link HmsCommitter}: staging&rarr;target renames, object-store
  * multipart-upload complete/abort, {@code addPartitions}, and statistics updates.
  *
  * <p>fe-core couplings broken per design: query profiling dropped (D4); metastore access via the plugin
@@ -100,7 +105,8 @@ import java.util.stream.Collectors;
  * {@code storage().getFileSystem(session)} (a per-catalog {@code SpiSwitchingFileSystem}, all schemes), with the
  * concrete {@link ObjFileSystem} resolved per object-store location via {@link FileSystem#forLocation} for the
  * MPU narrowing (D6); plugin-owned async pool threads each auth-wrapped (D5); full-ACID writes hard-rejected at
- * begin (D7); {@code rollback()} deletes staging + aborts MPUs (D9).
+ * begin (D7). Before the committer takes over, rollback removes reported staged HDFS files and
+ * aborts known uploads. The installed committer handles publication failures under the table lock.
  *
  * <p>Live since the HMS cutover: an {@code hms} catalog is served by this connector plugin, so a
  * {@code type=hms} table INSERT
@@ -113,6 +119,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private static final long COMMIT_LOCK_TIMEOUT_MS = 5000;
     private static final long COMMIT_LOCK_HEARTBEAT_SECONDS = 10;
     private static final int NOTIFICATION_BATCH_SIZE = 1000;
+    private static final Pattern STAGED_FILE_NAME = Pattern.compile("[a-zA-Z0-9_.-]+");
 
     private final long transactionId;
     private final HmsClient hmsClient;
@@ -145,6 +152,8 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private final Set<UncompletedMpuPendingUpload> uncompletedMpuPendingUploads = new HashSet<>();
 
     private HmsCommitter hmsCommitter;
+    // The transaction manager serializes terminal operations.
+    private boolean unpublishedRollbackStarted;
 
     public HiveConnectorTransaction(long transactionId, HmsClient hmsClient, ConnectorContext context) {
         this.transactionId = transactionId;
@@ -244,6 +253,21 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
     @Override
     public void commit() {
+        try {
+            commitWithTableLock();
+        } catch (Throwable failure) {
+            // The manager already removed this transaction. After the unlock attempt (or a lock
+            // failure), only pre-committer failures still own the original uploads.
+            try {
+                rollback();
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(new Exception("Failed to clean up unpublished Hive write", cleanupFailure));
+            }
+            throw failure;
+        }
+    }
+
+    private void commitWithTableLock() {
         long lockId;
         try {
             String user = session == null ? "doris" : session.getUser();
@@ -254,11 +278,18 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Failed to lock hive table generation before commit: "
                     + e.getMessage(), e);
         }
-        ScheduledFuture<?> heartbeat = startCommitLockHeartbeat(lockId);
+        Throwable failure = null;
         try {
-            commitWhileTableLocked();
+            ScheduledFuture<?> heartbeat = startCommitLockHeartbeat(lockId);
+            try {
+                commitWhileTableLocked();
+            } finally {
+                heartbeat.cancel(false);
+            }
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
         } finally {
-            heartbeat.cancel(false);
             try {
                 context.executeAuthenticated(() -> {
                     hmsClient.releaseLock(lockId);
@@ -267,6 +298,9 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             } catch (Exception e) {
                 // Publication may already have succeeded, so a lock-cleanup failure must not turn success into
                 // a retry that could duplicate data. HMS expires abandoned standalone locks as a fallback.
+                if (failure != null) {
+                    failure.addSuppressed(e);
+                }
                 LOG.warn("Failed to release hive commit lock {} for {}", lockId, queryId, e);
             }
         }
@@ -288,23 +322,11 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     }
 
     private void commitWhileTableLocked() {
-        try {
-            // Object-store files remain unpublished until FE consumes one completion record per file.
-            validateObjectStoreCommitRecords();
-            validateWriteMetadataBeforePublication();
-            // Classification can perform metastore reads, so validate once more before any publication.
-            finishInsertTable(nameMapping);
-            validateWriteMetadataBeforePublication();
-        } catch (Throwable t) {
-            // The transaction manager removes this connector before commit(), so this is the last owner
-            // capable of aborting deferred uploads when pre-commit validation or classification fails.
-            try {
-                rollback();
-            } catch (Throwable cleanupFailure) {
-                t.addSuppressed(new Exception("Failed to clean up after pre-commit failure", cleanupFailure));
-            }
-            throw t;
-        }
+        validateObjectStoreCommitRecords();
+        validateWriteMetadataBeforePublication();
+        // Classify every partition before preparing any file moves, MPU completions or HMS mutations.
+        finishInsertTable(nameMapping);
+        validateWriteMetadataBeforePublication();
         hmsCommitter = new HmsCommitter();
         try {
             for (Map.Entry<NameMapping, Action<TableAndMore>> entry : tableActions.entrySet()) {
@@ -467,24 +489,170 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
     @Override
     public void rollback() {
-        if (hmsCommitter == null) {
-            collectUncompletedMpuPendingUploads(hivePartitionUpdates);
-            if (uncompletedMpuPendingUploads.isEmpty()) {
-                return;
-            }
-            hmsCommitter = new HmsCommitter();
-            try {
-                hmsCommitter.rollback();
-            } finally {
-                hmsCommitter.shutdownExecutorService();
-            }
+        // Once installed, the committer owns all rollback under the table lock, even if prepare fails.
+        if (hmsCommitter != null || unpublishedRollbackStarted) {
             return;
         }
+        unpublishedRollbackStarted = true;
+        CleanupFailures failures = new CleanupFailures();
+        stagingDirectory.ifPresent(root -> {
+            // FILE_HDFS also covers non-HDFS providers such as OneLake.
+            Path path = new Path(root);
+            String scheme = path.toUri().getScheme();
+            if (fileType == TFileType.FILE_HDFS && path.isAbsolute()
+                    && (scheme == null || "hdfs".equalsIgnoreCase(scheme))
+                    && queryId != null && !queryId.isEmpty() && !hivePartitionUpdates.isEmpty()) {
+                deleteReportedStagingFiles(root, failures);
+            } else {
+                LOG.warn("Hive write {} may have left staged files at {}", queryId, root);
+            }
+        });
+
+        Map<PendingAbort, String> pending = new HashMap<>();
+        String root = hmsTableInfo == null ? null : hmsTableInfo.getLocation();
+        forEachPendingUpload(hivePartitionUpdates, (upload, update) -> {
+            String path = update.getLocation().getWritePath();
+            PendingAbort id = new PendingAbort(path, upload.getBucket(), upload.getKey(), upload.getUploadId());
+            // BE appends the partition name to the original table URI. A value can look like a
+            // storage endpoint. Route matching reports by the root, but keep the full path in the ID.
+            String name = update.getName();
+            if (fileType == TFileType.FILE_S3 && root != null && !root.isEmpty()
+                    && name != null && !name.isEmpty() && path.equals(root + "/" + name)) {
+                pending.put(id, root);
+            } else {
+                pending.putIfAbsent(id, path);
+            }
+        });
+        List<CompletableFuture<Void>> aborts = new ArrayList<>();
+        Executor abortExecutor = task -> {
+            try {
+                fileSystemExecutor.execute(task);
+            } catch (RejectedExecutionException e) {
+                // Heartbeat scheduling can fail on this same pool. Still attempt each abort.
+                task.run();
+            }
+        };
+        pending.forEach((upload, route) -> {
+            aborts.add(CompletableFuture.runAsync(() -> abortUpload(upload, route), abortExecutor)
+                    .exceptionally(error -> {
+                        failures.record(error.getCause(), upload.uploadId());
+                        return null;
+                    }));
+        });
+        // These tasks have no dependency on the committer's publication queue. Observe every result.
+        for (CompletableFuture<Void> abort : aborts) {
+            abort.join();
+        }
+        failures.throwIfAny(transactionId);
+    }
+
+    private static final class CleanupFailures {
+        private static final int MAX_SAMPLES = 5;
+        private final List<Throwable> samples = new ArrayList<>();
+        private int count;
+
+        synchronized void record(Throwable failure, String item) {
+            count++;
+            if (samples.size() < MAX_SAMPLES) {
+                samples.add(failure);
+            }
+            LOG.debug("Hive cleanup failed for {}: {}", item, failure.getMessage());
+        }
+
+        void throwIfAny(long transactionId) {
+            if (count > 0) {
+                DorisConnectorException failure = new DorisConnectorException(
+                        "Failed to roll back Hive transaction " + transactionId + ", failures: " + count);
+                samples.forEach(failure::addSuppressed);
+                throw failure;
+            }
+        }
+    }
+
+    private void deleteReportedStagingFiles(String root, CleanupFailures failures) {
+        List<String> keys = hmsTableInfo.getPartitionKeys().stream()
+                .map(ConnectorColumn::getName).collect(Collectors.toList());
+        Set<Location> seen = new HashSet<>();
+        for (THivePartitionUpdate update : hivePartitionUpdates) {
+            String name = update.getName();
+            if (name == null || update.getLocation() == null || update.getFileNamesSize() == 0) {
+                continue;
+            }
+            // Reconstruct exactly what the BE used, including escaped values and the FE's per-write root.
+            List<String> values = HiveWriteUtils.toPartitionValues(name);
+            String directory = name.isEmpty() ? root : root + "/" + name;
+            String target = update.getLocation().getTargetPath();
+            if (keys.size() != values.size() || !name.equals(HiveWriteUtils.makePartName(keys, values))
+                    || !directory.equals(update.getLocation().getWritePath())
+                    || !hasSeparateTarget(root, target)) {
+                LOG.warn("Skipping unverified Hive staging path for query {} partition {}", queryId, name);
+                continue;
+            }
+            for (String file : update.getFileNames()) {
+                if (file == null || !file.startsWith(queryId + "_") || !STAGED_FILE_NAME.matcher(file).matches()) {
+                    continue;
+                }
+                Location location = Location.of(directory).resolve(file);
+                if (seen.add(location)) {
+                    try {
+                        deleteStagedFile(root, location);
+                    } catch (Exception e) {
+                        failures.record(new DorisConnectorException("Failed to delete staged Hive file "
+                                + location.uri(), e), location.uri());
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean hasSeparateTarget(String root, String target) {
+        if (target == null || target.isEmpty()) {
+            return false;
+        }
         try {
-            hmsCommitter.abort();
-            hmsCommitter.rollback();
-        } finally {
-            hmsCommitter.shutdownExecutorService();
+            return !HiveWriteUtils.pathsEqual(root, target) && !HiveWriteUtils.isSubDirectory(root, target);
+        } catch (IllegalArgumentException invalidPath) {
+            // A malformed report must not prevent cleanup of the remaining files.
+            return false;
+        }
+    }
+
+    private void deleteStagedFile(String root, Location file) throws IOException {
+        // A partition value can look like a storage endpoint. Only the staging root selects the filesystem.
+        FileSystem fs = getFileSystem().forLocation(Location.of(root));
+        // Hadoop lists a file as itself. Non-recursive delete alone would also remove an empty
+        // directory that replaced it. Never derive additional deletion candidates from the listing.
+        try (FileIterator entries = fs.list(file)) {
+            if (!entries.hasNext()) {
+                return;
+            }
+            FileEntry entry = entries.next();
+            if (entry.isDirectory() || !HiveWriteUtils.pathsEqual(file.uri(), entry.location().uri())) {
+                return;
+            }
+        } catch (FileNotFoundException ignored) {
+            return;
+        }
+        fs.delete(file, false);
+    }
+
+    private record PendingAbort(String writePath, String bucket, String key, String uploadId) {
+    }
+
+    private void abortUpload(PendingAbort upload, String route) {
+        String remotePath = "s3://" + upload.bucket() + "/" + upload.key();
+        try {
+            // Authenticate inside the future so an authentication failure also completes it.
+            context.executeAuthenticated(() -> {
+                FileSystem resolved = getFileSystem().forLocation(Location.of(route));
+                if (!(resolved instanceof ObjFileSystem objFileSystem)) {
+                    throw new DorisConnectorException("Expected ObjFileSystem for MPU abort at " + upload.writePath());
+                }
+                objFileSystem.getObjStorage().abortMultipartUpload(remotePath, upload.uploadId());
+                return null;
+            });
+        } catch (Exception e) {
+            throw new DorisConnectorException("Failed to abort MPU for " + remotePath, e);
         }
     }
 
@@ -558,8 +726,10 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             hivePartitionUpdates = new ArrayList<>(Collections.singletonList(emptyUpdate));
         }
 
-        List<THivePartitionUpdate> mergedPUs = HiveWriteUtils.mergePartitions(hivePartitionUpdates);
-        collectUncompletedMpuPendingUploads(mergedPUs);
+        HiveWriteUtils.MergedPartitions merged = HiveWriteUtils.mergePartitions(hivePartitionUpdates);
+        List<THivePartitionUpdate> mergedPUs = merged.updates();
+        forEachPendingUpload(mergedPUs, (upload, update) -> uncompletedMpuPendingUploads.add(
+                new UncompletedMpuPendingUpload(upload, update.getLocation().getWritePath())));
         List<Map.Entry<THivePartitionUpdate, HmsPartitionStatistics>> insertExistsPartitions = new ArrayList<>();
         for (THivePartitionUpdate pu : mergedPUs) {
             TUpdateMode updateMode = pu.getUpdateMode();
@@ -598,17 +768,30 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                             existsInHms = hmsClient.partitionExists(nameMapping.getRemoteDbName(),
                                     nameMapping.getRemoteTblName(), partitionValues);
                         } catch (Exception e) {
-                            // Not found (or the probe failed) -> treat as truly new, mirroring the legacy
-                            // getPartition()-in-try-catch.
-                            existsInHms = false;
-                            if (LOG.isDebugEnabled()) {
-                                LOG.debug("Partition {} existence probe failed, will create it", partitionName);
-                            }
+                            throw new DorisConnectorException("Failed to check HMS partition " + partitionName
+                                    + " of " + nameMapping.getFullRemoteName() + " for "
+                                    + (isOverwrite ? "INSERT OVERWRITE" : "INSERT INTO") + ": " + e.getMessage(), e);
                         }
                         if (existsInHms) {
-                            LOG.info("Partition {} already exists in HMS (Doris cache miss), treating as APPEND",
+                            if (isOverwrite) {
+                                // BE wrote NEW using table defaults. We cannot safely replace an existing
+                                // partition at a potentially different location, and appending retains old rows.
+                                throw new DorisConnectorException("Cannot commit INSERT OVERWRITE on "
+                                        + nameMapping.getFullRemoteName() + ": partition " + partitionName
+                                        + " was reported as NEW but already exists in HMS. Check the partition"
+                                        + " values and metadata before replanning the statement.");
+                            }
+                            LOG.info("Partition {} reported as NEW already exists in HMS, treating as APPEND",
                                     partitionName);
                             insertExistsPartitions.add(new AbstractMap.SimpleImmutableEntry<>(pu, stats));
+                        } else if (merged.mixedModePartitions().contains(partitionName)) {
+                            // An existing target disappeared. APPEND files may use its format, while ADD
+                            // would register every file with the table's storage descriptor.
+                            throw new DorisConnectorException("Cannot commit "
+                                    + (isOverwrite ? "INSERT OVERWRITE" : "INSERT INTO") + " on "
+                                    + nameMapping.getFullRemoteName() + ": partition " + partitionName
+                                    + " was reported as both NEW and existing but is missing from HMS. "
+                                    + "Check the partition metadata before replanning the statement.");
                         } else {
                             createAndAddPartition(nameMapping, table, partitionValues, writePath, pu, stats, false);
                         }
@@ -635,7 +818,8 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         }
     }
 
-    private void collectUncompletedMpuPendingUploads(List<THivePartitionUpdate> hivePartitionUpdates) {
+    private static void forEachPendingUpload(List<THivePartitionUpdate> hivePartitionUpdates,
+            BiConsumer<TS3MPUPendingUpload, THivePartitionUpdate> consumer) {
         for (THivePartitionUpdate pu : hivePartitionUpdates) {
             List<TS3MPUPendingUpload> uploads = pu.getS3MpuPendingUploads();
             if (uploads == null) {
@@ -652,7 +836,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                     LOG.warn("Skipping incomplete MPU cleanup record for write path {}", writePath);
                     continue;
                 }
-                uncompletedMpuPendingUploads.add(new UncompletedMpuPendingUpload(upload, writePath));
+                consumer.accept(upload, pu);
             }
         }
     }
@@ -1137,18 +1321,35 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         try {
             Set<String> dirs = getFileSystem().listDirectories(Location.of(targetPath));
             for (String dir : dirs) {
-                if (excludedChildPath != null && HiveWriteUtils.pathsEqual(dir, excludedChildPath)) {
+                if (isExcludedPath(dir, excludedChildPath)) {
                     continue;
                 }
                 deleteDir(dir);
             }
-            List<FileEntry> files = getFileSystem().listFiles(Location.of(targetPath));
+            // Storage implementations may treat listFiles arguments as globs. Overwrite must enumerate
+            // the literal target, or a table name such as table_{prod} can leave old rows behind.
+            List<FileEntry> files = new ArrayList<>();
+            try (FileIterator iterator = getFileSystem().list(Location.of(targetPath))) {
+                while (iterator.hasNext()) {
+                    FileEntry file = iterator.next();
+                    if (!file.isDirectory() && !isExcludedPath(file.location().uri(), excludedChildPath)) {
+                        files.add(file);
+                    }
+                }
+            }
             for (FileEntry file : files) {
                 deleteFile(file.location().uri());
             }
         } catch (IOException e) {
             throw new RuntimeException("Failed to list/delete contents under " + targetPath, e);
         }
+    }
+
+    private static boolean isExcludedPath(String path, String excludedChildPath) {
+        // Object-store listings can flatten descendants into ordinary files (or nested directories).
+        // Preserve the entire staging subtree until publication, not just its directory entry.
+        return excludedChildPath != null && (HiveWriteUtils.pathsEqual(path, excludedChildPath)
+                || HiveWriteUtils.isSubDirectory(excludedChildPath, path));
     }
 
     private void ensureDirectory(String path) {

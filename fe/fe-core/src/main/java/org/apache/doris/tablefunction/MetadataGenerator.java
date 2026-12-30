@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authentication.AuthenticationIntegrationMeta;
 import org.apache.doris.authentication.RoleMappingMeta;
 import org.apache.doris.blockrule.SqlBlockRule;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DataSizeDisplayUtil;
@@ -37,15 +38,15 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableKeyMeta;
 import org.apache.doris.catalog.TableProperty;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
+import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
@@ -72,8 +73,6 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCacheEntryStats;
-import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -83,10 +82,13 @@ import org.apache.doris.job.extensions.insert.streaming.AbstractStreamingTask;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.task.AbstractTask;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVStatus;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.util.FrontendConjunctsUtils;
 import org.apache.doris.nereids.util.PlanUtils;
@@ -138,16 +140,23 @@ import org.jetbrains.annotations.NotNull;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 public class MetadataGenerator {
     private static final Logger LOG = LogManager.getLogger(MetadataGenerator.class);
+    private static final Set<String> STREAM_CONSUMPTION_STREAM_COLUMNS =
+            Set.of("DB_NAME", "STREAM_NAME", "STREAM_ID");
+    private static final Set<String> STREAM_CONSUMPTION_SELECTOR_COLUMNS =
+            Set.of("DB_NAME", "STREAM_NAME", "STREAM_ID", "UNIT");
 
     private static final ImmutableMap<String, Integer> ACTIVE_QUERIES_COLUMN_TO_INDEX;
 
@@ -273,6 +282,9 @@ public class MetadataGenerator {
             case PARTITION_VALUES:
                 result = partitionValuesMetadataResult(params);
                 break;
+            case CONNECTOR_TABLE_FUNCTION:
+                result = PluginMetadataTableValuedFunction.fetchRows(params);
+                break;
             default:
                 return errorResult("Metadata table params is not set.");
         }
@@ -362,7 +374,7 @@ public class MetadataGenerator {
                 columnIndex = TABLE_STREAM_CONSUMPTION_COLUMN_TO_INDEX;
                 break;
             case TSO_STATUS:
-                result = tsoStatusMetadataResult();
+                result = tsoStatusMetadataResult(schemaTableParams.isSetColumnsName());
                 columnIndex = TSO_STATUS_COLUMN_TO_INDEX;
                 break;
             case STATISTICS:
@@ -807,7 +819,7 @@ public class MetadataGenerator {
 
     private static boolean shouldMaskAuthenticationProperty(String key) {
         String lowerCaseKey = key.toLowerCase(Locale.ROOT);
-        return DatasourcePrintableMap.SENSITIVE_KEY.contains(key)
+        return DatasourcePrintableMap.isSensitiveKey(key)
                 || lowerCaseKey.startsWith("secret.")
                 || lowerCaseKey.endsWith(".password")
                 || lowerCaseKey.endsWith("_password")
@@ -876,7 +888,16 @@ public class MetadataGenerator {
                         continue;
                     }
                     String inlineViewDef = ((View) table).getInlineViewDef();
-                    Map<List<String>, TableIf> tablesMap = PlanUtils.tableCollect(inlineViewDef, ctx);
+                    Map<List<String>, TableIf> tablesMap;
+                    try {
+                        tablesMap = PlanUtils.tableCollect(inlineViewDef, ctx);
+                    } catch (Exception e) {
+                        // A view may reference tables that no longer exist (dangling view).
+                        // Skip it so the whole metadata query does not fail.
+                        LOG.warn("Failed to collect base tables of view {} in database {}, skip it. exception: {}",
+                                tableName, dbName, e);
+                        continue;
+                    }
                     for (Map.Entry<List<String>, TableIf> info : tablesMap.entrySet()) {
                         List<String> fullName = info.getKey();
                         TableIf tbl = info.getValue();
@@ -1152,10 +1173,12 @@ public class MetadataGenerator {
         List<TRow> dataBatch = Lists.newArrayList();
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         List<Table> tables;
+        DatabaseIf db;
         try {
-            tables = Env.getCurrentEnv().getCatalogMgr()
+            db = Env.getCurrentEnv().getCatalogMgr()
                     .getCatalogOrAnalysisException(InternalCatalog.INTERNAL_CATALOG_NAME)
-                    .getDbOrAnalysisException(dbName).getTables();
+                    .getDbOrAnalysisException(dbName);
+            tables = db.getTables();
         } catch (AnalysisException e) {
             LOG.warn(e.getMessage());
             return errorResult(e.getMessage());
@@ -1189,6 +1212,7 @@ public class MetadataGenerator {
                 trow.addToColumnValue(new TCell().setStringVal(mv.getMvProperties().toString()));
                 trow.addToColumnValue(new TCell().setStringVal(mv.getMvPartitionInfo().toNameString()));
                 trow.addToColumnValue(new TCell().setBoolVal(isSync));
+                trow.addToColumnValue(new TCell().setStringVal(buildIvmStreams(db, mv)));
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("mv end: {}", mv.getName());
                 }
@@ -1201,6 +1225,40 @@ public class MetadataGenerator {
             LOG.debug("mtmvMetadataResult() end");
         }
         return result;
+    }
+
+    /**
+     * {@code {baseTableFullPath=streamFullPath, ...}} of the IVM streams backing this MV,
+     * or empty string for non-IVM materialized views. Stream names are derived from
+     * {@link IvmUtil#streamName}; only streams that actually exist are listed.
+     */
+    private static String buildIvmStreams(DatabaseIf db, MTMV mv) {
+        if (!mv.isIvm()) {
+            return "";
+        }
+        MTMVRelation relation = mv.getRelation();
+        Set<BaseTableInfo> baseTables = relation == null ? null : relation.getBaseTables();
+        Map<String, String> streams = new LinkedHashMap<>();
+        if (baseTables != null && !baseTables.isEmpty()) {
+            Set<TableNameInfo> excluded = mv.getExcludedTriggerTables();
+            for (BaseTableInfo baseTableInfo : baseTables) {
+                if (excluded != null && MTMVPartitionUtil.isTableExcluded(excluded,
+                        new TableNameInfo(baseTableInfo.getCtlName(),
+                                baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
+                    continue;
+                }
+                List<String> qualifiers = baseTableInfo.toList();
+                TableIf streamTable = db.getTableNullable(IvmUtil.streamName(mv.getId(), qualifiers));
+                if (!(streamTable instanceof BaseTableStream)
+                        || !IvmUtil.isStreamOwnedBy((BaseTableStream) streamTable, qualifiers)) {
+                    continue;
+                }
+                String baseTableFullPath = String.join(".", qualifiers);
+                String streamFullPath = String.join(".", streamTable.getFullQualifiers());
+                streams.put(baseTableFullPath, streamFullPath);
+            }
+        }
+        return streams.toString();
     }
 
     private static TFetchSchemaTableDataResult partitionMetadataResult(TMetadataTableRequestParams params) {
@@ -1259,10 +1317,11 @@ public class MetadataGenerator {
         ConnectorSession session = catalog.buildCrossStatementSession();
         try {
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, catalog.getConnector());
-            Optional<ConnectorTableHandle> handle = metadata.getTableHandle(
-                    session, table.getRemoteDbName(), table.getRemoteName());
+            PluginDrivenExternalTable pluginTable = (PluginDrivenExternalTable) table;
+            PluginDrivenExternalTable.MetadataRead read = pluginTable.observeConnectorMetadata(session, metadata);
+            Optional<ConnectorTableHandle> handle = pluginTable.resolveConnectorTableHandle(session, metadata);
             if (handle.isPresent()) {
-                for (String partition : metadata.listPartitionNames(session, handle.get())) {
+                for (String partition : read.execute(() -> metadata.listPartitionNames(session, handle.get()))) {
                     TRow trow = new TRow();
                     trow.addToColumnValue(new TCell().setStringVal(partition));
                     dataBatch.add(trow);
@@ -1406,43 +1465,20 @@ public class MetadataGenerator {
             try {
                 Collection<Partition> allPartitions = olapTable.getAllPartitions();
                 PartitionInfo partitionInfo = olapTable.getPartitionInfo();
-                for (Partition partition : allPartitions) {
-                    TRow trow = new TRow();
-                    long partitionId = partition.getId();
-                    trow.addToColumnValue(new TCell().setStringVal(catalog.getName())); // TABLE_CATALOG
-                    trow.addToColumnValue(new TCell().setStringVal(database.getFullName())); // TABLE_SCHEMA
-                    trow.addToColumnValue(new TCell().setStringVal(table.getName())); // TABLE_NAME
-                    trow.addToColumnValue(
-                        new TCell().setStringVal(olapTable.getKeysType().toMetadata())); // TABLE_MODEL
-                    trow.addToColumnValue(
-                        new TCell().setStringVal(olapTable.getKeyColAsString())); // key columTyp
-
-                    DistributionInfo distributionInfo = olapTable.getDefaultDistributionInfo();
-                    if (distributionInfo.getType() == DistributionInfoType.HASH) {
-                        HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) distributionInfo;
-                        List<Column> distributionColumns = hashDistributionInfo.getDistributionColumns();
-                        StringBuilder distributeKey = new StringBuilder();
-                        for (Column c : distributionColumns) {
-                            if (distributeKey.length() != 0) {
-                                distributeKey.append(",");
-                            }
-                            distributeKey.append(c.getName());
-                        }
-                        if (distributeKey.length() == 0) {
-                            trow.addToColumnValue(new TCell().setStringVal(""));
-                        } else {
-                            trow.addToColumnValue(
-                                new TCell().setStringVal(distributeKey.toString()));
-                        }
-                        trow.addToColumnValue(new TCell().setStringVal("HASH")); // DISTRIBUTE_TYPE
-                    } else {
-                        trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_KEY
-                        trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_TYPE
-                    }
-                    trow.addToColumnValue(new TCell().setIntVal(distributionInfo.getBucketNum())); // BUCKETS_NUM
-                    trow.addToColumnValue(new TCell().setIntVal(olapTable.getPartitionNum())); // PARTITION_NUM
+                if (allPartitions.isEmpty()) {
+                    // A RANGE or LIST table has no partition until one is added, for example an
+                    // AUTO PARTITION table before its first load. It still gets one row, so that
+                    // every OLAP table is listed.
+                    TRow trow = newTableOptionsRow(catalog, database, olapTable, partitionInfo);
                     trow.addToColumnValue(new TCell().setStringVal(
-                            partitionInfo.getType().toString())); // PARTITION_METHOD
+                            partitionInfo.getDisplayPartitionColumns())); // PARTITION_EXPRESSION
+                    trow.addToColumnValue(new TCell().setStringVal("")); // PARTITION_KEY
+                    trow.addToColumnValue(new TCell().setStringVal("")); // RANGE
+                    dataBatch.add(trow);
+                }
+                for (Partition partition : allPartitions) {
+                    TRow trow = newTableOptionsRow(catalog, database, olapTable, partitionInfo);
+                    long partitionId = partition.getId();
                     PartitionItem item = partitionInfo.getItem(partitionId);
                     if ((partitionInfo.getType() == PartitionType.UNPARTITIONED) || (item == null)) {
                         trow.addToColumnValue(new TCell().setStringVal("NULL")); // PARTITION_EXPRESSION
@@ -1465,6 +1501,50 @@ public class MetadataGenerator {
                 olapTable.readUnlock();
             }
         }
+    }
+
+    /**
+     * Starts a table_options row with the columns that describe the whole table, TABLE_CATALOG
+     * through PARTITION_METHOD. The caller appends PARTITION_EXPRESSION, PARTITION_KEY and RANGE.
+     */
+    private static TRow newTableOptionsRow(CatalogIf catalog, DatabaseIf database, OlapTable olapTable,
+            PartitionInfo partitionInfo) {
+        TRow trow = new TRow();
+        trow.addToColumnValue(new TCell().setStringVal(catalog.getName())); // TABLE_CATALOG
+        trow.addToColumnValue(new TCell().setStringVal(database.getFullName())); // TABLE_SCHEMA
+        trow.addToColumnValue(new TCell().setStringVal(olapTable.getName())); // TABLE_NAME
+        trow.addToColumnValue(
+                new TCell().setStringVal(olapTable.getKeysType().toMetadata())); // TABLE_MODEL
+        trow.addToColumnValue(
+                new TCell().setStringVal(olapTable.getKeyColAsString())); // TABLE_MODEL_KEY
+
+        DistributionInfo distributionInfo = olapTable.getDefaultDistributionInfo();
+        if (distributionInfo.getType() == DistributionInfoType.HASH) {
+            HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) distributionInfo;
+            List<Column> distributionColumns = hashDistributionInfo.getDistributionColumns();
+            StringBuilder distributeKey = new StringBuilder();
+            for (Column c : distributionColumns) {
+                if (distributeKey.length() != 0) {
+                    distributeKey.append(",");
+                }
+                distributeKey.append(c.getName());
+            }
+            if (distributeKey.length() == 0) {
+                trow.addToColumnValue(new TCell().setStringVal(""));
+            } else {
+                trow.addToColumnValue(
+                        new TCell().setStringVal(distributeKey.toString()));
+            }
+            trow.addToColumnValue(new TCell().setStringVal("HASH")); // DISTRIBUTE_TYPE
+        } else {
+            trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_KEY
+            trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_TYPE
+        }
+        trow.addToColumnValue(new TCell().setIntVal(distributionInfo.getBucketNum())); // BUCKETS_NUM
+        trow.addToColumnValue(new TCell().setIntVal(olapTable.getPartitionNum())); // PARTITION_NUM
+        trow.addToColumnValue(new TCell().setStringVal(
+                partitionInfo.getType().toString())); // PARTITION_METHOD
+        return trow;
     }
 
     private static void tableOptionsForExternalCatalog(UserIdentity currentUserIdentity,
@@ -1720,6 +1800,10 @@ public class MetadataGenerator {
 
                 Map<String, String> propertiesMap = property.getProperties();
                 propertiesMap.forEach((key, value) -> {
+                    if (ChangelogConfig.CONFIG_VERSION.equals(key)) {
+                        // internal persistence property, not a table property
+                        return;
+                    }
                     TRow trow = new TRow();
                     trow.addToColumnValue(new TCell().setStringVal(catalog.getName())); // TABLE_CATALOG
                     trow.addToColumnValue(new TCell().setStringVal(database.getFullName())); // TABLE_SCHEMA
@@ -1916,6 +2000,20 @@ public class MetadataGenerator {
                     trow.addToColumnValue(new TCell().setStringVal(
                             formatMetaCacheTime(entryStats.getLastLoadFailureTimeMs(), timeZone)));
                     trow.addToColumnValue(new TCell().setStringVal(entryStats.getLastError())); // LAST_ERROR
+                    trow.addToColumnValue(new TCell().setLongVal(entryStats.getMaxWeight()));
+                    trow.addToColumnValue(new TCell().setLongVal(entryStats.getEstimatedWeight()));
+                    trow.addToColumnValue(new TCell().setLongVal(entryStats.getWeightAdmissionRejectedCount()));
+                    trow.addToColumnValue(new TCell().setStringVal(entryStats.getLastWeightRejectReason()));
+                    trow.addToColumnValue(new TCell().setBoolVal(entryStats.isWeightBounded())); // WEIGHT_BOUNDED
+                    trow.addToColumnValue(new TCell().setLongVal(entryStats.getEvictionWeight())); // EVICTION_WEIGHT
+                    trow.addToColumnValue(
+                            new TCell().setLongVal(entryStats.getCatalogMaxWeight())); // CATALOG_MAX_WEIGHT
+                    trow.addToColumnValue(new TCell().setLongVal(
+                            entryStats.getCatalogEstimatedWeight())); // CATALOG_ESTIMATED_WEIGHT
+                    trow.addToColumnValue(
+                            new TCell().setLongVal(entryStats.getGlobalMaxWeight())); // GLOBAL_MAX_WEIGHT
+                    trow.addToColumnValue(new TCell().setLongVal(
+                            entryStats.getGlobalEstimatedWeight())); // GLOBAL_ESTIMATED_WEIGHT
                     dataBatch.add(trow);
                 }
             }
@@ -2155,16 +2253,9 @@ public class MetadataGenerator {
         String tblName = metaParams.getTable();
         List<TRow> dataBatch;
         try {
-            TableIf table = PartitionValuesTableValuedFunction.analyzeAndGetTable(ctlName, dbName, tblName, false);
-            TableType tableType = table.getType();
-            switch (tableType) {
-                case PLUGIN_EXTERNAL_TABLE:
-                    dataBatch = partitionValuesMetadataResultForPluginTable((PluginDrivenExternalTable) table,
-                            params.getColumnsName());
-                    break;
-                default:
-                    return errorResult("not support table type " + tableType.name());
-            }
+            PluginDrivenExternalTable table = PartitionValuesTableValuedFunction.analyzeAndGetTable(
+                    ctlName, dbName, tblName, false);
+            dataBatch = partitionValuesMetadataResultForPluginTable(table, params);
             TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
             result.setDataBatch(dataBatch);
             result.setStatus(new TStatus(TStatusCode.OK));
@@ -2175,89 +2266,20 @@ public class MetadataGenerator {
         }
     }
 
-    // A flipped hms table (and paimon/iceberg) is a PluginDrivenExternalTable, not an HMSExternalTable; the
-    // partition values come from the connector's listPartitions via the generic SPI, then feed the same row
-    // builder as the HMS path (identical typed-TCell rendering, including the canonical NULL partition name -> NULL).
-    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable tbl,
-            List<String> colNames) throws AnalysisException {
-        Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(tbl);
-        Map<String, List<String>> valuesMap = tbl.getNameToPartitionValues(snapshot);
-        return partitionValuesRows(tbl.getPartitionColumns(snapshot), colNames, valuesMap, tbl.getName());
-    }
-
-    private static List<TRow> partitionValuesRows(List<Column> partitionCols, List<String> colNames,
-            Map<String, List<String>> valuesMap, String tableName) throws AnalysisException {
-        List<Integer> colIdxs = Lists.newArrayList();
-        List<Type> types = Lists.newArrayList();
-        for (String colName : colNames) {
-            for (int i = 0; i < partitionCols.size(); ++i) {
-                if (partitionCols.get(i).getName().equalsIgnoreCase(colName)) {
-                    colIdxs.add(i);
-                    types.add(partitionCols.get(i).getType());
-                }
-            }
-        }
-        if (colIdxs.size() != colNames.size()) {
-            throw new AnalysisException(
-                    "column " + colNames + " does not match partition columns of table " + tableName);
-        }
-
+    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable table,
+            TMetadataTableRequestParams params) {
+        Pair<List<Column>, Map<String, List<String>>> partitions = table.getPartitionValues(
+                Optional.ofNullable(params.getPartitionValuesMetadataParams().getSnapshot()));
+        List<PartitionValueProjection> projected = PartitionValueProjection.bind(params, partitions.first);
         List<TRow> dataBatch = Lists.newArrayList();
-        for (Map.Entry<String, List<String>> entry : valuesMap.entrySet()) {
-            TRow trow = new TRow();
-            List<String> values = entry.getValue();
-            if (values.size() != partitionCols.size()) {
-                continue;
+        for (List<String> values : partitions.second.values()) {
+            TRow row = new TRow();
+            for (PartitionValueProjection column : projected) {
+                String value = values.get(column.index);
+                row.addToColumnValue(column.encode(ConnectorPartitionValues.NULL_PARTITION_NAME.equals(value)
+                        ? null : value));
             }
-
-            for (int i = 0; i < colIdxs.size(); ++i) {
-                int idx = colIdxs.get(i);
-                String partitionValue = values.get(idx);
-                if (partitionValue == null || partitionValue.equals(ConnectorPartitionValues.NULL_PARTITION_NAME)) {
-                    trow.addToColumnValue(new TCell().setIsNull(true));
-                } else {
-                    Type type = types.get(i);
-                    switch (type.getPrimitiveType()) {
-                        case BOOLEAN:
-                            trow.addToColumnValue(new TCell().setBoolVal(Boolean.valueOf(partitionValue)));
-                            break;
-                        case TINYINT:
-                        case SMALLINT:
-                        case INT:
-                            trow.addToColumnValue(new TCell().setIntVal(Integer.valueOf(partitionValue)));
-                            break;
-                        case BIGINT:
-                            trow.addToColumnValue(new TCell().setLongVal(Long.valueOf(partitionValue)));
-                            break;
-                        case FLOAT:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Float.valueOf(partitionValue)));
-                            break;
-                        case DOUBLE:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Double.valueOf(partitionValue)));
-                            break;
-                        case VARCHAR:
-                        case CHAR:
-                        case STRING:
-                            trow.addToColumnValue(new TCell().setStringVal(partitionValue));
-                            break;
-                        case DATE:
-                        case DATEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateV2(partitionValue)));
-                            break;
-                        case DATETIME:
-                        case DATETIMEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateTimeV2(partitionValue,
-                                            ((ScalarType) type).getScalarScale())));
-                            break;
-                        default:
-                            throw new AnalysisException(
-                                    "Unsupported partition column type for $partitions sys table " + type);
-                    }
-                }
-            }
-            dataBatch.add(trow);
+            dataBatch.add(row);
         }
         return dataBatch;
     }
@@ -2274,8 +2296,68 @@ public class MetadataGenerator {
     private static TFetchSchemaTableDataResult streamConsumptionMetadataResult(TSchemaTableRequestParams params) {
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         List<TRow> dataBatch = Lists.newArrayList();
+        // Decode the planner predicates carried back by BE. Conversion failures only disable FE pruning.
+        List<Expression> parsedConjuncts = Collections.emptyList();
+        if (params.isSetFrontendConjuncts()) {
+            try {
+                parsedConjuncts = FrontendConjunctsUtils.convertToExpression(params.getFrontendConjuncts());
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to convert frontend conjuncts for table_stream_consumption; skip FE pruning", e);
+            }
+        }
+        List<Expression> conjuncts = parsedConjuncts;
         try {
-            Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(dataBatch);
+            // Keep unfiltered scans on the direct path without allocating a selector or partition snapshots.
+            if (conjuncts.isEmpty()) {
+                Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(dataBatch);
+                result.setDataBatch(dataBatch);
+                result.setStatus(new TStatus(TStatusCode.OK));
+                return result;
+            }
+            // Split predicates by the earliest metadata level that has every referenced column.
+            // Stream-only predicates run once per stream; predicates using UNIT run once per partition.
+            List<Expression> streamConjuncts = Lists.newArrayList();
+            List<Expression> unitConjuncts = Lists.newArrayList();
+            for (Expression conjunct : conjuncts) {
+                Set<String> referencedColumns = new HashSet<>();
+                for (UnboundSlot slot : conjunct.<UnboundSlot>collectToList(UnboundSlot.class::isInstance)) {
+                    List<String> nameParts = slot.getNameParts();
+                    if (!nameParts.isEmpty()) {
+                        referencedColumns.add(nameParts.get(nameParts.size() - 1).toUpperCase(Locale.ROOT));
+                    }
+                }
+                // containsAll allows any subset, but rejects predicates that need unavailable columns.
+                if (STREAM_CONSUMPTION_STREAM_COLUMNS.containsAll(referencedColumns)) {
+                    streamConjuncts.add(conjunct);
+                } else if (referencedColumns.contains("UNIT")
+                        && STREAM_CONSUMPTION_SELECTOR_COLUMNS.containsAll(referencedColumns)) {
+                    unitConjuncts.add(conjunct);
+                }
+            }
+            // Bind each candidate's metadata values in the selector; unsupported predicates remain for BE filtering.
+            Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
+                    dataBatch, new TableStreamManager.StreamConsumptionSelector() {
+                        @Override
+                        public boolean test(String dbName, String streamName, long streamId, String unit) {
+                            List<Expression> currentConjuncts = unit == null ? streamConjuncts : unitConjuncts;
+                            if (currentConjuncts.isEmpty()) {
+                                return true;
+                            }
+                            TreeMap<String, Object> values = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                            values.put("DB_NAME", dbName);
+                            values.put("STREAM_NAME", streamName);
+                            values.put("STREAM_ID", streamId);
+                            if (unit != null) {
+                                values.put("UNIT", unit);
+                            }
+                            return !FrontendConjunctsUtils.isFiltered(currentConjuncts, values);
+                        }
+
+                        @Override
+                        public boolean hasUnitFilter() {
+                            return !unitConjuncts.isEmpty();
+                        }
+                    });
         } catch (UserException e) {
             return errorResult(e.getMessage());
         }
@@ -2284,9 +2366,9 @@ public class MetadataGenerator {
         return result;
     }
 
-    private static TFetchSchemaTableDataResult tsoStatusMetadataResult() {
-        if (!Config.enable_feature_binlog) {
-            return errorResult("TSO feature is disabled, please check enable_feature_binlog");
+    private static TFetchSchemaTableDataResult tsoStatusMetadataResult(boolean includeCommittedTso) {
+        if (!Config.enable_feature_changelog) {
+            return errorResult("TSO feature is disabled, please check enable_feature_changelog");
         }
 
         TSOService.TSOStatusSnapshot statusSnapshot = Env.getCurrentEnv().getTSOService().getStatusSnapshot();
@@ -2296,10 +2378,18 @@ public class MetadataGenerator {
 
         long currentTso = statusSnapshot.getCurrentTso();
         TRow row = new TRow();
-        row.addToColumnValue(new TCell().setLongVal(statusSnapshot.getWindowEndPhysicalTime()));
+        row.addToColumnValue(new TCell().setLongVal(statusSnapshot.getWindowEndPhysicalTimeMs()));
         row.addToColumnValue(new TCell().setLongVal(currentTso));
         row.addToColumnValue(new TCell().setLongVal(TSOTimestamp.extractPhysicalTime(currentTso)));
         row.addToColumnValue(new TCell().setLongVal(TSOTimestamp.extractLogicalCounter(currentTso)));
+        // Older BE scanners omit columns_name and require exactly the original four columns.
+        if (includeCommittedTso) {
+            long committedTso = statusSnapshot.getCommittedTso();
+            row.addToColumnValue(committedTso == 0 ? new TCell().setIsNull(true)
+                    : new TCell().setLongVal(committedTso));
+            row.addToColumnValue(committedTso == 0 ? new TCell().setIsNull(true)
+                    : new TCell().setLongVal(TSOTimestamp.extractPhysicalTime(committedTso)));
+        }
 
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         result.setDataBatch(Lists.newArrayList(row));

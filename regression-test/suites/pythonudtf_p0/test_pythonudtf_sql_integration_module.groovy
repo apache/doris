@@ -21,6 +21,7 @@ suite("test_pythonudtf_sql_integration_module") {
     
     def pyPath = """${context.file.parent}/udtf_scripts/pyudtf.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python zip path: ${pyPath}".toString())
     
@@ -38,6 +39,8 @@ suite("test_pythonudtf_sql_integration_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.sql_integration_udtf.split_with_position",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -51,6 +54,8 @@ suite("test_pythonudtf_sql_integration_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.sql_integration_udtf.generate_range",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -64,6 +69,8 @@ suite("test_pythonudtf_sql_integration_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.sql_integration_udtf.explode_with_index",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """

@@ -20,13 +20,28 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.FileFormatConstants;
+import org.apache.doris.connector.ConnectorFactory;
+import org.apache.doris.connector.ConnectorPluginManager;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCache;
+import org.apache.doris.connector.cache.MetaCacheBudgetManager;
+import org.apache.doris.connector.cache.MetaCacheDefinition;
+import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
+import org.apache.doris.connector.cache.ScopePath;
+import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorPassthroughSqlOps;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.tablefunction.PluginDrivenQueryTableValueFunction;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -40,6 +55,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -57,11 +74,15 @@ import java.util.function.Supplier;
  */
 public class PluginDrivenExternalCatalogConcurrencyTest {
 
+    private final Map<Connector, CountDownLatch> closeSignals = new ConcurrentHashMap<>();
     private MockedStatic<Env> mockedEnv;
     private ExternalMetaCacheMgr cacheMgr;
 
     @BeforeEach
     public void setUp() {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        manager.registerProvider(new HiveConnectorProvider());
+        ConnectorFactory.initPluginManager(manager);
         Env env = Mockito.mock(Env.class);
         cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class);
         AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
@@ -76,6 +97,7 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
     @AfterEach
     public void tearDown() {
         mockedEnv.close();
+        ConnectorFactory.initPluginManager(new ConnectorPluginManager());
     }
 
     @Test
@@ -93,14 +115,76 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
     }
 
     @Test
+    public void testCreateRejectsIncompleteHiveHaConfiguration() {
+        Map<String, String> properties = hiveCatalogProperties();
+        properties.put("dfs.nameservices", "ns1");
+        PluginDrivenExternalCatalog catalog = new PluginDrivenExternalCatalog(
+                1L, "test-catalog", null, properties, "", null);
+
+        DdlException exception = Assertions.assertThrows(DdlException.class, catalog::checkProperties);
+        Assertions.assertTrue(exception.getMessage().contains("dfs.ha.namenodes.ns1"), exception.getMessage());
+    }
+
+    @Test
+    public void testAlterRejectsIncompleteHiveHaConfiguration() {
+        Map<String, String> properties = hiveCatalogProperties();
+        PluginDrivenExternalCatalog catalog = new PluginDrivenExternalCatalog(
+                1L, "test-catalog", null, properties, "", null);
+
+        DdlException exception = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(properties,
+                        Collections.singletonMap("dfs.nameservices", "ns1")));
+        Assertions.assertTrue(exception.getMessage().contains("dfs.ha.namenodes.ns1"), exception.getMessage());
+    }
+
+    @Test
+    public void testAlterPreservesLegacyEmptyNameservices() throws Exception {
+        for (String nameservices : new String[] {",", " ", ""}) {
+            Map<String, String> properties = hiveCatalogProperties();
+            properties.put("dfs.nameservices", nameservices);
+            PluginDrivenExternalCatalog catalog = new PluginDrivenExternalCatalog(
+                    1L, "test-catalog", null, properties, "", null);
+
+            Assertions.assertTrue(catalog.validatePropertiesBeforeUpdate(properties,
+                    Collections.singletonMap("test_connection", "false")));
+            Assertions.assertEquals(nameservices, catalog.getProperties().get("dfs.nameservices"));
+        }
+    }
+
+    @Test
+    public void testDdlRejectsSubmittedEmptyNameservices() {
+        for (String nameservices : new String[] {",", " ", ""}) {
+            Map<String, String> properties = hiveCatalogProperties();
+            PluginDrivenExternalCatalog catalog = new PluginDrivenExternalCatalog(
+                    1L, "test-catalog", null, properties, "", null);
+            DdlException alterException = Assertions.assertThrows(DdlException.class,
+                    () -> catalog.validatePropertiesBeforeUpdate(properties,
+                            Collections.singletonMap("dfs.nameservices", nameservices)));
+            Assertions.assertTrue(alterException.getMessage().contains("dfs.nameservices"));
+
+            properties.put("dfs.nameservices", nameservices);
+            PluginDrivenExternalCatalog createCatalog = new PluginDrivenExternalCatalog(
+                    2L, "create-catalog", null, properties, "", null);
+            DdlException createException = Assertions.assertThrows(DdlException.class, createCatalog::checkProperties);
+            Assertions.assertTrue(createException.getMessage().contains("dfs.nameservices"));
+        }
+    }
+
+    private static Map<String, String> hiveCatalogProperties() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "hms");
+        properties.put("hive.metastore.uris", "thrift://localhost:9083");
+        return properties;
+    }
+
+    @Test
     public void testPropertyUpdateInvalidatesCatalogCaches() throws Exception {
         TestablePluginCatalog catalog = new TestablePluginCatalog(
                 mockConnector("old", new ConcurrentLinkedQueue<>()));
 
         catalog.notifyPropertiesUpdated(Collections.singletonMap("endpoint", "new-source"));
 
-        Mockito.verify(cacheMgr).invalidateCatalog(1L);
-        Mockito.verify(cacheMgr, Mockito.never()).removeCatalog(Mockito.anyLong());
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
     }
 
     @Test
@@ -108,12 +192,11 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         TestablePluginCatalog catalog = new TestablePluginCatalog(
                 mockConnector("old", new ConcurrentLinkedQueue<>()));
 
-        Runnable cleanup = catalog.modifyCatalogPropsWithDeferredAccessControllerCleanup(
+        Runnable cleanup = catalog.modifyCatalogPropsWithDeferredResourceCleanup(
                 Collections.singletonMap("endpoint", "new-source"));
         cleanup.run();
 
-        Mockito.verify(cacheMgr).invalidateCatalog(1L);
-        Mockito.verify(cacheMgr, Mockito.never()).removeCatalog(Mockito.anyLong());
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
     }
 
     @Test
@@ -124,8 +207,94 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         catalog.notifyPropertiesUpdated(Collections.singletonMap(
                 ExternalCatalog.SCHEMA_CACHE_TTL_SECOND, "10"));
 
-        Mockito.verify(cacheMgr).removeCatalog(1L);
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
         Mockito.verify(cacheMgr, Mockito.never()).invalidateCatalog(Mockito.anyLong());
+    }
+
+    @Test
+    public void testCatalogWeightPropertyRebuildsAllCacheBudgets() throws Exception {
+        TestablePluginCatalog catalog = new TestablePluginCatalog(
+                mockConnector("old", new ConcurrentLinkedQueue<>()));
+
+        catalog.notifyPropertiesUpdated(Collections.singletonMap(
+                MetaCacheBudgetManager.CATALOG_MAX_WEIGHT_PROPERTY, "1KB"));
+
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
+        Mockito.verify(cacheMgr, Mockito.never()).invalidateCatalog(Mockito.anyLong());
+    }
+
+    @Test
+    public void testPluginEntryWeightPropertyRetiresCatalogRuntime() throws Exception {
+        TestablePluginCatalog catalog = new TestablePluginCatalog(
+                mockConnector("old", new ConcurrentLinkedQueue<>()));
+
+        catalog.notifyPropertiesUpdated(Collections.singletonMap(
+                "meta.cache.iceberg.table.max-weight", "1KB"));
+
+        Mockito.verify(cacheMgr, Mockito.never()).removeCatalogByEngine(Mockito.anyLong(), Mockito.anyString());
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
+    }
+
+    @Test
+    public void testCatalogBudgetRetiresBeforeResetAllowsInitialization() throws Exception {
+        MetaCacheBudgetManager manager = new MetaCacheBudgetManager(OptionalLong.of(8192L));
+        try (CatalogMetaCache oldCore = new CatalogMetaCache(manager, 1L, "default",
+                Collections.singletonMap("meta.cache.max-weight", "4KB"))) {
+            MetaCache<String, String> oldEntry = oldCore.create(MetaCacheDefinition
+                    .<String, String>builder("schema", CacheSpec.of(true, -1L, 100L),
+                            ignored -> ScopePath.catalog())
+                    .sizeEstimator((key, value) -> MetaCacheSizeEstimate.complete(512L)).build());
+            oldEntry.put("key", "old");
+            AtomicReference<CatalogMetaCache> replacement = new AtomicReference<>();
+            TestablePluginCatalog catalog = new TestablePluginCatalog(
+                    mockConnector("old", new ConcurrentLinkedQueue<>())) {
+                @Override
+                public void onRefreshCache(boolean invalidCache) {
+                    super.onRefreshCache(invalidCache);
+                    // This callback is the first point outside the reset monitor where a query can initialize.
+                    makeSureInitialized();
+                }
+            };
+            catalog.setConnectorSupplier(() -> {
+                CatalogMetaCache next = new CatalogMetaCache(manager, 1L, "iceberg",
+                        Collections.singletonMap("meta.cache.max-weight", "2KB"));
+                replacement.set(next);
+                next.create(MetaCacheDefinition.<String, String>builder("table",
+                        CacheSpec.of(true, -1L, 100L), ignored -> ScopePath.catalog())
+                        .sizeEstimator((key, value) -> MetaCacheSizeEstimate.complete(512L)).build());
+                return Mockito.mock(Connector.class);
+            });
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertTrue(Thread.holdsLock(catalog),
+                        "core budget retirement must be fenced against makeSureInitialized");
+                oldCore.close();
+                return null;
+            }).when(cacheMgr).removeCatalog(1L, "test-catalog");
+
+            try {
+                catalog.modifyCatalogPropsWithDeferredResourceCleanup(
+                        Collections.singletonMap("meta.cache.max-weight", "2KB")).run();
+                Assertions.assertNotNull(replacement.get());
+                Assertions.assertEquals(0L, manager.getGlobalUsedWeight());
+            } finally {
+                if (replacement.get() != null) {
+                    replacement.get().close();
+                }
+                catalog.onClose();
+            }
+        }
+    }
+
+    @Test
+    public void testCoreEntryWeightPropertyRebuildsCatalogRuntime() throws Exception {
+        TestablePluginCatalog catalog = new TestablePluginCatalog(
+                mockConnector("old", new ConcurrentLinkedQueue<>()));
+
+        catalog.notifyPropertiesUpdated(Collections.singletonMap(
+                "meta.cache.default.schema.max-weight", "1KB"));
+
+        Mockito.verify(cacheMgr, Mockito.never()).removeCatalogByEngine(1L, "default");
+        Mockito.verify(cacheMgr).removeCatalog(1L, "test-catalog");
     }
 
     /**
@@ -145,6 +314,7 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
 
         catalog.notifyPropertiesUpdated(Collections.singletonMap("key", "value"));
 
+        awaitClosed(oldConnector);
         Assertions.assertEquals(1, closeOrder.size(), "Old connector should be closed exactly once");
         Assertions.assertEquals("old", closeOrder.poll(), "Should close the OLD connector, not the new one");
         // After notifyPropertiesUpdated, connector is null until lazy re-init
@@ -173,6 +343,7 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         catalog.notifyPropertiesUpdated(Collections.singletonMap("k", "v"));
 
         // Old connector is closed, new connector is NOT yet created (lazy init)
+        awaitClosed(oldConnector);
         Mockito.verify(oldConnector, Mockito.times(1)).close();
         Mockito.verify(newConnector, Mockito.never()).close();
         Assertions.assertNull(catalog.getConnectorDirect(),
@@ -190,6 +361,7 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         TestablePluginCatalog catalog = new TestablePluginCatalog(connector);
 
         catalog.onClose();
+        awaitClosed(connector);
 
         Assertions.assertEquals(1, closeOrder.size());
         Assertions.assertEquals("active", closeOrder.poll());
@@ -210,7 +382,8 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
 
         catalog.notifyPropertiesUpdated(Collections.singletonMap("k", "v"));
 
-        // Fallback path goes through super.notifyPropertiesUpdated → onClose → closes old
+        // Resource close is independent of lazy creation of the replacement.
+        awaitClosed(oldConnector);
         Assertions.assertEquals(1, closeOrder.size());
         Assertions.assertEquals("old", closeOrder.poll());
     }
@@ -324,6 +497,49 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
                 "Reader thread should see the new connector after re-initialization");
     }
 
+    @Test
+    public void testQueryRejectsConnectorReplacement() throws Exception {
+        Connector first = mockConnector("first", new ConcurrentLinkedQueue<>());
+        Connector replacement = mockConnector("replacement", new ConcurrentLinkedQueue<>());
+        TestablePluginCatalog catalog = Mockito.spy(new TestablePluginCatalog(first));
+        catalog.setConnectorSupplier(() -> replacement);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        Mockito.when(Env.getCurrentEnv().getCatalogMgr()).thenReturn(catalogs);
+        Mockito.when(catalogs.getCatalog("remote")).thenReturn(catalog);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        Mockito.when(session.getStatementScope()).thenReturn(scope);
+        Mockito.when(session.getCatalogName()).thenReturn("remote");
+        Mockito.doReturn(session).when(catalog).buildConnectorSession();
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class,
+                Mockito.withSettings().extraInterfaces(ConnectorPassthroughSqlOps.class));
+        Mockito.when(first.getMetadata(session)).thenReturn(metadata);
+        Mockito.when(((ConnectorPassthroughSqlOps) metadata).getColumnsFromQuery(session, "SELECT 1"))
+                .thenReturn(Mockito.mock(ConnectorTableSchema.class));
+        Map<String, String> params = Map.of("catalog", "remote", "query", "SELECT 1");
+        try {
+            new PluginDrivenQueryTableValueFunction(params).getTableColumns();
+            catalog.notifyPropertiesUpdated(Collections.singletonMap("k", "v"));
+            PluginDrivenQueryTableValueFunction bound = new PluginDrivenQueryTableValueFunction(params);
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            Assertions.assertNull(catalog.getConnectorDirect(), "binding must not initialize the new connector");
+            Mockito.when(session.getCatalogName()).thenReturn("renamed");
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            Assertions.assertNull(catalog.getConnectorDirect(), "rename must not initialize a different connector");
+            Mockito.when(session.getCatalogName()).thenReturn("remote");
+            catalog.makeSureInitialized();
+            Assertions.assertSame(replacement, catalog.getConnectorDirect());
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            TestablePluginCatalog recreated = Mockito.spy(new TestablePluginCatalog(replacement));
+            Mockito.doReturn(session).when(recreated).buildConnectorSession();
+            Mockito.when(catalogs.getCatalog("remote")).thenReturn(recreated);
+            PluginDrivenQueryTableValueFunction rebound = new PluginDrivenQueryTableValueFunction(params);
+            Assertions.assertThrows(IllegalStateException.class, rebound::getTableColumns);
+        } finally {
+            scope.closeAll();
+        }
+    }
+
     // -------- Helpers --------
 
     private Connector mockConnector(String label, ConcurrentLinkedQueue<String> closeOrder) throws IOException {
@@ -331,11 +547,18 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         ConnectorMetadata meta = Mockito.mock(ConnectorMetadata.class);
         Mockito.when(c.getMetadata(Mockito.any())).thenReturn(meta);
         Mockito.when(meta.listDatabaseNames(Mockito.any())).thenReturn(Collections.emptyList());
+        CountDownLatch closed = new CountDownLatch(1);
+        closeSignals.put(c, closed);
         Mockito.doAnswer(inv -> {
             closeOrder.add(label);
+            closed.countDown();
             return null;
         }).when(c).close();
         return c;
+    }
+
+    private void awaitClosed(Connector connector) throws InterruptedException {
+        Assertions.assertTrue(closeSignals.get(connector).await(10L, TimeUnit.SECONDS));
     }
 
     private Connector mockCountingConnector(AtomicInteger createCounter,

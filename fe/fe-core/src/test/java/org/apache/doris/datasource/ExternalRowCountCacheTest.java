@@ -20,10 +20,12 @@ package org.apache.doris.datasource;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.datasource.metacache.ExternalMetaCache;
 import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.datasource.test.TestExternalDatabase;
@@ -257,6 +259,43 @@ public class ExternalRowCountCacheTest {
     }
 
     @Test
+    public void testServingManagerStartsWithAnyRefreshInterval() {
+        // The serving manager also installs the interval for the connector caches, which the checkpoint one does not.
+        // MUTATION: Duration.ofMinutes(minutes) -> "long overflow" for the extreme values, and FE does not start.
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try {
+            for (long minutes : new long[] {-Long.MAX_VALUE, -1L, 0L, Long.MAX_VALUE}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                Assertions.assertDoesNotThrow(() -> new ExternalMetaCacheMgr(false), "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
+            // The installed interval is process-wide; other test classes run in this JVM.
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    public void testNonPositiveRefreshIntervalTurnsTheRowCountRefreshOff() {
+        // external_cache_refresh_time_minutes <= 0 turns every background refresh off. The row-count cache handed
+        // it to Caffeine as a refresh duration, which Caffeine rejects, so the manager (and FE startup) failed.
+        ExternalTable table = Mockito.mock(ExternalTable.class);
+        Mockito.when(table.fetchRowCountWithMetaCache(false)).thenReturn(100L);
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try (MockedStatic<StatisticsUtil> mockedStatisticsUtil = Mockito.mockStatic(StatisticsUtil.class)) {
+            mockedStatisticsUtil.when(() -> StatisticsUtil.findTable(1, 2, 3)).thenReturn(table);
+            for (long minutes : new long[] {0L, -1L}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                Assertions.assertNotNull(new ExternalMetaCacheMgr(true).getRowCountCache(), "minutes=" + minutes);
+                ExternalRowCountCache cache = new ExternalRowCountCache(MoreExecutors.newDirectExecutorService());
+                Assertions.assertEquals(100L, cache.getCachedRowCount(1, 2, 3, false), "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
+        }
+    }
+
+    @Test
     public void testTableHelpersUseOwningDatabaseIdentityBeforeTableInitialization() {
         ExternalCatalog catalog = Mockito.mock(ExternalCatalog.class);
         Mockito.when(catalog.getId()).thenReturn(1L);
@@ -304,11 +343,8 @@ public class ExternalRowCountCacheTest {
         Mockito.when(catalog.getName()).thenReturn("catalog1");
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog(1L);
-        NereidsSortedPartitionsCacheManager sortedPartitionsCacheManager =
-                Mockito.mock(NereidsSortedPartitionsCacheManager.class);
         Env env = Mockito.mock(Env.class);
         Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
-        Mockito.when(env.getSortedPartitionsCacheManager()).thenReturn(sortedPartitionsCacheManager);
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
@@ -317,12 +353,12 @@ public class ExternalRowCountCacheTest {
                             1L, 11L, "db1", 22L, "tbl1", 23L, "tbl2"));
         }
 
-        InOrder inOrder = Mockito.inOrder(engineCache, sortedPartitionsCacheManager, rowCountCache);
+        InOrder inOrder = Mockito.inOrder(engineCache, env, rowCountCache);
         inOrder.verify(engineCache).invalidateTable(1L, "db1", "tbl1");
-        inOrder.verify(sortedPartitionsCacheManager).invalidateTable("catalog1", "db1", "tbl1");
+        inOrder.verify(env).onTableChanged("catalog1", "db1", "tbl1");
         inOrder.verify(rowCountCache).invalidateTable(1L, 11L, 22L);
         inOrder.verify(engineCache).invalidateTable(1L, "db1", "tbl2");
-        inOrder.verify(sortedPartitionsCacheManager).invalidateTable("catalog1", "db1", "tbl2");
+        inOrder.verify(env).onTableChanged("catalog1", "db1", "tbl2");
         inOrder.verify(rowCountCache).invalidateTable(1L, 11L, 23L);
     }
 

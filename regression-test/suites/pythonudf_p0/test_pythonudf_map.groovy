@@ -18,6 +18,7 @@
 suite("test_pythonudf_map") {
     def pyPath = """${context.file.parent}/udf_scripts/pyudf.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python Zip path: ${pyPath}".toString())
     try {
@@ -46,6 +47,8 @@ suite("test_pythonudf_map") {
             "file"="file://${pyPath}",
             "symbol"="map_int_int_test.evaluate",
             "type"="PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         ); """
@@ -71,6 +74,8 @@ suite("test_pythonudf_map") {
             "file"="file://${pyPath}",
             "symbol"="map_string_string_test.evaluate",
             "type"="PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         ); """

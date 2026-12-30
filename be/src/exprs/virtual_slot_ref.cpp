@@ -31,6 +31,7 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nothing.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
@@ -45,7 +46,10 @@ VirtualSlotRef::VirtualSlotRef(const doris::TExprNode& node)
           _column_label(node.label) {}
 
 VirtualSlotRef::VirtualSlotRef(const SlotDescriptor* desc)
-        : VExpr(desc->type(), false), _column_id(-1), _slot_id(desc->id()), _column_name(nullptr) {}
+        : VExpr(desc->type(), TExprNodeType::VIRTUAL_SLOT_REF),
+          _column_id(-1),
+          _slot_id(desc->id()),
+          _column_name(nullptr) {}
 
 Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor& desc,
                                VExprContext* context) {
@@ -72,7 +76,7 @@ Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescr
     }
 
     _column_name = &slot_desc->col_name();
-    _column_data_type = slot_desc->get_data_type_ptr();
+    _column_data_type = slot_desc->type();
     DCHECK(_column_data_type != nullptr);
     _column_id = desc.get_column_id(_slot_id);
     if (_column_id < 0) {
@@ -97,9 +101,7 @@ Status VirtualSlotRef::open(RuntimeState* state, VExprContext* context,
                             FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
     RETURN_IF_ERROR(_virtual_column_expr->open(state, context, scope));
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* block,
@@ -124,6 +126,14 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
     bool column_from_virtual_column_expr = false;
     if (this->_virtual_column_expr != nullptr) {
         if (col_nothing != nullptr) {
+            // FE chooses which expressions share a virtual slot. A short-circuit branch
+            // must evaluate its own rows. It can produce a constant where the full batch
+            // produces a vector, and callers such as TRIM can require a constant.
+            auto* columns = context && !selector ? context->scan_batch_virtual_columns() : nullptr;
+            const bool reuse = columns && columns->matches(block, count);
+            if (reuse && columns->lookup(_column_id, result_column)) {
+                return Status::OK();
+            }
             // Virtual column is not materialized, so we need to materialize it.
             // Note: After executing 'execute', we cannot use the column from line 120 in subsequent code,
             // because the vector might be resized during execution, causing previous references to become invalid.
@@ -131,6 +141,9 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
             RETURN_IF_ERROR(_virtual_column_expr->execute_column(context, block, selector, count,
                                                                  tmp_column));
             result_column = std::move(tmp_column);
+            if (reuse) {
+                columns->store(_column_id, result_column);
+            }
             column_from_virtual_column_expr = true;
 
             VLOG_DEBUG << fmt::format(

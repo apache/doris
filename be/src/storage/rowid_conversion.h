@@ -18,166 +18,94 @@
 #pragma once
 
 #include <map>
+#include <memory>
+#include <set>
+#include <utility>
 #include <vector>
 
-#include "runtime/thread_context.h"
+#include "common/check.h"
+#include "core/custom_allocator.h"
+#include "storage/compressed_rowid_map.h"
 #include "storage/olap_common.h"
 #include "storage/utils.h"
 
 namespace doris {
 
-// For unique key merge on write table, we should update delete bitmap
-// of destination rowset when compaction finished.
-// Through the row id correspondence between the source rowset and the
-// destination rowset, we can quickly update the delete bitmap of the
-// destination rowset.
+// Compaction's source-to-destination mapping, consumed by delete bitmap conversion
+// and inverted-index merging. Source identity/visibility are independent of storage.
 class RowIdConversion {
 public:
+    enum class Mode { DENSE, LAZY_CHUNKED, COMPRESSED };
+    using RowIdPair = std::pair<uint32_t, uint32_t>;
+    using DenseMap = std::vector<std::vector<RowIdPair>>;
+    using SourceIndex = DorisMap<std::pair<RowsetId, uint32_t>, uint32_t>;
+    using VisibilityFilteredRows =
+            std::set<RowLocation, std::less<>, CustomStdAllocator<RowLocation>>;
+
     struct DestinationRowId {
         uint32_t segment_pos;
         uint32_t row_id;
     };
 
-    RowIdConversion() = default;
-    ~RowIdConversion() { RELEASE_THREAD_MEM_TRACKER(_seg_rowid_map_mem_used); }
+    explicit RowIdConversion(Mode mode = Mode::DENSE);
+    ~RowIdConversion();
+    void set_mode(Mode mode);
+    Mode mode() const { return _mode; }
+    Status finalize(const std::vector<uint32_t>& destination_rows);
+    RowIdConversionSource source(uint32_t source_id) const;
+    RowIdConversionSource find_source(const RowsetId& rowset, uint32_t segment) const;
+    size_t source_count() const { return _segment_num_rows.size(); }
+    CompressedRowIdMap::MemoryUsage compressed_memory_usage() const;
 
     Status init_segment_map(const RowsetId& src_rowset_id, const std::vector<uint32_t>& segment_ids,
-                            const std::vector<uint32_t>& num_rows) {
-        DCHECK_EQ(segment_ids.size(), num_rows.size());
-        for (size_t i = 0; i < num_rows.size(); i++) {
-            constexpr size_t RESERVED_MEMORY = 10 * 1024 * 1024; // 10M
-            if (doris::GlobalMemoryArbitrator::is_exceed_hard_mem_limit(RESERVED_MEMORY)) {
-                return Status::MemoryLimitExceeded(fmt::format(
-                        "RowIdConversion init_segment_map failed, process memory exceed limit or "
-                        "sys available memory less than low water mark , {}, "
-                        "consuming "
-                        "tracker:<{}>, peak used {}, current used {}.",
-                        doris::GlobalMemoryArbitrator::process_mem_log_str(),
-                        doris::thread_context()
-                                ->thread_mem_tracker_mgr->limiter_mem_tracker()
-                                ->label(),
-                        doris::thread_context()
-                                ->thread_mem_tracker_mgr->limiter_mem_tracker()
-                                ->peak_consumption(),
-                        doris::thread_context()
-                                ->thread_mem_tracker_mgr->limiter_mem_tracker()
-                                ->consumption()));
-            }
-
-            uint32_t id = static_cast<uint32_t>(_segments_rowid_map.size());
-            auto segment_id = segment_ids[i];
-            _segment_to_id_map.emplace(std::pair<RowsetId, uint32_t> {src_rowset_id, segment_id},
-                                       id);
-            _id_to_segment_map.emplace_back(src_rowset_id, segment_id);
-            std::vector<std::pair<uint32_t, uint32_t>> vec(
-                    num_rows[i], std::pair<uint32_t, uint32_t>(UINT32_MAX, UINT32_MAX));
-
-            //NOTE: manually count _segments_rowid_map's memory here, because _segments_rowid_map could be used by indexCompaction.
-            // indexCompaction is a thridparty code, it's too complex to modify it.
-            // refer compact_column.
-            track_mem_usage(vec.capacity());
-            _segments_rowid_map.emplace_back(std::move(vec));
-        }
-        return Status::OK();
-    }
-
-    // set dst rowset id
+                            const std::vector<uint32_t>& num_rows);
     void set_dst_rowset_id(const RowsetId& dst_rowset_id) { _dst_rowst_id = dst_rowset_id; }
     const RowsetId& get_dst_rowset_id() const { return _dst_rowst_id; }
 
-    // add row id to the map
-    void add(const std::vector<RowLocation>& rss_row_ids,
-             const std::vector<uint32_t>& dst_segments_num_row) {
-        for (auto& item : rss_row_ids) {
-            if (item.row_id == -1) {
-                continue;
-            }
-            uint32_t id = _segment_to_id_map.at(
-                    std::pair<RowsetId, uint32_t> {item.rowset_id, item.segment_id});
-            if (_cur_dst_segment_pos < dst_segments_num_row.size() &&
-                _cur_dst_segment_rowid >= dst_segments_num_row[_cur_dst_segment_pos]) {
-                _cur_dst_segment_pos++;
-                _cur_dst_segment_rowid = 0;
-            }
-            _segments_rowid_map[id][item.row_id] =
-                    std::pair<uint32_t, uint32_t> {_cur_dst_segment_pos, _cur_dst_segment_rowid++};
-        }
+    // Debug correctness checks distinguish rows discarded by visibility filtering from
+    // missing mappings. Such rows can acquire delete-bitmap entries during concurrent loads.
+    void enable_visibility_filter_tracking() {
+        _visibility_filtered_rows = std::make_unique<VisibilityFilteredRows>();
+    }
+    VisibilityFilteredRows* visibility_filtered_rows() { return _visibility_filtered_rows.get(); }
+    bool is_visibility_filtered(const RowLocation& src) const {
+        return _visibility_filtered_rows != nullptr && _visibility_filtered_rows->contains(src);
     }
 
-    // Get the destination segment position and row id. The physical destination segment id is
-    // resolved only after the output rowset is built.
-    // return non-zero if the src RowLocation does not exist
-    int get(const RowLocation& src, DestinationRowId* dst) const {
-        auto iter = _segment_to_id_map.find({src.rowset_id, src.segment_id});
-        if (iter == _segment_to_id_map.end()) {
-            return -1;
-        }
-        const auto& rowid_map = _segments_rowid_map[iter->second];
-        if (src.row_id >= rowid_map.size()) {
-            return -1;
-        }
-        auto& [dst_segment_pos, dst_rowid] = rowid_map[src.row_id];
-        if (dst_segment_pos == UINT32_MAX && dst_rowid == UINT32_MAX) {
-            return -1;
-        }
+    Status add(const std::vector<RowLocation>& rss_row_ids,
+               const std::vector<uint32_t>& dst_segments_num_row);
 
-        dst->segment_pos = dst_segment_pos;
-        dst->row_id = dst_rowid;
-        return 0;
-    }
+    // Legacy, infallible lookup for DENSE/LAZY_CHUNKED. Compressed consumers use source().
+    // The physical destination segment ID is resolved after the output rowset is built.
+    int get(const RowLocation& src, DestinationRowId* dst) const;
+    const DenseMap& get_rowid_conversion_map() const;
+    size_t memory_usage() const;
 
-    const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& get_rowid_conversion_map()
-            const {
-        return _segments_rowid_map;
-    }
-
-    const std::map<std::pair<RowsetId, uint32_t>, uint32_t>& get_src_segment_to_id_map() {
-        return _segment_to_id_map;
-    }
-
+    const SourceIndex& get_src_segment_to_id_map() const { return _segment_to_id_map; }
     std::pair<RowsetId, uint32_t> get_segment_by_id(uint32_t id) const {
         DCHECK_GT(_id_to_segment_map.size(), id);
         return _id_to_segment_map.at(id);
     }
-
     uint32_t get_id_by_segment(const std::pair<RowsetId, uint32_t>& segment) const {
         return _segment_to_id_map.at(segment);
     }
 
 private:
-    void track_mem_usage(size_t delta_std_pair_cap) {
-        _std_pair_cap += delta_std_pair_cap;
+    friend class RowIdConversionSource;
+    Status lookup_source(uint32_t source_id, uint32_t row, CompressedRowIdMap::Cursor& cursor,
+                         CompressedRowIdMap::DecodeWorkspace& workspace,
+                         RowIdConversionSource::Pair* destination) const;
 
-        size_t new_size =
-                _std_pair_cap * sizeof(std::pair<uint32_t, uint32_t>) +
-                _segments_rowid_map.capacity() * sizeof(std::vector<std::pair<uint32_t, uint32_t>>);
-        CONSUME_THREAD_MEM_TRACKER(new_size - _seg_rowid_map_mem_used);
-        _seg_rowid_map_mem_used = new_size;
-    }
-
-private:
-    // the first level vector: index indicates src segment.
-    // the second level vector: index indicates row id of source segment,
-    // value indicates destination segment position and row id.
-    // <UINT32_MAX, UINT32_MAX> indicates current row not exist.
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> _segments_rowid_map;
-    size_t _seg_rowid_map_mem_used {0};
-    size_t _std_pair_cap {0};
-
-    // Map source segment to 0 to n
-    std::map<std::pair<RowsetId, uint32_t>, uint32_t> _segment_to_id_map;
-
-    // Map 0 to n to source segment
-    std::vector<std::pair<RowsetId, uint32_t>> _id_to_segment_map;
-
-    // dst rowset id
+    // Concrete storage alternatives live in the .cpp. Dispatch once per add() batch,
+    // so its row loop has neither mode checks nor per-row virtual calls.
+    struct Storage;
+    std::unique_ptr<Storage> _storage;
+    Mode _mode;
+    DorisVector<uint32_t> _segment_num_rows;
+    std::unique_ptr<VisibilityFilteredRows> _visibility_filtered_rows;
+    SourceIndex _segment_to_id_map;
+    DorisVector<std::pair<RowsetId, uint32_t>> _id_to_segment_map;
     RowsetId _dst_rowst_id;
-
-    // current dst segment position
-    std::uint32_t _cur_dst_segment_pos = 0;
-
-    // current rowid of dst segment
-    std::uint32_t _cur_dst_segment_rowid = 0;
 };
 
 } // namespace doris

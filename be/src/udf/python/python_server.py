@@ -19,6 +19,8 @@ import argparse
 import base64
 import gc
 import importlib
+import importlib.machinery
+import importlib.util
 import inspect
 import ipaddress
 import json
@@ -29,8 +31,8 @@ import logging
 import time
 import threading
 import pickle
+import uuid
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
 from typing import Any, Callable, Optional, Tuple, get_origin, Dict
 from datetime import datetime
 from enum import Enum
@@ -167,30 +169,6 @@ monitor_thread = threading.Thread(target=ServerState.monitor_parent_exit, daemon
 monitor_thread.start()
 
 
-@contextmanager
-def temporary_sys_path(path: str):
-    """
-    Context manager to temporarily add a path to sys.path.
-    Ensures the path is removed after use to avoid pollution.
-
-    Args:
-        path: Directory path to add to sys.path
-
-    Yields:
-        None
-    """
-    path_added = False
-    if path not in sys.path:
-        sys.path.insert(0, path)
-        path_added = True
-
-    try:
-        yield
-    finally:
-        if path_added and path in sys.path:
-            sys.path.remove(path)
-
-
 def int32_to_uint32(value: int) -> int:
     """
     Convert a signed int32 to unsigned uint32 representation.
@@ -310,6 +288,16 @@ def convert_arrow_value_to_python(value, arrow_type):
     if value is None:
         return None
 
+    # Pandas reserves int64's minimum value for NaT, while Doris TIMESTAMP_NS uses the same
+    # bit pattern for its valid minimum value. Keep this one value as an Arrow scalar so a
+    # Python UDF can return it without changing it to NULL or losing nanosecond precision.
+    if (
+        pa.types.is_timestamp(arrow_type)
+        and arrow_type.unit == "ns"
+        and value is pd.NaT
+    ):
+        return pa.scalar(value.value, type=arrow_type)
+
     if pa.types.is_map(arrow_type):
         key_type = arrow_type.key_type
         item_type = arrow_type.item_type
@@ -335,12 +323,79 @@ def convert_arrow_value_to_python(value, arrow_type):
     return value
 
 
+def is_uuid_type(arrow_type):
+    return (
+        isinstance(arrow_type, pa.BaseExtensionType)
+        and arrow_type.extension_name == "arrow.uuid"
+    )
+
+
+def validate_uuid_field(field):
+    metadata = field.metadata or {}
+    if metadata.get(b"ARROW:extension:name") == b"arrow.uuid" and not is_uuid_type(field.type):
+        raise RuntimeError("Python UUID requires PyArrow arrow.uuid extension support")
+    for index in range(field.type.num_fields):
+        validate_uuid_field(field.type.field(index))
+
+
+def uuid_storage_type(arrow_type):
+    if is_uuid_type(arrow_type):
+        return arrow_type.storage_type
+    if pa.types.is_list(arrow_type):
+        return pa.list_(arrow_type.value_field.with_type(uuid_storage_type(arrow_type.value_type)))
+    if pa.types.is_map(arrow_type):
+        return pa.map_(
+            arrow_type.key_field.with_type(uuid_storage_type(arrow_type.key_type)),
+            arrow_type.item_field.with_type(uuid_storage_type(arrow_type.item_type)),
+            keys_sorted=arrow_type.keys_sorted,
+        )
+    if pa.types.is_struct(arrow_type):
+        return pa.struct([
+            field.with_type(uuid_storage_type(field.type)) for field in arrow_type
+        ])
+    return arrow_type
+
+
+def restore_uuid_array(storage, arrow_type):
+    if storage.type == arrow_type:
+        return storage
+    if is_uuid_type(arrow_type):
+        return pa.ExtensionArray.from_storage(arrow_type, storage)
+    if pa.types.is_list(arrow_type):
+        return pa.ListArray.from_arrays(
+            storage.offsets, restore_uuid_array(storage.values, arrow_type.value_type),
+            type=arrow_type, mask=storage.is_null(),
+        )
+    if pa.types.is_map(arrow_type):
+        return pa.MapArray.from_arrays(
+            storage.offsets,
+            restore_uuid_array(storage.keys, arrow_type.key_type),
+            restore_uuid_array(storage.items, arrow_type.item_type),
+            type=arrow_type, mask=storage.is_null(),
+        )
+    if pa.types.is_struct(arrow_type):
+        return pa.StructArray.from_arrays(
+            [restore_uuid_array(storage.field(index), field.type)
+             for index, field in enumerate(arrow_type)],
+            fields=list(arrow_type), mask=storage.is_null(),
+        )
+    raise TypeError(f"Cannot restore UUID array type {arrow_type} from {storage.type}")
+
+
+def build_output_array(values, arrow_type):
+    storage = pa.array(values, type=uuid_storage_type(arrow_type))
+    return restore_uuid_array(storage, arrow_type)
+
+
 def needs_nested_python_normalization(arrow_type):
     """
-    Return True when Arrow default Python conversion can leak nested MAP values as
-    list-of-tuples and therefore needs recursive normalization.
+    Return True when nested values, UUID objects, or nanosecond timestamps need
+    explicit Python normalization.
     """
-    if pa.types.is_map(arrow_type):
+    if is_uuid_type(arrow_type) or pa.types.is_map(arrow_type):
+        return True
+
+    if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
         return True
 
     if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
@@ -376,6 +431,11 @@ def convert_python_to_arrow_value(value, output_type=None):
     """
     if value is None:
         return None
+
+    if is_uuid_type(output_type):
+        if not isinstance(value, uuid.UUID):
+            raise TypeError(f"UUID return value must be uuid.UUID, got {type(value).__name__}")
+        return value.bytes
 
     if output_type and pa.types.is_string(output_type) and isinstance(value, int):
         # If output type is string but value is int, convert to string (for LARGEINT)
@@ -418,6 +478,11 @@ def convert_python_to_arrow_value(value, output_type=None):
             return tuple(convert_python_to_arrow_value(v, None) for v in value)
     
     if isinstance(value, dict):
+        if output_type and pa.types.is_struct(output_type):
+            return {
+                field.name: convert_python_to_arrow_value(value.get(field.name), field.type)
+                for field in output_type
+            }
         # For map types, convert keys and values recursively
         if output_type and pa.types.is_map(output_type):
             key_type = output_type.key_type
@@ -601,7 +666,7 @@ class AdaptivePythonUDF:
         :return: Output array of length num_rows
         """
         if record_batch.num_rows == 0:
-            return pa.array([], type=self._get_output_type())
+            return build_output_array([], self._get_output_type())
 
         if self._should_use_vectorized():
             return self._vectorized_call(record_batch)
@@ -622,7 +687,10 @@ class AdaptivePythonUDF:
                 for value in values
             ]
         elif vec_type == VectorType.PANDAS_SERIES:
-            if needs_nested_python_normalization(arrow_array.type):
+            normalize = needs_nested_python_normalization(arrow_array.type)
+            if pa.types.is_timestamp(arrow_array.type) and arrow_array.type.unit == "ns":
+                normalize = arrow_array.cast(pa.int64()).index(pd.NaT.value).as_py() >= 0
+            if normalize:
                 # Some pyarrow builds cannot materialize nested map-containing arrays
                 # through to_pandas() (for example list<map<...>>). Normalize through
                 # Python objects first, then build an object Series explicitly.
@@ -702,7 +770,7 @@ class AdaptivePythonUDF:
                     f"Error in scalar UDF execution at row {i}: {e}"
                 ) from e
 
-        return pa.array(result, type=self._get_output_type())
+        return build_output_array(result, self._get_output_type())
 
     def _vectorized_call(self, record_batch: pa.RecordBatch) -> pa.Array:
         """
@@ -757,14 +825,17 @@ class AdaptivePythonUDF:
             )
             raise RuntimeError(f"Error in vectorized UDF: {e}") from e
 
-        result = convert_python_to_arrow_value(result, self.python_udf_meta.output_type)
-
         # Convert result to PyArrow Array
         result_array = None
         if isinstance(result, pd.Series):
-            result_array = pa.array(result, type=self._get_output_type())
+            values = result.apply(
+                lambda value: convert_python_to_arrow_value(value, self._get_output_type())
+            )
+            result_array = build_output_array(values, self._get_output_type())
         elif isinstance(result, list):
-            result_array = pa.array(result, type=self._get_output_type())
+            values = [convert_python_to_arrow_value(value, self._get_output_type())
+                      for value in result]
+            result_array = build_output_array(values, self._get_output_type())
         else:
             # Scalar result - broadcast to all rows
             out_type = self._get_output_type()
@@ -772,7 +843,8 @@ class AdaptivePythonUDF:
                 "UDF returned scalar value, broadcasting to %s rows",
                 record_batch.num_rows,
             )
-            result_array = pa.array([result] * record_batch.num_rows, type=out_type)
+            value = convert_python_to_arrow_value(result, out_type)
+            result_array = build_output_array([value] * record_batch.num_rows, out_type)
 
         # Check for None values when always_nullable is False
         if not self.python_udf_meta.always_nullable:
@@ -869,62 +941,56 @@ class InlineUDFLoader(UDFLoader):
         return AdaptivePythonUDF(self.python_udf_meta, func)
 
 
+def _is_regular_package_dir(dir_path: str) -> bool:
+    return any(
+        os.path.isfile(os.path.join(dir_path, f"__init__{suffix}"))
+        for suffix in importlib.machinery.all_suffixes()
+    )
+
+
+def configure_udf_module_path(location: str, symbol: str = "") -> None:
+    location = os.path.abspath(location)
+    parts = symbol.split(".") if symbol else []
+    declared_package = parts[0].strip() if len(parts) > 2 and parts[0].strip() else None
+    module_names = set()
+    with os.scandir(location) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                # Skip resource-only directories (no __init__.* unless _ensure_package_init() promotes it).
+                if entry.name != "__pycache__" and (
+                    entry.name == declared_package or _is_regular_package_dir(entry.path)
+                ):
+                    module_names.add(entry.name)
+            else:
+                for suffix in importlib.machinery.all_suffixes():
+                    if entry.name.endswith(suffix):
+                        module_names.add(entry.name[:-len(suffix)])
+                        break
+
+    # Exclude the upload directory when checking the runtime's importable modules.
+    original_path = sys.path[:]
+    sys.path[:] = [path for path in original_path if os.path.abspath(path) != location]
+    try:
+        conflicts = sorted(
+            name for name in module_names
+            if name.isidentifier()
+            and (name in sys.modules or importlib.util.find_spec(name) is not None)
+        )
+    finally:
+        sys.path[:] = original_path
+
+    if conflicts:
+        raise ImportError(
+            "Python UDF package has conflicting top-level module names: "
+            f"{', '.join(conflicts)}. Names must not conflict with the Python standard "
+            "library or installed packages. Rename these modules or place them under "
+            "a uniquely named package."
+        )
+    sys.path.insert(0, location)
+
+
 class ModuleUDFLoader(UDFLoader):
     """Loads a UDF from a Python module file (.py)."""
-
-    # Module names that are forbidden for UDFs because they conflict with
-    # modules already imported by the server process. Loading a user module
-    # with one of these names would overwrite the entry in sys.modules and
-    # could break the server itself.
-    _FORBIDDEN_MODULE_NAMES: frozenset = frozenset({
-        "argparse", "base64", "gc", "importlib", "inspect", "ipaddress",
-        "json", "sys", "os", "traceback", "logging", "time", "threading",
-        "pickle", "abc", "contextlib", "typing", "datetime", "enum",
-        "pathlib", "pandas", "pd", "pyarrow", "pa", "flight",
-        "logging.handlers",
-    })
-
-    # Class-level lock dictionary for thread-safe module imports
-    # Using RLock allows the same thread to acquire the lock multiple times
-
-    # Key for _import_locks: module_name only (not location)
-    # sys.modules is a global dict keyed by module name.
-    # we need to ensure that imports with the same module name
-    # do not interfere with each other across different threads,
-    # even if they come from different file paths.
-    _import_locks: Dict[str, threading.Lock] = {}
-    _import_locks_lock = threading.Lock()
-
-    # Key for _module_cache: location only
-    # since location already contains a unique function_id
-    _module_cache: Dict[str, Any] = {}
-    _module_cache_lock = threading.Lock()
-
-    @classmethod
-    def _get_import_lock(cls, module_name: str) -> threading.Lock:
-        """
-        Get or create an import lock for the given module namespace.
-
-        Uses double-checked locking pattern for optimal performance:
-        - Fast path: return existing lock without acquiring global lock
-        - Slow path: create new lock under global lock protection
-        """
-        # Lock by top-level package to avoid concurrent imports mutating shared
-        # parent entries in sys.modules. If we lock by full module name instead,
-        # pkg.mod.func1 and pkg.mod.func2 can import in parallel and race while
-        # initializing pkg/pkg.mod, causing flaky import failures (for example KeyError).
-        cache_key = module_name.split(".", 1)[0]
-
-        # Fast path: check without lock (read-only, safe for most cases)
-        if cache_key in cls._import_locks:
-            return cls._import_locks[cache_key]
-
-        # Slow path: create lock under protection
-        with cls._import_locks_lock:
-            # Double-check: another thread might have created it while we waited
-            if cache_key not in cls._import_locks:
-                cls._import_locks[cache_key] = threading.Lock()
-            return cls._import_locks[cache_key]
 
     def load(self) -> AdaptivePythonUDF:
         """
@@ -991,73 +1057,6 @@ class ModuleUDFLoader(UDFLoader):
 
         return package_name, module_name, func_name
 
-    @staticmethod
-    def _clear_modules_from_sys(full_module_name: str) -> None:
-        """Remove a module and all its ancestor packages from sys.modules.
-
-        To prevent the same module from being polluted by old caches
-        when loaded from different paths.
-        e.g., the pkg under path_a affecting the pkg.mdu_a under path_b,
-        the ancestor chain is cleared after each import.
-
-        This ensures that subsequent imports always start from a fresh state.
-        """
-        parts = full_module_name.split(".")
-        for i in range(len(parts)):
-            ancestor = ".".join(parts[: i + 1])
-            sys.modules.pop(ancestor, None)
-
-    def _get_or_import_module(self, location: str, full_module_name: str) -> Any:
-        """
-        Get module from cache or import it (thread-safe).
-
-        The cache is keyed by location alone, which already contains a unique
-        function_id assigned by the FE catalog.
-        """
-        # Reject module names that would shadow server-critical modules
-        top_level_name = full_module_name.split(".")[0]
-        if top_level_name in ModuleUDFLoader._FORBIDDEN_MODULE_NAMES:
-            raise ImportError(
-                f"Module name '{full_module_name}' is not allowed for UDFs "
-                f"because it conflicts with a module used by the server. "
-                f"Please rename your module to avoid shadowing built-in or "
-                f"server-critical modules."
-            )
-
-        cache_key = location
-
-        # Use a per-module lock to prevent race conditions during import
-        import_lock = ModuleUDFLoader._get_import_lock(full_module_name)
-
-        with import_lock:
-            # Fast path: check cache first
-            if cache_key in ModuleUDFLoader._module_cache:
-                cached_module = ModuleUDFLoader._module_cache[cache_key]
-                if cached_module is not None and (
-                    hasattr(cached_module, "__file__")
-                    or hasattr(cached_module, "__path__")
-                ):
-                    return cached_module
-                else:
-                    del ModuleUDFLoader._module_cache[cache_key]
-
-            self._clear_modules_from_sys(full_module_name)
-
-            with temporary_sys_path(location):
-                try:
-                    module = importlib.import_module(full_module_name)
-                    ModuleUDFLoader._module_cache[cache_key] = module
-                    # Evict from sys.modules so future imports from a
-                    # different location are not poisoned by this one.
-                    self._clear_modules_from_sys(full_module_name)
-                    return module
-                except Exception:
-                    # Clean up any partially-imported modules
-                    self._clear_modules_from_sys(full_module_name)
-                    if cache_key in ModuleUDFLoader._module_cache:
-                        del ModuleUDFLoader._module_cache[cache_key]
-                    raise
-
     def _extract_function(
         self, module: Any, func_name: str, module_name: str
     ) -> Callable:
@@ -1107,7 +1106,7 @@ class ModuleUDFLoader(UDFLoader):
             raise ImportError(f"Python file not found: {py_file}")
 
         try:
-            udf_module = self._get_or_import_module(location, module_name)
+            udf_module = importlib.import_module(module_name)
             return self._extract_function(udf_module, func_name, module_name)
         except (ImportError, AttributeError, TypeError) as e:
             raise ImportError(
@@ -1155,7 +1154,7 @@ class ModuleUDFLoader(UDFLoader):
 
         try:
             full_module_name = self._build_full_module_name(package_name, module_name)
-            udf_module = self._get_or_import_module(location, full_module_name)
+            udf_module = importlib.import_module(full_module_name)
             return self._extract_function(udf_module, func_name, full_module_name)
         except (ImportError, AttributeError, TypeError) as e:
             raise ImportError(
@@ -1648,6 +1647,9 @@ class FlightServer(flight.FlightServerBase):
         # cannot reuse a class loaded from old inline code.
         self.udaf_state_managers: Dict[str, UDAFStateManager] = {}
         self.udaf_managers_lock = threading.Lock()
+        self._binding_lock = threading.Lock()
+        self._bound_runtime_version: Optional[str] = None
+        self._bound_function_id: Optional[int] = None
 
     def _get_udaf_state_manager(
         self, python_udaf_meta: PythonUDFMeta
@@ -1679,33 +1681,6 @@ class FlightServer(flight.FlightServerBase):
             # Return the manager while holding the lock so a concurrent DROP cleanup
             # cannot pop the key between lookup and return.
             return manager
-
-    def _clear_udaf_state_cache_by_function_id(self, function_id: int) -> int:
-        """
-        Clear UDAF managers for a dropped function id.
-
-        DROP FUNCTION cache cleanup is asynchronous. The runtime key still includes
-        function_id for correctness, while this action detaches dropped functions
-        from the manager registry so new exchanges cannot reuse the old UDAF class.
-        """
-        prefix = f"{function_id}:"
-        cleared = 0
-
-        with self.udaf_managers_lock:
-            keys_to_remove = [
-                key for key in self.udaf_state_managers if key.startswith(prefix)
-            ]
-            for key in keys_to_remove:
-                # Do not clear manager.states here. An already-started Flight
-                # exchange may still hold this manager and continue with later
-                # SERIALIZE/FINALIZE/DESTROY calls for its place_ids.
-                self.udaf_state_managers.pop(key, None)
-                cleared += 1
-
-        if cleared:
-            gc.collect()
-
-        return cleared
 
     @staticmethod
     def parse_python_udf_meta(
@@ -1739,6 +1714,8 @@ class FlightServer(flight.FlightServerBase):
 
         input_schema = pa.ipc.read_schema(pa.BufferReader(input_binary))
         output_schema = pa.ipc.read_schema(pa.BufferReader(output_binary))
+        for field in list(input_schema) + list(output_schema):
+            validate_uuid_field(field)
 
         if len(output_schema) != 1:
             logging.error(
@@ -1763,6 +1740,28 @@ class FlightServer(flight.FlightServerBase):
         )
 
         return python_udf_meta
+
+    def _validate_process_binding(self, python_udf_meta: PythonUDFMeta) -> None:
+        """Bind once and reject requests for a different function id."""
+        with self._binding_lock:
+            if self._bound_function_id is None:
+                # Keep the original module names cached for lazy imports and UDAF pickle.
+                if python_udf_meta.udf_load_type == 1:
+                    configure_udf_module_path(python_udf_meta.location, python_udf_meta.symbol)
+                self._bound_runtime_version = python_udf_meta.runtime_version
+                self._bound_function_id = python_udf_meta.id
+                return
+
+            if self._bound_runtime_version != python_udf_meta.runtime_version:
+                raise ValueError(
+                    "Python process runtime mismatch: "
+                    f"bound={self._bound_runtime_version}, requested={python_udf_meta.runtime_version}"
+                )
+            if self._bound_function_id != python_udf_meta.id:
+                raise ValueError(
+                    "Python process function id mismatch: "
+                    f"bound={self._bound_function_id}, requested={python_udf_meta.id}"
+                )
 
     @staticmethod
     def check_schema(
@@ -2037,7 +2036,7 @@ class FlightServer(flight.FlightServerBase):
             raise RuntimeError(str(e)) from e
 
         return pa.RecordBatch.from_arrays(
-            [pa.array([result], type=output_type)], ["result"]
+            [build_output_array([result], output_type)], ["result"]
         )
 
     def _handle_udaf_reset(
@@ -2566,10 +2565,13 @@ class FlightServer(flight.FlightServerBase):
 
             all_results.append(row_outputs)
 
-        all_results = convert_python_to_arrow_value(all_results, expected_output_type)
+        all_results = [
+            [convert_python_to_arrow_value(value, expected_output_type) for value in row]
+            for row in all_results
+        ]
 
         try:
-            list_array = pa.array(all_results, type=pa.list_(expected_output_type))
+            list_array = build_output_array(all_results, pa.list_(expected_output_type))
         except Exception as e:
             logging.error(
                 "Failed to create ListArray: %s, element_type: %s",
@@ -2600,6 +2602,8 @@ class FlightServer(flight.FlightServerBase):
         if not python_udf_meta:
             raise ValueError("Invalid or missing metadata in descriptor")
 
+        self._validate_process_binding(python_udf_meta)
+
         if python_udf_meta.is_udf():
             self._handle_exchange_udf(python_udf_meta, reader, writer)
         elif python_udf_meta.is_udaf():
@@ -2608,134 +2612,6 @@ class FlightServer(flight.FlightServerBase):
             self._handle_exchange_udtf(python_udf_meta, reader, writer)
         else:
             raise ValueError(f"Unsupported client type: {python_udf_meta.client_type}")
-
-    def do_action(
-        self,
-        context: flight.ServerCallContext,
-        action: flight.Action,
-    ):
-        """
-        Handle Flight actions for cache management.
-
-        Supported actions:
-        - "clear_module_cache": Clear Python module cache for a specific location
-          Body: JSON with "location" field (the UDF cache directory path)
-        - "clear_udaf_state_cache": Clear UDAF runtime state for a dropped function id
-          Body: JSON with "function_id" field
-        """
-        action_type = action.type
-
-        if action_type == "clear_module_cache":
-            yield from self._handle_clear_module_cache(action.body.to_pybytes())
-        elif action_type == "clear_udaf_state_cache":
-            yield from self._handle_clear_udaf_state_cache(action.body.to_pybytes())
-        else:
-            raise flight.FlightUnavailableError(f"Unknown action: {action_type}")
-
-    def _handle_clear_udaf_state_cache(self, body: bytes):
-        """
-        Clear cached UDAF state managers for a dropped function id.
-        """
-        try:
-            params = json.loads(body.decode("utf-8"))
-            function_id = int(params["function_id"])
-
-            cleared_managers = self._clear_udaf_state_cache_by_function_id(function_id)
-
-            result = {
-                "success": True,
-                "cleared_managers": cleared_managers,
-                "function_id": function_id,
-            }
-            yield flight.Result(json.dumps(result).encode("utf-8"))
-
-        except Exception as e:
-            logging.error("clear_udaf_state_cache failed: %s", e)
-            yield flight.Result(json.dumps({
-                "success": False,
-                "error": str(e)
-            }).encode("utf-8"))
-
-    def _handle_clear_module_cache(self, body: bytes):
-        """
-        Clear Python module cache for a specific UDF location.
-
-        This removes modules from sys.modules that were loaded from the specified
-        location, allowing fresh imports when a new UDF with the same module name
-        is created.
-        """
-        try:
-            params = json.loads(body.decode("utf-8"))
-            location = params.get("location", "")
-
-            if not location:
-                yield flight.Result(b'{"success": false, "error": "empty location"}')
-                return
-
-            cleared_modules = self._clear_modules_from_location(location)
-
-            result = {
-                "success": True,
-                "cleared_modules": cleared_modules,
-                "location": location,
-            }
-            yield flight.Result(json.dumps(result).encode("utf-8"))
-
-        except Exception as e:
-            logging.error("clear_module_cache failed: %s", e)
-            yield flight.Result(json.dumps({
-                "success": False,
-                "error": str(e)
-            }).encode("utf-8"))
-
-    def _clear_modules_from_location(self, location: str) -> list:
-        """
-        Clear module cache for the given location.
-
-        Acquires per-module import locks to ensure no concurrent import is
-        in progress for the modules being cleared, preventing race conditions
-        where sys.modules entries are removed mid-import.
-
-        Returns list of cleared module names.
-        """
-        cleared = []
-
-        with ModuleUDFLoader._module_cache_lock:
-            keys_to_remove = [
-                key for key in ModuleUDFLoader._module_cache
-                if key[0] == location
-            ]
-
-        # For each module, acquire its import lock before clearing.
-        # This ensures no concurrent _get_or_import_module is in progress
-        # for this (location, module_name) pair.
-        for key in keys_to_remove:
-            _, module_name = key
-            import_lock = ModuleUDFLoader._get_import_lock(module_name)
-
-            with import_lock:
-                with ModuleUDFLoader._module_cache_lock:
-                    if key in ModuleUDFLoader._module_cache:
-                        del ModuleUDFLoader._module_cache[key]
-
-                modules_to_remove = [
-                    name for name, mod in sys.modules.items()
-                    if name == module_name or name.startswith(module_name + ".")
-                    or (
-                        hasattr(mod, "__file__") and mod.__file__ is not None
-                        and mod.__file__.startswith(location)
-                    )
-                ]
-                for mod_name in modules_to_remove:
-                    del sys.modules[mod_name]
-                    if mod_name not in cleared:
-                        cleared.append(mod_name)
-
-                if module_name not in cleared:
-                    cleared.append(module_name)
-
-        return cleared
-
 
 class UDAFOperationType(Enum):
     """Enum representing UDAF operation types."""
@@ -2789,7 +2665,6 @@ def main(unix_socket_path: str) -> None:
 
         # Start unified server that handles UDF, UDAF, and UDTF
         server = FlightServer(ServerState.unix_socket_path)
-
         print(ServerState.PYTHON_SERVER_START_SUCCESS_MSG, flush=True)
         logging.info(
             "##### PYTHON UDF/UDAF/UDTF SERVER STARTED AT %s #####", datetime.now()

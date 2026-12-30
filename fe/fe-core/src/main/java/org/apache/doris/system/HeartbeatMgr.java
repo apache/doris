@@ -19,6 +19,8 @@ package org.apache.doris.system;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FsBroker;
+import org.apache.doris.catalog.TokenManager;
+import org.apache.doris.cloud.proto.Cloud.ClusterStatus;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -48,6 +50,7 @@ import org.apache.doris.thrift.TFrontendPingFrontendRequest;
 import org.apache.doris.thrift.TFrontendPingFrontendResult;
 import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
 import org.apache.doris.thrift.THeartbeatResult;
+import org.apache.doris.thrift.TInternalToken;
 import org.apache.doris.thrift.TMasterInfo;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPaloBrokerService;
@@ -60,13 +63,18 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -74,12 +82,29 @@ import java.util.concurrent.atomic.AtomicReference;
  * For now, it will send heartbeat to all Frontends, Backends and Brokers
  */
 public class HeartbeatMgr extends MasterDaemon {
+    // How long a BE heartbeat waits for the DNS lookup it asks for. A resolver answers in milliseconds, and one that
+    // does not must not hold the round, which waits for every handler before journaling. The lookup goes on.
+    static final long BE_DNS_REFRESH_WAIT_MS = 1000;
+
     private static final Logger LOG = LogManager.getLogger(HeartbeatMgr.class);
 
     private final ExecutorService executor;
     private SystemInfoService nodeMgr;
     private HeartbeatFlags heartbeatFlags;
     private final ExecutorService abortTxnExecutor;
+    private final ExecutorService changelogTtlExecutor;
+    private final AtomicBoolean changelogTtlRefreshPending = new AtomicBoolean();
+
+    private record BackendHeartbeatAddress(TNetworkAddress address, String peerHost) {
+    }
+
+    private final Map<Long, BackendHeartbeatAddress> backendHeartbeatAddresses = Maps.newConcurrentMap();
+    private long lastChangelogTtlRefreshMs;
+
+    private record PersistedTokens(TokenManager.Snapshot snapshot, long timeMs) {
+    }
+
+    private volatile PersistedTokens persistedTokens;
 
     private static volatile AtomicReference<TMasterInfo> masterInfo = new AtomicReference<>();
 
@@ -90,10 +115,14 @@ public class HeartbeatMgr extends MasterDaemon {
                 Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
         this.abortTxnExecutor = ThreadPoolManager.newDaemonFixedThreadPool(1,
                 Config.heartbeat_mgr_blocking_queue_size, "abort-txn-executor", needRegisterMetric);
+        // ATTN(changelog-rename): formerly "row-binlog-ttl-reference"
+        this.changelogTtlExecutor = ThreadPoolManager.newDaemonFixedThreadPool(1, 1,
+                "changelog-ttl-reference", needRegisterMetric);
         this.heartbeatFlags = new HeartbeatFlags();
     }
 
     public void setMaster(int clusterId, String token, long epoch) {
+        persistedTokens = null;
         TMasterInfo tMasterInfo = new TMasterInfo(
                 new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port), clusterId, epoch);
         tMasterInfo.setToken(token);
@@ -109,6 +138,24 @@ public class HeartbeatMgr extends MasterDaemon {
         masterInfo.set(tMasterInfo);
     }
 
+    // Called by the dedicated refresh worker, never by a heartbeat sender. The CAS discards
+    // a result acquired across a master transition (setMaster replaces the object).
+    public static boolean refreshChangelogTtlReferenceTso() {
+        TMasterInfo before = masterInfo.get();
+        if (before == null || !Config.enable_feature_changelog) {
+            return false;
+        }
+        try {
+            long tso = Env.getCurrentTSOService().getTSO();
+            TMasterInfo after = new TMasterInfo(before);
+            after.setChangelogTtlReferenceTso(Math.max(before.getChangelogTtlReferenceTso(), tso));
+            return masterInfo.compareAndSet(before, after);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to refresh changelog TTL reference; keep previous boundary", e);
+            return false;
+        }
+    }
+
     /**
      * At each round:
      * 1. send heartbeat to all nodes
@@ -116,6 +163,19 @@ public class HeartbeatMgr extends MasterDaemon {
      */
     @Override
     protected void runAfterCatalogReady() {
+        long now = System.currentTimeMillis();
+        if (now - lastChangelogTtlRefreshMs >= 15000 && changelogTtlRefreshPending.compareAndSet(false, true)) {
+            lastChangelogTtlRefreshMs = now;
+            changelogTtlExecutor.submit(() -> {
+                try {
+                    if (Env.getCurrentEnv().isMaster()) {
+                        refreshChangelogTtlReferenceTso();
+                    }
+                } finally {
+                    changelogTtlRefreshPending.set(false);
+                }
+            });
+        }
         if (Config.isCloudMode() && masterInfo.get() != null) {
             masterInfo.get().setMetaServiceEndpoint(Config.meta_service_endpoint);
         }
@@ -130,13 +190,14 @@ public class HeartbeatMgr extends MasterDaemon {
             LOG.warn("can not get backends", e);
             return;
         }
+        List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
+        clearRemovedBackendHeartbeatPools();
         for (Backend backend : bes) {
             BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
             hbResponses.add(executor.submit(handler));
         }
 
         // send frontend heartbeat
-        List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
         for (Frontend frontend : frontends) {
             FrontendHeartbeatHandler handler = new FrontendHeartbeatHandler(frontend,
                     Env.getCurrentEnv().getClusterId(),
@@ -162,7 +223,8 @@ public class HeartbeatMgr extends MasterDaemon {
         for (Future<HeartbeatResponse> future : hbResponses) {
             boolean isChanged = false;
             try {
-                // the heartbeat rpc's timeout is 5 seconds, so we will not be blocked here very long.
+                // Heartbeat RPCs use heartbeat_interval_second as their socket timeout, and a BE handler waits for
+                // each of its DNS lookups at most BE_DNS_REFRESH_WAIT_MS.
                 HeartbeatResponse response = future.get();
                 if (response.getStatus() != HbStatus.OK) {
                     LOG.warn("get bad heartbeat response: {}", response);
@@ -170,6 +232,14 @@ public class HeartbeatMgr extends MasterDaemon {
                 isChanged = handleHbResponse(response, false);
 
                 if (isChanged) {
+                    if (response instanceof BackendHbResponse) {
+                        BackendHbResponse backendResponse = (BackendHbResponse) response;
+                        Backend backend = nodeMgr.getBackend(backendResponse.getBeId());
+                        // A backend can be removed while the asynchronous heartbeat is in flight.
+                        if (backend != null) {
+                            response = backend.heartbeatForJournal(backendResponse);
+                        }
+                    }
                     hbPackage.addHbResponse(response);
                 }
             } catch (InterruptedException | ExecutionException e) {
@@ -177,7 +247,22 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         } // end for all results
 
-        Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
+        Env env = Env.getCurrentEnv();
+        TokenManager.Snapshot snapshot = env.getTokenManager().getSnapshot();
+        hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveToken().getTokenId());
+        env.getEditLog().logHeartbeat(hbPackage);
+        // Repeated heartbeat logs must not restart the same snapshot's propagation delay.
+        if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
+            persistedTokens = new PersistedTokens(snapshot, System.currentTimeMillis());
+        }
+        env.getTokenManager().advance(env);
+    }
+
+    // Wall-clock milliseconds of the snapshot's first successful heartbeat-round log write in this Master term.
+    public OptionalLong getTokenPersistTimeMs(TokenManager.Snapshot snapshot) {
+        PersistedTokens persisted = persistedTokens;
+        return persisted != null && persisted.snapshot() == snapshot
+                ? OptionalLong.of(persisted.timeMs()) : OptionalLong.empty();
     }
 
     private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {
@@ -195,7 +280,22 @@ public class HeartbeatMgr extends MasterDaemon {
                 Backend be = nodeMgr.getBackend(hbResponse.getBeId());
                 if (be != null) {
                     long oldStartTime = be.getLastStartTime();
+                    int oldBePort = be.getBePort();
+                    boolean wasAlive = be.isAlive();
                     boolean isChanged = be.handleHbResponse(hbResponse, isReplay);
+                    if (!Env.isCheckpointThread()) {
+                        // A successful retry can reach a new process without a BAD heartbeat.
+                        boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
+                        if (restarted || hbResponse.getStatus() != HbStatus.OK) {
+                            // The idle clients are keyed by the port of the previous process. A new process can
+                            // report another one, e.g. 9060 -> 9070, which handleHbResponse has already stored.
+                            ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), oldBePort));
+                        }
+                        // Serving followers replay heartbeats but never send their own.
+                        if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {
+                            Env.getCurrentEnv().getDnsCache().refreshAsync(be.getHost());
+                        }
+                    }
                     if (DebugPointUtil.isEnable("HeartbeatMgr.abortTxnWhenCoordinateBeDown")) {
                         submitAbortTxnTaskByExecutor(() -> Env.getCurrentGlobalTransactionMgr()
                                     .abortTxnWhenCoordinateBeDown(be.getId(), be.getHost(), 100), "down");
@@ -215,11 +315,13 @@ public class HeartbeatMgr extends MasterDaemon {
                                     "restart");
                         }
                     } else {
-                        // invalid all connections cached in ClientPool
-                        ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), be.getBePort()));
-                        if (!isReplay && System.currentTimeMillis() - be.getLastUpdateMs()
-                                >= Config.abort_txn_after_lost_heartbeat_time_second * 1000L
-                                && be.getLastUpdateMs() > 0) {
+                        long lostTimeMs = System.currentTimeMillis() - be.getLastUpdateMs();
+                        long timeoutMs = Config.abort_txn_after_lost_heartbeat_time_second * 1000L;
+                        boolean nonNormalCloudCluster = Config.isCloudMode()
+                                && !ClusterStatus.NORMAL.name().equals(be.getCloudClusterStatus());
+                        // Bound repeated MS scans for inactive clusters to [timeoutMs, 2 * timeoutMs).
+                        if (!isReplay && be.getLastUpdateMs() > 0 && lostTimeMs >= timeoutMs
+                                && (!nonNormalCloudCluster || lostTimeMs < 2 * timeoutMs)) {
                             submitAbortTxnTaskByExecutor(() -> Env.getCurrentGlobalTransactionMgr()
                                     .abortTxnWhenCoordinateBeDown(be.getId(), be.getHost(), 100), "down");
                         }
@@ -268,8 +370,19 @@ public class HeartbeatMgr extends MasterDaemon {
         }
     }
 
+    void clearRemovedBackendHeartbeatPools() {
+        backendHeartbeatAddresses.entrySet().removeIf(entry -> {
+            // Removed BEs will never borrow again, so their idle connections must be closed here.
+            if (nodeMgr.getBackend(entry.getKey()) == null) {
+                ClientPool.backendHeartbeatPool.clearPool(entry.getValue().address(), entry.getValue().peerHost());
+                return true;
+            }
+            return false;
+        });
+    }
+
     // backend heartbeat
-    private class BackendHeartbeatHandler implements Callable<HeartbeatResponse> {
+    class BackendHeartbeatHandler implements Callable<HeartbeatResponse> {
         private Backend backend;
         private List<TFrontendInfo> feInfos;
 
@@ -280,28 +393,52 @@ public class HeartbeatMgr extends MasterDaemon {
 
         @Override
         public HeartbeatResponse call() {
+            if (!backend.isAlive()) {
+                // A dead BE may be a Pod that came back under a new IP: look it up before dialing the old one.
+                refreshAddress();
+            }
             HeartbeatResponse response = pingOnce();
             // We ping twice here to avoid immediately failure due to connection reset.
             if (response.getStatus() != HbStatus.OK) {
+                refreshAddress();
                 response = pingOnce();
             }
             return response;
+        }
+
+        private void refreshAddress() {
+            if (Config.enable_fqdn_mode && !FeConstants.runningUnitTest) {
+                Env.getCurrentEnv().getDnsCache().refreshAndWait(backend.getHost(), BE_DNS_REFRESH_WAIT_MS);
+            }
         }
 
         private HeartbeatResponse pingOnce() {
             long backendId = backend.getId();
             HeartbeatService.Client client = null;
 
-            TNetworkAddress beAddr = new TNetworkAddress(backend.getHost(), backend.getHeartbeatPort());
+            String peerHost = backend.getHost();
+            TNetworkAddress beAddr = new TNetworkAddress(peerHost, backend.getHeartbeatPort());
             boolean ok = false;
             try {
                 TMasterInfo copiedMasterInfo = new TMasterInfo(masterInfo.get());
+                long epoch = copiedMasterInfo.getEpoch();
                 copiedMasterInfo.setBackendIp(backend.getHost());
                 long flags = heartbeatFlags.getHeartbeatFlags();
                 copiedMasterInfo.setHeartbeatFlags(flags);
                 copiedMasterInfo.setBackendId(backendId);
                 copiedMasterInfo.setFrontendInfos(feInfos);
-                copiedMasterInfo.setAuthToken(Env.getCurrentEnv().getTokenManager().acquireToken());
+                TokenManager.Snapshot tokens = Env.getCurrentEnv().getTokenManager().getSnapshot();
+                if (tokens == null || epoch != Env.getCurrentEnv().getEpoch()) {
+                    throw new UserException("Internal tokens are not initialized for this Master epoch");
+                }
+                List<TInternalToken> thriftTokens = new ArrayList<>();
+                for (TokenManager.TokenEntry entry : tokens.getTokens()) {
+                    thriftTokens.add(new TInternalToken().setTokenId(entry.getTokenId()).setToken(entry.getToken()));
+                }
+                copiedMasterInfo.setTokens(thriftTokens);
+                TokenManager.TokenEntry activeToken = tokens.getActiveToken();
+                copiedMasterInfo.setActiveSigningTokenId(activeToken.getTokenId());
+                copiedMasterInfo.setAuthToken(activeToken.getToken());
                 if (Config.isCloudMode()) {
                     String cloudUniqueId = backend.getTagMap().get(Tag.CLOUD_UNIQUE_ID);
                     copiedMasterInfo.setCloudUniqueId(cloudUniqueId);
@@ -317,7 +454,23 @@ public class HeartbeatMgr extends MasterDaemon {
                 }
                 THeartbeatResult result;
                 if (!FeConstants.runningUnitTest) {
-                    client = ClientPool.backendHeartbeatPool.borrowObject(beAddr);
+                    if (Config.enable_fqdn_mode) {
+                        String realIp = Env.getCurrentEnv().getDnsCache().get(peerHost);
+                        // DNSCache returns an empty address when the first lookup fails.
+                        if (realIp.isEmpty()) {
+                            throw new UnknownHostException("Failed to resolve hostname: " + peerHost);
+                        }
+                        beAddr = new TNetworkAddress(realIp, backend.getHeartbeatPort());
+                    }
+                    BackendHeartbeatAddress endpoint = new BackendHeartbeatAddress(beAddr, peerHost);
+                    BackendHeartbeatAddress previousAddress = backendHeartbeatAddresses.put(backendId, endpoint);
+                    // A reused Pod IP can lead to a healthy connection to the wrong BE, even when
+                    // its heartbeat succeeds. Switch pools as soon as DNSCache observes the new IP.
+                    if (previousAddress != null && !previousAddress.equals(endpoint)) {
+                        ClientPool.backendHeartbeatPool.clearPool(
+                                previousAddress.address(), previousAddress.peerHost());
+                    }
+                    client = ClientPool.backendHeartbeatPool.borrowObject(beAddr, peerHost);
                     result = client.heartbeat(copiedMasterInfo);
                 } else {
                     // Mocked result
@@ -341,7 +494,6 @@ public class HeartbeatMgr extends MasterDaemon {
                     result.getStatus().addToErrorMsgs("debug point HeartbeatMgr.deadBeIds set dead be");
                 }
 
-                ok = true;
                 if (result.getStatus().getStatusCode() == TStatusCode.OK) {
                     TBackendInfo tBackendInfo = result.getBackendInfo();
                     int bePort = tBackendInfo.getBePort();
@@ -361,7 +513,7 @@ public class HeartbeatMgr extends MasterDaemon {
                     long beStartTime = tBackendInfo.getBeStartTime();
                     String nodeRole = Tag.VALUE_MIX;
                     if (tBackendInfo.isSetBeNodeRole()) {
-                        nodeRole = tBackendInfo.getBeNodeRole();
+                        nodeRole = tBackendInfo.getBeNodeRole().toLowerCase(Locale.ROOT);
                     }
 
                     long fragmentNum = tBackendInfo.getFragmentExecutingCount();
@@ -372,9 +524,21 @@ public class HeartbeatMgr extends MasterDaemon {
                         isShutDown = tBackendInfo.isIsShutdown();
                     }
                     long beMemory = tBackendInfo.isSetBeMem() ? tBackendInfo.getBeMem() : 0;
-                    return new BackendHbResponse(backendId, bePort, httpPort, brpcPort,
+                    BackendHbResponse response = new BackendHbResponse(backendId, bePort, httpPort, brpcPort,
                             System.currentTimeMillis(), beStartTime, version, nodeRole,
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
+                    response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
+                            && tBackendInfo.isSupportsPaimonRustReader());
+                    response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()
+                            && tBackendInfo.isSupportsNativeFileEncryption());
+                    response.setLanceApproxModeSupported(tBackendInfo.isSetSupportsLanceApproxMode()
+                            && tBackendInfo.isSupportsLanceApproxMode());
+                    response.setNativeFileEncryptionVersion(tBackendInfo.isSetNativeFileEncryptionVersion()
+                            ? tBackendInfo.getNativeFileEncryptionVersion() : 0);
+                    response.setNativeAvroReaderSupported(tBackendInfo.isSetSupportsNativeAvroReader()
+                            && tBackendInfo.isSupportsNativeAvroReader());
+                    ok = true;
+                    return response;
                 } else {
                     return new BackendHbResponse(backendId, backend.getHost(), backend.getLastUpdateMs(),
                             result.getStatus().getErrorMsgs().isEmpty()
@@ -387,9 +551,11 @@ public class HeartbeatMgr extends MasterDaemon {
             } finally {
                 if (client != null) {
                     if (ok) {
-                        ClientPool.backendHeartbeatPool.returnObject(beAddr, client);
+                        ClientPool.backendHeartbeatPool.returnObject(beAddr, client, peerHost);
                     } else {
-                        ClientPool.backendHeartbeatPool.invalidateObject(beAddr, client);
+                        // Identity errors are normal RPC replies. Reusing that socket would keep
+                        // contacting the wrong BE after DNS has converged.
+                        ClientPool.backendHeartbeatPool.invalidateObject(beAddr, client, peerHost);
                     }
                 }
             }
@@ -503,7 +669,10 @@ public class HeartbeatMgr extends MasterDaemon {
         }
     }
 
-    public void replayHearbeat(HbPackage hbPackage) {
+    public void replayHearbeat(HbPackage hbPackage, Env env) {
+        if (hbPackage.getTokens() != null || hbPackage.getActiveSigningTokenId() != null) {
+            env.getTokenManager().replay(hbPackage.getTokens(), hbPackage.getActiveSigningTokenId());
+        }
         for (HeartbeatResponse hbResult : hbPackage.getHbResults()) {
             handleHbResponse(hbResult, true);
         }

@@ -27,6 +27,7 @@
 
 #include "cloud/config.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "util/thread.h"
 #include "util/time.h"
 
@@ -152,13 +153,12 @@ TableRpcQpsRegistry::TableRpcQpsRegistry(std::chrono::milliseconds cleanup_inter
           _cleanup_stop_latch(1) {
     DORIS_CHECK_GT(_cleanup_interval.count(), 0);
     DORIS_CHECK_GE(_inactive_timeout.count(), 0);
+}
 
-    auto st = Thread::create(
-            "TableRpcQpsRegistry", "cleanup_thread", [this]() { this->_cleanup_thread_callback(); },
+Status TableRpcQpsRegistry::start_cleanup_thread() {
+    return Thread::create(
+            "TableRpcQpsRegistry", "cleanup_thread", [this]() { _cleanup_thread_callback(); },
             &_cleanup_thread);
-    if (!st.ok()) {
-        LOG(WARNING) << "[ms-throttle] failed to create table QPS registry cleanup thread: " << st;
-    }
 }
 
 TableRpcQpsRegistry::~TableRpcQpsRegistry() {
@@ -465,18 +465,20 @@ MSBackpressureHandler::MSBackpressureHandler(TableRpcQpsRegistry* qps_registry,
             .downgrade_after_ticks = config::ms_backpressure_downgrade_interval_ms,
     };
     _coordinator = std::make_unique<RpcThrottleCoordinator>(coordinator_params);
+}
 
-    auto st = Thread::create(
-            "MSBackpressureHandler", "tick_thread", [this]() { this->_tick_thread_callback(); },
-            &_tick_thread);
-    if (!st.ok()) {
-        LOG(WARNING) << "[ms-throttle] failed to create tick thread: " << st;
-    } else {
-        LOG(INFO) << "[ms-throttle] handler started: upgrade_cooldown="
-                  << config::ms_backpressure_upgrade_interval_ms
-                  << "ms, downgrade_interval=" << config::ms_backpressure_downgrade_interval_ms
-                  << "ms";
-    }
+Status MSBackpressureHandler::start_tick_thread() {
+    std::shared_ptr<Thread> thread;
+    RETURN_IF_ERROR(
+            SYNC_POINT_HOOK_RETURN_VALUE(Thread::create(
+                                                 "MSBackpressureHandler", "tick_thread",
+                                                 [this]() { _tick_thread_callback(); }, &thread),
+                                         "MSBackpressureHandler::start_tick_thread", &thread));
+    _tick_thread = std::move(thread);
+    LOG(INFO) << "[ms-throttle] handler started: upgrade_cooldown="
+              << config::ms_backpressure_upgrade_interval_ms
+              << "ms, downgrade_interval=" << config::ms_backpressure_downgrade_interval_ms << "ms";
+    return Status::OK();
 }
 
 MSBackpressureHandler::~MSBackpressureHandler() {

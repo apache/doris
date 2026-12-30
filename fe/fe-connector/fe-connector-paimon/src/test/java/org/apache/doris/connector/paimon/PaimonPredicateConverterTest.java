@@ -18,12 +18,17 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLike;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.IsNull;
@@ -35,8 +40,10 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -65,6 +72,74 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
+    public void integerPredicatesMustPreserveLiteralValues() {
+        RowType type = RowType.builder().field("tiny", DataTypes.TINYINT()).field("small", DataTypes.SMALLINT())
+                .field("i", DataTypes.INT()).field("big", DataTypes.BIGINT()).field("pt", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("pt", ANY), ConnectorLiteral.ofInt(7));
+        for (int i = 0; i < 4; i++) {
+            int bits = 8 << i;
+            String name = type.getFieldNames().get(i);
+            ConnectorColumnRef col = new ConnectorColumnRef(name, ANY);
+            BigDecimal limit = BigDecimal.valueOf(2).pow(bits - 1);
+            for (BigDecimal value : Arrays.asList(limit, limit.negate().subtract(BigDecimal.ONE),
+                    new BigDecimal("-1.5"), new BigDecimal("1.5"))) {
+                ConnectorLiteral literal = ConnectorLiteral.ofDecimal(value, value.precision(), value.scale());
+                for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                    ConnectorComparison cmp = new ConnectorComparison(op, col, literal);
+                    Assertions.assertTrue(converter.convert(cmp).isEmpty(), name + " " + op + " " + value);
+                    Assertions.assertEquals(converter.convert(partition),
+                            converter.convert(new ConnectorAnd(Arrays.asList(partition, cmp))));
+                    Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(partition, cmp))).isEmpty());
+                }
+                for (boolean negated : new boolean[] {true, false}) {
+                    Assertions.assertTrue(converter.convert(new ConnectorIn(col,
+                            Arrays.asList(ConnectorLiteral.ofInt(0), literal), negated)).isEmpty());
+                }
+            }
+            for (long bound : new long[] {limit.negate().longValueExact(),
+                    limit.subtract(BigDecimal.ONE).longValueExact()}) {
+                Assertions.assertEquals(1, convertEq(type, name, bound).size());
+            }
+        }
+        Assertions.assertTrue(convertEq(type, "tiny", 128L).isEmpty());
+        Assertions.assertTrue(convertEq(type, "i", Long.MIN_VALUE).isEmpty());
+        Assertions.assertTrue(convertEq(type, "big", Double.NaN).isEmpty());
+    }
+
+    @Test
+    public void nullLikePatternStaysResidual() {
+        Assertions.assertTrue(convertLike(null).isEmpty());
+    }
+
+    @Test
+    public void signedZeroPredicatesCannotPruneTheOppositeSign() {
+        RowType type = RowType.builder().field("d", DataTypes.DOUBLE()).field("id", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        ConnectorComparison safe = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ANY), ConnectorLiteral.ofInt(7));
+        for (double zero : new double[] {-0.0d, 0.0d}) {
+            ConnectorLiteral literal = ConnectorLiteral.ofDouble(zero);
+            for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                ConnectorComparison cmp = new ConnectorComparison(op, d, literal);
+                Assertions.assertTrue(converter.convert(cmp).isEmpty(), op.toString());
+                Assertions.assertEquals(converter.convert(safe),
+                        converter.convert(new ConnectorAnd(Arrays.asList(cmp, safe))));
+                Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(cmp, safe))).isEmpty());
+            }
+            for (boolean negated : new boolean[] {true, false}) {
+                Assertions.assertTrue(converter.convert(new ConnectorIn(d,
+                        Arrays.asList(ConnectorLiteral.ofDouble(1), literal), negated)).isEmpty());
+            }
+        }
+        for (double nonzero : new double[] {-Double.MIN_VALUE, Double.MIN_VALUE, -1, 1}) {
+            Assertions.assertEquals(1, convertEq(type, "d", nonzero).size());
+        }
+    }
+
+    @Test
     public void ntzPushedWithUtcSemantics() {
         RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP()).build();
         LocalDateTime literal = LocalDateTime.of(2021, 3, 14, 1, 59, 26);
@@ -86,6 +161,88 @@ public class PaimonPredicateConverterTest {
         LeafPredicate leaf = (LeafPredicate) predicates.get(0);
         Assertions.assertEquals(Timestamp.fromEpochMillis(expectedMillis), leaf.literals().get(0),
                 "NTZ literal must be the wall clock converted via fixed UTC (legacy GMT parity)");
+    }
+
+    @Test
+    public void ntzPushPreservesMicroseconds() {
+        RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP(6)).build();
+        LocalDateTime literal = LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_456_000);
+
+        List<Predicate> predicates = convertEq(rowType, "ts", literal);
+
+        LeafPredicate leaf = (LeafPredicate) predicates.get(0);
+        Assertions.assertEquals(Timestamp.fromLocalDateTime(literal), leaf.literals().get(0),
+                "an NTZ predicate literal must retain precision below one millisecond");
+    }
+
+    @Test
+    public void precisionRepairDropsOnlyTimestampPredicates() {
+        RowType rowType = RowType.builder()
+                .field("id", DataTypes.INT())
+                .field("ts", DataTypes.TIMESTAMP(6))
+                .build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType, true);
+
+        ConnectorComparison idComparison = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ANY),
+                new ConnectorLiteral(ANY, 7));
+        ConnectorComparison timestampComparison = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, new ConnectorColumnRef("ts", ANY),
+                new ConnectorLiteral(ANY, LocalDateTime.of(2025, 1, 1, 0, 0)));
+
+        Assertions.assertEquals(1, converter.convert(idComparison).size(),
+                "non-timestamp predicates must remain pushable during precision repair");
+        Assertions.assertTrue(converter.convert(timestampComparison).isEmpty(),
+                "timestamp predicates must remain Doris residuals during precision repair");
+    }
+
+    @Test
+    public void precisionRepairKeepsSafeAndSiblingsButNotMixedOr() {
+        RowType rowType = RowType.builder()
+                .field("id", DataTypes.INT())
+                .field("ts", DataTypes.TIMESTAMP(6))
+                .build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType, true);
+        ConnectorComparison idComparison = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ANY),
+                new ConnectorLiteral(ANY, 7));
+        ConnectorComparison timestampComparison = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, new ConnectorColumnRef("ts", ANY),
+                new ConnectorLiteral(ANY, LocalDateTime.of(2025, 1, 1, 0, 0)));
+
+        Assertions.assertEquals(1, converter.convert(new ConnectorAnd(
+                Arrays.asList(idComparison, timestampComparison))).size(),
+                "a safe AND sibling must remain available for file pruning");
+        Assertions.assertTrue(converter.convert(new ConnectorOr(
+                Arrays.asList(idComparison, timestampComparison))).isEmpty(),
+                "a mixed OR must remain a residual instead of narrowing the result set");
+    }
+
+    @Test
+    public void nanosecondTimestampComparisonsRemainResidual() {
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorColumnRef ts = new ConnectorColumnRef("ts", type);
+        ConnectorLiteral first = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456789");
+        ConnectorLiteral second = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456788");
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("part", ANY), ConnectorLiteral.ofInt(1));
+        for (int precision : new int[] {7, 8, 9}) {
+            RowType rowType = RowType.builder().field("part", DataTypes.INT())
+                    .field("ts", DataTypes.TIMESTAMP(precision)).build();
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+            ConnectorLiteral typed = new ConnectorLiteral(type, LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123456789));
+            for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
+                Assertions.assertTrue(converter.convert(new ConnectorComparison(operator, ts, typed)).isEmpty());
+            }
+            for (boolean negated : new boolean[] {false, true}) {
+                ConnectorIn in = new ConnectorIn(ts, Arrays.asList(first, second), negated);
+                Assertions.assertTrue(converter.convert(in).isEmpty());
+                Predicate pushed = single(converter.convert(new ConnectorAnd(Arrays.asList(partition, in))));
+                Assertions.assertTrue(pushed.test(GenericRow.of(1, null)));
+                Assertions.assertFalse(pushed.test(GenericRow.of(0, null)));
+                Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(partition, in))).isEmpty());
+            }
+        }
     }
 
     @Test
@@ -146,6 +303,47 @@ public class PaimonPredicateConverterTest {
         LeafPredicate leaf = (LeafPredicate) predicates.get(0);
         Assertions.assertEquals(42, leaf.literals().get(0),
                 "the INT literal must be carried through unchanged");
+    }
+
+    @Test
+    public void plainStringRangeAndInListPredicatesArePushed() {
+        RowType rowType = RowType.builder()
+                .field("id", DataTypes.INT())
+                .field("code", DataTypes.STRING())
+                .build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ConnectorColumnRef id = new ConnectorColumnRef("id", ANY);
+        ConnectorColumnRef code = new ConnectorColumnRef("code", ANY);
+        List<ConnectorExpression> oneAndTwo = Arrays.asList(ConnectorLiteral.ofInt(1), ConnectorLiteral.ofInt(2));
+
+        // WHY: Paimon declares supportsCastPredicatePushdown() = false, so the engine keeps every conjunct that
+        // contains a CAST in Doris and this converter never sees one (PluginDrivenScanNodeCastPredicateTest).
+        // The plain shapes branch-4.x checked next to its CAST cases (#67933) must still be pushed, otherwise
+        // the conservative CAST rule would have turned into "push nothing". The predicates are checked by
+        // evaluating them on rows, since paimon may build IN as an OR of equalities.
+        // MUTATION: dropping string equality, GT or IN support from the converter -> empty result -> red.
+        Predicate stringEquality = single(converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, code, ConnectorLiteral.ofString("5"))));
+        Assertions.assertTrue(stringEquality.test(GenericRow.of(1, BinaryString.fromString("5"))));
+        Assertions.assertFalse(stringEquality.test(GenericRow.of(1, BinaryString.fromString("05"))));
+
+        Predicate greaterThan = single(converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.GT, id, ConnectorLiteral.ofInt(1))));
+        Assertions.assertTrue(greaterThan.test(GenericRow.of(2, BinaryString.fromString("x"))));
+        Assertions.assertFalse(greaterThan.test(GenericRow.of(1, BinaryString.fromString("x"))));
+
+        Predicate in = single(converter.convert(new ConnectorIn(id, oneAndTwo, false)));
+        Assertions.assertTrue(in.test(GenericRow.of(2, BinaryString.fromString("x"))));
+        Assertions.assertFalse(in.test(GenericRow.of(3, BinaryString.fromString("x"))));
+
+        Predicate notIn = single(converter.convert(new ConnectorIn(id, oneAndTwo, true)));
+        Assertions.assertTrue(notIn.test(GenericRow.of(3, BinaryString.fromString("x"))));
+        Assertions.assertFalse(notIn.test(GenericRow.of(2, BinaryString.fromString("x"))));
+    }
+
+    private static Predicate single(List<Predicate> predicates) {
+        Assertions.assertEquals(1, predicates.size(), "the predicate must be pushed as one paimon predicate");
+        return predicates.get(0);
     }
 
     // ---------- null-safe equality (<=>) ----------

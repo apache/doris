@@ -18,31 +18,34 @@
 #include "format_v2/json/json_reader.h"
 
 #include <rapidjson/document.h>
+#include <rapidjson/error/en.h>
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <map>
+#include <numeric>
 #include <string_view>
 #include <utility>
 
 #include "common/cast_set.h"
+#include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
-#include "core/column/column_array.h"
-#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
-#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/value/bitmap_value.h"
 #include "format/file_reader/new_plain_text_line_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/materialized_reader_util.h"
 #include "io/file_factory.h"
+#include "io/fs/buffered_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/stream_load_pipe.h"
 #include "io/fs/tracing_file_reader.h"
@@ -103,6 +106,10 @@ DataTypePtr json_file_type_from_slot_type(const DataTypePtr& type) {
     return is_nullable ? make_nullable(file_type) : file_type;
 }
 
+// Exact byte_size() added by one default row in ColumnNullable(ColumnString): 1B null flag + 4B offset.
+constexpr size_t kNullableStringDefaultRowBytes =
+        sizeof(NullMap::value_type) + sizeof(ColumnString::Offset);
+
 ColumnDefinition synthetic_file_child(const std::string& name, DataTypePtr type, int32_t local_id);
 
 std::vector<ColumnDefinition> synthesize_file_children_from_type(const DataTypePtr& type) {
@@ -147,12 +154,6 @@ ColumnDefinition synthetic_file_child(const std::string& name, DataTypePtr type,
     child.type = std::move(type);
     child.children = synthesize_file_children_from_type(child.type);
     return child;
-}
-
-std::string lower_key(std::string_view key) {
-    std::string lowered(key.data(), key.size());
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
-    return lowered;
 }
 
 } // namespace
@@ -241,11 +242,88 @@ Status JsonReader::init(RuntimeState* state) {
         field.identifier = Field::create_field<TYPE_STRING>(slot->col_name());
         field.local_id = cast_set<int32_t>(idx);
         field.name = slot->col_name();
-        field.type = json_file_type_from_slot_type(slot->get_data_type_ptr());
+        field.type = json_file_type_from_slot_type(slot->type());
         field.children = synthesize_file_children_from_type(field.type);
         _file_schema.push_back(std::move(field));
     }
     _eof = false;
+    return Status::OK();
+}
+
+Status JsonReader::infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) {
+    RETURN_IF_ERROR(init(state));
+    _reader_range = _json_range();
+    RETURN_IF_ERROR(_open_file_reader(/*need_schema=*/true));
+    RETURN_IF_ERROR(_create_decompressor());
+    if (_read_json_by_line) {
+        RETURN_IF_ERROR(_create_line_reader());
+    }
+    RETURN_IF_ERROR(_parse_jsonpath_and_json_root());
+    if (_reader_range.size <= 0 && _scan_params->file_type != TFileType::FILE_STREAM) {
+        _reader_range.size = cast_set<int64_t>(_physical_file_reader->size()) - _current_offset;
+    }
+    size_t size = 0;
+    bool eof = false;
+    RETURN_IF_ERROR(_read_one_document(&size, &eof));
+    if (eof || size == 0) {
+        return Status::EndOfFile("Empty file");
+    }
+    // Schema probing retains the RPC's DOM semantics (including json_root before outer-array
+    // selection); normal scans continue to use the streaming v2 materializer.
+    rapidjson::Document document;
+    const bool parse_error = _num_as_string
+                                     ? document.Parse<rapidjson::kParseNumbersAsStringsFlag>(
+                                                       _document_view.data(), size)
+                                               .HasParseError()
+                                     : document.Parse(_document_view.data(), size).HasParseError();
+    if (parse_error) {
+        return Status::DataQualityError(
+                "Parse json data for JsonDoc failed. code: {}, error info: {}",
+                document.GetParseError(), rapidjson::GetParseError_En(document.GetParseError()));
+    }
+    rapidjson::Value* value = &document;
+    if (!_parsed_json_root.empty()) {
+        value = JsonFunctions::get_json_object_from_parsed_json(_parsed_json_root, &document,
+                                                                document.GetAllocator());
+        if (value == nullptr) {
+            return Status::DataQualityError("JSON Root not found");
+        }
+    }
+    if (value->IsArray() && !_strip_outer_array) {
+        return Status::DataQualityError(
+                "JSON data is array-object, `strip_outer_array` must be TRUE.");
+    }
+    if (!value->IsArray() && _strip_outer_array) {
+        return Status::DataQualityError(
+                "JSON data is not an array-object, `strip_outer_array` must be FALSE.");
+    }
+    if (value->IsArray()) {
+        if (value->Empty()) {
+            return Status::InternalError("Empty first json line");
+        }
+        value = &(*value)[0];
+    }
+    if (!value->IsObject()) {
+        return Status::DataQualityError("JSON data is not an object");
+    }
+    schema->clear();
+    const auto append = [&](const std::string& name) {
+        schema->push_back(synthetic_file_child(name,
+                                               make_nullable(std::make_shared<DataTypeString>()),
+                                               cast_set<int32_t>(schema->size())));
+    };
+    if (!_parsed_jsonpaths.empty()) {
+        for (const auto& path : _parsed_jsonpaths) {
+            if (path.empty()) {
+                return Status::InvalidArgument("Invalid jsonpaths");
+            }
+            append(path.back().key);
+        }
+    } else {
+        for (const auto& member : value->GetObject()) {
+            append(std::string(member.name.GetString(), member.name.GetStringLength()));
+        }
+    }
     return Status::OK();
 }
 
@@ -267,6 +345,7 @@ Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     SCOPED_TIMER(_open_time);
     RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     DORIS_CHECK(_request != nullptr);
     RETURN_IF_ERROR(_build_requested_columns(*_request, &_requested_columns));
     _slot_name_to_index.clear();
@@ -289,8 +368,8 @@ Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
         RETURN_IF_ERROR(_create_line_reader());
     }
     RETURN_IF_ERROR(_parse_jsonpath_and_json_root());
+    _init_column_fill_meta();
     _json_parser = std::make_unique<simdjson::ondemand::parser>();
-    _padding_buffer.resize(_padded_size);
     _reader_eof = false;
     _single_document_read = false;
     _eof = false;
@@ -306,65 +385,164 @@ Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
         return Status::InternalError("JSON v2 reader is not open");
     }
 
-    const auto batch_size = _runtime_state->batch_size();
+    FileBlockProjector projector(_projection_plan, file_block);
+    auto* decoded = projector.decode_block();
+    const auto batch_size = cast_set<size_t>(_runtime_state->batch_size());
     const auto max_block_bytes = _runtime_state->preferred_block_size_bytes();
+    const bool use_lazy_default = !_lazy_default_col_indices.empty();
     *rows = 0;
     *eof = false;
-
-    while (file_block->rows() < batch_size && !_reader_eof &&
-           file_block->bytes() < max_block_bytes) {
-        if (_read_json_by_line && _skip_first_line) {
-            size_t skipped_size = 0;
-            const uint8_t* skipped_line = nullptr;
-            RETURN_IF_ERROR(_line_reader->read_line(&skipped_line, &skipped_size, &_reader_eof,
-                                                    _io_ctx.get()));
-            _skip_first_line = false;
-            continue;
-        }
-
-        const size_t original_rows = file_block->rows();
-        size_t size = 0;
-        bool is_empty_row = false;
-        Status st = Status::OK();
-        try {
-            {
-                SCOPED_TIMER(_parse_time);
-                st = _parse_next_json(&size, &_reader_eof);
-            }
-            if (st.ok() && !_reader_eof) {
-                if (size == 0) {
-                    is_empty_row = true;
-                } else {
-                    st = _extract_json_value(size, &_reader_eof, &is_empty_row);
-                }
-            }
-            if (st.ok() && !_reader_eof && !is_empty_row) {
-                SCOPED_TIMER(_materialize_time);
-                st = _append_rows_from_current_value(file_block, &is_empty_row, &_reader_eof);
-            }
-        } catch (simdjson::simdjson_error& e) {
-            st = Status::DataQualityError("Parse json data failed. code: {}, error info: {}",
-                                          e.error(), e.what());
-        }
-        if (!st.ok()) {
-            RETURN_IF_ERROR(_handle_json_error(st, file_block, original_rows, &is_empty_row));
-        }
-        // An ignored or empty JSON object can produce no row. Avoid spinning forever on a document
-        // that was consumed but produced no materialized value.
-        if (!is_empty_row && file_block->rows() == original_rows) {
-            break;
+    _logical_rows = 0;
+    _missing_fields.clear();
+    if (_request->track_missing_fields) {
+        for (auto& mask : _lazy_missing_masks) {
+            mask.clear();
         }
     }
 
-    *rows = file_block->rows();
+    {
+        auto columns_guard = decoded->mutate_columns_scoped();
+        auto& columns = columns_guard.mutable_columns();
+        DORIS_CHECK(columns.size() == _requested_columns.size());
+        RETURN_IF_ERROR(
+                _read_batch_documents(columns, batch_size, max_block_bytes, use_lazy_default));
+        if (use_lazy_default) {
+            SCOPED_TIMER(_materialize_time);
+            _flush_lazy_default_columns(columns, _logical_rows,
+                                        /*finalize_missing_fields=*/true);
+        }
+    }
+
+    *rows = _logical_rows;
+    DCHECK(decoded->columns() == 0 || decoded->rows() == *rows);
+    for (auto& [_, mask] : _missing_fields) {
+        mask.resize(*rows, 0);
+    }
     _record_scan_rows(cast_set<int64_t>(*rows));
+    projector.project(_materialize_time);
     {
         SCOPED_TIMER(_filter_time);
-        RETURN_IF_ERROR(_apply_filters(file_block, rows));
+        RETURN_IF_ERROR(_filter_rows(file_block, rows));
     }
     *eof = _reader_eof && *rows == 0;
     _eof = *eof;
     return Status::OK();
+}
+
+size_t JsonReader::_current_block_bytes(const MutableColumns& columns) const {
+    size_t bytes = Block::columns_byte_size(columns);
+    for (size_t i : _lazy_default_col_indices) {
+        const size_t col_size = columns[i]->size();
+        if (col_size < _logical_rows) {
+            bytes += (_logical_rows - col_size) * kNullableStringDefaultRowBytes;
+        }
+    }
+    return bytes;
+}
+
+Status JsonReader::_read_document_into_columns(MutableColumns& columns, size_t original_rows,
+                                               bool use_lazy_default, size_t* doc_size,
+                                               bool* is_empty_row) {
+    *doc_size = 0;
+    *is_empty_row = false;
+    Status st = Status::OK();
+    try {
+        {
+            SCOPED_TIMER(_parse_time);
+            st = _parse_next_json(doc_size, &_reader_eof);
+        }
+        if (st.ok() && !_reader_eof && *doc_size == 0) {
+            *is_empty_row = true;
+            return Status::OK();
+        }
+        if (st.ok() && !_reader_eof) {
+            st = _extract_json_value(*doc_size, &_reader_eof, is_empty_row);
+        }
+        if (st.ok() && !_reader_eof && !*is_empty_row) {
+            SCOPED_TIMER(_materialize_time);
+            st = _append_rows_from_current_value(columns, is_empty_row, &_reader_eof);
+        }
+    } catch (simdjson::simdjson_error& e) {
+        st = Status::DataQualityError("Parse json data failed. code: {}, error info: {}", e.error(),
+                                      e.what());
+    }
+    if (!st.ok()) {
+        RETURN_IF_ERROR(
+                _handle_json_error(st, columns, original_rows, is_empty_row, use_lazy_default));
+    }
+    return Status::OK();
+}
+
+Status JsonReader::_read_batch_documents(MutableColumns& columns, size_t batch_size,
+                                         size_t max_block_bytes, bool use_lazy_default) {
+    constexpr size_t kByteBudgetCheckRowInterval = 64;
+    const size_t byte_check_threshold = std::max<size_t>(1, max_block_bytes / 16);
+    size_t last_byte_check_rows = 0;
+    size_t estimated_bytes_since_check = 0;
+    size_t block_bytes = 0;
+    while (_logical_rows < batch_size && !_reader_eof && block_bytes < max_block_bytes) {
+        if (_read_json_by_line && _skip_first_line) {
+            RETURN_IF_ERROR(_line_reader->skip_split_prefix(
+                    _reader_range.start_offset, _line_delimiter, &_reader_eof, _io_ctx.get()));
+            _skip_first_line = false;
+            continue;
+        }
+
+        const size_t original_rows = _logical_rows;
+        size_t doc_size = 0;
+        bool is_empty_row = false;
+        RETURN_IF_ERROR(_read_document_into_columns(columns, original_rows, use_lazy_default,
+                                                    &doc_size, &is_empty_row));
+        // An ignored or empty JSON object can produce no row. Avoid spinning forever on a document
+        // that was consumed but produced no materialized value.
+        if (!is_empty_row && _logical_rows == original_rows) {
+            break;
+        }
+        if (_logical_rows > original_rows && _logical_rows < batch_size && !_reader_eof) {
+            // Include both raw JSON text (bounding STRING payloads) and fixed per-row column
+            // metadata (lazy defaults and skip_bitmap) so wide sparse loads trigger byte-budget
+            // checks within max_block_bytes / 16 instead of overshooting to the 64-row interval.
+            estimated_bytes_since_check +=
+                    doc_size + (_logical_rows - original_rows) * _periodic_min_row_bytes;
+            if (!_use_periodic_byte_budget ||
+                _logical_rows - last_byte_check_rows >= kByteBudgetCheckRowInterval ||
+                estimated_bytes_since_check >= byte_check_threshold) {
+                block_bytes = _current_block_bytes(columns);
+                last_byte_check_rows = _logical_rows;
+                estimated_bytes_since_check = 0;
+            }
+        }
+    }
+    return Status::OK();
+}
+
+Status JsonReader::_filter_rows(Block* block, size_t* rows) {
+    if (_missing_fields.empty() || *rows == 0 ||
+        (_request->delete_conjuncts.empty() && _request->conjuncts.empty())) {
+        return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    }
+
+    // Missing and explicit NULL have identical column values. Carry the original row numbers
+    // through both filters so every missing-field mask follows exactly the same selection.
+    const auto position = block->columns();
+    auto ordinals = ColumnInt64::create(*rows);
+    std::iota(ordinals->get_data().begin(), ordinals->get_data().end(), int64_t {0});
+    block->insert({std::move(ordinals), std::make_shared<DataTypeInt64>(), ""});
+    auto status = apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    if (status.ok()) {
+        const auto& selected =
+                assert_cast<const ColumnInt64&>(*block->get_by_position(position).column)
+                        .get_data();
+        for (auto& [_, mask] : _missing_fields) {
+            // Both filters preserve row order, so in-place compaction cannot overwrite a later input.
+            for (size_t i = 0; i < *rows; ++i) {
+                mask[i] = mask[selected[i]];
+            }
+            mask.resize(*rows);
+        }
+    }
+    block->erase(position);
+    return status;
 }
 
 Status JsonReader::close() {
@@ -375,13 +553,24 @@ Status JsonReader::close() {
     }
     _json_parser.reset();
     _decompressor.reset();
+    // S3 prefetch counters are published only after workers drain; resetting the aliases alone
+    // loses them. Stream pipes remain owned by the load context and must not be closed here.
+    if (_physical_file_reader != nullptr && _scan_params->file_type != TFileType::FILE_STREAM) {
+        RETURN_IF_ERROR(_physical_file_reader->close());
+        _physical_file_reader->collect_profile_before_close();
+    }
     _physical_file_reader.reset();
     _tracing_file_reader.reset();
     _file_reader.reset();
     _requested_columns.clear();
     _slot_name_to_index.clear();
     _previous_positions.clear();
-    _cached_string_values.clear();
+    _eager_missing_col_indices.clear();
+    _lazy_default_col_indices.clear();
+    _use_periodic_byte_budget = false;
+    _periodic_min_row_bytes = 0;
+    _lazy_missing_masks.clear();
+    _simdjson_context.string_values.clear();
     return Status::OK();
 }
 
@@ -442,24 +631,35 @@ TFileRangeDesc JsonReader::_json_range() const {
     return range;
 }
 
-Status JsonReader::_open_file_reader() {
+Status JsonReader::_open_file_reader(bool need_schema) {
     _current_offset = _reader_range.start_offset;
     if (_current_offset != 0) {
-        --_current_offset;
+        // Include the whole delimiter when the split starts inside it, so skipping the first
+        // partial line cannot discard the next complete JSON record.
+        _current_offset -= std::min<int64_t>(_current_offset, _line_delimiter_length);
     }
     if (_scan_params->file_type == TFileType::FILE_STREAM) {
         if (!_stream_load_id.has_value()) {
             return Status::InvalidArgument("JSON v2 stream reader requires load id");
         }
         RETURN_IF_ERROR(FileFactory::create_pipe_reader(*_stream_load_id, &_physical_file_reader,
-                                                        _runtime_state, /*need_schema=*/false));
+                                                        _runtime_state, need_schema));
     } else {
         _file_description->mtime =
                 _reader_range.__isset.modification_time ? _reader_range.modification_time : 0;
         auto reader_options = FileFactory::get_reader_options(_runtime_state->query_options(),
                                                               *_file_description);
-        auto file_reader = DORIS_TRY(FileFactory::create_file_reader(
-                *_system_properties, *_file_description, reader_options, _profile));
+        // The aligned prefix belongs to this scan, while the original split end bounds
+        // asynchronous read-ahead. Shared ownership keeps cancellation state alive for workers.
+        const auto range_end =
+                _reader_range.size > 0
+                        ? static_cast<size_t>(_reader_range.start_offset + _reader_range.size)
+                        : std::numeric_limits<size_t>::max();
+        auto file_reader = DORIS_TRY(io::DelegateReader::create_file_reader(
+                _profile, *_system_properties, *_file_description, reader_options,
+                io::DelegateReader::AccessMode::SEQUENTIAL,
+                std::static_pointer_cast<const io::IOContext>(_io_ctx),
+                io::PrefetchRange(_current_offset, range_end)));
         _physical_file_reader =
                 _io_ctx && _io_ctx->file_reader_stats
                         ? std::make_shared<io::TracingFileReader>(std::move(file_reader),
@@ -478,9 +678,8 @@ Status JsonReader::_create_decompressor() {
 Status JsonReader::_create_line_reader() {
     int64_t size = _reader_range.size;
     if (_reader_range.start_offset != 0) {
-        // Start one byte earlier and discard the first partial line, matching split semantics used
-        // by text readers.
-        ++size;
+        // Preserve the original range end after moving the start backwards.
+        size += _reader_range.start_offset - _current_offset;
         _skip_first_line = true;
     } else {
         _skip_first_line = false;
@@ -494,6 +693,8 @@ Status JsonReader::_create_line_reader() {
 }
 
 Status JsonReader::_parse_jsonpath_and_json_root() {
+    // Oversized indexes such as $.a[4294967296] throw. Convert both path options to Status
+    // here because schema inference has no outer exception handler on its RPC worker thread.
     _parsed_jsonpaths.clear();
     _parsed_json_root.clear();
     if (!_jsonpaths.empty()) {
@@ -512,7 +713,7 @@ Status JsonReader::_parse_jsonpath_and_json_root() {
                 json_path.insert(1, ".");
             }
             std::vector<JsonPath> parsed_paths;
-            JsonFunctions::parse_json_paths(json_path, &parsed_paths);
+            RETURN_IF_CATCH_EXCEPTION(JsonFunctions::parse_json_paths(json_path, &parsed_paths));
             _parsed_jsonpaths.push_back(std::move(parsed_paths));
         }
     }
@@ -521,7 +722,7 @@ Status JsonReader::_parse_jsonpath_and_json_root() {
         if (json_root.size() == 1 && json_root[0] == '$') {
             json_root.insert(1, ".");
         }
-        JsonFunctions::parse_json_paths(json_root, &_parsed_json_root);
+        RETURN_IF_CATCH_EXCEPTION(JsonFunctions::parse_json_paths(json_root, &_parsed_json_root));
     }
     return Status::OK();
 }
@@ -543,16 +744,19 @@ Status JsonReader::_read_one_document(size_t* size, bool* eof) {
         _document_view = std::string_view(reinterpret_cast<const char*>(line), *size);
         return Status::OK();
     }
-    // Non-line mode treats the split as one JSON document. This supports a single object or an
-    // array with strip_outer_array=true.
+    if (_scan_params->file_type == TFileType::FILE_STREAM) {
+        // A routine-load pipe contains one document per message. Only pipe EOF ends the
+        // stream; treating its first message as a complete file can commit unread offsets.
+        RETURN_IF_ERROR(_read_one_document_from_pipe(size));
+        *eof = *size == 0;
+        return Status::OK();
+    }
+    // Non-line file mode treats the split as one JSON document, optionally an outer array.
     if (_single_document_read) {
         *eof = true;
         return Status::OK();
     }
     _single_document_read = true;
-    if (_scan_params->file_type == TFileType::FILE_STREAM) {
-        return _read_one_document_from_pipe(size);
-    }
 
     auto read_size = _reader_range.size;
     if (read_size <= 0 && _reader_range.__isset.file_size) {
@@ -562,11 +766,11 @@ Status JsonReader::_read_one_document(size_t* size, bool* eof) {
         *eof = true;
         return Status::OK();
     }
-    _document_buffer.resize(cast_set<size_t>(read_size));
-    Slice result(_document_buffer.data(), _document_buffer.size());
+    const auto document_size = cast_set<size_t>(read_size);
+    _grow_padding_buffer(document_size);
+    Slice result(_padding_buffer.data(), document_size);
     RETURN_IF_ERROR(_physical_file_reader->read_at(_current_offset, result, size, _io_ctx.get()));
-    _document_buffer.resize(*size);
-    _document_view = _document_buffer;
+    _document_view = std::string_view(_padding_buffer.data(), *size);
     if (*size == 0) {
         *eof = true;
     }
@@ -580,8 +784,13 @@ Status JsonReader::_read_one_document_from_pipe(size_t* read_size) {
     }
     DorisUniqueBufferPtr<uint8_t> file_buf;
     RETURN_IF_ERROR(stream_load_pipe->read_one_message(&file_buf, read_size));
-    _document_buffer.assign(reinterpret_cast<const char*>(file_buf.get()), *read_size);
-    _document_view = _document_buffer;
+    if (*read_size == 0) {
+        _document_view = {};
+        return Status::OK();
+    }
+    _grow_padding_buffer(*read_size);
+    std::memcpy(_padding_buffer.data(), file_buf.get(), *read_size);
+    _document_view = std::string_view(_padding_buffer.data(), *read_size);
     if (!stream_load_pipe->is_chunked_transfer()) {
         return Status::OK();
     }
@@ -593,11 +802,19 @@ Status JsonReader::_read_one_document_from_pipe(size_t* read_size) {
         if (next_size == 0) {
             break;
         }
-        _document_buffer.append(reinterpret_cast<const char*>(next_buf.get()), next_size);
+        _grow_padding_buffer(*read_size + next_size);
+        std::memcpy(_padding_buffer.data() + *read_size, next_buf.get(), next_size);
         *read_size += next_size;
     }
-    _document_view = _document_buffer;
+    _document_view = std::string_view(_padding_buffer.data(), *read_size);
     return Status::OK();
+}
+
+void JsonReader::_grow_padding_buffer(size_t size) {
+    const size_t needed = size + simdjson::SIMDJSON_PADDING;
+    if (_padding_buffer.size() < needed) {
+        _padding_buffer.resize(needed);
+    }
 }
 
 Status JsonReader::_parse_next_json(size_t* size, bool* eof) {
@@ -611,17 +828,17 @@ Status JsonReader::_parse_next_json(size_t* size, bool* eof) {
         _document_view.remove_prefix(3);
         *size -= 3;
     }
-    if (*size + simdjson::SIMDJSON_PADDING > _padded_size) {
-        _padded_size = *size + simdjson::SIMDJSON_PADDING;
-        _padding_buffer.resize(_padded_size);
-    }
     // Ondemand values reference the input buffer. Keep the padded bytes in a member buffer until the
-    // current document is fully materialized.
-    std::memcpy(_padding_buffer.data(), _document_view.data(), *size);
+    // current document is fully materialized. File and pipe documents are already there, at offset
+    // 3 when a BOM was skipped, so the ranges may overlap.
+    if (_document_view.data() != _padding_buffer.data()) {
+        _grow_padding_buffer(*size);
+        std::memmove(_padding_buffer.data(), _document_view.data(), *size);
+    }
     _original_doc_size = *size;
+    const std::string_view document(_padding_buffer.data(), *size);
     const auto error =
-            _json_parser->iterate(std::string_view(_padding_buffer.data(), *size), _padded_size)
-                    .get(_original_json_doc);
+            _json_parser->iterate(document, _padding_buffer.size()).get(_original_json_doc);
     if (error != simdjson::error_code::SUCCESS) {
         return Status::DataQualityError(
                 "Parse json data for JsonDoc failed. code: {}, error info: {}", error,
@@ -672,38 +889,127 @@ Status JsonReader::_extract_json_value(size_t size, bool* eof, bool* is_empty_ro
         return Status::DataQualityError(
                 "JSON data is not an array-object, `strip_outer_array` must be FALSE.");
     }
-    if (!_parsed_jsonpaths.empty() && _strip_outer_array &&
-        _json_value.count_elements().value() == 0) {
-        *is_empty_row = true;
-    }
+    // A rooted ondemand array has a single cursor. Pre-counting {"rows":[...]} here
+    // consumes it before jsonpaths materialization; the append path detects empty arrays.
     return Status::OK();
 }
 
-Status JsonReader::_append_rows_from_current_value(Block* block, bool* is_empty_row, bool* eof) {
-    if (_parsed_jsonpaths.empty()) {
-        return _append_simple_json_rows(block, is_empty_row, eof);
+void JsonReader::_init_column_fill_meta() {
+    _eager_missing_col_indices.clear();
+    _lazy_default_col_indices.clear();
+    _use_periodic_byte_budget = false;
+    _periodic_min_row_bytes = 0;
+    _lazy_missing_masks.clear();
+    if (!_parsed_jsonpaths.empty()) {
+        return;
     }
-    if (_strip_outer_array) {
-        return _append_flat_array_jsonpath_rows(block, is_empty_row, eof);
+
+    bool all_string_or_skip_bitmap = !_requested_columns.empty();
+    size_t min_row_bytes = 0;
+    for (size_t i = 0; i < _requested_columns.size(); ++i) {
+        const auto* slot_desc = _requested_columns[i].slot_desc;
+        const auto pt = remove_nullable(slot_desc->type())->get_primitive_type();
+        const bool is_string_col = is_string_type(pt);
+        if (is_string_col) {
+            min_row_bytes += slot_desc->is_nullable() ? kNullableStringDefaultRowBytes
+                                                      : sizeof(ColumnString::Offset);
+        } else if (_request->reject_invalid_rows && slot_desc->is_skip_bitmap_col() &&
+                   pt == TYPE_BITMAP) {
+            min_row_bytes += (slot_desc->is_nullable() ? sizeof(NullMap::value_type) : 0) +
+                             sizeof(BitmapValue);
+        } else {
+            all_string_or_skip_bitmap = false;
+        }
+        if (slot_desc->is_nullable() && is_string_col) {
+            _lazy_default_col_indices.push_back(i);
+        } else {
+            _eager_missing_col_indices.push_back(i);
+        }
     }
-    return _append_nested_jsonpath_row(block, is_empty_row, eof);
+    _use_periodic_byte_budget = all_string_or_skip_bitmap;
+    _periodic_min_row_bytes = all_string_or_skip_bitmap ? min_row_bytes : 0;
+    if (_request->track_missing_fields && !_lazy_default_col_indices.empty()) {
+        _lazy_missing_masks.assign(_requested_columns.size(), {});
+    }
 }
 
-Status JsonReader::_append_simple_json_rows(Block* block, bool* is_empty_row, bool* eof) {
-    DORIS_CHECK(block != nullptr);
+void JsonReader::_fill_lazy_default_gap(IColumn* column_ptr, size_t column_index, size_t prev_size,
+                                        size_t target_rows) {
+    DCHECK_LT(prev_size, target_rows);
+    DCHECK(_requested_columns[column_index].slot_desc->is_nullable() &&
+           is_string_type(remove_nullable(_requested_columns[column_index].slot_desc->type())
+                                  ->get_primitive_type()));
+    column_ptr->insert_many_defaults(target_rows - prev_size);
+    if (_request->track_missing_fields) {
+        auto& mask = _lazy_missing_masks[column_index];
+        if (mask.empty() && prev_size > 0) {
+            mask.resize(prev_size, 0);
+        }
+        mask.resize(target_rows, 1);
+    }
+}
+
+void JsonReader::_flush_lazy_default_columns(MutableColumns& columns, size_t target_rows,
+                                             bool finalize_missing_fields) {
+    DCHECK_EQ(columns.size(), _requested_columns.size());
+    const bool track_missing = _request->track_missing_fields;
+    for (size_t i : _lazy_default_col_indices) {
+        DCHECK_LT(i, columns.size());
+        auto* column_ptr = columns[i].get();
+        const size_t prev_size = column_ptr->size();
+        if (prev_size < target_rows) {
+            _fill_lazy_default_gap(column_ptr, i, prev_size, target_rows);
+        }
+        if (finalize_missing_fields && track_missing && !_lazy_missing_masks[i].empty()) {
+            auto& mask = _lazy_missing_masks[i];
+            if (mask.size() < target_rows) {
+                mask.resize(target_rows, 0);
+            }
+            _missing_fields[_requested_columns[i].file_column_id] = std::move(mask);
+            mask.clear();
+        }
+    }
+}
+
+Status JsonReader::_append_rows_from_current_value(MutableColumns& columns, bool* is_empty_row,
+                                                   bool* eof) {
+    if (_parsed_jsonpaths.empty()) {
+        return _append_simple_json_rows(columns, is_empty_row, eof);
+    }
+    if (_strip_outer_array) {
+        return _append_flat_array_jsonpath_rows(columns, is_empty_row, eof);
+    }
+    return _append_nested_jsonpath_row(columns, is_empty_row, eof);
+}
+
+Status JsonReader::_append_simple_json_rows(MutableColumns& columns, bool* is_empty_row,
+                                            bool* eof) {
     DORIS_CHECK(is_empty_row != nullptr);
     DORIS_CHECK(eof != nullptr);
     bool valid = false;
     if (_json_value.type().value() == simdjson::ondemand::json_type::array) {
         _array = _json_value.get_array();
         if (_array.count_elements() == 0) {
+            // Empty load documents must contribute to max_filter_ratio just like malformed rows.
+            if (_request->reject_invalid_rows) {
+                return Status::DataQualityError("Empty json line");
+            }
             *is_empty_row = true;
             return Status::OK();
         }
         _array_iter = _array.begin();
         while (_array_iter != _array.end()) {
             simdjson::ondemand::object object_value = (*_array_iter).get_object();
-            RETURN_IF_ERROR(_set_column_values_from_object(&object_value, block, &valid));
+            const size_t row_start = _logical_rows;
+            const auto status = _set_column_values_from_object(&object_value, columns, &valid);
+            if (!status.ok()) {
+                if (!_request->reject_invalid_rows) {
+                    return status;
+                }
+                RETURN_IF_ERROR(_handle_json_error(status, columns, row_start, is_empty_row,
+                                                   !_lazy_default_col_indices.empty()));
+                valid = true;
+            }
             ++_array_iter;
             if (!valid) {
                 *is_empty_row = true;
@@ -712,7 +1018,7 @@ Status JsonReader::_append_simple_json_rows(Block* block, bool* is_empty_row, bo
         }
     } else {
         simdjson::ondemand::object object_value = _json_value.get_object();
-        RETURN_IF_ERROR(_set_column_values_from_object(&object_value, block, &valid));
+        RETURN_IF_ERROR(_set_column_values_from_object(&object_value, columns, &valid));
         if (!valid) {
             *is_empty_row = true;
             return Status::OK();
@@ -722,44 +1028,60 @@ Status JsonReader::_append_simple_json_rows(Block* block, bool* is_empty_row, bo
     return Status::OK();
 }
 
-Status JsonReader::_append_flat_array_jsonpath_rows(Block* block, bool* is_empty_row, bool* eof) {
-    DORIS_CHECK(block != nullptr);
+Status JsonReader::_append_flat_array_jsonpath_rows(MutableColumns& columns, bool* is_empty_row,
+                                                    bool* eof) {
     DORIS_CHECK(is_empty_row != nullptr);
     DORIS_CHECK(eof != nullptr);
-    const size_t original_rows = block->rows();
+    const size_t original_rows = _logical_rows;
     bool valid = true;
     _array = _json_value.get_array();
     _array_iter = _array.begin();
     while (_array_iter != _array.end()) {
+        const size_t row_start = _logical_rows;
         simdjson::ondemand::object object_value = (*_array_iter).get_object();
         if (!_parsed_from_json_root && !_parsed_json_root.empty()) {
-            // For strip_outer_array, json_root is evaluated against each element. Elements without
-            // the requested root do not produce rows, matching the load reader behavior.
+            // Reject roots per element for loads, preserving earlier siblings and their presence
+            // masks while counting each invalid element against the load quality gate.
             simdjson::ondemand::value rooted_value;
             Status st = JsonFunctions::extract_from_object(object_value, _parsed_json_root,
                                                            &rooted_value);
             if (!st.ok()) {
                 if (st.is<ErrorCode::NOT_FOUND>()) {
+                    if (_request->reject_invalid_rows) {
+                        RETURN_IF_ERROR(
+                                _handle_json_error(Status::DataQualityError("{}", st.to_string()),
+                                                   columns, row_start, is_empty_row, false));
+                    }
                     ++_array_iter;
                     continue;
                 }
                 return st;
             }
             if (rooted_value.type().value() != simdjson::ondemand::json_type::object) {
+                if (_request->reject_invalid_rows) {
+                    RETURN_IF_ERROR(_handle_json_error(Status::DataQualityError("Not object item"),
+                                                       columns, row_start, is_empty_row, false));
+                }
                 ++_array_iter;
                 continue;
             }
             object_value = rooted_value.get_object();
         }
-        RETURN_IF_ERROR(_write_columns_by_jsonpath(&object_value, block, &valid));
+        const auto status = _write_columns_by_jsonpath(&object_value, columns, &valid);
+        if (!status.ok()) {
+            if (!_request->reject_invalid_rows) {
+                return status;
+            }
+            RETURN_IF_ERROR(_handle_json_error(status, columns, row_start, is_empty_row, false));
+        }
         ++_array_iter;
     }
-    *is_empty_row = block->rows() == original_rows;
+    *is_empty_row = _logical_rows == original_rows;
     return Status::OK();
 }
 
-Status JsonReader::_append_nested_jsonpath_row(Block* block, bool* is_empty_row, bool* eof) {
-    DORIS_CHECK(block != nullptr);
+Status JsonReader::_append_nested_jsonpath_row(MutableColumns& columns, bool* is_empty_row,
+                                               bool* eof) {
     DORIS_CHECK(is_empty_row != nullptr);
     DORIS_CHECK(eof != nullptr);
     if (_json_value.type().value() != simdjson::ondemand::json_type::object) {
@@ -767,18 +1089,18 @@ Status JsonReader::_append_nested_jsonpath_row(Block* block, bool* is_empty_row,
     }
     bool valid = true;
     simdjson::ondemand::object object_value = _json_value.get_object();
-    RETURN_IF_ERROR(_write_columns_by_jsonpath(&object_value, block, &valid));
+    RETURN_IF_ERROR(_write_columns_by_jsonpath(&object_value, columns, &valid));
     *is_empty_row = !valid;
     return Status::OK();
 }
 
 Status JsonReader::_set_column_values_from_object(simdjson::ondemand::object* object_value,
-                                                  Block* block, bool* valid) {
+                                                  MutableColumns& columns, bool* valid) {
     DORIS_CHECK(object_value != nullptr);
-    DORIS_CHECK(block != nullptr);
     DORIS_CHECK(valid != nullptr);
-    std::vector<bool> seen_columns(block->columns(), false);
-    const size_t cur_row_count = block->rows();
+    const size_t cur_row_count = _logical_rows;
+    const bool reject_invalid = _request->reject_invalid_rows;
+    const bool track_missing = _request->track_missing_fields;
     bool has_valid_value = false;
     size_t key_index = 0;
 
@@ -788,58 +1110,97 @@ Status JsonReader::_set_column_values_from_object(simdjson::ondemand::object* ob
         if (column_index == static_cast<size_t>(-1)) {
             continue;
         }
-        if (seen_columns[column_index]) {
-            if (_is_hive_table) {
-                // Hive JSON keeps the last duplicate key ignoring case. The earlier value has
-                // already been appended, so remove it before writing the replacement.
-                _pop_back_last_inserted_value(block, column_index);
-            } else {
-                continue;
-            }
+        if (reject_invalid && _requested_columns[column_index].slot_desc->is_skip_bitmap_col()) {
+            continue;
+        }
+        auto* column_ptr = columns[column_index].get();
+        const auto& requested = _requested_columns[column_index];
+        const size_t prev_size = column_ptr->size();
+        DCHECK_LE(prev_size, cur_row_count + 1);
+        const bool duplicate_key = (prev_size > cur_row_count);
+        if (duplicate_key && !_is_hive_table) {
+            continue;
+        }
+        if (duplicate_key) {
+            // Hive JSON keeps the last duplicate key ignoring case. The earlier value has
+            // already been appended, so remove it before writing the replacement.
+            column_ptr->pop_back(1);
+        } else if (prev_size < cur_row_count) {
+            // Catch up lazily deferred missing values for earlier rows in one batch call.
+            _fill_lazy_default_gap(column_ptr, column_index, prev_size, cur_row_count);
         }
         simdjson::ondemand::value value = field.value().value();
-        const auto& requested = _requested_columns[column_index];
-        auto* column_ptr = block->get_by_position(column_index).column->assert_mutable().get();
-        RETURN_IF_ERROR(_write_data_to_column<false>(
-                value, requested.slot_desc->get_data_type_ptr(), column_ptr,
-                requested.slot_desc->col_name(), requested.serde, valid));
+        RETURN_IF_ERROR(_write_data_to_column<false>(value, requested.slot_desc->type(), column_ptr,
+                                                     requested.slot_desc->col_name(),
+                                                     requested.serde, valid));
         if (!*valid) {
+            _truncate_columns_to_rows(columns, cur_row_count);
             return Status::OK();
         }
-        seen_columns[column_index] = true;
+        if (!duplicate_key && track_missing && !_lazy_missing_masks.empty() &&
+            !_lazy_missing_masks[column_index].empty()) {
+            _lazy_missing_masks[column_index].push_back(0);
+        }
         has_valid_value = true;
     }
 
-    for (size_t i = 0; i < _requested_columns.size(); ++i) {
-        if (seen_columns[i]) {
+    if (!has_valid_value && reject_invalid) {
+        return Status::DataQualityError("No source column matches this JSON object");
+    }
+    // Nullable STRING columns are filled lazily via insert_many_defaults. Fill/validate all
+    // non-nullable and non-STRING columns eagerly on each row.
+    for (size_t i : _eager_missing_col_indices) {
+        auto* column_ptr = columns[i].get();
+        if (column_ptr->size() > cur_row_count) {
             continue;
         }
-        auto* column_ptr = block->get_by_position(i).column->assert_mutable().get();
         RETURN_IF_ERROR(_fill_missing_column(_requested_columns[i], column_ptr, valid));
         if (!*valid) {
-            _truncate_block_to_rows(block, cur_row_count);
+            _truncate_columns_to_rows(columns, cur_row_count);
             return Status::OK();
         }
     }
     *valid = true;
-    if (!has_valid_value) {
-        return Status::OK();
+    ++_logical_rows;
+    return Status::OK();
+}
+
+Status JsonReader::_has_matching_jsonpath(simdjson::ondemand::object* object_value,
+                                          bool* matches) const {
+    *matches = false;
+    for (const auto& path : _parsed_jsonpaths) {
+        // A root path selects the current document without a field lookup.
+        if (JsonFunctions::is_root_path(path)) {
+            *matches = true;
+            continue;
+        }
+        simdjson::ondemand::value value;
+        const auto status = JsonFunctions::extract_from_object(*object_value, path, &value);
+        if (!status.ok() && !status.is<ErrorCode::NOT_FOUND>()) {
+            return status;
+        }
+        *matches = *matches || status.ok();
     }
     return Status::OK();
 }
 
 Status JsonReader::_write_columns_by_jsonpath(simdjson::ondemand::object* object_value,
-                                              Block* block, bool* valid) {
+                                              MutableColumns& columns, bool* valid) {
     DORIS_CHECK(object_value != nullptr);
-    DORIS_CHECK(block != nullptr);
     DORIS_CHECK(valid != nullptr);
     bool has_valid_value = false;
-    const size_t cur_row_count = block->rows();
-    _cached_string_values.clear();
+    const size_t cur_row_count = _logical_rows;
+    _simdjson_context.string_values.clear();
+    _simdjson_context.use_string_cache = true;
+
+    // Even without projected fields, jsonpaths still decides whether the object contributes a row.
+    if (_requested_columns.empty()) {
+        RETURN_IF_ERROR(_has_matching_jsonpath(object_value, &has_valid_value));
+    }
 
     for (size_t i = 0; i < _requested_columns.size(); ++i) {
         const auto& requested = _requested_columns[i];
-        auto* column_ptr = block->get_by_position(i).column->assert_mutable().get();
+        auto* column_ptr = columns[i].get();
         simdjson::ondemand::value json_value;
         Status st = Status::OK();
         if (requested.source_index < _parsed_jsonpaths.size()) {
@@ -856,7 +1217,7 @@ Status JsonReader::_write_columns_by_jsonpath(simdjson::ondemand::object* object
                 auto* nullable_column = assert_cast<ColumnNullable*>(column_ptr);
                 nullable_column->get_null_map_data().push_back(0);
                 auto* column_string =
-                        assert_cast<ColumnString*>(nullable_column->get_nested_column_ptr().get());
+                        assert_cast<ColumnString*>(&nullable_column->get_nested_column());
                 column_string->insert_data(_padding_buffer.data(), _original_doc_size);
             } else {
                 auto* column_string = assert_cast<ColumnString*>(column_ptr);
@@ -867,29 +1228,33 @@ Status JsonReader::_write_columns_by_jsonpath(simdjson::ondemand::object* object
                    st.is<ErrorCode::NOT_FOUND>()) {
             RETURN_IF_ERROR(_fill_missing_column(requested, column_ptr, valid));
             if (!*valid) {
-                _truncate_block_to_rows(block, cur_row_count);
+                _truncate_columns_to_rows(columns, cur_row_count);
                 return Status::OK();
             }
         } else {
-            RETURN_IF_ERROR(_write_data_to_column<true>(
-                    json_value, requested.slot_desc->get_data_type_ptr(), column_ptr,
-                    requested.slot_desc->col_name(), requested.serde, valid));
+            RETURN_IF_ERROR(_write_data_to_column<true>(json_value, requested.slot_desc->type(),
+                                                        column_ptr, requested.slot_desc->col_name(),
+                                                        requested.serde, valid));
             if (!*valid) {
-                _truncate_block_to_rows(block, cur_row_count);
+                _truncate_columns_to_rows(columns, cur_row_count);
                 return Status::OK();
             }
             has_valid_value = true;
         }
     }
 
+    if (!has_valid_value && _request->reject_invalid_rows) {
+        return Status::DataQualityError("No source column matches the JSON paths");
+    }
     if (!has_valid_value) {
         // jsonpaths can legally match nothing. Roll the row back so an all-missing path set does
         // not create a synthetic row of nulls.
-        _truncate_block_to_rows(block, cur_row_count);
+        _truncate_columns_to_rows(columns, cur_row_count);
         *valid = false;
         return Status::OK();
     }
     *valid = true;
+    ++_logical_rows;
     return Status::OK();
 }
 
@@ -898,165 +1263,21 @@ Status JsonReader::_write_data_to_column(simdjson::ondemand::value& value,
                                          const DataTypePtr& type_desc, IColumn* column_ptr,
                                          const std::string& column_name,
                                          const DataTypeSerDeSPtr& serde, bool* valid) {
-    ColumnNullable* nullable_column = nullptr;
-    IColumn* data_column_ptr = column_ptr;
-    DataTypeSerDeSPtr data_serde = serde;
-    const auto value_type = value.type().value();
-
-    if (is_column_nullable(*column_ptr)) {
-        nullable_column = assert_cast<ColumnNullable*>(column_ptr);
-        data_column_ptr = nullable_column->get_nested_column().get_ptr().get();
-        if (type_desc->is_nullable()) {
-            data_serde = serde->get_nested_serdes()[0];
-        }
-        if (value_type == simdjson::ondemand::json_type::null) {
-            nullable_column->insert_default();
-            *valid = true;
-            return Status::OK();
-        }
-    } else if (value_type == simdjson::ondemand::json_type::null) {
-        return Status::DataQualityError("Json value is null, but the column `{}` is not nullable.",
-                                        column_name);
-    }
-
-    const auto primitive_type = type_desc->get_primitive_type();
-    if (!is_complex_type(primitive_type)) {
-        if (value_type == simdjson::ondemand::json_type::string) {
-            std::string_view value_string;
-            if constexpr (use_string_cache) {
-                const auto cache_key = value.raw_json().value();
-                if (_cached_string_values.contains(cache_key)) {
-                    value_string = _cached_string_values[cache_key];
-                } else {
-                    value_string = value.get_string();
-                    _cached_string_values.emplace(cache_key, value_string);
-                }
-            } else {
-                value_string = value.get_string();
-            }
-            Slice slice {value_string.data(), value_string.size()};
-            RETURN_IF_ERROR(data_serde->deserialize_one_cell_from_json(*data_column_ptr, slice,
-                                                                       _serde_options));
-        } else if (value_type == simdjson::ondemand::json_type::boolean) {
-            const char* str_value = value.get_bool() ? "1" : "0";
-            Slice slice {str_value, 1};
-            RETURN_IF_ERROR(data_serde->deserialize_one_cell_from_json(*data_column_ptr, slice,
-                                                                       _serde_options));
+    _simdjson_context.use_string_cache = use_string_cache;
+    // File slots can be logically non-nullable while their materialized columns are nullable.
+    if (column_ptr->is_nullable() && !type_desc->is_nullable()) {
+        auto& nullable = assert_cast<ColumnNullable&>(*column_ptr);
+        if (value.type().value() == simdjson::ondemand::json_type::null) {
+            nullable.insert_default();
         } else {
-            std::string_view json_str = simdjson::to_json_string(value);
-            Slice slice {json_str.data(), json_str.size()};
-            RETURN_IF_ERROR(data_serde->deserialize_one_cell_from_json(*data_column_ptr, slice,
-                                                                       _serde_options));
+            auto& nested = nullable.get_nested_column();
+            RETURN_IF_ERROR(serde->deserialize_one_cell_from_simdjson(
+                    nested, value, _serde_options, _simdjson_context, column_name));
+            nullable.get_null_map_data().push_back(0);
         }
-    } else if (primitive_type == TYPE_STRUCT) {
-        if (value_type != simdjson::ondemand::json_type::object) {
-            return Status::DataQualityError(
-                    "Json value isn't object, but the column `{}` is struct.", column_name);
-        }
-        const auto* type_struct =
-                assert_cast<const DataTypeStruct*>(remove_nullable(type_desc).get());
-        auto* struct_column_ptr = assert_cast<ColumnStruct*>(data_column_ptr);
-        const auto sub_serdes = data_serde->get_nested_serdes();
-        std::map<std::string, size_t> sub_col_name_to_idx;
-        for (size_t sub_col_idx = 0; sub_col_idx < type_struct->get_elements().size();
-             ++sub_col_idx) {
-            sub_col_name_to_idx.emplace(lower_key(type_struct->get_element_name(sub_col_idx)),
-                                        sub_col_idx);
-        }
-        std::vector<bool> has_value(type_struct->get_elements().size(), false);
-        simdjson::ondemand::object struct_value = value.get_object();
-        for (auto sub : struct_value) {
-            const auto sub_key = lower_key(sub.unescaped_key().value());
-            const auto it = sub_col_name_to_idx.find(sub_key);
-            if (it == sub_col_name_to_idx.end()) {
-                continue;
-            }
-            const auto sub_column_idx = it->second;
-            auto sub_column_ptr = struct_column_ptr->get_column(sub_column_idx).get_ptr();
-            if (has_value[sub_column_idx]) {
-                // Struct fields follow Hive-style duplicate handling: the last matching nested key
-                // wins. Remove the earlier nested value before appending the new one.
-                sub_column_ptr->pop_back(1);
-            }
-            has_value[sub_column_idx] = true;
-            auto sub_value = sub.value().value();
-            RETURN_IF_ERROR(_write_data_to_column<use_string_cache>(
-                    sub_value, type_struct->get_element(sub_column_idx), sub_column_ptr.get(),
-                    column_name + "." + sub_key, sub_serdes[sub_column_idx], valid));
-        }
-        for (size_t sub_col_idx = 0; sub_col_idx < type_struct->get_elements().size();
-             ++sub_col_idx) {
-            if (has_value[sub_col_idx]) {
-                continue;
-            }
-            auto sub_column_ptr = struct_column_ptr->get_column(sub_col_idx).get_ptr();
-            if (!is_column_nullable(*sub_column_ptr)) {
-                return Status::DataQualityError(
-                        "Json file structColumn miss field {} and this column isn't nullable.",
-                        column_name + "." + type_struct->get_element_name(sub_col_idx));
-            }
-            sub_column_ptr->insert_default();
-        }
-    } else if (primitive_type == TYPE_MAP) {
-        if (value_type != simdjson::ondemand::json_type::object) {
-            return Status::DataQualityError("Json value isn't object, but the column `{}` is map.",
-                                            column_name);
-        }
-        const auto* map_type = assert_cast<const DataTypeMap*>(remove_nullable(type_desc).get());
-        auto* map_column_ptr = assert_cast<ColumnMap*>(data_column_ptr);
-        const auto sub_serdes = data_serde->get_nested_serdes();
-        size_t field_count = 0;
-        simdjson::ondemand::object object_value = value.get_object();
-        for (auto member_value : object_value) {
-            auto* key_column = map_column_ptr->get_keys_ptr()->assert_mutable()->get_ptr().get();
-            auto key_serde = sub_serdes[0];
-            if (is_column_nullable(*key_column)) {
-                auto* nullable_key = assert_cast<ColumnNullable*>(key_column);
-                nullable_key->get_null_map_data().push_back(0);
-                key_column = nullable_key->get_nested_column().get_ptr().get();
-                if (map_type->get_key_type()->is_nullable()) {
-                    key_serde = key_serde->get_nested_serdes()[0];
-                }
-            }
-            std::string_view key_view = member_value.unescaped_key().value();
-            Slice key_slice(key_view.data(), key_view.size());
-            RETURN_IF_ERROR(key_serde->deserialize_one_cell_from_json(*key_column, key_slice,
-                                                                      _serde_options));
-            simdjson::ondemand::value field_value = member_value.value().value();
-            RETURN_IF_ERROR(_write_data_to_column<use_string_cache>(
-                    field_value, map_type->get_value_type(),
-                    map_column_ptr->get_values_ptr()->assert_mutable()->get_ptr().get(),
-                    column_name + ".value", sub_serdes[1], valid));
-            ++field_count;
-        }
-        auto& offsets = map_column_ptr->get_offsets();
-        offsets.emplace_back(offsets.back() + field_count);
-    } else if (primitive_type == TYPE_ARRAY) {
-        if (value_type != simdjson::ondemand::json_type::array) {
-            return Status::DataQualityError("Json value isn't array, but the column `{}` is array.",
-                                            column_name);
-        }
-        const auto* array_type =
-                assert_cast<const DataTypeArray*>(remove_nullable(type_desc).get());
-        auto* array_column_ptr = assert_cast<ColumnArray*>(data_column_ptr);
-        const auto sub_serdes = data_serde->get_nested_serdes();
-        size_t field_count = 0;
-        simdjson::ondemand::array array_value = value.get_array();
-        for (simdjson::ondemand::value sub_value : array_value) {
-            RETURN_IF_ERROR(_write_data_to_column<use_string_cache>(
-                    sub_value, array_type->get_nested_type(),
-                    array_column_ptr->get_data().get_ptr().get(), column_name + ".element",
-                    sub_serdes[0], valid));
-            ++field_count;
-        }
-        auto& offsets = array_column_ptr->get_offsets();
-        offsets.emplace_back(offsets.back() + field_count);
     } else {
-        return Status::InternalError("Not support JSON value to complex column");
-    }
-
-    if (nullable_column && value_type != simdjson::ondemand::json_type::null) {
-        nullable_column->get_null_map_data().push_back(0);
+        RETURN_IF_ERROR(serde->deserialize_one_cell_from_simdjson(
+                *column_ptr, value, _serde_options, _simdjson_context, column_name));
     }
     *valid = true;
     return Status::OK();
@@ -1064,70 +1285,102 @@ Status JsonReader::_write_data_to_column(simdjson::ondemand::value& value,
 
 Status JsonReader::_fill_missing_column(const RequestedColumn& column, IColumn* column_ptr,
                                         bool* valid) {
-    if (column.slot_desc->is_nullable()) {
-        auto* nullable_column = assert_cast<ColumnNullable*>(column_ptr);
-        nullable_column->insert_default();
-        *valid = true;
-        return Status::OK();
+    if (!column.slot_desc->is_nullable()) {
+        return Status::DataQualityError(
+                "The column `{}` is not nullable, but it's not found in jsondata.",
+                column.slot_desc->col_name());
     }
-    return Status::DataQualityError(
-            "The column `{}` is not nullable, but it's not found in jsondata.",
-            column.slot_desc->col_name());
+    if (_request->track_missing_fields) {
+        auto& missing = _missing_fields[column.file_column_id];
+        missing.resize(column_ptr->size() + 1, 0);
+        missing.back() = 1;
+    }
+    auto* nullable_column = assert_cast<ColumnNullable*>(column_ptr);
+    nullable_column->insert_default();
+    *valid = true;
+    return Status::OK();
 }
 
-Status JsonReader::_append_null_for_malformed_json(Block* block) {
-    DORIS_CHECK(block != nullptr);
-    for (int i = 0; i < block->columns(); ++i) {
-        auto& column_with_type = block->get_by_position(i);
-        if (!is_column_nullable(*column_with_type.column)) {
+Status JsonReader::_append_null_for_malformed_json(MutableColumns& columns, bool use_lazy_default) {
+    if (use_lazy_default) {
+        SCOPED_TIMER(_materialize_time);
+        _flush_lazy_default_columns(columns, _logical_rows, /*finalize_missing_fields=*/false);
+    }
+    for (auto& column : columns) {
+        if (!is_column_nullable(*column)) {
             return Status::DataQualityError("malformed json, but the column `{}` is not nullable.",
-                                            column_with_type.column->get_name());
+                                            column->get_name());
         }
-        auto column = IColumn::mutate(std::move(column_with_type.column));
         assert_cast<ColumnNullable*>(column.get())->insert_default();
-        column_with_type.column = std::move(column);
+    }
+    ++_logical_rows;
+    if (use_lazy_default && _request->track_missing_fields) {
+        for (size_t i : _lazy_default_col_indices) {
+            if (!_lazy_missing_masks[i].empty()) {
+                _lazy_missing_masks[i].resize(_logical_rows, 0);
+            }
+        }
     }
     return Status::OK();
 }
 
-Status JsonReader::_handle_json_error(const Status& status, Block* block, size_t original_rows,
-                                      bool* is_empty_row) {
-    DORIS_CHECK(block != nullptr);
+Status JsonReader::_handle_json_error(const Status& status, MutableColumns& columns,
+                                      size_t original_rows, bool* is_empty_row,
+                                      bool use_lazy_default) {
     DORIS_CHECK(is_empty_row != nullptr);
     // Deserialization can fail after several columns have already appended data. Always restore the
     // block to the row count before this document before either surfacing the error or appending
     // the ignore-malformed null row.
-    _truncate_block_to_rows(block, original_rows);
+    _truncate_columns_to_rows(columns, original_rows);
+    _logical_rows = original_rows;
+    if (_request->reject_invalid_rows &&
+        (status.is<ErrorCode::DATA_QUALITY_ERROR>() || status.is<ErrorCode::INVALID_ARGUMENT>())) {
+        RETURN_IF_ERROR(_runtime_state->append_error_msg_to_file(
+                [&] { return std::string(_padding_buffer.data(), _original_doc_size); },
+                [&] { return status.to_string(); }));
+        if (_io_ctx != nullptr) {
+            ++_io_ctx->load_filtered_rows;
+        }
+        *is_empty_row = true;
+        return Status::OK();
+    }
     if (_openx_json_ignore_malformed && status.is<ErrorCode::DATA_QUALITY_ERROR>()) {
-        RETURN_IF_ERROR(_append_null_for_malformed_json(block));
+        RETURN_IF_ERROR(_append_null_for_malformed_json(columns, use_lazy_default));
         *is_empty_row = false;
         return Status::OK();
     }
     return status;
 }
 
-Status JsonReader::_apply_filters(Block* file_block, size_t* rows) {
-    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows);
-}
-
-void JsonReader::_truncate_block_to_rows(Block* block, size_t num_rows) {
-    DORIS_CHECK(block != nullptr);
-    for (int i = 0; i < block->columns(); ++i) {
-        auto& column_with_type = block->get_by_position(i);
-        auto column = IColumn::mutate(std::move(column_with_type.column));
+void JsonReader::_truncate_columns_to_rows(MutableColumns& columns, size_t num_rows) {
+    for (auto& column : columns) {
         if (column->size() > num_rows) {
             column->pop_back(column->size() - num_rows);
         }
-        column_with_type.column = std::move(column);
     }
-}
-
-void JsonReader::_pop_back_last_inserted_value(Block* block, size_t column_index) {
-    DORIS_CHECK(block != nullptr);
-    auto& column = block->get_by_position(column_index).column;
-    auto mutable_column = IColumn::mutate(std::move(column));
-    mutable_column->pop_back(1);
-    column = std::move(mutable_column);
+    if (_request->track_missing_fields) {
+        const auto has_missing = [](const std::vector<uint8_t>& mask) {
+            return std::find(mask.begin(), mask.end(), uint8_t {1}) != mask.end();
+        };
+        for (auto& mask : _lazy_missing_masks) {
+            if (mask.size() > num_rows) {
+                mask.resize(num_rows);
+                if (!has_missing(mask)) {
+                    mask.clear();
+                }
+            }
+        }
+        for (auto it = _missing_fields.begin(); it != _missing_fields.end();) {
+            if (it->second.size() > num_rows) {
+                it->second.resize(num_rows);
+                if (!has_missing(it->second)) {
+                    it = _missing_fields.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
 }
 
 size_t JsonReader::_column_index(std::string_view key, size_t key_index) {

@@ -124,6 +124,16 @@ public interface GlobalTransactionMgrIface extends Writable {
                 txnCommitAttachment);
     }
 
+    // FE-driven inserts own the cloud delete bitmap retries. BE-driven loads retry at the caller
+    // and must continue to use the single-attempt overloads that accept an attachment.
+    default boolean commitAndPublishTransactionWithRetry(DatabaseIf db, List<Table> tableList, long transactionId,
+            List<TabletCommitInfo> tabletCommitInfos, long timeoutMillis,
+            TxnCommitAttachment txnCommitAttachment, List<TableStreamUpdateInfo> streamUpdateInfos)
+            throws UserException {
+        return commitAndPublishTransaction(db, tableList, transactionId, tabletCommitInfos, timeoutMillis,
+                txnCommitAttachment, streamUpdateInfos);
+    }
+
     public void commitTransaction2PC(Database db, List<Table> tableList, long transactionId, long timeoutMillis)
             throws UserException;
 
@@ -144,6 +154,10 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public void finishTransaction(long dbId, long transactionId, Map<Long, Long> partitionVisibleVersions,
             Map<Long, Set<Long>> backendPartitions) throws UserException;
+
+    default long advanceTsoFence(long proposedFenceTso) throws UserException {
+        throw new UserException("TSO fence is only supported in cloud mode");
+    }
 
     public boolean isPreviousTransactionsFinished(long endTransactionId, long dbId, List<Long> tableIdList)
             throws AnalysisException;
@@ -172,6 +186,29 @@ public interface GlobalTransactionMgrIface extends Writable {
     public Long getTransactionId(Long dbId, String label) throws AnalysisException;
 
     public TransactionState getTransactionState(long dbId, long transactionId);
+
+    default void registerWriteSchema(long dbId, long writeTxnId, TxnWriteSchemaSnapshot snapshot)
+            throws UserException {
+        TransactionState state = getTransactionState(dbId, writeTxnId);
+        if (state == null) {
+            throw new UserException("Cannot register write schema for missing transaction " + writeTxnId);
+        }
+        try {
+            state.registerWriteSchema(writeTxnId, snapshot);
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            throw new UserException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Begin a VALUES transaction with a master-owned write snapshot.
+     * The master validates schema versions and registers the snapshot under the table read lock before returning.
+     */
+    default long beginTransactionForValues(long dbId, long tableId, String label, TUniqueId requestId,
+            TxnCoordinator coordinator, LoadJobSourceType sourceType, long timeoutSecond,
+            Map<Long, Integer> schemaVersions) throws UserException {
+        throw new UserException("Master-owned VALUES preparation requires shared-nothing transactions");
+    }
 
     public Long getTransactionIdByLabel(Long dbId, String label, List<TransactionStatus> statusList)
             throws UserException;
@@ -203,6 +240,8 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public List<List<String>> getSingleTranInfo(long dbId, long txnId) throws AnalysisException;
 
+    public List<List<String>> getSingleTranInfoByLabel(long dbId, String label) throws AnalysisException;
+
     public long getAllRunningTxnNum();
 
     public int getRunningTxnNums(Long dbId) throws AnalysisException;
@@ -210,6 +249,12 @@ public interface GlobalTransactionMgrIface extends Writable {
     public long getAllPublishTxnNum();
 
     public Long getNextTransactionId() throws UserException;
+
+    /**
+     * Return the transaction ID upper bound expected by {@link #isPreviousTransactionsFinished}.
+     * This is a read-only operation and must not allocate a transaction ID.
+     */
+    public long getTransactionIdWatermark() throws UserException;
 
     public void readFields(DataInput in) throws IOException;
 

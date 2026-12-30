@@ -59,6 +59,18 @@ public class PaimonSchemaBuilderTest {
     }
 
     @Test
+    public void rejectsExplicitPartitionDefinitions() {
+        for (ConnectorPartitionSpec.Style style : new ConnectorPartitionSpec.Style[] {
+                ConnectorPartitionSpec.Style.LIST, ConnectorPartitionSpec.Style.RANGE}) {
+            ConnectorPartitionSpec spec = new ConnectorPartitionSpec(style, Collections.singletonList(
+                    new ConnectorPartitionField("id", "identity", Collections.emptyList())), true);
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> PaimonSchemaBuilder.build(baseRequest().partitionSpec(spec).build()));
+            Assertions.assertTrue(failure.getMessage().contains("explicit partition definitions"));
+        }
+    }
+
+    @Test
     public void columnsCarryTypeNameNullabilityAndComment() {
         Schema schema = PaimonSchemaBuilder.build(baseRequest().build());
 
@@ -74,6 +86,17 @@ public class PaimonSchemaBuilderTest {
         Assertions.assertEquals("name", name.name());
         Assertions.assertEquals(new VarCharType(VarCharType.MAX_LENGTH).copy(true), name.type(),
                 "nullable column must keep nullable, STRING -> VarChar(MAX)");
+    }
+
+    @Test
+    public void columnsCarryDefaultValues() {
+        ConnectorColumn id = new ConnectorColumn(
+                "id", ConnectorType.of("INT"), "id comment", false, "7");
+        Schema schema = PaimonSchemaBuilder.build(baseRequest()
+                .columns(Arrays.asList(id, col("name", ConnectorType.of("STRING"), true)))
+                .build());
+
+        Assertions.assertEquals("7", schema.fields().get(0).defaultValue());
     }
 
     @Test

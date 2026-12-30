@@ -22,9 +22,22 @@ import org.apache.doris.thrift.TStreamLoadPutRequest;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class ThriftLogHelperTest {
     private static final String MASKED_CREDENTIAL = "***MASKED***";
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SELECT * FROM S3('s3.secret_key'='fixture-secret')",
+            "SELECT * FROM S3('s3.secret_key'='fixture-secret'", "SELECT 1"})
+    public void testLoadSqlIsMaskedOnlyInTheLogCopy(String sql) {
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setLoadSql(sql).setLabel("fixture-label");
+        TStreamLoadPutRequest logCopy = ThriftLogHelper.requestForLog(request);
+        Assertions.assertEquals(MASKED_CREDENTIAL, logCopy.getLoadSql());
+        Assertions.assertEquals(sql, request.getLoadSql());
+        Assertions.assertEquals("fixture-label", logCopy.getLabel());
+    }
 
     @Test
     public void testRequestForLogMasksCredentialsByFieldName() {

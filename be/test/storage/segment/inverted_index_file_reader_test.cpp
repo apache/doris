@@ -16,6 +16,7 @@
 // under the License.
 
 #include <CLucene.h>
+#include <errno.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -24,21 +25,26 @@
 #include <string>
 #include <vector>
 
+#include "common/config.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "storage/data_dir.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
+#include "storage/index/index_fs_directory.h"
 #include "storage/index/index_writer.h"
-#include "storage/index/inverted/inverted_index_cache.h"
-#include "storage/index/inverted/inverted_index_desc.h"
-#include "storage/index/inverted/inverted_index_fs_directory.h"
-#include "storage/index/snii/snii_doris_adapter.h"
-#include "storage/index/snii/writer/snii_compound_writer.h"
-#include "storage/index/snii/writer/spimi_term_buffer.h"
+#include "storage/index/inverted/common/inverted_index_cache.h"
+#include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/snii/snii_doris_adapter.h"
+#include "storage/index/inverted/snii/writer/snii_compound_writer.h"
+#include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/options.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
+#include "util/debug_points.h"
 
 namespace doris::segment_v2 {
 
@@ -57,6 +63,9 @@ public:
 };
 
 class InvertedIndexFileReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     const std::string kTestDir = "./ut_dir/inverted_index_file_reader_test";
     constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
@@ -79,7 +88,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // Initialize InvertedIndexSearcherCache
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -275,7 +284,7 @@ TEST_F(InvertedIndexFileReaderTest, TestEmptyIndexSegmentError) {
 
     Status status = reader.init(4096);
     EXPECT_FALSE(status.ok());
-    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_BYPASS);
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND);
 }
 
 // Test case for unknown inverted index format error
@@ -295,6 +304,30 @@ TEST_F(InvertedIndexFileReaderTest, TestUnknownIndexFormatError) {
     // since reading invalid data may trigger CLucene exceptions
     EXPECT_TRUE(status.msg().find("unknown inverted index format") != std::string::npos ||
                 status.msg().find("CLuceneError") != std::string::npos);
+}
+
+// A read-stage NotFound must surface as INVERTED_INDEX_FILE_NOT_FOUND so callers can downgrade.
+TEST_F(InvertedIndexFileReaderTest, TestV2ReadNotFoundReturnsFileNotFound) {
+    std::string index_path = kTestDir + "/read_not_found_index_file";
+    create_invalid_version_file(index_path + ".idx", 1);
+
+    InvertedIndexFileInfo file_info;
+    file_info.set_index_size(1024); // size known: init() skips stat, open succeeds
+
+    IndexFileReader reader(io::global_local_filesystem(), index_path,
+                           InvertedIndexStorageFormatPB::V2, file_info);
+
+    const auto old_enable = config::enable_debug_points;
+    test::set_config(config::enable_debug_points, true);
+    const std::string point = "LocalFileReader::read_at_impl.io_error";
+    DebugPoints::instance()->add_with_params(
+            point, {{"errno", std::to_string(ENOENT)}, {"sub_path", "read_not_found"}});
+    Status status = reader.init(4096);
+    DebugPoints::instance()->remove(point);
+    test::set_config(config::enable_debug_points, old_enable);
+
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND);
 }
 
 // Test case for V1 format file not found error

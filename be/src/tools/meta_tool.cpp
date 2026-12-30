@@ -415,6 +415,8 @@ std::string get_field_type_string(doris::FieldType type) {
         return "DATEV2";
     case doris::FieldType::OLAP_FIELD_TYPE_DATETIMEV2:
         return "DATETIMEV2";
+    case doris::FieldType::OLAP_FIELD_TYPE_TIMESTAMP_NS:
+        return "TIMESTAMP_NS";
     case doris::FieldType::OLAP_FIELD_TYPE_BOOL:
         return "BOOLEAN";
     case doris::FieldType::OLAP_FIELD_TYPE_STRUCT:
@@ -541,6 +543,14 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
                 return std::to_string(val);
             }
             return "<invalid datetime>";
+        }
+        case FieldType::OLAP_FIELD_TYPE_TIMESTAMP_NS: {
+            const StringRef& data = column.get_data_at(row);
+            if (data.size == sizeof(int64_t)) {
+                int64_t val = *reinterpret_cast<const int64_t*>(data.data);
+                return std::to_string(val);
+            }
+            return "<invalid timestamp_ns>";
         }
         case FieldType::OLAP_FIELD_TYPE_CHAR:
         case FieldType::OLAP_FIELD_TYPE_VARCHAR:
@@ -1057,7 +1067,7 @@ Status print_column_page_checksums(const std::shared_ptr<ColumnReader>& column_r
     std::string indent(indent_level * 2, ' ');
     doris::OlapReaderStatistics stats;
     OrdinalIndexReader* ordinal_index = nullptr;
-    Status status = column_reader->get_ordinal_index_reader(ordinal_index, &stats);
+    Status status = column_reader->get_ordinal_index_reader(ordinal_index, false, &stats);
     if (!status.ok()) {
         status.prepend("failed to load ordinal index for column " +
                        std::to_string(column_meta.column_id()) + ": ");

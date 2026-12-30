@@ -17,24 +17,41 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Database;
+import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.format.OrcOptions;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.ResolvingFileIO;
+import org.apache.paimon.hive.HiveCatalog;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.rest.RESTCatalog;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.types.DataField;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,8 +67,8 @@ import java.util.OptionalLong;
  * recording fake (no Mockito) — mirroring the maxcompute connector's
  * {@link org.apache.doris.connector.maxcompute.McStructureHelper McStructureHelper} pattern.
  *
- * <p>The read methods landed in B0. B3 added the four DDL methods
- * ({@link #createDatabase}, {@link #dropDatabase}, {@link #createTable}, {@link #dropTable}),
+ * <p>The read methods landed in B0. The DDL seam covers database/table lifecycle plus
+ * {@link #alterTable},
  * whose signatures (and checked exceptions) mirror the real Paimon {@code Catalog} exactly.
  * Existence is probed via the existing {@link #getTable} / {@link #getDatabase} read methods
  * (plus the caught not-exist exceptions); the seam intentionally has no separate probe methods.
@@ -79,6 +96,10 @@ public interface PaimonCatalogOps {
 
     void dropTable(Identifier identifier, boolean ignoreIfNotExists)
             throws Catalog.TableNotExistException;
+
+    void alterTable(Identifier identifier, List<SchemaChange> changes)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+            Catalog.ColumnNotExistException;
 
     // ---- E5: MVCC snapshot lookups (T20) ----
     // These return plain {@code long}s (not paimon {@code Snapshot} objects) so the metadata
@@ -164,12 +185,9 @@ public interface PaimonCatalogOps {
     boolean branchExists(Table table, String branchName);
 
     /**
-     * Returns the total row count of {@code table} = sum of {@code split.rowCount()} over
-     * {@code table.newReadBuilder().newScan().plan().splits()} (legacy
-     * {@code PaimonExternalTable.fetchRowCount} / {@code PaimonSysExternalTable.fetchRowCount}).
-     * Returns a plain {@code long} (never a paimon {@code Split} list) so the metadata layer's
-     * &gt;0-else-UNKNOWN logic is unit-testable offline with {@code RecordingPaimonCatalogOps}
-     * ({@code FakePaimonTable.newReadBuilder()} throws).
+     * Returns an optimizer estimate from the selected snapshot's unmerged record count, or -1
+     * when snapshot metadata cannot describe the relation. Never plans splits to obtain statistics.
+     * Like the former sum of split row counts, this is not an exact count for primary-key tables.
      */
     long rowCount(Table table);
 
@@ -205,15 +223,42 @@ public interface PaimonCatalogOps {
      * offline without faking a concrete paimon {@code TableSchema}.
      */
     final class PaimonSchemaSnapshot {
+        private final long schemaId;
+        private final String fileDigest;
         private final List<DataField> fields;
         private final List<String> partitionKeys;
         private final List<String> primaryKeys;
 
         public PaimonSchemaSnapshot(List<DataField> fields, List<String> partitionKeys,
                 List<String> primaryKeys) {
+            this(-1L, fields, partitionKeys, primaryKeys);
+        }
+
+        public PaimonSchemaSnapshot(long schemaId, List<DataField> fields, List<String> partitionKeys,
+                List<String> primaryKeys) {
+            this(schemaId, fields, partitionKeys, primaryKeys, null);
+        }
+
+        private PaimonSchemaSnapshot(TableSchema schema) {
+            this(schema.id(), schema.fields(), schema.partitionKeys(), schema.primaryKeys(),
+                    PaimonSchemaPin.schemaDigest(schema));
+        }
+
+        private PaimonSchemaSnapshot(long schemaId, List<DataField> fields, List<String> partitionKeys,
+                List<String> primaryKeys, String fileDigest) {
+            this.schemaId = schemaId;
+            this.fileDigest = fileDigest;
             this.fields = fields;
             this.partitionKeys = partitionKeys;
             this.primaryKeys = primaryKeys;
+        }
+
+        String fileDigest() {
+            return fileDigest;
+        }
+
+        public long schemaId() {
+            return schemaId;
         }
 
         /** The schema's fields ({@code tableSchema.fields()}). */
@@ -274,25 +319,32 @@ public interface PaimonCatalogOps {
          */
         @Override
         public Table getTable(Identifier identifier) throws Catalog.TableNotExistException {
+            // Every metadata, scan and write lookup lands here, several times per statement. The wrapped
+            // catalog is the Doris table cache (PaimonMetaCacheCatalog; the SDK CachingCatalog is disabled),
+            // so this must not invalidate: REFRESH, Doris writes and DDL invalidate through CatalogMetaCache.
             Table table = catalog.getTable(identifier);
             Map<String, String> optionsForCopy = PaimonTableOptions.forCopy(tableOptions);
-            // Relation options are applied after this cached handle is returned. Defer final
-            // validation so a safe relation value can override an unsafe physical value.
-            return optionsForCopy.isEmpty() ? table : table.copy(optionsForCopy);
+            return optionsForCopy.isEmpty() ? table : PaimonScanParams.copyWithHistoricalSchema(table, optionsForCopy);
         }
 
         @Override
         public List<Partition> listPartitions(Identifier identifier, Table table)
                 throws Catalog.TableNotExistException {
-            if (catalog instanceof RESTCatalog) {
+            RESTCatalog restCatalog = restCatalog(catalog);
+            if (restCatalog != null) {
                 // REST owns partition visibility when its endpoint is implemented; the bridge
                 // retains this effective relation copy only for the endpoint's filesystem fallback.
                 return PaimonRestCatalogPartitions.listPartitions(
-                        (RESTCatalog) catalog, identifier, table);
+                        restCatalog, identifier, table);
             }
             // The supplied handle already contains catalog and relation policy. Reloading by identifier
             // would discard those copies before manifest enumeration reaches the final scan guard.
             return CatalogUtils.listPartitionsFromFileSystem(table);
+        }
+
+        static RESTCatalog restCatalog(Catalog catalog) {
+            Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+            return rootCatalog instanceof RESTCatalog ? (RESTCatalog) rootCatalog : null;
         }
 
         @Override
@@ -310,13 +362,74 @@ public interface PaimonCatalogOps {
         @Override
         public void createTable(Identifier identifier, Schema schema, boolean ignoreIfExists)
                 throws Catalog.TableAlreadyExistException, Catalog.DatabaseNotExistException {
-            catalog.createTable(identifier, schema, ignoreIfExists);
+            // Legacy ORC LTZ encoding depends on the writer and reader JVM time zones. Persist the
+            // portable default only for new tables, preserving explicit table and effective catalog policy.
+            String legacyKey = OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key();
+            Map<String, String> options = new HashMap<>(schema.options());
+            if (!options.containsKey(legacyKey)) {
+                String catalogDefault = catalog.options().get(Catalog.TABLE_DEFAULT_OPTION_PREFIX + legacyKey);
+                if (catalogDefault != null) {
+                    options.put(legacyKey, catalogDefault);
+                } else if (!registersExistingStorage(identifier, schema)) {
+                    options.put(legacyKey, "false");
+                }
+            }
+            Schema createSchema = new Schema(schema.fields(), schema.partitionKeys(), schema.primaryKeys(),
+                    options, schema.comment());
+            catalog.createTable(identifier, createSchema, ignoreIfExists);
+        }
+
+        private boolean registersExistingStorage(Identifier identifier, Schema schema) {
+            Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+            if (!(rootCatalog instanceof RESTCatalog) && !(rootCatalog instanceof HiveCatalog)) {
+                return false;
+            }
+            // The SDK merges catalog defaults before inference, with statement options winning.
+            Map<String, String> effective = new HashMap<>(CatalogUtils.tableDefaultOptions(catalog.options()));
+            effective.putAll(schema.options());
+            Options effectiveOptions = Options.fromMap(effective);
+            String location = effectiveOptions.get(CoreOptions.PATH);
+            TableType type = effectiveOptions.get(CoreOptions.TYPE);
+            if (type == TableType.FORMAT_TABLE && location != null) {
+                // Both REST and HMS format tables can wrap existing raw ORC files without a Paimon schema.
+                return true;
+            }
+            // HMS registers both ordinary and materialized tables through the same storage path.
+            if (type != TableType.TABLE && !(rootCatalog instanceof HiveCatalog
+                    && type == TableType.MATERIALIZED_TABLE)) {
+                return false;
+            }
+            if (rootCatalog instanceof HiveCatalog) {
+                // HMS can register storage at SQL LOCATION (normalized to path) or its database default.
+                // Reuse the catalog's path-specific FileIO and Hadoop configuration for that schema probe.
+                HiveCatalog hive = (HiveCatalog) rootCatalog;
+                Path path = location == null ? hive.getTableLocation(identifier) : new Path(location);
+                return hive.tableSchemaInFileSystem(path, Identifier.DEFAULT_MAIN_BRANCH).isPresent();
+            }
+            if (location == null) {
+                return false;
+            }
+            // REST validates supplied options against the stored schema during registration. An
+            // injected encoding option would reject old storage or reinterpret its existing files.
+            try (FileIO fileIO = new ResolvingFileIO()) {
+                fileIO.configure(CatalogContext.create(Options.fromMap(catalog.options())));
+                return new FileSystemSchemaManager(fileIO, new Path(location)).latest().isPresent();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         @Override
         public void dropTable(Identifier identifier, boolean ignoreIfNotExists)
                 throws Catalog.TableNotExistException {
             catalog.dropTable(identifier, ignoreIfNotExists);
+        }
+
+        @Override
+        public void alterTable(Identifier identifier, List<SchemaChange> changes)
+                throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                Catalog.ColumnNotExistException {
+            catalog.alterTable(identifier, changes, false);
         }
 
         @Override
@@ -367,8 +480,7 @@ public interface PaimonCatalogOps {
             // schemaManager() is only on DataTable. schema(schemaId) is the historical TableSchema
             // (legacy PaimonExternalTable.initSchema(schemaId) reads the same accessors).
             TableSchema tableSchema = ((DataTable) table).schemaManager().schema(schemaId);
-            return new PaimonSchemaSnapshot(
-                    tableSchema.fields(), tableSchema.partitionKeys(), tableSchema.primaryKeys());
+            return new PaimonSchemaSnapshot(tableSchema);
         }
 
         @Override
@@ -381,7 +493,7 @@ public interface PaimonCatalogOps {
                 return Optional.empty();
             }
             return ((DataTable) table).schemaManager().latest()
-                    .map(s -> new PaimonSchemaSnapshot(s.fields(), s.partitionKeys(), s.primaryKeys()));
+                    .map(PaimonSchemaSnapshot::new);
         }
 
         @Override
@@ -396,13 +508,42 @@ public interface PaimonCatalogOps {
 
         @Override
         public long rowCount(Table table) {
-            // Legacy PaimonExternalTable.fetchRowCount / PaimonSysExternalTable.fetchRowCount: sum
-            // the planned-split record counts.
-            long rowCount = 0;
-            for (Split split : table.newReadBuilder().newScan().plan().splits()) {
-                rowCount += split.rowCount();
+            // System/format tables have no data snapshot count. A fallback pair combines two
+            // branches, so its main snapshot alone cannot estimate the relation either.
+            if (!(table instanceof FileStoreTable)
+                    || PaimonTableDecorators.unwrapToFallbackOrBase((FileStoreTable) table)
+                            instanceof FallbackReadFileStoreTable) {
+                return -1;
             }
-            return rowCount;
+            FileStoreTable fileStoreTable = (FileStoreTable) table;
+            CoreOptions options = fileStoreTable.coreOptions();
+            // Batch scans can exclude level-0 files or postponed buckets even in full-snapshot mode.
+            // The snapshot counter includes those files; do not enumerate manifests to correct it.
+            if ((!fileStoreTable.primaryKeys().isEmpty() && options.batchScanSkipLevel0()
+                    && options.toConfiguration().get(CoreOptions.BATCH_SCAN_MODE) == CoreOptions.BatchScanMode.NONE)
+                    || options.bucket() == BucketMode.POSTPONE_BUCKET) {
+                return -1;
+            }
+            switch (options.startupMode()) {
+                case LATEST:
+                case LATEST_FULL:
+                case FROM_TIMESTAMP:
+                case FROM_SNAPSHOT:
+                case FROM_SNAPSHOT_FULL:
+                    break;
+                default:
+                    // Incremental/file-creation-time scans and unresolved compacted-full scans
+                    // do not read the full snapshot selected by TimeTravelUtil.
+                    return -1;
+            }
+            // Catalog query authorization normally runs in scan.plan(). Preserve it without
+            // planning any file splits.
+            if (options.queryAuthEnabled()) {
+                fileStoreTable.catalogEnvironment().tableQueryAuth(options).auth(null);
+            }
+            Snapshot snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable);
+            // An empty table has no snapshot. Paimon 1.4 exposes totalRecordCount as a primitive long.
+            return snapshot == null ? -1 : snapshot.totalRecordCount();
         }
 
         @Override

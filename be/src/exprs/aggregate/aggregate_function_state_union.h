@@ -21,6 +21,7 @@
 
 #include "core/data_type/data_type_agg_state.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_legacy_nullable.h"
 
 namespace doris {
 const static std::string AGG_UNION_SUFFIX = "_union";
@@ -28,8 +29,8 @@ const static std::string AGG_UNION_SUFFIX = "_union";
 class AggregateStateUnion : public AggregateFunctionNonFinalBase,
                             public IAggregateFunctionHelper<AggregateStateUnion> {
 public:
-    AggregateStateUnion(AggregateFunctionPtr function, const DataTypes& argument_types_,
-                        DataTypePtr return_type)
+    AggregateStateUnion(AggregateFunctionPtr function, DataTypePtr return_type,
+                        const DataTypes& argument_types_)
             : IAggregateFunctionHelper(argument_types_),
               _function(std::move(function)),
               _return_type(std::move(return_type)) {}
@@ -42,7 +43,7 @@ public:
         if (function == nullptr) {
             return nullptr;
         }
-        return std::make_shared<AggregateStateUnion>(function, argument_types_, return_type);
+        return std::make_shared<AggregateStateUnion>(function, return_type, argument_types_);
     }
 
     void set_version(const int version_) override {
@@ -65,17 +66,22 @@ public:
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
+        // The range has an inclusive end. An empty batch has no last row.
+        if (batch_size == 0) {
+            return;
+        }
         _function->deserialize_and_merge_from_column_range(place, *columns[0], 0, batch_size - 1,
                                                            arena);
     }
 
     void add_batch(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
                    const IColumn** columns, Arena& arena, bool agg_many) const override {
-        for (size_t i = 0; i < batch_size; ++i) {
-            //the range is [i, i]
-            _function->deserialize_and_merge_from_column_range(places[i] + place_offset,
-                                                               *columns[0], i, i, arena);
-        }
+        add_batch_impl<false>(batch_size, places, place_offset, columns, arena);
+    }
+
+    void add_batch_selected(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
+                            const IColumn** columns, Arena& arena) const override {
+        add_batch_impl<true>(batch_size, places, place_offset, columns, arena);
     }
     void reset(AggregateDataPtr place) const override { _function->reset(place); }
 
@@ -94,7 +100,8 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->serialize_without_key_to_column(place, to);
+        _function->serialize_without_key_to_column(
+                place, get_agg_state_result_column(*_function, to, place));
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {
@@ -106,6 +113,34 @@ public:
     size_t size_of_data() const override { return _function->size_of_data(); }
 
     size_t align_of_data() const override { return _function->align_of_data(); }
+
+private:
+    template <bool selected>
+    void add_batch_impl(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
+                        const IColumn** columns, Arena& arena) const {
+        // Some batch implementations read the first serialized row before entering their loop.
+        if (batch_size == 0) {
+            return;
+        }
+        // Delegate the whole batch so native state columns (e.g. SUM) can merge directly,
+        // instead of dispatching through the range interface for every input row.
+        // Generic implementations need aligned scratch states and manage their construction,
+        // destruction and exception cleanup. Release only this storage after the batch;
+        // keep passing the caller's arena for allocations that merged states may retain.
+        // The function can be shared by evaluators, so scratch must not be a mutable member.
+        Arena scratch_arena;
+        AggregateDataPtr scratch = nullptr;
+        if (const auto bytes = _function->deserialize_and_merge_scratch_size(batch_size)) {
+            scratch = scratch_arena.aligned_alloc(bytes, _function->align_of_data());
+        }
+        if constexpr (selected) {
+            _function->deserialize_and_merge_vec_selected(places, place_offset, scratch, columns[0],
+                                                          arena, batch_size);
+        } else {
+            _function->deserialize_and_merge_vec(places, place_offset, scratch, columns[0], arena,
+                                                 batch_size);
+        }
+    }
 
 protected:
     AggregateFunctionPtr _function;

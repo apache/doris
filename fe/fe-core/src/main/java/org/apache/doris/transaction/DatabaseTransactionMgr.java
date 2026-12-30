@@ -22,6 +22,7 @@ import org.apache.doris.binlog.UpsertRecord;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
@@ -36,6 +37,8 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -62,7 +65,7 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.Tag;
-import org.apache.doris.statistics.AnalysisManager;
+import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.system.Backend;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTaskExecutor;
@@ -123,6 +126,14 @@ public class DatabaseTransactionMgr {
     // the max number of txn that can be remove per round.
     // set it to avoid holding lock too long when removing too many txns per round.
     private static final int MAX_REMOVE_TXN_PER_ROUND = 10000;
+
+    // Test hook: when enabled with the MV table name as the debug point's "value" param,
+    // finishTransaction returns without turning transactions that write that MV table
+    // VISIBLE, so IVM regression tests can hold a refresh txn in COMMITTED while other
+    // tables keep publishing normally.
+    public static final String DEBUG_POINT_FINISH_TRANSACTION_BLOCK_VISIBLE =
+            "DatabaseTransactionMgr.finishTransaction.block_visible";
+
     // ConfigBase replaces the array on every update, so its identity is the cache version.
     private static volatile String[] cachedResourceGroupSuccQuorumConfig;
     private static volatile Map<String, Integer> cachedResourceGroupSuccQuorum = Map.of();
@@ -216,18 +227,21 @@ public class DatabaseTransactionMgr {
     }
 
     private TransactionState unprotectedGetTransactionState(Long transactionId) {
+        TransactionState state = getDirectTransactionState(transactionId);
+        if (state != null) {
+            return state;
+        }
+        // A child points directly to its parent. During eviction the parent can already be gone.
+        Long parentId = subTxnIdToTxnId.get(transactionId);
+        return parentId == null ? null : getDirectTransactionState(parentId);
+    }
+
+    private TransactionState getDirectTransactionState(long transactionId) {
         TransactionState transactionState = idToRunningTransactionState.get(transactionId);
         if (transactionState != null) {
             return transactionState;
         }
-        transactionState = idToFinalStatusTransactionState.get(transactionId);
-        if (transactionState != null) {
-            return transactionState;
-        }
-        if (subTxnIdToTxnId.containsKey(transactionId)) {
-            return unprotectedGetTransactionState(subTxnIdToTxnId.get(transactionId));
-        }
-        return null;
+        return idToFinalStatusTransactionState.get(transactionId);
     }
 
     @VisibleForTesting
@@ -330,6 +344,16 @@ public class DatabaseTransactionMgr {
             throws DuplicatedRequestException, LabelAlreadyUsedException, BeginTransactionException,
             AnalysisException, QuotaExceedException, MetaNotFoundException {
 
+        return beginTransaction(tableIdList, label, requestId, coordinator, sourceType, listenerId,
+                timeoutSecond, null);
+    }
+
+    public long beginTransaction(List<Long> tableIdList, String label, TUniqueId requestId,
+            TransactionState.TxnCoordinator coordinator, TransactionState.LoadJobSourceType sourceType,
+            long listenerId, long timeoutSecond, TxnWriteSchemaSnapshot preparedWriteSchema)
+            throws DuplicatedRequestException, LabelAlreadyUsedException, BeginTransactionException,
+            AnalysisException, QuotaExceedException, MetaNotFoundException {
+
         if (!Env.getCurrentEnv().isMaster() && !FeConstants.runningUnitTest) {
             throw new BeginTransactionException("FE is not master");
         }
@@ -373,6 +397,11 @@ public class DatabaseTransactionMgr {
                     if (requestId != null && (notAbortedTxn.getTransactionStatus() == TransactionStatus.PREPARE
                             || notAbortedTxn.getTransactionStatus() == TransactionStatus.PRECOMMITTED)
                             && notAbortedTxn.getRequestId() != null && notAbortedTxn.getRequestId().equals(requestId)) {
+                        if (preparedWriteSchema != null && !preparedWriteSchema.equals(
+                                notAbortedTxn.getWriteSchema(notAbortedTxn.getTransactionId(),
+                                        preparedWriteSchema.getTableId()))) {
+                            throw new BeginTransactionException("Write schema changed for repeated begin request");
+                        }
                         // this may be a retry request for same job, just return existing txn id.
                         throw new DuplicatedRequestException(DebugUtil.printId(requestId),
                                 notAbortedTxn.getTransactionId(), "");
@@ -386,6 +415,9 @@ public class DatabaseTransactionMgr {
             tid = idGenerator.getNextTransactionId();
             transactionState = new TransactionState(dbId, tableIdList,
                     tid, label, requestId, sourceType, coordinator, listenerId, timeoutSecond * 1000);
+            if (preparedWriteSchema != null) {
+                transactionState.registerWriteSchema(tid, preparedWriteSchema);
+            }
             transactionState.setPrepareTime(System.currentTimeMillis());
             unprotectUpdateInMemoryState(transactionState, false);
             updateTxnLabels(transactionState);
@@ -783,8 +815,8 @@ public class DatabaseTransactionMgr {
     /**
      * @return true if the transaction need to commit, otherwise false
      */
-    private boolean checkTransactionStateBeforeCommit(Database db, List<Table> tableList, long transactionId,
-            boolean is2PC, TransactionState transactionState) throws UserException {
+    private boolean checkTransactionStatusBeforeCommit(long transactionId, boolean is2PC,
+            TransactionState transactionState) throws TransactionCommitFailedException {
         if (transactionState == null) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("transaction not found: {}", transactionId);
@@ -827,6 +859,20 @@ public class DatabaseTransactionMgr {
             }
             throw new TransactionCommitFailedException("transaction [" + transactionId
                     + "] is prepare, not pre-committed.");
+        }
+
+        TransactionStatus expectedStatus = is2PC ? TransactionStatus.PRECOMMITTED : TransactionStatus.PREPARE;
+        if (transactionState.getTransactionStatus() != expectedStatus) {
+            throw new TransactionCommitFailedException("transaction [" + transactionId + "] is "
+                    + transactionState.getTransactionStatus() + ", expected " + expectedStatus);
+        }
+        return true;
+    }
+
+    private boolean checkTransactionStateBeforeCommit(Database db, List<Table> tableList, long transactionId,
+            boolean is2PC, TransactionState transactionState) throws UserException {
+        if (!checkTransactionStatusBeforeCommit(transactionId, is2PC, transactionState)) {
+            return false;
         }
 
         if (transactionState.isPartialUpdate()) {
@@ -886,6 +932,11 @@ public class DatabaseTransactionMgr {
             readUnlock();
         }
 
+        if (DebugPointUtil.isEnable("DatabaseTransactionMgr.commitTransaction.failed")) {
+            throw new TabletQuorumFailedException(transactionId,
+                    "DebugPoint: DatabaseTransactionMgr.commitTransaction.failed");
+        }
+
         if (!checkTransactionStateBeforeCommit(db, tableList, transactionId, is2PC, transactionState)) {
             return;
         }
@@ -897,30 +948,41 @@ public class DatabaseTransactionMgr {
             checkCommitStatus(tableList, transactionState, tabletCommitInfos, txnCommitAttachment, errorReplicaIds,
                     tableToPartition, totalInvolvedBackends);
         }
+        // Fetch before callbacks can acquire job locks or mark a job as committing. A disabled or
+        // unavailable TSO service must fail without leaving callback state behind.
+        long commitTSO = TransactionUtil.getCommitTSO(transactionId, db, is2PC
+                ? transactionState.getIdToTableCommitInfos().keySet() : tableToPartition.keySet());
         // before state transform
         transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
         // transaction state transform
         boolean txnOperated = false;
         EditLog.EditLogItem logItem = null;
-        synchronized (transactionState) {
-            if (is2PC) {
-                unprotectedCommitTransaction2PC(transactionState, db);
-            } else {
-                unprotectedCommitTransaction(transactionState, errorReplicaIds,
-                        tableToPartition, totalInvolvedBackends, db);
-            }
-            if (Config.enable_txn_log_outside_lock) {
-                logItem = enqueueTransactionState(transactionState);
-            } else {
-                persistTransactionState(transactionState);
-            }
-            txnOperated = true;
-        }
-        // after state transform
         try {
-            transactionState.afterStateTransform(TransactionStatus.COMMITTED, txnOperated);
-        } catch (Throwable e) {
-            LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            synchronized (transactionState) {
+                // Recheck under the same monitor as the transition: TSO allocation may race with abort.
+                if (!checkTransactionStatusBeforeCommit(transactionId, is2PC, transactionState)) {
+                    return;
+                }
+                if (is2PC) {
+                    unprotectedCommitTransaction2PC(transactionState, db, commitTSO);
+                } else {
+                    unprotectedCommitTransaction(transactionState, errorReplicaIds,
+                            tableToPartition, totalInvolvedBackends, db, commitTSO);
+                }
+                if (Config.enable_txn_log_outside_lock) {
+                    logItem = enqueueTransactionState(transactionState);
+                } else {
+                    persistTransactionState(transactionState);
+                }
+                txnOperated = true;
+            }
+        } finally {
+            // Always pair a successful before callback outside the transaction monitor.
+            try {
+                transactionState.afterStateTransform(TransactionStatus.COMMITTED, txnOperated);
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
         if (txnOperated) {
             awaitTransactionState(logItem, transactionState);
@@ -970,26 +1032,35 @@ public class DatabaseTransactionMgr {
             }
         }
 
+        // As in the single-transaction path, allocate TSO before invoking job callbacks.
+        Set<Long> tableIds = subTransactionStates.stream()
+                .map(subTransactionState -> subTransactionState.getTable().getId()).collect(Collectors.toSet());
+        long commitTSO = TransactionUtil.getCommitTSO(transactionId, db, tableIds);
         // before state transform
         transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
         // transaction state transform
         boolean txnOperated = false;
         EditLog.EditLogItem logItem = null;
-        synchronized (transactionState) {
-            unprotectedCommitTransaction(transactionState, errorReplicaIds, subTxnToPartition, totalInvolvedBackends,
-                    subTransactionStates, db);
-            if (Config.enable_txn_log_outside_lock) {
-                logItem = enqueueTransactionState(transactionState);
-            } else {
-                persistTransactionState(transactionState);
-            }
-            txnOperated = true;
-        }
-        // after state transform
         try {
-            transactionState.afterStateTransform(TransactionStatus.COMMITTED, txnOperated);
-        } catch (Throwable e) {
-            LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            synchronized (transactionState) {
+                if (!checkTransactionStatusBeforeCommit(transactionId, false, transactionState)) {
+                    return;
+                }
+                unprotectedCommitTransaction(transactionState, errorReplicaIds, subTxnToPartition,
+                        totalInvolvedBackends, subTransactionStates, db, commitTSO);
+                if (Config.enable_txn_log_outside_lock) {
+                    logItem = enqueueTransactionState(transactionState);
+                } else {
+                    persistTransactionState(transactionState);
+                }
+                txnOperated = true;
+            }
+        } finally {
+            try {
+                transactionState.afterStateTransform(TransactionStatus.COMMITTED, txnOperated);
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
         if (txnOperated) {
             awaitTransactionState(logItem, transactionState);
@@ -1252,6 +1323,11 @@ public class DatabaseTransactionMgr {
         if (LOG.isDebugEnabled()) {
             LOG.debug("finish transaction {} with tables {}", transactionId, tableIdList);
         }
+        String blockedTableName = DebugPointUtil.getDebugParamOrDefault(
+                DEBUG_POINT_FINISH_TRANSACTION_BLOCK_VISIBLE, "");
+        if (!blockedTableName.isEmpty() && transactionWritesTableNamed(db, tableIdList, blockedTableName)) {
+            return;
+        }
         List<? extends TableIf> tableList = db.getTablesOnIdOrderIfExist(tableIdList);
         if (!MetaLockUtils.tryWriteLockTablesIfExist(tableList, 10, TimeUnit.SECONDS)) {
             LOG.warn("finish transaction {} failed, get lock timeout with tables {}", transactionId, tableIdList);
@@ -1374,7 +1450,17 @@ public class DatabaseTransactionMgr {
         }
     }
 
+    // The check removes the commit infos of dropped tables and partitions from the transaction state. A
+    // commit or finish of the same transaction serializes that state for the edit log under its monitor,
+    // so the removal must not run while the serialization does.
     private boolean finishCheckPartitionVersion(TransactionState transactionState, Database db,
+            List<Pair<OlapTable, Partition>> relatedTblPartitions) {
+        synchronized (transactionState) {
+            return unprotectedFinishCheckPartitionVersion(transactionState, db, relatedTblPartitions);
+        }
+    }
+
+    private boolean unprotectedFinishCheckPartitionVersion(TransactionState transactionState, Database db,
             List<Pair<OlapTable, Partition>> relatedTblPartitions) {
         Iterator<TableCommitInfo> tableCommitInfoIterator
                 = transactionState.getIdToTableCommitInfos().values().iterator();
@@ -1425,7 +1511,16 @@ public class DatabaseTransactionMgr {
         return true;
     }
 
+    // Same as finishCheckPartitionVersion: the check removes dropped tables and partitions from the
+    // transaction state, so it holds the monitor that guards the serialization of that state.
     private boolean finishCheckPartitionVersionWithSubTxns(TransactionState transactionState, Database db) {
+        synchronized (transactionState) {
+            return unprotectedFinishCheckPartitionVersionWithSubTxns(transactionState, db);
+        }
+    }
+
+    private boolean unprotectedFinishCheckPartitionVersionWithSubTxns(TransactionState transactionState,
+            Database db) {
         List<Pair<OlapTable, Partition>> relatedTblPartitions = new ArrayList<>();
         Map<Long, Long> partitionToVisibleVersion = new HashMap<>();
         Iterator<Long> iterator = transactionState.getSubTxnIds().iterator();
@@ -1671,7 +1766,7 @@ public class DatabaseTransactionMgr {
 
     protected void unprotectedCommitTransaction(TransactionState transactionState, Set<Long> errorReplicaIds,
                                                 Map<Long, Set<Long>> tableToPartition, Set<Long> totalInvolvedBackends,
-                                                Database db) throws TransactionCommitFailedException {
+                                                Database db, long commitTSO) {
         // transaction state is modified during check if the transaction could committed
         if (transactionState.getTransactionStatus() != TransactionStatus.PREPARE) {
             return;
@@ -1679,8 +1774,6 @@ public class DatabaseTransactionMgr {
         // update transaction state version
         long commitTime = System.currentTimeMillis();
         transactionState.setCommitTime(commitTime);
-        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db,
-                tableToPartition.keySet());
         transactionState.setCommitTSO(commitTSO);
 
         if (MetricRepo.isInit) {
@@ -1690,13 +1783,13 @@ public class DatabaseTransactionMgr {
         for (long tableId : tableToPartition.keySet()) {
             OlapTable table = (OlapTable) db.getTableNullable(tableId);
             TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
-            if (Config.enable_feature_binlog && table.enableTso()) {
+            if (Config.enable_feature_changelog && table.enableTso()) {
                 tableCommitInfo.setCommitTSO(commitTSO);
             }
 
             for (long partitionId : tableToPartition.get(tableId)) {
                 Partition partition = table.getPartition(partitionId);
-                if (Config.enable_feature_binlog && table.enableTso()) {
+                if (Config.enable_feature_changelog && table.enableTso()) {
                     tableCommitInfo.addPartitionCommitInfo(
                             generatePartitionCommitInfo(table, partitionId, partition.getNextVersion(), commitTSO));
                 } else {
@@ -1717,7 +1810,7 @@ public class DatabaseTransactionMgr {
 
     protected void unprotectedCommitTransaction(TransactionState transactionState, Set<Long> errorReplicaIds,
             Map<Long, Set<Long>> subTxnToPartition, Set<Long> totalInvolvedBackends,
-            List<SubTransactionState> subTransactionStates, Database db) throws TransactionCommitFailedException {
+            List<SubTransactionState> subTransactionStates, Database db, long commitTSO) {
         // transaction state is modified during check if the transaction could committed
         if (transactionState.getTransactionStatus() != TransactionStatus.PREPARE) {
             return;
@@ -1725,12 +1818,6 @@ public class DatabaseTransactionMgr {
         // update transaction state version
         long commitTime = System.currentTimeMillis();
         transactionState.setCommitTime(commitTime);
-        Set<Long> tableIds = new HashSet<>();
-        for (SubTransactionState subTransactionState : subTransactionStates) {
-            long tableId = subTransactionState.getTable().getId();
-            tableIds.add(tableId);
-        }
-        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db, tableIds);
         transactionState.setCommitTSO(commitTSO);
 
         if (MetricRepo.isInit) {
@@ -1760,7 +1847,7 @@ public class DatabaseTransactionMgr {
                 TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
                 tableCommitInfo.setVersion(tableNextVersion);
                 tableCommitInfo.setVersionTime(System.currentTimeMillis());
-                if (Config.enable_feature_binlog && table.enableTso()) {
+                if (Config.enable_feature_changelog && table.enableTso()) {
                     tableCommitInfo.setCommitTSO(commitTSO);
                 }
 
@@ -1772,7 +1859,7 @@ public class DatabaseTransactionMgr {
                     partitionToVersion.put(partitionId, partitionNextVersion);
 
                     PartitionCommitInfo partitionCommitInfo;
-                    if (Config.enable_feature_binlog && table.enableTso()) {
+                    if (Config.enable_feature_changelog && table.enableTso()) {
                         partitionCommitInfo = generatePartitionCommitInfo(table, partitionId,
                                 partitionNextVersion, commitTSO);
                     } else {
@@ -1796,8 +1883,7 @@ public class DatabaseTransactionMgr {
         transactionState.setInvolvedBackends(totalInvolvedBackends);
     }
 
-    protected void unprotectedCommitTransaction2PC(TransactionState transactionState, Database db)
-            throws TransactionCommitFailedException {
+    protected void unprotectedCommitTransaction2PC(TransactionState transactionState, Database db, long commitTSO) {
         // transaction state is modified during check if the transaction could committed
         if (transactionState.getTransactionStatus() != TransactionStatus.PRECOMMITTED) {
             LOG.warn("Unknown exception. state of transaction [{}] changed, failed to commit transaction",
@@ -1806,8 +1892,6 @@ public class DatabaseTransactionMgr {
         }
         // update transaction state version
         transactionState.setCommitTime(System.currentTimeMillis());
-        long commitTSO = TransactionUtil.getCommitTSO(transactionState.getTransactionId(), db,
-                transactionState.getIdToTableCommitInfos().keySet());
         transactionState.setCommitTSO(commitTSO);
 
         transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
@@ -1826,7 +1910,7 @@ public class DatabaseTransactionMgr {
                         transactionState);
                 continue;
             }
-            if (Config.enable_feature_binlog && table.enableTso()) {
+            if (Config.enable_feature_changelog && table.enableTso()) {
                 tableCommitInfo.setCommitTSO(commitTSO);
             }
             Iterator<PartitionCommitInfo> partitionCommitInfoIterator
@@ -1845,7 +1929,7 @@ public class DatabaseTransactionMgr {
                 }
                 partitionCommitInfo.setVersion(partition.getNextVersion());
                 partitionCommitInfo.setVersionTime(System.currentTimeMillis());
-                if (Config.enable_feature_binlog && table.enableTso()) {
+                if (Config.enable_feature_changelog && table.enableTso()) {
                     partitionCommitInfo.setTso(commitTSO);
                 }
             }
@@ -1898,9 +1982,16 @@ public class DatabaseTransactionMgr {
                 finalStatusTransactionStateDequeLong.add(transactionState);
             }
             if (transactionState.getSubTxnIds() != null) {
-                LOG.info("clean sub transactions for txn_id={}, sub_txn_ids={}", transactionState.getTransactionId(),
-                        transactionState.getSubTxnIds());
-                cleanSubTransactions(transactionState.getTransactionId());
+                if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
+                        && transactionState.hasChangelogWriteMappings()) {
+                    // Lagging replicas report the actual child id after visibility, including after FE replay.
+                    // Keep these aliases until the retained parent transaction is removed.
+                    for (Long subTxnId : transactionState.getSubTxnIds()) {
+                        addSubTransaction(transactionState.getTransactionId(), subTxnId);
+                    }
+                } else {
+                    cleanSubTransactions(transactionState.getTransactionId());
+                }
             }
         }
         if (isReplay) {
@@ -2008,17 +2099,26 @@ public class DatabaseTransactionMgr {
         transactionState.beforeStateTransform(TransactionStatus.ABORTED);
         boolean txnOperated = false;
         EditLog.EditLogItem logItem = null;
-        synchronized (transactionState) {
-            txnOperated = unprotectAbortTransaction(transactionId, reason);
-            if (txnOperated) {
-                if (Config.enable_txn_log_outside_lock) {
-                    logItem = enqueueTransactionState(transactionState);
-                } else {
-                    persistTransactionState(transactionState);
+        try {
+            synchronized (transactionState) {
+                txnOperated = unprotectAbortTransaction(transactionId, reason);
+                if (txnOperated) {
+                    if (Config.enable_txn_log_outside_lock) {
+                        logItem = enqueueTransactionState(transactionState);
+                    } else {
+                        persistTransactionState(transactionState);
+                    }
                 }
             }
+        } finally {
+            // Always pair a successful before callback outside the transaction monitor, also when the abort
+            // is rejected or its edit log fails: a routine load job releases the lock taken in beforeAborted here.
+            try {
+                transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, reason);
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
-        transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, reason);
         if (txnOperated) {
             awaitTransactionState(logItem, transactionState);
         }
@@ -2058,17 +2158,25 @@ public class DatabaseTransactionMgr {
         transactionState.beforeStateTransform(TransactionStatus.ABORTED);
         boolean txnOperated = false;
         EditLog.EditLogItem logItem = null;
-        synchronized (transactionState) {
-            txnOperated = unprotectAbortTransaction(transactionId, "User Abort");
-            if (txnOperated) {
-                if (Config.enable_txn_log_outside_lock) {
-                    logItem = enqueueTransactionState(transactionState);
-                } else {
-                    persistTransactionState(transactionState);
+        try {
+            synchronized (transactionState) {
+                txnOperated = unprotectAbortTransaction(transactionId, "User Abort");
+                if (txnOperated) {
+                    if (Config.enable_txn_log_outside_lock) {
+                        logItem = enqueueTransactionState(transactionState);
+                    } else {
+                        persistTransactionState(transactionState);
+                    }
                 }
             }
+        } finally {
+            // Always pair a successful before callback outside the transaction monitor, as in abortTransaction().
+            try {
+                transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, "User Abort");
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
-        transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, "User Abort");
         if (txnOperated) {
             awaitTransactionState(logItem, transactionState);
         }
@@ -2399,6 +2507,16 @@ public class DatabaseTransactionMgr {
         // update table stream offset if necessary
         if (!CollectionUtils.isEmpty(transactionState.getStreamUpdateInfos())) {
             updateStreamOffset(transactionState, transactionState.getCommitTime());
+            updateIvmSequencePrefix(transactionState, db);
+        }
+    }
+
+    private void updateIvmSequencePrefix(TransactionState transactionState, Database db) {
+        for (Long tableId : transactionState.getTableIdList()) {
+            Table table = db.getTableNullable(tableId);
+            if (table instanceof MTMV && ((MTMV) table).isIvm()) {
+                ((MTMV) table).getIvmInfo().advanceSequencePrefix();
+            }
         }
     }
 
@@ -2514,7 +2632,7 @@ public class DatabaseTransactionMgr {
                         tableId, transactionState.getTransactionId(), db.getId());
                 continue;
             }
-            transactionState.addTableIndexes(table);
+            transactionState.refreshLoadedTableIndexesAfterVisible(table);
             for (PartitionCommitInfo partitionCommitInfo : tableCommitInfo.getIdToPartitionCommitInfo().values()) {
                 long partitionId = partitionCommitInfo.getPartitionId();
                 long newCommitVersion = partitionCommitInfo.getVersion();
@@ -3175,7 +3293,10 @@ public class DatabaseTransactionMgr {
     }
 
     protected void addSubTransaction(long transactionId, long subTransactionId) {
-        subTxnIdToTxnId.put(subTransactionId, transactionId);
+        // The first write of an explicit transaction already has the parent ID.
+        if (subTransactionId != transactionId) {
+            subTxnIdToTxnId.put(subTransactionId, transactionId);
+        }
     }
 
     protected void removeSubTransaction(long subTransactionId) {
@@ -3224,6 +3345,9 @@ public class DatabaseTransactionMgr {
             Database db = env.getInternalCatalog().getDbOrMetaException(info.getDbId());
             TableIf tableIf = db.getTableOrMetaException(info.getStreamId());
             ((BaseTableStream) tableIf).unprotectedCheckStreamUpdate(info.getUpdate());
+            if (tableIf instanceof OlapTableStream) {
+                ((OlapTableStream) tableIf).unprotectedPrepareStreamUpdate((OlapTableStreamUpdate) info.getUpdate());
+            }
         }
     }
 
@@ -3239,5 +3363,15 @@ public class DatabaseTransactionMgr {
             }
             ((BaseTableStream) tableIf).unprotectedUpdateStreamUpdate(info.getUpdate(), ts);
         }
+    }
+
+    private static boolean transactionWritesTableNamed(Database db, List<Long> tableIdList, String tableName) {
+        for (Long tableId : tableIdList) {
+            Table table = db.getTableNullable(tableId);
+            if (table != null && table.getName().equals(tableName)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

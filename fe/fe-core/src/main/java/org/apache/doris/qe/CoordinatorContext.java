@@ -44,7 +44,10 @@ import org.apache.doris.qe.runtime.LoadProcessor;
 import org.apache.doris.qe.runtime.QueryProcessor;
 import org.apache.doris.resource.workloadgroup.QueryQueue;
 import org.apache.doris.resource.workloadgroup.QueueToken;
+import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.rpc.BackendServiceProxy.BackendRpcTarget;
 import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.thrift.TBrokerScanRange;
 import org.apache.doris.thrift.TDescriptorTable;
 import org.apache.doris.thrift.TExternalScanRange;
@@ -68,13 +71,14 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -83,7 +87,7 @@ public class CoordinatorContext {
     private static final Logger LOG = LogManager.getLogger(CoordinatorContext.class);
 
     // these are some constant parameters
-    public final NereidsCoordinator coordinator;
+    public final Coordinator coordinator;
     public final List<PlanFragment> fragments;
     public final DataSink dataSink;
     public final ExecutionProfile executionProfile;
@@ -94,7 +98,8 @@ public class CoordinatorContext {
     public final TQueryGlobals queryGlobals;
     public final TQueryOptions queryOptions;
     public final TDescriptorTable descriptorTable;
-    public final TNetworkAddress coordinatorAddress = new TNetworkAddress(Coordinator.localIP, Config.rpc_port);
+    public final TNetworkAddress coordinatorAddress
+            = new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port);
     // public final TNetworkAddress directConnectFrontendAddress;
     public final List<RuntimeFilter> runtimeFilters;
     public final List<TopnFilter> topnFilters;
@@ -116,10 +121,17 @@ public class CoordinatorContext {
 
     // query or load processor
     private volatile JobProcessor jobProcessor;
+    private final Map<DistributedPlanWorker, BackendRpcTarget> rpcTargets = new ConcurrentHashMap<>();
+
+    public BackendRpcTarget getBackendRpcTarget(DistributedPlanWorker worker) {
+        // Execution and result fetching must share one policy and shard, including failure eviction.
+        return rpcTargets.computeIfAbsent(worker, target -> BackendServiceProxy.bindTarget(
+                new TNetworkAddress(target.host(), target.brpcPort()), target.getCatalogId()));
+    }
 
     // for sql execution
     private CoordinatorContext(
-            NereidsCoordinator coordinator,
+            Coordinator coordinator,
             ConnectContext connectContext,
             List<PipelineDistributedPlan> distributedPlans,
             List<PlanFragment> fragments,
@@ -149,7 +161,7 @@ public class CoordinatorContext {
 
     // for broker load
     private CoordinatorContext(
-            NereidsCoordinator coordinator,
+            Coordinator coordinator,
             long jobId,
             List<PlanFragment> fragments,
             List<PipelineDistributedPlan> distributedPlans,
@@ -220,6 +232,10 @@ public class CoordinatorContext {
         return jobProcessor instanceof QueryProcessor && coordinator.isEos();
     }
 
+    public void stopSplitGeneration() {
+        coordinator.stopSplitGeneration();
+    }
+
     public void cancelSchedule(Status cancelReason) {
         coordinator.cancelInternal(cancelReason);
     }
@@ -274,9 +290,10 @@ public class CoordinatorContext {
         return (QueryProcessor) jobProcessor;
     }
 
-    public static CoordinatorContext buildForSql(NereidsPlanner planner, NereidsCoordinator coordinator) {
+    public static CoordinatorContext buildForSql(NereidsPlanner planner, Coordinator coordinator) {
         ConnectContext connectContext = planner.getCascadesContext().getConnectContext();
-        TQueryOptions queryOptions = initQueryOptions(connectContext);
+        TQueryOptions queryOptions = initQueryOptions(
+                connectContext, planner.getQueryOptions().getBeExecVersion());
         TQueryGlobals queryGlobals = createQueryGlobals(connectContext);
         TDescriptorTable descriptorTable = DescriptorToThriftConverter.toThrift(planner.getDescTable());
 
@@ -296,7 +313,7 @@ public class CoordinatorContext {
     }
 
     public static CoordinatorContext buildForLoad(
-            NereidsCoordinator coordinator,
+            Coordinator coordinator,
             long jobId, TUniqueId queryId,
             List<PlanFragment> fragments,
             List<PipelineDistributedPlan> distributedPlans,
@@ -313,10 +330,7 @@ public class CoordinatorContext {
         queryOptions.setNewVersionBitmapOpCount(true);
 
         TQueryGlobals queryGlobals = new TQueryGlobals();
-        queryGlobals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(LocalDateTime.now()));
-        queryGlobals.setTimestampMs(System.currentTimeMillis());
-        queryGlobals.setTimeZone(timezone);
-        queryGlobals.setLoadZeroTolerance(loadZeroTolerance);
+        setQueryGlobalsForLoad(queryGlobals, timezone, loadZeroTolerance);
 
         ExecutionProfile executionProfile = new ExecutionProfile(
                 queryId,
@@ -330,9 +344,9 @@ public class CoordinatorContext {
                 executionProfile);
     }
 
-    private static TQueryOptions initQueryOptions(ConnectContext context) {
+    static TQueryOptions initQueryOptions(ConnectContext context, int beExecVersion) {
         TQueryOptions queryOptions = context.getSessionVariable().toThrift();
-        queryOptions.setBeExecVersion(Config.be_exec_version);
+        queryOptions.setBeExecVersion(beExecVersion);
         queryOptions.setQueryTimeout(context.getExecTimeoutS());
         queryOptions.setExecutionTimeout(context.getExecTimeoutS());
         if (queryOptions.getExecutionTimeout() < 1) {
@@ -347,17 +361,47 @@ public class CoordinatorContext {
 
     public static TQueryGlobals createQueryGlobals(ConnectContext context) {
         TQueryGlobals queryGlobals = new TQueryGlobals();
-        queryGlobals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(LocalDateTime.now()));
-        queryGlobals.setTimestampMs(System.currentTimeMillis());
-        queryGlobals.setNanoSeconds(LocalDateTime.now().getNano());
+        refreshQueryGlobals(queryGlobals, context);
         queryGlobals.setLoadZeroTolerance(false);
-        if (context.getSessionVariable().getTimeZone().equals("CST")) {
-            queryGlobals.setTimeZone(TimeUtils.DEFAULT_TIME_ZONE);
-        } else {
-            queryGlobals.setTimeZone(context.getSessionVariable().getTimeZone());
-        }
-        queryGlobals.setLcTimeNames(context.getSessionVariable().getLcTimeNames());
         return queryGlobals;
+    }
+
+    /**
+     * The query globals of work a frontend daemon starts with no session behind it (the internal
+     * schema upgrade of the audit table, for one): the current time, in the frontend's default time
+     * zone. A backend refuses a TQueryGlobals without now_string when it decodes the request, so a
+     * job of a daemon must not carry an empty one.
+     */
+    public static TQueryGlobals createQueryGlobalsWithoutSession() {
+        TQueryGlobals queryGlobals = new TQueryGlobals();
+        setQueryGlobalsCurrentTime(queryGlobals);
+        queryGlobals.setTimeZone(
+                TimeUtils.getCanonicalTimeZone(VariableMgr.getDefaultSessionVariable().getTimeZone()));
+        queryGlobals.setLoadZeroTolerance(false);
+        return queryGlobals;
+    }
+
+    public static void setQueryGlobalsCurrentTime(TQueryGlobals queryGlobals) {
+        setQueryGlobalsCurrentTime(queryGlobals, Instant.now());
+    }
+
+    public static void setQueryGlobalsForLoad(
+            TQueryGlobals queryGlobals, String timezone, boolean loadZeroTolerance) {
+        setQueryGlobalsCurrentTime(queryGlobals);
+        queryGlobals.setTimeZone(TimeUtils.getCanonicalTimeZone(timezone));
+        queryGlobals.setLoadZeroTolerance(loadZeroTolerance);
+    }
+
+    static void setQueryGlobalsCurrentTime(TQueryGlobals queryGlobals, Instant currentTime) {
+        queryGlobals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(currentTime));
+        queryGlobals.setTimestampMs(currentTime.toEpochMilli());
+        queryGlobals.setNanoSeconds(currentTime.getNano());
+    }
+
+    public static void refreshQueryGlobals(TQueryGlobals queryGlobals, ConnectContext context) {
+        setQueryGlobalsCurrentTime(queryGlobals, context.getStartTimeInstant());
+        queryGlobals.setTimeZone(TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone()));
+        queryGlobals.setLcTimeNames(context.getSessionVariable().getLcTimeNames());
     }
 
     private static void setOptionsFromUserProperty(ConnectContext connectContext, TQueryOptions queryOptions) {

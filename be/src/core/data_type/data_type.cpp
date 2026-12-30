@@ -21,6 +21,7 @@
 #include "core/data_type/data_type.h"
 
 #include <fmt/format.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 
@@ -32,6 +33,7 @@
 #include "core/column/column.h"
 #include "core/column/column_const.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "core/data_type/storage_field_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
@@ -80,6 +82,16 @@ void IDataType::to_pb_column_meta(PColumnMeta* col_meta) const {
     col_meta->set_type(get_pdata_type(this));
 }
 
+void IDataType::to_protobuf(PTypeDesc* ptype) const {
+    auto node = ptype->add_types();
+    node->set_type(TTypeNodeType::SCALAR);
+    auto scalar_type = node->mutable_scalar_type();
+    // NULL uses UInt8 internally; preserve its logical type even inside complex schemas.
+    scalar_type->set_type(is_null_literal() ? TPrimitiveType::NULL_TYPE
+                                            : doris::to_thrift(get_primitive_type()));
+    to_protobuf(ptype, node, scalar_type);
+}
+
 PGenericType_TypeId IDataType::get_pdata_type(const IDataType* data_type) {
     switch (data_type->get_primitive_type()) {
     case PrimitiveType::TYPE_BOOLEAN:
@@ -98,6 +110,8 @@ PGenericType_TypeId IDataType::get_pdata_type(const IDataType* data_type) {
         return PGenericType::IPV4;
     case PrimitiveType::TYPE_IPV6:
         return PGenericType::IPV6;
+    case PrimitiveType::TYPE_UUID:
+        return PGenericType::UUID;
     case PrimitiveType::TYPE_FLOAT:
         return PGenericType::FLOAT;
     case PrimitiveType::TYPE_DOUBLE:
@@ -126,6 +140,8 @@ PGenericType_TypeId IDataType::get_pdata_type(const IDataType* data_type) {
         return PGenericType::VARIANT;
     case PrimitiveType::TYPE_DATETIMEV2:
         return PGenericType::DATETIMEV2;
+    case PrimitiveType::TYPE_TIMESTAMP_NS:
+        return PGenericType::TIMESTAMP_NS;
     case PrimitiveType::TYPE_TIMESTAMPTZ:
         return PGenericType::TIMESTAMPTZ;
     case PrimitiveType::TYPE_BITMAP:
@@ -138,6 +154,8 @@ PGenericType_TypeId IDataType::get_pdata_type(const IDataType* data_type) {
         return PGenericType::LIST;
     case PrimitiveType::TYPE_STRUCT:
         return PGenericType::STRUCT;
+    case PrimitiveType::TYPE_FILE:
+        return PGenericType::FILE;
     case PrimitiveType::TYPE_JSONB:
         return PGenericType::JSONB;
     case PrimitiveType::TYPE_MAP:
@@ -150,6 +168,10 @@ PGenericType_TypeId IDataType::get_pdata_type(const IDataType* data_type) {
         return PGenericType::FIXEDLENGTHOBJECT;
     case doris::PrimitiveType::TYPE_VARBINARY:
         return PGenericType::VARBINARY;
+    case PrimitiveType::TYPE_GEOMETRY:
+        return PGenericType::GEOMETRY;
+    case PrimitiveType::TYPE_GEOGRAPHY:
+        return PGenericType::GEOGRAPHY;
     default:
         break;
     }
@@ -228,6 +250,37 @@ std::string IDataType::to_string(const IColumn& column, size_t row_num) const {
     format_options.timezone = &timezone;
     return to_string(column, row_num, format_options);
 }
+
+TTypeDesc IDataType::to_thrift() const {
+    TTypeDesc thrift_type;
+    to_thrift(thrift_type);
+    return thrift_type;
+}
+
+void IDataType::to_thrift(TTypeDesc& thrift_type) const {
+    thrift_type.types.push_back(TTypeNode());
+    TTypeNode& node = thrift_type.types.back();
+    to_thrift(thrift_type, node);
+}
+
+void IDataType::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    if (!is_complex_type(get_primitive_type())) {
+        node.type = TTypeNodeType::SCALAR;
+        node.__set_scalar_type(TScalarType());
+        TScalarType& scalar_type = node.scalar_type;
+        scalar_type.__set_type(doris::to_thrift(get_primitive_type()));
+        if (get_primitive_type() == TYPE_DECIMALV2 || get_primitive_type() == TYPE_DECIMAL32 ||
+            get_primitive_type() == TYPE_DECIMAL64 || get_primitive_type() == TYPE_DECIMAL128I ||
+            get_primitive_type() == TYPE_DECIMAL256) {
+            scalar_type.__set_precision(get_precision());
+            scalar_type.__set_scale(get_scale());
+        } else if (get_primitive_type() == TYPE_DATETIMEV2 ||
+                   get_primitive_type() == TYPE_TIMESTAMPTZ) {
+            scalar_type.__set_scale(get_scale());
+        }
+    }
+}
+
 #endif
 
 } // namespace doris

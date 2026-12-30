@@ -42,6 +42,9 @@ enum RunMode {
 @Slf4j
 @CompileStatic
 class Config {
+    private static final Set<String> AWS_FIXTURE_KEYS =
+            ["awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey"] as Set<String>
+
     public String jdbcUrl
     public String jdbcUser
     public String jdbcPassword
@@ -341,6 +344,22 @@ class Config {
     }
 
     static Config fromCommandLine(CommandLine cmd) {
+        Config config = parseCommandLine(cmd)
+        // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
+        config.createDefaultDb()
+
+        try {
+            config.fetchCloudMode()
+        } catch (Exception e) {
+            // docker suite no need external cluster.
+            // so can ignore error here.
+        }
+        config.excludeUnsupportedCase()
+        return config
+    }
+
+    // Configuration tests need the same merge and validation without opening JDBC connections.
+    static Config parseCommandLine(CommandLine cmd) {
         String confFilePath = cmd.getOptionValue(confFileOpt, "")
         File confFile = new File(confFilePath)
         Config config = new Config()
@@ -358,7 +377,16 @@ class Config {
             }
             config = Config.fromConfigObject(configObj)
         }
+        config.otherConfigs.putAll(cmd.getOptionProperties("conf"))
+        config.isSmokeTest = config.isSmokeTest || cmd.hasOption(isSmokeTestOpt)
+        config.feCloudHttpAddress = cmd.getOptionValue(feCloudHttpAddressOpt, config.feCloudHttpAddress)
+        String smokeAddress = config.feCloudHttpAddress
         fillDefaultConfig(config)
+        if (config.isSmokeTest) {
+            // Smoke tests require an explicit address, even when other profiles can use localhost.
+            checkCloudSmokeEnv(config.otherConfigs, smokeAddress)
+            config.otherConfigs.put("feCloudHttpAddress", smokeAddress)
+        }
 
         config.suitePath = FileUtils.getCanonicalPath(cmd.getOptionValue(pathOpt, config.suitePath))
         config.dataPath = FileUtils.getCanonicalPath(cmd.getOptionValue(dataOpt, config.dataPath))
@@ -459,7 +487,6 @@ class Config {
             throw new IllegalStateException("Can not parse stream load address: ${config.feHttpAddress}", t)
         }
 
-        config.feCloudHttpAddress = cmd.getOptionValue(feCloudHttpAddressOpt, config.feCloudHttpAddress)
         try {
             Inet4Address host = Inet4Address.getByName(config.feCloudHttpAddress.split(":")[0]) as Inet4Address
             int port = Integer.valueOf(config.feCloudHttpAddress.split(":")[1])
@@ -586,7 +613,6 @@ class Config {
         config.caseNamePrefix = cmd.getOptionValue(caseNamePrefixOpt, config.caseNamePrefix)
         config.validateBackupPrefix = cmd.getOptionValue(validateBackupPrefixOpt, config.validateBackupPrefix)
         config.dryRun = cmd.hasOption(dryRunOpt)
-        config.isSmokeTest = cmd.hasOption(isSmokeTestOpt)
 
         log.info("randomOrder is ${config.randomOrder}".toString())
         log.info("stopWhenFail is ${config.stopWhenFail}".toString())
@@ -595,30 +621,16 @@ class Config {
         log.info("caseNamePrefix is ${config.caseNamePrefix}".toString())
         log.info("validateBackupPrefix is ${config.validateBackupPrefix}".toString())
         log.info("dryRun is ${config.dryRun}".toString())
-        def s3SourceList = ["aliyun", "aliyun-internal", "tencent", "huawei", "azure", "gcp"]
-        if (s3SourceList.contains(config.s3Source)) {
-            log.info("s3Source is ${config.s3Source}".toString())
-            log.info("s3Provider is ${config.otherConfigs.get("s3Provider")}".toString())
-            log.info("s3BucketName is ${config.otherConfigs.get("s3BucketName")}".toString())
-            log.info("s3Region is ${config.otherConfigs.get("s3Region")}".toString())
-            log.info("s3Endpoint is ${config.otherConfigs.get("s3Endpoint")}".toString())
-        } else {
-            throw new Exception("The s3Source '${config.s3Source}' is invalid, optional values ${s3SourceList}")
+        def s3Sources = ["aliyun", "aliyun-internal", "tencent", "huawei", "aws", "azure", "gcp"]
+        if (config.s3Source != null && !s3Sources.contains(config.s3Source)) {
+            throw new IllegalArgumentException("Invalid s3Source '${config.s3Source}'; expected one of ${s3Sources}")
         }
+        log.info("s3Source is ${config.s3Source}".toString())
+        log.info("s3Provider is ${config.otherConfigs.get('s3Provider')}".toString())
+        log.info("s3BucketName is ${config.otherConfigs.get('s3BucketName')}".toString())
+        log.info("s3Region is ${config.otherConfigs.get('s3Region')}".toString())
+        log.info("s3Endpoint is ${config.otherConfigs.get('s3Endpoint')}".toString())
 
-        Properties props = cmd.getOptionProperties("conf")
-        config.otherConfigs.putAll(props)
-
-        // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
-        config.createDefaultDb()
-
-        try {
-            config.fetchCloudMode()
-        } catch (Exception e) {
-            // docker suite no need external cluster.
-            // so can ignore error here.
-        }
-        config.excludeUnsupportedCase()
         return config
     }
 
@@ -727,28 +739,19 @@ class Config {
                 .toSet()
         for (def kv : obj.toProperties().entrySet()) {
             String key = kv.getKey() as String
-            if (!declareFileNames.contains(key)) {
+            // Storage fixtures also use these typed AWS settings through Suite.getConf.
+            if (!declareFileNames.contains(key) || AWS_FIXTURE_KEYS.contains(key)) {
                 config.otherConfigs.put(key, kv.getValue())
             }
         }
 
-        // check smoke config
-        if (obj.isSmokeTest) {
-            config.isSmokeTest = true
-            String env = config.otherConfigs.getOrDefault("smokeEnv", "UNKNOWN")
-            log.info("Start to check $env config")
-            def c = config.otherConfigs
-            c.put("feCloudHttpAddress", obj.feCloudHttpAddress)
-            checkCloudSmokeEnv(c)
-        }
-
+        config.isSmokeTest = configToBoolean(obj.isSmokeTest) ?: false
         return config
     }
 
-    static void checkCloudSmokeEnv(Properties properties) {
+    static void checkCloudSmokeEnv(Properties properties, String feCloudHttpAddress) {
         // external stage obj info
         String s3Endpoint = properties.getOrDefault("s3Endpoint", "")
-        String feCloudHttpAddress = properties.getOrDefault("feCloudHttpAddress", "")
         String s3Region = properties.getOrDefault("s3Region", "")
         String s3BucketName = properties.getOrDefault("s3BucketName", "")
         String s3AK = properties.getOrDefault("ak", "")
@@ -770,81 +773,40 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
-        if (config.s3Source == null) {
-            config.s3Source = "aliyun"
-            log.info("Set s3Source to 'aliyun' because not specify.".toString())
+        StorageConfig.normalizeCosEndpoint(config.otherConfigs)
+        String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
+        if (fixtureSource != null) {
+            config.s3Source = fixtureSource
         }
 
-        if (config.otherConfigs.get("s3Provider") == null) {
-            def s3Provider = "OSS"
-            if (config.s3Source == "aliyun" || config.s3Source == "aliyun-internal") {
-                s3Provider = "OSS"
-            } else if (config.s3Source == "tencent") {
-                s3Provider = "COS"
-            } else if (config.s3Source == "huawei") {
-                s3Provider = "OBS"
-            } else if (config.s3Source == "azure") {
-                s3Provider = "Azure" // case insensitive test
-            } else if (config.s3Source == "gcp") {
-                s3Provider = "GCP"
+        // Older configs may also derive fixture coordinates without sharing credentials.
+        if (config.s3Source != null) {
+            def providers = [aliyun: "OSS", "aliyun-internal": "OSS", tencent: "COS",
+                             huawei: "OBS", aws: "S3", azure: "Azure", gcp: "GCP"]
+            def provider = providers[config.s3Source]
+            if (provider && !config.otherConfigs.get("s3Provider")) {
+                config.otherConfigs.put("s3Provider", provider)
             }
-            config.otherConfigs.put("s3Provider", "${s3Provider}")
-            log.info("Set s3Provider to '${s3Provider}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3BucketName") == null) {
-            def s3BucketName = "doris-regression-hk"
-            if (config.s3Source == "aliyun") {
-                s3BucketName = "doris-regression-hk"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3BucketName = "doris-regression-bj"
-            } else if (config.s3Source == "tencent") {
-                s3BucketName = "doris-build-1308700295"
-            } else if (config.s3Source == "huawei") {
-                s3BucketName = "doris-build"
-            } else if (config.s3Source == "azure") {
-                s3BucketName = "qa-build"
-            } else if (config.s3Source == "gcp") {
-                s3BucketName = "doris-regression"
+
+            def ossKeys = ["ossBucket", "ossRegion", "ossEndpoint"]
+            def storageKeys = [
+                aliyun: ossKeys,
+                "aliyun-internal": ossKeys,
+                tencent: ["cosBucket", "cosRegion", "cosEndpoint"],
+                huawei: ["obsBucket", "obsRegion", "obsEndpoint"],
+                aws: ["awsBucket", "awsRegion", "awsEndpoint"],
+                azure: ["azureContainer", "azureRegion", "azureBlobEndpoint"],
+                gcp: ["gcsBucket", "gcsRegion", "gcsEndpoint"],
+            ][config.s3Source]
+            ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
+                def value = storageKeys == null ? null : config.otherConfigs.get(storageKeys[index])
+                if (!config.otherConfigs.get(key) && value) {
+                    config.otherConfigs.put(key, value)
+                }
             }
-            config.otherConfigs.put("s3BucketName", "${s3BucketName}")
-            log.info("Set s3BucketName to '${s3BucketName}' because not specify.".toString())
         }
-        if (config.otherConfigs.get("s3Region") == null) {
-            def s3Region = "oss-cn-hongkong"
-            if (config.s3Source == "aliyun") {
-                s3Region = "oss-cn-hongkong"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Region = "oss-cn-beijing"
-            } else if (config.s3Source == "tencent") {
-                s3Region = "ap-beijing"
-            } else if (config.s3Source == "huawei") {
-                s3Region = "cn-north-4"
-            } else if (config.s3Source == "azure") {
-                s3Region = "azure-region"
-            } else if (config.s3Source == "gcp") {
-                s3Region = "us-central1"
-            }
-            config.otherConfigs.put("s3Region", "${s3Region}")
-            log.info("Set s3Region to '${s3Region}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3Endpoint") == null) {
-            def s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            if (config.s3Source == "aliyun") {
-                s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Endpoint = "oss-cn-beijing-internal.aliyuncs.com"
-            } else if (config.s3Source == "tencent") {
-                s3Endpoint = "cos.ap-beijing.myqcloud.com"
-            } else if (config.s3Source == "huawei") {
-                s3Endpoint = "obs.cn-north-4.myhuaweicloud.com"
-            } else if (config.s3Source == "azure") {
-                s3Endpoint = "azure-endpoint"
-            } else if (config.s3Source == "gcp") {
-                s3Endpoint = "storage.googleapis.com"
-            }
-            config.otherConfigs.put("s3Endpoint", "${s3Endpoint}")
-            log.info("Set s3Endpoint to '${s3Endpoint}' because not specify.".toString())
-        }
+
+        StorageConfig.normalizeAzureEndpoint(config.otherConfigs)
 
         if (config.caseNamePrefix == null) {
             config.caseNamePrefix = ""
@@ -1125,7 +1087,7 @@ class Config {
         //  final URL with dbName
         jdbcUrl = buildUrl(dbName)
 
-        log.info("Reset jdbcUrl to ${jdbcUrl}")
+        log.info("Reset jdbcUrl to ${sanitizeJdbcUrlForLogging(jdbcUrl)}")
     }
 
     void tryCreateDbIfNotExist(String dbName) {
@@ -1139,7 +1101,8 @@ class Config {
                 }
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("Create database failed, jdbcUrl: ${jdbcUrl}", t)
+            throw new IllegalStateException(
+                    "Create database failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
         }
     }
 
@@ -1154,7 +1117,8 @@ class Config {
                 }
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("Create database failed, ccrDownstreamUrl: ${ccrDownstreamUrl}", t)
+            throw new IllegalStateException(
+                    "Create database failed, ccrDownstreamUrl: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}", t)
         }
     }
 
@@ -1166,21 +1130,27 @@ class Config {
     void fetchCloudMode() {
         if (runMode == RunMode.UNKNOWN) {
             try {
-                def result = JdbcUtils.executeToMapArray(getRootConnection(), "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                def result = getRootConnection().withCloseable { conn ->
+                    JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                }
                 runMode = result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
             } catch (Throwable t) {
-                throw new IllegalStateException("Fetch server config 'cloud_unique_id' failed, jdbcUrl: ${jdbcUrl}", t)
+                throw new IllegalStateException(
+                        "Fetch server config 'cloud_unique_id' failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
             }
         }
     }
 
     boolean isClusterKeyEnabled() {
         try {
-            def result = JdbcUtils.executeToMapArray(getRootConnection(), "SHOW FRONTEND CONFIG LIKE 'random_add_order_by_keys_for_mow'")
+            def result = getRootConnection().withCloseable { conn ->
+                JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'random_add_order_by_keys_for_mow'")
+            }
             log.info("show random_add_order_by_keys_for_mow config: ${result}".toString())
             return result[0].Value.toString().equalsIgnoreCase("true")
         } catch (Throwable t) {
-            log.warn("Fetch server config 'random_add_order_by_keys_for_mow' failed, jdbcUrl: ${jdbcUrl}".toString(), t)
+            log.warn("Fetch server config 'random_add_order_by_keys_for_mow' failed, jdbcUrl: "
+                    + sanitizeJdbcUrlForLogging(jdbcUrl), t)
             return false
         }
     }
@@ -1203,6 +1173,7 @@ class Config {
                 // schema change
                 , "test_alter_muti_modify_column"
                 // partial update
+                , "test_txn_values_partial_update"
                 , "txn_insert", "test_update_schema_change", "test_generated_column_update", "test_nested_type_with_rowstore", "test_partial_update_generated_column", "nereids_partial_update_native_insert_stmt"
                 , "partial_update", "nereids_update_on_current_timestamp", "update_on_current_timestamp", "nereids_delete_mow_partial_update", "delete_mow_partial_update", "test_unique_table_auto_inc"
                 , "test_unique_table_auto_inc_partial_update_correct_insert", "partial_update_seq_col", "nereids_partial_update_native_insert_stmt_complex", "regression_test_variant_delete_and_update"
@@ -1220,14 +1191,18 @@ class Config {
         return DriverManager.getConnection(jdbcUrl, jdbcUser, jdbcPassword)
     }
 
+    String getRootPassword() {
+        return (jdbcUser == 'root' && jdbcPassword) ? jdbcPassword : ''
+    }
+
     Connection getRootConnection() {
-        return DriverManager.getConnection(jdbcUrl, 'root', '')
+        return DriverManager.getConnection(jdbcUrl, 'root', getRootPassword())
     }
 
     Connection getConnectionByDbName(String dbName) {
         String dbUrl = getConnectionUrlByDbName(dbName)
         tryCreateDbIfNotExist(dbName)
-        log.info("connect to ${dbUrl}".toString())
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
         return DriverManager.getConnection(dbUrl, jdbcUser, jdbcPassword)
     }
 
@@ -1240,14 +1215,7 @@ class Config {
         Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
         String arrowFlightSqlHost = otherConfigs.get("extArrowFlightSqlHost")
         String arrowFlightSqlPort = otherConfigs.get("extArrowFlightSqlPort")
-        String arrowFlightSqlUrl = "jdbc:arrow-flight-sql://${arrowFlightSqlHost}:${arrowFlightSqlPort}" +
-                "/?useServerPrepStmts=false&useSSL=false&useEncryption=false"
-        // Arrow 17.0.0-rc03 support jdbc:arrow-flight-sql connect db
-        // https://github.com/apache/arrow/issues/41947
-        if (dbName?.trim()) {
-            arrowFlightSqlUrl = "jdbc:arrow-flight-sql://${arrowFlightSqlHost}:${arrowFlightSqlPort}" +
-                "/catalog=" + dbName + "?useServerPrepStmts=false&useSSL=false&useEncryption=false"
-        }
+        String arrowFlightSqlUrl = getArrowFlightSqlJdbcUrl(arrowFlightSqlHost, arrowFlightSqlPort, dbName)
         tryCreateDbIfNotExist(dbName)
         log.info("connect to ${arrowFlightSqlUrl}".toString())
         String arrowFlightSqlJdbcUser = otherConfigs.get("extArrowFlightSqlUser")
@@ -1255,16 +1223,37 @@ class Config {
         return DriverManager.getConnection(arrowFlightSqlUrl, arrowFlightSqlJdbcUser, arrowFlightSqlJdbcPassword)
     }
 
+    String getArrowFlightSqlJdbcUrl(String host, String port, String dbName = null) {
+        // Arrow 17.0.0-rc03 supports selecting the database with /catalog=<dbName>.
+        // Flight JDBC uses useEncryption and PEM paths rather than MySQL's useSSL/key stores.
+        String catalog = dbName?.trim() ? "catalog=${dbName}" : ""
+        boolean enableTls = otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true") ?: false
+        String url = "jdbc:arrow-flight-sql://${host}:${port}/${catalog}?useServerPrepStmts=false&useEncryption=${enableTls}"
+        if (enableTls) {
+            String verifyMode = otherConfigs.get("tlsVerifyMode")?.toString()?.toLowerCase() ?: "strict"
+            if (verifyMode == "none") {
+                url += "&disableCertificateVerification=true"
+            } else if (otherConfigs.get("trustCACert")) {
+                url += "&tlsRootCerts=${otherConfigs.get('trustCACert')}"
+            }
+            if (otherConfigs.get("trustCert") && otherConfigs.get("trustCAKey")) {
+                url += "&clientCertificate=${otherConfigs.get('trustCert')}" +
+                        "&clientKey=${otherConfigs.get('trustCAKey')}"
+            }
+        }
+        return url
+    }
+
     Connection getDownstreamConnection() {
         return DriverManager.getConnection(ccrDownstreamUrl, ccrDownstreamUser, ccrDownstreamPassword)
     }
 
     Connection getDownstreamConnectionByDbName(String dbName) {
-        log.info("get downstream connection, url: ${ccrDownstreamUrl}, db: ${dbName}, " +
-                "user: ${ccrDownstreamUser}, passwd: ${ccrDownstreamPassword}")
+        log.info("get downstream connection, url: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}, "
+                + "db: ${dbName}, user: ${ccrDownstreamUser}, passwd: ***")
         String dbUrl = buildUrlWithDb(ccrDownstreamUrl, dbName)
         tryCreateDownstreamDbIfNotExist(dbName)
-        log.info("connect to ${dbUrl}".toString())
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
         return DriverManager.getConnection(dbUrl, ccrDownstreamUser, ccrDownstreamPassword)
     }
 
@@ -1316,29 +1305,35 @@ class Config {
         }
     }
 
+    String getCatalogJdbcUrl() {
+        // The regression client needs LOCAL INFILE for LOAD DATA. Catalog fixtures do not.
+        int queryStart = jdbcUrl.indexOf('?') + 1
+        if (queryStart == 0) {
+            return jdbcUrl
+        }
+        int fragmentStart = jdbcUrl.indexOf('#', queryStart)
+        int queryEnd = fragmentStart < 0 ? jdbcUrl.length() : fragmentStart
+        String options = jdbcUrl.substring(queryStart, queryEnd)
+        return jdbcUrl.substring(0, queryStart) +
+                options.replaceAll(/(?i)((?:^|&)allowLoadLocalInfile=)[^&]*/, '$1false') + jdbcUrl.substring(queryEnd)
+    }
+
     public static String buildUrlWithDbImpl(String jdbcUrl, String dbName) {
         if (!dbName?.trim()) {
             return jdbcUrl
         }
 
-        String urlWithDb = jdbcUrl
-        String urlWithoutSchema = jdbcUrl.substring(jdbcUrl.indexOf("://") + 3)
-        if (urlWithoutSchema.indexOf("/") >= 0) {
-            if (jdbcUrl.contains("?")) {
-                // e.g: jdbc:mysql://locahost:8080/?a=b
-                urlWithDb = jdbcUrl.substring(0, jdbcUrl.lastIndexOf("?"))
-                urlWithDb = urlWithDb.substring(0, urlWithDb.lastIndexOf("/"))
-                urlWithDb += ("/" + dbName) + jdbcUrl.substring(jdbcUrl.lastIndexOf("?"))
-            } else {
-                // e.g: jdbc:mysql://locahost:8080/
-                urlWithDb += dbName
-            }
-        } else {
-            // e.g: jdbc:mysql://locahost:8080
-            urlWithDb += ("/" + dbName)
+        int authorityStart = jdbcUrl.indexOf("://") + 3
+        int queryStart = jdbcUrl.indexOf("?", authorityStart)
+        int pathStart = jdbcUrl.indexOf("/", authorityStart)
+        if (pathStart >= 0 && (queryStart < 0 || pathStart < queryStart)) {
+            return jdbcUrl.substring(0, pathStart + 1) + dbName +
+                    (queryStart >= 0 ? jdbcUrl.substring(queryStart) : "")
         }
-
-        return urlWithDb
+        if (queryStart >= 0) {
+            return jdbcUrl.substring(0, queryStart) + "/" + dbName + jdbcUrl.substring(queryStart)
+        }
+        return jdbcUrl + "/" + dbName
     }
 
     public static String buildUrlWithDb(String jdbcUrl, String dbName) {
@@ -1351,8 +1346,7 @@ class Config {
 
     public static String buildUrlWithDb (String jdbcUrl, String dbName, String keyStorePath, String keyStorePassword, String trustStorePath, String trustStorePassword) {
         String urlWithDb = buildUrlWithDbImpl(jdbcUrl, dbName);
-        urlWithDb = addTlsUrl(urlWithDb, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword);
-        urlWithDb = addTimeoutUrl(urlWithDb);
+        urlWithDb = buildTlsJdbcUrl(urlWithDb, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword);
         return urlWithDb
     }
 
@@ -1364,8 +1358,42 @@ class Config {
         return url
     }
 
+    public static String buildUrlWithDb(String host, int queryPort, String dbName,
+                                        String keyStorePath, String keyStorePassword,
+                                        String trustStorePath, String trustStorePassword) {
+        def url = String.format(
+            "jdbc:mysql://%s:%s/?useLocalSessionState=true&allowLoadLocalInfile=false",
+            host, queryPort)
+        url = buildUrlWithDb(url, dbName, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword)
+        return url
+    }
+
+    public static String buildTlsJdbcUrl(String jdbcUrl, String keyStorePath, String keyStorePassword,
+                                         String trustStorePath, String trustStorePassword) {
+        String tlsUrl = addTlsUrl(jdbcUrl, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword)
+        return addTimeoutUrl(tlsUrl)
+    }
+
+    public static String sanitizeJdbcUrlForLogging(String jdbcUrl) {
+        if (jdbcUrl == null) {
+            return null
+        }
+        // Connector/J accepts passwords inside parenthesized host properties. Omit the
+        // whole host list because quoted values can themselves contain parentheses.
+        def hostProperties = jdbcUrl =~ /(?i)^(jdbc:[a-z0-9:+.-]+:\/\/)[^\/?#]*\(/
+        if (hostProperties.find()) {
+            return hostProperties.group(1) + "***"
+        }
+        String sanitized = jdbcUrl.replaceFirst("(?i)^(jdbc:[^:]+://)[^/@?#]+@", '$1***@')
+        return sanitized.replaceAll(
+                "(?i)([?&][^=&]*(?:password|passwd|secret|token)[^=&]*=)[^&#]*", '$1***')
+    }
+
     private static String addSslUrl(String url) {
-        if (url.contains("TLS")) {
+        // A configured TLS URL already has its own verification policy and key stores.
+        // Appending the optional-SSL defaults would override requireSSL and certificate verification.
+        if (url.contains("useSSL=") || url.contains("sslMode=") ||
+                url.contains("clientCertificateKeyStoreUrl=") || url.contains("trustCertificateKeyStoreUrl=")) {
             return url
         }
         // ssl-mode = PREFERRED
@@ -1387,25 +1415,33 @@ class Config {
     }
 
     private static String addTlsUrl(String url, String keyStorePath, String keyStorePassword, String trustStorePath, String trustStorePassword) {
-        // ssl-mode = PREFERRED
-        String useSsl = "true"
-        String requireSsl = "true"
-        String useSslconfig = "useSSL=" + useSsl + "&requireSSL=" + requireSsl + "&verifyServerCertificate=true"
-        String clientCAKey = "clientCertificateKeyStoreUrl=file:" + keyStorePath
-        String clientCAPwd = "clientCertificateKeyStorePassword=" + keyStorePassword
-        String trustCAKey = "trustCertificateKeyStoreUrl=file:" + trustStorePath
-        String trustCAPwd = "trustCertificateKeyStorePassword=" + trustStorePassword
-        String tlsUrl = useSslconfig + "&" + clientCAKey + "&" + clientCAPwd + "&" +  trustCAKey + "&" + trustCAPwd
-        // e.g: jdbc:mysql://locahost:8080/dbname?
-        if (url.charAt(url.length() - 1) == '?') {
-            return url + tlsUrl
-            // e.g: jdbc:mysql://locahost:8080/dbname?a=b
-        } else if (url.contains('?')) {
-            return url + '&' + tlsUrl
-            // e.g: jdbc:mysql://locahost:8080/dbname
-        } else {
-            return url + '?' + tlsUrl
+        int queryStart = url.indexOf('?')
+        String baseUrl = queryStart >= 0 ? url.substring(0, queryStart) : url
+        List<String> options = new ArrayList<>()
+        Set<String> tlsOptions = new HashSet<>(Arrays.asList(
+                "sslMode", "useSSL", "requireSSL", "verifyServerCertificate",
+                "clientCertificateKeyStoreUrl", "clientCertificateKeyStorePassword",
+                "trustCertificateKeyStoreUrl", "trustCertificateKeyStorePassword"))
+        if (queryStart >= 0) {
+            for (String option : url.substring(queryStart + 1).split('&')) {
+                if (option.isEmpty()) {
+                    continue
+                }
+                int equals = option.indexOf('=')
+                String name = equals >= 0 ? option.substring(0, equals) : option
+                if (!tlsOptions.contains(name)) {
+                    options.add(option)
+                }
+            }
         }
+        options.add("useSSL=true")
+        options.add("requireSSL=true")
+        options.add("verifyServerCertificate=true")
+        options.add("clientCertificateKeyStoreUrl=file:" + keyStorePath)
+        options.add("clientCertificateKeyStorePassword=" + keyStorePassword)
+        options.add("trustCertificateKeyStoreUrl=file:" + trustStorePath)
+        options.add("trustCertificateKeyStorePassword=" + trustStorePassword)
+        return baseUrl + "?" + String.join("&", options)
     }
 
     private static String addTimeoutUrl(String url) {

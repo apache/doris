@@ -28,6 +28,7 @@ import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.backup.RestoreJob;
 import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
@@ -75,7 +76,9 @@ import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.Type;
@@ -111,9 +114,11 @@ import org.apache.doris.event.DropPartitionEvent;
 import org.apache.doris.foundation.type.ResultOr;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.stats.SimpleAggCacheMgr;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand.IdType;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionLikeOp;
@@ -139,7 +144,7 @@ import org.apache.doris.persist.TruncateTableInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.resource.Tag;
-import org.apache.doris.statistics.TableStatsMeta;
+import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
@@ -176,6 +181,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -382,7 +388,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                         int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                         for (Tablet tablet : index.getTablets()) {
                             TabletMeta tabletMeta = new TabletMeta(dbId, tableId, partitionId, indexId, schemaHash,
-                                    medium);
+                                    medium, index.isChangelog());
                             long tabletId = tablet.getId();
                             invertedIndex.addTablet(tabletId, tabletMeta);
                             for (Replica replica : tablet.getReplicas()) {
@@ -473,10 +479,12 @@ public class InternalCatalog implements CatalogIf<Database> {
     public void dropDb(String dbName, boolean ifExists, boolean force) throws DdlException {
         LOG.info("begin drop database[{}], is force : {}", dbName, force);
 
+        List<Function> forceDroppedFunctions = Collections.emptyList();
         // 1. check if database exists
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        String droppedDbName;
         try {
             if (!fullNameToDb.containsKey(dbName)) {
                 if (ifExists) {
@@ -525,6 +533,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                             }
                         }
                     }
+                    if (force) {
+                        forceDroppedFunctions = db.getFunctions();
+                    }
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -537,17 +548,26 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
 
             // 3. remove db from catalog
+            droppedDbName = db.getFullName();
             idToDb.remove(db.getId());
-            fullNameToDb.remove(db.getFullName());
-            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(db.getFullName());
+            fullNameToDb.remove(droppedDbName);
+            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(droppedDbName);
             DropDbInfo info = new DropDbInfo(dbName, force, recycleTime);
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
+            Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
         } finally {
             unlock();
         }
+        // Every dropped table/view already invalidated dependent MTMV rewrite caches under lock in
+        // unprotectDropTable; only sweep obsolete SQL cache entries after unlock so a concurrent
+        // CREATE DATABASE with the same name cannot have its fresh MTMV plans wiped.
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
 
+        FunctionUtil.submitCleanUdfCacheTasks(forceDroppedFunctions);
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
 
@@ -605,60 +625,59 @@ public class InternalCatalog implements CatalogIf<Database> {
     }
 
     public void recoverDatabase(String dbName, long dbId, String newDbName) throws DdlException {
-        // check is new db with same name already exist
-        if (!Strings.isNullOrEmpty(newDbName)) {
-            if (getDb(newDbName).isPresent()) {
-                throw new DdlException("Database[" + newDbName + "] already exist.");
-            }
-        } else {
-            if (getDb(dbName).isPresent()) {
-                throw new DdlException("Database[" + dbName + "] already exist.");
-            }
-        }
-
-        Database db = Env.getCurrentRecycleBin().recoverDatabase(dbName, dbId);
-
-        // add db to catalog
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
-        db.writeLock();
-        List<Table> tableList = db.getTablesOnIdOrder();
-        MetaLockUtils.writeLockTables(tableList);
+        String recoveredDbName;
         try {
-            if (!Strings.isNullOrEmpty(newDbName)) {
-                if (fullNameToDb.containsKey(newDbName)) {
-                    throw new DdlException("Database[" + newDbName + "] already exist.");
-                    // it's ok that we do not put db back to CatalogRecycleBin
-                    // cause this db cannot recover any more
-                }
-            } else {
-                if (fullNameToDb.containsKey(db.getFullName())) {
-                    throw new DdlException("Database[" + db.getFullName() + "] already exist.");
-                    // it's ok that we do not put db back to CatalogRecycleBin
-                    // cause this db cannot recover any more
-                }
+            // check is new db with same name already exist
+            String targetDbName = Strings.isNullOrEmpty(newDbName) ? dbName : newDbName;
+            if (getDb(targetDbName).isPresent()) {
+                throw new DdlException("Database[" + targetDbName + "] already exist.");
             }
-            if (!Strings.isNullOrEmpty(newDbName)) {
-                db.setNameWithLock(newDbName);
+
+            Database db = Env.getCurrentRecycleBin().recoverDatabase(dbName, dbId);
+            db.writeLock();
+            List<Table> tableList = db.getTablesOnIdOrder();
+            MetaLockUtils.writeLockTables(tableList);
+            try {
+                if (!Strings.isNullOrEmpty(newDbName)) {
+                    db.setNameWithLock(newDbName);
+                }
+                recoveredDbName = db.getFullName();
+                // Advance the destination database revision before exposing the recovered DB so
+                // concurrent queries that resolve it while waiting for table locks observe the
+                // post-recovery revision.
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
+                // add db to catalog
+                fullNameToDb.put(recoveredDbName, db);
+                idToDb.put(db.getId(), db);
+                // log
+                RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
+                Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
+                // Clear pre-recovery sorted-partition entries before unlocking so fresh ranges
+                // populated by queries after unlock are never discarded by deferred cleanup.
+                Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(
+                        INTERNAL_CATALOG_NAME, recoveredDbName);
+                db.unmarkDropped();
+                registerDbFunctionsToNereids(db);
+            } finally {
+                MetaLockUtils.writeUnlockTables(tableList);
+                db.writeUnlock();
             }
-            fullNameToDb.put(db.getFullName(), db);
-            idToDb.put(db.getId(), db);
-            // log
-            RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
-            Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
-            db.unmarkDropped();
-            registerDbFunctionsToNereids(db);
+            LOG.info("recover database[{}]", db.getId());
         } finally {
-            MetaLockUtils.writeUnlockTables(tableList);
-            db.writeUnlock();
             unlock();
         }
-        LOG.info("recover database[{}]", db.getId());
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
     }
 
     public void recoverTable(String dbName, String tableName, String newTableName, long tableId) throws DdlException {
         Database db = getDbOrDdlException(dbName);
+        long recoveredTableId;
+        boolean shouldSweepSqlCache;
+        FullTableName recoveredFullName;
         db.writeLockOrDdlException();
         try {
             if (Strings.isNullOrEmpty(newTableName)) {
@@ -673,8 +692,18 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (!Env.getCurrentRecycleBin().recoverTable(db, tableName, tableId, newTableName)) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
             }
+            String targetTableName = Strings.isNullOrEmpty(newTableName) ? tableName : newTableName;
+            Table recoveredTable = db.getTableNullable(targetTableName);
+            recoveredTableId = recoveredTable == null ? -1L : recoveredTable.getId();
+            shouldSweepSqlCache = recoveredTable == null
+                    || recoveredTable instanceof OlapTable || recoveredTable instanceof View;
+            String canonicalTableName = recoveredTable == null ? targetTableName : recoveredTable.getName();
+            recoveredFullName = new FullTableName(INTERNAL_CATALOG_NAME, db.getFullName(), canonicalTableName);
         } finally {
             db.writeUnlock();
+        }
+        if (shouldSweepSqlCache) {
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(recoveredTableId, recoveredFullName);
         }
     }
 
@@ -817,6 +846,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        boolean hadRelations = false;
         try {
             // check if db exists
             db = fullNameToDb.get(dbName);
@@ -830,15 +860,24 @@ public class InternalCatalog implements CatalogIf<Database> {
             // db lock
             db.writeLock();
             try {
+                hadRelations = !db.getTables().isEmpty();
                 // 1. rename db
                 db.setNameWithoutLock(newDbName);
 
-                // 2. add to meta. check again
+                // 2. fence both old and new names BEFORE exposing newDbName so concurrent queries
+                // resolving newDbName while journaling waits observe post-rename revisions.
                 fullNameToDb.remove(dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, newDbName);
                 fullNameToDb.put(newDbName, db);
 
                 DatabaseInfo dbInfo = new DatabaseInfo(dbName, newDbName, -1L, QuotaType.NONE);
                 Env.getCurrentEnv().getEditLog().logDatabaseRename(dbInfo);
+                if (hadRelations) {
+                    Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                }
             } finally {
                 // db lock
                 db.writeUnlock();
@@ -846,6 +885,12 @@ public class InternalCatalog implements CatalogIf<Database> {
         } finally {
             // catalog lock
             unlock();
+        }
+        if (hadRelations) {
+            // Rename does not transition dependent MTMVs to SCHEMA_CHANGE, so only sweep SQL
+            // cache here in a single pass across both names; skip full-cache walks for empty DBs.
+            Env.getCurrentEnv().sweepSqlCacheAboutDatabases(
+                    INTERNAL_CATALOG_NAME, Sets.newHashSet(dbName, newDbName));
         }
 
         LOG.info("rename database[{}] to [{}]", dbName, newDbName);
@@ -953,6 +998,14 @@ public class InternalCatalog implements CatalogIf<Database> {
                 dropTableInternal(db, table, false, true, watch, costTimes);
             } else {
                 if (mustTemporary) {
+                    // Name resolution falls back to the normal table when this session owns no
+                    // temporary one, but DROP TEMPORARY TABLE must never drop that table. So the
+                    // temporary table the statement asked for does not exist, and IF EXISTS asks
+                    // for a no-op in exactly that case.
+                    if (ifExists) {
+                        LOG.info("drop temporary table[{}] which does not exist", tableName);
+                        return;
+                    }
                     ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
                 }
                 dropTableInternal(db, table, isView, force, watch, costTimes);
@@ -1039,6 +1092,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             long recycleTime) throws DdlException {
         if (table instanceof MTMV) {
             Env.getCurrentEnv().getMtmvService().dropJob((MTMV) table, isReplay);
+            unprotectDropIvmStreams(db, (MTMV) table, isForceDrop, isReplay);
         }
         if (table instanceof View) {
             Env.getCurrentEnv().getMtmvService().dropView(new BaseTableInfo(table));
@@ -1053,12 +1107,45 @@ public class InternalCatalog implements CatalogIf<Database> {
                 TableNameInfoUtils.fromDb(db, table.getName()),
                 !isForceDrop && !isReplay);
         db.unregisterTable(table.getId());
+        Env.getCurrentEnv().onTableChanged(table);
         StopWatch watch = StopWatch.createStarted();
         Env.getCurrentRecycleBin().recycleTable(db.getId(), table, isReplay, isForceDrop, recycleTime);
         watch.stop();
         LOG.info("finished dropping table[{}] in db[{}] recycleTable cost: {}ms",
                 table.getName(), db.getFullName(), watch.getTime());
         return true;
+    }
+
+    public void unprotectDropIvmStreams(Database db, MTMV mtmv, boolean isForceDrop, boolean isReplay)
+            throws DdlException {
+        MTMVRelation relation = mtmv.getRelation();
+        if (!mtmv.isIvm() || relation == null || relation.getBaseTables() == null) {
+            return;
+        }
+        for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            List<String> baseTableFullQualifiers = baseTableInfo.toList();
+            String streamName = IvmUtil.streamName(mtmv.getId(), baseTableFullQualifiers);
+            TableIf streamTable = db.getTableNullable(streamName);
+            if (streamTable != null) {
+                if (!(streamTable instanceof BaseTableStream)) {
+                    LOG.warn("skip dropping IVM stream candidate {} because it is not a stream", streamName);
+                    continue;
+                }
+                if (!IvmUtil.isStreamOwnedBy((BaseTableStream) streamTable, baseTableFullQualifiers)) {
+                    LOG.warn("skip dropping IVM stream candidate {} because it belongs to another base table",
+                            streamName);
+                    continue;
+                }
+                Table stream = (Table) streamTable;
+                stream.writeLock();
+                try {
+                    unprotectDropTable(db, stream, isForceDrop, isReplay, 0L);
+                    LOG.info("dropped stream {} associated with MTMV {}", streamName, mtmv.getName());
+                } finally {
+                    stream.writeUnlock();
+                }
+            }
+        }
     }
 
     private void dropTable(Database db, long tableId, boolean isForceDrop, boolean isReplay,
@@ -1330,7 +1417,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                     for (Tablet tablet : mIndex.getTablets()) {
                         TabletMeta tabletMeta = new TabletMeta(dbId, tableId, partitionId, indexId, schemaHash,
-                                medium);
+                                medium, mIndex.isChangelog());
                         long tabletId = tablet.getId();
                         invertedIndex.addTablet(tabletId, tabletMeta);
                         for (Replica replica : tablet.getReplicas()) {
@@ -1483,6 +1570,16 @@ public class InternalCatalog implements CatalogIf<Database> {
                                              boolean writeEditLog,
                                              List<Pair<PartitionPersistInfo, Partition>> batchPartitions)
             throws DdlException {
+        addPartition(db, tableName, addPartitionOp, isCreateTable, generatedPartitionId,
+                writeEditLog, batchPartitions, false);
+    }
+
+    public void addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+                                             boolean isCreateTable, long generatedPartitionId,
+                                             boolean writeEditLog,
+                                             List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
+                                             boolean enforceAutoPartitionLimit)
+            throws DdlException {
         // in cloud mode, isCreateTable == true, create dynamic partition use, so partitionId must have been generated.
         // isCreateTable == false, other case, partitionId generate in below, must be set 0
         if (!FeConstants.runningUnitTest && Config.isCloudMode()
@@ -1497,7 +1594,8 @@ public class InternalCatalog implements CatalogIf<Database> {
         Map<Long, MaterializedIndexMeta> indexIdToMeta;
         Set<String> bfColumns;
         String partitionName = singlePartitionDesc.getPartitionName();
-        BinlogConfig binlogConfig;
+        TabletBinlogConfig binlogConfig;
+        TInvertedIndexFileStorageFormat partitionInvertedIndexFileStorageFormat;
 
         // check
         OlapTable olapTable = db.getOlapTableOrDdlException(tableName);
@@ -1615,7 +1713,10 @@ public class InternalCatalog implements CatalogIf<Database> {
             partitionInfo.createAndCheckPartitionItem(singlePartitionDesc, isTempPartition);
 
             // get distributionInfo
-            List<Column> baseSchema = olapTable.getBaseSchema();
+            // Use full schema (including hidden columns) so that distribution columns
+            // such as __DORIS_IVM_ROW_ID_COL__ (hidden but used as hash distribution key
+            // for IVM materialized views) can be resolved correctly.
+            List<Column> baseSchema = olapTable.getBaseSchema(true);
             DistributionInfo defaultDistributionInfo = olapTable.getDefaultDistributionInfo();
             if (distributionDesc != null) {
                 distributionInfo = distributionDesc.toDistributionInfo(baseSchema);
@@ -1678,8 +1779,9 @@ public class InternalCatalog implements CatalogIf<Database> {
             indexIdToMeta = olapTable.getCopiedIndexIdToMeta(true);
             bfColumns = olapTable.getCopiedBfColumns();
 
-            // get BinlogConfig
-            binlogConfig = new BinlogConfig(olapTable.getBinlogConfig());
+            // get the binlog config of the new tablets
+            binlogConfig = olapTable.getTabletBinlogConfig();
+            partitionInvertedIndexFileStorageFormat = olapTable.getPartitionInvertedIndexFileStorageFormat();
         } catch (AnalysisException e) {
             throw new DdlException(e.getMessage());
         } finally {
@@ -1760,11 +1862,29 @@ public class InternalCatalog implements CatalogIf<Database> {
                     }
                 }
 
+                // Check at publication under the table write lock. A request may have passed the
+                // batch precheck before another request published its own auto partitions.
+                if (enforceAutoPartitionLimit) {
+                    int partitionNum = olapTable.getPartitionNum();
+                    int autoPartitionLimit = Config.max_auto_partition_num;
+                    if (partitionNum >= autoPartitionLimit) {
+                        throw new DdlException(String.format(
+                                "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
+                                (long) partitionNum + 1, autoPartitionLimit));
+                    }
+                }
+
                 // check if meta changed
                 // rollup index may be added or dropped during add partition operation.
                 // schema may be changed during add partition operation.
                 boolean metaChanged = false;
                 if (olapTable.getIndexIdToMeta(true).size() != indexIdToMeta.size()) {
+                    metaChanged = true;
+                } else if (olapTable.getPartitionInvertedIndexFileStorageFormat()
+                        != partitionInvertedIndexFileStorageFormat) {
+                    metaChanged = true;
+                } else if (olapTable.hasChangelog() && !olapTable.getTabletBinlogConfig().equals(binlogConfig)) {
+                    // Do not install tablets created with an older retention policy after ALTER.
                     metaChanged = true;
                 } else {
                     // compare schemaHash
@@ -1813,6 +1933,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 // update partition info
                 partitionInfo.handleNewSinglePartitionDesc(singlePartitionDesc, partitionId, isTempPartition);
                 partitionInfoUpdated = true;
+                partitionInfo.setInvertedIndexFileStorageFormat(partitionId,
+                        partitionInvertedIndexFileStorageFormat);
 
                 // log
                 PartitionPersistInfo info = null;
@@ -1820,17 +1942,20 @@ public class InternalCatalog implements CatalogIf<Database> {
                     info = new PartitionPersistInfo(db.getId(), olapTable.getId(), partition,
                         partitionInfo.getItem(partitionId).getItems(), ListPartitionItem.DUMMY_ITEM, dataProperty,
                         partitionInfo.getReplicaAllocation(partitionId), partitionInfo.getIsInMemory(partitionId),
-                        isTempPartition, partitionInfo.getIsMutable(partitionId));
+                        isTempPartition, partitionInfo.getIsMutable(partitionId),
+                        partitionInvertedIndexFileStorageFormat);
                 } else if (partitionInfo.getType() == PartitionType.LIST) {
                     info = new PartitionPersistInfo(db.getId(), olapTable.getId(), partition,
                         RangePartitionItem.DUMMY_RANGE, partitionInfo.getItem(partitionId), dataProperty,
                         partitionInfo.getReplicaAllocation(partitionId), partitionInfo.getIsInMemory(partitionId),
-                        isTempPartition, partitionInfo.getIsMutable(partitionId));
+                        isTempPartition, partitionInfo.getIsMutable(partitionId),
+                        partitionInvertedIndexFileStorageFormat);
                 } else {
                     info = new PartitionPersistInfo(db.getId(), olapTable.getId(), partition,
                         RangePartitionItem.DUMMY_RANGE, ListPartitionItem.DUMMY_ITEM, dataProperty,
                         partitionInfo.getReplicaAllocation(partitionId), partitionInfo.getIsInMemory(partitionId),
-                        isTempPartition, partitionInfo.getIsMutable(partitionId));
+                        isTempPartition, partitionInfo.getIsMutable(partitionId),
+                        partitionInvertedIndexFileStorageFormat);
                 }
 
                 if (!isCreateTable) {
@@ -1979,6 +2104,10 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             partitionInfo.unprotectHandleNewSinglePartitionDesc(partition.getId(), info.isTempPartition(),
                     partitionItem, info.getDataProperty(), info.getReplicaAlloc(), info.isInMemory(), info.isMutable());
+            if (info.getInvertedIndexFileStorageFormat() != null) {
+                partitionInfo.setInvertedIndexFileStorageFormat(partition.getId(),
+                        info.getInvertedIndexFileStorageFormat());
+            }
 
             // add to inverted index
             TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
@@ -1987,7 +2116,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                 for (Tablet tablet : index.getTablets()) {
                     TabletMeta tabletMeta = new TabletMeta(info.getDbId(), info.getTableId(), partition.getId(),
-                            index.getId(), schemaHash, info.getDataProperty().getStorageMedium());
+                            index.getId(), schemaHash, info.getDataProperty().getStorageMedium(),
+                            index.isChangelog());
                     long tabletId = tablet.getId();
                     invertedIndex.addTablet(tabletId, tabletMeta);
                     for (Replica replica : tablet.getReplicas()) {
@@ -2035,6 +2165,13 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         }
 
+        if (!isTempPartition) {
+            // Dropping a normal partition removes visible rows through metadata, not changelog entries.
+            Partition partition = olapTable.getPartition(partitionName);
+            Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuildForPartitionChange(
+                    new BaseTableInfo(olapTable), Collections.singletonMap(partitionName, partition.getId()),
+                    "Base table partition was dropped without changelog");
+        }
         dropPartitionWithoutCheck(db, olapTable, partitionName, isTempPartition, isForceDrop);
     }
 
@@ -2065,7 +2202,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         }
         if (partition != null && !isTempPartition) {
-            SimpleAggCacheMgr.internalInstance().invalidateTable(olapTable.getId());
+            Env.getCurrentEnv().onTableChanged(olapTable);
         }
 
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2108,7 +2245,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             }
             if (partition != null && !info.isTempPartition()) {
-                SimpleAggCacheMgr.internalInstance().invalidateTable(olapTable.getId());
+                Env.getCurrentEnv().onTableChanged(olapTable);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());
             // Replay set new partition loaded flag to true for auto analyze.
@@ -2146,7 +2283,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                                                    TTabletType tabletType,
                                                    String storagePolicy,
                                                    IdGeneratorBuffer idGeneratorBuffer,
-                                                   BinlogConfig binlogConfig,
+                                                   TabletBinlogConfig binlogConfig,
                                                    boolean isStorageMediumSpecified)
             throws DdlException {
         // create base index first.
@@ -2157,7 +2294,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         Partition partition = new Partition(partitionId, partitionName, baseIndex, distributionInfo);
 
         // add to index map
-        // Use LinkedHashMap so the base index is processed before the row binlog companion index:
+        // Use LinkedHashMap so the base index is processed before the changelog companion index:
         // the companion tablets are derived from base tablets, which must be created first.
         Map<Long, MaterializedIndex> indexMap = Maps.newLinkedHashMap();
         indexMap.put(tbl.getBaseIndexId(), baseIndex);
@@ -2169,7 +2306,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
 
             MaterializedIndex rollup = new MaterializedIndex(indexId, IndexState.NORMAL);
-            rollup.setIsRowBinlog(indexIdToMeta.get(indexId).isRowBinlogIndex());
+            rollup.setIsChangelog(indexIdToMeta.get(indexId).isChangelogIndex());
             indexMap.put(indexId, rollup);
         }
 
@@ -2187,19 +2324,19 @@ public class InternalCatalog implements CatalogIf<Database> {
             long indexId = entry.getKey();
             MaterializedIndex index = entry.getValue();
             MaterializedIndexMeta indexMeta = indexIdToMeta.get(indexId);
-            boolean isRowBinlogIndex = indexMeta.isRowBinlogIndex();
+            boolean isChangelogIndex = indexMeta.isChangelogIndex();
 
             // create tablets
             int schemaHash = indexMeta.getSchemaHash();
             TabletMeta tabletMeta = new TabletMeta(dbId, tbl.getId(), partitionId, indexId,
-                    schemaHash, dataProperty.getStorageMedium());
-            if (isRowBinlogIndex) {
-                createRowBinlogTablets(index, baseIndex, version, tabletMeta, tabletIdSet, idGeneratorBuffer);
+                    schemaHash, dataProperty.getStorageMedium(), isChangelogIndex);
+            if (isChangelogIndex) {
+                createChangelogTablets(index, baseIndex, version, tabletMeta, tabletIdSet, idGeneratorBuffer);
             } else {
                 realStorageMedium = createTablets(index, ReplicaState.NORMAL, distributionInfo, version, replicaAlloc,
                     tabletMeta, tabletIdSet, idGeneratorBuffer, dataProperty.isStorageMediumSpecified());
             }
-            if (!isRowBinlogIndex && realStorageMedium != null
+            if (!isChangelogIndex && realStorageMedium != null
                     && !realStorageMedium.equals(dataProperty.getStorageMedium())) {
                 dataProperty.setStorageMedium(realStorageMedium);
                 LOG.info("real medium not eq default "
@@ -2220,7 +2357,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 clusterKeyUids = OlapTable.getClusterKeyUids(schema);
             }
             KeysType keysType = indexMeta.getKeysType();
-            boolean enableUniqueKeyMergeOnWrite = !isRowBinlogIndex && tbl.getEnableUniqueKeyMergeOnWrite();
+            boolean enableUniqueKeyMergeOnWrite = !isChangelogIndex && tbl.getEnableUniqueKeyMergeOnWrite();
             List<Index> indexes = indexId == tbl.getBaseIndexId() ? tbl.getCopiedIndexes() : null;
             int totalTaskNum = index.getTablets().size() * totalReplicaNum;
             MarkedCountDownLatch<Long, Long> countDownLatch = new MarkedCountDownLatch<Long, Long>(totalTaskNum);
@@ -2230,11 +2367,11 @@ public class InternalCatalog implements CatalogIf<Database> {
                 long tabletId = tablet.getId();
                 Tablet baseTablet = null;
                 TStorageMedium taskMedium = realStorageMedium;
-                if (isRowBinlogIndex) {
-                    baseTablet = baseIndex.getTablet(tablet.getRowBinlogBaseTabletId());
+                if (isChangelogIndex) {
+                    baseTablet = baseIndex.getTablet(tablet.getChangelogBaseTabletId());
                     Preconditions.checkNotNull(baseTablet,
-                            "row binlog tablet %s's base tablet %s can not be found in meta",
-                            tabletId, tablet.getRowBinlogBaseTabletId());
+                            "changelog tablet %s's base tablet %s can not be found in meta",
+                            tabletId, tablet.getChangelogBaseTabletId());
                     // The companion tablet shares the partition data medium with its base tablet (same disk).
                     taskMedium = dataProperty.getStorageMedium();
                 }
@@ -2257,14 +2394,16 @@ public class InternalCatalog implements CatalogIf<Database> {
                             tbl.storeRowColumn(), binlogConfig,
                             tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
                             objectPool, tbl.rowStorePageSize(),
-                            tbl.variantEnableFlattenNested(),
+                            tbl.variantEnableFlattenNested(), tbl.getVariantEscapeDotsInKeys(),
                             tbl.storagePageSize(), tbl.getTDEAlgorithm(),
                             tbl.storageDictPageSize(),
                             tbl.getColumnSeqMapping(),
-                            tbl.getVerticalCompactionNumColumnsPerGroup());
-                    if (isRowBinlogIndex) {
-                        // BE locates the companion binlog tablet via base_tablet_id and writes it to the same disk.
-                        task.setTabletRole(TTabletRole.TABLET_ROLE_ROW_BINLOG);
+                            tbl.getVerticalCompactionNumColumnsPerGroup(),
+                            tbl.getRowTtlConfig(),
+                            tbl.getRowTtlTimeZoneOffsetSeconds());
+                    if (isChangelogIndex) {
+                        // BE locates the companion changelog tablet via base_tablet_id and writes it to the same disk.
+                        task.setTabletRole(TTabletRole.TABLET_ROLE_CHANGELOG);
                         task.setBaseTablet(baseTablet.getId(), tbl.getBaseIndexMeta().getSchemaHash());
                     }
 
@@ -2349,6 +2488,10 @@ public class InternalCatalog implements CatalogIf<Database> {
         return partition;
     }
 
+    /** Release resources allocated for a table that lost the atomic registration race. */
+    public void onCreateTableConflict(long dbId, OlapTable table) throws DdlException {
+    }
+
     public void beforeCreatePartitions(long dbId, long tableId, List<Long> partitionIds, List<Long> indexIds,
                                           boolean isCreateTable)
             throws DdlException {
@@ -2393,18 +2536,54 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
 
         boolean tableHasExist = false;
+        ChangelogConfig createTableChangelogConfig;
+        try {
+            // Check the binlog properties as written: the effective binlog config is put back over them below.
+            PropertyAnalyzer.analyzeBinlogConfig(Maps.newHashMap(createTableInfo.getProperties()));
+            createTableChangelogConfig = db.getChangelogConfigForCreateTable(createTableInfo.getProperties());
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
         Pair<BinlogConfig, BinlogConfig> binlogConfigs =
                 db.getBinlogConfigsForCreateTable(createTableInfo.getProperties());
         BinlogConfig dbBinlogConfig = binlogConfigs.first;
         BinlogConfig createTableBinlogConfig = binlogConfigs.second;
-        if (dbBinlogConfig.getEnable() && !createTableBinlogConfig.isEnableForCCR() && !createTableInfo.isTemp()) {
+        if (createTableInfo.isTemp()) {
+            // A temporary table never has changelog: asking for it fails, the database default is ignored.
+            if (Boolean.parseBoolean(
+                    createTableInfo.getProperties().get(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE))) {
+                throw new DdlException("Cannot create temporary table with changelog enable");
+            }
+            createTableChangelogConfig = new ChangelogConfig();
+            createTableInfo.getProperties().keySet()
+                    .removeIf(key -> key.startsWith(PropertyAnalyzer.PROPERTIES_CHANGELOG_PREFIX));
+        }
+        // Check the effective config, including database defaults, before adding hidden columns
+        // or allocating any table/tablet metadata.
+        if (!Config.enable_feature_changelog && createTableChangelogConfig.isEnable()) {
+            throw new DdlException("Cannot create table " + tableShowName
+                    + " with changelog when enable_feature_changelog=false");
+        }
+        // CCR binlog and changelog are mutually exclusive.
+        if (createTableChangelogConfig.isEnable() && dbBinlogConfig.isEnableForCCR()) {
+            throw new DdlException("Can not create table " + tableShowName + " with changelog in database "
+                    + db.getFullName() + " because the database enables binlog");
+        }
+        if (createTableChangelogConfig.isEnable() && createTableBinlogConfig.isEnableForCCR()) {
+            throw new DdlException("Table " + tableShowName + " can not enable both binlog and changelog");
+        }
+        if (dbBinlogConfig.isEnableForCCR() && !createTableBinlogConfig.isEnableForCCR()
+                && !createTableInfo.isTemp()) {
             throw new DdlException("Cannot create table with binlog disabled when database binlog enable");
         }
         if (createTableInfo.isTemp() && createTableBinlogConfig.isEnableForCCR()) {
             throw new DdlException("Cannot create temporary table with binlog enable");
         }
         createTableInfo.getProperties().putAll(createTableBinlogConfig.toProperties());
-        createTableInfo.createRowBinlogHiddenColumnsIfNecessary(createTableBinlogConfig);
+        if (createTableChangelogConfig.isEnable()) {
+            createTableInfo.getProperties().putAll(createTableChangelogConfig.toProperties());
+        }
+        createTableInfo.createChangelogHiddenColumnsIfNecessary(createTableChangelogConfig);
 
         // get keys type
         KeysDesc keysDesc = createTableInfo.getKeysDesc();
@@ -2490,6 +2669,22 @@ public class InternalCatalog implements CatalogIf<Database> {
         // set base index info to table
         // this should be done before create partition.
         Map<String, String> properties = createTableInfo.getProperties();
+        String ttlColProperty = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                + PropertyAnalyzer.PROPERTIES_TTL_COL;
+        String ttlProperty = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                + PropertyAnalyzer.PROPERTIES_TTL;
+        String ttlTimeZoneProperty = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                + PropertyAnalyzer.PROPERTIES_TTL_TIME_ZONE;
+        Map<String, String> rowTtlProperties = new HashMap<>();
+        for (String property : List.of(PropertyAnalyzer.PROPERTIES_ENABLE_ROW_TTL,
+                ttlColProperty, ttlProperty, ttlTimeZoneProperty)) {
+            if (properties.containsKey(property)) {
+                rowTtlProperties.put(property, properties.remove(property));
+            }
+        }
+        if (!rowTtlProperties.isEmpty()) {
+            olapTable.setTableProperty(new TableProperty(rowTtlProperties));
+        }
 
         if (createTableInfo.isTemp()) {
             properties.put("binlog.enable", "false");
@@ -2623,6 +2818,21 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
         olapTable.setVerticalCompactionNumColumnsPerGroup(verticalCompactionNumColumnsPerGroup);
 
+        try {
+            if (olapTable instanceof MTMV) {
+                List<TableIf> baseTables = Lists.newArrayList();
+                for (BaseTableInfo baseTable : ((MTMV) olapTable).getRelation().getBaseTables()) {
+                    baseTables.add(MTMVUtil.getTable(baseTable));
+                }
+                properties.putAll(PropertyAnalyzer.inheritVariantEscapeDotsInKeys(properties, baseTables, true));
+            }
+            olapTable.setVariantEscapeDotsInKeys(PropertyAnalyzer.analyzeVariantEscapeDotsInKeys(properties));
+            PropertyAnalyzer.validateVariantTable(olapTable.getVariantEscapeDotsInKeys(),
+                    baseSchema, createTableInfo.getIndexes());
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
+
         boolean variantEnableFlattenNested  = false;
         try {
             variantEnableFlattenNested = PropertyAnalyzer.analyzeVariantFlattenNested(properties);
@@ -2669,6 +2879,17 @@ public class InternalCatalog implements CatalogIf<Database> {
             throw new DdlException(e.getMessage());
         }
         olapTable.setInvertedIndexFileStorageFormat(invertedIndexFileStorageFormat);
+
+        TInvertedIndexFileStorageFormat partitionInvertedIndexFileStorageFormat;
+        try {
+            partitionInvertedIndexFileStorageFormat =
+                    PropertyAnalyzer.analyzePartitionInvertedIndexFileStorageFormat(properties);
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
+        if (partitionInvertedIndexFileStorageFormat != null) {
+            olapTable.setPartitionInvertedIndexFileStorageFormat(partitionInvertedIndexFileStorageFormat);
+        }
 
         // get compression type
         TCompressionType compressionType = TCompressionType.LZ4;
@@ -2913,36 +3134,43 @@ public class InternalCatalog implements CatalogIf<Database> {
                         throw new AnalysisException("Binlog<CCR> is not supported in cloud mode");
                     }
                 }
-
-                if (binlogConfig.isEnableForStreaming()) {
-                    if (!(keysType == KeysType.DUP_KEYS
-                            || (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite))) {
-                        throw new AnalysisException("Only duplicate and mow table model support binlog<Row>, "
-                                + "if you want to use mor or aggregate table model, "
-                                + "please use binlog with snapshot");
-                    }
-                    if (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite
-                            && !CollectionUtils.isEmpty(keysDesc.getOrderByKeysColumnNames())) {
-                        throw new AnalysisException(
-                                "Unique merge-on-write tables with cluster keys do not support binlog<Row>");
-                    }
-                    if (keysType == KeysType.DUP_KEYS && binlogConfig.getNeedHistoricalValue()) {
-                        throw new AnalysisException("Duplicate table model don't support record historical value");
-                    }
-                    for (Column column : baseSchema) {
-                        if (column.isAutoInc()) {
-                            throw new AnalysisException("auto-inc column can't be created on table with binlog<Row>");
-                        } else if (column.getDataType().isVariantType()) {
-                            throw new AnalysisException("variant column can't be created on table with binlog<Row>");
-                        }
-                    }
-                }
                 olapTable.setBinlogConfig(binlogConfig);
             }
         } catch (AnalysisException e) {
             throw new DdlException(e.getMessage());
         }
-        BinlogConfig binlogConfigForTask = new BinlogConfig(olapTable.getBinlogConfig());
+
+        // set changelog config
+        try {
+            ChangelogConfig changelogConfig = ChangelogConfig.fromProperties(
+                    PropertyAnalyzer.analyzeChangelogConfig(properties));
+            if (changelogConfig.isEnable()) {
+                if (!(keysType == KeysType.DUP_KEYS
+                        || (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite))) {
+                    throw new AnalysisException("Only duplicate and mow table model support changelog");
+                }
+                if (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite
+                        && !CollectionUtils.isEmpty(keysDesc.getOrderByKeysColumnNames())) {
+                    throw new AnalysisException(
+                            "Unique merge-on-write tables with cluster keys do not support changelog");
+                }
+                if (keysType == KeysType.DUP_KEYS && changelogConfig.getNeedHistoricalValue()) {
+                    throw new AnalysisException("Duplicate table model don't support record historical value");
+                }
+                for (Column column : baseSchema) {
+                    if (column.isAutoInc()) {
+                        throw new AnalysisException("auto-inc column can't be created on table with changelog");
+                    } else if (column.getType().isVariantType() && column.getVariantEnableNestedGroup()) {
+                        throw new AnalysisException(
+                                "variant column with nested group can't be created on table with changelog");
+                    }
+                }
+                olapTable.setChangelogConfig(changelogConfig);
+            }
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
+        TabletBinlogConfig binlogConfigForTask = olapTable.getTabletBinlogConfig();
 
         Map<String, List<String>> columnSequenceMapping;
         try {
@@ -3042,8 +3270,8 @@ public class InternalCatalog implements CatalogIf<Database> {
         olapTable.setIndexMeta(baseIndexId, tableName, baseSchema, schemaVersion, schemaHash, shortKeyColumnCount,
                 baseIndexStorageType, keysType, olapTable.getIndexes());
 
-        if (olapTable.getBinlogConfig().isEnableForStreaming()) {
-            olapTable.createNewRowBinlogMeta(idGeneratorBuffer, db.getId());
+        if (olapTable.hasChangelog()) {
+            olapTable.createChangelogIndexMeta(idGeneratorBuffer, db.getId());
         }
 
         for (AlterOp alterOp : createTableInfo.getAddRollupOps()) {
@@ -3190,6 +3418,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                         binlogConfigForTask,
                         partitionInfo.getDataProperty(partitionId).isStorageMediumSpecified());
                 olapTable.addPartition(partition);
+                partitionInfo.setInvertedIndexFileStorageFormat(partitionId,
+                        olapTable.getPartitionInvertedIndexFileStorageFormat());
                 afterCreatePartitions(db.getId(), olapTable.getId(), olapTable.getPartitionIds(),
                         olapTable.getIndexIdList(true),
                         true /* isCreateTable */, true /* isBatchCommit */, olapTable);
@@ -3282,6 +3512,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                             binlogConfigForTask,
                             dataProperty.isStorageMediumSpecified());
                     olapTable.addPartition(partition);
+                    partitionInfo.setInvertedIndexFileStorageFormat(partition.getId(),
+                            olapTable.getPartitionInvertedIndexFileStorageFormat());
                     olapTable.getPartitionInfo().getDataProperty(partition.getId())
                         .setStoragePolicy(partionStoragePolicy);
                 }
@@ -3302,6 +3534,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
                 // register table, write create table edit log
                 result = db.createTableWithoutLock(olapTable, false, createTableInfo.isIfNotExists());
+                // CTAS must skip INSERT when another creator registered the table first.
+                tableHasExist = result.second;
                 if (!result.second) {
                     olapTable.writeLock();
                     holdTableLock = true;
@@ -3310,6 +3544,11 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db.writeUnlock();
             }
             try {
+                if (result.second) {
+                    // Cloud indexes have already been committed. Recycle them outside the DB lock,
+                    // including when a CREATE without IF NOT EXISTS must report a duplicate error.
+                    onCreateTableConflict(db.getId(), olapTable);
+                }
                 if (!result.first) {
                     ErrorReport.reportDdlException(ErrorCode.ERR_TABLE_EXISTS_ERROR, tableShowName);
                 }
@@ -3520,30 +3759,30 @@ public class InternalCatalog implements CatalogIf<Database> {
         return storageMedium;
     }
 
-    // Create the companion row-binlog tablets aligned to base tablets. Each companion reuses its
+    // Create the companion changelog tablets aligned to base tablets. Each companion reuses its
     // base replica backends so BE can place it on the same disk (located via base_tablet_id in the
     // CreateReplicaTask).
-    private void createRowBinlogTablets(MaterializedIndex rowBinlogIndex, MaterializedIndex baseIndex,
+    private void createChangelogTablets(MaterializedIndex changelogIndex, MaterializedIndex baseIndex,
             long version, TabletMeta tabletMeta, Set<Long> tabletIdSet, IdGeneratorBuffer idGeneratorBuffer) {
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         List<Tablet> baseTablets = baseIndex.getTablets();
-        List<Tablet> rowBinlogTablets = new ArrayList<>(baseTablets.size());
+        List<Tablet> changelogTablets = new ArrayList<>(baseTablets.size());
         for (Tablet baseTablet : baseTablets) {
-            Tablet rowBinlogTablet = EnvFactory.getInstance().createTablet(idGeneratorBuffer.getNextId());
-            baseTablet.setRowBinlogTabletId(rowBinlogTablet.getId());
-            rowBinlogTablet.setRowBinlogBaseTabletId(baseTablet.getId());
-            invertedIndex.addTablet(rowBinlogTablet.getId(), tabletMeta);
-            rowBinlogTablets.add(rowBinlogTablet);
-            tabletIdSet.add(rowBinlogTablet.getId());
+            Tablet changelogTablet = EnvFactory.getInstance().createTablet(idGeneratorBuffer.getNextId());
+            baseTablet.setChangelogTabletId(changelogTablet.getId());
+            changelogTablet.setChangelogBaseTabletId(baseTablet.getId());
+            invertedIndex.addTablet(changelogTablet.getId(), tabletMeta);
+            changelogTablets.add(changelogTablet);
+            tabletIdSet.add(changelogTablet.getId());
 
             for (Replica baseReplica : baseTablet.getReplicas()) {
                 long replicaId = idGeneratorBuffer.getNextId();
                 Replica replica = new LocalReplica(replicaId, baseReplica.getBackendIdWithoutException(),
                         ReplicaState.NORMAL, version, tabletMeta.getOldSchemaHash());
-                rowBinlogTablet.addReplica(replica);
+                changelogTablet.addReplica(replica);
             }
         }
-        rowBinlogIndex.appendTablets(rowBinlogTablets);
+        changelogIndex.appendTablets(changelogTablets);
     }
 
     /*
@@ -3622,14 +3861,13 @@ public class InternalCatalog implements CatalogIf<Database> {
 
         Database db = getDbOrDdlException(dbName);
         OlapTable olapTable = db.getOlapTableOrDdlException(tableName);
-
         if (olapTable instanceof MTMV && !MTMVUtil.allowModifyMTMVData(ConnectContext.get())) {
             throw new DdlException("Not allowed to perform current operation on async materialized view");
         }
 
         HashMap<Long, Long> updateRecords = new HashMap<>();
 
-        BinlogConfig binlogConfig;
+        TabletBinlogConfig binlogConfig;
         olapTable.readLock();
         try {
             olapTable.checkNormalStateForAlter();
@@ -3673,7 +3911,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
             copiedTbl = olapTable.selectiveCopy(origPartitions.keySet(), IndexExtState.VISIBLE, false);
 
-            binlogConfig = new BinlogConfig(olapTable.getBinlogConfig());
+            binlogConfig = olapTable.getTabletBinlogConfig();
         } finally {
             olapTable.readUnlock();
         }
@@ -3760,6 +3998,11 @@ public class InternalCatalog implements CatalogIf<Database> {
             boolean metaChanged = false;
             if (olapTable.getIndexNameToId().size() != copiedTbl.getIndexNameToId().size()) {
                 metaChanged = true;
+            } else if (olapTable.getPartitionInvertedIndexFileStorageFormat()
+                    != copiedTbl.getPartitionInvertedIndexFileStorageFormat()) {
+                metaChanged = true;
+            } else if (olapTable.hasChangelog() && !olapTable.getTabletBinlogConfig().equals(binlogConfig)) {
+                metaChanged = true;
             } else {
                 // compare schemaHash
                 Map<Long, Integer> copiedIndexIdToSchemaHash = copiedTbl.getIndexIdToSchemaHash();
@@ -3804,6 +4047,12 @@ public class InternalCatalog implements CatalogIf<Database> {
                 throw new DdlException("Table[" + copiedTbl.getName() + "]'s meta has been changed. try again.");
             }
 
+            if (!origPartitions.isEmpty()) {
+                // Truncate replaces partitions through metadata, so existing changelog streams become incomplete.
+                Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuildForPartitionChange(
+                        new BaseTableInfo(olapTable), origPartitions,
+                        "Base table was truncated without changelog");
+            }
             //replace
             Map<Long, RecyclePartitionParam> recyclePartitionParamMap  =  new HashMap<>();
             long version = Config.isNotCloudMode() ? olapTable.getNextVersion() : 0L;
@@ -3876,6 +4125,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             olapTable.resetVisibleVersion();
         }
 
+        Env.getCurrentEnv().onTableChanged(olapTable);
         return oldPartitions;
     }
 
@@ -3903,7 +4153,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     int schemaHash = olapTable.getSchemaHashByIndexId(indexId);
                     for (Tablet tablet : mIndex.getTablets()) {
                         TabletMeta tabletMeta = new TabletMeta(db.getId(), olapTable.getId(), partitionId, indexId,
-                                schemaHash, medium);
+                                schemaHash, medium, mIndex.isChangelog());
                         long tabletId = tablet.getId();
                         invertedIndex.addTablet(tabletId, tabletMeta);
                         for (Replica replica : tablet.getReplicas()) {
@@ -4046,11 +4296,15 @@ public class InternalCatalog implements CatalogIf<Database> {
         Env.getCurrentEnv().getRefreshManager().removeFromRefreshMap(getId());
     }
 
-    public void createTableStream(CreateStreamCommand command) throws DdlException {
+    public static void checkTableStreamEnabled() throws DdlException {
         if (!Config.enable_table_stream) {
             throw new DdlException("Table Stream is experimental."
                     + " Please set enable_table_stream=true to enable it.");
         }
+    }
+
+    public void createTableStream(CreateStreamCommand command) throws DdlException {
+        checkTableStreamEnabled();
         CreateStreamInfo createStreamInfo = command.getCreateStreamInfo();
         String dbName = createStreamInfo.getStreamName().getDb();
         String streamName = createStreamInfo.getStreamName().getTbl();

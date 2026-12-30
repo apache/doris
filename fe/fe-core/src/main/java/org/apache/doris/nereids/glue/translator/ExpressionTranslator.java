@@ -30,6 +30,7 @@ import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.FunctionParams;
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LambdaFunctionCallExpr;
 import org.apache.doris.analysis.LambdaFunctionExpr;
@@ -85,10 +86,12 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
+import org.apache.doris.nereids.trees.expressions.functions.RequiresShortCircuitEvaluation;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
-import org.apache.doris.nereids.trees.expressions.functions.agg.NotNullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.FinalizeCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.ForEachCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.MergeCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
@@ -96,10 +99,12 @@ import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionComb
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGetMany;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
@@ -107,9 +112,11 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdtf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdtf;
+import org.apache.doris.nereids.trees.expressions.functions.window.Ntile;
 import org.apache.doris.nereids.trees.expressions.functions.window.WindowFunction;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.thrift.TDictFunction;
 
@@ -120,7 +127,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
@@ -227,7 +233,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
             return null;
         }
         OlapTable olapTbl = (OlapTable) tupleDesc.getTable();
-        return olapTbl.getInvertedIndex(column, slotDesc.getSubColLables());
+        return olapTbl.getInvertedIndexByStoragePath(column, slotDesc.getSubColLables(), null);
     }
 
     @Override
@@ -238,7 +244,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     @Override
     public Expr visitMatch(Match match, PlanTranslatorContext context) {
         // Get the first slot from match's left expr
-        SlotReference slot = match.getInputSlots().stream()
+        SlotReference slot = match.left().getInputSlots().stream()
                         .findFirst()
                         .filter(SlotReference.class::isInstance)
                         .map(SlotReference.class::cast)
@@ -253,9 +259,19 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         // down for storage-level index evaluation (fast path).
         Index invertedIndex = null;
         String analyzer = match.getAnalyzer().orElse(null);
+        if (analyzer != null) {
+            analyzer = InvertedIndexUtil.resolveAnalyzerName(analyzer);
+        }
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable olapTbl = getOlapTableDirectly(slot);
-        if (column != null && olapTbl != null) {
+        if (Match.isVariantRootSlot(match.left())) {
+            invertedIndex = column != null && olapTbl != null
+                    ? olapTbl.getVariantValuesIndex(column, analyzer) : null;
+            if (invertedIndex == null) {
+                throw new AnalysisException("VARIANT root MATCH requires a values index matching its analyzer"
+                        + (analyzer == null ? "" : " '" + analyzer + "'"));
+            }
+        } else if (column != null && olapTbl != null) {
             invertedIndex = olapTbl.getInvertedIndex(column, slot.getSubPath(), analyzer);
             if (analyzer != null && invertedIndex == null) {
                 throw new AnalysisException("No inverted index found for analyzer '" + analyzer
@@ -451,6 +467,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         CastExpr castExpr = new CastExpr(cast.getDataType().toCatalogDataType(),
                 cast.child().accept(this, context), cast.nullable());
         castExpr.setImplicit(!cast.isExplicitType());
+        castExpr.setStrict(cast.isStrict());
         return castExpr;
     }
 
@@ -472,6 +489,14 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 inPredicate.getCompareExpr().accept(this, context),
                 inList, false, allConstant, inPredicate.nullable());
         return in;
+    }
+
+    @Override
+    public Expr visitNtile(Ntile ntile, PlanTranslatorContext context) {
+        // The rewrite rules that fold the bucket and run checkLegalityAfterRewrite on window expressions can be
+        // disabled, so check again before the bucket reaches the backend, which uses it as a divisor.
+        ntile.checkLegalityAfterRewrite();
+        return visitWindowFunction(ntile, context);
     }
 
     @Override
@@ -574,6 +599,50 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     }
 
     @Override
+    public Expr visitArraySortedMerge(ArraySortedMerge arraySortedMerge, PlanTranslatorContext context) {
+        Lambda lambda = (Lambda) arraySortedMerge.child(0);
+        List<Expr> arguments = new ArrayList<>(lambda.getLambdaArguments().size() + 2);
+        arguments.add(null);
+        int columnId = 0;
+        for (ArrayItemReference arrayItemReference : lambda.getLambdaArguments()) {
+            String argName = arrayItemReference.getName();
+            Expr expr = arrayItemReference.getArrayExpression().accept(this, context);
+            arguments.add(expr);
+
+            ColumnRefExpr column = new ColumnRefExpr(true);
+            column.setName(argName);
+            column.setColumnId(columnId);
+            column.setType(((ArrayType) expr.getType()).getItemType());
+            context.addExprIdColumnRefPair(arrayItemReference.getExprId(), column);
+            columnId += 1;
+        }
+        // The ascending flag is a regular function child; the BE reads it after the two arrays.
+        arguments.add(arraySortedMerge.child(1).accept(this, context));
+
+        List<Type> argTypes = arraySortedMerge.getArguments().stream()
+                .map(Expression::getDataType)
+                .map(DataType::toCatalogDataType)
+                .collect(Collectors.toList());
+        lambda.getLambdaArguments().stream()
+                .map(ArrayItemReference::getArrayExpression)
+                .map(Expression::getDataType)
+                .map(DataType::toCatalogDataType)
+                .forEach(argTypes::add);
+        NullableMode nullableMode = arraySortedMerge.nullable()
+                ? NullableMode.ALWAYS_NULLABLE
+                : NullableMode.ALWAYS_NOT_NULLABLE;
+        org.apache.doris.catalog.Function catalogFunction = new Function(
+                new FunctionName(arraySortedMerge.getName()), argTypes,
+                ArrayType.create(lambda.getRetType().toCatalogDataType(), true),
+                true, true, nullableMode);
+
+        Expr lambdaBody = visitLambda(lambda, context);
+        arguments.set(0, lambdaBody);
+        return new LambdaFunctionCallExpr(catalogFunction,
+                new FunctionParams(false, arguments), arraySortedMerge.nullable());
+    }
+
+    @Override
     public Expr visitArraySort(ArraySort arraySort, PlanTranslatorContext context) {
         if (!(arraySort.child(0) instanceof Lambda)) {
             return visitScalarFunction(arraySort, context);
@@ -593,9 +662,11 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         column.setType(((ArrayType) expr.getType()).getItemType());
         context.addExprIdColumnRefPair(arrayItemReference.getExprId(), column);
 
-        // the second column here will not be used; it's just a placeholder.
+        // the second column is not read as data (the comparator frame is positional),
+        // but it must keep its own name so references to it are not confused with the first.
         arrayItemReference = lambda.getLambdaArgument(1);
         ColumnRefExpr column2 = new ColumnRefExpr(column);
+        column2.setName(arrayItemReference.getName());
         column2.setColumnId(1);
         context.addExprIdColumnRefPair(arrayItemReference.getExprId(), column2);
 
@@ -740,7 +811,11 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 "", Function.BinaryType.BUILTIN, true, true, nullableMode);
 
         // create catalog FunctionCallExpr without analyze again
-        return new FunctionCallExpr(catalogFunction, new FunctionParams(false, arguments), function.nullable());
+        FunctionParams functionParams = new FunctionParams(false, arguments);
+        FunctionCallExpr functionCallExpr = new FunctionCallExpr(
+                catalogFunction, functionParams, function.nullable());
+        functionCallExpr.setShortCircuitEvaluation(function instanceof RequiresShortCircuitEvaluation);
+        return functionCallExpr;
     }
 
     @Override
@@ -819,80 +894,52 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     }
 
     @Override
-    public Expr visitStateCombinator(StateCombinator combinator, PlanTranslatorContext context) {
-        List<Expr> arguments = combinator.getArguments().stream()
-                .map(arg -> {
-                    Expr expr;
-                    if (arg instanceof OrderExpression) {
-                        expr = ((OrderExpression) arg).accept(this, context);
-                    } else {
-                        expr = arg.accept(this, context);
-                    }
-                    return expr;
-                })
-                .collect(Collectors.toList());
-        boolean isReturnNullable = !(combinator.getNestedFunction() instanceof NotNullableAggregateFunction);
-        FunctionCallExpr functionCallExpr = new FunctionCallExpr(
-                visitAggregateFunction(combinator.getNestedFunction(), context).getFn(),
-                new FunctionParams(false, arguments), isReturnNullable);
-        return convertToStateCombinator(combinator.getName(), functionCallExpr,
-                arguments.stream().map(Expr::getType).collect(Collectors.toList()),
-                combinator.getArguments().stream().map(Expression::nullable).collect(Collectors.toList()),
-                isReturnNullable);
+    public Expr visitFinalizeCombinator(FinalizeCombinator combinator, PlanTranslatorContext context) {
+        return translateScalarStateCombinator(combinator, context);
     }
 
-    private FunctionCallExpr convertToStateCombinator(String name, FunctionCallExpr fnCall,
-            List<Type> argTypes, List<Boolean> argNullables,
-            boolean returnNullable) {
-        Function aggFunction = fnCall.getFn();
-        List<Type> arguments = Arrays.asList(aggFunction.getArgs());
-        org.apache.doris.catalog.ScalarFunction fn = new org.apache.doris.catalog.ScalarFunction(
-                new FunctionName(name), arguments,
-                Expr.createAggStateType(aggFunction.getFunctionName().getFunction(),
-                        argTypes, argNullables, returnNullable),
-                aggFunction.hasVarArgs(), aggFunction.isUserVisible());
-        fn.setNullableMode(NullableMode.ALWAYS_NOT_NULLABLE);
-        fn.setBinaryType(Function.BinaryType.AGG_STATE);
-        return new FunctionCallExpr(fn, new FunctionParams(fnCall.getChildren()), false);
+    @Override
+    public Expr visitStateCombinator(StateCombinator combinator, PlanTranslatorContext context) {
+        return translateScalarStateCombinator(combinator, context);
+    }
+
+    private FunctionCallExpr translateScalarStateCombinator(ScalarFunction combinator,
+            PlanTranslatorContext context) {
+        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visitScalarFunction(combinator, context);
+        functionCallExpr.getFn().setBinaryType(Function.BinaryType.AGG_STATE);
+        return functionCallExpr;
+    }
+
+    @Override
+    public Expr visitCombineCombinator(CombineCombinator combinator, PlanTranslatorContext context) {
+        return translateAggregateStateCombinator(combinator);
     }
 
     @Override
     public Expr visitMergeCombinator(MergeCombinator combinator, PlanTranslatorContext context) {
-        List<Expr> arguments = combinator.children().stream()
-                .map(arg -> new SlotRef(arg.getDataType().toCatalogDataType(), arg.nullable()))
-                .collect(ImmutableList.toImmutableList());
-        return convertToMergeCombinator(combinator.getName(),
-                new FunctionCallExpr(visitAggregateFunction(combinator.getNestedFunction(), context).getFn(),
-                        new FunctionParams(false, arguments), combinator.nullable()));
-    }
-
-    private FunctionCallExpr convertToMergeCombinator(String name, FunctionCallExpr fnCall) {
-        Function aggFunction = fnCall.getFn();
-        aggFunction.setName(new FunctionName(name));
-        aggFunction.setArgs(Arrays.asList(fnCall.getChildren().get(0).getType()));
-        aggFunction.setBinaryType(Function.BinaryType.AGG_STATE);
-        return fnCall;
+        return translateAggregateStateCombinator(combinator);
     }
 
     @Override
     public Expr visitUnionCombinator(UnionCombinator combinator, PlanTranslatorContext context) {
+        return translateAggregateStateCombinator(combinator);
+    }
+
+    private FunctionCallExpr translateAggregateStateCombinator(AggregateFunction combinator) {
         List<Expr> arguments = combinator.children().stream()
                 .map(arg -> new SlotRef(arg.getDataType().toCatalogDataType(), arg.nullable()))
                 .collect(ImmutableList.toImmutableList());
-        return convertToUnionCombinator(combinator.getName(),
-                new FunctionCallExpr(visitAggregateFunction(combinator.getNestedFunction(), context).getFn(),
-                        new FunctionParams(false, arguments), combinator.nullable()));
-    }
-
-    private FunctionCallExpr convertToUnionCombinator(String name, FunctionCallExpr fnCall) {
-        Function aggFunction = fnCall.getFn();
-        aggFunction.setName(new FunctionName(name));
-        aggFunction.setArgs(Arrays.asList(fnCall.getChildren().get(0).getType()));
-        aggFunction.setBinaryType(Function.BinaryType.AGG_STATE);
-        aggFunction.setNullableMode(NullableMode.ALWAYS_NOT_NULLABLE);
-        aggFunction.setReturnType(fnCall.getChildren().get(0).getType());
-        fnCall.setType(fnCall.getChildren().get(0).getType());
-        return fnCall;
+        // Use the combinator's resolved signature. Re-inferring a stored state's nested
+        // aggregate would apply the current session's decimal precision to its producer's inputs.
+        org.apache.doris.catalog.AggregateFunction function = new org.apache.doris.catalog.AggregateFunction(
+                new FunctionName(combinator.getName()),
+                arguments.stream().map(Expr::getType).collect(Collectors.toList()),
+                combinator.getDataType().toCatalogDataType(),
+                combinator.getIntermediateTypes().toCatalogDataType(),
+                combinator.hasVarArguments(), null, "", "", null, "", null, "", null, false, false, false,
+                Function.BinaryType.AGG_STATE, true, true,
+                combinator.nullable() ? NullableMode.ALWAYS_NULLABLE : NullableMode.ALWAYS_NOT_NULLABLE);
+        return new FunctionCallExpr(function, new FunctionParams(false, arguments), combinator.nullable());
     }
 
     @Override
@@ -994,6 +1041,25 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     private Expr translateAggregateFunction(AggregateFunction function,
             List<Expression> currentPhaseArguments, List<Expr> aggFnArguments,
             AggregateParam aggregateParam, PlanTranslatorContext context) {
+        if (function instanceof CombineCombinator) {
+            AggStateType stateType = (AggStateType) function.getDataType();
+            List<Boolean> nullables = stateType.getSubTypeNullables();
+            // The state layout survives rewrites even when a cast folds to a non-null literal.
+            // _combine consumes columns directly, so align both its signature and raw inputs here.
+            for (int i = 0; i < aggFnArguments.size(); i++) {
+                aggFnArguments.set(i, new SlotRef(
+                        stateType.getSubTypes().get(i).toCatalogDataType(), nullables.get(i)));
+            }
+            if (!aggregateParam.aggMode.consumeAggregateBuffer) {
+                ImmutableList.Builder<Expression> arguments =
+                        ImmutableList.builderWithExpectedSize(currentPhaseArguments.size());
+                for (int i = 0; i < currentPhaseArguments.size(); i++) {
+                    Expression argument = currentPhaseArguments.get(i);
+                    arguments.add(nullables.get(i) && !argument.nullable() ? new Nullable(argument) : argument);
+                }
+                currentPhaseArguments = arguments.build();
+            }
+        }
         List<Expr> currentPhaseCatalogArguments = Lists.newArrayListWithCapacity(currentPhaseArguments.size());
         for (Expression arg : currentPhaseArguments) {
             if (arg instanceof OrderExpression) {

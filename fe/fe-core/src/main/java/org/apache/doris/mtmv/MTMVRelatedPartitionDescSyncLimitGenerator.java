@@ -21,18 +21,19 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeAcquire;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeExtractAndTransform;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -58,13 +59,14 @@ public class MTMVRelatedPartitionDescSyncLimitGenerator implements MTMVRelatedPa
         Map<MTMVRelatedTableIf, Map<String, PartitionItem>> res = Maps.newHashMap();
         for (Entry<MTMVRelatedTableIf, Map<String, PartitionItem>> entry : partitionItems.entrySet()) {
             Map<String, PartitionItem> onePctRes = Maps.newHashMap();
-            int relatedColPos = mvPartitionInfo.getPctColPos(entry.getKey());
+            MTMVRelatedTableIf table = entry.getKey();
+            int relatedColPos = mvPartitionInfo.getPctColPos(table, lastResult.resolveSnapshot(table));
             for (Entry<String, PartitionItem> onePctEntry : entry.getValue().entrySet()) {
                 if (onePctEntry.getValue().isGreaterThanSpecifiedTime(relatedColPos, dateFormat, nowTruncSubSec)) {
                     onePctRes.put(onePctEntry.getKey(), onePctEntry.getValue());
                 }
             }
-            res.put(entry.getKey(), onePctRes);
+            res.put(table, onePctRes);
         }
 
         lastResult.setItems(res);
@@ -76,7 +78,7 @@ public class MTMVRelatedPartitionDescSyncLimitGenerator implements MTMVRelatedPa
      * @param mvProperties
      * @return
      */
-    public MTMVPartitionSyncConfig generateMTMVPartitionSyncConfigByProperties(
+    public static MTMVPartitionSyncConfig generateMTMVPartitionSyncConfigByProperties(
             Map<String, String> mvProperties) {
         int syncLimit = StringUtils.isEmpty(mvProperties.get(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT)) ? -1
                 : Integer.parseInt(mvProperties.get(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT));
@@ -121,7 +123,7 @@ public class MTMVRelatedPartitionDescSyncLimitGenerator implements MTMVRelatedPa
         if (syncLimit > 1) {
             nowLiteral = dateSub(nowLiteral, timeUnit, syncLimit - 1);
         }
-        return ((DecimalV3Literal) DateTimeExtractAndTransform.unixTimestamp(nowLiteral)).getValue().longValue();
+        return ZonedDateTime.of(nowLiteral.toJavaDateType(), TimeUtils.getDorisZoneId()).toEpochSecond();
     }
 
     private DateTimeV2Literal dateSub(DateTimeV2Literal date, MTMVPartitionSyncTimeUnit timeUnit, int num)

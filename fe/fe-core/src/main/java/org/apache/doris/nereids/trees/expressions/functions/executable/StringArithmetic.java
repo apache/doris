@@ -38,7 +38,9 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
 
@@ -47,13 +49,18 @@ import com.google.common.collect.Lists;
 
 import java.io.UnsupportedEncodingException;
 import java.math.BigInteger;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -65,6 +72,8 @@ import java.util.regex.Pattern;
  */
 public class StringArithmetic {
     private static final long MAX_DAMERAU_LEVENSHTEIN_MATRIX_CELLS = 16L * 1024L * 1024L;
+    private static final List<String> SUPPORTED_CHARACTER_SETS = ImmutableList.of(
+            "US-ASCII", "ISO-8859-1", "UTF-8", "UTF-16BE", "UTF-16LE", "UTF-16");
 
     private static Literal castStringLikeLiteral(StringLikeLiteral first, String value) {
         if (first instanceof StringLiteral) {
@@ -173,24 +182,23 @@ public class StringArithmetic {
     }
 
     private static String trimInImpl(String first, String second, boolean left, boolean right) {
-        StringBuilder result = new StringBuilder(first);
-
-        if (left) {
-            int start = 0;
-            while (start < result.length() && second.indexOf(result.charAt(start)) != -1) {
-                start++;
+        int start = 0;
+        int end = first.length();
+        while (left && start < end) {
+            int codePoint = first.codePointAt(start);
+            if (second.indexOf(codePoint) < 0) {
+                break;
             }
-            result.delete(0, start);
+            start += Character.charCount(codePoint);
         }
-        if (right) {
-            int end = result.length();
-            while (end > 0 && second.indexOf(result.charAt(end - 1)) != -1) {
-                end--;
+        while (right && start < end) {
+            int codePoint = first.codePointBefore(end);
+            if (second.indexOf(codePoint) < 0) {
+                break;
             }
-            result.delete(end, result.length());
+            end -= Character.charCount(codePoint);
         }
-
-        return result.toString();
+        return first.substring(start, end);
     }
 
     /**
@@ -559,6 +567,15 @@ public class StringArithmetic {
         return 0;
     }
 
+    private static int compareTimeStampNsLiteral(TimeStampNsLiteral first, TimeStampNsLiteral... second) {
+        for (int i = 0; i < second.length; i++) {
+            if (second[i].equals(first)) {
+                return i + 1;
+            }
+        }
+        return 0;
+    }
+
     private static int compareFloatLiteral(FloatLiteral first, FloatLiteral... second) {
         float firstValue = first.getValue();
         for (int i = 0; i < second.length; i++) {
@@ -667,6 +684,11 @@ public class StringArithmetic {
     @ExecFunction(name = "field")
     public static Expression fieldDateTimeV2(DateTimeV2Literal first, DateTimeV2Literal... second) {
         return new IntegerLiteral(compareLiteral(first, second));
+    }
+
+    @ExecFunction(name = "field")
+    public static Expression fieldTimeStampNs(TimeStampNsLiteral first, TimeStampNsLiteral... second) {
+        return new IntegerLiteral(compareTimeStampNsLiteral(first, second));
     }
 
     /**
@@ -842,7 +864,8 @@ public class StringArithmetic {
             return chr;
         }
         String[] parts = first.getValue().split(Pattern.quote(chr.getValue()), -1);
-        if (Math.abs(number.getValue()) >= parts.length) {
+        // Widen before abs. A count of INT_MIN exceeds every valid part count and returns the full string.
+        if (Math.abs((long) number.getValue()) >= parts.length) {
             return first;
         }
         int leftIndex;
@@ -973,17 +996,39 @@ public class StringArithmetic {
         return Math.min(firstIndex, secondIndex);
     }
 
+    private static int firstIndexOf(String value, char first, char second, char third) {
+        return firstIndexOf(value, firstIndexOf(value, first, second), third);
+    }
+
+    private static int firstIndexOf(String value, int firstIndex, char second) {
+        int secondIndex = value.indexOf(second);
+        if (firstIndex < 0) {
+            return secondIndex;
+        }
+        if (secondIndex < 0) {
+            return firstIndex;
+        }
+        return Math.min(firstIndex, secondIndex);
+    }
+
     private static String substringEnd(String value, int end) {
         return end < 0 ? value : value.substring(0, end);
     }
 
     private static String parseUrlAuthority(String protocolEnd) {
-        return substringEnd(protocolEnd, protocolEnd.indexOf('/'));
+        // The authority component runs from the end of "://" up to the first '/', '?' or '#',
+        // whichever comes first.
+        int endPos = firstIndexOf(protocolEnd, '?', '#');
+        int slashPos = protocolEnd.indexOf('/');
+        if (slashPos >= 0 && (endPos < 0 || slashPos < endPos)) {
+            endPos = slashPos;
+        }
+        return substringEnd(protocolEnd, endPos);
     }
 
     private static String parseUrlPath(String protocolEnd) {
-        int startPos = protocolEnd.indexOf('/');
-        if (startPos < 0) {
+        int startPos = firstIndexOf(protocolEnd, '/', '?', '#');
+        if (startPos < 0 || protocolEnd.charAt(startPos) != '/') {
             return "";
         }
         String pathStart = protocolEnd.substring(startPos);
@@ -992,7 +1037,12 @@ public class StringArithmetic {
 
     private static String parseUrlFile(String protocolEnd) {
         int startPos = protocolEnd.indexOf('/');
-        if (startPos < 0) {
+        int queryPos = protocolEnd.indexOf('?');
+        int fragmentPos = protocolEnd.indexOf('#');
+        if (startPos < 0 || (queryPos >= 0 && queryPos < startPos)) {
+            startPos = queryPos;
+        }
+        if (startPos < 0 || (fragmentPos >= 0 && fragmentPos < startPos)) {
             return "";
         }
         String pathStart = protocolEnd.substring(startPos);
@@ -1000,18 +1050,15 @@ public class StringArithmetic {
     }
 
     private static String parseUrlHost(String protocolEnd) {
-        int startPos = protocolEnd.indexOf('@');
+        String authority = parseUrlAuthority(protocolEnd);
+        int startPos = authority.lastIndexOf('@');
         startPos = startPos < 0 ? 0 : startPos + 1;
-        String hostStart = protocolEnd.substring(startPos);
-        int queryStartPos = hostStart.indexOf('?');
-        if (queryStartPos > 0) {
-            hostStart = hostStart.substring(0, queryStartPos);
+        String hostStart = authority.substring(startPos);
+        if (hostStart.startsWith("[")) {
+            int closeBracket = hostStart.indexOf(']');
+            return closeBracket < 0 ? hostStart : hostStart.substring(0, closeBracket + 1);
         }
-        int endPos = hostStart.indexOf(':');
-        if (endPos < 0) {
-            endPos = hostStart.indexOf('/');
-        }
-        return substringEnd(hostStart, endPos);
+        return substringEnd(hostStart, hostStart.indexOf(':'));
     }
 
     private static String parseUrlQuery(String protocolEnd) {
@@ -1019,8 +1066,14 @@ public class StringArithmetic {
         if (startPos < 0) {
             return null;
         }
-        String queryStart = protocolEnd.substring(startPos + 1);
-        return substringEnd(queryStart, queryStart.indexOf('#'));
+        int fragmentPos = protocolEnd.indexOf('#');
+        if (fragmentPos >= 0 && fragmentPos < startPos) {
+            // The '#' comes before the '?', so the '?' and everything behind it belongs to the
+            // fragment and the url has no query component.
+            return null;
+        }
+        return protocolEnd.substring(startPos + 1,
+                fragmentPos >= 0 ? fragmentPos : protocolEnd.length());
     }
 
     private static String parseUrlRef(String protocolEnd) {
@@ -1032,27 +1085,35 @@ public class StringArithmetic {
     }
 
     private static String parseUrlUserInfo(String protocolEnd) {
-        int endPos = protocolEnd.indexOf('@');
+        String authority = parseUrlAuthority(protocolEnd);
+        int endPos = authority.lastIndexOf('@');
         if (endPos < 0) {
             return null;
         }
-        return protocolEnd.substring(0, endPos);
+        return authority.substring(0, endPos);
     }
 
     private static String parseUrlPort(String protocolEnd) {
-        int startPos = protocolEnd.indexOf('@');
+        String authority = parseUrlAuthority(protocolEnd);
+        int startPos = authority.lastIndexOf('@');
         startPos = startPos < 0 ? 0 : startPos + 1;
-        String hostStart = protocolEnd.substring(startPos);
-        int endPos = hostStart.indexOf(':');
-        if (endPos < 0) {
-            return null;
+        String hostStart = authority.substring(startPos);
+        int portStart;
+        if (hostStart.startsWith("[")) {
+            int closeBracket = hostStart.indexOf(']');
+            if (closeBracket < 0 || closeBracket + 1 >= hostStart.length()
+                    || hostStart.charAt(closeBracket + 1) != ':') {
+                return null;
+            }
+            portStart = closeBracket + 2;
+        } else {
+            int colonPos = hostStart.indexOf(':');
+            if (colonPos < 0) {
+                return null;
+            }
+            portStart = colonPos + 1;
         }
-        String portStart = hostStart.substring(endPos + 1);
-        int portEndPos = portStart.indexOf('/');
-        if (portEndPos < 0) {
-            portEndPos = portStart.indexOf('?');
-        }
-        return substringEnd(portStart, portEndPos);
+        return hostStart.substring(portStart);
     }
 
     /**
@@ -1060,10 +1121,34 @@ public class StringArithmetic {
      */
     @ExecFunction(name = "url_decode")
     public static Expression urlDecode(StringLikeLiteral first) {
+        byte[] bytes = first.getValue().getBytes(StandardCharsets.UTF_8);
+        int decodedLength = 0;
+        for (int index = 0; index < bytes.length; index++) {
+            byte current = bytes[index];
+            if (current == '%') {
+                if (bytes.length - index < 3) {
+                    throw new IllegalArgumentException("Incomplete URL escape");
+                }
+                int high = HexFormat.fromHexDigit(bytes[index + 1]);
+                int low = HexFormat.fromHexDigit(bytes[index + 2]);
+                bytes[decodedLength++] = (byte) ((high << 4) | low);
+                index += 2;
+            } else if (current == '+') {
+                bytes[decodedLength++] = ' ';
+            } else {
+                bytes[decodedLength++] = current;
+            }
+        }
+
         try {
-            return castStringLikeLiteral(first, URLDecoder.decode(first.getValue(), StandardCharsets.UTF_8.name()));
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
+            String decoded = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, 0, decodedLength)).toString();
+            return castStringLikeLiteral(first, decoded);
+        } catch (CharacterCodingException e) {
+            // BE can return raw bytes that a FE string literal cannot preserve.
+            throw new IllegalArgumentException("URL-decoded value is not valid UTF-8", e);
         }
     }
 
@@ -1077,6 +1162,67 @@ public class StringArithmetic {
         } catch (UnsupportedEncodingException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Executable arithmetic function encode
+     */
+    @ExecFunction(name = "encode")
+    public static Expression encode(StringLikeLiteral source, StringLikeLiteral characterSet) {
+        Charset charset = supportedCharacterSet(characterSet.getValue());
+        try {
+            ByteBuffer encoded = charset.newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .encode(CharBuffer.wrap(source.getValue()));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
+            return new VarBinaryLiteral(bytes);
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Failed to encode value using " + characterSet.getValue(), e);
+        }
+    }
+
+    /**
+     * Executable arithmetic function decode
+     */
+    @ExecFunction(name = "decode")
+    public static Expression decode(VarBinaryLiteral binary, StringLikeLiteral characterSet) {
+        Charset charset = supportedCharacterSet(characterSet.getValue());
+        try {
+            CharBuffer decoded = charset.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap((byte[]) binary.getValue()));
+            return new StringLiteral(decoded.toString());
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Failed to decode value using " + characterSet.getValue(), e);
+        }
+    }
+
+    private static Charset supportedCharacterSet(String name) {
+        for (String supportedCharacterSet : SUPPORTED_CHARACTER_SETS) {
+            if (equalsIgnoreAsciiCase(name, supportedCharacterSet)) {
+                return Charset.forName(supportedCharacterSet);
+            }
+        }
+        throw new IllegalArgumentException("Unsupported character set: " + name);
+    }
+
+    private static boolean equalsIgnoreAsciiCase(String value, String expected) {
+        if (value.length() != expected.length()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char current = value.charAt(i);
+            if (current >= 'a' && current <= 'z') {
+                current -= 'a' - 'A';
+            }
+            if (current != expected.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -1120,6 +1266,11 @@ public class StringArithmetic {
             return castStringLikeLiteral(first, "");
         }
         int hashPos = trimmedUrl.indexOf('#');
+        if (hashPos >= 0 && hashPos < questionPos) {
+            // The '#' comes before the '?', so the '?' and everything behind it belongs to the
+            // fragment and the url has no query parameters.
+            return castStringLikeLiteral(first, "");
+        }
         String subUrl = hashPos < 0
                 ? trimmedUrl.substring(questionPos + 1)
                 : trimmedUrl.substring(questionPos + 1, hashPos);

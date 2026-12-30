@@ -23,14 +23,20 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSinkCreator;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.lineage.LineageUtils;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -49,6 +55,7 @@ import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -57,13 +64,16 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 /**
@@ -103,6 +113,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
         LogicalPlan sinkQuery = null;
         if (!createTableInfo.isIfNotExists()) {
+            validateCreateTableProperties(ctx);
             // An existence probe is used only to preserve the catalog diagnostic; creation still
             // goes through the atomic catalog API and is the sole proof of ownership.
             if (targetTableExists(ctx)) {
@@ -148,15 +159,38 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
     }
 
+    void validateCreateTableProperties(ConnectContext ctx) throws UserException {
+        List<String> qualifiedName = RelationUtil.getQualifierName(ctx, createTableInfo.getTableNameParts());
+        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(qualifiedName.get(0));
+        if (catalog != null) {
+            catalog.validateCreateTableProperties(createTableInfo);
+        }
+    }
+
     /**
      * validateCreateTableAsSelect
      */
     public void validateCreateTableAsSelect(ConnectContext ctx, LogicalPlan query) {
         List<String> ctasCols = createTableInfo.getCtasColumns();
         NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
-        // must disable constant folding by be, because be constant folding may return wrong type
-        ctx.getSessionVariable().setVarOnce(SessionVariable.ENABLE_FOLD_CONSTANT_BY_BE, "false");
-        Plan plan = planner.planWithLock(new UnboundResultSink<>(query), PhysicalProperties.ANY, ExplainLevel.NONE);
+        AtomicReference<Plan> analyzedPlanRef = new AtomicReference<>();
+        PlannerHook captureAnalyzedHook = new PlannerHook() {
+            @Override
+            public void afterAnalyze(NereidsPlanner currentPlanner) {
+                if (currentPlanner == planner && currentPlanner.getCascadesContext() != null) {
+                    analyzedPlanRef.compareAndSet(null, currentPlanner.getCascadesContext().getRewritePlan());
+                }
+            }
+        };
+        ctx.getStatementContext().getPlannerHooks().add(captureAnalyzedHook);
+        Plan plan;
+        try {
+            // must disable constant folding by be, because be constant folding may return wrong type
+            ctx.getSessionVariable().setVarOnce(SessionVariable.ENABLE_FOLD_CONSTANT_BY_BE, "false");
+            plan = planner.planWithLock(new UnboundResultSink<>(query), PhysicalProperties.ANY, ExplainLevel.NONE);
+        } finally {
+            ctx.getStatementContext().getPlannerHooks().remove(captureAnalyzedHook);
+        }
         if (ctasCols == null) {
             // we should analyze the plan firstly to get the columns' name.
             ctasCols = plan.getOutput().stream().map(NamedExpression::getName).collect(Collectors.toList());
@@ -165,13 +199,23 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         if (slots.size() != ctasCols.size()) {
             throw new AnalysisException("ctas column size is not equal to the query's");
         }
+        Map<ExprId, Expression> exprDefinitions = null;
         String autoRangePartitionName = getAutoRangePartitionNameOrNull();
         ImmutableList.Builder<ColumnDefinition> columnsOfQuery = ImmutableList.builder();
         for (int i = 0; i < slots.size(); i++) {
             Slot s = slots.get(i);
             DataType dataType = s.getDataType().conversion();
-            if (dataType.isVarBinaryType()) {
-                throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
+            if (dataType instanceof VariantType) {
+                Plan analyzedPlan = Preconditions.checkNotNull(
+                        analyzedPlanRef.get(), "analyzedPlan should not be null");
+                List<Slot> analyzedSlots = analyzedPlan.getOutput();
+                Preconditions.checkState(analyzedSlots.size() == slots.size(),
+                        "analyzed output size %s does not match physical output size %s",
+                        analyzedSlots.size(), slots.size());
+                if (exprDefinitions == null) {
+                    exprDefinitions = VariantType.collectExprDefinitions(analyzedPlan);
+                }
+                dataType = VariantType.resolveForNewColumn(analyzedSlots.get(i), exprDefinitions, ctx, false);
             }
             if (i == 0 && dataType.isStringType()) {
                 // first column of olap table can not be string type.
@@ -225,6 +269,15 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
         List<String> qualifierTableName = RelationUtil.getQualifierName(ctx, createTableInfo.getTableNameParts());
         createTableInfo.validateCreateTableAsSelect(qualifierTableName, columnsOfQuery.build(), ctx);
+        if (!createTableInfo.isExternal()
+                && CreateTableInfo.ENGINE_OLAP.equalsIgnoreCase(createTableInfo.getEngineName())) {
+            try {
+                createTableInfo.setProperties(PropertyAnalyzer.inheritVariantEscapeDotsInKeys(
+                        createTableInfo.getProperties(), ctx.getStatementContext().getTables().values(), false));
+            } catch (org.apache.doris.common.AnalysisException e) {
+                throw new AnalysisException(e.getMessage(), e);
+            }
+        }
     }
 
     void handleFallbackFailedCtas(ConnectContext ctx) {
@@ -253,7 +306,17 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             return false;
         }
         DatabaseIf<?> database = catalog.getDbNullable(qualifiedName.get(1));
-        return database != null && database.isTableExist(qualifiedName.get(2));
+        if (database == null) {
+            return false;
+        }
+        // A temporary table lives in a per-session namespace and is stored under
+        // <sessionId>#TEMP#<name>, which is also the name InternalCatalog will create it with.
+        // Probing the bare name would instead match a normal table (or another session's temp
+        // table) of the same name, none of which is the table this statement would create.
+        String tableName = createTableInfo.isTemp()
+                ? Util.generateTempTableInnerName(qualifiedName.get(2))
+                : qualifiedName.get(2);
+        return database.isTableExist(tableName);
     }
 
     private String getAutoRangePartitionNameOrNull() {

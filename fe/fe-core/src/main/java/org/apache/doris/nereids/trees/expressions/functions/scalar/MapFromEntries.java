@@ -48,7 +48,11 @@ public class MapFromEntries extends ScalarFunction
         super("map_from_entries", entries);
     }
 
-    private MapFromEntries(ScalarFunctionParams functionParams) {
+    protected MapFromEntries(String name, Expression entries) {
+        super(name, entries);
+    }
+
+    protected MapFromEntries(ScalarFunctionParams functionParams) {
         super(functionParams);
     }
 
@@ -84,7 +88,7 @@ public class MapFromEntries extends ScalarFunction
                     "map_from_entries requires an array of structs with exactly two fields");
         }
         MapType resultType = MapType.of(fields.get(0).getDataType(), fields.get(1).getDataType());
-        resultType.validateDataType();
+        resultType.validateDataTypeWithSpatialLeaves();
         return FunctionSignature.ret(resultType).args(inputType);
     }
 

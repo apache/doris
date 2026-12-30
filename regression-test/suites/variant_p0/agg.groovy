@@ -16,7 +16,7 @@
 // under the License.
 
 suite("regression_test_variant_agg"){
-    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    def variantV2Function = "parse_to_variant"
     sql """DROP TABLE IF EXISTS var_agg"""
 
     int max_subcolumns_count = Math.floor(Math.random() * 10)
@@ -24,7 +24,7 @@ suite("regression_test_variant_agg"){
     if (max_subcolumns_count % 2 == 0) {
         var = "variant <'d' : int, 'b.f' : int, 'xxxx' : string, 'point' : bigint, properties(\"variant_max_subcolumns_count\" = \"${max_subcolumns_count}\")> replace"
     }
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_doc_mode = false """
     sql """
         CREATE TABLE IF NOT EXISTS var_agg (
                 k bigint,

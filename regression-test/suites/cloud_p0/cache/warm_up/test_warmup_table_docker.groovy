@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import org.apache.doris.regression.util.NodeType
 import groovy.json.JsonSlurper
@@ -27,7 +28,7 @@ suite('test_warmup_table_docker', 'docker') {
     options.beConfigs += [
         'file_cache_enter_disk_resource_limit_mode_percent=99',
         'enable_evict_file_cache_in_advance=false',
-        'enable_only_warm_up_idx=true',
+        'file_cache_enable_only_warm_up_idx=true',
         'file_cache_background_gc_interval_ms=10',
         'file_cache_background_monitor_interval_ms=100',
         'file_cache_background_block_lru_update_interval_ms=100',
@@ -38,16 +39,6 @@ suite('test_warmup_table_docker', 'docker') {
 
     def testTable = "test_warmup_table"
 
-    def clearFileCache = {ip, port ->
-        def url = "http://${ip}:${port}/api/file_cache?op=clear&sync=true"
-        def response = new URL(url).text
-        def json = new JsonSlurper().parseText(response)
-
-        // Check the status
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${port} failed: ${json.status}")
-        }
-    }
 
     def getBackendsByCluster = { clusterName ->
         def backends = sql """SHOW BACKENDS"""
@@ -58,7 +49,7 @@ suite('test_warmup_table_docker', 'docker') {
         for (be in backends) {
             def ip = be[1]
             def port = be[4]
-            clearFileCache(ip, port)
+            WarmupMetricsUtils.clearFileCache(ip, port.toString())
         }
     }
 
@@ -189,8 +180,8 @@ suite('test_warmup_table_docker', 'docker') {
         def cache_size_after_clear = getClusterFileCacheSize(clusterName)
         assertEquals(0, cache_size_after_clear)
 
-        // Set enable_only_warm_up_idx = true
-        updateBeConf(clusterName, "enable_only_warm_up_idx", "true")
+        // Set file_cache_enable_only_warm_up_idx = true
+        updateBeConf(clusterName, "file_cache_enable_only_warm_up_idx", "true")
 
         // Trigger warm up
         def jobId = sql "WARM UP CLUSTER ${clusterName} WITH TABLE ${testTable}"

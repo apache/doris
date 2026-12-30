@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -36,11 +37,11 @@ import java.util.List;
  * AggregateFunction 'group_array_intersect'.
  */
 public class GroupArrayIntersect extends NotNullableAggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature {
+        implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.retArgType(0)
-                    .args(ArrayType.of(new AnyDataType(0))));
+                    .args(ArrayType.of(AnyDataType.groupEquality(0))));
 
     /**
      * constructor with 1 argument.
@@ -59,6 +60,13 @@ public class GroupArrayIntersect extends NotNullableAggregateFunction
     /** constructor for withChildren and reuse signature */
     private GroupArrayIntersect(AggregateFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        if (getArgumentType(0).toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("group_array_intersect does not support spatial arguments");
+        }
     }
 
     /**

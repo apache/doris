@@ -23,7 +23,6 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
-import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -39,6 +38,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.Config;
@@ -51,12 +51,10 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.DbUtil;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTask;
 import org.apache.doris.task.AgentTaskExecutor;
@@ -70,6 +68,7 @@ import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.transaction.GlobalTransactionMgr;
 import org.apache.doris.transaction.TransactionState;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.HashBasedTable;
@@ -205,6 +204,32 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
         this.rowStoreColumns = rowStoreColumns;
     }
 
+    /**
+     * The store_row_column flag of a shadow index's tablets. Only indexes whose shadow schema
+     * carries {@link Column#ROW_STORE_COL} can enable row store; for those indexes, the flag must
+     * match the table after {@link #onFinished} (a non-empty row_store_columns list also turns
+     * store_row_column on).
+     */
+    protected boolean shadowStoreRowColumn(OlapTable tbl, List<Column> shadowSchema) {
+        boolean enabled = hasRowStoreChange
+                ? (storeRowColumn || !CollectionUtils.isEmpty(rowStoreColumns))
+                : tbl.storeRowColumn();
+        if (!enabled) {
+            return false;
+        }
+        return shadowSchema.stream().anyMatch(Column::isRowStoreColumn);
+    }
+
+    /**
+     * The row_store_column_unique_ids of a shadow index's tablets; empty when the shadow index
+     * does not enable row store.
+     */
+    protected List<Integer> shadowRowStoreColumnUniqueIds(OlapTable tbl, boolean shadowStoreRowColumn) {
+        return shadowStoreRowColumn
+                ? tbl.getRowStoreColumnsUniqueIds(rowStoreColumns)
+                : tbl.getRowStoreColumnsUniqueIds(null);
+    }
+
     public void setAlterIndexInfo(boolean indexChange, List<Index> indexes) {
         this.indexChange = indexChange;
         this.indexes = indexes;
@@ -273,7 +298,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
         tbl.readLock();
         try {
             Preconditions.checkState(tbl.getState() == OlapTableState.SCHEMA_CHANGE);
-            BinlogConfig binlogConfig = new BinlogConfig(tbl.getBinlogConfig());
+            TabletBinlogConfig binlogConfig = tbl.getTabletBinlogConfig();
             Map<Object, Object> objectPool = new HashMap<Object, Object>();
             for (long partitionId : partitionIndexMap.rowKeySet()) {
                 Partition partition = tbl.getPartition(partitionId);
@@ -299,6 +324,8 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                     KeysType originKeysType = tbl.getKeysTypeByIndexId(originIndexId);
 
                     List<Index> tabletIndexes = originIndexId == tbl.getBaseIndexId() ? indexes : null;
+                    boolean shadowStoreRowColumn = shadowStoreRowColumn(tbl, shadowSchema);
+                    List<Integer> shadowRowStoreColUids = shadowRowStoreColumnUniqueIds(tbl, shadowStoreRowColumn);
 
                     for (Tablet shadowTablet : shadowIdx.getTablets()) {
                         long shadowTabletId = shadowTablet.getId();
@@ -327,16 +354,18 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                                     tbl.getTimeSeriesCompactionTimeThresholdSeconds(),
                                     tbl.getTimeSeriesCompactionEmptyRowsetsThreshold(),
                                     tbl.getTimeSeriesCompactionLevelThreshold(),
-                                    tbl.storeRowColumn(),
+                                    shadowStoreRowColumn,
                                     binlogConfig,
-                                    tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
+                                    shadowRowStoreColUids,
                                     objectPool,
                                     tbl.rowStorePageSize(),
-                                    tbl.variantEnableFlattenNested(),
+                                    tbl.variantEnableFlattenNested(), tbl.getVariantEscapeDotsInKeys(),
                                     tbl.storagePageSize(), tbl.getTDEAlgorithm(),
                                     tbl.storageDictPageSize(),
                                     columnSeqMapping,
-                                    tbl.getVerticalCompactionNumColumnsPerGroup());
+                                    tbl.getVerticalCompactionNumColumnsPerGroup(),
+                                    tbl.getRowTtlConfig(),
+                                    tbl.getRowTtlTimeZoneOffsetSeconds());
 
                             createReplicaTask.setBaseTablet(partitionIndexTabletMap.get(partitionId, shadowIdxId)
                                     .get(shadowTabletId), originSchemaHash);
@@ -546,7 +575,8 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                             if (!Objects.equals(newColumn.getType(), column.getType())) {
                                 DataType srcType = DataType.fromCatalogType(column.getType());
                                 DataType destType = DataType.fromCatalogType(newColumn.getType());
-                                CheckCast.check(srcType, destType, false, false);
+                                // Also reject incompatible jobs persisted before the DDL-time check was added.
+                                SchemaChangeHandler.checkColumnTypeConversion(column, newColumn);
                                 SlotRef slot = new SlotRef(destSlotDesc);
                                 slot.setCol(column.getName());
                                 Expr defineExpr = slot;
@@ -728,16 +758,37 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
             Env.getCurrentEnv().getEditLog().logAlterJob(this);
             this.showJobState = JobState.FINISHED;
             pruneMeta();
+            // The record is removed with the journal entry of FINISHED, i.e. still under the table write lock:
+            // a load which becomes visible in between updates (or recreates) the record, and this removal would
+            // follow it on the master, while a follower replays FINISHED (removing the record) before VISIBLE
+            // (recreating it with the rows of that load). The master would then have no record while its
+            // followers kept one, and the row count of the table would differ between them.
+            if (!FeConstants.runningUnitTest) {
+                removeTableStatsOnFinished(tbl);
+            }
         } finally {
             tbl.writeUnlock();
         }
         postProcessOriginIndex();
         // Drop table column stats after schema change finished.
         if (!FeConstants.runningUnitTest) {
-            AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
-            manager.removeTableStats(tbl.getId());
-            manager.dropStats(tbl, null);
+            Env.getCurrentEnv().getAnalysisManager().dropStats(tbl, null);
         }
+    }
+
+    /**
+     * Remove the statistics record of the table when the schema change finished.
+     *
+     * <p>It must be called with the table write lock held, in the same critical section which journals FINISHED,
+     * so that a load cannot become visible in between: such a load updates or recreates the record, and a
+     * follower replays the journal order "FINISHED (remove the record), then VISIBLE (recreate it)", so the
+     * master and its followers would disagree about the row count of the table.
+     */
+    @VisibleForTesting
+    void removeTableStatsOnFinished(OlapTable tbl) {
+        Preconditions.checkState(tbl.isWriteLockHeldByCurrentThread(),
+                "the statistics of table %s must be removed under its write lock", tbl.getName());
+        Env.getCurrentEnv().getAnalysisManager().removeTableStats(tbl.getId());
     }
 
     private void onFinished(OlapTable tbl) {
@@ -833,6 +884,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
             tbl.setStorageFormat(storageFormat);
         }
         tbl.setColumnSeqMapping(columnSeqMapping);
+        Env.getCurrentEnv().onTableChanged(tbl);
     }
 
     /*
@@ -935,8 +987,10 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                 TStorageMedium medium = olapTable.getPartitionInfo().getDataProperty(partitionId).getStorageMedium();
 
                 for (Tablet shadownTablet : shadowIndex.getTablets()) {
+                    // Full schema-change jobs cannot originate from a changelog table.
                     TabletMeta shadowTabletMeta = new TabletMeta(dbId, tableId, partitionId, shadowIndexId,
-                            indexSchemaVersionAndHashMap.get(shadowIndexId).schemaHash, medium);
+                            indexSchemaVersionAndHashMap.get(shadowIndexId).schemaHash, medium,
+                            false /* isChangelog */);
                     invertedIndex.addTablet(shadownTablet.getId(), shadowTabletMeta);
                     for (Replica shadowReplica : shadownTablet.getReplicas()) {
                         invertedIndex.addReplica(shadownTablet.getId(), shadowReplica);

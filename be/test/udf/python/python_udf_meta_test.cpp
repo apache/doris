@@ -17,17 +17,33 @@
 
 #include "udf/python/python_udf_meta.h"
 
+#include <arrow/extension/uuid.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/reader.h>
+#include <arrow/util/base64.h>
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "common/status.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
 
 namespace doris {
+
+static arrow::Result<std::shared_ptr<arrow::Schema>> decode_arrow_schema(
+        const std::string& encoded_schema) {
+    auto buffer = arrow::Buffer::FromString(arrow::util::base64_decode(encoded_schema));
+    arrow::io::BufferReader reader(buffer);
+    arrow::ipc::DictionaryMemo dictionary_memo;
+    return arrow::ipc::ReadSchema(&reader, &dictionary_memo);
+}
 
 class PythonUDFMetaTest : public ::testing::Test {
 protected:
@@ -46,21 +62,10 @@ protected:
     DataTypePtr nullable_double_;
 };
 
-// ============================================================================
-// PythonUDFMeta construction tests
-// ============================================================================
-
-TEST_F(PythonUDFMetaTest, DefaultConstruction) {
+TEST_F(PythonUDFMetaTest, DefaultResourceProperties) {
     PythonUDFMeta meta;
-    EXPECT_TRUE(meta.name.empty());
-    EXPECT_TRUE(meta.symbol.empty());
-    EXPECT_TRUE(meta.location.empty());
-    EXPECT_TRUE(meta.checksum.empty());
-    EXPECT_TRUE(meta.runtime_version.empty());
-    EXPECT_TRUE(meta.inline_code.empty());
-    EXPECT_FALSE(meta.always_nullable);
-    EXPECT_TRUE(meta.input_types.empty());
-    EXPECT_EQ(meta.return_type, nullptr);
+    EXPECT_EQ(3, meta.pool_size);
+    EXPECT_EQ(14400, meta.auto_suspend);
 }
 
 // ============================================================================
@@ -255,77 +260,6 @@ TEST_F(PythonUDFMetaTest, CheckWhitespaceOnlyName) {
 }
 
 // ============================================================================
-// PythonUDFMeta to_string() tests
-// ============================================================================
-
-TEST_F(PythonUDFMetaTest, ToStringContainsAllFields) {
-    PythonUDFMeta meta;
-    meta.name = "my_udf";
-    meta.symbol = "udf_func";
-    meta.location = "/path/to/udf.py";
-    meta.runtime_version = "3.10.5";
-    meta.always_nullable = true;
-    meta.inline_code = "def udf_func(x): return x";
-    meta.input_types = {nullable_int32_, nullable_string_};
-    meta.return_type = nullable_double_;
-
-    std::string str = meta.to_string();
-    EXPECT_TRUE(str.find("my_udf") != std::string::npos);
-    EXPECT_TRUE(str.find("udf_func") != std::string::npos);
-    EXPECT_TRUE(str.find("/path/to/udf.py") != std::string::npos);
-    EXPECT_TRUE(str.find("3.10.5") != std::string::npos);
-}
-
-TEST_F(PythonUDFMetaTest, ToStringMultipleInputTypes) {
-    PythonUDFMeta meta;
-    meta.name = "multi_arg_udf";
-    meta.symbol = "func";
-    meta.runtime_version = "3.9.16";
-    meta.input_types = {nullable_int32_, nullable_string_, nullable_double_};
-    meta.return_type = nullable_int32_;
-
-    std::string str = meta.to_string();
-    // Should contain input_types section
-    EXPECT_TRUE(str.find("input_types") != std::string::npos);
-}
-
-// ============================================================================
-// PythonUDFMeta equality tests
-// ============================================================================
-
-TEST_F(PythonUDFMetaTest, EqualityById) {
-    PythonUDFMeta meta1;
-    meta1.id = 100;
-    meta1.name = "udf1";
-
-    PythonUDFMeta meta2;
-    meta2.id = 100;
-    meta2.name = "different_name";
-
-    PythonUDFMeta meta3;
-    meta3.id = 200;
-    meta3.name = "udf1";
-
-    EXPECT_EQ(meta1, meta2);      // Same ID
-    EXPECT_FALSE(meta1 == meta3); // Different ID
-}
-
-TEST_F(PythonUDFMetaTest, HashById) {
-    PythonUDFMeta meta1;
-    meta1.id = 100;
-
-    PythonUDFMeta meta2;
-    meta2.id = 100;
-
-    PythonUDFMeta meta3;
-    meta3.id = 200;
-
-    std::hash<PythonUDFMeta> hasher;
-    EXPECT_EQ(hasher(meta1), hasher(meta2));
-    EXPECT_NE(hasher(meta1), hasher(meta3));
-}
-
-// ============================================================================
 // PythonUDFMeta serialize_to_json() tests
 // ============================================================================
 
@@ -379,6 +313,22 @@ TEST_F(PythonUDFMetaTest, SerializeToJsonBasic) {
     EXPECT_TRUE(doc.HasMember("inline_code"));
     EXPECT_TRUE(doc.HasMember("input_types"));
     EXPECT_TRUE(doc.HasMember("return_type"));
+
+    EXPECT_EQ(arrow::util::base64_decode(doc["inline_code"].GetString()), meta.inline_code);
+
+    auto input_schema_result = decode_arrow_schema(doc["input_types"].GetString());
+    ASSERT_TRUE(input_schema_result.ok()) << input_schema_result.status().ToString();
+    auto input_schema = *input_schema_result;
+    ASSERT_EQ(input_schema->num_fields(), 1);
+    EXPECT_TRUE(input_schema->field(0)->type()->Equals(arrow::int32()));
+    EXPECT_TRUE(input_schema->field(0)->nullable());
+
+    auto return_schema_result = decode_arrow_schema(doc["return_type"].GetString());
+    ASSERT_TRUE(return_schema_result.ok()) << return_schema_result.status().ToString();
+    auto return_schema = *return_schema_result;
+    ASSERT_EQ(return_schema->num_fields(), 1);
+    EXPECT_TRUE(return_schema->field(0)->type()->Equals(arrow::int32()));
+    EXPECT_TRUE(return_schema->field(0)->nullable());
 }
 
 TEST_F(PythonUDFMetaTest, SerializeToJsonDifferentClientTypes) {
@@ -430,7 +380,41 @@ TEST_F(PythonUDFMetaTest, SerializeToJsonMultipleInputTypes) {
     rapidjson::Document doc;
     doc.Parse(json_str.c_str());
     EXPECT_FALSE(doc.HasParseError());
-    EXPECT_TRUE(doc.HasMember("input_types"));
+    auto input_schema_result = decode_arrow_schema(doc["input_types"].GetString());
+    ASSERT_TRUE(input_schema_result.ok()) << input_schema_result.status().ToString();
+    auto input_schema = *input_schema_result;
+    ASSERT_EQ(input_schema->num_fields(), 3);
+    EXPECT_TRUE(input_schema->field(0)->type()->Equals(arrow::int32()));
+    EXPECT_TRUE(input_schema->field(1)->type()->Equals(arrow::utf8()));
+    EXPECT_TRUE(input_schema->field(2)->type()->Equals(arrow::float64()));
+    EXPECT_TRUE(input_schema->field(0)->nullable());
+    EXPECT_TRUE(input_schema->field(1)->nullable());
+    EXPECT_TRUE(input_schema->field(2)->nullable());
+}
+
+TEST_F(PythonUDFMetaTest, UuidSchemaPreservesBinaryExtensionRecursively) {
+    const auto uuid_type = DataTypeFactory::instance().create_data_type(TYPE_UUID, true);
+    PythonUDFMeta meta;
+    meta.name = "uuid_identity";
+    meta.symbol = "evaluate";
+    meta.runtime_version = "3.11.13";
+    meta.type = PythonUDFLoadType::INLINE;
+    meta.client_type = PythonClientType::UDF;
+    meta.input_types = {uuid_type, std::make_shared<DataTypeArray>(uuid_type), nullable_string_};
+    meta.return_type = uuid_type;
+    std::string serialized;
+    ASSERT_TRUE(meta.serialize_to_json(&serialized).ok());
+    rapidjson::Document document;
+    document.Parse(serialized.c_str());
+    ASSERT_FALSE(document.HasParseError());
+    auto input = decode_arrow_schema(document["input_types"].GetString());
+    auto output = decode_arrow_schema(document["return_type"].GetString());
+    ASSERT_TRUE(input.ok());
+    ASSERT_TRUE(output.ok());
+    EXPECT_TRUE((*input)->field(0)->type()->Equals(arrow::extension::uuid()));
+    EXPECT_TRUE((*input)->field(1)->type()->field(0)->type()->Equals(arrow::extension::uuid()));
+    EXPECT_TRUE((*input)->field(2)->type()->Equals(arrow::utf8()));
+    EXPECT_TRUE((*output)->field(0)->type()->Equals(arrow::extension::uuid()));
 }
 
 TEST_F(PythonUDFMetaTest, SerializeToJsonEmptyInputTypesForUdf) {
@@ -450,8 +434,9 @@ TEST_F(PythonUDFMetaTest, SerializeToJsonEmptyInputTypesForUdf) {
     rapidjson::Document doc;
     doc.Parse(json_str.c_str());
     EXPECT_FALSE(doc.HasParseError());
-    EXPECT_TRUE(doc.HasMember("input_types"));
-    EXPECT_FALSE(std::string(doc["input_types"].GetString()).empty());
+    auto input_schema_result = decode_arrow_schema(doc["input_types"].GetString());
+    ASSERT_TRUE(input_schema_result.ok()) << input_schema_result.status().ToString();
+    EXPECT_EQ((*input_schema_result)->num_fields(), 0);
 }
 
 // ============================================================================
@@ -463,12 +448,16 @@ TEST_F(PythonUDFMetaTest, ConvertTypesToSchemaBasic) {
     std::shared_ptr<arrow::Schema> schema;
 
     Status status = PythonUDFMeta::convert_types_to_schema(types, TimezoneUtils::default_time_zone,
-                                                           &schema);
+                                                           &schema, false);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(schema, nullptr);
     EXPECT_EQ(schema->num_fields(), 2);
     EXPECT_EQ(schema->field(0)->name(), "arg0");
     EXPECT_EQ(schema->field(1)->name(), "arg1");
+    EXPECT_TRUE(schema->field(0)->type()->Equals(arrow::int32()));
+    EXPECT_TRUE(schema->field(1)->type()->Equals(arrow::utf8()));
+    EXPECT_TRUE(schema->field(0)->nullable());
+    EXPECT_TRUE(schema->field(1)->nullable());
 }
 
 TEST_F(PythonUDFMetaTest, ConvertTypesToSchemaSingleType) {
@@ -476,10 +465,13 @@ TEST_F(PythonUDFMetaTest, ConvertTypesToSchemaSingleType) {
     std::shared_ptr<arrow::Schema> schema;
 
     Status status = PythonUDFMeta::convert_types_to_schema(types, TimezoneUtils::default_time_zone,
-                                                           &schema);
+                                                           &schema, false);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(schema, nullptr);
     EXPECT_EQ(schema->num_fields(), 1);
+    EXPECT_EQ(schema->field(0)->name(), "arg0");
+    EXPECT_TRUE(schema->field(0)->type()->Equals(arrow::float64()));
+    EXPECT_TRUE(schema->field(0)->nullable());
 }
 
 TEST_F(PythonUDFMetaTest, ConvertTypesToSchemaEmpty) {
@@ -487,10 +479,115 @@ TEST_F(PythonUDFMetaTest, ConvertTypesToSchemaEmpty) {
     std::shared_ptr<arrow::Schema> schema;
 
     Status status = PythonUDFMeta::convert_types_to_schema(types, TimezoneUtils::default_time_zone,
-                                                           &schema);
+                                                           &schema, false);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(schema, nullptr);
     EXPECT_EQ(schema->num_fields(), 0);
+}
+
+TEST_F(PythonUDFMetaTest, DatetimeSchemasPreserveWallClockSemantics) {
+    TFunction fn;
+    EXPECT_FALSE(PythonUDFMeta::uses_naive_datetime(fn));
+    fn.__set_enable_python_udf_arrow_time_v2(true);
+    EXPECT_TRUE(PythonUDFMeta::uses_naive_datetime(fn));
+    fn.__set_enable_python_udf_arrow_time_v2(false);
+    EXPECT_FALSE(PythonUDFMeta::uses_naive_datetime(fn));
+    fn.enable_python_udf_arrow_time_v2 = true;
+    fn.__isset.enable_python_udf_arrow_time_v2 = false;
+    EXPECT_FALSE(PythonUDFMeta::uses_naive_datetime(fn));
+    DataTypes types;
+    for (int scale : {0, 3, 6}) {
+        types.push_back(
+                DataTypeFactory::instance().create_data_type(TYPE_DATETIMEV2, true, 0, scale));
+    }
+    types.push_back(std::make_shared<DataTypeArray>(types.back()));
+    types.push_back(DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, true, 0, 6));
+    types.push_back(DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMP_NS, true));
+
+    for (auto client_type :
+         {PythonClientType::UDF, PythonClientType::UDAF, PythonClientType::UDTF}) {
+        for (bool datetime_naive : {false, true}) {
+            PythonUDFMeta meta;
+            meta.datetime_naive = datetime_naive;
+            meta.name = "datetime_schema";
+            meta.symbol = "evaluate";
+            meta.runtime_version = "3.12.11";
+            meta.type = PythonUDFLoadType::INLINE;
+            meta.client_type = client_type;
+            meta.input_types = types;
+            meta.return_type = types[3];
+
+            std::string json;
+            ASSERT_TRUE(meta.serialize_to_json(&json).ok());
+            rapidjson::Document doc;
+            doc.Parse(json.c_str());
+            ASSERT_FALSE(doc.HasParseError());
+            auto input = decode_arrow_schema(doc["input_types"].GetString());
+            ASSERT_TRUE(input.ok()) << input.status().ToString();
+            const std::string zone = datetime_naive ? "" : TimezoneUtils::default_time_zone;
+            EXPECT_TRUE((*input)->field(0)->type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::SECOND, zone)));
+            EXPECT_TRUE((*input)->field(1)->type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::MILLI, zone)));
+            EXPECT_TRUE((*input)->field(2)->type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::MICRO, zone)));
+            const auto& array_type =
+                    static_cast<const arrow::ListType&>(*(*input)->field(3)->type());
+            EXPECT_TRUE(array_type.value_type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::MICRO, zone)));
+            EXPECT_TRUE((*input)->field(4)->type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::MICRO, TimezoneUtils::default_time_zone)));
+            EXPECT_TRUE(
+                    (*input)->field(5)->type()->Equals(arrow::timestamp(arrow::TimeUnit::NANO)));
+
+            auto output = decode_arrow_schema(doc["return_type"].GetString());
+            ASSERT_TRUE(output.ok()) << output.status().ToString();
+            EXPECT_TRUE((*output)->field(0)->type()->Equals((*input)->field(3)->type()));
+        }
+    }
+}
+
+TEST_F(PythonUDFMetaTest, TimestamptzSchemasUseSessionTimezone) {
+    auto type = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, true, 0, 6);
+    auto array_type = std::make_shared<DataTypeArray>(type);
+    const std::vector<std::pair<std::string, std::string>> zones = {
+            {"UTC", "UTC"},
+            {"Z", "UTC"},
+            {"GMT", "GMT"},
+            {"+06:00", "+06:00"},
+            {"+05:45", "+05:45"},
+            {"-03:30", "-03:30"},
+            {"America/New_York", "America/New_York"},
+            {"UTC+08:00", "+08:00"},
+            {"GMT+08:00", "+08:00"},
+            {"UTC+05:45", "+05:45"},
+            {"GMT-03:30", "-03:30"},
+            {"UTC+00:00", "+00:00"}};
+    for (const auto& [zone, expected_zone] : zones) {
+        for (auto client_type :
+             {PythonClientType::UDF, PythonClientType::UDAF, PythonClientType::UDTF}) {
+            PythonUDFMeta meta;
+            meta.timezone = zone;
+            meta.datetime_naive = true;
+            meta.client_type = client_type;
+            meta.input_types = {type, array_type};
+            meta.return_type = array_type;
+            std::string json;
+            ASSERT_TRUE(meta.serialize_to_json(&json).ok());
+            rapidjson::Document doc;
+            doc.Parse(json.c_str());
+            ASSERT_FALSE(doc.HasParseError());
+            auto input = decode_arrow_schema(doc["input_types"].GetString());
+            auto output = decode_arrow_schema(doc["return_type"].GetString());
+            ASSERT_TRUE(input.ok()) << input.status().ToString();
+            ASSERT_TRUE(output.ok()) << output.status().ToString();
+            EXPECT_TRUE((*input)->field(0)->type()->Equals(
+                    arrow::timestamp(arrow::TimeUnit::MICRO, expected_zone)));
+            EXPECT_TRUE((*input)->field(1)->type()->Equals(
+                    arrow::list(arrow::timestamp(arrow::TimeUnit::MICRO, expected_zone))));
+            EXPECT_TRUE((*output)->field(0)->type()->Equals((*input)->field(1)->type()));
+        }
+    }
 }
 
 // ============================================================================
@@ -506,6 +603,12 @@ TEST_F(PythonUDFMetaTest, SerializeArrowSchema) {
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(buffer, nullptr);
     EXPECT_GT(buffer->size(), 0);
+
+    arrow::io::BufferReader reader(buffer);
+    arrow::ipc::DictionaryMemo dictionary_memo;
+    auto decoded_schema_result = arrow::ipc::ReadSchema(&reader, &dictionary_memo);
+    ASSERT_TRUE(decoded_schema_result.ok()) << decoded_schema_result.status().ToString();
+    EXPECT_TRUE((*decoded_schema_result)->Equals(*schema));
 }
 
 } // namespace doris

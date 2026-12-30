@@ -29,6 +29,9 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.catalog.CloudPartition;
@@ -36,15 +39,19 @@ import org.apache.doris.cloud.proto.Cloud.AbortSubTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.AbortSubTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.AbortTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.AbortTxnResponse;
+import org.apache.doris.cloud.proto.Cloud.AdvanceTsoFenceRequest;
+import org.apache.doris.cloud.proto.Cloud.AdvanceTsoFenceResponse;
 import org.apache.doris.cloud.proto.Cloud.BeginSubTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginSubTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnResponse;
+import org.apache.doris.cloud.proto.Cloud.ChangelogStatsPB;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictRequest;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictResponse;
 import org.apache.doris.cloud.proto.Cloud.CleanTxnLabelRequest;
 import org.apache.doris.cloud.proto.Cloud.CleanTxnLabelResponse;
 import org.apache.doris.cloud.proto.Cloud.CommitTxnRequest;
+import org.apache.doris.cloud.proto.Cloud.CommitTxnRequestOrBuilder;
 import org.apache.doris.cloud.proto.Cloud.CommitTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.GetCurrentMaxTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.GetCurrentMaxTxnResponse;
@@ -65,6 +72,9 @@ import org.apache.doris.cloud.proto.Cloud.RemoveDeleteBitmapUpdateLockRequest;
 import org.apache.doris.cloud.proto.Cloud.RemoveDeleteBitmapUpdateLockResponse;
 import org.apache.doris.cloud.proto.Cloud.SubTxnInfo;
 import org.apache.doris.cloud.proto.Cloud.TableStatsPB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamIdentityPB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamPartitionUpdatePB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamUpdatePB;
 import org.apache.doris.cloud.proto.Cloud.TabletIndexPB;
 import org.apache.doris.cloud.proto.Cloud.TxnInfoPB;
 import org.apache.doris.cloud.proto.Cloud.TxnStatusPB;
@@ -446,9 +456,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             LOG.info("try to commit transaction, transactionId: {}, tableIds: {}", transactionId,
                     tableList.stream().map(Table::getId).collect(Collectors.toList()));
             Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos = null;
-            Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
-            long commitTSO = TransactionUtil.getCommitTSO(transactionId, database,
-                    tableList.stream().map(Table::getId).collect(Collectors.toSet()));
             if (!mowTableList.isEmpty()) {
                 if (!checkTransactionStateBeforeCommit(dbId, transactionId)) {
                     return;
@@ -462,7 +469,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 backendToPartitionInfos = getCalcDeleteBitmapInfo(lockContext, null);
             }
             commitTransactionWithoutLock(dbId, tableList, transactionId, tabletCommitInfos, txnCommitAttachment, false,
-                    mowTableList, backendToPartitionInfos, commitTSO, streamUpdateInfos);
+                    mowTableList, backendToPartitionInfos, streamUpdateInfos);
             // clear signature after commit succeeds
             clearTxnLastSignature(dbId, transactionId);
         } catch (Exception e) {
@@ -491,6 +498,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                         + "] is already aborted. abort reason: " + transactionState.getReason());
             } else if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED
                     || transactionState.getTransactionStatus() == TransactionStatus.VISIBLE) {
+                if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE) {
+                    ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
+                            .invalidateVersionCaches(dbId, transactionState.getTableIdList());
+                }
                 LOG.info("txn={}, status={} not need to calculate delete bitmap again, just return ",
                         transactionId,
                         transactionState.getTransactionStatus().toString());
@@ -532,6 +543,15 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         long dbId = commitTxnResponse.getTxnInfo().getDbId();
         long txnId = commitTxnResponse.getTxnInfo().getTxnId();
         // 1. update rowCountfor AnalysisManager
+        // The partitions the rows were loaded into are handed over as well: a report can arrive after those
+        // partitions are gone (a stream load queues its statistics report and can return before the frontend
+        // received it, and a whole table TRUNCATE replaces the partitions while it keeps the table id), and the
+        // rows of such a report are the rows which were removed.
+        Map<Long, List<Long>> reportedPartitions = Maps.newHashMap();
+        for (int idx = 0; idx < commitTxnResponse.getPartitionIdsCount(); ++idx) {
+            reportedPartitions.computeIfAbsent(commitTxnResponse.getTableIds(idx), tableId -> Lists.newArrayList())
+                    .add(commitTxnResponse.getPartitionIds(idx));
+        }
         Map<Long, Long> updatedRows = new HashMap<>();
         for (TableStatsPB tableStats : commitTxnResponse.getTableStatsList()) {
             if (tableStats.hasUpdatedRowCount()) {
@@ -541,9 +561,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
         }
         Env env = Env.getCurrentEnv();
-        env.getAnalysisManager().updateUpdatedRows(updatedRows);
+        env.getAnalysisManager().updateUpdatedRows(updatedRows, dbId, reportedPartitions);
         // 2. update table and partition version
         Map<Long, List<Long>> tablePartitionMap = updateVersion(commitTxnResponse);
+        updateChangelogRowCounts(commitTxnResponse);
         // 3. notify partition first load
         env.getAnalysisManager().setNewPartitionLoaded(
                 tablePartitionMap.keySet().stream().collect(Collectors.toList()));
@@ -586,6 +607,41 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         }
     }
 
+    void updateChangelogRowCounts(CommitTxnResponse response) {
+        // Lazy commit may return txn_info while its visibility task has not finished. Failed or
+        // incomplete responses must not make uncommitted changelog rows available to estimation.
+        if (response.getStatus().getCode() != MetaServiceCode.OK
+                || response.getTxnInfo().getStatus() != TxnStatusPB.TXN_STATUS_VISIBLE
+                || response.getIsLazyCommitIncomplete() || response.getChangelogStatsCount() == 0) {
+            return;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(response.getTxnInfo().getDbId());
+        if (db == null) {
+            return;
+        }
+        for (ChangelogStatsPB stats : response.getChangelogStatsList()) {
+            Table table = db.getTableNullable(stats.getTableId());
+            if (!(table instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            olapTable.writeLock();
+            try {
+                Partition partition = olapTable.getPartition(stats.getPartitionId());
+                MaterializedIndex index = partition == null ? null : partition.getIndex(stats.getIndexId());
+                // Reject the whole aggregate if its tablet list is empty or any listed tablet
+                // no longer belongs to the current changelog index.
+                if (index == null || !index.isChangelog() || stats.getTabletIdsCount() == 0
+                        || stats.getTabletIdsList().stream().anyMatch(id -> index.getTablet(id) == null)) {
+                    continue;
+                }
+                index.addChangelogRows(stats.getVersion(), stats.getUpdatedRowCount());
+            } finally {
+                olapTable.writeUnlock();
+            }
+        }
+    }
+
     private Map<Long, List<Long>> updateVersion(CommitTxnResponse commitTxnResponse) {
         if (DebugPointUtil.isEnable("FE.CloudGlobalTransactionMgr.updateVersion.disabled")) {
             LOG.info("FE.CloudGlobalTransactionMgr.updateVersion.disabled");
@@ -597,6 +653,13 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 ? commitTxnResponse.getTxnInfo().getCommitTso() : -1;
         int totalPartitionNum = commitTxnResponse.getPartitionIdsList().size();
         if (totalPartitionNum == 0 && commitTxnResponse.getTableStatsList().isEmpty()) {
+            // A visible retry can contain only txn_info. Invalidate locally without another commit-time RPC;
+            // subsequent reads fetch fresh versions, including the table version used to validate SQL caches.
+            if (commitTxnResponse.getTxnInfo().getStatus() == TxnStatusPB.TXN_STATUS_VISIBLE
+                    && !(commitTxnResponse.getIsLazyCommit() && commitTxnResponse.getIsLazyCommitIncomplete())) {
+                ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
+                        .invalidateVersionCaches(dbId, commitTxnResponse.getTxnInfo().getTableIdsList());
+            }
             return Collections.emptyMap();
         }
         Env env = Env.getCurrentEnv();
@@ -700,17 +763,16 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     private void commitTransactionWithoutLock(long dbId, List<Table> tableList, long transactionId,
             List<TabletCommitInfo> tabletCommitInfos, TxnCommitAttachment txnCommitAttachment, boolean is2PC,
-            List<OlapTable> mowTableList, Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos,
-            long commitTSO)
+            List<OlapTable> mowTableList, Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos)
             throws UserException {
         commitTransactionWithoutLock(dbId, tableList, transactionId, tabletCommitInfos, txnCommitAttachment,
-                is2PC, mowTableList, backendToPartitionInfos, commitTSO, Collections.emptyList());
+                is2PC, mowTableList, backendToPartitionInfos, Collections.emptyList());
     }
 
     private void commitTransactionWithoutLock(long dbId, List<Table> tableList, long transactionId,
             List<TabletCommitInfo> tabletCommitInfos, TxnCommitAttachment txnCommitAttachment, boolean is2PC,
             List<OlapTable> mowTableList, Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos,
-            long commitTSO, List<TableStreamUpdateInfo> streamUpdateInfos)
+            List<TableStreamUpdateInfo> streamUpdateInfos)
             throws UserException {
         if (Config.disable_load_job) {
             throw new TransactionCommitFailedException(
@@ -730,7 +792,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 .setTxnId(transactionId)
                 .setIs2Pc(is2PC)
                 .setCloudUniqueId(Config.cloud_unique_id)
-                .setCommitTso(commitTSO)
                 .addAllBaseTabletIds(getBaseTabletsFromTables(tableList, tabletCommitInfos))
                 .setEnableTxnLazyCommit(Config.enable_cloud_txn_lazy_commit);
         for (OlapTable olapTable : mowTableList) {
@@ -784,13 +845,13 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
         }
 
-        final CommitTxnRequest commitTxnRequest = builder.build();
-        executeCommitTxnRequest(commitTxnRequest, transactionId, is2PC, txnCommitAttachment, tabletCommitInfos,
+        executeCommitTxnRequest(builder, tableList, transactionId, is2PC, txnCommitAttachment, tabletCommitInfos,
                 tabletCommitInfos == null ? Collections.emptyList()
                         : tabletCommitInfos.stream().map(t -> t.getTabletId()).collect(Collectors.toList()));
     }
 
-    private void executeCommitTxnRequest(CommitTxnRequest commitTxnRequest, long transactionId, boolean is2PC,
+    private void executeCommitTxnRequest(CommitTxnRequest.Builder builder, List<Table> tableList,
+            long transactionId, boolean is2PC,
             TxnCommitAttachment txnCommitAttachment, List<TabletCommitInfo> tabletCommitInfos, List<Long> tabletIds)
             throws UserException {
         if (DebugPointUtil.isEnable("FE.mow.commit.exception")) {
@@ -814,8 +875,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         long callbackId = 0L;
         StopWatch stopWatch = new StopWatch();
         stopWatch.start();
+        prepareStreamUpdates(builder);
         try {
-            txnState = commitTxn(commitTxnRequest, transactionId, is2PC, tabletCommitInfos, tabletIds);
+            txnState = commitTxn(builder, tableList, transactionId, is2PC, tabletCommitInfos, tabletIds);
             txnOperated = true;
             if (DebugPointUtil.isEnable("CloudGlobalTransactionMgr.commitTransaction.timeout")) {
                 throw new UserException(InternalErrorCode.DELETE_BITMAP_LOCK_ERR,
@@ -854,9 +916,63 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         }
     }
 
-    private TransactionState commitTxn(CommitTxnRequest commitTxnRequest, long transactionId, boolean is2PC,
-            List<TabletCommitInfo> tabletCommitInfos, List<Long> tabletIds) throws UserException {
-        checkCommitInfo(commitTxnRequest);
+    private static void prepareStreamUpdates(CommitTxnRequest.Builder builder) {
+        TableStreamManager manager = Env.getCurrentEnv().getTableStreamManager();
+        for (int i = 0; i < builder.getTableStreamUpdatesCount(); i++) {
+            TableStreamUpdatePB update = builder.getTableStreamUpdates(i);
+            Map<Long, Long> offsets = update.getPartitionUpdatesList().stream()
+                    .collect(Collectors.toMap(TableStreamPartitionUpdatePB::getPartitionId,
+                            TableStreamPartitionUpdatePB::getNextOffsetTso));
+            TableStreamIdentityPB identity = update.getIdentity();
+            OlapTableStreamUpdate next = manager.prepareStreamUpdate(
+                    identity.getStreamDbId(), identity.getStreamId(), offsets);
+            TableStreamUpdatePB.Builder serialized = update.toBuilder();
+            for (TableStreamPartitionUpdatePB.Builder partition : serialized.getPartitionUpdatesBuilderList()) {
+                PartitionStreamState state = next.getPartitionUpdates().get(partition.getPartitionId()).getNextState();
+                partition.setBaseRowCount(state.getBaseRowCount());
+                partition.setChangelogRowCount(state.getChangelogRowCount());
+            }
+            builder.setTableStreamUpdates(i, serialized);
+        }
+    }
+
+    private TransactionState commitTxn(CommitTxnRequest.Builder builder, List<Table> tableList,
+            long transactionId, boolean is2PC, List<TabletCommitInfo> tabletCommitInfos, List<Long> tabletIds)
+            throws UserException {
+        checkCommitInfo(builder);
+        // Bitmap work, attachments and metadata validation do not need a commit TSO. Allocate only
+        // when ready to send, while retaining the existing table locks and callback cleanup scope.
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(builder.getDbId());
+        Set<Long> commitTsoTableIds = tableList.stream().map(Table::getId).collect(Collectors.toSet());
+        long commitTso;
+        try {
+            commitTso = TransactionUtil.getCommitTSO(transactionId, database, commitTsoTableIds);
+        } catch (TransactionCommitFailedException e) {
+            // A previous commit may have succeeded before its response was lost. Recover its TSO
+            // and let the existing commit RPC handle idempotency, lazy publish and 2PC status checks.
+            TransactionState persisted = getTransactionState(builder.getDbId(), transactionId);
+            if (persisted == null || (persisted.getTransactionStatus() != TransactionStatus.COMMITTED
+                    && persisted.getTransactionStatus() != TransactionStatus.VISIBLE)) {
+                throw e;
+            }
+            commitTso = persisted.getCommitTSO();
+        }
+        if (commitTso > 0) {
+            builder.setCommitTso(commitTso).setEnableCheckCommitTsoFence(true);
+        }
+        CommitTxnRequest commitTxnRequest = builder.build();
+        try {
+            while (DebugPointUtil.isEnable("CloudGlobalTransactionMgr.commitTxn.blockAfterTso")) {
+                Thread.sleep(100);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (commitTxnRequest.hasCommitTso()) {
+                Env.getCurrentEnv().getTSOService().abandonCommitTso(
+                        commitTxnRequest.getDbId(), transactionId, commitTxnRequest.getCommitTso());
+            }
+            throw new UserException("Interrupted before sending commit transaction", e);
+        }
 
         CommitTxnResponse commitTxnResponse = null;
         TransactionState txnState = null;
@@ -871,6 +987,20 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("retryTime:{}, commitTxnResponse:{}", retryTime, commitTxnResponse);
                 }
+                if (commitTxnResponse.getStatus().getCode() == MetaServiceCode.TXN_COMMIT_TSO_EXPIRED) {
+                    if (!commitTxnResponse.hasTsoFence() || commitTxnRequest.getCommitTso() <= 0) {
+                        throw new UserException("MetaService returned an invalid TSO fence response");
+                    }
+                    long replacementTso = Env.getCurrentEnv().getTSOService().getCommitTSOAfterFence(
+                            builder.getDbId(), transactionId, commitTsoTableIds,
+                            commitTxnRequest.getCommitTso(), commitTxnResponse.getTsoFence());
+                    LOG.info("commitTxn replaces fenced TSO, transactionId:{}, oldTso:{}, newTso:{}, fenceTso:{}",
+                            transactionId, commitTxnRequest.getCommitTso(), replacementTso,
+                            commitTxnResponse.getTsoFence());
+                    commitTxnRequest = commitTxnRequest.toBuilder().setCommitTso(replacementTso).build();
+                    retryTime++;
+                    continue;
+                }
                 if (commitTxnResponse.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT) {
                     break;
                 }
@@ -884,7 +1014,30 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             Preconditions.checkNotNull(commitTxnResponse.getStatus());
         } catch (Exception e) {
             LOG.warn("commitTxn failed, transactionId:{}, exception:", transactionId, e);
-            throw new UserException("commitTxn() failed, errMsg:" + e.getMessage());
+            if (commitTxnRequest.hasCommitTso()) {
+                try {
+                    Env.getCurrentEnv().getTSOService().fenceAndAbandonCommitTso(
+                            commitTxnRequest.getDbId(), transactionId, commitTxnRequest.getCommitTso());
+                } catch (UserException fenceException) {
+                    fenceException.addSuppressed(e);
+                    throw fenceException;
+                }
+            }
+            throw new UserException("commitTxn() failed, errMsg:" + e.getMessage(), e);
+        }
+
+        MetaServiceCode code = commitTxnResponse.getStatus().getCode();
+        if (commitTxnRequest.hasCommitTso()) {
+            if (code == MetaServiceCode.KV_TXN_MAYBE_COMMITTED) {
+                Env.getCurrentEnv().getTSOService().abandonCommitTso(
+                        commitTxnRequest.getDbId(), transactionId, commitTxnRequest.getCommitTso());
+            } else if (code == MetaServiceCode.OK || code == MetaServiceCode.TXN_ALREADY_VISIBLE
+                    || code == MetaServiceCode.TXN_ALREADY_ABORTED) {
+                Env.getCurrentEnv().getTSOService().markTxnFinished(commitTxnRequest.getDbId(), transactionId);
+            } else {
+                Env.getCurrentEnv().getTSOService().abandonCommitTso(
+                        commitTxnRequest.getDbId(), transactionId, commitTxnRequest.getCommitTso());
+            }
         }
 
         if (is2PC && (commitTxnResponse.getStatus().getCode() == MetaServiceCode.TXN_ALREADY_VISIBLE
@@ -919,7 +1072,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         return txnState;
     }
 
-    private void checkCommitInfo(CommitTxnRequest commitTxnRequest) throws UserException {
+    private void checkCommitInfo(CommitTxnRequestOrBuilder commitTxnRequest) throws UserException {
         List<Long> commitTabletIds = Lists.newArrayList();
         List<Long> commitIndexIds = Lists.newArrayList();
         commitTabletIds.addAll(commitTxnRequest.getBaseTabletIdsList());
@@ -1066,8 +1219,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             if (index == null) {
                 throw new MetaNotFoundException("index " + tabletMeta.getIndexId() + " does not exist");
             }
-            if (index.isRowBinlog()) {
-                // Row-binlog delete bitmap is derived and saved by its base tablet.
+            if (index.isChangelog()) {
+                // Changelog delete bitmap is derived and saved by its base tablet.
                 continue;
             }
 
@@ -1112,7 +1265,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         if (!Config.calc_delete_bitmap_get_versions_in_batch) {
             Map<Long, Long> partitionToVersions = Maps.newHashMap();
             partitionMap.forEach((key, value) -> {
-                long visibleVersion = value.getVisibleVersion();
+                long visibleVersion = ((CloudPartition) value).getVisibleVersionFromMs(
+                        Config.calc_delete_bitmap_get_versions_waiting_for_pending_txns);
                 long newVersion = visibleVersion <= 0 ? 2 : visibleVersion + 1;
                 partitionToVersions.put(key, newVersion);
             });
@@ -1568,6 +1722,15 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
     public boolean commitAndPublishTransaction(DatabaseIf db, List<Table> tableList, long transactionId,
                                                List<TabletCommitInfo> tabletCommitInfos, long timeoutMillis)
             throws UserException {
+        return commitAndPublishTransactionWithRetry(db, tableList, transactionId, tabletCommitInfos, timeoutMillis,
+                null, Collections.emptyList());
+    }
+
+    @Override
+    public boolean commitAndPublishTransactionWithRetry(DatabaseIf db, List<Table> tableList, long transactionId,
+            List<TabletCommitInfo> tabletCommitInfos, long timeoutMillis,
+            TxnCommitAttachment txnCommitAttachment, List<TableStreamUpdateInfo> streamUpdateInfos)
+            throws UserException {
         StopWatch stopWatch = new StopWatch();
         stopWatch.start();
         int retryTimes = 0;
@@ -1576,7 +1739,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             while (true) {
                 try {
                     res = commitAndPublishTransaction(db, tableList, transactionId, tabletCommitInfos, timeoutMillis,
-                            null);
+                            txnCommitAttachment, streamUpdateInfos);
                     break;
                 } catch (UserException e) {
                     LOG.warn("failed to commit txn, txnId={},retryTimes={},exception={}",
@@ -1627,8 +1790,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         List<OlapTable> mowTableList = getMowTableList(tableList, tabletCommitInfos);
         try {
             Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos = null;
-            long commitTSO = TransactionUtil.getCommitTSO(transactionId, (Database) db,
-                    tableList.stream().map(Table::getId).collect(Collectors.toSet()));
             if (!mowTableList.isEmpty()) {
                 if (!checkTransactionStateBeforeCommit(db.getId(), transactionId)) {
                     return true;
@@ -1646,7 +1807,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                         lockContext, partitionToSubTxnIds);
             }
             commitTransactionWithSubTxns(db.getId(), tableList, transactionId, subTransactionStates, mowTableList,
-                    backendToPartitionInfos, commitTSO);
+                    backendToPartitionInfos);
             // clear signature after commit succeeds
             clearTxnLastSignature(db.getId(), transactionId);
         } catch (Exception e) {
@@ -1684,7 +1845,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     private void commitTransactionWithSubTxns(long dbId, List<Table> tableList, long transactionId,
             List<SubTransactionState> subTransactionStates, List<OlapTable> mowTableList,
-            Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos, long commitTSO)
+            Map<Long, List<TCalcDeleteBitmapPartitionInfo>> backendToPartitionInfos)
             throws UserException {
         if (!mowTableList.isEmpty()) {
             List<Long> mowTableIds = mowTableList.stream().map(Table::getId).collect(Collectors.toList());
@@ -1700,7 +1861,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 .setIs2Pc(false)
                 .setCloudUniqueId(Config.cloud_unique_id)
                 .setIsTxnLoad(true)
-                .setCommitTso(commitTSO)
                 .setEnableTxnLazyCommit(Config.enable_cloud_txn_lazy_commit);
         for (OlapTable olapTable : mowTableList) {
             builder.addMowTableIds(olapTable.getId());
@@ -1721,8 +1881,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
         }
 
-        final CommitTxnRequest commitTxnRequest = builder.build();
-        executeCommitTxnRequest(commitTxnRequest, transactionId, false, null, null, new ArrayList<>(tabletIds));
+        executeCommitTxnRequest(builder, tableList, transactionId, false, null, null, new ArrayList<>(tabletIds));
     }
 
     private List<Table> getTablesNeedCommitLock(List<Table> tableList) {
@@ -1907,10 +2066,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                     return;
                 }
             }
-            long commitTSO = TransactionUtil.getCommitTSO(transactionId, db,
-                    tableList.stream().map(Table::getId).collect(Collectors.toSet()));
             commitTransactionWithoutLock(db.getId(), tableList, transactionId, null, null, true,
-                    mowTableList, null, commitTSO);
+                    mowTableList, null);
         } finally {
             afterCommitTransaction(tableList, transactionId);
         }
@@ -2055,6 +2212,13 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     private void afterAbortTxnResp(AbortTxnResponse abortTxnResponse, String txnIdOrLabel,
             TxnCommitAttachment txnCommitAttachment) throws UserException {
+        // MS fills txn_info only after committing the abort's KV transaction.
+        if (abortTxnResponse.hasTxnInfo()
+                && (abortTxnResponse.getTxnInfo().getStatus() == TxnStatusPB.TXN_STATUS_ABORTED
+                || abortTxnResponse.getTxnInfo().getStatus() == TxnStatusPB.TXN_STATUS_VISIBLE)) {
+            Env.getCurrentEnv().getTSOService().markTxnFinished(
+                    abortTxnResponse.getTxnInfo().getDbId(), abortTxnResponse.getTxnInfo().getTxnId());
+        }
         if (abortTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
             LOG.warn("abortTxn failed, transaction:{}, response:{}", txnIdOrLabel, abortTxnResponse);
             switch (abortTxnResponse.getStatus().getCode()) {
@@ -2185,6 +2349,25 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             conflictTxns.add(TxnUtil.transactionStateFromPb(infoPb));
         }
         return conflictTxns;
+    }
+
+    @Override
+    public long advanceTsoFence(long proposedFenceTso) throws UserException {
+        AdvanceTsoFenceRequest request = AdvanceTsoFenceRequest.newBuilder()
+                .setCloudUniqueId(Config.cloud_unique_id)
+                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
+                .setProposedFenceTso(proposedFenceTso)
+                .build();
+        AdvanceTsoFenceResponse response;
+        try {
+            response = MetaServiceProxy.getInstance().advanceTsoFence(request);
+        } catch (RpcException e) {
+            throw new UserException("Failed to advance TSO fence", e);
+        }
+        if (response.getStatus().getCode() != MetaServiceCode.OK || !response.hasTsoFence()) {
+            throw new UserException("Failed to advance TSO fence: " + response.getStatus().getMsg());
+        }
+        return response.getTsoFence();
     }
 
     @Override
@@ -2425,6 +2608,38 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public TransactionStatus getLabelState(long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getLabelState failed, dbId:{} label:{} getTxnResponse:{}", dbId, label, getTxnResponse);
+            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
+        }
+
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
+    }
+
+    // Reads the label's latest transaction. Only TXN_ID_NOT_FOUND means the label has no transaction; any other
+    // failure is an error, not an absence.
+    @Override
+    public Long getTransactionId(Long dbId, String label) throws AnalysisException {
+        TransactionState txnState = getTransactionStateByLabel(dbId, label);
+        return txnState == null ? null : txnState.getTransactionId();
+    }
+
+    private TransactionState getTransactionStateByLabel(long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
+            return null;
+        }
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("get transaction id by label failed, dbId:{} label:{} getTxnResponse:{}",
+                    dbId, label, getTxnResponse);
+            throw new AnalysisException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnResponse.getStatus().getMsg());
+        }
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo());
+    }
+
+    private GetTxnResponse getTxnByLabel(long dbId, String label) throws AnalysisException {
         GetTxnRequest.Builder builder = GetTxnRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached());
         builder.setDbId(dbId).setCloudUniqueId(Config.cloud_unique_id).setLabel(label);
@@ -2438,7 +2653,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 if (getTxnResponse.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT) {
                     break;
                 }
-                LOG.info("getLabelState KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
+                LOG.info("getTxnByLabel KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
                 backoff();
                 retryTime++;
                 continue;
@@ -2447,29 +2662,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             Preconditions.checkNotNull(getTxnResponse);
             Preconditions.checkNotNull(getTxnResponse.getStatus());
         } catch (Exception e) {
-            LOG.warn("getLabelState failed, dbId:{}, exception:", dbId, e);
-            throw new AnalysisException("getLabelState failed, errMsg:" + e.getMessage());
+            LOG.warn("getTxnByLabel failed, dbId:{}, label:{}, exception:", dbId, label, e);
+            throw new AnalysisException("get txn by label " + label + " failed, errMsg:" + e.getMessage());
         }
-
-        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.warn("getLabelState failed, dbId:{} label:{} retryTime:{} getTxnResponse:{}",
-                    dbId, label, retryTime, getTxnResponse);
-            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
-        }
-
-        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
-    }
-
-    @Override
-    public Long getTransactionId(Long dbId, String label)  {
-        try {
-            TransactionStatus labelState = getLabelState(dbId, label);
-            List<TransactionStatus> statusList = Lists.newArrayList(labelState);
-            return getTransactionIdByLabel(dbId, label, statusList);
-        } catch (UserException e) {
-            LOG.warn("Get transaction id by label " + label + " failed", e);
-            return null;
-        }
+        return getTxnResponse;
     }
 
     @Override
@@ -2539,14 +2735,18 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                     .getInstance().getTxnId(getTxnIdRequest);
             LOG.info("getTxnIdReponse: {}", getTxnIdResponse);
         } catch (RpcException e) {
-            LOG.info("getTransactionId exception: {}", e.getMessage());
-            throw new TransactionNotFoundException("transaction not found, label=" + label);
+            LOG.warn("getTransactionIdByLabel exception, label:{}", label, e);
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:" + e.getMessage());
         }
 
-        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.info("getTransactionState exception: {}, {}", getTxnIdResponse.getStatus().getCode(),
-                    getTxnIdResponse.getStatus().getMsg());
+        if (getTxnIdResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
             throw new TransactionNotFoundException("transaction not found, label=" + label);
+        }
+        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getTransactionIdByLabel failed, label:{}, code:{}, msg:{}", label,
+                    getTxnIdResponse.getStatus().getCode(), getTxnIdResponse.getStatus().getMsg());
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnIdResponse.getStatus().getMsg());
         }
         return getTxnIdResponse.getTxnId();
     }
@@ -2587,6 +2787,12 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                     + getCurrentMaxTxnResponse.getStatus().getMsg());
         }
         return getCurrentMaxTxnResponse.getCurrentMaxTxnId();
+    }
+
+    @Override
+    public long getTransactionIdWatermark() throws UserException {
+        // MetaService's conflict check treats end_txn_id as an exclusive upper bound.
+        return getNextTransactionId() + 1;
     }
 
     @Override
@@ -2659,11 +2865,27 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public List<List<String>> getSingleTranInfo(long dbId, long txnId) throws AnalysisException {
-        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionState txnState = this.getTransactionState(dbId, txnId);
         if (txnState == null) {
             throw new AnalysisException("transaction with id " + txnId + " does not exist");
         }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    // Reads the label's latest transaction. Only TXN_ID_NOT_FOUND means the label has no transaction; any other
+    // failure is an error, not an absence.
+    @Override
+    public List<List<String>> getSingleTranInfoByLabel(long dbId, String label) throws AnalysisException {
+        TransactionState txnState = getTransactionStateByLabel(dbId, label);
+        if (txnState == null) {
+            throw new AnalysisException("transaction with label " + label + " does not exist");
+        }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    private static List<List<String>> toSingleTranInfo(long dbId, TransactionState txnState)
+            throws AnalysisException {
+        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionUtil.checkAuth(dbId, txnState);
         infos.add(TransactionUtil.getTxnStateInfo(txnState, Lists.newArrayList()));
         return infos;
@@ -2777,7 +2999,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         LOG.info("try to abort sub transaction, txnId: {}, subTxnId: {}, dbId: {}, tableIds: {}, subTxnNum: {}", txnId,
                 subTxnId, dbId, tableIds, subTxnNum);
         AbortSubTxnRequest request = AbortSubTxnRequest.newBuilder().setCloudUniqueId(Config.cloud_unique_id)
-                .setTxnId(txnId).setSubTxnId(subTxnId).setDbId(dbId).addAllTableIds(tableIds).setSubTxnNum(subTxnId)
+                .setTxnId(txnId).setSubTxnId(subTxnId).setDbId(dbId).addAllTableIds(tableIds).setSubTxnNum(subTxnNum)
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached()).build();
         AbortSubTxnResponse response = null;
         int retryTime = 0;

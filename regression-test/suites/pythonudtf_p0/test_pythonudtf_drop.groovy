@@ -34,7 +34,9 @@ suite("test_pythonudtf_drop", "nonConcurrent") {
     }
 
     scp_udf_file_to_all_be(zipA)
+    scp_udf_file_to_all_fe(zipA)
     scp_udf_file_to_all_be(zipB)
+    scp_udf_file_to_all_fe(zipB)
 
     sql """DROP TABLE IF EXISTS py_udtf_drop_tbl"""
     sql """
@@ -55,6 +57,8 @@ suite("test_pythonudtf_drop", "nonConcurrent") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udtf.process",
                 "runtime_version" = "${runtime_version}"
@@ -85,6 +89,8 @@ suite("test_pythonudtf_drop", "nonConcurrent") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udtf.process",
                 "runtime_version" = "${runtime_version}"
@@ -95,6 +101,8 @@ suite("test_pythonudtf_drop", "nonConcurrent") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipB}",
                 "symbol" = "drop_udtf.process",
                 "runtime_version" = "${runtime_version}"
@@ -143,6 +151,8 @@ suite("test_pythonudtf_drop", "nonConcurrent") {
             RETURNS ARRAY<INT>
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udtf.process",
                 "runtime_version" = "${runtime_version}"

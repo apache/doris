@@ -21,9 +21,9 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.annotation.DependsRules;
@@ -58,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate.PushDownAggOp;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.TypeUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
@@ -133,8 +134,8 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                         return false;
                     }
 
-                    Set<Slot> aggSlots = funcs.stream()
-                            .flatMap(f -> f.getInputSlots().stream())
+                    Set<Slot> aggSlots = normalizeArguments(funcs, agg.child()).stream()
+                            .flatMap(argument -> argument.getInputSlots().stream())
                             .collect(Collectors.toSet());
                     return aggSlots.isEmpty() || conjuncts.stream().allMatch(expr ->
                                 checkSlotInOrExpression(expr, aggSlots) && checkIsNullExpr(expr, aggSlots));
@@ -239,6 +240,18 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                     return storageLayerAggregate(agg, project, olapScan, ctx.cascadesContext);
                 })
             ),
+            RuleType.STORAGE_LAYER_MINMAX_WITH_NOT_NULL_FILTER.build(
+                logicalAggregate(logicalFilter(logicalOlapScan()))
+                    .when(agg -> agg.isNormalized() && enablePushDownNoGroupAgg())
+                    .thenApply(ctx -> storageLayerMinMaxWithNotNullFilter(
+                            ctx.root, null, ctx.root.child(), ctx.cascadesContext))
+            ),
+            RuleType.STORAGE_LAYER_MINMAX_WITH_PROJECT_AND_NOT_NULL_FILTER.build(
+                logicalAggregate(logicalProject(logicalFilter(logicalOlapScan())))
+                    .when(agg -> agg.isNormalized() && enablePushDownNoGroupAgg())
+                    .thenApply(ctx -> storageLayerMinMaxWithNotNullFilter(
+                            ctx.root, ctx.root.child(), ctx.root.child().child(), ctx.cascadesContext))
+            ),
             RuleType.STORAGE_LAYER_AGGREGATE_WITHOUT_PROJECT_FOR_FILE_SCAN.build(
                 logicalAggregate(
                     logicalFileScan()
@@ -255,6 +268,11 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                     .thenApply(ctx -> {
                         LogicalAggregate<LogicalProject<LogicalFileScan>> agg = ctx.root;
                         LogicalProject<LogicalFileScan> project = agg.child();
+                        // Column pruning retains assertions even under COUNT(*). Synthetic rows
+                        // from a file aggregate cannot supply the values those expressions need.
+                        if (project.containsNoneMovableFunction()) {
+                            return agg;
+                        }
                         LogicalFileScan fileScan = project.child();
                         return storageLayerAggregate(agg, project, fileScan, ctx.cascadesContext);
                     })
@@ -520,11 +538,35 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             }
             Column column = optionalColumn.get();
             PrimitiveType colType = column.getType().getPrimitiveType();
-            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()) {
+            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
+                    || colType.isVariantType()) {
                 return false;
             }
         }
         return true;
+    }
+
+    private LogicalAggregate<? extends Plan> storageLayerMinMaxWithNotNullFilter(
+            LogicalAggregate<? extends Plan> aggregate,
+            @Nullable LogicalProject<? extends Plan> project,
+            LogicalFilter<LogicalOlapScan> filter,
+            CascadesContext cascadesContext) {
+        if (filter.getConjuncts().size() != 1) {
+            return aggregate;
+        }
+        Optional<Slot> filteredSlot = TypeUtils.isNotNull(filter.getConjuncts().iterator().next());
+        Set<AggregateFunction> functions = aggregate.getAggregateFunctions();
+        if (!filteredSlot.isPresent() || functions.isEmpty()
+                || !functions.stream().allMatch(function -> function instanceof Min || function instanceof Max)) {
+            return aggregate;
+        }
+
+        // A global MIN/MAX ignores null rows of its own argument. Dropping this filter is
+        // valid only when every aggregate reads the same input slot after resolving aliases.
+        if (!normalizeArguments(functions, project).stream().allMatch(filteredSlot.get()::equals)) {
+            return aggregate;
+        }
+        return storageLayerAggregate(aggregate, project, filter.child(), cascadesContext);
     }
 
     /**
@@ -693,6 +735,20 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             return canNotPush;
         }
 
+        // File footers and OLAP zone maps retain only source endpoints. Casts that introduce NULL
+        // can discard a valid interior value. Check the cast independently of source nullability
+        // so safe widening casts over nullable columns remain eligible. Floating sources may have
+        // NaNs omitted by file statistics; DOUBLE/DECIMAL-to-FLOAT can also underflow to signed
+        // zero and change the MIN/MAX representative even without introducing NULL.
+        if ((functionClasses.contains(Min.class) || functionClasses.contains(Max.class))
+                && argumentsOfAggregateFunction.stream().anyMatch(argument -> argument instanceof Cast
+                        && (Cast.castNullable(false, argument.child(0).getDataType(), argument.getDataType())
+                                || argument.child(0).getDataType().isFloatLikeType()
+                                || (argument.child(0).getDataType().isDecimalLikeType()
+                                        && argument.getDataType().isFloatType())))) {
+            return canNotPush;
+        }
+
         Set<PushDownAggOp> pushDownAggOps = functionClasses.stream()
                 .map(supportedAgg::get)
                 .collect(Collectors.toSet());
@@ -724,38 +780,34 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             if (column.isAggregated()) {
                 return canNotPush;
             }
-            // The zone map max length of CharFamily is 512, do not
-            // over the length: https://github.com/apache/doris/pull/6293
             if (mergeOp == PushDownAggOp.MIN_MAX || mergeOp == PushDownAggOp.MIX) {
                 if (logicalScan instanceof LogicalOlapScan
-                        && ((LogicalOlapScan) logicalScan).getTable() instanceof RowBinlogTableWrapper
-                        && RowBinlogTableWrapper.isRowBinlogSyntheticColumn(column)) {
+                        && ((LogicalOlapScan) logicalScan).getTable() instanceof OlapChangelogTableWrapper
+                        && OlapChangelogTableWrapper.isChangelogSyntheticColumn(column)) {
                     return canNotPush;
                 }
                 PrimitiveType colType = column.getType().getPrimitiveType();
                 if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
-                         || (colType == PrimitiveType.STRING && !enablePushDownStringMinMax())) {
-                    return canNotPush;
-                }
-                if (colType.isCharFamily() && column.getType().getLength() > 512 && !enablePushDownStringMinMax()) {
+                        || colType.isVariantType()) {
                     return canNotPush;
                 }
             }
             if (mergeOp == PushDownAggOp.COUNT || mergeOp == PushDownAggOp.MIX) {
+                // Extracted subcolumn slots (e.g. variant['b']) are nullable even when the root
+                // column is NOT NULL.
+                boolean isNullable = column.isAllowNull() || slot.nullable();
                 if (logicalScan instanceof LogicalFileScan && mergeOp == PushDownAggOp.COUNT
-                        && containsCountStar && column.isAllowNull() && checkNullSlots.contains(slot)) {
+                        && containsCountStar && isNullable && checkNullSlots.contains(slot)) {
                     // One metadata cardinality cannot represent both COUNT(*) and the smaller
                     // COUNT(nullable_col); synthetic rows would make one upper aggregate wrong.
                     return canNotPush;
                 }
-                // Nullable file COUNT is exact only when this query is routed to FileScannerV2,
-                // which carries the semantic argument and counts definition levels. Gating on the
-                // session switch keeps V1 on its original full-column evaluation path.
+                // File scans preserve the COUNT argument and count its definition levels,
+                // so nullable COUNT can use exact storage-layer aggregation.
                 boolean supportsNullableFileCount = logicalScan instanceof LogicalFileScan
                         && mergeOp == PushDownAggOp.COUNT
-                        && cascadesContext.getConnectContext() != null
-                        && cascadesContext.getConnectContext().getSessionVariable().enableFileScannerV2;
-                if (column.isAllowNull() && checkNullSlots.contains(slot)
+                        && !slot.hasSubColPath();
+                if (isNullable && checkNullSlots.contains(slot)
                         && !supportsNullableFileCount) {
                     return canNotPush;
                 }
@@ -799,11 +851,6 @@ public class AggregateStrategies implements ImplementationRuleFactory {
         } else {
             return canNotPush;
         }
-    }
-
-    private boolean enablePushDownStringMinMax() {
-        ConnectContext connectContext = ConnectContext.get();
-        return connectContext != null && connectContext.getSessionVariable().isEnablePushDownStringMinMax();
     }
 
     private boolean enablePushDownNoGroupAgg() {

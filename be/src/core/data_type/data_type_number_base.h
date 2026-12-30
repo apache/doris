@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <boost/iterator/iterator_facade.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -48,7 +46,8 @@ class IColumn;
 template <PrimitiveType T>
 class DataTypeNumberBase : public IDataType {
     static_assert(is_int_or_bool(T) || is_ip(T) || is_date_type(T) || is_float_or_double(T) ||
-                  T == TYPE_TIMEV2 || T == TYPE_TIMESTAMPTZ);
+                  T == TYPE_TIMEV2 || T == TYPE_TIMESTAMPTZ || is_timestamp_ns_type(T) ||
+                  T == TYPE_UUID);
 
 public:
     static constexpr bool is_parametric = false;
@@ -108,8 +107,10 @@ extern template class DataTypeNumberBase<TYPE_DATE>;
 extern template class DataTypeNumberBase<TYPE_DATEV2>;
 extern template class DataTypeNumberBase<TYPE_DATETIME>;
 extern template class DataTypeNumberBase<TYPE_DATETIMEV2>;
+extern template class DataTypeNumberBase<TYPE_TIMESTAMP_NS>;
 extern template class DataTypeNumberBase<TYPE_IPV4>;
 extern template class DataTypeNumberBase<TYPE_IPV6>;
+extern template class DataTypeNumberBase<TYPE_UUID>;
 extern template class DataTypeNumberBase<TYPE_TIMEV2>;
 extern template class DataTypeNumberBase<TYPE_TIMESTAMPTZ>;
 

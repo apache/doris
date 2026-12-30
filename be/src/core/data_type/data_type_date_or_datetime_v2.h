@@ -18,7 +18,6 @@
 #pragma once
 
 #include <fmt/format.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <boost/iterator/iterator_facade.hpp>
@@ -104,9 +103,7 @@ public:
 
     DataTypeDateTimeV2(const DataTypeDateTimeV2& rhs) : _scale(rhs._scale) {}
     PrimitiveType get_primitive_type() const override { return PrimitiveType::TYPE_DATETIMEV2; }
-    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override {
-        scalar_type->set_scale(_scale);
-    }
+    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override;
 
     const std::string get_family_name() const override { return "DateTimeV2"; }
     std::string do_get_name() const override {

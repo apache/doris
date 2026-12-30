@@ -125,7 +125,8 @@ public final class PaimonSchemaBuilder {
             // toPaimonSchema's toPaimontype(type).copy(field.getContainsNull()).
             builder.column(col.getName(),
                     PaimonTypeMapping.toPaimonType(col.getType()).copy(col.isNullable()),
-                    col.getComment());
+                    col.getComment(),
+                    col.getDefaultValue());
         }
         return builder.build();
     }
@@ -133,6 +134,10 @@ public final class PaimonSchemaBuilder {
     private static List<String> partitionKeys(ConnectorPartitionSpec spec) {
         if (spec == null) {
             return Collections.emptyList();
+        }
+        // The connector receives only partition fields, so accepting values would silently discard them.
+        if (spec.hasExplicitPartitionValues()) {
+            throw new DorisConnectorException("Paimon does not support explicit partition definitions");
         }
         List<String> keys = new ArrayList<>(spec.getFields().size());
         for (ConnectorPartitionField field : spec.getFields()) {

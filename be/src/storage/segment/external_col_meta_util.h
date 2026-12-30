@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -85,8 +86,14 @@ public:
                                 OlapReaderStatistics* stats = nullptr,
                                 const io::IOContext* source_io_ctx = nullptr);
 
+    // Read a contiguous range of complete metadata entries starting at col_id.
+    static Status read_meta_range(const io::FileReaderSPtr& file_reader,
+                                  const ExternalMetaPointers& p, uint32_t col_id, uint64_t pos,
+                                  uint64_t size, faststring* buf, OlapReaderStatistics* stats,
+                                  const io::IOContext* source_io_ctx);
+
     // Write external ColumnMetaPB contiguous region + footer pointers + column_meta_entries.
-    // write_cb: a callback that appends slices to the underlying file (e.g., SegmentWriter::_write_raw_data).
+    // write_cb: a callback that appends slices to the underlying file (e.g., VerticalSegmentWriter::_write_raw_data).
     static Status write_external_column_meta(
             io::FileWriter* file_writer, SegmentFooterPB* footer,
             CompressionTypePB compression_type,

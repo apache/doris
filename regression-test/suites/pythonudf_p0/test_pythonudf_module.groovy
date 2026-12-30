@@ -18,6 +18,7 @@
 suite("test_pythonudf_module") {
     def pyPath = """${context.file.parent}/udf_scripts/python_udf_module_test.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python Zip path: ${pyPath}".toString())
     try {
@@ -27,6 +28,8 @@ suite("test_pythonudf_module") {
         RETURNS DOUBLE 
         PROPERTIES (
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "file"="file://${pyPath}",
             "symbol" = "python_udf_module_test.main.safe_ltv",
             "runtime_version" = "${runtime_version}",

@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -50,7 +52,7 @@ public class IcebergConnectorValidatePropertiesTest {
 
     @Test
     public void restFlavorRulesReachableThroughProvider() {
-        Assertions.assertEquals("Invalid security type: bogus. Supported values are: none, oauth2",
+        Assertions.assertEquals("Invalid security type: bogus. Supported values are: none, oauth2, google",
                 rejectMessage(props("iceberg.catalog.type", "rest", "iceberg.rest.security.type", "bogus")));
         // valid REST (default none security) accepted.
         PROVIDER.validateProperties(props("iceberg.catalog.type", "rest", "iceberg.rest.uri", "http://r"));
@@ -129,6 +131,17 @@ public class IcebergConnectorValidatePropertiesTest {
     }
 
     @Test
+    public void misspelledMetaCacheOptionRejectedThroughProvider() {
+        // The option must be known; an unknown entry stays accepted because a newer connector may read it.
+        Assertions.assertEquals(
+                "Unknown external meta cache property: meta.cache.iceberg.table.max-weigth",
+                rejectMessage(props("iceberg.catalog.type", "hms", "hive.metastore.uris", "thrift://h",
+                        "meta.cache.iceberg.table.max-weigth", "16MB")));
+        PROVIDER.validateProperties(props("iceberg.catalog.type", "hms", "hive.metastore.uris", "thrift://h",
+                "meta.cache.iceberg.schema.ttl-second", "0"));
+    }
+
+    @Test
     public void validMetaCacheKnobsAcceptedThroughProvider() {
         // ttl-second=-1 (no-expiration sentinel, min is -1), 0 (disable), capacity=0, boolean enable all pass.
         PROVIDER.validateProperties(props("iceberg.catalog.type", "hms", "hive.metastore.uris", "thrift://h",
@@ -137,7 +150,16 @@ public class IcebergConnectorValidatePropertiesTest {
                 "meta.cache.iceberg.table.capacity", "0",
                 "meta.cache.iceberg.manifest.enable", "false",
                 "meta.cache.iceberg.manifest.ttl-second", "0",
-                "meta.cache.iceberg.manifest.capacity", "1024"));
+                        "meta.cache.iceberg.manifest.capacity", "1024"));
+    }
+
+    @Test
+    public void createTableRejectsDlfWithoutRemoteAccess() {
+        DorisConnectorException exception = Assertions.assertThrows(DorisConnectorException.class,
+                () -> PROVIDER.validateCreateTable(props("iceberg.catalog.type", "dlf")));
+        Assertions.assertEquals("CREATE TABLE is not supported for Iceberg DLF catalogs",
+                exception.getMessage());
+        PROVIDER.validateCreateTable(props("iceberg.catalog.type", "hms"));
     }
 
     // ───────────────────────── per-user session (iceberg.rest.session=user, #63068) ─────────────────────────

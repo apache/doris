@@ -46,8 +46,8 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
-#include "core/column/column_variant.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_bitmap.h"
@@ -71,7 +71,9 @@
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "core/field.h"
+#include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
@@ -86,6 +88,7 @@
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/test_util.h"
+#include "util/jsonb_writer.h"
 
 namespace doris {
 
@@ -480,14 +483,14 @@ static void build_all_row_store_types_block(Block& block, TabletSchema& schema) 
     // ---- VARIANT (parsed from JSON literals) ----
     {
         auto t = std::make_shared<DataTypeVariant>();
-        auto col = t->create_column();
-        auto json_col = ColumnString::create();
+        auto col = ColumnVariantV2::create();
         const char* jsons[] = {"{\"a\":1}", "{\"b\":\"hello\"}", "[1,2,3]"};
+        DataTypeSerDe::FormatOptions options;
+        DataTypeVariantV2SerDe serde;
         for (const auto* j : jsons) {
-            json_col->insert_data(j, strlen(j));
+            Slice slice(j, strlen(j));
+            THROW_IF_ERROR(serde.deserialize_one_cell_from_json(*col, slice, options));
         }
-        ParseConfig parse_config;
-        variant_util::parse_json_to_variant(*col, *json_col, parse_config);
         add("c_variant", t, std::move(col));
     }
 
@@ -661,6 +664,41 @@ TEST(BlockSerializeCowTest, JsonbToBlockMutatesDestinationOwnerColumn) {
               20);
 }
 
+TEST(BlockSerializeTest, AppendPresentColumnsLeavesMissingUidUnfilled) {
+    auto type = make_nullable(std::make_shared<DataTypeInt32>());
+    DataTypeSerDeSPtrs serdes {type->get_serde(), type->get_serde()};
+    MutableColumns columns;
+    columns.emplace_back(type->create_column());
+    columns.emplace_back(type->create_column());
+    std::unordered_map<uint32_t, uint32_t> positions {{7, 0}, {9, 1}};
+
+    // The first row predates column 7. The next row contains a stored NULL in column 7.
+    JsonbWriter old_row;
+    old_row.writeStartObject();
+    old_row.writeKey(9);
+    old_row.writeInt32(0);
+    old_row.writeEndObject();
+
+    JsonbWriter new_row;
+    new_row.writeStartObject();
+    new_row.writeKey(7);
+    new_row.writeNull();
+    new_row.writeKey(9);
+    new_row.writeInt32(41);
+    new_row.writeEndObject();
+
+    for (const auto* row : {old_row.getOutput(), new_row.getOutput()}) {
+        auto result = JsonbSerializeUtil::append_present_columns(
+                serdes, row->getBuffer(), row->getSize(), positions, columns, {});
+        ASSERT_TRUE(result.has_value()) << result.error().to_string();
+    }
+    ASSERT_EQ(1, columns[0]->size());
+    EXPECT_TRUE(columns[0]->is_null_at(0));
+    ASSERT_EQ(2, columns[1]->size());
+    EXPECT_EQ(0, (*columns[1])[0].get<TYPE_INT>());
+    EXPECT_EQ(41, (*columns[1])[1].get<TYPE_INT>());
+}
+
 TEST(BlockSerializeTest, Array) {
     TabletSchema schema;
     TabletColumn c1;
@@ -714,7 +752,7 @@ TEST(BlockSerializeTest, Array) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -795,7 +833,7 @@ TEST(BlockSerializeTest, Map) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -886,7 +924,7 @@ TEST(BlockSerializeTest, Struct) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -1528,21 +1566,19 @@ TEST(BlockSerializeTest, AllRowStoreSupportedTypes) {
         }
     }
     {
-        // c_variant: round-trip semantics are intentionally lossy at the structure
-        // level — DataTypeVariantSerDe::read_one_cell_from_jsonb re-inserts each cell
-        // as a single path-less Variant whose root holds the encoded JSON blob/string.
-        // Validate that (a) the row count matches and (b) each row serializes back to
-        // a non-empty JSON string equivalent to what we originally fed in, regardless
-        // of internal subcolumn layout.
         SCOPED_TRACE("c_variant");
-        const auto& col = assert_cast<const ColumnVariant&>(
+        const auto& col = assert_cast<const ColumnVariantV2&>(
                 *dst.get_by_position(dst.get_position_by_name("c_variant")).column);
         ASSERT_EQ(col.size(), 3);
         DataTypeSerDe::FormatOptions opts;
+        DataTypeVariantV2SerDe serde;
         const std::vector<std::string> expected = {"{\"a\":1}", "{\"b\":\"hello\"}", "[1,2,3]"};
         for (size_t i = 0; i < 3; ++i) {
-            std::string out;
-            col.serialize_one_row_to_string(static_cast<int64_t>(i), &out, opts);
+            auto output = ColumnString::create();
+            BufferWritable writer(*output);
+            ASSERT_TRUE(serde.serialize_one_cell_to_json(col, i, writer, opts).ok());
+            writer.commit();
+            std::string out = output->get_data_at(0).to_string();
             EXPECT_FALSE(out.empty()) << "row " << i;
             EXPECT_EQ(out, expected[i]) << "row " << i;
         }

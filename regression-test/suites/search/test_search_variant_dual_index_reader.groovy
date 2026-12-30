@@ -34,13 +34,14 @@
  * After fix:  search() returns matching rows (correct FULLTEXT reader selected)
  */
 suite("test_search_variant_dual_index_reader", "p0") {
+    def variantV2Function = "parse_to_variant"
     def tableName = "test_variant_dual_index_reader"
 
     sql """ set enable_match_without_inverted_index = false """
     sql """ set enable_segment_limit_pushdown = true """
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
     // Pin doc_mode to false to prevent CI flakiness from fuzzy testing.
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_doc_mode = false """
 
     sql "DROP TABLE IF EXISTS ${tableName}"
 
@@ -72,11 +73,11 @@ suite("test_search_variant_dual_index_reader", "p0") {
     """
 
     sql """INSERT INTO ${tableName} VALUES
-        (1, '{"string_8": "admin user"}'),
-        (2, '{"string_8": "readonly access"}'),
-        (3, '{"string_8": "admin access granted"}'),
-        (4, '{"string_1": "hello world"}'),
-        (5, '{"string_8": "guest only"}')
+        (1, ${variantV2Function}('{"string_8": "admin user"}')),
+        (2, ${variantV2Function}('{"string_8": "readonly access"}')),
+        (3, ${variantV2Function}('{"string_8": "admin access granted"}')),
+        (4, ${variantV2Function}('{"string_1": "hello world"}')),
+        (5, ${variantV2Function}('{"string_8": "guest only"}'))
     """
 
     sql "sync"

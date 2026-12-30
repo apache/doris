@@ -19,6 +19,8 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.thrift.DescriptorsConstants;
 import org.apache.doris.thrift.TAccessPathType;
 import org.apache.doris.thrift.TColumnAccessPath;
 import org.apache.doris.thrift.TDataAccessPath;
@@ -53,6 +55,11 @@ public final class DescriptorToThriftConverter {
         Column column = slotDesc.getColumn();
         String colName = materializedColumnName != null ? materializedColumnName :
                                      ((column != null) ? column.getNonShadowName() : "");
+        // Physical scan fallback columns are selected after the logical expression type checks.
+        if (slotDesc.getType().typeContainsUnsupported()) {
+            throw new AnalysisException("Cannot serialize slot " + slotDesc.getId() + " (column '" + colName
+                    + "') with unsupported type " + slotDesc.getType().toSql());
+        }
         TSlotDescriptor tSlotDescriptor = new TSlotDescriptor(slotDesc.getId().asInt(),
                 slotDesc.getParentId().asInt(), slotDesc.getType().toThrift(), -1,
                 0, 0, slotDesc.getIsNullable() ? 0 : -1, colName, -1,
@@ -88,6 +95,7 @@ public final class DescriptorToThriftConverter {
     public static TColumnAccessPath toThrift(ColumnAccessPath accessPath) {
         TColumnAccessPath result = new TColumnAccessPath(
                 accessPath.getType() == ColumnAccessPathType.DATA ? TAccessPathType.DATA : TAccessPathType.META);
+        result.setVersion(DescriptorsConstants.TCOLUMN_ACCESS_PATH_VERSION_TYPED);
         if (accessPath.getType() == ColumnAccessPathType.DATA) {
             result.setDataAccessPath(new TDataAccessPath(accessPath.getPath()));
         } else {

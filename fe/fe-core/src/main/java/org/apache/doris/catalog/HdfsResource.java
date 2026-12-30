@@ -19,8 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.proc.BaseProcResult;
-import org.apache.doris.kerberos.AuthenticationConfig;
-import org.apache.doris.thrift.THdfsConf;
+import org.apache.doris.rpc.HdfsParams;
 import org.apache.doris.thrift.THdfsParams;
 
 import com.google.common.collect.ImmutableMap;
@@ -28,7 +27,6 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 
-import java.util.ArrayList;
 import java.util.Map;
 
 /**
@@ -103,26 +101,6 @@ public class HdfsResource extends Resource {
 
     // Will be removed after BE unified storage params
     public static THdfsParams generateHdfsParam(Map<String, String> properties) {
-        THdfsParams tHdfsParams = new THdfsParams();
-        tHdfsParams.setHdfsConf(new ArrayList<>());
-        for (Map.Entry<String, String> property : properties.entrySet()) {
-            if (property.getKey().equalsIgnoreCase(HADOOP_FS_NAME)) {
-                tHdfsParams.setFsName(property.getValue());
-            } else if (property.getKey().equalsIgnoreCase(HADOOP_FS_ROOT_PATH)) {
-                tHdfsParams.setRootPath(property.getValue());
-            } else if (property.getKey().equalsIgnoreCase(AuthenticationConfig.HADOOP_USER_NAME)) {
-                tHdfsParams.setUser(property.getValue());
-            } else if (property.getKey().equalsIgnoreCase(AuthenticationConfig.HADOOP_KERBEROS_PRINCIPAL)) {
-                tHdfsParams.setHdfsKerberosPrincipal(property.getValue());
-            } else if (property.getKey().equalsIgnoreCase(AuthenticationConfig.HADOOP_KERBEROS_KEYTAB)) {
-                tHdfsParams.setHdfsKerberosKeytab(property.getValue());
-            } else {
-                THdfsConf hdfsConf = new THdfsConf();
-                hdfsConf.setKey(property.getKey());
-                hdfsConf.setValue(property.getValue());
-                tHdfsParams.hdfs_conf.add(hdfsConf);
-            }
-        }
-        return tHdfsParams;
+        return HdfsParams.fromProperties(properties);
     }
 }

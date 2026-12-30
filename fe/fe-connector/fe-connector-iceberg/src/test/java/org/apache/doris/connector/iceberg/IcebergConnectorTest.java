@@ -131,18 +131,16 @@ public class IcebergConnectorTest {
     }
 
     @Test
-    public void removedDlfFlavorFailsLoudAtCatalogCreation() {
-        // WHY: iceberg.catalog.type=dlf (DLF 1.0 over the vendored thrift ProxyMetaStoreClient) was removed. A
-        // catalog still carrying it — e.g. one created before the removal and replayed from the image — must
-        // fail loud on first use naming the supported types, never silently route somewhere else. MUTATION:
-        // re-adding a dlf arm to resolveCatalogImpl -> red.
+    public void dlfFlavorRequiresOssStorage() {
+        // DLF metadata and table data must use the same OSS-backed catalog path; rejecting a missing OSS
+        // binding here avoids constructing a catalog that can reach metadata but cannot open table files.
         RecordingConnectorContext ctx = new RecordingConnectorContext();
         IcebergConnector connector = new IcebergConnector(
                 Map.of("iceberg.catalog.type", "dlf", "warehouse", "oss://b/wh"), ctx);
         DorisConnectorException ex =
                 Assertions.assertThrows(DorisConnectorException.class, () -> connector.getMetadata(null));
-        Assertions.assertTrue(ex.getMessage().contains("Unknown iceberg.catalog.type"),
-                "expected the unknown-flavor rejection, got: " + ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("requires OSS storage properties"),
+                "expected the OSS storage rejection, got: " + ex.getMessage());
     }
 
     @Test
@@ -154,6 +152,34 @@ public class IcebergConnectorTest {
         IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
         Set<ConnectorCapability> caps = connector.getCapabilities();
         Assertions.assertTrue(caps.contains(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT));
+    }
+
+    @Test
+    public void declaresNestedSpatialTypesCapability() {
+        // Without this opt-in, generic column validation rejects ARRAY<GEOMETRY> before connector DDL runs.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES));
+    }
+
+    @Test
+    public void declaresViewDialectWritesOnlyForHmsCatalogsInDialectMode() {
+        // WHY: fe-core admits ALTER VIEW ... ADD/MODIFY DIALECT only under SUPPORTS_VIEW_DIALECT_WRITE. An Iceberg
+        // REST commit asserts only the view's UUID, which every version of the view shares, so a REST catalog must not
+        // declare it even in dialect mode. MUTATION: declare it with SUPPORTS_VIEW_METADATA -> the REST case is red;
+        // declare it for every HMS catalog -> the case without dialect mode is red.
+        Set<ConnectorCapability> hmsDialect = new IcebergConnector(Map.of("iceberg.catalog.type", "hms",
+                "iceberg.view.dialect-mode", "true"), new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertTrue(hmsDialect.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
+        Assertions.assertTrue(hmsDialect.contains(ConnectorCapability.SUPPORTS_VIEW_METADATA));
+
+        Set<ConnectorCapability> hms = new IcebergConnector(Map.of("iceberg.catalog.type", "hms"),
+                new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertFalse(hms.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
+
+        Set<ConnectorCapability> restDialect = new IcebergConnector(Map.of("iceberg.catalog.type", "rest",
+                "iceberg.view.dialect-mode", "true"), new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertTrue(restDialect.contains(ConnectorCapability.SUPPORTS_VIEW_METADATA));
+        Assertions.assertFalse(restDialect.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
     }
 
     @Test
@@ -185,6 +211,14 @@ public class IcebergConnectorTest {
     }
 
     @Test
+    public void declaresNestedVarbinaryTypesCapability() {
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(
+                connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES),
+                "iceberg must declare SUPPORTS_NESTED_VARBINARY_TYPES so CREATE TABLE accepts nested VARBINARY");
+    }
+
+    @Test
     public void declaresColumnAutoAnalyzeAndTopNLazyMaterializeCapabilities() {
         // WHY: legacy IcebergExternalTable is in StatisticsUtil.supportAutoAnalyze's whitelist and is forced to
         // FULL analyze, and IcebergExternalTable.class is in MaterializeProbeVisitor's lazy-top-N supported set.
@@ -200,6 +234,18 @@ public class IcebergConnectorTest {
         Assertions.assertTrue(caps.contains(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE),
                 "iceberg must declare SUPPORTS_TOPN_LAZY_MATERIALIZE so post-flip Top-N queries keep lazy "
                         + "materialization");
+    }
+
+    @Test
+    public void declaresWriteOnlyDefaultsCapability() {
+        // WHY: an iceberg write-default is carried by the writer schema only, so the read schema's columns have no
+        // default. fe-core resolves DEFAULT(column) against the pinned writer schema (and rejects it in a plain
+        // SELECT) ONLY under this capability. MUTATION: dropping the capability -> INSERT ... SELECT DEFAULT(c)
+        // writes NULL and UPDATE ... WHERE c = DEFAULT(c) silently matches nothing -> red.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities()
+                        .contains(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS),
+                "iceberg must declare SUPPORTS_WRITE_ONLY_DEFAULTS so DEFAULT(column) resolves to the write default");
     }
 
     @Test
@@ -229,6 +275,16 @@ public class IcebergConnectorTest {
         Assertions.assertTrue(connector.getCapabilities()
                         .contains(ConnectorCapability.SUPPORTS_VIEW),
                 "iceberg must declare SUPPORTS_VIEW so post-flip views stay visible/queryable/droppable");
+    }
+
+    @Test
+    public void declaresStoragePredicatePruningCapability() {
+        // Native Iceberg data scans use the Parquet/ORC readers that consume inferred bare-column ranges for
+        // min/max pruning. Without this opt-in, every standalone Iceberg PhysicalFileScan skips the inference.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities()
+                        .contains(ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING),
+                "iceberg data scans must expose storage predicate pruning to the generic planner gate");
     }
 
     @Test
@@ -357,7 +413,7 @@ public class IcebergConnectorTest {
         Assertions.assertNotNull(writeProvider, "iceberg connector must expose a write plan provider");
         Assertions.assertEquals(
                 EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE,
-                        WriteOperation.MERGE, WriteOperation.REWRITE),
+                        WriteOperation.UPDATE, WriteOperation.MERGE, WriteOperation.REWRITE),
                 writeProvider.supportedOperations());
         Assertions.assertTrue(writeProvider.supportsWriteBranch());
         Assertions.assertTrue(writeProvider.requiresParallelWrite());

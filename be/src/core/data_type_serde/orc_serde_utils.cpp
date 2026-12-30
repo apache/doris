@@ -19,9 +19,26 @@
 
 #include "common/cast_set.h"
 #include "common/check.h"
+#include "core/assert_cast.h"
 #include "core/column/column_array.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
+#include "core/data_type_serde/orc_timestamp_decode_context.h"
 
 namespace doris::orc_serde_utils {
+
+bool has_nanosecond_timestamp(const ::orc::Type& type) {
+    if (type.getKind() == ::orc::TIMESTAMP && type.hasAttributeKey("iceberg.timestamp-unit") &&
+        type.getAttributeValue("iceberg.timestamp-unit") == "NANOS") {
+        return true;
+    }
+    for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
+        if (has_nanosecond_timestamp(*type.getSubtype(child))) {
+            return true;
+        }
+    }
+    return false;
+}
 
 size_t orc_decode_row_count(size_t rows, const std::vector<size_t>* selected_rows) {
     if (selected_rows == nullptr) {
@@ -47,7 +64,11 @@ Status round_orc_timestamp_to_microseconds(int64_t seconds, int64_t nanoseconds,
     constexpr int64_t NANOS_PER_MICROSECOND = 1000;
     constexpr int64_t MICROS_PER_SECOND = 1000000;
     DORIS_CHECK(result != nullptr);
-    DORIS_CHECK(nanoseconds >= 0 && nanoseconds < NANOS_PER_SECOND);
+    // Nanoseconds come from an external file, so malformed input must fail the scan rather than
+    // terminate the BE process.
+    if (nanoseconds < 0 || nanoseconds >= NANOS_PER_SECOND) {
+        return Status::DataQualityError("Invalid ORC timestamp nanoseconds: {}", nanoseconds);
+    }
     // Doris stores six fractional digits, so use half-up rounding and carry 999999500ns into the
     // next second instead of silently truncating the ORC value.
     const auto rounded_microseconds =
@@ -63,12 +84,35 @@ Status round_orc_timestamp_to_microseconds(int64_t seconds, int64_t nanoseconds,
     return Status::OK();
 }
 
+Status orc_timestamp_to_datetime(int64_t seconds, uint64_t microseconds,
+                                 const cctz::time_zone& timezone, bool carry_in_civil_time,
+                                 DateV2Value<DateTimeV2ValueType>* value) {
+    auto civil = cctz::convert(cctz::time_point<cctz::seconds>(cctz::seconds(seconds)), timezone);
+    if (carry_in_civil_time) {
+        ++civil;
+    }
+    // Validate before packing: narrowing the year to uint16_t can wrap an invalid year to 0-9999.
+    if (civil.year() < 0 || civil.year() > 9999) {
+        return Status::DataQualityError(
+                "Decoded ORC timestamp is outside the target timezone range");
+    }
+    // Narrow only after the year check; cctz normalizes the other civil fields and ORC rounding
+    // keeps microseconds below one second.
+    value->unchecked_set_time(cast_set<uint16_t>(civil.year()), cast_set<uint8_t>(civil.month()),
+                              cast_set<uint8_t>(civil.day()), cast_set<uint8_t>(civil.hour()),
+                              cast_set<uint8_t>(civil.minute()), cast_set<uint16_t>(civil.second()),
+                              cast_set<uint32_t>(microseconds));
+    return Status::OK();
+}
+
 DecodedColumnView make_orc_decoded_view(const OrcDecodedColumnView& orc_view,
                                         DecodedValueKind value_kind) {
     DecodedColumnView view;
     view.value_kind = value_kind;
     view.row_count = cast_set<int64_t>(orc_decode_row_count(orc_view.rows, orc_view.selected_rows));
-    view.timezone = orc_view.timezone;
+    if (orc_view.timestamp_context != nullptr) {
+        view.timezone = &orc_view.timestamp_context->session_timezone;
+    }
     return view;
 }
 
@@ -151,10 +195,34 @@ OrcDecodedColumnView make_child_orc_view(const OrcDecodedColumnView& parent_view
     return child_view;
 }
 
-Status read_orc_child_column(const DataTypeSerDeSPtr& child_serde, MutableColumnPtr& child_column,
-                             const OrcDecodedColumnView& child_view) {
-    DORIS_CHECK(child_serde != nullptr);
-    RETURN_IF_ERROR(child_serde->read_column_from_orc(*child_column, child_view));
+Status read_orc_column(const DataTypeSerDeSPtr& serde, MutableColumnPtr& column,
+                       const OrcDecodedColumnView& view) {
+    DORIS_CHECK(serde != nullptr);
+    DORIS_CHECK(view.selected_type != nullptr);
+    if (view.selected_type->getKind() != ::orc::STRUCT ||
+        view.selected_type->getSubtypeCount() != 0) {
+        return serde->read_column_from_orc(*column, view);
+    }
+
+    // A NULL_ONLY projection has a nullable UInt8 destination but a StructVectorBatch.
+    // There is no boolean stream to decode. Append placeholders and copy only PRESENT
+    // in the caller's selection order, which may refer to elements rather than rows.
+    auto* nullable_column = check_and_get_column<ColumnNullable>(*column);
+    if (nullable_column == nullptr ||
+        check_and_get_column<ColumnUInt8>(nullable_column->get_nested_column()) == nullptr) {
+        return Status::NotSupported(
+                "ORC empty STRUCT can only be materialized as a NULL_ONLY presence carrier");
+    }
+    auto& nullable = *nullable_column;
+    const size_t offset = nullable.size();
+    const size_t count = orc_decode_row_count(view.rows, view.selected_rows);
+    nullable.insert_not_null_elements(count);
+    if (view.batch->hasNulls) {
+        auto& nulls = nullable.get_null_map_data();
+        for (size_t i = 0; i < count; ++i) {
+            nulls[offset + i] = !view.batch->notNull[orc_source_row_at(i, view.selected_rows)];
+        }
+    }
     return Status::OK();
 }
 

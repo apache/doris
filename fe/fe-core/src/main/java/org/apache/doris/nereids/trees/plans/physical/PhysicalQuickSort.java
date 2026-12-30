@@ -31,7 +31,7 @@ import org.apache.doris.nereids.trees.plans.algebra.Sort;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
 
@@ -136,7 +136,8 @@ public class PhysicalQuickSort<CHILD_TYPE extends Plan> extends AbstractPhysical
 
     @Override
     public PhysicalQuickSort<CHILD_TYPE> resetLogicalProperties() {
-        return new PhysicalQuickSort<>(orderKeys, phase, groupExpression, null, physicalProperties,
-                statistics, child());
+        return rebuildKeepingStates(this,
+                new PhysicalQuickSort<>(orderKeys, phase, groupExpression, null, physicalProperties,
+                statistics, child()));
     }
 }

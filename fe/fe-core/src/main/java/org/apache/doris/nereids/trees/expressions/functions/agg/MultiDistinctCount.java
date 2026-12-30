@@ -35,9 +35,9 @@ import java.util.List;
 
 /** MultiDistinctCount */
 public class MultiDistinctCount extends NotNullableAggregateFunction
-        implements ExplicitlyCastableSignature, MultiDistinction {
+        implements ExplicitlyCastableSignature, MultiDistinction, NullIgnoringAggregateFunction {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(BigIntType.INSTANCE).varArgs(AnyDataType.INSTANCE_WITHOUT_INDEX)
+            FunctionSignature.ret(BigIntType.INSTANCE).varArgs(AnyDataType.GROUP_EQUALITY_WITHOUT_INDEX)
     );
 
     // MultiDistinctCount is created in AggregateStrategies phase
@@ -65,10 +65,15 @@ public class MultiDistinctCount extends NotNullableAggregateFunction
     }
 
     @Override
-    public void checkLegalityAfterRewrite() {
-        for (Expression argument : getArguments()) {
-            Count.checkLegacyVariantArgument(argument, new Count(true, argument));
+    public void checkLegalityBeforeTypeCoercion() {
+        if (getArgument(0).getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("multi_distinct_count does not support spatial arguments");
         }
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        checkLegalityBeforeTypeCoercion();
     }
 
     @Override

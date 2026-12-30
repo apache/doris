@@ -67,11 +67,11 @@
 #endif
 #include "common/bvars.h"
 #include "common/config.h"
-#include "common/encryption_util.h"
 #include "common/logging.h"
 #include "common/rowset_segment_id.h"
 #include "common/simple_thread_pool.h"
 #include "common/util.h"
+#include "cpp/aws_sdk.h"
 #include "cpp/sync_point.h"
 #include "meta-store/codec.h"
 #include "meta-store/document_message.h"
@@ -80,6 +80,10 @@
 #include "recycler/sync_executor.h"
 #include "recycler/util.h"
 #include "snapshot/snapshot_manager_factory.h"
+
+#ifdef USE_AZURE
+#include "cpp/obj-storage/client/azure_obj_storage_client.h"
+#endif
 
 namespace doris::cloud {
 
@@ -221,6 +225,57 @@ static int txn_remove(TxnKv* txn_kv, std::vector<std::string> keys) {
     }
 }
 
+// Remove versioned delete bitmap keys grouped by rowset.
+// Each inner vector represents all DBM shard keys for one rowset that MUST be deleted
+// atomically in the same txn. Transaction splitting only occurs between rowsets, never
+// within a rowset's shard keys.
+//
+// This ensures that a DBM blob with multiple shards is either fully deleted or not
+// deleted at all, preventing partial deletion that would leave the blob unrecoverable.
+//
+// return 0 for success otherwise error
+static int delete_versioned_delete_bitmap_by_rowset(
+        TxnKv* txn_kv, const std::vector<std::vector<std::string>>& rowset_dbm_key_groups) {
+    if (rowset_dbm_key_groups.empty()) {
+        return 0;
+    }
+    size_t idx = 0;
+    while (idx < rowset_dbm_key_groups.size()) {
+        std::unique_ptr<Transaction> txn;
+        TxnErrorCode err = txn_kv->create_txn(&txn);
+        if (err != TxnErrorCode::TXN_OK) {
+            return -1;
+        }
+
+        bool has_keys = false;
+        while (idx < rowset_dbm_key_groups.size()) {
+            const auto& keys = rowset_dbm_key_groups[idx];
+            const auto keys_bytes =
+                    std::accumulate(keys.begin(), keys.end(), size_t {0},
+                                    [](size_t sum, const auto& key) { return sum + key.size(); });
+
+            if (has_keys && txn->approximate_bytes() + keys_bytes >= config::max_txn_commit_byte) {
+                break;
+            }
+
+            for (const auto& key : keys) {
+                txn->remove(key);
+            }
+
+            has_keys = true;
+            ++idx;
+        }
+
+        TEST_SYNC_POINT_CALLBACK("delete_versioned_delete_bitmap_by_rowset::commit_result");
+        err = txn->commit();
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "failed to remove delete bitmap keys, err=" << err;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 void scan_restore_job_rowset(
         Transaction* txn, const std::string& instance_id, int64_t tablet_id, MetaServiceCode& code,
         std::string& msg,
@@ -329,6 +384,7 @@ void Recycler::recycle_callback() {
             std::lock_guard lock(mtx_);
             // skip instance in recycling
             if (recycling_instance_map_.count(instance_id)) continue;
+            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
         }
         if (!config::enable_recycler) {
             LOG(WARNING) << "Skip recycle instance_id=" << instance_id
@@ -360,6 +416,7 @@ void Recycler::recycle_callback() {
         auto ctime_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         g_bvar_recycler_instance_recycle_start_ts.put({instance_id}, ctime_ms);
         g_bvar_recycler_instance_recycle_task_status.put({"submitted"}, 1);
+        g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 1);
         ret = instance_recycler->do_recycle();
         // If instance recycler has been aborted, don't finish this job
 
@@ -372,6 +429,7 @@ void Recycler::recycle_callback() {
         }
         {
             std::lock_guard lock(mtx_);
+            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
             recycling_instance_map_.erase(instance_id);
         }
 
@@ -444,7 +502,10 @@ void Recycler::check_recycle_tasks() {
 
 int Recycler::start(brpc::Server* server) {
     g_bvar_recycler_task_max_concurrency.set_value(config::recycle_concurrency);
-    S3Environment::getInstance();
+    ensure_aws_sdk_initialized(config::aws_log_level);
+#ifdef USE_AZURE
+    initialize_azure_sdk(config::azure_log_level);
+#endif
 
     if (config::enable_checker) {
         checker_ = std::make_unique<Checker>(txn_kv_);
@@ -644,7 +705,7 @@ int InstanceRecycler::init_obj_store_accessors() {
 #ifdef UNIT_TEST
         auto accessor = std::make_shared<MockAccessor>();
 #else
-        auto s3_conf = S3Conf::from_obj_store_info(obj_info);
+        auto s3_conf = parse_recycler_storage_config(obj_info);
         if (!s3_conf) {
             LOG(WARNING) << "failed to init object accessor, instance_id=" << instance_id_;
             return -1;
@@ -722,10 +783,11 @@ int InstanceRecycler::init_storage_vault_accessors() {
 #endif
         } else if (vault.has_obj_info()) {
             // TODO: Propagate object storage session tokens to Recycler in a follow-up PR.
-            auto s3_conf = S3Conf::from_obj_store_info(vault.obj_info());
+            auto s3_conf = parse_recycler_storage_config(vault.obj_info());
             if (!s3_conf) {
                 LOG(WARNING) << "failed to init object accessor, invalid conf, instance_id="
-                             << instance_id_ << " s3_vault=" << vault.obj_info().ShortDebugString();
+                             << instance_id_ << " resource_id=" << vault.id()
+                             << " name=" << vault.name();
                 continue;
             }
 
@@ -734,13 +796,12 @@ int InstanceRecycler::init_storage_vault_accessors() {
             if (ret != 0) {
                 LOG(WARNING) << "failed to init s3 accessor. instance_id=" << instance_id_
                              << " resource_id=" << vault.id() << " name=" << vault.name()
-                             << " ret=" << ret
-                             << " s3_vault=" << encryt_sk(vault.obj_info().ShortDebugString());
+                             << " ret=" << ret;
                 continue;
             }
             LOG(INFO) << "succeed to init s3 accessor. instance_id=" << instance_id_
-                      << " resource_id=" << vault.id() << " name=" << vault.name() << " ret=" << ret
-                      << " s3_vault=" << encryt_sk(vault.obj_info().ShortDebugString());
+                      << " resource_id=" << vault.id() << " name=" << vault.name()
+                      << " ret=" << ret;
             accessor_map_.emplace(vault.id(), std::move(accessor));
         }
     }
@@ -2502,9 +2563,9 @@ int InstanceRecycler::batch_abort_txn_or_job_for_recycle(
 
 void InstanceRecycler::submit_recycle_prepare_rowsets_job(
         SimpleThreadPool& worker_pool, std::vector<std::string> rowset_keys_to_abort,
-        std::atomic_long* num_recycled) {
+        std::atomic_long* num_recycled, RecyclerMetricsContext* metrics_context) {
     int ret = worker_pool.submit([this, rowset_keys_to_abort = std::move(rowset_keys_to_abort),
-                                  num_recycled]() mutable {
+                                  num_recycled, metrics_context]() mutable {
         std::vector<std::pair<std::string, RelatedTxnOrJobAbortTask>> keys_to_recheck;
         int abort_ret = batch_abort_txn_or_job_for_recycle<RecycleRowsetPB>(rowset_keys_to_abort,
                                                                             keys_to_recheck);
@@ -2531,7 +2592,8 @@ void InstanceRecycler::submit_recycle_prepare_rowsets_job(
                 LOG(WARNING) << "failed to delete rowset data, key=" << hex(key);
                 continue;
             }
-            if (delete_versioned_delete_bitmap_kvs(current_meta.tablet_id(),
+            if (delete_versioned_delete_bitmap_kvs(current_meta.partition_id(),
+                                                   current_meta.tablet_id(),
                                                    current_meta.rowset_id_v2()) != 0) {
                 continue;
             }
@@ -2541,6 +2603,8 @@ void InstanceRecycler::submit_recycle_prepare_rowsets_job(
                 continue;
             }
             num_recycled->fetch_add(1, std::memory_order_relaxed);
+            metrics_context->total_recycled_num.fetch_add(1, std::memory_order_relaxed);
+            metrics_context->report();
         }
     });
     if (ret != 0) {
@@ -2592,8 +2656,8 @@ void InstanceRecycler::submit_recycle_tmp_rowsets_job(SimpleThreadPool& worker_p
             return;
         }
         for (const auto& [_, rowset] : rowsets_to_delete) {
-            if (delete_versioned_delete_bitmap_kvs(rowset.tablet_id(), rowset.rowset_id_v2()) !=
-                0) {
+            if (delete_versioned_delete_bitmap_kvs(rowset.partition_id(), rowset.tablet_id(),
+                                                   rowset.rowset_id_v2()) != 0) {
                 return;
             }
             if (delete_delete_bitmap_kvs(rowset.tablet_id(), rowset.rowset_id_v2()) != 0) {
@@ -2610,6 +2674,9 @@ void InstanceRecycler::submit_recycle_tmp_rowsets_job(SimpleThreadPool& worker_p
             return;
         }
         num_recycled->fetch_add(keys_to_delete.size(), std::memory_order_relaxed);
+        metrics_context->total_recycled_num.fetch_add(keys_to_delete.size(),
+                                                      std::memory_order_relaxed);
+        metrics_context->report();
     });
 }
 
@@ -2721,17 +2788,19 @@ int InstanceRecycler::recycle_table_stream_offset_prefix(std::string prefix,
     std::string end = prefix;
     end.push_back('\xff');
     std::vector<std::string_view> keys;
-    auto collect_key = [&keys](std::string_view key, std::string_view) -> int {
+    auto collect_key = [&keys, metrics_context](std::string_view key, std::string_view) -> int {
+        ++metrics_context->total_scanned_num;
         keys.push_back(key);
         return 0;
     };
     auto remove_keys = [this, &keys, metrics_context]() -> int {
+        DORIS_CLOUD_DEFER {
+            metrics_context->report();
+            keys.clear();
+        };
         if (keys.empty()) {
             return 0;
         }
-        DORIS_CLOUD_DEFER {
-            keys.clear();
-        };
         const size_t num_keys = keys.size();
         if (txn_remove(txn_kv_.get(), keys) != 0) {
             LOG_WARNING("failed to delete table stream offsets")
@@ -2740,7 +2809,6 @@ int InstanceRecycler::recycle_table_stream_offset_prefix(std::string prefix,
             return -1;
         }
         metrics_context->total_recycled_num += num_keys;
-        metrics_context->report();
         return 0;
     };
     return scan_and_recycle(std::move(prefix), end, std::move(collect_key), std::move(remove_keys));
@@ -2913,7 +2981,7 @@ int InstanceRecycler::recycle_indexes() {
     // Elements in `index_keys` has the same lifetime as `it` in `scan_and_recycle`
     std::vector<std::string_view> index_keys;
     auto recycle_func = [&, this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         RecycleIndexPB index_pb;
         if (!index_pb.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed recycle index value").tag("key", hex(k));
@@ -2924,7 +2992,7 @@ int InstanceRecycler::recycle_indexes() {
             calculate_index_expired_time(instance_id_, index_pb, &earlest_ts)) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
         // decode index_id
         auto k1 = k;
         k1.remove_prefix(1);
@@ -2975,7 +3043,6 @@ int InstanceRecycler::recycle_indexes() {
                 return -1;
             }
             metrics_context.total_recycled_num = ++num_recycled;
-            metrics_context.report();
             check_recycle_task(instance_id_, task_name, num_scanned, num_recycled, start_time);
             return 0;
         }
@@ -3009,22 +3076,23 @@ int InstanceRecycler::recycle_indexes() {
             }
         }
 
-        metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         check_recycle_task(instance_id_, task_name, num_scanned, num_recycled, start_time);
         index_keys.push_back(k);
         return 0;
     };
 
-    auto loop_done = [&index_keys, this]() -> int {
-        if (index_keys.empty()) return 0;
+    auto loop_done = [&index_keys, &metrics_context, &num_recycled, this]() -> int {
         DORIS_CLOUD_DEFER {
+            metrics_context.report();
             index_keys.clear();
         };
+        if (index_keys.empty()) return 0;
         if (0 != txn_remove(txn_kv_.get(), index_keys)) {
             LOG(WARNING) << "failed to delete recycle index kv, instance_id=" << instance_id_;
             return -1;
         }
+        num_recycled += index_keys.size();
+        metrics_context.total_recycled_num = num_recycled;
         return 0;
     };
 
@@ -3159,7 +3227,7 @@ int InstanceRecycler::recycle_partitions() {
     std::vector<std::string_view> partition_keys;
     std::vector<std::string> partition_version_keys;
     auto recycle_func = [&, this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         RecyclePartitionPB part_pb;
         if (!part_pb.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed recycle partition value").tag("key", hex(k));
@@ -3170,7 +3238,7 @@ int InstanceRecycler::recycle_partitions() {
                                                             &earlest_ts)) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
         // decode partition_id
         auto k1 = k;
         k1.remove_prefix(1);
@@ -3261,25 +3329,24 @@ int InstanceRecycler::recycle_partitions() {
         }
 
         if (ret == 0) {
-            ++num_recycled;
             check_recycle_task(instance_id_, task_name, num_scanned, num_recycled, start_time);
             partition_keys.push_back(k);
             if (part_pb.db_id() > 0) {
                 partition_version_keys.push_back(partition_version_key(
                         {instance_id_, part_pb.db_id(), part_pb.table_id(), partition_id}));
             }
-            metrics_context.total_recycled_num = num_recycled;
-            metrics_context.report();
         }
         return ret;
     };
 
-    auto loop_done = [&partition_keys, &partition_version_keys, this]() -> int {
-        if (partition_keys.empty()) return 0;
+    auto loop_done = [&partition_keys, &partition_version_keys, &num_recycled, &metrics_context,
+                      this]() -> int {
         DORIS_CLOUD_DEFER {
             partition_keys.clear();
             partition_version_keys.clear();
+            metrics_context.report();
         };
+        if (partition_keys.empty()) return 0;
         std::unique_ptr<Transaction> txn;
         TxnErrorCode err = txn_kv_->create_txn(&txn);
         if (err != TxnErrorCode::TXN_OK) {
@@ -3298,6 +3365,8 @@ int InstanceRecycler::recycle_partitions() {
                          << " err=" << err;
             return -1;
         }
+        num_recycled += partition_keys.size();
+        metrics_context.total_recycled_num = num_recycled;
         return 0;
     };
 
@@ -3336,7 +3405,10 @@ int InstanceRecycler::recycle_versions() {
     bool is_recycled = false; // Is last scanned kv recycled
     auto recycle_func = [&num_scanned, &num_recycled, &last_scanned_table_id, &is_recycled,
                          &metrics_context, this](std::string_view k, std::string_view) {
-        ++num_scanned;
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
+        metrics_context.total_scanned_num = ++num_scanned;
         auto k1 = k;
         k1.remove_prefix(1);
         // 0x01 "version" ${instance_id} "partition" ${db_id} ${tbl_id} ${partition_id}
@@ -3346,6 +3418,7 @@ int InstanceRecycler::recycle_versions() {
         auto table_id = std::get<int64_t>(std::get<0>(out[4]));
         if (table_id == last_scanned_table_id) { // Already handle kvs of this table
             num_recycled += is_recycled;         // Version kv of this table has been recycled
+            metrics_context.total_recycled_num = num_recycled;
             return 0;
         }
         last_scanned_table_id = table_id;
@@ -3394,7 +3467,6 @@ int InstanceRecycler::recycle_versions() {
             return -1;
         }
         metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         is_recycled = true;
         return 0;
     };
@@ -3431,7 +3503,10 @@ int InstanceRecycler::recycle_orphan_partitions() {
     auto recycle_func = [&num_scanned, &num_recycled, &metrics_context, &is_empty_table,
                          &current_table_id, &is_table_kvs_recycled,
                          this](std::string_view k, std::string_view) {
-        ++num_scanned;
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
+        metrics_context.total_scanned_num = ++num_scanned;
 
         std::string_view k1(k);
         int64_t db_id, table_id, partition_id;
@@ -3505,7 +3580,6 @@ int InstanceRecycler::recycle_orphan_partitions() {
             return -1;
         }
         metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         return 0;
     };
 
@@ -3519,9 +3593,6 @@ int InstanceRecycler::recycle_orphan_partitions() {
 int InstanceRecycler::recycle_tablets(int64_t table_id, int64_t index_id,
                                       RecyclerMetricsContext& metrics_context,
                                       int64_t partition_id) {
-    bool is_multi_version =
-            instance_info_.has_multi_version_status() &&
-            instance_info_.multi_version_status() != MultiVersionStatus::MULTI_VERSION_DISABLED;
     int64_t num_scanned = 0;
     std::atomic_long num_recycled = 0;
 
@@ -3658,7 +3729,43 @@ int InstanceRecycler::recycle_tablets(int64_t table_id, int64_t index_id,
                 }
             }
         }
-        if (is_multi_version) {
+        if (should_recycle_versioned_keys()) {
+            // Remove tablet indexes in the same transaction as tablet metadata.
+            std::vector<std::string> versioned_idx_keys;
+            versioned_idx_keys.reserve(tablets_info.size());
+            for (const auto& tablet_info : tablets_info) {
+                versioned_idx_keys.push_back(
+                        versioned::tablet_index_key({instance_id_, tablet_info.tablet_id}));
+            }
+            std::vector<std::optional<std::string>> tablet_index_vals;
+            TxnErrorCode err = txn->batch_get(&tablet_index_vals, versioned_idx_keys);
+            if (err != TxnErrorCode::TXN_OK) {
+                LOG_WARNING("failed to batch get tablet index kv")
+                        .tag("instance_id", instance_id_)
+                        .tag("num_tablets", tablets_info.size())
+                        .tag("err", err);
+                return -1;
+            }
+            DCHECK_EQ(tablet_index_vals.size(), versioned_idx_keys.size());
+            for (size_t i = 0; i < tablets_info.size(); ++i) {
+                if (!tablet_index_vals[i].has_value()) {
+                    continue;
+                }
+                const auto& tablet_info = tablets_info[i];
+                TabletIndexPB tablet_index_pb;
+                if (!tablet_index_pb.ParseFromString(tablet_index_vals[i].value())) {
+                    LOG_WARNING("failed to parse tablet index pb")
+                            .tag("instance_id", instance_id_)
+                            .tag("tablet_id", tablet_info.tablet_id);
+                    return -1;
+                }
+                std::string versioned_inverted_idx_key = versioned::tablet_inverted_index_key(
+                        {instance_id_, tablet_index_pb.db_id(), tablet_index_pb.table_id(),
+                         tablet_index_pb.index_id(), tablet_index_pb.partition_id(),
+                         tablet_info.tablet_id});
+                txn->remove(versioned_inverted_idx_key);
+                txn->remove(versioned_idx_keys[i]);
+            }
             for (auto& tablet_info : tablets_info) {
                 // Remove all versions of tablet compact stats for recycled tablet
                 auto k = versioned::tablet_compact_stats_key({instance_id_, tablet_info.tablet_id});
@@ -3692,6 +3799,7 @@ int InstanceRecycler::recycle_tablets(int64_t table_id, int64_t index_id,
         for (auto& k : init_rs_keys) {
             txn->remove(k);
         }
+        TEST_SYNC_POINT_CALLBACK("InstanceRecycler::recycle_tablets.before_commit", txn.get());
         if (TxnErrorCode err = txn->commit(); err != TxnErrorCode::TXN_OK) {
             LOG(WARNING) << "failed to delete kvs related to tablets, instance_id=" << instance_id_
                          << ", err=" << err;
@@ -3853,18 +3961,23 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
         }
     }
 
-    // Process delete bitmap - check where it's stored.
-    DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
-    if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id,
-                                                       &delete_bitmap_storage_type) != 0) {
-        LOG_WARNING("failed to decrement delete bitmap packed file ref count")
-                .tag("instance_id", instance_id_)
-                .tag("tablet_id", tablet_id)
-                .tag("rowset_id", rowset_id);
+    int should_delete_dbm = may_have_versioned_delete_bitmap(rs_meta_pb.partition_id(), tablet_id);
+    if (should_delete_dbm == 1) {
+        DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
+        std::vector<std::string> rowset_dbm_keys;
+        if (decrement_delete_bitmap_packed_file_ref_counts(
+                    tablet_id, rowset_id, &delete_bitmap_storage_type, nullptr) != 0) {
+            LOG_WARNING("failed to decrement delete bitmap packed file ref count")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("rowset_id", rowset_id);
+            return -1;
+        }
+        if (delete_bitmap_storage_type == DeleteBitmapStorageType::STANDALONE_FILE) {
+            file_paths.push_back(delete_bitmap_path(tablet_id, rowset_id));
+        }
+    } else if (should_delete_dbm != 0) {
         return -1;
-    }
-    if (delete_bitmap_storage_type == DeleteBitmapStorageType::STANDALONE_FILE) {
-        file_paths.push_back(delete_bitmap_path(tablet_id, rowset_id));
     }
     // TODO(AlexYue): seems could do do batch
     return accessor->delete_files(file_paths);
@@ -4110,8 +4223,9 @@ int InstanceRecycler::decrement_packed_file_ref_counts(const doris::RowsetMetaCl
 }
 
 int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
-        int64_t tablet_id, const std::string& rowset_id,
-        DeleteBitmapStorageType* out_storage_type) {
+        int64_t tablet_id, const std::string& rowset_id, DeleteBitmapStorageType* out_storage_type,
+        std::vector<std::string>* keys) {
+    TEST_SYNC_POINT("InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts");
     if (out_storage_type) {
         *out_storage_type = DeleteBitmapStorageType::NOT_FOUND;
     }
@@ -4146,6 +4260,12 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
                 .tag("rowset_id", rowset_id)
                 .tag("err", err);
         return -1;
+    }
+
+    if (keys) {
+        for (auto& key : dbm_val.keys()) {
+            keys->push_back(std::move(key));
+        }
     }
 
     DeleteBitmapStoragePB storage;
@@ -4457,7 +4577,8 @@ int InstanceRecycler::delete_packed_file_and_kv(const std::string& packed_file_p
 
 int InstanceRecycler::delete_rowset_data(
         const std::map<std::string, doris::RowsetMetaCloudPB>& rowsets, RowsetRecyclingState type,
-        RecyclerMetricsContext& metrics_context) {
+        RecyclerMetricsContext& metrics_context,
+        std::vector<std::vector<std::string>>* delete_bitmap_key_groups) {
     int ret = 0;
     // resource_id -> file_paths
     std::map<std::string, std::vector<std::string>> resource_file_paths;
@@ -4469,8 +4590,7 @@ int InstanceRecycler::delete_rowset_data(
         // we have to treat tmp rowset as "orphans" that may not related to any existing tablets
         // due to aborted schema change.
         if (is_formal_rowset) {
-            std::lock_guard lock(recycled_tablets_mtx_);
-            if (recycled_tablets_.count(rs.tablet_id()) && rs.packed_slice_locations_size() == 0) {
+            if (is_tablet_recycled(rs.tablet_id()) && rs.packed_slice_locations_size() == 0) {
                 // Tablet has been recycled and this rowset has no packed slices, so file data
                 // should already be gone; skip to avoid redundant deletes. Rowsets with packed
                 // slice info must still run to decrement packed file ref counts.
@@ -4485,7 +4605,6 @@ int InstanceRecycler::delete_rowset_data(
         // that marks the entire batch as failed and prevents txn_remove from
         // cleaning up recycle KV keys.
         if (num_segments <= 0) {
-            metrics_context.total_recycled_num++;
             metrics_context.total_recycled_data_size += rs.total_disk_size();
             continue;
         }
@@ -4513,19 +4632,30 @@ int InstanceRecycler::delete_rowset_data(
             continue;
         }
 
-        // Process delete bitmap - check where it's stored.
-        DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
-        if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id,
-                                                           &delete_bitmap_storage_type) != 0) {
-            LOG_WARNING("failed to decrement delete bitmap packed file ref count")
-                    .tag("instance_id", instance_id_)
-                    .tag("tablet_id", tablet_id)
-                    .tag("rowset_id", rowset_id);
+        int should_delete_dbm = may_have_versioned_delete_bitmap(rs.partition_id(), tablet_id);
+        if (should_delete_dbm == 1) {
+            DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
+            std::vector<std::string> rowset_dbm_keys;
+            if (decrement_delete_bitmap_packed_file_ref_counts(
+                        tablet_id, rowset_id, &delete_bitmap_storage_type,
+                        delete_bitmap_key_groups ? &rowset_dbm_keys : nullptr) != 0) {
+                LOG_WARNING("failed to decrement delete bitmap packed file ref count")
+                        .tag("instance_id", instance_id_)
+                        .tag("tablet_id", tablet_id)
+                        .tag("rowset_id", rowset_id)
+                        .tag("task_type", metrics_context.operation_type);
+                ret = -1;
+                continue;
+            }
+            if (!rowset_dbm_keys.empty() && delete_bitmap_key_groups) {
+                delete_bitmap_key_groups->emplace_back(std::move(rowset_dbm_keys));
+            }
+            if (delete_bitmap_storage_type == DeleteBitmapStorageType::STANDALONE_FILE) {
+                file_paths.push_back(delete_bitmap_path(tablet_id, rowset_id));
+            }
+        } else if (should_delete_dbm != 0) {
             ret = -1;
             continue;
-        }
-        if (delete_bitmap_storage_type == DeleteBitmapStorageType::STANDALONE_FILE) {
-            file_paths.push_back(delete_bitmap_path(tablet_id, rowset_id));
         }
 
         // Process inverted indexes
@@ -4591,7 +4721,7 @@ int InstanceRecycler::delete_rowset_data(
                 continue;
             }
         }
-        if (rs.rowset_state() == RowsetStatePB::BEGIN_PARTIAL_UPDATE) {
+        if (rs.rowset_state() == RowsetStatePB::BEGIN_PARTIAL_UPDATE && !is_formal_rowset) {
             // if rowset state is RowsetStatePB::BEGIN_PARTIAL_UPDATE, the number of segments data
             // may be larger than num_segments field in RowsetMeta, so we need to delete the rowset's data by prefix
             rowsets_delete_by_prefix.emplace_back(rs.resource_id(), tablet_id, rs.rowset_id_v2());
@@ -4674,7 +4804,6 @@ int InstanceRecycler::delete_rowset_data(
                                               rs_meta->second.num_segments();
                                       segment_metrics_context_.total_recycled_data_size +=
                                               rs_meta->second.total_disk_size();
-                                      metrics_context.total_recycled_num++;
                                   }
                               });
             }
@@ -4691,7 +4820,6 @@ int InstanceRecycler::delete_rowset_data(
             if (!ret) {
                 auto rs = rowsets.at(rowset_id);
                 metrics_context.total_recycled_data_size += rs.total_disk_size();
-                metrics_context.total_recycled_num++;
                 segment_metrics_context_.total_recycled_data_size += rs.total_disk_size();
                 segment_metrics_context_.total_recycled_num += rs.num_segments();
             }
@@ -4726,16 +4854,95 @@ int InstanceRecycler::delete_rowset_data(const std::string& resource_id, int64_t
     return accessor->delete_prefix(rowset_path_prefix(tablet_id, rowset_id));
 }
 
-int InstanceRecycler::delete_versioned_delete_bitmap_kvs(int64_t tablet_id,
+bool InstanceRecycler::is_tablet_recycled(int64_t tablet_id) {
+    std::lock_guard lock(recycled_tablets_mtx_);
+    return recycled_tablets_.contains(tablet_id);
+}
+
+int InstanceRecycler::may_have_versioned_delete_bitmap(int64_t partition_id, int64_t tablet_id) {
+    bool is_mow = true;
+    if (partition_id != -1) {
+        std::lock_guard lock(partition_mow_cache_mutex);
+        if (auto it = partition_mow_cache.find(partition_id); it != partition_mow_cache.end()) {
+            // cache hit
+            is_mow = it->second;
+            return is_mow ? 1 : 0;
+        }
+    }
+
+    TabletIndexPB tablet_index;
+    int ret = get_tablet_idx(txn_kv_.get(), instance_id_, tablet_id, tablet_index);
+    if (ret == 1) {
+        // maybe recycled
+        return is_tablet_recycled(tablet_id) ? 0 : 1;
+    }
+    if (ret != 0) {
+        LOG(WARNING) << "failed to get tablet index, instance_id=" << instance_id_
+                     << ", tablet_id=" << tablet_id;
+        return ret;
+    }
+
+    // Legacy RecycleRowsetPB without type does not carry a partition ID. Check the cache after
+    // obtaining its partition ID from the tablet index.
+    if (partition_id == -1) {
+        partition_id = tablet_index.partition_id();
+        std::lock_guard lock(partition_mow_cache_mutex);
+        if (auto it = partition_mow_cache.find(partition_id); it != partition_mow_cache.end()) {
+            is_mow = it->second;
+            return is_mow ? 1 : 0;
+        }
+    }
+
+    std::string tablet_meta_key =
+            meta_tablet_key({instance_id_, tablet_index.table_id(), tablet_index.index_id(),
+                             partition_id, tablet_id});
+    std::string tablet_meta_value;
+    ret = txn_get(txn_kv_.get(), tablet_meta_key, tablet_meta_value);
+    if (ret == 1) {
+        // maybe recycled
+        return is_tablet_recycled(tablet_id) ? 0 : 1;
+    }
+    if (ret != 0) {
+        LOG(WARNING) << "failed to get tablet meta, instance_id=" << instance_id_
+                     << ", tablet_id=" << tablet_id;
+        return ret;
+    }
+
+    TabletMetaCloudPB tablet_meta;
+    if (!tablet_meta.ParseFromString(tablet_meta_value)) {
+        LOG(WARNING) << "failed to parse tablet meta, instance_id=" << instance_id_
+                     << ", tablet_id=" << tablet_id;
+        return -1;
+    }
+    // The changelog companion of a MoW data tablet stores versioned delete bitmaps copied from
+    // that tablet, but its own MoW flag is deliberately false. Clean its DBMs without caching that
+    // false value as the MoW state of the whole partition.
+    // Rule: boolean enableUniqueKeyMergeOnWrite = !isChangelogIndex && tbl.getEnableUniqueKeyMergeOnWrite();
+    if (tablet_meta.tablet_role() == TabletRolePB::TABLET_ROLE_CHANGELOG) {
+        return 1;
+    }
+    bool tablet_is_mow = tablet_meta.enable_unique_key_merge_on_write();
+    std::lock_guard lock(partition_mow_cache_mutex);
+    auto [it, _] = partition_mow_cache.emplace(partition_id, tablet_is_mow);
+    return it->second ? 1 : 0;
+}
+
+int InstanceRecycler::delete_versioned_delete_bitmap_kvs(int64_t partition_id, int64_t tablet_id,
                                                          const std::string& rowset_id) {
+    int ret = may_have_versioned_delete_bitmap(partition_id, tablet_id);
+    if (ret <= 0) {
+        return ret;
+    }
+
     std::string dbm_start_key =
             versioned::meta_delete_bitmap_key({instance_id_, tablet_id, rowset_id});
     std::string dbm_end_key = dbm_start_key;
     encode_int64(INT64_MAX, &dbm_end_key);
-    int ret = txn_remove(txn_kv_.get(), dbm_start_key, dbm_end_key);
+    ret = txn_remove(txn_kv_.get(), dbm_start_key, dbm_end_key);
     if (ret != 0) {
         LOG(WARNING) << "failed to delete versioned delete bitmap kv, instance_id=" << instance_id_
-                     << " tablet_id=" << tablet_id << " rowset_id=" << rowset_id;
+                     << " partition_id=" << partition_id << " tablet_id=" << tablet_id
+                     << " rowset_id=" << rowset_id;
     }
     return ret;
 }
@@ -5074,12 +5281,21 @@ int InstanceRecycler::recycle_tablet(int64_t tablet_id, RecyclerMetricsContext& 
                     .tag("rowset_id", rs_meta.rowset_id_v2());
             return -1;
         }
-        if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rs_meta.rowset_id_v2(),
-                                                           nullptr) != 0) {
-            LOG_WARNING("failed to decrement delete bitmap packed file ref count")
-                    .tag("instance_id", instance_id_)
-                    .tag("tablet_id", tablet_id)
-                    .tag("rowset_id", rs_meta.rowset_id_v2());
+        int should_delete_dbm = may_have_versioned_delete_bitmap(rs_meta.partition_id(), tablet_id);
+        if (should_delete_dbm == 1) {
+            DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
+            std::vector<std::string> rowset_dbm_keys;
+            if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rs_meta.rowset_id_v2(),
+                                                               &delete_bitmap_storage_type,
+                                                               nullptr) != 0) {
+                LOG_WARNING("failed to decrement delete bitmap packed file ref count")
+                        .tag("instance_id", instance_id_)
+                        .tag("tablet_id", tablet_id)
+                        .tag("rowset_id", rs_meta.rowset_id_v2())
+                        .tag("task_type", metrics_context.operation_type);
+                return -1;
+            }
+        } else if (should_delete_dbm != 0) {
             return -1;
         }
         recycle_rowsets_number += 1;
@@ -5213,7 +5429,6 @@ int InstanceRecycler::recycle_tablet(int64_t tablet_id, RecyclerMetricsContext& 
             recycle_rowsets_data_size + recycle_rowsets_index_size;
     tablet_metrics_context_.report();
     segment_metrics_context_.report();
-    metrics_context.report();
 
     txn.reset();
     if (txn_kv_->create_txn(&txn) != TxnErrorCode::TXN_OK) {
@@ -5557,32 +5772,6 @@ int InstanceRecycler::recycle_versioned_tablet(int64_t tablet_id,
     LOG(INFO) << "remove delete bitmap kv, tablet=" << tablet_id << ", begin=" << hex(dbm_start_key)
               << " end=" << hex(dbm_end_key);
 
-    std::string versioned_idx_key = versioned::tablet_index_key({instance_id_, tablet_id});
-    std::string tablet_index_val;
-    err = txn->get(versioned_idx_key, &tablet_index_val);
-    if (err != TxnErrorCode::TXN_KEY_NOT_FOUND && err != TxnErrorCode::TXN_OK) {
-        LOG_WARNING("failed to get tablet index kv")
-                .tag("instance_id", instance_id_)
-                .tag("tablet_id", tablet_id)
-                .tag("err", err);
-        ret = -1;
-    } else if (err == TxnErrorCode::TXN_OK) {
-        // If the tablet index kv exists, we need to delete it
-        TabletIndexPB tablet_index_pb;
-        if (!tablet_index_pb.ParseFromString(tablet_index_val)) {
-            LOG_WARNING("failed to parse tablet index pb")
-                    .tag("instance_id", instance_id_)
-                    .tag("tablet_id", tablet_id);
-            ret = -1;
-        } else {
-            std::string versioned_inverted_idx_key = versioned::tablet_inverted_index_key(
-                    {instance_id_, tablet_index_pb.db_id(), tablet_index_pb.table_id(),
-                     tablet_index_pb.index_id(), tablet_index_pb.partition_id(), tablet_id});
-            txn->remove(versioned_inverted_idx_key);
-            txn->remove(versioned_idx_key);
-        }
-    }
-
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to delete rowset kv of tablet " << tablet_id << ", err=" << err;
@@ -5631,6 +5820,7 @@ int InstanceRecycler::recycle_rowsets() {
         unregister_recycle_task(task_name);
         int64_t cost =
                 duration_cast<seconds>(steady_clock::now().time_since_epoch()).count() - start_time;
+        metrics_context.report();
         metrics_context.finish_report();
         LOG_WARNING("recycle rowsets finished, cost={}s", cost)
                 .tag("instance_id", instance_id_)
@@ -5645,71 +5835,31 @@ int InstanceRecycler::recycle_rowsets() {
                 .tag("expired_rowset_meta_size", expired_rowset_size);
     };
 
-    struct RecycleRowsetEntry {
-        std::string key;
-        doris::RowsetMetaCloudPB meta;
-    };
-    struct RecycleRowsetDeleteJob {
-        std::vector<std::string> keys;
-        std::map<std::string, doris::RowsetMetaCloudPB> rowsets;
-    };
-    // Store the scanned recycle key with rowset meta. The scanned key is the actual KV key to delete.
-    std::vector<RecycleRowsetEntry> rowsets;
-    int64_t current_tablet_id = -1;
-    int64_t recycled_rowset_count_for_current_tablet = 0;
-    bool current_tablet_skip_logged = false;
-    std::string next_scan_begin;
-    const int64_t rowset_batch_size_per_tablet =
-            std::max(1, config::recycle_rowsets_per_tablet_batch_size);
-    const int64_t delete_rowset_batch_size =
-            std::min(500000, config::recycle_rowsets_delete_batch_size);
-    auto try_reserve_tablet_recycle_slot = [&](int64_t tablet_id) -> bool {
-        if (current_tablet_id != tablet_id) {
-            current_tablet_id = tablet_id;
-            recycled_rowset_count_for_current_tablet = 0;
-            current_tablet_skip_logged = false;
-        }
-        if (recycled_rowset_count_for_current_tablet >= rowset_batch_size_per_tablet) {
-            if (!current_tablet_skip_logged) {
-                LOG_INFO(
-                        "skip recycle rowsets for tablet because per-tablet batch limit is reached")
-                        .tag("instance_id", instance_id_)
-                        .tag("tablet_id", tablet_id)
-                        .tag("limit", rowset_batch_size_per_tablet);
-                current_tablet_skip_logged = true;
-            }
-            const int64_t next_tablet_id = tablet_id == INT64_MAX ? INT64_MAX : tablet_id + 1;
-            recycle_rowset_key({instance_id_, next_tablet_id, ""}, &next_scan_begin);
-            return false;
-        }
-        ++recycled_rowset_count_for_current_tablet;
-        return true;
-    };
-    auto next_scan_begin_getter = [&](std::string* begin) -> bool {
-        if (next_scan_begin.empty()) {
-            return false;
-        }
-        *begin = std::move(next_scan_begin);
-        next_scan_begin.clear();
-        return true;
-    };
-
+    std::vector<std::string> rowset_keys;
+    int64_t num_compacted_in_batch = 0;
     std::vector<std::string> rowset_keys_to_mark_recycled;
     std::vector<std::string> rowset_keys_to_abort_job;
+    // rowset_id -> rowset_meta
+    // store rowset id and meta for statistics rs size when delete
+    std::map<std::string, doris::RowsetMetaCloudPB> rowsets;
 
     std::mutex async_recycled_rowset_keys_mutex;
     std::vector<std::string> async_recycled_rowset_keys;
-    std::vector<std::string> rowset_keys_without_data;
     auto worker_pool = std::make_unique<SimpleThreadPool>(
             config::instance_recycler_worker_pool_size, "recycle_rowsets");
     worker_pool->start();
     auto delete_rowset_data_by_prefix = [&](std::string key, const std::string& resource_id,
-                                            int64_t tablet_id, const std::string& rowset_id) {
+                                            int64_t partition_id, int64_t tablet_id,
+                                            const std::string& rowset_id) {
         // Try to delete rowset data in background thread
         int ret = worker_pool->submit_with_timeout(
-                [&, resource_id, tablet_id, rowset_id, key]() mutable {
+                [&, resource_id, partition_id, tablet_id, rowset_id, key]() mutable {
                     if (delete_rowset_data(resource_id, tablet_id, rowset_id) != 0) {
                         LOG(WARNING) << "failed to delete rowset data, key=" << hex(key);
+                        return;
+                    }
+                    if (delete_versioned_delete_bitmap_kvs(partition_id, tablet_id, rowset_id) !=
+                        0) {
                         return;
                     }
                     std::vector<std::string> keys;
@@ -5720,13 +5870,15 @@ int InstanceRecycler::recycle_rowsets() {
                             keys.swap(async_recycled_rowset_keys);
                         }
                     }
-                    delete_versioned_delete_bitmap_kvs(tablet_id, rowset_id);
                     if (keys.empty()) return;
                     if (txn_remove(txn_kv_.get(), keys) != 0) {
                         LOG(WARNING) << "failed to delete recycle rowset kv, instance_id="
                                      << instance_id_;
                     } else {
                         num_recycled.fetch_add(keys.size(), std::memory_order_relaxed);
+                        metrics_context.total_recycled_num.fetch_add(keys.size(),
+                                                                     std::memory_order_relaxed);
+                        metrics_context.report();
                         check_recycle_task(instance_id_, "recycle_rowsets", num_scanned,
                                            num_recycled, start_time);
                     }
@@ -5738,17 +5890,17 @@ int InstanceRecycler::recycle_rowsets() {
             LOG(WARNING) << "failed to delete rowset data, key=" << hex(key);
             return -1;
         }
-        if (delete_versioned_delete_bitmap_kvs(tablet_id, rowset_id) != 0) {
+        if (delete_versioned_delete_bitmap_kvs(partition_id, tablet_id, rowset_id) != 0) {
             return -1;
         }
-        rowset_keys_without_data.push_back(std::move(key));
+        rowset_keys.push_back(std::move(key));
         return 0;
     };
 
     int64_t earlest_ts = std::numeric_limits<int64_t>::max();
 
     auto handle_rowset_kv = [&](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         total_rowset_key_size += k.size();
         total_rowset_value_size += v.size();
         RecycleRowsetPB rowset;
@@ -5766,14 +5918,8 @@ int InstanceRecycler::recycle_rowsets() {
         if (current_time < expiration) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
         expired_rowset_size += v.size();
-
-        int64_t tablet_id =
-                rowset.has_type() ? rowset.rowset_meta().tablet_id() : rowset.tablet_id();
-        if (!try_reserve_tablet_recycle_slot(tablet_id)) {
-            return 0;
-        }
 
         if (!rowset.has_type()) {                         // old version `RecycleRowsetPB`
             if (!rowset.has_resource_id()) [[unlikely]] { // impossible
@@ -5785,7 +5931,7 @@ int InstanceRecycler::recycle_rowsets() {
                 // old version `RecycleRowsetPB` may has empty resource_id, just remove the kv.
                 LOG(INFO) << "delete the recycle rowset kv that has empty resource_id, key="
                           << hex(k) << " value=" << proto_to_json(rowset);
-                rowset_keys_without_data.emplace_back(k);
+                rowset_keys.emplace_back(k);
                 return 0;
             }
             // decode rowset_id
@@ -5798,12 +5944,11 @@ int InstanceRecycler::recycle_rowsets() {
             LOG(INFO) << "delete rowset data, instance_id=" << instance_id_
                       << " tablet_id=" << rowset.tablet_id() << " rowset_id=" << rowset_id
                       << " task_type=" << metrics_context.operation_type;
-            if (delete_rowset_data_by_prefix(std::string(k), rowset.resource_id(),
+            if (delete_rowset_data_by_prefix(std::string(k), rowset.resource_id(), -1,
                                              rowset.tablet_id(), rowset_id) != 0) {
                 return -1;
             }
             metrics_context.total_recycled_data_size += rowset.rowset_meta().total_disk_size();
-            metrics_context.total_recycled_num++;
             segment_metrics_context_.total_recycled_data_size +=
                     rowset.rowset_meta().total_disk_size();
             segment_metrics_context_.total_recycled_num += rowset.rowset_meta().num_segments();
@@ -5858,50 +6003,36 @@ int InstanceRecycler::recycle_rowsets() {
                 }
             }
             if (delete_rowset_data_by_prefix(std::string(k), rowset_meta->resource_id(),
-                                             rowset_meta->tablet_id(),
+                                             rowset_meta->partition_id(), rowset_meta->tablet_id(),
                                              rowset_meta->rowset_id_v2()) != 0) {
                 return -1;
             }
         } else {
-            num_compacted += rowset.type() == RecycleRowsetPB::COMPACT;
-            if (rowset_meta->num_segments() > 0) { // Skip empty rowset
-                rowsets.emplace_back(std::string(k), std::move(*rowset_meta));
-            } else {
+            bool is_compacted = rowset.type() == RecycleRowsetPB::COMPACT;
+            num_compacted += is_compacted;
+            num_compacted_in_batch += is_compacted;
+            rowset_keys.emplace_back(k);
+            rowsets.emplace(rowset_meta->rowset_id_v2(), std::move(*rowset_meta));
+            if (rowset_meta->num_segments() <= 0) { // Skip empty rowset
                 ++num_empty_rowset;
-                rowset_keys_without_data.emplace_back(k);
             }
         }
         return 0;
     };
 
-    auto submit_delete_rowset_data_job = [&](std::vector<std::string> rowset_keys,
-                                             std::map<std::string, RowsetMetaCloudPB> rowsets) {
-        worker_pool->submit([&, rowset_keys_to_delete = std::move(rowset_keys),
-                             rowsets_to_delete = std::move(rowsets)]() {
-            if (!rowsets_to_delete.empty() &&
-                delete_rowset_data(rowsets_to_delete, RowsetRecyclingState::FORMAL_ROWSET,
-                                   metrics_context) != 0) {
-                LOG(WARNING) << "failed to delete rowset data, instance_id=" << instance_id_;
-                return;
-            }
-            for (const auto& [_, rs] : rowsets_to_delete) {
-                if (delete_versioned_delete_bitmap_kvs(rs.tablet_id(), rs.rowset_id_v2()) != 0) {
-                    return;
-                }
-            }
-            if (txn_remove(txn_kv_.get(), rowset_keys_to_delete) != 0) {
-                LOG(WARNING) << "failed to delete recycle rowset kv, instance_id=" << instance_id_;
-                return;
-            }
-
-            num_recycled.fetch_add(rowset_keys_to_delete.size(), std::memory_order_relaxed);
-        });
-    };
-
-    bool scan_finished = false;
     auto loop_done = [&]() -> int {
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
+        std::vector<std::string> rowset_keys_to_delete;
+        // rowset_id -> rowset_meta
+        // store rowset id and meta for statistics rs size when delete
+        std::map<std::string, doris::RowsetMetaCloudPB> rowsets_to_delete;
         std::vector<std::string> mark_keys_to_process;
         std::vector<std::string> abort_job_keys_to_process;
+        rowset_keys_to_delete.swap(rowset_keys);
+        int64_t compacted_rowsets_to_delete = std::exchange(num_compacted_in_batch, 0);
+        rowsets_to_delete.swap(rowsets);
         mark_keys_to_process.swap(rowset_keys_to_mark_recycled);
         abort_job_keys_to_process.swap(rowset_keys_to_abort_job);
         if (!mark_keys_to_process.empty()) {
@@ -5910,57 +6041,37 @@ int InstanceRecycler::recycle_rowsets() {
         }
         if (!abort_job_keys_to_process.empty()) {
             submit_recycle_prepare_rowsets_job(*worker_pool, std::move(abort_job_keys_to_process),
-                                               &num_recycled);
+                                               &num_recycled, &metrics_context);
         }
-        if (!scan_finished && rowsets.size() < delete_rowset_batch_size) {
-            return 0;
-        }
-
-        DORIS_CLOUD_DEFER {
-            // if return -1 in loop done, rowset info in memory is not cleared,
-            // it can lead to memory accumulation
-            rowset_keys_without_data.clear();
-            rowsets.clear();
-        };
-        std::random_device rd;
-        std::mt19937 g(rd());
-        std::ranges::shuffle(rowsets, g);
-
-        std::vector<std::string> rowset_keys_to_delete;
-        rowset_keys_to_delete.reserve(rowset_batch_size_per_tablet);
-        // rowset_id -> rowset_meta
-        // store rowset id and meta for statistics rs size when delete
-        std::map<std::string, doris::RowsetMetaCloudPB> rowsets_to_delete;
-
-        size_t rowsets_per_batch_size = 0;
-        for (auto& rowset : rowsets) {
-            rowset_keys_to_delete.emplace_back(std::move(rowset.key));
-            rowsets_to_delete.emplace(rowset.meta.rowset_id_v2(), std::move(rowset.meta));
-            if (++rowsets_per_batch_size < rowset_batch_size_per_tablet) {
-                continue;
+        worker_pool->submit([&, rowset_keys_to_delete = std::move(rowset_keys_to_delete),
+                             rowsets_to_delete = std::move(rowsets_to_delete),
+                             compacted_rowsets_to_delete]() mutable {
+            std::vector<std::vector<std::string>> versioned_delete_bitmap_key_groups;
+            if (delete_rowset_data(rowsets_to_delete, RowsetRecyclingState::FORMAL_ROWSET,
+                                   metrics_context, &versioned_delete_bitmap_key_groups) != 0) {
+                LOG(WARNING) << "failed to delete rowset data, instance_id=" << instance_id_;
+                return;
             }
-
-            submit_delete_rowset_data_job(std::move(rowset_keys_to_delete),
-                                          std::move(rowsets_to_delete));
-            rowsets_per_batch_size = 0;
-            rowset_keys_to_delete.clear();
-            rowsets_to_delete.clear();
-        }
-
-        if (!rowset_keys_to_delete.empty() || !rowsets_to_delete.empty()) {
-            submit_delete_rowset_data_job(std::move(rowset_keys_to_delete),
-                                          std::move(rowsets_to_delete));
-        }
-
-        for (size_t i = 0; i < rowset_keys_without_data.size(); i += rowset_batch_size_per_tablet) {
-            auto begin = rowset_keys_without_data.begin() + i;
-            auto end = rowset_keys_without_data.begin() +
-                       std::min(i + rowset_batch_size_per_tablet, rowset_keys_without_data.size());
-            std::vector<std::string> rowset_keys_to_remove(std::make_move_iterator(begin),
-                                                           std::make_move_iterator(end));
-            submit_delete_rowset_data_job(std::move(rowset_keys_to_remove), {});
-        }
-
+            if (!versioned_delete_bitmap_key_groups.empty() &&
+                delete_versioned_delete_bitmap_by_rowset(txn_kv_.get(),
+                                                         versioned_delete_bitmap_key_groups) != 0) {
+                LOG(WARNING) << "failed to delete versioned delete bitmap kv, instance_id="
+                             << instance_id_;
+                return;
+            }
+            if (txn_remove(txn_kv_.get(), rowset_keys_to_delete) != 0) {
+                LOG(WARNING) << "failed to delete recycle rowset kv, instance_id=" << instance_id_;
+                return;
+            }
+            num_recycled.fetch_add(rowset_keys_to_delete.size(), std::memory_order_relaxed);
+            if (compacted_rowsets_to_delete > 0) {
+                g_bvar_compaction_recycle_rowset_kv_remove_total.put({instance_id_},
+                                                                     compacted_rowsets_to_delete);
+            }
+            metrics_context.total_recycled_num.fetch_add(rowset_keys_to_delete.size(),
+                                                         std::memory_order_relaxed);
+            metrics_context.report();
+        });
         return 0;
     };
 
@@ -5968,16 +6079,8 @@ int InstanceRecycler::recycle_rowsets() {
         scan_and_statistics_rowsets();
     }
     // recycle_func and loop_done for scan and recycle
-    int ret = scan_and_recycle(recyc_rs_key0, recyc_rs_key1, std::move(handle_rowset_kv), loop_done,
-                               std::move(next_scan_begin_getter));
-    scan_finished = true;
-    // if the size of rowsets is always less than delete_rowset_batch_size
-    // it need to submit the task directly
-    // else if the size of rowsets is greater than delete_rowset_batch_size,
-    // but there are residual, whether due to failed or unsuccessful cleanup, this behavior is idempotent
-    if (loop_done() != 0) {
-        ret = -1;
-    }
+    int ret = scan_and_recycle(recyc_rs_key0, recyc_rs_key1, std::move(handle_rowset_kv),
+                               std::move(loop_done));
 
     worker_pool->stop();
 
@@ -5987,12 +6090,13 @@ int InstanceRecycler::recycle_rowsets() {
             return -1;
         } else {
             num_recycled.fetch_add(async_recycled_rowset_keys.size(), std::memory_order_relaxed);
+            metrics_context.total_recycled_num.fetch_add(async_recycled_rowset_keys.size(),
+                                                         std::memory_order_relaxed);
         }
     }
 
     // Report final metrics after all concurrent tasks completed
     segment_metrics_context_.report();
-    metrics_context.report();
 
     return ret;
 }
@@ -6046,7 +6150,7 @@ int InstanceRecycler::recycle_restore_jobs() {
 
     std::vector<std::string_view> restore_job_keys;
     auto recycle_func = [&, this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         RestoreJobCloudPB restore_job_pb;
         if (!restore_job_pb.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed recycle partition value").tag("key", hex(k));
@@ -6063,7 +6167,7 @@ int InstanceRecycler::recycle_restore_jobs() {
         if (current_time < expiration) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
 
         int64_t tablet_id = restore_job_pb.tablet_id();
         LOG(INFO) << "begin to recycle expired restore jobs, instance_id=" << instance_id_
@@ -6149,8 +6253,6 @@ int InstanceRecycler::recycle_restore_jobs() {
             return -1;
         }
 
-        metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         check_recycle_task(instance_id_, task_name, num_scanned, num_recycled, start_time);
         restore_job_keys.push_back(k);
 
@@ -6159,11 +6261,12 @@ int InstanceRecycler::recycle_restore_jobs() {
         return 0;
     };
 
-    auto loop_done = [&restore_job_keys, this]() -> int {
-        if (restore_job_keys.empty()) return 0;
+    auto loop_done = [&restore_job_keys, &num_recycled, &metrics_context, this]() -> int {
         DORIS_CLOUD_DEFER {
             restore_job_keys.clear();
+            metrics_context.report();
         };
+        if (restore_job_keys.empty()) return 0;
 
         std::unique_ptr<Transaction> txn;
         TxnErrorCode err = txn_kv_->create_txn(&txn);
@@ -6185,6 +6288,8 @@ int InstanceRecycler::recycle_restore_jobs() {
                     .tag("reason", "failed to commit txn");
             return -1;
         }
+        num_recycled += restore_job_keys.size();
+        metrics_context.total_recycled_num = num_recycled;
         return 0;
     };
 
@@ -6272,6 +6377,9 @@ int InstanceRecycler::recycle_versioned_rowsets() {
                                      << instance_id_;
                     } else {
                         num_recycled.fetch_add(keys.size(), std::memory_order_relaxed);
+                        metrics_context.total_recycled_num.fetch_add(keys.size(),
+                                                                     std::memory_order_relaxed);
+                        metrics_context.report();
                         check_recycle_task(instance_id_, "recycle_rowsets", num_scanned,
                                            num_recycled, start_time);
                     }
@@ -6290,7 +6398,7 @@ int InstanceRecycler::recycle_versioned_rowsets() {
     int64_t earlest_ts = std::numeric_limits<int64_t>::max();
 
     auto handle_rowset_kv = [&, this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         total_rowset_key_size += k.size();
         total_rowset_value_size += v.size();
         RecycleRowsetPB rowset;
@@ -6308,7 +6416,7 @@ int InstanceRecycler::recycle_versioned_rowsets() {
         if (current_time < final_expiration) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
         expired_rowset_size += v.size();
         if (!rowset.has_type()) {                         // old version `RecycleRowsetPB`
             if (!rowset.has_resource_id()) [[unlikely]] { // impossible
@@ -6376,8 +6484,10 @@ int InstanceRecycler::recycle_versioned_rowsets() {
                         if (recycle_rowset_meta_and_data(task) != 0) {
                             return;
                         }
-                        num_compacted += is_compacted;
                         num_recycled.fetch_add(1, std::memory_order_relaxed);
+                        metrics_context.total_recycled_num.fetch_add(1, std::memory_order_relaxed);
+                        metrics_context.report();
+                        num_compacted += is_compacted;
                         if (rowset_meta.num_segments() == 0) {
                             ++num_empty_rowset;
                         }
@@ -6391,8 +6501,15 @@ int InstanceRecycler::recycle_versioned_rowsets() {
     }
 
     auto loop_done = [&]() -> int {
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
         if (txn_remove(txn_kv_.get(), orphan_rowset_keys)) {
             LOG(WARNING) << "failed to delete recycle rowset kv, instance_id=" << instance_id_;
+        } else {
+            num_recycled.fetch_add(orphan_rowset_keys.size(), std::memory_order_relaxed);
+            metrics_context.total_recycled_num.fetch_add(orphan_rowset_keys.size(),
+                                                         std::memory_order_relaxed);
         }
         orphan_rowset_keys.clear();
         return 0;
@@ -6410,6 +6527,8 @@ int InstanceRecycler::recycle_versioned_rowsets() {
             return -1;
         } else {
             num_recycled.fetch_add(async_recycled_rowset_keys.size(), std::memory_order_relaxed);
+            metrics_context.total_recycled_num.fetch_add(async_recycled_rowset_keys.size(),
+                                                         std::memory_order_relaxed);
         }
     }
 
@@ -6575,6 +6694,7 @@ int InstanceRecycler::recycle_tmp_rowsets() {
         unregister_recycle_task(task_name);
         int64_t cost =
                 duration_cast<seconds>(steady_clock::now().time_since_epoch()).count() - start_time;
+        metrics_context.report();
         metrics_context.finish_report();
         LOG_WARNING("recycle tmp rowsets finished, cost={}s", cost)
                 .tag("instance_id", instance_id_)
@@ -6606,7 +6726,7 @@ int InstanceRecycler::recycle_tmp_rowsets() {
                              &tmp_rowset_keys_to_mark_recycled, &tmp_rowset_keys_to_abort, this,
                              &metrics_context, &tmp_rowsets, &tmp_rowset_ref_count_keys](
                                     std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         total_rowset_key_size += k.size();
         total_rowset_value_size += v.size();
         doris::RowsetMetaCloudPB rowset;
@@ -6623,7 +6743,7 @@ int InstanceRecycler::recycle_tmp_rowsets() {
         if (current_time < expiration) { // not expired
             return 0;
         }
-        ++num_expired;
+        metrics_context.total_expired_num = ++num_expired;
         expired_rowset_size += v.size();
         if (!rowset.has_resource_id()) {
             if (rowset.num_segments() > 0) [[unlikely]] { // impossible
@@ -6679,6 +6799,9 @@ int InstanceRecycler::recycle_tmp_rowsets() {
     };
 
     auto loop_done = [&]() -> int {
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
         std::vector<std::string> tmp_rowset_keys_to_delete;
         std::vector<std::string> tmp_rowset_ref_count_keys_to_delete;
         std::vector<std::string> mark_keys_to_process;
@@ -6709,7 +6832,8 @@ int InstanceRecycler::recycle_tmp_rowsets() {
                 return;
             }
             for (const auto& [_, rs] : tmp_rowsets_to_delete) {
-                if (delete_versioned_delete_bitmap_kvs(rs.tablet_id(), rs.rowset_id_v2()) != 0) {
+                if (delete_versioned_delete_bitmap_kvs(rs.partition_id(), rs.tablet_id(),
+                                                       rs.rowset_id_v2()) != 0) {
                     LOG(WARNING) << "failed to delete versioned delete bitmap kv, rs="
                                  << rs.ShortDebugString();
                     return;
@@ -6729,6 +6853,9 @@ int InstanceRecycler::recycle_tmp_rowsets() {
                 return;
             }
             num_recycled += tmp_rowset_keys_to_delete.size();
+            metrics_context.total_recycled_num.fetch_add(tmp_rowset_keys_to_delete.size(),
+                                                         std::memory_order_relaxed);
+            metrics_context.report();
             return;
         });
         return 0;
@@ -6745,7 +6872,6 @@ int InstanceRecycler::recycle_tmp_rowsets() {
 
     // Report final metrics after all concurrent tasks completed
     segment_metrics_context_.report();
-    metrics_context.report();
 
     return ret;
 }
@@ -6766,7 +6892,12 @@ int InstanceRecycler::scan_and_recycle(
     };
 
     std::unique_ptr<RangeGetIterator> it;
-    while (it == nullptr /* may be not init */ || (it->more() && !stopped())) {
+    while (it == nullptr || it->more()) {
+        if (stopped()) {
+            err = "recycler stopped before scan completed";
+            ret = -1;
+            return ret;
+        }
         if (get_range_retried > 1000) {
             err = "txn_get exceeds max retry(1000), may not scan all keys";
             ret = -3;
@@ -6872,7 +7003,10 @@ int InstanceRecycler::abort_timeout_txn() {
     auto handle_txn_running_kv = [&num_scanned, &num_timeout, &num_abort, &num_advance,
                                   &current_time, &metrics_context,
                                   this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
+        metrics_context.total_scanned_num = ++num_scanned;
 
         std::unique_ptr<Transaction> txn;
         TxnErrorCode err = txn_kv_->create_txn(&txn);
@@ -6927,7 +7061,7 @@ int InstanceRecycler::abort_timeout_txn() {
             if (!config::force_immediate_recycle && txn_running_pb.timeout_time() > current_time) {
                 return 0;
             }
-            ++num_timeout;
+            metrics_context.total_expired_num = ++num_timeout;
 
             DCHECK(txn_info.status() != TxnStatusPB::TXN_STATUS_VISIBLE);
             txn_info.set_status(TxnStatusPB::TXN_STATUS_ABORTED);
@@ -6966,7 +7100,6 @@ int InstanceRecycler::abort_timeout_txn() {
                 return -1;
             }
             metrics_context.total_recycled_num = ++num_abort;
-            metrics_context.report();
         }
 
         return 0;
@@ -6994,7 +7127,7 @@ int InstanceRecycler::recycle_expired_txn_label() {
     std::string end_recycle_txn_key;
     recycle_txn_key(recycle_txn_key_info0, &begin_recycle_txn_key);
     recycle_txn_key(recycle_txn_key_info1, &end_recycle_txn_key);
-    std::vector<std::string> recycle_txn_info_keys;
+    std::unordered_map<std::string, std::vector<std::string>> recycle_txn_keys_by_label;
 
     LOG_WARNING("begin to recycle expired txn").tag("instance_id", instance_id_);
 
@@ -7023,7 +7156,7 @@ int InstanceRecycler::recycle_expired_txn_label() {
             duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 
     auto handle_recycle_txn_kv = [&, this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         RecycleTxnPB recycle_txn_pb;
         if (!recycle_txn_pb.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed txn_running_pb").tag("key", hex(k));
@@ -7034,8 +7167,18 @@ int InstanceRecycler::recycle_expired_txn_label() {
             (calculate_txn_expired_time(instance_id_, recycle_txn_pb, &earlest_ts) <=
              current_time_ms)) {
             VLOG_DEBUG << "found recycle txn, key=" << hex(k);
-            num_expired++;
-            recycle_txn_info_keys.emplace_back(k);
+            metrics_context.total_expired_num = ++num_expired;
+
+            std::string_view k1 = k;
+            k1.remove_prefix(1); // Remove key space
+            std::vector<std::tuple<std::variant<int64_t, std::string>, int, int>> out;
+            if (decode_key(&k1, &out) != 0) {
+                LOG_ERROR("failed to decode key").tag("key", hex(k));
+                return -1;
+            }
+            int64_t db_id = std::get<int64_t>(std::get<0>(out[3]));
+            auto label_key = txn_label_key({instance_id_, db_id, recycle_txn_pb.label()});
+            recycle_txn_keys_by_label[label_key].emplace_back(k);
         }
         return 0;
     };
@@ -7144,35 +7287,49 @@ int InstanceRecycler::recycle_expired_txn_label() {
 
     auto loop_done = [&]() -> int {
         DORIS_CLOUD_DEFER {
-            recycle_txn_info_keys.clear();
+            recycle_txn_keys_by_label.clear();
+            metrics_context.report();
         };
         TEST_SYNC_POINT_CALLBACK(
-                "InstanceRecycler::recycle_expired_txn_label.check_recycle_txn_info_keys",
-                &recycle_txn_info_keys);
-        for (const auto& k : recycle_txn_info_keys) {
-            concurrent_delete_executor.add([&]() {
-                int ret = delete_recycle_txn_kv(k);
-                if (ret == 1) {
-                    const int max_retry = std::max(1, config::recycle_txn_delete_max_retry_times);
-                    for (int i = 1; i <= max_retry; ++i) {
-                        LOG(WARNING) << "txn conflict, retry times=" << i << " key=" << hex(k);
-                        ret = delete_recycle_txn_kv(k);
-                        // clang-format off
-                        TEST_SYNC_POINT_CALLBACK(
-                                "InstanceRecycler::recycle_expired_txn_label.delete_recycle_txn_kv_error", &ret);
-                        // clang-format off
-                        if (ret != 1) {
-                            break;
-                        }
-                        // random sleep 0-100 ms to retry
-                        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 100));
+                "InstanceRecycler::recycle_expired_txn_label.check_recycle_txn_keys_by_label",
+                &recycle_txn_keys_by_label);
+        auto delete_recycle_txn_kv_with_retry = [&](const std::string& k) -> int {
+            int ret = delete_recycle_txn_kv(k);
+            TEST_SYNC_POINT_CALLBACK(
+                    "InstanceRecycler::recycle_expired_txn_label.delete_recycle_txn_kv_error",
+                    &ret);
+            if (ret == 1) {
+                const int max_retry = std::max(1, config::recycle_txn_delete_max_retry_times);
+                for (int i = 1; i <= max_retry; ++i) {
+                    LOG(WARNING) << "txn conflict, retry times=" << i << " key=" << hex(k);
+                    ret = delete_recycle_txn_kv(k);
+                    TEST_SYNC_POINT_CALLBACK(
+                            "InstanceRecycler::recycle_expired_txn_label.delete_recycle_txn_kv_"
+                            "error",
+                            &ret);
+                    if (ret != 1) {
+                        break;
                     }
+                    // random sleep 0-100 ms to retry
+                    std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 100));
                 }
-                if (ret != 0) {
-                    LOG_WARNING("failed to delete recycle txn kv")
-                            .tag("instance id", instance_id_)
-                            .tag("key", hex(k));
-                    return -1;
+            }
+            return ret;
+        };
+
+        for (auto& [label_key, txn_keys] : recycle_txn_keys_by_label) {
+            concurrent_delete_executor.add([&, txn_keys = std::move(txn_keys), label_key]() {
+                VLOG_DEBUG << "recycle txn label group, key=" << hex(label_key)
+                           << " txn_count=" << txn_keys.size();
+                for (const auto& k : txn_keys) {
+                    int ret = delete_recycle_txn_kv_with_retry(k);
+                    if (ret != 0) {
+                        LOG_WARNING("failed to delete recycle txn kv")
+                                .tag("instance id", instance_id_)
+                                .tag("key", hex(k))
+                                .tag("label_key", hex(label_key));
+                        return -1;
+                    }
                 }
                 return 0;
             });
@@ -7189,7 +7346,6 @@ int InstanceRecycler::recycle_expired_txn_label() {
 
         // Update metrics after all concurrent tasks completed
         metrics_context.total_recycled_num = num_recycled.load();
-        metrics_context.report();
 
         TEST_SYNC_POINT_CALLBACK("InstanceRecycler::recycle_expired_txn_label.failure", &ret);
 
@@ -7362,7 +7518,10 @@ int InstanceRecycler::recycle_copy_jobs() {
     auto recycle_func = [&start_time, &num_scanned, &num_finished, &num_expired, &num_recycled,
                          &batch_count, &stage_accessor_map, &task_name, &metrics_context,
                          this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        DORIS_CLOUD_DEFER {
+            metrics_context.report();
+        };
+        metrics_context.total_scanned_num = ++num_scanned;
         CopyJobPB copy_job;
         if (!copy_job.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed copy job").tag("key", hex(k));
@@ -7437,7 +7596,7 @@ int InstanceRecycler::recycle_copy_jobs() {
             if (!config::force_immediate_recycle && current_time <= copy_job.timeout_time_ms()) {
                 return 0;
             }
-            ++num_expired;
+            metrics_context.total_expired_num = ++num_expired;
         }
 
         // delete all copy files
@@ -7468,7 +7627,6 @@ int InstanceRecycler::recycle_copy_jobs() {
         }
 
         metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         check_recycle_task(instance_id_, task_name, num_scanned, num_recycled, start_time);
         return 0;
     };
@@ -7507,38 +7665,12 @@ int InstanceRecycler::init_copy_job_accessor(const std::string& stage_id,
     const auto& object_store_info = stage_it->obj_info();
     auto stage_access_type = stage_it->has_access_type() ? stage_it->access_type() : StagePB::AKSK;
 
-    S3Conf s3_conf;
+    std::optional<ObjStorageResourceConfig> s3_conf;
     if (stage_type == StagePB::EXTERNAL) {
         if (stage_access_type == StagePB::AKSK) {
-            auto conf = S3Conf::from_obj_store_info(object_store_info);
-            if (!conf) {
-                return -1;
-            }
-
-            s3_conf = std::move(*conf);
+            s3_conf = parse_recycler_storage_config(object_store_info);
         } else if (stage_access_type == StagePB::BUCKET_ACL) {
-            auto conf = S3Conf::from_obj_store_info(object_store_info, true /* skip_aksk */);
-            if (!conf) {
-                return -1;
-            }
-
-            s3_conf = std::move(*conf);
-            if (instance_info_.ram_user().has_encryption_info()) {
-                AkSkPair plain_ak_sk_pair;
-                int ret = decrypt_ak_sk_helper(
-                        instance_info_.ram_user().ak(), instance_info_.ram_user().sk(),
-                        instance_info_.ram_user().encryption_info(), &plain_ak_sk_pair);
-                if (ret != 0) {
-                    LOG(WARNING) << "fail to decrypt ak sk. instance_id: " << instance_id_
-                                 << " ram_user: " << proto_to_json(instance_info_.ram_user());
-                    return -1;
-                }
-                s3_conf.ak = std::move(plain_ak_sk_pair.first);
-                s3_conf.sk = std::move(plain_ak_sk_pair.second);
-            } else {
-                s3_conf.ak = instance_info_.ram_user().ak();
-                s3_conf.sk = instance_info_.ram_user().sk();
-            }
+            s3_conf = parse_recycler_storage_config(object_store_info, &instance_info_.ram_user());
         } else {
             LOG(INFO) << "Unsupported stage access type=" << stage_access_type
                       << ", instance_id=" << instance_id_ << ", stage_id=" << stage_id;
@@ -7551,21 +7683,19 @@ int InstanceRecycler::init_copy_job_accessor(const std::string& stage_id,
             return -1;
         }
 
-        const auto& old_obj = instance_info_.obj_info()[idx - 1];
-        auto conf = S3Conf::from_obj_store_info(old_obj);
-        if (!conf) {
-            return -1;
-        }
-
-        s3_conf = std::move(*conf);
-        s3_conf.prefix = object_store_info.prefix();
+        auto vault = instance_info_.obj_info()[idx - 1];
+        vault.set_prefix(object_store_info.prefix());
+        s3_conf = parse_recycler_storage_config(std::move(vault));
     } else {
         LOG(WARNING) << "unknown stage type " << stage_type;
         return -1;
     }
 
+    if (!s3_conf) {
+        return -1;
+    }
     std::shared_ptr<S3Accessor> s3_accessor;
-    int ret = S3Accessor::create(std::move(s3_conf), &s3_accessor);
+    int ret = S3Accessor::create(std::move(*s3_conf), &s3_accessor);
     if (ret != 0) {
         LOG(WARNING) << "failed to init s3 accessor ret=" << ret;
         return -1;
@@ -7606,7 +7736,7 @@ int InstanceRecycler::recycle_stage() {
     std::vector<std::string_view> stage_keys;
     auto recycle_func = [&start_time, &num_scanned, &num_recycled, &stage_keys, &metrics_context,
                          this](std::string_view k, std::string_view v) -> int {
-        ++num_scanned;
+        metrics_context.total_scanned_num = ++num_scanned;
         RecycleStagePB recycle_stage;
         if (!recycle_stage.ParseFromArray(v.data(), v.size())) {
             LOG_WARNING("malformed recycle stage").tag("key", hex(k));
@@ -7623,7 +7753,7 @@ int InstanceRecycler::recycle_stage() {
         int ret = SYNC_POINT_HOOK_RETURN_VALUE(
                 [&] {
                     auto& old_obj = instance_info_.obj_info()[idx - 1];
-                    auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+                    auto s3_conf = parse_recycler_storage_config(old_obj);
                     if (!s3_conf) {
                         return -1;
                     }
@@ -7660,22 +7790,23 @@ int InstanceRecycler::recycle_stage() {
                          << ", ret=" << ret;
             return -1;
         }
-        metrics_context.total_recycled_num = ++num_recycled;
-        metrics_context.report();
         check_recycle_task(instance_id_, "recycle_stage", num_scanned, num_recycled, start_time);
         stage_keys.push_back(k);
         return 0;
     };
 
-    auto loop_done = [&stage_keys, this]() -> int {
-        if (stage_keys.empty()) return 0;
+    auto loop_done = [&stage_keys, &num_recycled, &metrics_context, this]() -> int {
         DORIS_CLOUD_DEFER {
             stage_keys.clear();
+            metrics_context.report();
         };
+        if (stage_keys.empty()) return 0;
         if (0 != txn_remove(txn_kv_.get(), stage_keys)) {
             LOG(WARNING) << "failed to delete recycle partition kv, instance_id=" << instance_id_;
             return -1;
         }
+        num_recycled += stage_keys.size();
+        metrics_context.total_recycled_num = num_recycled;
         return 0;
     };
     if (config::enable_recycler_stats_metrics) {
@@ -7725,9 +7856,10 @@ int InstanceRecycler::recycle_expired_stage_objects() {
         }
 
         const auto& old_obj = instance_info_.obj_info()[idx - 1];
-        auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+        auto s3_conf = parse_recycler_storage_config(old_obj);
         if (!s3_conf) {
-            LOG(WARNING) << "failed to init s3_conf with obj_info=" << old_obj.ShortDebugString();
+            LOG(WARNING) << "failed to parse stage object storage configuration, instance_id="
+                         << instance_id_ << " object_store_id=" << old_obj.id();
             continue;
         }
 
@@ -7969,8 +8101,8 @@ int InstanceRecycler::scan_and_statistics_rowsets() {
     std::string recyc_rs_key0;
     std::string recyc_rs_key1;
     recycle_rowset_key(recyc_rs_key_info0, &recyc_rs_key0);
-                recycle_rowset_key(recyc_rs_key_info1, &recyc_rs_key1);
-       int64_t earlest_ts = std::numeric_limits<int64_t>::max();
+    recycle_rowset_key(recyc_rs_key_info1, &recyc_rs_key1);
+    int64_t earlest_ts = std::numeric_limits<int64_t>::max();
 
     auto handle_rowset_kv = [&, this](std::string_view k, std::string_view v) -> int {
         RecycleRowsetPB rowset;
@@ -7994,7 +8126,8 @@ int InstanceRecycler::scan_and_statistics_rowsets() {
             metrics_context.total_need_recycle_num++;
             metrics_context.total_need_recycle_data_size += rowset.rowset_meta().total_disk_size();
             segment_metrics_context_.total_need_recycle_num += rowset.rowset_meta().num_segments();
-            segment_metrics_context_.total_need_recycle_data_size += rowset.rowset_meta().total_disk_size();
+            segment_metrics_context_.total_need_recycle_data_size +=
+                    rowset.rowset_meta().total_disk_size();
             return 0;
         }
 
@@ -8047,7 +8180,7 @@ int InstanceRecycler::scan_and_statistics_tmp_rowsets() {
         DCHECK_GT(rowset.txn_id(), 0)
                 << "txn_id=" << rowset.txn_id() << " rowset=" << rowset.ShortDebugString();
 
-        if(!rowset.has_is_recycled() || !rowset.is_recycled()) {
+        if (!rowset.has_is_recycled() || !rowset.is_recycled()) {
             return 0;
         }
 
@@ -8124,7 +8257,8 @@ int InstanceRecycler::scan_and_statistics_abort_timeout_txn() {
         return 0;
     };
 
-    int ret = scan_and_recycle(begin_txn_running_key, end_txn_running_key, std::move(handle_abort_timeout_txn_kv));
+    int ret = scan_and_recycle(begin_txn_running_key, end_txn_running_key,
+                               std::move(handle_abort_timeout_txn_kv));
     metrics_context.report(true);
     return ret;
 }
@@ -8158,7 +8292,8 @@ int InstanceRecycler::scan_and_statistics_expired_txn_label() {
         return 0;
     };
 
-    int ret = scan_and_recycle(begin_recycle_txn_key, end_recycle_txn_key, std::move(handle_expired_txn_label_kv));
+    int ret = scan_and_recycle(begin_recycle_txn_key, end_recycle_txn_key,
+                               std::move(handle_expired_txn_label_kv));
     metrics_context.report(true);
     return ret;
 }
@@ -8242,7 +8377,7 @@ int InstanceRecycler::scan_and_statistics_stage() {
         int ret = SYNC_POINT_HOOK_RETURN_VALUE(
                 [&] {
                     auto& old_obj = instance_info_.obj_info()[idx - 1];
-                    auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+                    auto s3_conf = parse_recycler_storage_config(old_obj);
                     if (!s3_conf) {
                         return 0;
                     }
@@ -8291,7 +8426,7 @@ int InstanceRecycler::scan_and_statistics_expired_stage_objects() {
                 continue;
             }
             const auto& old_obj = instance_info_.obj_info()[idx - 1];
-            auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+            auto s3_conf = parse_recycler_storage_config(old_obj);
             if (!s3_conf) {
                 continue;
             }
@@ -8389,7 +8524,7 @@ int InstanceRecycler::scan_and_statistics_restore_jobs() {
             return 0;
         }
         metrics_context.total_need_recycle_num++;
-        if(restore_job_pb.need_recycle_data()) {
+        if (restore_job_pb.need_recycle_data()) {
             scan_tablet_and_statistics(restore_job_pb.tablet_id(), metrics_context);
         }
         return 0;
@@ -8431,7 +8566,7 @@ void InstanceRecycler::scan_and_statistics_operation_logs() {
 
         OperationLogReferenceInfo ref_info;
         if (recycle_checker.can_recycle(log_versionstamp, operation_log.min_timestamp(),
-                                         &ref_info)) {
+                                        &ref_info)) {
             metrics_context.total_need_recycle_num++;
             metrics_context.total_need_recycle_data_size += operation_log.ByteSizeLong();
         }
@@ -8500,6 +8635,12 @@ int InstanceRecycler::classify_rowset_task_by_ref_count(
                     .tag("ref_count", ref_count - 1)
                     .tag("ref_count_key", hex(rowset_ref_count_key));
 
+            if (!task.versioned_rowset_key.empty()) {
+                versioned::document_remove<RowsetMetaCloudPB>(txn.get(), task.versioned_rowset_key,
+                                                              task.versionstamp);
+                LOG_INFO("remove versioned meta rowset key in classification phase")
+                        .tag("key", hex(task.versioned_rowset_key));
+            }
             if (!task.recycle_rowset_key.empty()) {
                 txn->remove(task.recycle_rowset_key);
                 LOG_INFO("remove recycle rowset key in classification phase")
@@ -8587,8 +8728,8 @@ int InstanceRecycler::cleanup_rowset_metadata(const std::vector<RowsetDeleteTask
         std::string dbm_start_key =
                 meta_delete_bitmap_key({reference_instance_id, tablet_id, rowset_id, 0, 0});
         std::string dbm_end_key = meta_delete_bitmap_key(
-                {reference_instance_id, tablet_id, rowset_id,
-                 std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()});
+                {reference_instance_id, tablet_id, rowset_id, std::numeric_limits<int64_t>::max(),
+                 std::numeric_limits<int64_t>::max()});
         txn->remove(dbm_start_key, dbm_end_key);
         LOG_INFO("remove delete bitmap kv in cleanup phase")
                 .tag("instance_id", instance_id_)
@@ -8611,8 +8752,8 @@ int InstanceRecycler::cleanup_rowset_metadata(const std::vector<RowsetDeleteTask
 
         // Remove versioned meta rowset key
         if (!task.versioned_rowset_key.empty()) {
-            versioned::document_remove<RowsetMetaCloudPB>(
-                txn.get(), task.versioned_rowset_key, task.versionstamp);
+            versioned::document_remove<RowsetMetaCloudPB>(txn.get(), task.versioned_rowset_key,
+                                                          task.versionstamp);
             LOG_INFO("remove versioned meta rowset key in cleanup phase")
                     .tag("instance_id", instance_id_)
                     .tag("tablet_id", tablet_id)

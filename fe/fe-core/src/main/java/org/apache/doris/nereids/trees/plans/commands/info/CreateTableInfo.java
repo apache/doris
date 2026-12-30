@@ -24,7 +24,7 @@ import org.apache.doris.analysis.KeysDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -56,6 +56,7 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
@@ -66,7 +67,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
-import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
@@ -75,11 +75,13 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctio
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantField;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.qe.AutoCloseSessionVariable;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
@@ -290,6 +292,28 @@ public class CreateTableInfo {
         return isEnableMergeOnWrite;
     }
 
+    /**
+     * Analyze the unique-key merge-on-write property and keep the derived state in sync with properties.
+     */
+    protected void analyzeUniqueKeyMergeOnWrite() {
+        if (properties != null && properties.containsKey(PropertyAnalyzer.ENABLE_UNIQUE_KEY_MERGE_ON_WRITE)
+                && keysType != KeysType.UNIQUE_KEYS) {
+            throw new AnalysisException(PropertyAnalyzer.ENABLE_UNIQUE_KEY_MERGE_ON_WRITE
+                    + " property only support unique key table");
+        }
+
+        isEnableMergeOnWrite = false;
+        if (keysType == KeysType.UNIQUE_KEYS && properties != null) {
+            properties = PropertyAnalyzer.enableUniqueKeyMergeOnWriteIfNotExists(properties);
+            try {
+                isEnableMergeOnWrite = PropertyAnalyzer.analyzeUniqueKeyMergeOnWrite(
+                        new HashMap<>(properties));
+            } catch (Exception e) {
+                throw new AnalysisException(e.getMessage(), e.getCause());
+            }
+        }
+    }
+
     public void setIndexes(List<IndexDefinition> indexes) {
         this.indexes = indexes;
     }
@@ -302,12 +326,12 @@ public class CreateTableInfo {
         return sortOrderFields;
     }
 
-    private boolean isEffectiveRowBinlogEnabled() {
+    private boolean isEffectiveChangelogEnabled() throws org.apache.doris.common.AnalysisException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
-        BinlogConfig binlogConfig = db == null
-                ? BinlogConfig.fromProperties(properties)
-                : db.getBinlogConfigsForCreateTable(properties).second;
-        return binlogConfig.isEnableForStreaming();
+        ChangelogConfig changelogConfig = db == null
+                ? ChangelogConfig.fromProperties(properties)
+                : db.getChangelogConfigForCreateTable(properties);
+        return changelogConfig.isEnable();
     }
 
     public void setRollups(List<RollupDefinition> rollups) {
@@ -362,6 +386,10 @@ public class CreateTableInfo {
         return engineName;
     }
 
+    public void setProperties(Map<String, String> properties) {
+        this.properties = properties;
+    }
+
     public Map<String, String> getProperties() {
         return properties;
     }
@@ -404,7 +432,7 @@ public class CreateTableInfo {
                 ctlName = InternalCatalog.INTERNAL_CATALOG_NAME;
             }
         }
-        resolveTargetCatalog();
+        CatalogIf<?> targetCatalog = resolveTargetCatalog();
 
         // not allow auto bucket with auto list partition
         if (partitionTableInfo != null
@@ -453,23 +481,24 @@ public class CreateTableInfo {
         Preconditions.checkState(!Strings.isNullOrEmpty(ctlName), "catalog name is null or empty");
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName), "database name is null or empty");
 
+        // Only nested VARBINARY needs the connector's opt-in; ordinary DDL must not initialize a connector for it.
+        boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES);
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
+            columnDef.analyzeType();
             String columnNameUpperCase = columnDef.getName().toUpperCase();
             if (columnNameUpperCase.startsWith("__DORIS_")) {
                 throw new AnalysisException(
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
-            if (columnDef.getType().isVarBinaryType()) {
+            // External catalogs validate VARBINARY support in their connectors.
+            if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
-            if (columnDef.getType().isVariantType()) {
-                if (columnNameUpperCase.indexOf('.') != -1) {
-                    throw new AnalysisException(
-                        "Disable to create table of `VARIANT` type column named with a `.` character: "
-                                + columnNameUpperCase);
-                }
-            }
+            columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
                 throw new AnalysisException(
                         "Disable to create table with `DATE` type columns, please use `DATEV2`.");
@@ -477,6 +506,12 @@ public class CreateTableInfo {
             if (columnDef.getType().isDecimalV2Type() && Config.disable_decimalv2) {
                 throw new AnalysisException("Disable to create table with `DECIMAL` type columns,"
                         + "please use `DECIMALV3`.");
+            }
+            DataType type = columnDef.getType();
+            if (type instanceof VariantType
+                    && ((VariantType) type).hasDecimal256Template()) {
+                throw new AnalysisException("Decimal256 is not supported in VARIANT templates for column '"
+                        + columnDef.getName() + "'");
             }
         }
         // check duplicated columns
@@ -573,43 +608,16 @@ public class CreateTableInfo {
                                 + " set 'true' when create olap table by default.");
             }
 
-            if (properties != null
-                    && properties.containsKey(PropertyAnalyzer.ENABLE_UNIQUE_KEY_MERGE_ON_WRITE)) {
-                if (!keysType.equals(KeysType.UNIQUE_KEYS)) {
-                    throw new AnalysisException(PropertyAnalyzer.ENABLE_UNIQUE_KEY_MERGE_ON_WRITE
-                            + " property only support unique key table");
-                }
-            }
-
-            if (keysType == KeysType.UNIQUE_KEYS) {
-                isEnableMergeOnWrite = false;
-                if (properties != null) {
-                    properties = PropertyAnalyzer.enableUniqueKeyMergeOnWriteIfNotExists(properties);
-                    // `analyzeXXX` would modify `properties`, which will be used later,
-                    // so we just clone a properties map here.
-                    try {
-                        isEnableMergeOnWrite = PropertyAnalyzer.analyzeUniqueKeyMergeOnWrite(
-                                new HashMap<>(properties));
-                    } catch (Exception e) {
-                        throw new AnalysisException(e.getMessage(), e.getCause());
-                    }
-                }
-            }
+            analyzeUniqueKeyMergeOnWrite();
 
             try {
                 if (Config.random_add_order_by_keys_for_mow && isEnableMergeOnWrite && sortOrderFields.isEmpty()
-                        && !isEffectiveRowBinlogEnabled()
+                        && !isEffectiveChangelogEnabled()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be order key, see {@link ColumnDefinition#validate}
-                    List<ColumnDefinition> orderKeysCandidates = columns.stream().filter(c -> {
-                        DataType type = c.getType();
-                        return !(type.isFloatLikeType() || type.isStringType() || type.isArrayType()
-                                || type.isBitmapType() || type.isHllType() || type.isQuantileStateType()
-                                || type.isJsonType()
-                                || type.isVariantType()
-                                || type.isMapType()
-                                || type.isStructType());
-                    }).collect(Collectors.toList());
+                    List<ColumnDefinition> orderKeysCandidates = columns.stream()
+                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType()))
+                            .collect(Collectors.toList());
                     if (orderKeysCandidates.size() > 0) {
                         sortOrderFields = new ArrayList<>();
                         Random random = new Random();
@@ -652,86 +660,73 @@ public class CreateTableInfo {
                 }
             }
 
-            // add hidden column
-            // do not add delete sign column when table has seq mapping
-            if (keysType.equals(KeysType.UNIQUE_KEYS) && !PropertyAnalyzer.hasSeqMapping(properties)) {
-                if (isEnableMergeOnWrite) {
-                    columns.add(ColumnDefinition.newDeleteSignColumnDefinition(AggregateType.NONE));
-                } else {
-                    columns.add(
-                            ColumnDefinition.newDeleteSignColumnDefinition(AggregateType.REPLACE));
+            boolean enableRowTtl;
+            String rowTtlCol = properties.get(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                    + PropertyAnalyzer.PROPERTIES_TTL_COL);
+            try {
+                enableRowTtl = PropertyAnalyzer.analyzeEnableRowTtl(properties, keysType);
+                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_ROW_TTL)) {
+                    properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_ROW_TTL,
+                            Boolean.toString(enableRowTtl));
                 }
+            } catch (org.apache.doris.common.AnalysisException e) {
+                throw new AnalysisException(e.getMessage(), e.getCause());
             }
-
-            // add a hidden column as row store
-            boolean storeRowColumn = false;
-            List<String> rowStoreColumns = null;
-            if (properties != null) {
-                try {
-                    storeRowColumn =
-                            PropertyAnalyzer.analyzeStoreRowColumn(Maps.newHashMap(properties));
-                    rowStoreColumns = PropertyAnalyzer.analyzeRowStoreColumns(Maps.newHashMap(properties),
-                                columns.stream()
-                                        .map(ColumnDefinition::getName)
-                                        .collect(Collectors.toList()));
-                } catch (Exception e) {
-                    throw new AnalysisException(e.getMessage(), e.getCause());
-                }
-            }
-            if (storeRowColumn || (rowStoreColumns != null && !rowStoreColumns.isEmpty())) {
-                if (keysType.equals(KeysType.AGG_KEYS)) {
-                    throw new AnalysisException("Aggregate table can't support row column now");
-                }
-                if (keysType.equals(KeysType.UNIQUE_KEYS)) {
-                    if (isEnableMergeOnWrite) {
-                        columns.add(
-                                ColumnDefinition.newRowStoreColumnDefinition(AggregateType.NONE));
-                    } else {
-                        columns.add(ColumnDefinition
-                                .newRowStoreColumnDefinition(AggregateType.REPLACE));
-                    }
-                } else {
-                    columns.add(ColumnDefinition.newRowStoreColumnDefinition(null));
-                }
-            }
-
-            if (Config.enable_hidden_version_column_by_default
-                    && keysType.equals(KeysType.UNIQUE_KEYS) && !PropertyAnalyzer.hasSeqMapping(properties)) {
-                if (isEnableMergeOnWrite) {
-                    columns.add(ColumnDefinition.newVersionColumnDefinition(AggregateType.NONE));
-                } else {
-                    columns.add(ColumnDefinition.newVersionColumnDefinition(AggregateType.REPLACE));
-                }
-            }
-
-            if (properties != null) {
-                if (properties.containsKey(PropertyAnalyzer.ENABLE_UNIQUE_KEY_SKIP_BITMAP_COLUMN)
-                        && !(keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite)) {
-                    throw new AnalysisException("table property enable_unique_key_skip_bitmap_column can"
-                            + "only be set in merge-on-write unique table.");
-                }
-                // the merge-on-write table must have enable_unique_key_skip_bitmap_column table property
-                // and its value should be consistent with whether the table's full schema contains
-                // the skip bitmap hidden column
-                if (keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite) {
-                    properties = PropertyAnalyzer.addEnableUniqueKeySkipBitmapPropertyIfNotExists(properties);
-                    // `analyzeXXX` would modify `properties`, which will be used later,
-                    // so we just clone a properties map here.
+            if (enableRowTtl) {
+                DataType ttlColumnType = BigIntType.INSTANCE;
+                if (rowTtlCol != null) {
+                    long durationMicros;
                     try {
-                        isEnableSkipBitmapColumn = PropertyAnalyzer.analyzeUniqueKeySkipBitmapColumn(
-                                new HashMap<>(properties));
-                    } catch (Exception e) {
+                        durationMicros = PropertyAnalyzer.parseRowTtlDurationMicros(properties.get(
+                                PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "." + PropertyAnalyzer.PROPERTIES_TTL));
+                    } catch (org.apache.doris.common.AnalysisException e) {
                         throw new AnalysisException(e.getMessage(), e.getCause());
                     }
+                    properties.put(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                                    + PropertyAnalyzer.PROPERTIES_TTL,
+                            Long.toString(durationMicros / 1_000_000L));
+                    ColumnDefinition sourceColumn = columnMap.get(rowTtlCol);
+                    if (sourceColumn == null) {
+                        throw new AnalysisException("row ttl column does not exist: " + rowTtlCol);
+                    }
+                    if (sourceColumn.getGeneratedColumnDesc().isPresent()) {
+                        throw new AnalysisException(
+                                "row ttl column does not support generated columns: " + rowTtlCol);
+                    }
+                    if (sourceColumn.isKey()) {
+                        throw new AnalysisException("row ttl column must be a value column: " + rowTtlCol);
+                    }
+                    // TIMESTAMP_NS is date-like, but the BE Row TTL expiration path does not support it.
+                    if (!sourceColumn.getType().isDateLikeType() || sourceColumn.getType().isTimeStampNsType()) {
+                        throw new AnalysisException("row ttl column only supports DATE/DATETIME types: " + rowTtlCol);
+                    }
+                    ttlColumnType = sourceColumn.getType();
+                    String rowTtlTimeZone;
+                    try {
+                        rowTtlTimeZone = PropertyAnalyzer.analyzeRowTtlTimeZone(properties);
+                    } catch (org.apache.doris.common.AnalysisException e) {
+                        throw new AnalysisException(e.getMessage(), e.getCause());
+                    }
+                    String timeZoneProperty = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                            + PropertyAnalyzer.PROPERTIES_TTL_TIME_ZONE;
+                    if (sourceColumn.getType().isTimeStampTzType()) {
+                        if (rowTtlTimeZone == null) {
+                            properties.put(timeZoneProperty, "+00:00");
+                        } else if (!rowTtlTimeZone.equals("+00:00")) {
+                            throw new AnalysisException(
+                                    "TIMESTAMPTZ row ttl column only supports +00:00 time zone");
+                        }
+                    } else if (rowTtlTimeZone == null) {
+                        throw new AnalysisException(timeZoneProperty
+                                + " is required for DATE/DATETIME row ttl columns");
+                    }
                 }
+                AggregateType ttlAggregateType = keysType == KeysType.DUP_KEYS
+                        ? AggregateType.NONE : AggregateType.REPLACE;
+                columns.add(ColumnDefinition.newTtlColumnDefinition(ttlColumnType, ttlAggregateType));
             }
 
-            if (isEnableSkipBitmapColumn && keysType.equals(KeysType.UNIQUE_KEYS)) {
-                if (isEnableMergeOnWrite) {
-                    columns.add(ColumnDefinition.newSkipBitmapColumnDef(AggregateType.NONE));
-                }
-                // TODO(bobhan1): add support for mor table
-            }
+            properties = addOlapHiddenColumns(columns, keysType, isEnableMergeOnWrite, properties);
 
             // validate partition
             partitionTableInfo.extractPartitionColumns();
@@ -803,17 +798,33 @@ public class CreateTableInfo {
         keysSet.addAll(keys);
         Set<String> orderKeySet = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
         orderKeySet.addAll(sortOrderFields.stream().map(SortFieldInfo::getColumnName).collect(Collectors.toSet()));
+        // Internal statistics tables need state columns. The internal-query flag can also be set by user SHOWs.
+        boolean isSystemGeneratedTable = targetIsInternalCatalog && FeConstants.INTERNAL_DB_NAME.equals(dbName);
+        // Ordinary DDL must not initialize a connector merely to ask about an unused spatial feature.
+        boolean allowNestedSpatialTypes = columns.stream().anyMatch(ColumnDefinition::containsNestedSpatialType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES);
         columns.forEach(c -> c.validate(targetIsInternalCatalog, keysSet, orderKeySet, finalEnableMergeOnWrite,
-                keysType));
+                keysType, isSystemGeneratedTable, allowNestedSpatialTypes));
+
+        try {
+            invertedIndexFileStorageFormat =
+                    PropertyAnalyzer.analyzePartitionInvertedIndexFileStorageFormat(new HashMap<>(properties));
+        } catch (Exception e) {
+            throw new AnalysisException(e.getMessage(), e.getCause());
+        }
 
         // validate index
         if (!indexes.isEmpty()) {
             Set<String> distinct = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            try {
-                invertedIndexFileStorageFormat = PropertyAnalyzer.analyzeInvertedIndexFileStorageFormat(
-                        new HashMap<>(properties));
-            } catch (Exception e) {
-                throw new AnalysisException(e.getMessage(), e.getCause());
+            if (invertedIndexFileStorageFormat == null) {
+                try {
+                    invertedIndexFileStorageFormat = PropertyAnalyzer.analyzeInvertedIndexFileStorageFormat(
+                            new HashMap<>(properties));
+                } catch (Exception e) {
+                    throw new AnalysisException(e.getMessage(), e.getCause());
+                }
             }
 
             for (IndexDefinition indexDef : indexes) {
@@ -877,12 +888,10 @@ public class CreateTableInfo {
      * which data source: an explicitly written name is handed to the target catalog, which alone knows whether
      * it is its own ({@link CatalogIf#validateCreateTableEngine}). An omitted clause is always legal.</p>
      *
-     * <p>Only the internal catalog still needs a name downstream — {@code InternalCatalog.createTable}
-     * dispatches on it — so it keeps being padded with {@code olap}. An external target simply carries no
-     * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
-     * bucketing and properties), which is why the engine can stop inventing one.</p>
+     * <p>InternalCatalog dispatches on the engine name, defaulting to {@code olap}. An external catalog
+     * receives the explicit name, if any, so a gateway can delegate creation to a sibling plugin.</p>
      */
-    private void resolveTargetCatalog() {
+    private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog == null) {
@@ -917,6 +926,7 @@ public class CreateTableInfo {
         if (isTemp && !rollups.isEmpty()) {
             throw new AnalysisException("Do not support temporary table with rollup ");
         }
+        return catalog;
     }
 
     /**
@@ -1084,6 +1094,90 @@ public class CreateTableInfo {
         this.isExternal = isExternal;
     }
 
+    /**
+     * Reuse the standard OLAP create-table hidden-column rules so all UNIQUE+MOW schemas stay aligned,
+     * including async MTMVs that synthesize their ColumnDefinitions outside CreateTableInfo.
+     */
+    public static Map<String, String> addOlapHiddenColumns(List<ColumnDefinition> columns, KeysType keysType,
+            boolean isEnableMergeOnWrite, Map<String, String> properties) {
+        return addOlapHiddenColumns(columns, keysType, isEnableMergeOnWrite, properties, true);
+    }
+
+    /**
+     * Add OLAP hidden columns following the standard create-table rules, optionally skipping row-store
+     * columns when callers have already materialized their own row-store layout.
+     */
+    public static Map<String, String> addOlapHiddenColumns(List<ColumnDefinition> columns, KeysType keysType,
+            boolean isEnableMergeOnWrite, Map<String, String> properties, boolean includeRowStoreColumn) {
+        boolean hasSeqMapping = properties != null && PropertyAnalyzer.hasSeqMapping(properties);
+        if (keysType.equals(KeysType.UNIQUE_KEYS) && !hasSeqMapping) {
+            if (isEnableMergeOnWrite) {
+                columns.add(ColumnDefinition.newDeleteSignColumnDefinition(AggregateType.NONE));
+            } else {
+                columns.add(ColumnDefinition.newDeleteSignColumnDefinition(AggregateType.REPLACE));
+            }
+        }
+
+        if (includeRowStoreColumn) {
+            boolean storeRowColumn = false;
+            List<String> rowStoreColumns = null;
+            if (properties != null) {
+                try {
+                    storeRowColumn = PropertyAnalyzer.analyzeStoreRowColumn(Maps.newHashMap(properties));
+                    rowStoreColumns = PropertyAnalyzer.analyzeRowStoreColumns(Maps.newHashMap(properties),
+                            columns.stream().map(ColumnDefinition::getName).collect(Collectors.toList()));
+                } catch (Exception e) {
+                    throw new AnalysisException(e.getMessage(), e.getCause());
+                }
+            }
+            if (storeRowColumn || (rowStoreColumns != null && !rowStoreColumns.isEmpty())) {
+                if (keysType.equals(KeysType.AGG_KEYS)) {
+                    throw new AnalysisException("Aggregate table can't support row column now");
+                }
+                if (keysType.equals(KeysType.UNIQUE_KEYS)) {
+                    if (isEnableMergeOnWrite) {
+                        columns.add(ColumnDefinition.newRowStoreColumnDefinition(AggregateType.NONE));
+                    } else {
+                        columns.add(ColumnDefinition.newRowStoreColumnDefinition(AggregateType.REPLACE));
+                    }
+                } else {
+                    columns.add(ColumnDefinition.newRowStoreColumnDefinition(null));
+                }
+            }
+        }
+
+        if (Config.enable_hidden_version_column_by_default && keysType.equals(KeysType.UNIQUE_KEYS) && !hasSeqMapping) {
+            if (isEnableMergeOnWrite) {
+                columns.add(ColumnDefinition.newVersionColumnDefinition(AggregateType.NONE));
+            } else {
+                columns.add(ColumnDefinition.newVersionColumnDefinition(AggregateType.REPLACE));
+            }
+        }
+
+        boolean isEnableSkipBitmapColumn = false;
+        if (properties != null) {
+            if (properties.containsKey(PropertyAnalyzer.ENABLE_UNIQUE_KEY_SKIP_BITMAP_COLUMN)
+                    && !(keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite)) {
+                throw new AnalysisException("table property enable_unique_key_skip_bitmap_column can"
+                        + "only be set in merge-on-write unique table.");
+            }
+            if (keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite) {
+                properties = PropertyAnalyzer.addEnableUniqueKeySkipBitmapPropertyIfNotExists(properties);
+                try {
+                    isEnableSkipBitmapColumn = PropertyAnalyzer.analyzeUniqueKeySkipBitmapColumn(
+                            new HashMap<>(properties));
+                } catch (Exception e) {
+                    throw new AnalysisException(e.getMessage(), e.getCause());
+                }
+            }
+        }
+
+        if (isEnableSkipBitmapColumn && keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite) {
+            columns.add(ColumnDefinition.newSkipBitmapColumnDef(AggregateType.NONE));
+        }
+        return properties;
+    }
+
     private void generatedColumnCommonCheck() {
         for (ColumnDefinition column : columns) {
             if (keysType == KeysType.AGG_KEYS && column.getGeneratedColumnDesc().isPresent()
@@ -1125,24 +1219,27 @@ public class CreateTableInfo {
             if (!info.isPresent()) {
                 continue;
             }
-            Expression parsedExpression = info.get().getExpression();
-            checkParsedExpressionInGeneratedColumn(parsedExpression);
-            Expression boundSlotExpression = SlotReplacer.INSTANCE.replace(parsedExpression, columnToSlotReference);
-            Scope scope = new Scope(slots);
-            ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, scope, cascadesContext, false, false);
-            Expression expr;
-            try {
-                expr = analyzer.analyze(boundSlotExpression, new ExpressionRewriteContext(cascadesContext));
-            } catch (AnalysisException e) {
-                throw new AnalysisException("In generated column '" + column.getName() + "', "
-                        + Utils.convertFirstChar(e.getMessage()));
+            try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx,
+                    info.get().getSessionVariables().orElse(null))) {
+                Expression parsedExpression = info.get().getExpression();
+                checkParsedExpressionInGeneratedColumn(parsedExpression);
+                Expression boundSlotExpression = SlotReplacer.INSTANCE.replace(parsedExpression, columnToSlotReference);
+                Scope scope = new Scope(slots);
+                ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, scope, cascadesContext, false, false);
+                Expression expr;
+                try {
+                    expr = analyzer.analyze(boundSlotExpression, new ExpressionRewriteContext(cascadesContext));
+                } catch (AnalysisException e) {
+                    throw new AnalysisException("In generated column '" + column.getName() + "', "
+                            + Utils.convertFirstChar(e.getMessage()));
+                }
+                checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
+                TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
+                ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
+                Expr e = expr.accept(translator, planTranslatorContext);
+                info.get().setExpr(e);
+                exprAndNames.add(new ExprAndName(e.clone(), column.getName()));
             }
-            checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
-            TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
-            ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
-            Expr e = expr.accept(translator, planTranslatorContext);
-            info.get().setExpr(e);
-            exprAndNames.add(new ExprAndName(e.clone(), column.getName()));
         }
 
         // for alter drop column
@@ -1194,6 +1291,8 @@ public class CreateTableInfo {
                 throw new AnalysisException("Generated column does not support subquery.");
             } else if (e instanceof Lambda) {
                 throw new AnalysisException("Generated column does not support lambda.");
+            } else if (e instanceof UnboundVariable) {
+                throw new AnalysisException("Generated column expression cannot contain variable.");
             }
         });
     }
@@ -1201,9 +1300,7 @@ public class CreateTableInfo {
     void checkExpressionInGeneratedColumn(Expression expr, ColumnDefinition column,
             Map<String, ColumnDefinition> nameToColumnDefinition) {
         expr.foreach(e -> {
-            if (e instanceof Variable) {
-                throw new AnalysisException("Generated column expression cannot contain variable.");
-            } else if (e instanceof Slot && nameToColumnDefinition.containsKey(((Slot) e).getName())) {
+            if (e instanceof Slot && nameToColumnDefinition.containsKey(((Slot) e).getName())) {
                 ColumnDefinition columnDefinition = nameToColumnDefinition.get(((Slot) e).getName());
                 if (columnDefinition.getAutoIncInitValue() != -1) {
                     throw new AnalysisException(
@@ -1363,6 +1460,10 @@ public class CreateTableInfo {
 
                 // check inverted index
                 if (column.getType().isVariantType()) {
+                    if (indexDefs.stream().filter(IndexDefinition::isVariantValuesIndex).count() > 1) {
+                        throw new AnalysisException("VARIANT column supports only one values index");
+                    }
+
                     Map<String, List<IndexDefinition>> fieldPatternToIndexDef = new HashMap<>();
                     Map<String, DataType> fieldPatternToDataType = new HashMap<>();
                     for (IndexDefinition indexDef : indexDefs) {
@@ -1628,17 +1729,37 @@ public class CreateTableInfo {
     }
 
     /**
-     * Add hidden columns required by row binlog.
+     * Add hidden columns required by changelog.
      */
-    public void createRowBinlogHiddenColumnsIfNecessary(BinlogConfig binlogConfig) {
-        if (!binlogConfig.isRowFormat()) {
+    public void createChangelogHiddenColumnsIfNecessary(ChangelogConfig changelogConfig) {
+        addChangelogHiddenColumns(columns, keysType, isEnableMergeOnWrite, changelogConfig);
+    }
+
+    /**
+     * Append the hidden columns a changelog table carries. Callers that build the column list
+     * outside the create-table flow (an analyzed MTMV schema) go through here as well, so both
+     * sides of {@code MTMVPlanUtil#checkColumnIfChange} agree on the physical layout.
+     *
+     * <p>Idempotent: a column that is already present is kept once.
+     */
+    public static void addChangelogHiddenColumns(List<ColumnDefinition> columns, KeysType keysType,
+            boolean isEnableMergeOnWrite, ChangelogConfig changelogConfig) {
+        if (!changelogConfig.isEnable()) {
             return;
         }
         if (keysType.equals(KeysType.DUP_KEYS)) {
-            columns.add(ColumnDefinition.newCommitTsoColumnDefinition(AggregateType.NONE));
-            columns.add(ColumnDefinition.newRowLsnColumnDefinition(AggregateType.NONE));
+            addIfAbsent(columns, ColumnDefinition.newCommitTsoColumnDefinition(AggregateType.NONE));
+            addIfAbsent(columns, ColumnDefinition.newRowLsnColumnDefinition(AggregateType.NONE));
         } else if (keysType.equals(KeysType.UNIQUE_KEYS) && isEnableMergeOnWrite) {
-            columns.add(ColumnDefinition.newCommitTsoColumnDefinition(AggregateType.NONE));
+            addIfAbsent(columns, ColumnDefinition.newCommitTsoColumnDefinition(AggregateType.NONE));
+        }
+    }
+
+    private static void addIfAbsent(List<ColumnDefinition> columns, ColumnDefinition columnDefinition) {
+        boolean present = columns.stream()
+                .anyMatch(column -> column.getName().equalsIgnoreCase(columnDefinition.getName()));
+        if (!present) {
+            columns.add(columnDefinition);
         }
     }
 }

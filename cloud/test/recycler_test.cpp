@@ -47,6 +47,8 @@
 #include "common/logging.h"
 #include "common/simple_thread_pool.h"
 #include "common/util.h"
+#include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
 #include "meta-store/blob_message.h"
@@ -417,16 +419,6 @@ static int create_recycle_rowset(TxnKv* txn_kv, StorageVaultAccessor* accessor,
         }
     }
     return 0;
-}
-
-static size_t count_recycle_rowsets(TxnKv* txn_kv) {
-    std::unique_ptr<Transaction> txn;
-    EXPECT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-    std::unique_ptr<RangeGetIterator> it;
-    auto begin_key = recycle_key_prefix(instance_id);
-    auto end_key = recycle_key_prefix(instance_id + '\xff');
-    EXPECT_EQ(txn->get(begin_key, end_key, &it), TxnErrorCode::TXN_OK);
-    return it->size();
 }
 
 static size_t count_recycle_rowsets(TxnKv* txn_kv, int64_t tablet_id) {
@@ -910,15 +902,16 @@ static void create_delete_bitmaps(Transaction* txn, int64_t tablet_id, std::stri
                 std::string val {"test_data"};
                 txn->put(key, val);
             } else {
-                std::string val(1000, 'A');
-                cloud::blob_put(txn, key, val, 0, 300);
+                std::string val(MIN_BLOB_SPLIT_SIZE + 1, 'A');
+                cloud::blob_put(txn, key, val, 0, MIN_BLOB_SPLIT_SIZE);
             }
         }
     }
 }
 
 static int create_tablet(TxnKv* txn_kv, int64_t table_id, int64_t index_id, int64_t partition_id,
-                         int64_t tablet_id, bool is_mow = false, bool has_sequence_col = false) {
+                         int64_t tablet_id, bool is_mow = false, bool has_sequence_col = false,
+                         TabletRolePB tablet_role = TabletRolePB::TABLET_ROLE_DATA) {
     std::unique_ptr<Transaction> txn;
     if (txn_kv->create_txn(&txn) != TxnErrorCode::TXN_OK) {
         return -1;
@@ -926,6 +919,7 @@ static int create_tablet(TxnKv* txn_kv, int64_t table_id, int64_t index_id, int6
     doris::TabletMetaCloudPB tablet_meta;
     tablet_meta.set_tablet_id(tablet_id);
     tablet_meta.set_enable_unique_key_merge_on_write(is_mow);
+    tablet_meta.set_tablet_role(tablet_role);
     if (has_sequence_col) {
         tablet_meta.mutable_schema()->set_sequence_col_idx(1);
     }
@@ -1609,16 +1603,12 @@ TEST(RecyclerTest, recycle_rowsets) {
     check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 1000);
     check_delete_bitmap_file_size(accessor, tablet_id, 1000);
 
-    for (size_t i = 0; i < 10; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
 
     // check rowset does not exist on obj store
     std::unique_ptr<ListIterator> list_iter;
     ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id), &list_iter));
-    for (auto file = list_iter->next(); file.has_value(); file = list_iter->next()) {
-        LOG(INFO) << "file: " << file->path;
-    }
     EXPECT_FALSE(list_iter->has_next());
     // check all recycle rowset kv have been deleted
     std::unique_ptr<Transaction> txn;
@@ -1634,18 +1624,6 @@ TEST(RecyclerTest, recycle_rowsets) {
     // check all versioned delete bitmap kv have been deleted
     check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
     check_delete_bitmap_file_size(accessor, tablet_id, 0);
-}
-
-TEST(RecyclerTest, next_recycle_rowset_tablet_key_overwrites_existing_buffer) {
-    std::string next_key = recycle_rowset_key({instance_id, 10002, "rowset"});
-    ASSERT_EQ(InstanceRecycler::next_recycle_rowset_tablet_key(instance_id, 10002, &next_key), 0);
-
-    std::string_view k1 = next_key;
-    k1.remove_prefix(1);
-    std::vector<std::tuple<std::variant<int64_t, std::string>, int, int>> out;
-    ASSERT_EQ(decode_key(&k1, &out), 0);
-    EXPECT_EQ(std::get<int64_t>(std::get<0>(out[3])), 10003);
-    EXPECT_TRUE(std::get<std::string>(std::get<0>(out[4])).empty());
 }
 
 TEST(RecyclerTest, recycle_rowsets_only_marks_prepare_rowsets_as_recycled) {
@@ -1731,7 +1709,7 @@ TEST(RecyclerTest, recycle_prepare_rowset_aborts_before_delete) {
     constexpr int64_t index_id = 10001;
     constexpr int64_t tablet_id = 10002;
     constexpr int64_t partition_id = 10003;
-    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id), 0);
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id, true), 0);
     ASSERT_EQ(create_prepared_txn(txn_kv.get(), txn_db_id, tablet_id, txn_id), 0);
 
     doris::TabletSchemaCloudPB schema;
@@ -1901,7 +1879,7 @@ TEST(RecyclerTest, recycle_prepare_compaction_job_aborts_before_delete) {
     constexpr int64_t index_id = 11001;
     constexpr int64_t partition_id = 11002;
     constexpr int64_t tablet_id = 11003;
-    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id), 0);
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id, true), 0);
 
     TabletIndexPB tablet_idx;
     ASSERT_EQ(get_tablet_idx(txn_kv.get(), instance_id, tablet_id, tablet_idx), 0);
@@ -1983,9 +1961,12 @@ TEST(RecyclerTest, recycle_prepare_schema_change_job_aborts_before_delete) {
     constexpr int64_t partition_id = 12003;
     constexpr int64_t base_tablet_id = 12004;
     constexpr int64_t new_tablet_id = 12005;
-    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, base_index_id, partition_id, base_tablet_id),
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, base_index_id, partition_id, base_tablet_id,
+                            true),
               0);
-    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, new_index_id, partition_id, new_tablet_id), 0);
+    ASSERT_EQ(
+            create_tablet(txn_kv.get(), table_id, new_index_id, partition_id, new_tablet_id, true),
+            0);
 
     TabletIndexPB base_tablet_idx;
     TabletIndexPB new_tablet_idx;
@@ -2005,6 +1986,7 @@ TEST(RecyclerTest, recycle_prepare_schema_change_job_aborts_before_delete) {
     doris::TabletMetaCloudPB new_tablet_meta;
     new_tablet_meta.set_tablet_id(new_tablet_id);
     new_tablet_meta.set_tablet_state(doris::TabletStatePB::PB_NOTREADY);
+    new_tablet_meta.set_enable_unique_key_merge_on_write(true);
     std::unique_ptr<Transaction> txn;
     ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
     txn->put(meta_tablet_key({instance_id, table_id, new_index_id, partition_id, new_tablet_id}),
@@ -2787,77 +2769,6 @@ TEST(RecyclerTest, recycle_tmp_rowsets_cross_abort_recheck_batch_boundary) {
     EXPECT_FALSE(list_iter->has_next());
 }
 
-TEST(RecyclerTest, recycle_rowsets_tablet_batch_limit_recycles_remaining_in_next_round) {
-    config::retention_seconds = 0;
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_batch_limit");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_batch_limit");
-
-    auto old_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto old_max_rowsets_per_tablet = config::recycle_rowsets_per_tablet_batch_size;
-    auto old_enable_mark = config::enable_mark_delete_rowset_before_recycle;
-    config::instance_recycler_worker_pool_size = 1;
-    config::recycle_rowsets_per_tablet_batch_size = 3;
-    config::enable_mark_delete_rowset_before_recycle = false;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = old_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = old_max_rowsets_per_tablet;
-        config::enable_mark_delete_rowset_before_recycle = old_enable_mark;
-    };
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    constexpr int64_t index_id = 10001;
-    constexpr int64_t first_tablet_id = 10002;
-    constexpr int64_t second_tablet_id = 10020;
-    std::vector<std::string> first_tablet_rowset_ids;
-    for (int i = 0; i < 5; ++i) {
-        auto rowset =
-                create_rowset("recycle_rowsets_batch_limit", first_tablet_id, index_id, 1, schema);
-        first_tablet_rowset_ids.push_back(rowset.rowset_id_v2());
-        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                        RecycleRowsetPB::COMPACT, true),
-                  0);
-    }
-    for (int i = 0; i < 2; ++i) {
-        auto rowset =
-                create_rowset("recycle_rowsets_batch_limit", second_tablet_id, index_id, 1, schema);
-        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                        RecycleRowsetPB::COMPACT, true),
-                  0);
-    }
-
-    ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(accessor->exists(segment_path(first_tablet_id, first_tablet_rowset_ids[i], 0)),
-                  1);
-    }
-    for (int i = 3; i < 5; ++i) {
-        EXPECT_EQ(accessor->exists(segment_path(first_tablet_id, first_tablet_rowset_ids[i], 0)),
-                  0);
-    }
-
-    ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    for (const auto& rowset_id : first_tablet_rowset_ids) {
-        EXPECT_EQ(accessor->exists(segment_path(first_tablet_id, rowset_id, 0)), 1);
-    }
-}
-
 TEST(RecyclerTest, recycle_rowsets_with_data_ref_count) {
     config::retention_seconds = 0;
     auto txn_kv = std::make_shared<MemTxnKv>();
@@ -2949,317 +2860,6 @@ TEST(RecyclerTest, recycle_rowsets_with_data_ref_count) {
     check_delete_bitmap_file_size(accessor, tablet_id, 3);
 }
 
-TEST(RecyclerTest, recycle_rowsets_limit_per_tablet_batch) {
-    config::retention_seconds = 0;
-    auto origin_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto origin_batch_size = config::recycle_rowsets_per_tablet_batch_size;
-    config::instance_recycler_worker_pool_size = 4;
-    config::recycle_rowsets_per_tablet_batch_size = 2;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = origin_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = origin_batch_size;
-    };
-
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_limit_per_tablet_batch");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_limit_per_tablet_batch");
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
-
-    constexpr int index_id = 10001;
-    constexpr int64_t tablet_id0 = 100020;
-    constexpr int64_t tablet_id1 = 100021;
-    for (int64_t tablet_id : {tablet_id0, tablet_id1}) {
-        for (int i = 0; i < 5; ++i) {
-            auto rowset = create_rowset("recycle_rowsets_limit_per_tablet_batch", tablet_id,
-                                        index_id, 1, schema);
-            ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                               RecycleRowsetPB::COMPACT, true));
-        }
-    }
-
-    auto count_recycle_rowsets = [&](int64_t tablet_id) {
-        std::unique_ptr<Transaction> txn;
-        EXPECT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        std::unique_ptr<RangeGetIterator> it;
-        auto begin_key = recycle_rowset_key({instance_id, tablet_id, ""});
-        auto end_key = recycle_rowset_key({instance_id, tablet_id, "\xff"});
-        EXPECT_EQ(txn->get(begin_key, end_key, &it), TxnErrorCode::TXN_OK);
-        return it->size();
-    };
-
-    ASSERT_EQ(recycler.recycle_rowsets(), 0);
-
-    ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    EXPECT_EQ(count_recycle_rowsets(tablet_id0), 1);
-    EXPECT_EQ(count_recycle_rowsets(tablet_id1), 1);
-
-    ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    EXPECT_EQ(count_recycle_rowsets(tablet_id0), 0);
-    EXPECT_EQ(count_recycle_rowsets(tablet_id1), 0);
-}
-
-TEST(RecyclerTest, recycle_rowsets_delete_remaining_rowsets_by_tablet) {
-    config::retention_seconds = 0;
-    auto origin_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto origin_per_tablet_batch_size = config::recycle_rowsets_per_tablet_batch_size;
-    auto origin_delete_batch_size = config::recycle_rowsets_delete_batch_size;
-    config::instance_recycler_worker_pool_size = 4;
-    config::recycle_rowsets_per_tablet_batch_size = 10;
-    config::recycle_rowsets_delete_batch_size = 10;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = origin_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = origin_per_tablet_batch_size;
-        config::recycle_rowsets_delete_batch_size = origin_delete_batch_size;
-    };
-
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_below_batch_threshold");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_below_batch_threshold");
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
-
-    constexpr int64_t index_id = 10001;
-    constexpr int64_t tablet_id0 = 100030;
-    constexpr int64_t tablet_id1 = 100031;
-    for (int64_t tablet_id : {tablet_id0, tablet_id1}) {
-        for (int i = 0; i < 2; ++i) {
-            auto rowset = create_rowset("recycle_rowsets_below_batch_threshold", tablet_id,
-                                        index_id, 1, schema);
-            ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                               RecycleRowsetPB::COMPACT, true));
-        }
-        auto prefix_rowset =
-                create_rowset("recycle_rowsets_below_batch_threshold", tablet_id, index_id, 1,
-                              schema, RowsetStatePB::BEGIN_PARTIAL_UPDATE);
-        ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), prefix_rowset,
-                                           RecycleRowsetPB::COMPACT, true));
-    }
-
-    for (size_t i = 0; i < 10; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
-    std::unique_ptr<ListIterator> list_iter;
-    ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id0), &list_iter));
-    EXPECT_FALSE(list_iter->has_next());
-    ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id1), &list_iter));
-    EXPECT_FALSE(list_iter->has_next());
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id0), 0);
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id1), 0);
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get()), 0);
-}
-
-TEST(RecyclerTest, recycle_rowsets_delete_full_batches_and_leftover_kvs) {
-    config::retention_seconds = 0;
-    auto origin_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto origin_per_tablet_batch_size = config::recycle_rowsets_per_tablet_batch_size;
-    auto origin_delete_batch_size = config::recycle_rowsets_delete_batch_size;
-    config::instance_recycler_worker_pool_size = 1;
-    config::recycle_rowsets_per_tablet_batch_size = 3;
-    config::recycle_rowsets_delete_batch_size = 7;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = origin_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = origin_per_tablet_batch_size;
-        config::recycle_rowsets_delete_batch_size = origin_delete_batch_size;
-    };
-
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_batched_delete");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_batched_delete");
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
-
-    constexpr int64_t index_id = 10001;
-    for (int64_t tablet_id : {100040, 100041, 100042}) {
-        for (int i = 0; i < 2; ++i) {
-            auto rowset =
-                    create_rowset("recycle_rowsets_batched_delete", tablet_id, index_id, 1, schema);
-            ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                               RecycleRowsetPB::COMPACT, true));
-        }
-        auto empty_rowset =
-                create_rowset("recycle_rowsets_batched_delete", tablet_id, index_id, 0, schema);
-        ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), empty_rowset,
-                                           RecycleRowsetPB::COMPACT, true));
-    }
-
-    for (size_t i = 0; i < 3; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
-    std::unique_ptr<ListIterator> list_iter;
-    for (int64_t tablet_id : {100040, 100041, 100042}) {
-        ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id), &list_iter));
-        EXPECT_FALSE(list_iter->has_next());
-    }
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get()), 0);
-}
-
-TEST(RecyclerTest, recycle_rowsets_delete_prefix_rowset_kvs_without_remaining_rowsets) {
-    config::retention_seconds = 0;
-    auto origin_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto origin_per_tablet_batch_size = config::recycle_rowsets_per_tablet_batch_size;
-    auto origin_delete_batch_size = config::recycle_rowsets_delete_batch_size;
-    config::instance_recycler_worker_pool_size = 1;
-    config::recycle_rowsets_per_tablet_batch_size = 10;
-    config::recycle_rowsets_delete_batch_size = 10;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = origin_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = origin_per_tablet_batch_size;
-        config::recycle_rowsets_delete_batch_size = origin_delete_batch_size;
-    };
-
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_prefix_only");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_prefix_only");
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
-
-    constexpr int64_t index_id = 10001;
-    constexpr int64_t tablet_id = 100050;
-    for (int i = 0; i < 3; ++i) {
-        auto rowset = create_rowset("recycle_rowsets_prefix_only", tablet_id, index_id, 1, schema,
-                                    RowsetStatePB::BEGIN_PARTIAL_UPDATE);
-        ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                           RecycleRowsetPB::COMPACT, true));
-    }
-
-    for (size_t i = 0; i < 3; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
-    std::unique_ptr<ListIterator> list_iter;
-    ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id), &list_iter));
-    EXPECT_FALSE(list_iter->has_next());
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get()), 0);
-}
-
-TEST(RecyclerTest, recycle_rowsets_delete_old_empty_resource_id_kvs_with_normal_rowsets) {
-    config::retention_seconds = 0;
-    auto origin_worker_pool_size = config::instance_recycler_worker_pool_size;
-    auto origin_per_tablet_batch_size = config::recycle_rowsets_per_tablet_batch_size;
-    auto origin_delete_batch_size = config::recycle_rowsets_delete_batch_size;
-    config::instance_recycler_worker_pool_size = 4;
-    config::recycle_rowsets_per_tablet_batch_size = 10;
-    config::recycle_rowsets_delete_batch_size = 10;
-    DORIS_CLOUD_DEFER {
-        config::instance_recycler_worker_pool_size = origin_worker_pool_size;
-        config::recycle_rowsets_per_tablet_batch_size = origin_per_tablet_batch_size;
-        config::recycle_rowsets_delete_batch_size = origin_delete_batch_size;
-    };
-
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-
-    InstanceInfoPB instance;
-    instance.set_instance_id(instance_id);
-    auto obj_info = instance.add_obj_info();
-    obj_info->set_id("recycle_rowsets_old_empty_resource_id");
-    obj_info->set_ak(config::test_s3_ak);
-    obj_info->set_sk(config::test_s3_sk);
-    obj_info->set_endpoint(config::test_s3_endpoint);
-    obj_info->set_region(config::test_s3_region);
-    obj_info->set_bucket(config::test_s3_bucket);
-    obj_info->set_prefix("recycle_rowsets_old_empty_resource_id");
-
-    InstanceRecycler recycler(txn_kv, instance, thread_group,
-                              std::make_shared<TxnLazyCommitter>(txn_kv));
-    ASSERT_EQ(recycler.init(), 0);
-    auto accessor = recycler.accessor_map_.begin()->second;
-
-    doris::TabletSchemaCloudPB schema;
-    schema.set_schema_version(1);
-    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
-
-    constexpr int64_t index_id = 10001;
-    constexpr int64_t tablet_id = 100060;
-    for (int i = 0; i < 3; ++i) {
-        auto rowset = create_rowset("recycle_rowsets_old_empty_resource_id", tablet_id, index_id, 1,
-                                    schema);
-        ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
-                                           RecycleRowsetPB::COMPACT, true));
-    }
-    for (int i = 0; i < 2; ++i) {
-        auto old_rowset = create_rowset("", tablet_id, index_id, 0, schema);
-        ASSERT_EQ(0, create_recycle_rowset(txn_kv.get(), accessor.get(), old_rowset,
-                                           RecycleRowsetPB::UNKNOWN, false));
-    }
-
-    for (size_t i = 0; i < 3; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
-    std::unique_ptr<ListIterator> list_iter;
-    ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id), &list_iter));
-    EXPECT_FALSE(list_iter->has_next());
-    EXPECT_EQ(count_recycle_rowsets(txn_kv.get()), 0);
-}
-
 TEST(RecyclerTest, bench_recycle_rowsets) {
     config::retention_seconds = 0;
     auto txn_kv = std::make_shared<MemTxnKv>();
@@ -3323,9 +2923,8 @@ TEST(RecyclerTest, bench_recycle_rowsets) {
     check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 1000);
     check_delete_bitmap_file_size(accessor, tablet_id, 1000);
 
-    for (size_t i = 0; i < 10; i++) {
-        ASSERT_EQ(recycler.recycle_rowsets(), 0);
-    }
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
     ASSERT_EQ(recycler.check_recycle_tasks(), false);
 
     // check rowset does not exist on obj store
@@ -3771,6 +3370,153 @@ TEST(RecyclerTest, recycle_tablet_packed_file_ref_count) {
     std::unique_ptr<ListIterator> list_iter;
     ASSERT_EQ(0, accessor->list_directory(tablet_path_prefix(tablet_id), &list_iter));
     ASSERT_FALSE(list_iter->has_next());
+}
+
+TEST(RecyclerTest, delete_bitmap_collect_shard_keys) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view kResourceId = "delete_bitmap_shard_keys";
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    auto obj_info = instance.add_obj_info();
+    obj_info->set_id(std::string(kResourceId));
+    obj_info->set_ak(config::test_s3_ak);
+    obj_info->set_sk(config::test_s3_sk);
+    obj_info->set_endpoint(config::test_s3_endpoint);
+    obj_info->set_region(config::test_s3_region);
+    obj_info->set_bucket(config::test_s3_bucket);
+    obj_info->set_prefix(std::string(kResourceId));
+
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    constexpr int64_t tablet_id = 50001;
+    const std::string rowset_id = "rowset_for_delete_bitmap";
+
+    // Build a delete bitmap storage stored in FDB whose serialized value is
+    // large enough to be split into multiple KVs (shards).
+    DeleteBitmapStoragePB storage;
+    storage.set_store_in_fdb(true);
+    auto* delete_bitmap = storage.mutable_delete_bitmap();
+    delete_bitmap->add_rowset_ids(rowset_id);
+    delete_bitmap->add_segment_ids(0);
+    delete_bitmap->add_versions(1);
+    // The serialized value exceeds the default blob split size (90KB), so it is
+    // stored as multiple shard KVs.
+    delete_bitmap->add_segment_delete_bitmaps(std::string(200 * 1000, 'x'));
+
+    std::string dbm_key = versioned::meta_delete_bitmap_key({instance_id, tablet_id, rowset_id});
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    cloud::blob_put(txn.get(), dbm_key, storage, 0);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    // Collect the actual shard keys to compare against.
+    std::vector<std::string> expected_keys;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::unique_ptr<RangeGetIterator> it;
+    std::string begin_key = dbm_key;
+    std::string end_key = dbm_key;
+    encode_int64(INT64_MAX, &end_key);
+    while (it == nullptr || it->more()) {
+        ASSERT_EQ(txn->get(begin_key, end_key, &it), TxnErrorCode::TXN_OK);
+        while (it->has_next()) {
+            auto [k, _] = it->next();
+            expected_keys.emplace_back(k.data(), k.size());
+        }
+        begin_key = it->next_begin_key();
+    }
+    ASSERT_GT(expected_keys.size(), 1);
+
+    // Collect shard keys and verify to_pb still works afterwards.
+    std::vector<std::string> keys;
+    InstanceRecycler::DeleteBitmapStorageType storage_type =
+            InstanceRecycler::DeleteBitmapStorageType::NOT_FOUND;
+    ASSERT_EQ(0, recycler.decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rowset_id,
+                                                                         &storage_type, &keys));
+
+    // The value is split into several shard keys and all of them are returned.
+    EXPECT_EQ(keys, expected_keys);
+    EXPECT_GT(keys.size(), 1);
+    // to_pb succeeded after collecting keys: function returned 0 and resolved IN_FDB.
+    EXPECT_EQ(storage_type, InstanceRecycler::DeleteBitmapStorageType::IN_FDB);
+}
+
+static void check_interrupted_tablet_scan(bool recycle_index) {
+    auto retention_seconds = config::retention_seconds;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = retention_seconds;
+    };
+    config::retention_seconds = 0;
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    constexpr int64_t table_id = 10000, index_id = 10001, partition_id = 10002;
+    constexpr int64_t first_tablet = 10100, second_tablet = 10101;
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, first_tablet), 0);
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, second_tablet), 0);
+    std::string parent_key;
+    if (recycle_index) {
+        ASSERT_EQ(create_recycle_index(txn_kv.get(), table_id, index_id), 0);
+        parent_key = recycle_index_key({instance_id, index_id});
+    } else {
+        ASSERT_EQ(create_recycle_partiton(txn_kv.get(), table_id, partition_id, {index_id}), 0);
+        parent_key = recycle_partition_key({instance_id, partition_id});
+    }
+    auto recycle = [recycle_index](InstanceRecycler& recycler) {
+        return recycle_index ? recycler.recycle_indexes() : recycler.recycle_partitions();
+    };
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    auto committer = std::make_shared<TxnLazyCommitter>(txn_kv);
+    {
+        InstanceRecycler recycler(txn_kv, instance, thread_group, committer);
+        ASSERT_EQ(recycler.init(), 0);
+        auto* sp = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard page_size, stop;
+        DORIS_CLOUD_DEFER {
+            sp->disable_processing();
+        };
+        sp->set_call_back(
+                "memkv::Transaction::get", [](auto&& args) { *try_any_cast<int*>(args[0]) = 1; },
+                &page_size);
+        sp->set_call_back(
+                "InstanceRecycler::recycle_tablets.before_commit", [&](auto&&) { recycler.stop(); },
+                &stop);
+        sp->enable_processing();
+        EXPECT_EQ(recycle(recycler), -1);
+    }
+
+    auto first_meta =
+            meta_tablet_key({instance_id, table_id, index_id, partition_id, first_tablet});
+    auto second_meta =
+            meta_tablet_key({instance_id, table_id, index_id, partition_id, second_tablet});
+    auto stats = stats_tablet_key({instance_id, table_id, index_id, partition_id, second_tablet});
+    auto job = job_tablet_key({instance_id, table_id, index_id, partition_id, second_tablet});
+    std::unique_ptr<Transaction> txn;
+    std::string val;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(txn->get(first_meta, &val), TxnErrorCode::TXN_KEY_NOT_FOUND);
+    for (const auto& key : {second_meta, stats, job, parent_key}) {
+        EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_OK) << hex(key);
+    }
+
+    InstanceRecycler successor(txn_kv, instance, thread_group, committer);
+    ASSERT_EQ(successor.init(), 0);
+    ASSERT_EQ(recycle(successor), 0);
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (const auto& key : {second_meta, stats, job, parent_key}) {
+        EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_KEY_NOT_FOUND) << hex(key);
+    }
+}
+
+TEST(RecyclerTest, interrupted_index_tablet_scan) {
+    check_interrupted_tablet_scan(true);
+}
+
+TEST(RecyclerTest, interrupted_partition_tablet_scan) {
+    check_interrupted_tablet_scan(false);
 }
 
 TEST(RecyclerTest, recycle_indexes) {
@@ -5629,6 +5375,321 @@ TEST(CheckerTest, normal_inverted_check) {
     ASSERT_EQ(checker.do_inverted_check(), 0);
 }
 
+// A checker of an instance whose storage vaults are the mock vaults added by each test
+class InvertedCheckTest : public testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(txn_kv->init(), 0);
+        InstanceInfoPB instance;
+        instance.set_instance_id(instance_id);
+        ASSERT_EQ(checker.init(instance), 0);
+    }
+
+    std::shared_ptr<MockAccessor> add_vault(const std::string& id,
+                                            std::optional<StorageRoot> root = std::nullopt) {
+        auto vault = root ? std::make_shared<MockAccessor>("mock://" + id, *root)
+                          : std::make_shared<MockAccessor>("mock://" + id);
+        checker.TEST_add_accessor(id, vault);
+        return vault;
+    }
+
+    int64_t num_scanned() {
+        return read_status_bvar_value("checker", "num_inverted_scanned", instance_id);
+    }
+    int64_t num_leaks() {
+        return read_status_bvar_value("checker", "num_inverted_check_failed", instance_id);
+    }
+
+    std::shared_ptr<MemTxnKv> txn_kv = std::make_shared<MemTxnKv>();
+    InstanceChecker checker {txn_kv, instance_id};
+};
+
+// Puts the data objects of `from` into `to`, as storage seen by both vaults
+static void copy_data_objects(StorageVaultAccessor* from, StorageVaultAccessor* to) {
+    std::unique_ptr<ListIterator> list_iter;
+    ASSERT_EQ(from->list_directory("data", &list_iter), 0);
+    for (auto file = list_iter->next(); file.has_value(); file = list_iter->next()) {
+        ASSERT_EQ(to->put_file(file->path, ""), 0);
+    }
+}
+
+TEST_F(InvertedCheckTest, multi_vault) {
+    auto vault1 = add_vault("vault1");
+    auto vault2 = add_vault("vault2");
+    for (int t = 10001; t <= 10010; ++t) {
+        for (int v = 0; v < 3; ++v) {
+            create_committed_rowset(txn_kv.get(), vault1.get(), "vault1", t, v, t * 2, 1, 0);
+        }
+    }
+    for (int t = 10011; t <= 10020; ++t) {
+        for (int v = 0; v < 3; ++v) {
+            create_committed_rowset(txn_kv.get(), vault2.get(), "vault2", t, v, t * 2, 1, 0);
+        }
+    }
+    // Objects of both vaults are checked
+    ASSERT_EQ(checker.do_inverted_check(), 0);
+    ASSERT_EQ(num_scanned(), 60);
+    ASSERT_EQ(num_leaks(), 0);
+
+    // A leaked segment in each vault: one of a tablet without rowsets, one listed after the live
+    // rowsets of its tablet ("zzz" sorts after the numeric test rowset ids)
+    ASSERT_EQ(vault1->put_file(segment_path(10030, next_rowset_id(), 0), ""), 0);
+    ASSERT_EQ(vault2->put_file(segment_path(10015, "zzz", 0), ""), 0);
+    ASSERT_EQ(checker.do_inverted_check(), 1);
+    ASSERT_EQ(num_scanned(), 62);
+    ASSERT_EQ(num_leaks(), 2);
+}
+
+TEST_F(InvertedCheckTest, same_location_once) {
+    // Two resources backed by the same storage location
+    auto accessor = add_vault("vault1");
+    checker.TEST_add_accessor("vault2", accessor);
+    for (int t = 10001; t <= 10010; ++t) {
+        create_committed_rowset(txn_kv.get(), accessor.get(), "vault1", t, 0, t * 2, 1, 0);
+    }
+    ASSERT_EQ(accessor->put_file(segment_path(10030, next_rowset_id(), 0), ""), 0);
+    ASSERT_EQ(checker.do_inverted_check(), 1);
+    ASSERT_EQ(num_scanned(), 11);
+    ASSERT_EQ(num_leaks(), 1);
+}
+
+TEST_F(InvertedCheckTest, segment_in_another_vault_is_leak) {
+    auto vault1 = add_vault("vault1");
+    auto vault2 = add_vault("vault2");
+    // Vaults 3 and 4 address the same paths with different credentials, so both are listed
+    StorageRoot root {.container = "bucket", .prefix = "p"};
+    auto vault3 = add_vault("vault3", root);
+    auto vault4 = add_vault("vault4", root);
+    create_committed_rowset(txn_kv.get(), vault1.get(), "vault1", 10001, 0, 20002, 1, 0);
+    create_committed_rowset(txn_kv.get(), vault3.get(), "vault3", 10002, 0, 20004, 1, 0);
+    // A copy of a vault1 segment in vault2 is not covered by its rowset
+    copy_data_objects(vault1.get(), vault2.get());
+    // A vault3 segment listed through vault4 is in the storage of its rowset
+    copy_data_objects(vault3.get(), vault4.get());
+
+    ASSERT_EQ(checker.do_inverted_check(), 1);
+    ASSERT_EQ(num_scanned(), 4);
+    ASSERT_EQ(num_leaks(), 1);
+}
+
+TEST_F(InvertedCheckTest, list_error_does_not_stop_other_vaults) {
+    auto vault1 = add_vault("vault1");
+    auto vault2 = add_vault("vault2");
+    create_committed_rowset(txn_kv.get(), vault2.get(), "vault2", 10001, 0, 20002, 1, 0);
+    ASSERT_EQ(vault2->put_file(segment_path(10030, next_rowset_id(), 0), ""), 0);
+
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "MockAccessor::list_directory",
+            [&](auto&& args) {
+                if (try_any_cast<MockAccessor*>(args[0]) == vault1.get()) {
+                    *try_any_cast_ret<int>(args) = {-1, true};
+                }
+            },
+            &guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    // vault2 is checked whichever vault is listed first, its leak is the result
+    ASSERT_EQ(checker.do_inverted_check(), 1);
+    ASSERT_EQ(num_scanned(), 2);
+    ASSERT_EQ(num_leaks(), 1);
+}
+
+TEST_F(InvertedCheckTest, orphans_in_both_listing_orders) {
+    auto accessor = add_vault("1");
+    // Tablet 10001: a live rowset listed before two orphans ("zzz*" sort after the numeric test
+    // rowset ids), the orphans are checked against the cached rowsets of the tablet
+    create_committed_rowset(txn_kv.get(), accessor.get(), "1", 10001, 0, 20002, 1, 0);
+    ASSERT_EQ(accessor->put_file(segment_path(10001, "zzz1", 0), ""), 0);
+    ASSERT_EQ(accessor->put_file(segment_path(10001, "zzz2", 0), ""), 0);
+    // Tablet 10002: an orphan listed before the live rowset ("0000" sorts first), the orphan loads
+    // the rowsets of the tablet and the live rowset is checked against the cache
+    create_committed_rowset(txn_kv.get(), accessor.get(), "1", 10002, 0, 20004, 1, 0);
+    ASSERT_EQ(accessor->put_file(segment_path(10002, "0000", 0), ""), 0);
+
+    ASSERT_EQ(checker.do_inverted_check(), 1);
+    ASSERT_EQ(num_scanned(), 5);
+    ASSERT_EQ(num_leaks(), 3);
+}
+
+TEST_F(InvertedCheckTest, rowset_meta_read_error_is_not_leak) {
+    auto accessor = add_vault("1");
+    for (int v = 0; v < 2; ++v) {
+        create_committed_rowset(txn_kv.get(), accessor.get(), "1", 10001, v, 20002, 1, 0);
+    }
+
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "InstanceChecker::do_inverted_check.get_rowsets_err",
+            [](auto&& args) { *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_CONFLICT; },
+            &guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    // Failing to read the rowsets of the tablet is an error for each of its objects, never a leak
+    ASSERT_EQ(checker.do_inverted_check(), -1);
+    ASSERT_EQ(num_scanned(), 2);
+    ASSERT_EQ(num_leaks(), 0);
+}
+
+TEST_F(InvertedCheckTest, rowset_committed_during_scan_is_not_leak) {
+    auto accessor = add_vault("1");
+    create_committed_rowset(txn_kv.get(), accessor.get(), "1", 10001, 0, 20002, 1, 0);
+    // The segment of rowset "zzz" is uploaded, and its meta commits after the checker loaded the
+    // rowsets of the tablet for the first object ("zzz" sorts after the numeric rowset ids)
+    ASSERT_EQ(accessor->put_file(segment_path(10001, "zzz", 0), ""), 0);
+
+    int rowset_reads = 0;
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "InstanceChecker::do_inverted_check.get_rowsets_err",
+            [&](auto&& args) {
+                if (++rowset_reads != 1) {
+                    return;
+                }
+                doris::RowsetMetaCloudPB rowset;
+                rowset.set_rowset_id(0);
+                rowset.set_rowset_id_v2("zzz");
+                rowset.set_tablet_id(10001);
+                rowset.set_num_segments(1);
+                rowset.set_resource_id("1");
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                txn->put(meta_rowset_key({instance_id, 10001, 1}), rowset.SerializeAsString());
+                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+            },
+            &guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    // The rowset missing from the cache is read again and found, so it is not a leak
+    ASSERT_EQ(checker.do_inverted_check(), 0);
+    ASSERT_EQ(rowset_reads, 2);
+    ASSERT_EQ(num_scanned(), 2);
+    ASSERT_EQ(num_leaks(), 0);
+}
+
+TEST_F(InvertedCheckTest, stops_when_stopped) {
+    auto accessor = add_vault("1");
+    for (int v = 0; v < 3; ++v) {
+        create_committed_rowset(txn_kv.get(), accessor.get(), "1", 10001, v, 20002, 1, 0);
+    }
+
+    // The checker is stopped while the rowsets of the first object's tablet are being read
+    int rowset_reads = 0;
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "InstanceChecker::do_inverted_check.get_rowsets_err",
+            [&](auto&& args) {
+                ++rowset_reads;
+                checker.stop();
+            },
+            &guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    // No more objects are checked, so no more rowset reads are started
+    ASSERT_EQ(checker.do_inverted_check(), -1);
+    ASSERT_EQ(rowset_reads, 1);
+    ASSERT_EQ(num_scanned(), 1);
+    ASSERT_EQ(num_leaks(), 0);
+}
+
+#ifdef ENABLE_HDFS_STORAGE_VAULT
+TEST(HdfsAccessorLocationTest, location) {
+    auto make_info = [](const std::string& fs_name, const std::string& prefix) {
+        HdfsVaultInfo info;
+        info.set_prefix(prefix);
+        info.mutable_build_conf()->set_fs_name(fs_name);
+        return info;
+    };
+    // No init and no HDFS needed: the location only depends on the configuration. It lives here
+    // because hdfs_accessor_test skips everything without a test HDFS.
+    auto info1 = make_info("hdfs://nn1:8020", "p1");
+    auto info1_again = make_info("hdfs://nn1:8020", "p1");
+    auto info2 = make_info("hdfs://nn1:8020", "p2");
+    auto info3 = make_info("hdfs://nn2:8020", "p1");
+    HdfsAccessor accessor1(info1);
+    HdfsAccessor accessor1_again(info1_again);
+    HdfsAccessor accessor2(info2);
+    HdfsAccessor accessor3(info3);
+
+    EXPECT_EQ(accessor1.uri(), "hdfs://nn1:8020/p1");
+    EXPECT_EQ(accessor1.location(), "hdfs://nn1:8020\n/p1");
+    EXPECT_EQ(accessor1.location(), accessor1_again.location());
+    EXPECT_NE(accessor1.location(), accessor2.location());
+    EXPECT_NE(accessor1.location(), accessor3.location());
+
+    // HA: the same logical nameservice and prefix resolve through each vault's hdfs_confs
+    auto make_ha_info = [&](std::vector<std::pair<std::string, std::string>> confs) {
+        auto info = make_info("hdfs://ns", "/warehouse");
+        for (auto& [key, value] : confs) {
+            auto* conf = info.mutable_build_conf()->add_hdfs_confs();
+            conf->set_key(key);
+            conf->set_value(value);
+        }
+        return info;
+    };
+    auto cluster_a = make_ha_info({{"dfs.ha.namenodes.ns", "nn1,nn2"},
+                                   {"dfs.namenode.rpc-address.ns.nn1", "a1:8020"},
+                                   {"dfs.namenode.rpc-address.ns.nn2", "a2:8020"}});
+    auto cluster_a_reordered = make_ha_info({{"dfs.namenode.rpc-address.ns.nn2", "a2:8020"},
+                                             {"dfs.ha.namenodes.ns", "nn1,nn2"},
+                                             {"dfs.namenode.rpc-address.ns.nn1", "a1:8020"}});
+    auto cluster_b = make_ha_info({{"dfs.ha.namenodes.ns", "nn1,nn2"},
+                                   {"dfs.namenode.rpc-address.ns.nn1", "b1:8020"},
+                                   {"dfs.namenode.rpc-address.ns.nn2", "b2:8020"}});
+    HdfsAccessor accessor_a(cluster_a);
+    HdfsAccessor accessor_a_reordered(cluster_a_reordered);
+    HdfsAccessor accessor_b(cluster_b);
+    EXPECT_EQ(accessor_a.uri(), accessor_b.uri());
+    EXPECT_NE(accessor_a.location(), accessor_b.location());
+    // The confs are kept in order, a different order may resolve differently and is listed again
+    EXPECT_NE(accessor_a.location(), accessor_a_reordered.location());
+    // The root ignores the confs and fs_name, which has aliases (host, FQDN, IP, nameservice)
+    EXPECT_EQ(accessor_a.root(), accessor_b.root());
+    EXPECT_EQ(accessor_a.root(), (StorageRoot {.container = "", .prefix = "warehouse"}));
+    EXPECT_EQ(accessor1.root(), accessor3.root());
+    EXPECT_NE(accessor1.root(), accessor2.root());
+
+    // fs_name and prefix do not merge: same uri, different directories
+    auto info_split_1 = make_info("hdfs://ns/a", "b");
+    auto info_split_2 = make_info("hdfs://ns", "a/b");
+    HdfsAccessor accessor_split_1(info_split_1);
+    HdfsAccessor accessor_split_2(info_split_2);
+    EXPECT_EQ(accessor_split_1.uri(), accessor_split_2.uri());
+    EXPECT_NE(accessor_split_1.location(), accessor_split_2.location());
+
+    // A repeated key is kept with all its values in order: which one takes effect depends on the
+    // HDFS client, so neither value is dropped
+    auto repeated = make_ha_info({{"dfs.ha.namenodes.ns", "nn1,nn2"},
+                                  {"dfs.namenode.rpc-address.ns.nn1", "a1:8020"},
+                                  {"dfs.namenode.rpc-address.ns.nn2", "a2:8020"},
+                                  {"dfs.namenode.rpc-address.ns.nn1", "b1:8020"}});
+    auto repeated_reversed = make_ha_info({{"dfs.ha.namenodes.ns", "nn1,nn2"},
+                                           {"dfs.namenode.rpc-address.ns.nn1", "b1:8020"},
+                                           {"dfs.namenode.rpc-address.ns.nn2", "a2:8020"},
+                                           {"dfs.namenode.rpc-address.ns.nn1", "a1:8020"}});
+    HdfsAccessor accessor_repeated(repeated);
+    HdfsAccessor accessor_repeated_reversed(repeated_reversed);
+    EXPECT_NE(accessor_repeated.location(), accessor_a.location());
+    EXPECT_NE(accessor_repeated.location(), accessor_repeated_reversed.location());
+}
+#endif
+
 // TODO(Xiaocc): We need one mocked accessor which provides one async stream like list function
 // to do the following test
 TEST(CheckerTest, DISABLED_abnormal_inverted_check) {
@@ -6423,6 +6484,318 @@ TEST(CheckerTest, do_inspect) {
     }
 }
 
+TEST(CheckerTest, delete_bitmap_orphan_check_reverse_first_missing) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0); // useless but required
+    rowset.set_rowset_id_v2("present");
+    txn->put(meta_rowset_key({instance_id, 30, 2}), rowset.SerializeAsString());
+    txn->put(meta_delete_bitmap_key({instance_id, 30, "present", 100, 0}), "bitmap");
+    txn->put(meta_delete_bitmap_key({instance_id, 20, "missing", 8, 0}), "bitmap");
+    auto missing_key = meta_delete_bitmap_key({instance_id, 20, "missing", 9, 2});
+    blob_put(txn.get(), missing_key, std::string(MIN_BLOB_SPLIT_SIZE + 1, 'A'), 0,
+             MIN_BLOB_SPLIT_SIZE);
+    // A failure here would mean the scan continued after finding the first missing rowset.
+    txn->put(meta_rowset_key({instance_id, 10, 2}), "malformed rowset");
+    txn->put(meta_delete_bitmap_key({instance_id, 10, "older", 1000, 0}), "bitmap");
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 0, &result);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_EQ(result.tablet_id, 20);
+    EXPECT_EQ(result.rowset_id, "missing");
+    EXPECT_EQ(result.version, 9);
+    EXPECT_EQ(result.segment_id, 2);
+    EXPECT_EQ(result.key, encode_blob_key(missing_key, 0, 1));
+    EXPECT_EQ(result.scanned_kvs, 2);
+    EXPECT_FALSE(result.range_exhausted);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_pagination_scope_and_limit) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0); // useless but required
+    rowset.set_rowset_id_v2("present");
+    txn->put(meta_rowset_key({instance_id, 20, 2}), rowset.SerializeAsString());
+    for (int64_t version = 1; version <= 300; ++version) {
+        txn->put(meta_delete_bitmap_key({instance_id, 20, "present", version, 0}), "bitmap");
+    }
+    txn->put(meta_delete_bitmap_key({instance_id, 10, "missing", 1, 0}), "bitmap");
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 4, &result);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(result.key.empty());
+    EXPECT_EQ(result.scanned_kvs, 4);
+    EXPECT_FALSE(result.range_exhausted);
+
+    std::tie(code, msg) = check_delete_bitmap_orphan(txn_kv, instance_id, 20, 0, &result);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(result.key.empty());
+    EXPECT_EQ(result.scanned_kvs, 300);
+    EXPECT_TRUE(result.range_exhausted);
+
+    std::tie(code, msg) = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 0, &result);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_EQ(result.tablet_id, 10);
+    EXPECT_EQ(result.scanned_kvs, 301);
+    EXPECT_FALSE(result.range_exhausted);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_retry_bitmap_read) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0); // useless but required
+    rowset.set_rowset_id_v2("present");
+    txn->put(meta_rowset_key({instance_id, 20, 1}), rowset.SerializeAsString());
+    txn->put(meta_delete_bitmap_key({instance_id, 20, "present", 1, 0}), "bitmap");
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    bool injected = false;
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back("check_delete_bitmap_orphan::get_bitmap");
+    };
+    sp->set_call_back("check_delete_bitmap_orphan::get_bitmap", [&](auto&& args) {
+        if (injected) {
+            return;
+        }
+        injected = true;
+        *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_TOO_OLD;
+        std::unique_ptr<Transaction> writer;
+        ASSERT_EQ(txn_kv->create_txn(&writer), TxnErrorCode::TXN_OK);
+        writer->put(meta_delete_bitmap_key({instance_id, 30, "new_missing", 1, 0}), "bitmap");
+        ASSERT_EQ(writer->commit(), TxnErrorCode::TXN_OK);
+    });
+    sp->enable_processing();
+
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 1, &result);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(injected);
+    EXPECT_EQ(result.tablet_id, 30);
+    EXPECT_EQ(result.rowset_id, "new_missing");
+    EXPECT_EQ(result.scanned_kvs, 1);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_retry_rowsets_revalidates_current_key) {
+    for (bool remove_bitmap : {false, true}) {
+        SCOPED_TRACE(remove_bitmap);
+        auto txn_kv = std::make_shared<MemTxnKv>();
+        ASSERT_EQ(txn_kv->init(), 0);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        InstanceInfoPB instance;
+        instance.set_instance_id(instance_id);
+        txn->put(instance_key({instance_id}), instance.SerializeAsString());
+        RowsetMetaCloudPB rowset;
+        rowset.set_rowset_id(0); // useless but required
+        rowset.set_rowset_id_v2("present");
+        txn->put(meta_rowset_key({instance_id, 30, 1}), rowset.SerializeAsString());
+        txn->put(meta_delete_bitmap_key({instance_id, 30, "present", 1, 0}), "bitmap");
+        rowset.set_rowset_id_v2("unrelated");
+        txn->put(meta_rowset_key({instance_id, 20, 1}), rowset.SerializeAsString());
+        auto retry_key = meta_delete_bitmap_key({instance_id, 20, "pending", 1, 0});
+        txn->put(retry_key, "bitmap");
+        txn->put(meta_delete_bitmap_key({instance_id, 10, "missing", 1, 0}), "bitmap");
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        bool injected = false;
+        auto* sp = SyncPoint::get_instance();
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("check_delete_bitmap_orphan::get_rowsets");
+        };
+        sp->set_call_back("check_delete_bitmap_orphan::get_rowsets", [&](auto&& args) {
+            auto key = *try_any_cast<std::string_view*>(args[1]);
+            if (injected || key != retry_key) {
+                return;
+            }
+            injected = true;
+            *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_TOO_OLD;
+            std::unique_ptr<Transaction> writer;
+            ASSERT_EQ(txn_kv->create_txn(&writer), TxnErrorCode::TXN_OK);
+            if (remove_bitmap) {
+                writer->remove(retry_key);
+            } else {
+                rowset.set_rowset_id_v2("pending");
+                writer->put(meta_rowset_key({instance_id, 20, 2}), rowset.SerializeAsString());
+            }
+            ASSERT_EQ(writer->commit(), TxnErrorCode::TXN_OK);
+        });
+        sp->enable_processing();
+
+        DeleteBitmapOrphanCheckResult result;
+        int64_t max_scan_keys = remove_bitmap ? 2 : 3;
+        auto [code, msg] =
+                check_delete_bitmap_orphan(txn_kv, instance_id, 0, max_scan_keys, &result);
+        ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+        EXPECT_TRUE(injected);
+        EXPECT_EQ(result.tablet_id, 10);
+        EXPECT_EQ(result.rowset_id, "missing");
+        EXPECT_EQ(result.scanned_kvs, max_scan_keys);
+        EXPECT_FALSE(result.range_exhausted);
+    }
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_http_validation_and_result) {
+    // Standalone controllers have no peer socket; model an active server request explicitly.
+    class ConnectedController : public brpc::Controller {
+    public:
+        bool IsCanceled() const override { return false; }
+    };
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    RecyclerServiceImpl service(txn_kv, nullptr, nullptr, nullptr);
+    for (const auto* query :
+         {"", "instance_id=test&tablet_id=1x", "instance_id=test&tablet_id=9223372036854775807",
+          "instance_id=test&max_scan_keys=-1", "instance_id=test&max_scan_keys="}) {
+        brpc::Controller cntl;
+        cntl.http_request().uri() = std::string("/check_delete_bitmap_orphan?") + query;
+        EXPECT_EQ(process_check_delete_bitmap_orphan(&service, &cntl).status_code, 400);
+    }
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    txn->put(meta_delete_bitmap_key({instance_id, 10, "missing", 9, 2}), "bitmap");
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    ConnectedController cntl;
+    cntl.http_request().uri() = "/check_delete_bitmap_orphan?instance_id=" + instance_id;
+    auto response = process_check_delete_bitmap_orphan(&service, &cntl);
+    ASSERT_EQ(response.status_code, 200);
+    rapidjson::Document body;
+    body.Parse(response.body.c_str());
+    ASSERT_FALSE(body.HasParseError());
+    EXPECT_STREQ(body["result"]["status"].GetString(), "suspected_orphan");
+    EXPECT_EQ(body["result"]["tablet_id"].GetInt64(), 10);
+    EXPECT_EQ(body["result"]["scanned_kvs"].GetInt64(), 1);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_http_cancelled_before_scan) {
+    class CancelledController : public brpc::Controller {
+    public:
+        bool IsCanceled() const override { return true; }
+    };
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    RecyclerServiceImpl service(txn_kv, nullptr, nullptr, nullptr);
+    CancelledController cntl;
+    cntl.http_request().uri() = "/check_delete_bitmap_orphan?instance_id=" + instance_id;
+    auto response = process_check_delete_bitmap_orphan(&service, &cntl);
+    ASSERT_EQ(response.status_code, 200);
+    rapidjson::Document body;
+    body.Parse(response.body.c_str());
+    ASSERT_FALSE(body.HasParseError());
+    EXPECT_STREQ(body["result"]["status"].GetString(), "cancelled");
+    EXPECT_EQ(body["result"]["scanned_kvs"].GetInt64(), 0);
+    EXPECT_FALSE(body["result"]["range_exhausted"].GetBool());
+    EXPECT_EQ(txn_kv->get_count_, 0);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_cancelled_during_instance_read) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    DeleteBitmapOrphanCheckResult result;
+    // Cancel as soon as the instance read completes, even though the instance is missing.
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 0, &result,
+                                                  [&] { return txn_kv->get_count_ > 0; });
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_EQ(result.scanned_kvs, 0);
+    EXPECT_FALSE(result.range_exhausted);
+    EXPECT_EQ(txn_kv->get_count_, 1);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_cancelled_during_bitmap_scan) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0); // useless but required
+    rowset.set_rowset_id_v2("present");
+    txn->put(meta_rowset_key({instance_id, 20, 2}), rowset.SerializeAsString());
+    for (int64_t version = 1; version <= 3; ++version) {
+        txn->put(meta_delete_bitmap_key({instance_id, 20, "present", version, 0}), "bitmap");
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 0, &result,
+                                                  [&] { return result.scanned_kvs >= 2; });
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_EQ(result.scanned_kvs, 2);
+    EXPECT_TRUE(result.key.empty());
+    EXPECT_FALSE(result.range_exhausted);
+}
+
+TEST(CheckerTest, delete_bitmap_orphan_check_cancelled_during_rowset_scan) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0); // useless but required
+    rowset.set_rowset_id_v2("present");
+    txn->put(meta_rowset_key({instance_id, 20, 1}), rowset.SerializeAsString());
+    txn->put(meta_rowset_key({instance_id, 20, 2}), "malformed rowset");
+    txn->put(meta_delete_bitmap_key({instance_id, 20, "present", 1, 0}), "bitmap");
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    bool cancelled = false;
+    int range_reads = 0;
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back("memkv::Transaction::get");
+    };
+    sp->set_call_back("memkv::Transaction::get", [&](auto&&) {
+        // The first range read fetches bitmaps; the second fetches rowset metadata.
+        if (++range_reads == 2) {
+            cancelled = true;
+        }
+    });
+    sp->enable_processing();
+
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] = check_delete_bitmap_orphan(txn_kv, instance_id, 0, 0, &result,
+                                                  [&] { return cancelled; });
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_EQ(result.scanned_kvs, 1);
+    EXPECT_TRUE(result.key.empty());
+    EXPECT_FALSE(result.range_exhausted);
+}
+
 TEST(CheckerTest, delete_bitmap_inverted_check_normal) {
     // normal case, all delete bitmaps belong to a rowset
     auto txn_kv = std::make_shared<MemTxnKv>();
@@ -6467,8 +6840,9 @@ TEST(CheckerTest, delete_bitmap_inverted_check_normal) {
                 // delete bitmaps may be spilitted into mulitiple KVs if too large
                 auto delete_bitmap_key =
                         meta_delete_bitmap_key({instance_id, tablet_id, rowset_id, ver, 0});
-                std::string delete_bitmap_val(1000, 'A');
-                cloud::blob_put(txn.get(), delete_bitmap_key, delete_bitmap_val, 0, 300);
+                std::string delete_bitmap_val(MIN_BLOB_SPLIT_SIZE + 1, 'A');
+                cloud::blob_put(txn.get(), delete_bitmap_key, delete_bitmap_val, 0,
+                                MIN_BLOB_SPLIT_SIZE);
             }
         }
         if (is_last_tablet) {
@@ -6700,8 +7074,9 @@ TEST(CheckerTest, delete_bitmap_inverted_check_abnormal) {
                 // delete bitmaps may be spilitted into mulitiple KVs if too large
                 auto delete_bitmap_key =
                         meta_delete_bitmap_key({instance_id, tablet_id, rowset_id, ver, 0});
-                std::string delete_bitmap_val(1000, 'A');
-                cloud::blob_put(txn.get(), delete_bitmap_key, delete_bitmap_val, 0, 300);
+                std::string delete_bitmap_val(MIN_BLOB_SPLIT_SIZE + 1, 'A');
+                cloud::blob_put(txn.get(), delete_bitmap_key, delete_bitmap_val, 0,
+                                MIN_BLOB_SPLIT_SIZE);
             }
         }
     }
@@ -7242,6 +7617,139 @@ TEST(CheckerTest, do_restore_job_check) {
 
     // Run the check
     ASSERT_EQ(checker.do_restore_job_check(), 0);
+}
+
+TEST(CheckerTest, delete_bitmap_storage_optimize_v2_delayed_aggregation_replay) {
+    for (bool point_delete : {false, true}) {
+        SCOPED_TRACE(point_delete);
+        auto txn_kv = std::make_shared<MemTxnKv>();
+        ASSERT_EQ(txn_kv->init(), 0);
+        auto resource_mgr = std::make_shared<MockResourceManager>(txn_kv);
+        auto rate_limiter = std::make_shared<RateLimiter>();
+        auto snapshot = std::make_shared<SnapshotManager>(txn_kv);
+        MetaServiceImpl meta_service(txn_kv, resource_mgr, rate_limiter, snapshot);
+
+        InstanceInfoPB instance;
+        instance.set_instance_id(mock_instance);
+        instance.add_obj_info()->set_id("1");
+        InstanceChecker checker(txn_kv, mock_instance);
+        ASSERT_EQ(checker.init(instance), 0);
+        constexpr int64_t tablet_id = 900031;
+        const std::string pre_rowset_id = "100091";
+        // Exercise the actual version check, beyond its compaction grace period.
+        const auto creation_time =
+                current_time - config::delete_bitmap_storage_optimize_v2_check_skip_seconds - 1;
+        auto put_rowset = [&](Transaction* txn, int64_t start, int64_t end,
+                              const std::string& rowset_id) {
+            RowsetMetaCloudPB rowset;
+            rowset.set_rowset_id(0);
+            rowset.set_rowset_id_v2(rowset_id);
+            rowset.set_start_version(start);
+            rowset.set_end_version(end);
+            rowset.set_creation_time(creation_time);
+            txn->put(meta_rowset_key({mock_instance, tablet_id, end}), rowset.SerializeAsString());
+        };
+        auto bitmap_key = [&](int64_t version) {
+            return meta_delete_bitmap_key({mock_instance, tablet_id, pre_rowset_id, version, 0});
+        };
+        auto bitmap_value = [](int64_t version) { return fmt::format("bitmap_{}", version); };
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        put_rowset(txn.get(), 0, 91, pre_rowset_id);
+        put_rowset(txn.get(), 92, 163, "output_163");
+        for (auto version : {92, 110}) {
+            blob_put(txn.get(), bitmap_key(version), bitmap_value(version), 0);
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        auto make_request = [&](int64_t end, const std::vector<int64_t>& source_versions) {
+            UpdateDeleteBitmapRequest request;
+            request.set_cloud_unique_id("test_cloud_unique_id");
+            request.set_table_id(10000);
+            request.set_partition_id(10002);
+            request.set_tablet_id(tablet_id);
+            request.set_store_version(1);
+            request.set_without_lock(true);
+            request.set_lock_id(COMPACTION_WITHOUT_LOCK_DELETE_BITMAP_LOCK_ID);
+            request.set_pre_rowset_agg_start_version(92);
+            request.set_pre_rowset_agg_end_version(end);
+            request.set_enable_remove_agg_pre_rowsets_delete_bitmap_by_keys(point_delete);
+            request.set_enable_remove_pre_rowsets_delete_bitmap_by_keys(point_delete);
+            request.add_rowset_ids(pre_rowset_id);
+            request.add_pre_rowset_versions(91);
+            request.add_versions(end);
+            request.add_segment_ids(0);
+            request.add_segment_delete_bitmaps(bitmap_value(end));
+            auto* rowset_stats = request.add_pre_rowset_delete_bitmap_stats();
+            rowset_stats->set_rowset_id(pre_rowset_id);
+            for (auto version : source_versions) {
+                auto* stats = rowset_stats->add_delete_bitmap_stats();
+                stats->set_segment_id(0);
+                stats->set_version(version);
+                stats->set_delete_bitmap_size(bitmap_value(version).size());
+            }
+            return request;
+        };
+        auto submit = [&](const UpdateDeleteBitmapRequest& request) {
+            brpc::Controller cntl;
+            UpdateDeleteBitmapResponse response;
+            meta_service.update_delete_bitmap(&cntl, &request, &response, nullptr);
+            ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+        };
+        auto check_versions = [&](const std::vector<int64_t>& expected) {
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            for (auto version : {92, 110, 163, 180}) {
+                ValueBuf value;
+                auto err = blob_get(txn.get(), bitmap_key(version), &value);
+                if (std::find(expected.begin(), expected.end(), version) != expected.end()) {
+                    ASSERT_EQ(err, TxnErrorCode::TXN_OK) << version;
+                    EXPECT_EQ(value.value(), bitmap_value(version));
+                } else {
+                    EXPECT_EQ(err, TxnErrorCode::TXN_KEY_NOT_FOUND) << version;
+                }
+            }
+            std::string rowset_value;
+            ASSERT_EQ(txn->get(meta_rowset_key({mock_instance, tablet_id, 91}), &rowset_value),
+                      TxnErrorCode::TXN_OK);
+            RowsetMetaCloudPB rowset;
+            ASSERT_TRUE(rowset.ParseFromString(rowset_value));
+            EXPECT_EQ(rowset.rowset_id_v2(), pre_rowset_id);
+            EXPECT_EQ(rowset.start_version(), 0);
+            EXPECT_EQ(rowset.end_version(), 91);
+        };
+        auto check_no_useless_versions = [&] {
+            int64_t abnormal_rowsets = 0;
+            EXPECT_EQ(checker.check_delete_bitmap_storage_optimize_v2(tablet_id, false,
+                                                                      abnormal_rowsets),
+                      0);
+            // The return code tolerates one abnormal rowset; assert the count as well.
+            EXPECT_EQ(abnormal_rowsets, 0);
+        };
+
+        check_versions({92, 110});
+        const auto q163 = make_request(163, {92, 110});
+        submit(q163);
+        check_versions({163});
+        // An identical retry remains valid while its compaction output is live.
+        submit(q163);
+        check_versions({163});
+        check_no_useless_versions();
+
+        // Publish [92,180], replacing [92,163], while keeping pre-rowset [0,91].
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->remove(meta_rowset_key({mock_instance, tablet_id, 163}));
+        put_rowset(txn.get(), 92, 180, "output_180");
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        const auto q180 = make_request(180, {163});
+        submit(q180);
+        check_versions({180});
+        check_no_useless_versions();
+
+        // A delayed at-least-once replay must not restore the obsolete version 163.
+        submit(q163);
+        check_versions({180});
+        check_no_useless_versions();
+    }
 }
 
 TEST(CheckerTest, delete_bitmap_storage_optimize_v2_check_normal) {
@@ -7980,6 +8488,40 @@ TEST(RecyclerTest, delete_rowset_data) {
     }
 }
 
+TEST(RecyclerTest, delete_partial_update_rowset_data_by_recycling_state) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr auto resource_id = "partial_update_delete";
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    instance.add_obj_info()->set_id(resource_id);
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.at(resource_id);
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+    auto rowset = create_rowset(resource_id, 10001, 10002, 1, schema,
+                                RowsetStatePB::BEGIN_PARTIAL_UPDATE);
+    const auto segment = segment_path(rowset.tablet_id(), rowset.rowset_id_v2(), 0);
+    const auto extra_segment = segment_path(rowset.tablet_id(), rowset.rowset_id_v2(), 1);
+    std::map<std::string, doris::RowsetMetaCloudPB> rowsets {{rowset.rowset_id_v2(), rowset}};
+
+    for (auto type : {RowsetRecyclingState::FORMAL_ROWSET, RowsetRecyclingState::TMP_ROWSET}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        ASSERT_EQ(accessor->put_file(segment, ""), 0);
+        ASSERT_EQ(accessor->put_file(extra_segment, ""), 0);
+
+        RecyclerMetricsContext metrics_context;
+        ASSERT_EQ(recycler.delete_rowset_data(rowsets, type, metrics_context), 0);
+        EXPECT_EQ(accessor->exists(segment), 1);
+        EXPECT_EQ(accessor->exists(extra_segment),
+                  type == RowsetRecyclingState::FORMAL_ROWSET ? 0 : 1);
+    }
+}
+
 TEST(RecyclerTest, delete_v2_inverted_index_with_segment_list) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
@@ -8111,6 +8653,173 @@ TEST(RecyclerTest, delete_rowset_data_without_delete_bitmap_meta) {
                                    return str.empty() ? it : str + ", " + it;
                                });
     EXPECT_EQ(deleted_paths[0], segment_path(rowset.tablet_id(), rowset.rowset_id_v2(), 0));
+}
+
+TEST(RecyclerTest, delete_rowset_data_skips_delete_bitmap_for_non_mow_table) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view resource_id = "delete_rowset_data_skip_non_mow_dbm";
+    InstanceRecycler recycler(txn_kv, create_recycler_test_instance(std::string(resource_id)),
+                              thread_group, std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    constexpr int64_t table_id = 29901;
+    constexpr int64_t index_id = 29902;
+    constexpr int64_t non_mow_partition_id = 29903;
+    constexpr int64_t non_mow_tablet_id = 29904;
+    constexpr int64_t mow_partition_id = 29905;
+    constexpr int64_t mow_tablet_id = 29906;
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, non_mow_partition_id,
+                            non_mow_tablet_id, false),
+              0);
+    ASSERT_EQ(
+            create_tablet(txn_kv.get(), table_id, index_id, mow_partition_id, mow_tablet_id, true),
+            0);
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+    schema.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
+
+    auto non_mow_rowset =
+            create_rowset(std::string(resource_id), non_mow_tablet_id, index_id, 1, schema);
+    non_mow_rowset.set_partition_id(non_mow_partition_id);
+    auto mow_rowset = create_rowset(std::string(resource_id), mow_tablet_id, index_id, 1, schema);
+    mow_rowset.set_partition_id(mow_partition_id);
+
+    std::atomic<int> decrement_calls {0};
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts",
+            [&](auto&&) { ++decrement_calls; }, &guard);
+    sp->enable_processing();
+
+    RecyclerMetricsContext metrics_context;
+    std::map<std::string, doris::RowsetMetaCloudPB> rowsets;
+    rowsets.emplace(non_mow_rowset.rowset_id_v2(), non_mow_rowset);
+    ASSERT_EQ(recycler.delete_rowset_data(rowsets, RowsetRecyclingState::FORMAL_ROWSET,
+                                          metrics_context),
+              0);
+    EXPECT_EQ(decrement_calls.load(), 0);
+
+    rowsets.clear();
+    rowsets.emplace(mow_rowset.rowset_id_v2(), mow_rowset);
+    ASSERT_EQ(recycler.delete_rowset_data(rowsets, RowsetRecyclingState::FORMAL_ROWSET,
+                                          metrics_context),
+              0);
+    EXPECT_EQ(decrement_calls.load(), 1);
+}
+
+TEST(RecyclerTest, delete_versioned_delete_bitmap_kvs_caches_partition_mow_state) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr int64_t table_id = 30001;
+    constexpr int64_t index_id = 30002;
+    constexpr int64_t partition_id = 30003;
+    constexpr int64_t tablet_id = 30004;
+    InstanceRecycler recycler(txn_kv, create_recycler_test_instance("versioned_dbm_cache"),
+                              thread_group, std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id, true), 0);
+
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), tablet_id, "cache_rowset_1"),
+              0);
+    const int64_t get_count_before_first_delete = txn_kv->get_count_;
+    ASSERT_EQ(
+            recycler.delete_versioned_delete_bitmap_kvs(partition_id, tablet_id, "cache_rowset_1"),
+            0);
+    EXPECT_EQ(txn_kv->get_count_, get_count_before_first_delete + 2);
+    check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
+
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), tablet_id, "cache_rowset_2"),
+              0);
+    const int64_t get_count_before_cached_delete = txn_kv->get_count_;
+    ASSERT_EQ(
+            recycler.delete_versioned_delete_bitmap_kvs(partition_id, tablet_id, "cache_rowset_2"),
+            0);
+    EXPECT_EQ(txn_kv->get_count_, get_count_before_cached_delete);
+    check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
+}
+
+TEST(RecyclerTest, delete_versioned_delete_bitmap_kvs_only_deletes_mow_tablet) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr int64_t table_id = 30101;
+    constexpr int64_t index_id = 30102;
+    constexpr int64_t mow_partition_id = 30103;
+    constexpr int64_t mow_tablet_id = 30104;
+    constexpr int64_t non_mow_partition_id = 30105;
+    constexpr int64_t non_mow_tablet_id = 30106;
+    InstanceRecycler recycler(txn_kv, create_recycler_test_instance("versioned_dbm_mow"),
+                              thread_group, std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+    ASSERT_EQ(
+            create_tablet(txn_kv.get(), table_id, index_id, mow_partition_id, mow_tablet_id, true),
+            0);
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, index_id, non_mow_partition_id,
+                            non_mow_tablet_id, false),
+              0);
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), mow_tablet_id, "mow_rowset"),
+              0);
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), non_mow_tablet_id,
+                                       "non_mow_rowset"),
+              0);
+
+    ASSERT_EQ(recycler.delete_versioned_delete_bitmap_kvs(mow_partition_id, mow_tablet_id,
+                                                          "mow_rowset"),
+              0);
+    ASSERT_EQ(recycler.delete_versioned_delete_bitmap_kvs(non_mow_partition_id, non_mow_tablet_id,
+                                                          "non_mow_rowset"),
+              0);
+
+    check_delete_bitmap_keys_size(txn_kv.get(), mow_tablet_id, 0);
+    check_delete_bitmap_keys_size(txn_kv.get(), non_mow_tablet_id, 1);
+}
+
+TEST(RecyclerTest, delete_versioned_delete_bitmap_kvs_cleans_changelog_without_caching_false) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr int64_t table_id = 30201;
+    constexpr int64_t data_index_id = 30202;
+    constexpr int64_t changelog_index_id = 30203;
+    constexpr int64_t partition_id = 30204;
+    constexpr int64_t data_tablet_id = 30205;
+    constexpr int64_t changelog_tablet_id = 30206;
+    InstanceRecycler recycler(txn_kv, create_recycler_test_instance("versioned_dbm_changelog"),
+                              thread_group, std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, changelog_index_id, partition_id,
+                            changelog_tablet_id, false, false, TabletRolePB::TABLET_ROLE_CHANGELOG),
+              0);
+    ASSERT_EQ(create_tablet(txn_kv.get(), table_id, data_index_id, partition_id, data_tablet_id,
+                            true),
+              0);
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), changelog_tablet_id,
+                                       "changelog_rowset"),
+              0);
+    ASSERT_EQ(create_delete_bitmaps_v2(txn_kv.get(), accessor.get(), data_tablet_id, "data_rowset"),
+              0);
+
+    const int64_t get_count_before_changelog = txn_kv->get_count_;
+    ASSERT_EQ(recycler.delete_versioned_delete_bitmap_kvs(partition_id, changelog_tablet_id,
+                                                          "changelog_rowset"),
+              0);
+    EXPECT_EQ(txn_kv->get_count_, get_count_before_changelog + 2);
+    check_delete_bitmap_keys_size(txn_kv.get(), changelog_tablet_id, 0);
+
+    const int64_t get_count_before_data = txn_kv->get_count_;
+    ASSERT_EQ(recycler.delete_versioned_delete_bitmap_kvs(partition_id, data_tablet_id,
+                                                          "data_rowset"),
+              0);
+    EXPECT_EQ(txn_kv->get_count_, get_count_before_data + 2);
+    check_delete_bitmap_keys_size(txn_kv.get(), data_tablet_id, 0);
 }
 
 TEST(RecyclerTest, delete_rowset_data_packed_file_single_rowset) {
@@ -9092,12 +9801,43 @@ TEST(RecyclerTest, delete_rowset_data_without_inverted_index_storage_format) {
 }
 
 TEST(RecyclerTest, init_vault_accessor_failed_test) {
+    class FailingObjStorageClient final : public S3ObjStorageClient {
+    public:
+        FailingObjStorageClient() : S3ObjStorageClient(nullptr) {}
+
+        ObjStorageHeadResult head_object(const ObjStoragePath&) override {
+            return {.resp = {.status = {ObjStorageStatus::IO_ERROR, "injected head failure"},
+                             .http_code = 0}};
+        }
+
+        std::atomic<int> list_calls {0};
+
+    protected:
+        ObjStorageListPageResult list_objects_page(const ObjStoragePath&,
+                                                   std::string_view) override {
+            ++list_calls;
+            return {.resp = {.status = {ObjStorageStatus::IO_ERROR, "injected list failure"},
+                             .http_code = 0}};
+        }
+    };
+
     auto* sp = SyncPoint::get_instance();
     DORIS_CLOUD_DEFER {
+        ObjStorageClientFactory::instance().clear_client_creator_for_test();
         sp->clear_all_call_backs();
         sp->clear_trace();
         sp->disable_processing();
     };
+
+    // Keep configuration validation and accessor initialization, but fail object I/O
+    // deterministically instead of relying on an incomplete vault or a network error.
+    auto failing_client = std::make_shared<FailingObjStorageClient>();
+    ObjStorageClientFactory::instance().set_client_creator_for_test(
+            [failing_client](const ObjStorageClientConfig&) { return failing_client; });
+    // Exercise both vaults even if the injected failure completes before the other task starts.
+    // Otherwise SyncExecutor may cancel the successful vault before it can delete its objects.
+    sp->set_call_back("SyncExecutor::Task::bypass_cancel",
+                      [](auto&& args) { *try_any_cast<bool*>(args[0]) = true; });
 
     auto txn_kv = std::make_shared<MemTxnKv>();
     EXPECT_EQ(txn_kv->init(), 0);
@@ -9110,7 +9850,7 @@ TEST(RecyclerTest, init_vault_accessor_failed_test) {
     instance_key(key_info, &key);
     InstanceInfoPB instance;
     instance.set_instance_id("GetObjStoreInfoTestInstance");
-    // failed to init because S3Conf::from_obj_store_info() fails
+    // failed to init because parse_recycler_storage_config() fails
     {
         ObjectStoreInfoPB obj_info;
         StorageVaultPB vault;
@@ -9125,7 +9865,7 @@ TEST(RecyclerTest, init_vault_accessor_failed_test) {
         txn->put(storage_vault_key({instance.instance_id(), "1"}), vault.SerializeAsString());
     }
 
-    // succeed to init but unuseful
+    // Valid configuration initializes successfully; the client above fails object operations.
     {
         ObjectStoreInfoPB obj_info;
         StorageVaultPB vault;
@@ -9133,6 +9873,9 @@ TEST(RecyclerTest, init_vault_accessor_failed_test) {
         obj_info.set_ak("ak");
         obj_info.set_sk("sk");
         obj_info.set_provider(ObjectStoreInfoPB_Provider_COS);
+        obj_info.set_bucket("test-bucket");
+        obj_info.set_endpoint("https://cos.example.com");
+        obj_info.set_region("ap-beijing");
         vault.mutable_obj_info()->MergeFrom(obj_info);
         vault.set_name("test_failed_s3_vault_2");
         vault.set_id("failed_s3_2");
@@ -9216,17 +9959,19 @@ TEST(RecyclerTest, init_vault_accessor_failed_test) {
 
     InstanceRecycler recycler(txn_kv, instance, thread_group,
                               std::make_shared<TxnLazyCommitter>(txn_kv));
-    EXPECT_EQ(recycler.init(), 0);
-    EXPECT_EQ(recycler.accessor_map_.size(), 2);
+    ASSERT_EQ(recycler.init(), 0);
+    ASSERT_EQ(recycler.accessor_map_.size(), 2);
+    ASSERT_TRUE(recycler.accessor_map_.contains("failed_s3_2"));
+    ASSERT_TRUE(recycler.accessor_map_.contains("success_vault"));
 
-    // unuseful obj accessor
+    // Object I/O fails even though the accessor initialized successfully.
     EXPECT_EQ(recycler.accessor_map_.at("failed_s3_2")->exists("data/0/rowset_id_test.csv"), -1);
     // useful mock accessor
     EXPECT_EQ(recycler.accessor_map_.at("success_vault")->exists("data/0/rowset_id_test.csv"), 0);
 
-    // recycle tablet will fail because unuseful obj accessor can not connectted
+    // The failed vault must not prevent the other vault from recycling its objects.
     EXPECT_EQ(recycler.recycle_tablet(0, ctx), -1);
-    // however, useful mock accessor can recycle tablet
+    EXPECT_EQ(failing_client->list_calls.load(), 1);
     EXPECT_EQ(recycler.accessor_map_.at("success_vault")->exists("data/0/rowset_id_test.csv"), 1);
 }
 
@@ -9484,7 +10229,7 @@ TEST(RecyclerTest, init_all_vault_accessors_failed_test) {
     instance_key(key_info, &key);
     InstanceInfoPB instance;
     instance.set_instance_id("GetObjStoreInfoTestInstance");
-    // failed to init because S3Conf::from_obj_store_info() fails
+    // failed to init because parse_recycler_storage_config() fails
     {
         ObjectStoreInfoPB obj_info;
         StorageVaultPB vault;
@@ -10015,7 +10760,9 @@ void make_single_txn_related_kvs(std::shared_ptr<cloud::TxnKv> txn_kv, int64_t i
     } else {
         recycle_txn_pb.set_creation_time(current_time);
     }
-    recycle_txn_pb.set_label("recycle_txn_key_info_label_" + std::to_string(i));
+    // Production writes RecycleTxnPB.label and TxnInfoPB.label from the same transaction label.
+    const std::string label = "txn_label_" + std::to_string(i);
+    recycle_txn_pb.set_label(label);
     if (!recycle_txn_pb.SerializeToString(&recycle_txn_info_val)) {
         LOG_WARNING("failed to serialize recycle txn info")
                 .tag("key", hex(recycle_txn_info_key))
@@ -10045,7 +10792,7 @@ void make_single_txn_related_kvs(std::shared_ptr<cloud::TxnKv> txn_kv, int64_t i
     std::string info_val;
     TxnInfoPB txn_info_pb;
     txn_info_pb.add_sub_txn_ids(sub_txn_id);
-    txn_info_pb.set_label("txn_info_label_" + std::to_string(i));
+    txn_info_pb.set_label(label);
     if (!txn_info_pb.SerializeToString(&info_val)) {
         LOG_WARNING("failed to serialize txn info")
                 .tag("key", hex(info_key))
@@ -10271,20 +11018,24 @@ TEST(RecyclerTest, concurrent_recycle_txn_label_failure_test) {
 
     auto txn_kv = mem_txn_kv;
     ASSERT_TRUE(txn_kv.get()) << "exit get MemTxnKv error" << std::endl;
-    make_multiple_txn_info_kvs(txn_kv, 20000, 15000);
-    check_multiple_txn_info_kvs(txn_kv, 20000);
+    make_multiple_txn_info_kvs(txn_kv, 40000, 30000);
+    check_multiple_txn_info_kvs(txn_kv, 40000);
 
     auto* sp = SyncPoint::get_instance();
     DORIS_CLOUD_DEFER {
         SyncPoint::get_instance()->clear_all_call_backs();
     };
-    size_t recycle_txn_info_keys_cnt = 0;
-    sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.check_recycle_txn_info_keys",
-                      [&](auto&& args) {
-                          auto* recycle_txn_info_keys =
-                                  try_any_cast<std::vector<std::string>*>(args[0]);
-                          recycle_txn_info_keys_cnt += recycle_txn_info_keys->size();
-                      });
+    size_t recycle_txn_keys_cnt = 0;
+    sp->set_call_back(
+            "InstanceRecycler::recycle_expired_txn_label.check_recycle_txn_keys_by_label",
+            [&](auto&& args) {
+                auto* recycle_txn_keys_by_label =
+                        try_any_cast<std::unordered_map<std::string, std::vector<std::string>>*>(
+                                args[0]);
+                for (const auto& entry : *recycle_txn_keys_by_label) {
+                    recycle_txn_keys_cnt += entry.second.size();
+                }
+            });
     sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.failure", [](auto&& args) {
         auto* ret = try_any_cast<int*>(args[0]);
         *ret = -1;
@@ -10302,7 +11053,7 @@ TEST(RecyclerTest, concurrent_recycle_txn_label_failure_test) {
     std::cout << "recycle expired txn label cost="
               << std::chrono::duration_cast<std::chrono::milliseconds>(finish - start).count()
               << "ms" << std::endl;
-    check_multiple_txn_info_kvs(txn_kv, (20000 - recycle_txn_info_keys_cnt));
+    check_multiple_txn_info_kvs(txn_kv, (40000 - recycle_txn_keys_cnt));
 }
 TEST(RecyclerTest, concurrent_recycle_txn_label_conflict_test) {
     config::label_keep_max_second = 0;
@@ -10453,7 +11204,7 @@ TEST(RecyclerTest, concurrent_recycle_txn_label_conflict_test) {
     std::cout << "Update label after count: " << update_label_after_count << std::endl;
     std::cout << "Transaction conflict count: " << txn_conflict_count << std::endl;
 
-    EXPECT_GT(txn_conflict_count, 0) << "txn_conflict sync point should be triggered";
+    EXPECT_EQ(txn_conflict_count, 0) << "txn conflicts should not occur within one label group";
 
     std::unique_ptr<Transaction> verify_txn;
     ASSERT_EQ(mem_txn_kv->create_txn(&verify_txn), TxnErrorCode::TXN_OK);
@@ -10481,7 +11232,7 @@ TEST(RecyclerTest, concurrent_recycle_txn_label_conflict_test) {
     }
 }
 
-TEST(RecyclerTest, recycle_txn_label_deal_with_conflict_error_test) {
+TEST(RecyclerTest, recycle_txn_label_propagate_delete_error_test) {
     config::label_keep_max_second = 0;
     config::recycle_pool_parallelism = 20;
 
@@ -10627,10 +11378,203 @@ TEST(RecyclerTest, recycle_txn_label_deal_with_conflict_error_test) {
                               std::make_shared<TxnLazyCommitter>(mem_txn_kv));
     ASSERT_EQ(recycler.init(), 0);
 
-    // deal with conflict but error during recycle
+    // Propagate a recycle error without relying on an internal label conflict.
     ASSERT_EQ(recycler.recycle_expired_txn_label(), -1);
 
-    EXPECT_GT(txn_conflict_count, 0) << "txn_conflict sync point should be triggered";
+    EXPECT_EQ(txn_conflict_count, 0) << "txn conflicts should not occur within one label group";
+}
+
+TEST(RecyclerTest, recycle_txn_label_retry_after_conflict_test) {
+    config::label_keep_max_second = 0;
+
+    auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(txn_kv.get(), nullptr);
+    ASSERT_EQ(txn_kv->init(), 0);
+    auto resource_mgr = std::make_shared<MockResourceManager>(txn_kv);
+    auto rate_limiter = std::make_shared<RateLimiter>();
+    auto snapshot = std::make_shared<SnapshotManager>(txn_kv);
+    auto meta_service =
+            std::make_unique<MetaServiceImpl>(txn_kv, resource_mgr, rate_limiter, snapshot);
+
+    constexpr int64_t db_id = 10001;
+    constexpr int64_t table_id = 20001;
+    const std::string cloud_unique_id = "recycle_txn_label_retry_after_conflict_test";
+    const std::string label = "recycle_txn_label_retry_after_conflict_test";
+
+    int64_t recycled_txn_id = -1;
+    {
+        brpc::Controller cntl;
+        BeginTxnRequest req;
+        BeginTxnResponse res;
+        req.set_cloud_unique_id(cloud_unique_id);
+        auto* txn_info = req.mutable_txn_info();
+        txn_info->set_db_id(db_id);
+        txn_info->set_label(label);
+        txn_info->add_table_ids(table_id);
+        txn_info->set_timeout_ms(36000);
+        meta_service->begin_txn(reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req,
+                                &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.ShortDebugString();
+        ASSERT_TRUE(res.has_txn_id());
+        recycled_txn_id = res.txn_id();
+    }
+    {
+        brpc::Controller cntl;
+        AbortTxnRequest req;
+        AbortTxnResponse res;
+        req.set_cloud_unique_id(cloud_unique_id);
+        req.set_db_id(db_id);
+        req.set_txn_id(recycled_txn_id);
+        req.set_reason("test");
+        meta_service->abort_txn(reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req,
+                                &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.ShortDebugString();
+    }
+
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    std::atomic<int> before_commit_count {0};
+    std::atomic<int> txn_conflict_count {0};
+    std::atomic<int> external_begin_code {-1};
+    std::atomic<int64_t> new_txn_id {-1};
+    sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.before_commit", [&](auto&&) {
+        if (before_commit_count.fetch_add(1) != 0) {
+            return;
+        }
+
+        brpc::Controller cntl;
+        BeginTxnRequest req;
+        BeginTxnResponse res;
+        req.set_cloud_unique_id(cloud_unique_id);
+        auto* txn_info = req.mutable_txn_info();
+        txn_info->set_db_id(db_id);
+        txn_info->set_label(label);
+        txn_info->add_table_ids(table_id);
+        txn_info->set_timeout_ms(36000);
+        meta_service->begin_txn(reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req,
+                                &res, nullptr);
+        external_begin_code.store(static_cast<int>(res.status().code()));
+        if (res.has_txn_id()) {
+            new_txn_id.store(res.txn_id());
+        }
+    });
+    sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.txn_conflict",
+                      [&](auto&&) { txn_conflict_count.fetch_add(1); });
+    sp->enable_processing();
+
+    InstanceInfoPB instance;
+    instance.set_instance_id(mock_instance);
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    ASSERT_EQ(recycler.recycle_expired_txn_label(), 0);
+    EXPECT_EQ(external_begin_code.load(), static_cast<int>(MetaServiceCode::OK));
+    EXPECT_GT(new_txn_id.load(), 0);
+    EXPECT_EQ(txn_conflict_count.load(), 1);
+    EXPECT_EQ(before_commit_count.load(), 2);
+
+    std::unique_ptr<Transaction> verify_txn;
+    ASSERT_EQ(txn_kv->create_txn(&verify_txn), TxnErrorCode::TXN_OK);
+    const std::string recycle_key = recycle_txn_key({mock_instance, db_id, recycled_txn_id});
+    std::string recycle_value;
+    EXPECT_EQ(verify_txn->get(recycle_key, &recycle_value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+
+    const std::string label_key = txn_label_key({mock_instance, db_id, label});
+    std::string label_value;
+    ASSERT_EQ(verify_txn->get(label_key, &label_value), TxnErrorCode::TXN_OK);
+    TxnLabelPB txn_label;
+    ASSERT_TRUE(
+            txn_label.ParseFromArray(label_value.data(), label_value.size() - VERSION_STAMP_LEN));
+    ASSERT_EQ(txn_label.txn_ids_size(), 1);
+    EXPECT_EQ(txn_label.txn_ids(0), new_txn_id.load());
+
+    std::string new_info_value;
+    ASSERT_EQ(verify_txn->get(txn_info_key({mock_instance, db_id, new_txn_id.load()}),
+                              &new_info_value),
+              TxnErrorCode::TXN_OK);
+    TxnInfoPB new_txn_info;
+    ASSERT_TRUE(new_txn_info.ParseFromString(new_info_value));
+    EXPECT_EQ(new_txn_info.label(), label);
+}
+
+TEST(RecyclerTest, recycle_txn_label_retry_exhausted_then_recover_test) {
+    const int old_max_retry_times = config::recycle_txn_delete_max_retry_times;
+    DORIS_CLOUD_DEFER {
+        config::recycle_txn_delete_max_retry_times = old_max_retry_times;
+    };
+    config::label_keep_max_second = 0;
+    config::recycle_txn_delete_max_retry_times = 2;
+
+    auto mem_txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(mem_txn_kv->init(), 0);
+    make_single_txn_related_kvs(mem_txn_kv, 0, 1);
+
+    const std::string recycle_key = recycle_txn_key({instance_id, 0, 1000000});
+    const std::string label_key = txn_label_key({instance_id, 0, "txn_label_0"});
+
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    std::atomic<int> external_write_count {0};
+    std::atomic<int> external_write_error_count {0};
+    std::atomic<int> txn_conflict_count {0};
+    sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.before_commit", [&](auto&&) {
+        std::unique_ptr<Transaction> txn;
+        if (mem_txn_kv->create_txn(&txn) != TxnErrorCode::TXN_OK) {
+            external_write_error_count.fetch_add(1);
+            return;
+        }
+        std::string label_value;
+        if (txn->get(label_key, &label_value) != TxnErrorCode::TXN_OK) {
+            external_write_error_count.fetch_add(1);
+            return;
+        }
+        txn->put(label_key, label_value);
+        if (txn->commit() != TxnErrorCode::TXN_OK) {
+            external_write_error_count.fetch_add(1);
+            return;
+        }
+        external_write_count.fetch_add(1);
+    });
+    sp->set_call_back("InstanceRecycler::recycle_expired_txn_label.txn_conflict",
+                      [&](auto&&) { txn_conflict_count.fetch_add(1); });
+    sp->enable_processing();
+
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    InstanceRecycler recycler(mem_txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(mem_txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    ASSERT_EQ(recycler.recycle_expired_txn_label(), -1);
+    EXPECT_EQ(external_write_error_count.load(), 0);
+    EXPECT_EQ(external_write_count.load(), 3);
+    EXPECT_EQ(txn_conflict_count.load(), 3);
+
+    {
+        std::unique_ptr<Transaction> verify_txn;
+        ASSERT_EQ(mem_txn_kv->create_txn(&verify_txn), TxnErrorCode::TXN_OK);
+        std::string recycle_value;
+        EXPECT_EQ(verify_txn->get(recycle_key, &recycle_value), TxnErrorCode::TXN_OK);
+    }
+
+    sp->clear_all_call_backs();
+    sp->disable_processing();
+    ASSERT_EQ(recycler.recycle_expired_txn_label(), 0);
+
+    std::unique_ptr<Transaction> verify_txn;
+    ASSERT_EQ(mem_txn_kv->create_txn(&verify_txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    EXPECT_EQ(verify_txn->get(recycle_key, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+    EXPECT_EQ(verify_txn->get(label_key, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
 }
 
 TEST(RecyclerTest, recycle_restore_job_complete_state) {
@@ -11851,4 +12795,128 @@ TEST(RecyclerTest, RecycleInstanceFilterReadsConfigDynamically) {
     EXPECT_FALSE(filter_out_instance("instance1"));
     EXPECT_TRUE(filter_out_instance("instance2"));
 }
+
+TEST(RecyclerTest, delete_versioned_delete_bitmap_by_rowset) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    // Test 1: Empty input - should succeed
+    {
+        std::vector<std::vector<std::string>> empty_groups;
+        EXPECT_EQ(delete_versioned_delete_bitmap_by_rowset(txn_kv.get(), empty_groups), 0);
+    }
+
+    // Test 2: Single rowset with multiple shard keys - should commit atomically
+    {
+        std::vector<std::vector<std::string>> single_rowset_groups;
+        std::vector<std::string> rowset1_keys = {"key1_shard0", "key1_shard1", "key1_shard2"};
+        single_rowset_groups.push_back(rowset1_keys);
+
+        // Pre-populate keys
+        for (const auto& key : rowset1_keys) {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            txn->put(key, "value");
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
+
+        // Delete via function
+        EXPECT_EQ(delete_versioned_delete_bitmap_by_rowset(txn_kv.get(), single_rowset_groups), 0);
+
+        // Verify all keys are deleted
+        for (const auto& key : rowset1_keys) {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_KEY_NOT_FOUND);
+        }
+    }
+
+    // Test 3: Multiple rowsets
+    {
+        std::vector<std::vector<std::string>> multi_rowset_groups;
+        std::vector<std::string> rowset1_keys = {"r1_shard0", "r1_shard1", "r1_shard2"};
+        multi_rowset_groups.push_back(rowset1_keys);
+        std::vector<std::string> rowset2_keys = {"r2_shard0", "r2_shard1", "r2_shard2",
+                                                 "r2_shard3"};
+        multi_rowset_groups.push_back(rowset2_keys);
+        std::vector<std::string> rowset3_keys = {"r3_shard0", "r3_shard1"};
+        multi_rowset_groups.push_back(rowset3_keys);
+
+        // Pre-populate all keys
+        for (const auto& group : multi_rowset_groups) {
+            for (const auto& key : group) {
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                txn->put(key, "value");
+                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+            }
+        }
+
+        // Delete via function
+        EXPECT_EQ(delete_versioned_delete_bitmap_by_rowset(txn_kv.get(), multi_rowset_groups), 0);
+
+        // Verify all keys are deleted
+        for (const auto& group : multi_rowset_groups) {
+            for (const auto& key : group) {
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                std::string val;
+                EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_KEY_NOT_FOUND);
+            }
+        }
+    }
+
+    // Test 4: Batching with byte limit
+    {
+        config::max_txn_commit_byte = 800;
+        DORIS_CLOUD_DEFER {
+            config::max_txn_commit_byte = 10000000;
+        };
+
+        std::vector<std::vector<std::string>> large_groups;
+        for (int i = 0; i < 15; ++i) {
+            std::vector<std::string> rowset_keys;
+            for (int j = 0; j < 3; ++j) {
+                // Each key is ~30 bytes: "large_rowset_0000_shard_0000"
+                rowset_keys.push_back(fmt::format("large_rowset_{:04d}_shard_{:04d}", i, j));
+            }
+            large_groups.push_back(rowset_keys);
+        }
+
+        // Pre-populate - each group is ~90 bytes (3 keys * 30 bytes), so 800 limit allows ~8 groups per txn
+        for (const auto& group : large_groups) {
+            for (const auto& key : group) {
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                txn->put(key, "v");
+                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+            }
+        }
+
+        // Track commits
+        std::atomic<int> commit_count {0};
+        auto sp = SyncPoint::get_instance();
+        DORIS_CLOUD_DEFER {
+            sp->clear_all_call_backs();
+        };
+        sp->set_call_back("delete_versioned_delete_bitmap_by_rowset::commit_result",
+                          [&](auto&&) { commit_count++; });
+        sp->enable_processing();
+
+        EXPECT_EQ(delete_versioned_delete_bitmap_by_rowset(txn_kv.get(), large_groups), 0);
+        EXPECT_GT(commit_count.load(), 1) << "Should batch into multiple transactions";
+
+        // Verify all deleted
+        for (const auto& group : large_groups) {
+            for (const auto& key : group) {
+                std::unique_ptr<Transaction> txn;
+                ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                std::string val;
+                EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_KEY_NOT_FOUND);
+            }
+        }
+    }
+}
+
 } // namespace doris::cloud

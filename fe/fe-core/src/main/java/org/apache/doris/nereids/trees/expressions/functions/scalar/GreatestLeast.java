@@ -18,10 +18,10 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NeedSessionVarGuard;
 import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
-import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -53,14 +53,23 @@ public abstract class GreatestLeast extends ScalarFunction
     }
 
     @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        // Equal spatial identities have a common type, but the BE scalar comparator
+        // cannot materialize ColumnSpatial. Reject original arguments before coercion.
+        for (Expression argument : getArguments()) {
+            if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+                throw new AnalysisException(getName() + " does not support spatial arguments");
+            }
+        }
+    }
+
+    @Override
     public FunctionSignature customSignature() {
         Map<Boolean, List<Expression>> partitioned = getArguments().stream()
                 .collect(Collectors.partitioningBy(
                         e -> (e instanceof Literal && ((Literal) e).isStringLikeLiteral())));
-        List<DataType> forFindCommon = partitioned.get(false).stream()
-                .map(ExpressionTrait::getDataType)
-                .collect(Collectors.toList());
-        Optional<DataType> commonType = TypeCoercionUtils.findWiderCommonTypeByVariable(forFindCommon, false, false);
+        Optional<DataType> commonType = TypeCoercionUtils.findWiderCommonTypeForExpressionsByVariable(
+                partitioned.get(false), false, false, false);
         if (!commonType.isPresent()) {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
             return null;
@@ -77,6 +86,9 @@ public abstract class GreatestLeast extends ScalarFunction
                         break;
                     }
                 }
+            }
+            if (!commonType.get().allowsKeyUse(DataType.KeyUse.ORDERING)) {
+                SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
             }
             return FunctionSignature.ret(commonType.get()).varArgs(commonType.get());
         }

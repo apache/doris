@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Represents a unit of work (a split/range) for scanning a connector table.
@@ -41,9 +42,25 @@ import java.util.Optional;
  */
 public interface ConnectorScanRange extends Serializable {
 
+    /**
+     * Indices in the request filter's top-level AND (zero for a single predicate) guaranteed
+     * TRUE for every row in this range. Inclusive partition pruning alone is insufficient.
+     */
+    default Set<Integer> getPartitionEnforcedConjuncts() {
+        return Collections.emptySet();
+    }
+
     /** Returns the file path, if applicable. */
     default Optional<String> getPath() {
         return Optional.empty();
+    }
+
+    /**
+     * Returns a stable identity used to assign connector ranges to external-scan backends. Connectors whose JNI
+     * ranges do not have a path should override this with their serialized split identity.
+     */
+    default String getSplitIdentity() {
+        return getPath().orElse("");
     }
 
     /** Returns the byte offset to start reading from. */
@@ -80,6 +97,15 @@ public interface ConnectorScanRange extends Serializable {
         return "jni";
     }
 
+    /**
+     * Conservative bytes retained by this range's connector metadata, excluding the file data it scans.
+     * Report large serialized tasks, key maps and delete descriptors so streaming producers can yield
+     * before their count limit. Zero preserves count-only staging for connectors without an estimate.
+     */
+    default long estimatedRetainedSizeInBytes() {
+        return 0;
+    }
+
     /** Returns the total file size in bytes, or -1 if unknown. */
     default long getFileSize() {
         return -1;
@@ -113,6 +139,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default long getTargetSplitSize() {
         return -1;
+    }
+
+    /**
+     * Whether FE may use coarse byte ranges and supply a physical-child coalescing target for
+     * this range. Opt in only when native Parquet/ORC children preserve the range's table semantics.
+     * BE independently determines whether to refine; this declaration does not gate BE execution.
+     */
+    default boolean supportsBeSplitRefinement() {
+        return false;
     }
 
     /** Returns preferred host locations for data locality. */
@@ -176,6 +211,21 @@ public interface ConnectorScanRange extends Serializable {
      * connectors without a native read path are unaffected.</p>
      */
     default boolean isNativeReadRange() {
+        return false;
+    }
+
+    /**
+     * Whether reading this range consumes what it points at, so that it can be read only once.
+     *
+     * <p>The engine may read a planned range a second time: a query whose attempt failed on an RPC error
+     * is retried by dispatching the same plan again, ranges included. That is right for a range the source
+     * serves afresh on every read (a file, a statement run when it is read), and wrong for a handle to a
+     * result the source produced once -- a partition of a remote query that already ran, whose stream the
+     * first read drains: read again, it yields what the first read left, or nothing, and the query
+     * succeeds with rows missing. A range answering {@code true} keeps the engine from dispatching its plan
+     * again, so such a query fails instead. The default {@code false} keeps the retry.</p>
+     */
+    default boolean isSingleUse() {
         return false;
     }
 

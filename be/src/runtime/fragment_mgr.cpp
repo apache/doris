@@ -20,7 +20,6 @@
 #include <brpc/controller.h>
 #include <bvar/latency_recorder.h>
 #include <fmt/format.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/HeartbeatService_types.h>
@@ -28,8 +27,8 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Planner_types.h>
-#include <gen_cpp/QueryPlanExtra_types.h>
 #include <gen_cpp/RuntimeProfile_types.h>
+#include <gen_cpp/Status_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <pthread.h>
@@ -61,6 +60,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/object_pool.h"
 #include "common/status.h"
+#include "common/tls_protocol_config.h"
 #include "common/utils.h"
 #include "core/data_type/primitive_type.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
@@ -105,6 +105,22 @@ bvar::Status<uint64_t> g_fragment_last_active_time(
                                              std::chrono::system_clock::now().time_since_epoch())
                                              .count());
 
+void increment_fragment_executing_count() {
+    g_fragment_executing_count << 1;
+    int64_t now = duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    g_fragment_last_active_time.set_value(now);
+}
+
+void decrement_fragment_executing_count() {
+    g_fragment_executing_count << -1;
+    int64_t now = duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    g_fragment_last_active_time.set_value(now);
+}
+
 uint64_t get_fragment_executing_count() {
     return g_fragment_executing_count.get_value();
 }
@@ -120,7 +136,7 @@ std::string to_load_error_http_path(const std::string& file_name) {
         return file_name;
     }
     std::stringstream url;
-    url << (config::enable_https ? "https" : "http") << "://"
+    url << get_internal_http_scheme()
         << get_host_port(BackendOptions::get_localhost(), config::webserver_port)
         << "/api/_load_error_log?"
         << "file=" << file_name;
@@ -424,11 +440,7 @@ Status FragmentMgr::start_query_execution(const PExecPlanFragmentStartRequest* r
 
 void FragmentMgr::remove_pipeline_context(std::pair<TUniqueId, int> key) {
     if (_pipeline_map.erase(key)) {
-        int64_t now = duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
-        g_fragment_executing_count << -1;
-        g_fragment_last_active_time.set_value(now);
+        decrement_fragment_executing_count();
     }
 }
 
@@ -542,6 +554,10 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
                         if (params.__isset.ai_resources) {
                             query_ctx->set_ai_resources(params.ai_resources);
                         }
+                        if (params.__isset.blob_read_resources) {
+                            RETURN_IF_ERROR(query_ctx->init_blob_read_resources(
+                                    params.blob_read_resources));
+                        }
 
                         RETURN_IF_ERROR(query_ctx->set_workload_group(workload_group_ptr));
 
@@ -564,6 +580,11 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
                                 query_ctx->init_runtime_predicates(info.topn_filter_descs);
                             }
                         }
+
+                        // Statistics reporting can read the workload group immediately after
+                        // registration. Publish only once all query initialization above succeeds.
+                        _exec_env->runtime_query_statistics_mgr()->register_resource_context(
+                                print_id(query_id), query_ctx->resource_ctx());
 
                         // There is some logic in query ctx's dctor, we could not check if exists and delete the
                         // temp query ctx now. For example, the query id maybe removed from workload group's queryset.
@@ -638,12 +659,7 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
                                        QuerySource query_source, const FinishCallback& cb,
                                        const TPipelineFragmentParamsList& parent,
                                        std::shared_ptr<bool> is_prepare_success) {
-    VLOG_ROW << "Query: " << print_id(params.query_id) << " exec_plan_fragment params is "
-             << apache::thrift::ThriftDebugString(params).c_str();
-    // sometimes TPipelineFragmentParams debug string is too long and glog
-    // will truncate the log line, so print query options seperately for debuggin purpose
-    VLOG_ROW << "Query: " << print_id(params.query_id) << "query options is "
-             << apache::thrift::ThriftDebugString(params.query_options).c_str();
+    VLOG_ROW << "exec_plan_fragment " << print_fragment_params_summary(params);
 
     std::shared_ptr<QueryContext> query_ctx;
     RETURN_IF_ERROR(_get_or_create_query_ctx(params, parent, query_source, query_ctx));
@@ -665,7 +681,7 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
             prepare_st = Status::Aborted("FragmentMgr.exec_plan_fragment.prepare_failed");
         });
         if (!prepare_st.ok()) {
-            query_ctx->cancel(prepare_st, params.fragment_id);
+            query_ctx->cancel(prepare_st);
             return prepare_st;
         }
     }
@@ -674,11 +690,7 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
     DBUG_EXECUTE_IF("FragmentMgr.exec_plan_fragment.failed",
                     { return Status::Aborted("FragmentMgr.exec_plan_fragment.failed"); });
     {
-        int64_t now = duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
-        g_fragment_executing_count << 1;
-        g_fragment_last_active_time.set_value(now);
+        increment_fragment_executing_count();
 
         // (query_id, fragment_id) is executed only on one BE, locks _pipeline_map.
         auto res = _pipeline_map.find({params.query_id, params.fragment_id});
@@ -1011,105 +1023,6 @@ void FragmentMgr::_check_brpc_available(const std::shared_ptr<PBackendService_St
 }
 
 void FragmentMgr::debug(std::stringstream& ss) {}
-/*
- * 1. resolve opaqued_query_plan to thrift structure
- * 2. build TPipelineFragmentParams
- */
-Status FragmentMgr::exec_external_plan_fragment(const TScanOpenParams& params,
-                                                const TQueryPlanInfo& t_query_plan_info,
-                                                const TUniqueId& query_id,
-                                                const TUniqueId& fragment_instance_id,
-                                                std::vector<TScanColumnDesc>* selected_columns) {
-    // set up desc tbl
-    DescriptorTbl* desc_tbl = nullptr;
-    ObjectPool obj_pool;
-    Status st = DescriptorTbl::create(&obj_pool, t_query_plan_info.desc_tbl, &desc_tbl);
-    if (!st.ok()) {
-        LOG(WARNING) << "open context error: extract DescriptorTbl failure";
-        std::stringstream msg;
-        msg << " create DescriptorTbl error, should not be modified after returned Doris FE "
-               "processed";
-        return Status::InvalidArgument(msg.str());
-    }
-    TupleDescriptor* tuple_desc = desc_tbl->get_tuple_descriptor(0);
-    if (tuple_desc == nullptr) {
-        LOG(WARNING) << "open context error: extract TupleDescriptor failure";
-        std::stringstream msg;
-        msg << " get  TupleDescriptor error, should not be modified after returned Doris FE "
-               "processed";
-        return Status::InvalidArgument(msg.str());
-    }
-    // process selected columns form slots
-    for (const SlotDescriptor* slot : tuple_desc->slots()) {
-        TScanColumnDesc col;
-        col.__set_name(slot->col_name());
-        col.__set_type(to_thrift(slot->type()->get_primitive_type()));
-        selected_columns->emplace_back(std::move(col));
-    }
-
-    VLOG_QUERY << "BackendService execute open()  TQueryPlanInfo: "
-               << apache::thrift::ThriftDebugString(t_query_plan_info);
-    // assign the param used to execute PlanFragment
-    TPipelineFragmentParams exec_fragment_params;
-    exec_fragment_params.protocol_version = (PaloInternalServiceVersion::type)0;
-    exec_fragment_params.__set_is_simplified_param(false);
-    exec_fragment_params.__set_fragment(t_query_plan_info.plan_fragment);
-    exec_fragment_params.__set_desc_tbl(t_query_plan_info.desc_tbl);
-
-    // assign the param used for executing of PlanFragment-self
-    TPipelineInstanceParams fragment_exec_params;
-    exec_fragment_params.query_id = query_id;
-    fragment_exec_params.fragment_instance_id = fragment_instance_id;
-    exec_fragment_params.coord.hostname = "external";
-    std::map<::doris::TPlanNodeId, std::vector<TScanRangeParams>> per_node_scan_ranges;
-    std::vector<TScanRangeParams> scan_ranges;
-    std::vector<int64_t> tablet_ids = params.tablet_ids;
-    TNetworkAddress address;
-    address.hostname = BackendOptions::get_localhost();
-    address.port = doris::config::be_port;
-    std::map<int64_t, TTabletVersionInfo> tablet_info = t_query_plan_info.tablet_info;
-    for (auto tablet_id : params.tablet_ids) {
-        TPaloScanRange scan_range;
-        scan_range.db_name = params.database;
-        scan_range.table_name = params.table;
-        auto iter = tablet_info.find(tablet_id);
-        if (iter != tablet_info.end()) {
-            TTabletVersionInfo info = iter->second;
-            scan_range.tablet_id = tablet_id;
-            scan_range.version = std::to_string(info.version);
-            // Useless but it is required field in TPaloScanRange
-            scan_range.version_hash = "0";
-            scan_range.schema_hash = std::to_string(info.schema_hash);
-            scan_range.hosts.push_back(address);
-        } else {
-            std::stringstream msg;
-            msg << "tablet_id: " << tablet_id << " not found";
-            LOG(WARNING) << "tablet_id [ " << tablet_id << " ] not found";
-            return Status::NotFound(msg.str());
-        }
-        TScanRange doris_scan_range;
-        doris_scan_range.__set_palo_scan_range(scan_range);
-        TScanRangeParams scan_range_params;
-        scan_range_params.scan_range = doris_scan_range;
-        scan_ranges.push_back(scan_range_params);
-    }
-    per_node_scan_ranges.insert(std::make_pair((::doris::TPlanNodeId)0, scan_ranges));
-    fragment_exec_params.per_node_scan_ranges = per_node_scan_ranges;
-    exec_fragment_params.local_params.push_back(fragment_exec_params);
-    TQueryOptions query_options;
-    query_options.batch_size = params.batch_size;
-    query_options.execution_timeout = params.execution_timeout;
-    query_options.mem_limit = params.mem_limit;
-    query_options.__isset.mem_limit = params.__isset.mem_limit;
-    query_options.query_type = TQueryType::EXTERNAL;
-    query_options.be_exec_version = BeExecVersionManager::get_newest_version();
-    exec_fragment_params.__set_query_options(query_options);
-    VLOG_ROW << "external exec_plan_fragment params is "
-             << apache::thrift::ThriftDebugString(exec_fragment_params).c_str();
-
-    TPipelineFragmentParamsList mocked;
-    return exec_plan_fragment(exec_fragment_params, QuerySource::EXTERNAL_CONNECTOR, mocked);
-}
 
 Status FragmentMgr::apply_filterv2(const PPublishFilterRequestV2* request,
                                    butil::IOBufAsZeroCopyInputStream* attach_data) {
@@ -1122,19 +1035,9 @@ Status FragmentMgr::apply_filterv2(const PPublishFilterRequestV2* request,
         RuntimeFilterMgr* runtime_filter_mgr = q_ctx->runtime_filter_mgr();
         DCHECK(runtime_filter_mgr != nullptr);
 
-        // 1. get the target filters
-        std::vector<std::shared_ptr<RuntimeFilterConsumer>> filters =
-                runtime_filter_mgr->get_consume_filters(request->filter_id());
-
-        // 2. create the filter wrapper to replace or ignore/disable the target filters
-        if (!filters.empty()) {
-            // Discard stale-stage requests from old recursive CTE rounds.
-            if (filters[0]->stage() != request->stage()) {
-                return Status::OK();
-            }
-            RETURN_IF_ERROR(filters[0]->assign(*request, attach_data));
-            std::ranges::for_each(filters, [&](auto& filter) { filter->signal(filters[0].get()); });
-        }
+        return RuntimeFilterConsumer::publish_remote(
+                runtime_filter_mgr->get_consume_filters(request->filter_id()), *request,
+                attach_data);
     }
     return Status::OK();
 }
@@ -1340,6 +1243,15 @@ Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& gu
             info = it->second;
         }
 
+        // WAIT_FOR_DESTROY has drained the old recursive tasks. A rebuilt TopN has an empty
+        // heap, so a bound such as abs(k) < 1 from the previous round no longer has candidates
+        // to support it. Clear this source's bounds before preparing its new fragment.
+        for (const auto& node : info.params.fragment.plan.nodes) {
+            if (q_ctx->has_runtime_predicate(node.node_id)) {
+                q_ctx->get_runtime_predicate(node.node_id).reset_bounds();
+            }
+        }
+
         auto context = std::make_shared<PipelineFragmentContext>(
                 q_ctx->query_id(), info.params, q_ctx, _exec_env, info.finish_callback);
         // Propagate the recursion stage so that runtime filters created by this PFC
@@ -1350,12 +1262,13 @@ Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& gu
         ASSIGN_STATUS_IF_CATCH_EXCEPTION(prepare_st = context->prepare(_thread_pool.get()),
                                          prepare_st);
         if (!prepare_st.ok()) {
-            q_ctx->cancel(prepare_st, info.params.fragment_id);
+            q_ctx->cancel(prepare_st);
             return prepare_st;
         }
 
         // Insert new PFC into _pipeline_map (old one was removed)
         _pipeline_map.insert({info.params.query_id, info.params.fragment_id}, context);
+        increment_fragment_executing_count();
 
         // Update QueryContext mapping (must support overwrite)
         q_ctx->set_pipeline_context(info.params.fragment_id, context);

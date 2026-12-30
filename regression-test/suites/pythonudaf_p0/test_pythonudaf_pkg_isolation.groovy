@@ -21,7 +21,9 @@ suite('test_pythonudaf_pkg_isolation') {
     def zipB = """${context.file.parent}/udaf_scripts/python_udaf_pkg_b/python_udaf_pkg_test.zip"""
 
     scp_udf_file_to_all_be(zipA)
+    scp_udf_file_to_all_fe(zipA)
     scp_udf_file_to_all_be(zipB)
+    scp_udf_file_to_all_fe(zipB)
 
     sql '''DROP TABLE IF EXISTS py_udaf_pkg_tbl'''
     sql '''
@@ -41,17 +43,21 @@ suite('test_pythonudaf_pkg_isolation') {
         sql """
             CREATE AGGREGATE FUNCTION py_pkg_a_sum_x(INT) RETURNS BIGINT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_x.SumAgg",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
         sql """
             CREATE AGGREGATE FUNCTION py_pkg_b_sum_x(INT) RETURNS BIGINT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_x.SumAgg",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -62,9 +68,11 @@ suite('test_pythonudaf_pkg_isolation') {
         sql """
             CREATE AGGREGATE FUNCTION py_pkg_a_sum_y(INT) RETURNS BIGINT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipA}",
                 "symbol" = "mypkg.mod_y.SumAgg",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 
@@ -75,9 +83,11 @@ suite('test_pythonudaf_pkg_isolation') {
         sql """
             CREATE AGGREGATE FUNCTION py_pkg_b_sum_y(INT) RETURNS BIGINT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
                 "file" = "file://${zipB}",
                 "symbol" = "mypkg.mod_y.SumAgg",
-                "runtime_version" = "${runtime_version}"
+                "runtime_version" = "${runtime_version}",
+                "pool_size" = "1"
             )
         """
 

@@ -19,18 +19,67 @@ package org.apache.doris.load.loadv2;
 
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.property.fileformat.DeferredFileFormatProperties;
 import org.apache.doris.load.BrokerFileGroup;
 import org.apache.doris.load.BrokerFileGroupAggInfo;
 import org.apache.doris.load.BrokerFileGroupAggInfo.FileGroupAggKey;
+import org.apache.doris.nereids.load.NereidsBrokerFileGroup;
+import org.apache.doris.thrift.TBrokerFileStatus;
+import org.apache.doris.thrift.TFileFormatType;
 
 import com.google.common.collect.Lists;
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 public class BrokerFileGroupAggInfoTest {
+
+
+    @Test
+    public void deferredFormatIgnoresLeadingEmptyMarkers() {
+        TBrokerFileStatus marker = new TBrokerFileStatus("s3://bucket/_SUCCESS", false, 0, false);
+        for (String extension : List.of("avro", "parquet", "orc", "csv")) {
+            TBrokerFileStatus data = new TBrokerFileStatus("s3://bucket/part-0." + extension, false, 10, true);
+            TBrokerFileStatus directory = new TBrokerFileStatus("s3://bucket/subdir", true, 10, false);
+            for (List<TBrokerFileStatus> files : List.of(List.of(marker, data), List.of(data, marker),
+                    List.of(directory, marker, data))) {
+                BrokerFileGroup group = Deencapsulation.newInstance(BrokerFileGroup.class);
+                DeferredFileFormatProperties format = new DeferredFileFormatProperties();
+                format.analyzeFileFormatProperties(new HashMap<>(), false);
+                Deencapsulation.setField(group, "fileFormatProperties", format);
+                group.initDeferredFileFormatPropertiesIfNecessary(files);
+                Assertions.assertEquals(extension, format.getFormatName());
+                Assertions.assertEquals(!"csv".equals(extension), group.isBinaryFileFormat());
+            }
+        }
+    }
+
+    @Test
+    public void nereidsUsesResolvedDeferredBinaryFormat() {
+        for (TFileFormatType type : List.of(TFileFormatType.FORMAT_AVRO,
+                TFileFormatType.FORMAT_PARQUET, TFileFormatType.FORMAT_ORC, TFileFormatType.FORMAT_CSV_PLAIN)) {
+            DeferredFileFormatProperties format = new DeferredFileFormatProperties();
+            format.analyzeFileFormatProperties(new HashMap<>(), false);
+            format.deferInit(type);
+            NereidsBrokerFileGroup group = Deencapsulation.newInstance(NereidsBrokerFileGroup.class);
+            Deencapsulation.setField(group, "fileFormatProperties", format);
+            Assertions.assertEquals(type != TFileFormatType.FORMAT_CSV_PLAIN, group.isBinaryFileFormat());
+        }
+    }
+
+    @Test
+    public void allEmptyFilesKeepOriginalInference() {
+        BrokerFileGroup group = Deencapsulation.newInstance(BrokerFileGroup.class);
+        DeferredFileFormatProperties format = new DeferredFileFormatProperties();
+        format.analyzeFileFormatProperties(new HashMap<>(), false);
+        Deencapsulation.setField(group, "fileFormatProperties", format);
+        group.initDeferredFileFormatPropertiesIfNecessary(List.of(
+                new TBrokerFileStatus("s3://bucket/empty.avro", false, 0, true)));
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, format.getFileFormatType());
+    }
 
     @Test
     public void test1() throws DdlException {
@@ -75,44 +124,46 @@ public class BrokerFileGroupAggInfoTest {
         brokerFileGroupAggInfo.addFileGroup(group5);
 
         Map<FileGroupAggKey, List<BrokerFileGroup>> map = brokerFileGroupAggInfo.getAggKeyToFileGroups();
-        Assert.assertEquals(4, map.keySet().size());
+        Assertions.assertEquals(4, map.keySet().size());
         FileGroupAggKey aggKey = new FileGroupAggKey(1L, Lists.newArrayList(10L));
-        Assert.assertEquals(2, map.get(aggKey).size());
+        Assertions.assertEquals(2, map.get(aggKey).size());
         aggKey = new FileGroupAggKey(2L, Lists.newArrayList());
-        Assert.assertEquals(1, map.get(aggKey).size());
+        Assertions.assertEquals(1, map.get(aggKey).size());
         aggKey = new FileGroupAggKey(3L, Lists.newArrayList(11L, 12L));
-        Assert.assertEquals(1, map.get(aggKey).size());
+        Assertions.assertEquals(1, map.get(aggKey).size());
         aggKey = new FileGroupAggKey(4L, Lists.newArrayList());
-        Assert.assertEquals(1, map.get(aggKey).size());
+        Assertions.assertEquals(1, map.get(aggKey).size());
     }
 
-    @Test(expected = DdlException.class)
+    @Test
     public void test2() throws DdlException {
-        /*
-         * data description:
-         *  table 1 -> partition[10, 11] file1
-         *  table 1 -> partition[11, 12] file2
-         *  table 2 -> partition[]   file3
-         *
-         * output:
-         *  throw exception
-         */
-        BrokerFileGroupAggInfo brokerFileGroupAggInfo = new BrokerFileGroupAggInfo();
+        Assertions.assertThrows(DdlException.class, () -> {
+            /*
+             * data description:
+             *  table 1 -> partition[10, 11] file1
+             *  table 1 -> partition[11, 12] file2
+             *  table 2 -> partition[]   file3
+             *
+             * output:
+             *  throw exception
+             */
+            BrokerFileGroupAggInfo brokerFileGroupAggInfo = new BrokerFileGroupAggInfo();
 
-        BrokerFileGroup group1 = Deencapsulation.newInstance(BrokerFileGroup.class);
-        Deencapsulation.setField(group1, "tableId", 1L);
-        Deencapsulation.setField(group1, "partitionIds", Lists.newArrayList(10L, 11L));
+            BrokerFileGroup group1 = Deencapsulation.newInstance(BrokerFileGroup.class);
+            Deencapsulation.setField(group1, "tableId", 1L);
+            Deencapsulation.setField(group1, "partitionIds", Lists.newArrayList(10L, 11L));
 
-        BrokerFileGroup group2 = Deencapsulation.newInstance(BrokerFileGroup.class);
-        Deencapsulation.setField(group2, "tableId", 1L);
-        Deencapsulation.setField(group2, "partitionIds", Lists.newArrayList(11L, 12L));
+            BrokerFileGroup group2 = Deencapsulation.newInstance(BrokerFileGroup.class);
+            Deencapsulation.setField(group2, "tableId", 1L);
+            Deencapsulation.setField(group2, "partitionIds", Lists.newArrayList(11L, 12L));
 
-        BrokerFileGroup group3 = Deencapsulation.newInstance(BrokerFileGroup.class);
-        Deencapsulation.setField(group3, "tableId", 2L);
-        Deencapsulation.setField(group3, "partitionIds", Lists.newArrayList());
+            BrokerFileGroup group3 = Deencapsulation.newInstance(BrokerFileGroup.class);
+            Deencapsulation.setField(group3, "tableId", 2L);
+            Deencapsulation.setField(group3, "partitionIds", Lists.newArrayList());
 
-        brokerFileGroupAggInfo.addFileGroup(group1);
-        brokerFileGroupAggInfo.addFileGroup(group2);
+            brokerFileGroupAggInfo.addFileGroup(group1);
+            brokerFileGroupAggInfo.addFileGroup(group2);
+        });
     }
 
 }

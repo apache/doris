@@ -22,15 +22,20 @@ import org.apache.doris.analysis.UserDesc;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.nereids.DorisParser;
+import org.apache.doris.nereids.DorisParser.DmlStatementBodyContext;
+import org.apache.doris.nereids.DorisParser.DmlStatementContext;
+import org.apache.doris.nereids.DorisParser.ExplainableDmlStatementContext;
 import org.apache.doris.nereids.DorisParser.InsertTableContext;
 import org.apache.doris.nereids.DorisParser.JobFromToClauseContext;
 import org.apache.doris.nereids.trees.plans.commands.info.SetVarOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.SqlModeHelper;
 
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.apache.commons.collections4.MapUtils;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -38,23 +43,69 @@ import java.util.Objects;
 /**LogicalPlanBuilderForEncryption*/
 public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     private final Map<Pair<Integer, Integer>, String> indexInSqlToString;
+    private final boolean preserveFormatting;
 
     public LogicalPlanBuilderForEncryption(Map<Integer, ParserRuleContext> selectHintMap,
                                            Map<Pair<Integer, Integer>, String> indexInSqlToString) {
+        this(selectHintMap, indexInSqlToString, false);
+    }
+
+    public LogicalPlanBuilderForEncryption(Map<Integer, ParserRuleContext> selectHintMap,
+            Map<Pair<Integer, Integer>, String> indexInSqlToString, boolean preserveFormatting) {
         super(selectHintMap);
         this.indexInSqlToString = Objects.requireNonNull(indexInSqlToString, "indexInSqlToString is null");
+        this.preserveFormatting = preserveFormatting;
+    }
+
+    @Override
+    public LogicalPlan visitCreateView(DorisParser.CreateViewContext ctx) {
+        // The execution builder stores the query as text for deferred analysis.
+        visitQuery(ctx.query());
+        return super.visitCreateView(ctx);
+    }
+
+    @Override
+    public LogicalPlan visitAlterView(DorisParser.AlterViewContext ctx) {
+        // ALTER VIEW ... MODIFY COMMENT has no query body.
+        if (ctx.query() != null) {
+            visitQuery(ctx.query());
+        }
+        return super.visitAlterView(ctx);
+    }
+
+    @Override
+    public Map<String, String> visitPropertyItemList(DorisParser.PropertyItemListContext ctx) {
+        Map<String, String> properties = super.visitPropertyItemList(ctx);
+        if (preserveFormatting && ctx != null) {
+            for (DorisParser.PropertyItemContext property : ctx.properties) {
+                String key = parsePropertyKey(property.key);
+                String value = properties.get(key);
+                // Ordinary keys such as driver_url can carry credentials inside their URL values.
+                String redacted = DatasourcePrintableMap.HIDDEN_KEY.contains(key)
+                        ? DatasourcePrintableMap.PASSWORD_MASK : DatasourcePrintableMap.redactProperty(key, value);
+                if (!redacted.equals(value)) {
+                    // Keep whitespace, comments, key spelling and the surrounding SQL unchanged.
+                    String quote = property.value.getText().startsWith("\"") ? "\"" : "'";
+                    String escaped = SqlModeHelper.hasNoBackSlashEscapes()
+                            ? redacted : redacted.replace("\\", "\\\\");
+                    indexInSqlToString.put(Pair.of(property.value.start.getStartIndex(),
+                            property.value.stop.getStopIndex()), quote + escaped.replace(quote, quote + quote) + quote);
+                }
+            }
+        }
+        return properties;
     }
 
     // select into outfile clause
     @Override
-    public LogicalPlan visitStatementDefault(DorisParser.StatementDefaultContext ctx) {
+    public LogicalPlan visitExplainableStatement(DorisParser.ExplainableStatementContext ctx) {
         if (ctx.outFileClause() != null && ctx.outFileClause().propertyClause() != null) {
             DorisParser.PropertyClauseContext propertyClauseContext = ctx.outFileClause().propertyClause();
             encryptProperty(visitPropertyClause(propertyClauseContext),
                     propertyClauseContext.fileProperties.start.getStartIndex(),
                     propertyClauseContext.fileProperties.stop.getStopIndex());
         }
-        return super.visitStatementDefault(ctx);
+        return super.visitExplainableStatement(ctx);
     }
 
     // export into outfile clause
@@ -110,6 +161,15 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
                     context.fileProperties.stop.getStopIndex());
         }
         return super.visitCreateCatalog(ctx);
+    }
+
+    // alter catalog clause (ALTER CATALOG ... SET PROPERTIES(...))
+    @Override
+    public LogicalPlan visitAlterCatalogProperties(DorisParser.AlterCatalogPropertiesContext ctx) {
+        DorisParser.PropertyItemListContext properties = ctx.propertyItemList();
+        encryptProperty(visitPropertyItemList(properties), properties.start.getStartIndex(),
+                properties.stop.getStopIndex());
+        return super.visitAlterCatalogProperties(ctx);
     }
 
     // create repository clause (CREATE [READ ONLY] REPOSITORY ... WITH <backend> ... PROPERTIES(...))
@@ -227,8 +287,9 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     // create job select tvf
     @Override
     public LogicalPlan visitCreateScheduledJob(DorisParser.CreateScheduledJobContext ctx) {
-        if (ctx.supportedDmlStatement() instanceof InsertTableContext) {
-            visitInsertTable((InsertTableContext) ctx.supportedDmlStatement());
+        InsertTableContext insertTableContext = getInsertTableContext(ctx.dmlStatement());
+        if (insertTableContext != null) {
+            visitInsertTable(insertTableContext);
         } else if (ctx.jobFromToClause() != null) {
             JobFromToClauseContext jobFromToClauseContext = ctx.jobFromToClause();
             encryptProperty(visitPropertyItemList(jobFromToClauseContext.sourceProperties),
@@ -242,8 +303,9 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     // alter job select tvf
     @Override
     public LogicalPlan visitAlterJob(DorisParser.AlterJobContext ctx) {
-        if (ctx.supportedDmlStatement() instanceof InsertTableContext) {
-            visitInsertTable((InsertTableContext) ctx.supportedDmlStatement());
+        InsertTableContext insertTableContext = getInsertTableContext(ctx.dmlStatement());
+        if (insertTableContext != null) {
+            visitInsertTable(insertTableContext);
         } else if (ctx.jobFromToClause() != null) {
             JobFromToClauseContext jobFromToClauseContext = ctx.jobFromToClause();
             encryptProperty(visitPropertyItemList(jobFromToClauseContext.sourceProperties),
@@ -252,6 +314,14 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
 
         }
         return super.visitAlterJob(ctx);
+    }
+
+    private InsertTableContext getInsertTableContext(DmlStatementContext ctx) {
+        if (!(ctx instanceof ExplainableDmlStatementContext)) {
+            return null;
+        }
+        DmlStatementBodyContext body = ((ExplainableDmlStatementContext) ctx).dmlStatementBody();
+        return body instanceof InsertTableContext ? (InsertTableContext) body : null;
     }
 
     @Override
@@ -266,8 +336,11 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     }
 
     private void encryptProperty(Map<String, String> properties, int start, int stop) {
-        if (MapUtils.isNotEmpty(properties)) {
-            DatasourcePrintableMap<String, String> printableMap = new DatasourcePrintableMap<>(properties, "=",
+        if (!preserveFormatting && MapUtils.isNotEmpty(properties)) {
+            Map<String, String> masked = new LinkedHashMap<>(properties);
+            masked.replaceAll((key, value) -> AuditSqlRedactor.isAdditionalCredentialProperty(key)
+                    ? DatasourcePrintableMap.PASSWORD_MASK : value);
+            DatasourcePrintableMap<String, String> printableMap = new DatasourcePrintableMap<>(masked, "=",
                     true, false, true);
             indexInSqlToString.put(Pair.of(start, stop), printableMap.toString());
         }

@@ -21,8 +21,13 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -30,6 +35,8 @@ import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.TableSample;
+import org.apache.doris.nereids.trees.copier.DeepCopierContext;
+import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -46,9 +53,10 @@ import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.OlapScan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
-import org.apache.doris.rpc.RpcException;
+import org.apache.doris.thrift.TChangelogScanType;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -79,7 +87,8 @@ import java.util.stream.Collectors;
 /**
  * Logical OlapScan.
  */
-public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan, SupportPruneNestedColumn {
+public class LogicalOlapScan extends LogicalCatalogRelation
+        implements OlapScan, SupportPruneNestedColumn, SupportChangelog {
 
     private static final Logger LOG = LogManager.getLogger(LogicalOlapScan.class);
 
@@ -454,28 +463,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
     }
 
     @Override
-    public String getFingerprint() {
-        String partitions = "";
-        int partitionCount = this.table.getPartitionNames().size();
-        if (selectedPartitionIds.size() != partitionCount) {
-            partitions = " partitions(" + selectedPartitionIds.size() + "/" + partitionCount + ")";
-        }
-        // NOTE: embed version info avoid mismatching under data maintaining
-        // TODO: more efficient way to ignore the ignorable data maintaining
-        long version = 0;
-        try {
-            version = getTable().getVisibleVersion();
-        } catch (RpcException e) {
-            String errMsg = "table " + getTable().getName() + "in cloud getTableVisibleVersion error";
-            LOG.warn(errMsg, e);
-            throw new IllegalStateException(errMsg);
-        }
-        return Utils.toSqlString("OlapScan[" + table.getNameWithFullQualifiers() + partitions + "]"
-                + "#" + getRelationId() + "@" + version
-                + "@" + getTable().getVisibleVersionTime());
-    }
-
-    @Override
     public OlapTable getTable() {
         Preconditions.checkArgument(table instanceof OlapTable);
         return (OlapTable) table;
@@ -560,7 +547,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
      * withSelectedPartitionIds
      */
     public LogicalOlapScan withSelectedPartitionIds(List<Long> selectedPartitionIds) {
-        return withSelectedPartitionIds(selectedPartitionIds, false);
+        return withSelectedPartitionIds(selectedPartitionIds, hasPartitionPredicate);
     }
 
     /**
@@ -682,15 +669,13 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
     }
 
     /**
-     * add virtual column to olap scan.
+     * replace the virtual columns of olap scan, also in its output.
      * @param virtualColumns generated virtual columns
      * @return scan with virtual columns
      */
     @Override
     public LogicalOlapScan withVirtualColumns(List<NamedExpression> virtualColumns) {
-        LogicalProperties logicalProperties = getLogicalProperties();
-        List<Slot> output = Lists.newArrayList(logicalProperties.getOutput());
-        output.addAll(virtualColumns.stream().map(NamedExpression::toSlot).collect(Collectors.toList()));
+        List<Slot> output = outputWithVirtualColumns(virtualColumns);
         LogicalProperties finalLogicalProperties = new LogicalProperties(() -> output, this::computeDataTrait);
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapScan(relationId, (Table) table, qualifier,
@@ -700,6 +685,21 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
                 hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan, colToSubPathsMap,
                 manuallySpecifiedTabletIds, operativeSlots, virtualColumns, scoreOrderKeys, scoreLimit,
                 scoreRangeInfo, annOrderKeys, annLimit, tableAlias, partitionPrunablePredicates, scanParams));
+    }
+
+    /**
+     * The output with the slots of the given virtual columns instead of the slots of the current ones. The other
+     * slots keep their ids, which the slots of the parent plan may already refer to.
+     */
+    protected List<Slot> outputWithVirtualColumns(List<NamedExpression> newVirtualColumns) {
+        Set<ExprId> oldVirtualColumns = virtualColumns.stream()
+                .map(NamedExpression::getExprId)
+                .collect(Collectors.toSet());
+        List<Slot> output = getLogicalProperties().getOutput().stream()
+                .filter(slot -> !oldVirtualColumns.contains(slot.getExprId()))
+                .collect(Collectors.toCollection(ArrayList::new));
+        newVirtualColumns.forEach(column -> output.add(column.toSlot()));
+        return output;
     }
 
     /**
@@ -909,12 +909,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
         return tableSample;
     }
 
-    public String getQualifierWithRelationId() {
-        String fullQualifier = getTable().getNameWithFullQualifiers();
-        String relationId = getRelationId().toString();
-        return fullQualifier + "#" + relationId;
-    }
-
     public boolean isDirectMvScan() {
         return directMvScan;
     }
@@ -943,6 +937,37 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
         return scoreRangeInfo;
     }
 
+    @Override
+    public boolean isChangelogEnabled() {
+        return getTable().hasChangelog();
+    }
+
+    @Override
+    public boolean isChangelogAppendOnly() {
+        return getTable().getKeysType() == KeysType.DUP_KEYS;
+    }
+
+    @Override
+    public LogicalPlan withSnapshot(boolean preSnapshot, BaseTableStream stream) {
+        if (!preSnapshot) {
+            return LogicalPlanDeepCopier.INSTANCE.deepCopy(
+                    (LogicalPlan) this, new DeepCopierContext());
+        }
+        OlapTableStream olapStream = (OlapTableStream) stream;
+        OlapTableStreamWrapper streamWrapper = new OlapTableStreamWrapper(
+                olapStream, getTable(), selectedPartitionIds);
+        return new LogicalOlapTableStreamScan(
+                StatementScopeIdGenerator.newRelationId(),
+                streamWrapper,
+                qualifier,
+                selectedPartitionIds,
+                selectedTabletIds,
+                hints,
+                tableSample,
+                operativeSlots
+        ).withReadMode(StreamReadMode.SNAPSHOT);
+    }
+
     protected List<SlotReference> createSlotsVectorized(List<Column> columns) {
         List<String> qualified = qualified();
         SlotReference[] slots = new SlotReference[columns.size()];
@@ -955,14 +980,14 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
     }
 
     /**
-     * BE needs the {@code __BEFORE__} columns to build before-images on an {@code @incr} read, but
+     * BE needs the changelog before columns to build before-images on an {@code @incr} read, but
      * they are storage bookkeeping: {@code SELECT * FROM t@incr(...)} should return t's own columns,
      * not the mirrors behind them. The flag is set on a copy because these Column instances belong
      * to the table's persisted metadata and are shared across statements.
      */
     private Column getOutputColumn(Column column) {
         if (scanParams.isPresent() && scanParams.get().incrementalRead()
-                && column.getName().startsWith(Column.BINLOG_BEFORE_PREFIX)) {
+                && Column.isChangelogBeforeColumn(column.getName())) {
             Column outputColumn = new Column(column);
             outputColumn.setIsVisible(false);
             return outputColumn;
@@ -1173,9 +1198,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
         if (producesDuplicateRows()) {
             return true;
         }
-        // Row-binlog incremental scan (TableScanParams.INCREMENTAL_READ):
+        // Changelog incremental scan (TableScanParams.INCREMENTAL_READ):
         // same hazard as the stream-scan case — the scan returns rows
-        // keyed by binlog position and duplicate key rows are possible.
+        // keyed by changelog position and duplicate key rows are possible.
         if (scanParams.isPresent() && scanParams.get().incrementalRead()) {
             return true;
         }
@@ -1305,9 +1330,27 @@ public class LogicalOlapScan extends LogicalCatalogRelation implements OlapScan,
                 && hasSameScanParams(scanParams, that.scanParams);
     }
 
+    private boolean isChangelogMergeScan() {
+        if (!scanParams.isPresent() || !scanParams.get().incrementalRead()) {
+            return false;
+        }
+        OlapTable source = table instanceof OlapChangelogTableWrapper
+                ? ((OlapChangelogTableWrapper) table).getOriginTable() : getTable();
+        TChangelogScanType mode = OlapScanNode.parseChangelogScanType(scanParams.get(), source);
+        return mode == TChangelogScanType.DETAIL || mode == TChangelogScanType.MIN_DELTA;
+    }
+
+    public boolean canPushDownVirtualColumns() {
+        // Expressions on merged rows must see the emitted BEFORE or AFTER image.
+        OlapTable olapTable = getTable();
+        return !isChangelogMergeScan() && (olapTable.getKeysType() == KeysType.DUP_KEYS
+                || olapTable.getEnableUniqueKeyMergeOnWrite());
+    }
+
     @Override
     public boolean supportPruneNestedColumn() {
-        return true;
+        // MIN_DELTA compares whole values. DETAIL swaps current/before values and needs matching types.
+        return !isChangelogMergeScan();
     }
 
     public Optional<TableScanParams> getScanParams() {

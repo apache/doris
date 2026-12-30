@@ -19,79 +19,49 @@
 
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
-#include "core/column/column_variant.h"
 #include "core/column/variant_column_utils.h"
+#include "core/custom_allocator.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
 
 namespace doris::segment_v2 {
 
 BinaryColumnExtractIterator::BinaryColumnExtractIterator(std::string_view path,
                                                          BinaryColumnCacheSPtr sparse_column_cache,
-                                                         const StorageReadOptions* opts,
-                                                         bool use_variant_v2)
-        : BaseBinaryColumnProcessor(std::move(sparse_column_cache), opts),
-          _path(path),
-          _use_variant_v2(use_variant_v2) {}
+                                                         const StorageReadOptions* opts)
+        : BaseBinaryColumnProcessor(std::move(sparse_column_cache), opts), _path(path) {}
 
 Status BinaryColumnExtractIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     RETURN_IF_ERROR(_validate_destination(*dst));
-    if (_use_variant_v2) {
-        {
-            SCOPED_RAW_TIMER(&_read_opts->stats->variant_scan_sparse_column_timer_ns);
-            const int64_t before_size = _read_opts->stats->uncompressed_bytes_read;
-            bool ignored_physical_has_null = false;
-            RETURN_IF_ERROR(_sparse_column_cache->next_batch(n, &ignored_physical_has_null));
-            _read_opts->stats->variant_scan_sparse_column_bytes +=
-                    _read_opts->stats->uncompressed_bytes_read - before_size;
-        }
-        return _finish_variant_v2_batch(*n, dst, has_null);
+    {
+        SCOPED_RAW_TIMER(&_read_opts->stats->variant_scan_sparse_column_timer_ns);
+        const int64_t before_size = _read_opts->stats->uncompressed_bytes_read;
+        bool ignored_physical_has_null = false;
+        RETURN_IF_ERROR(_sparse_column_cache->next_batch(n, &ignored_physical_has_null));
+        _read_opts->stats->variant_scan_sparse_column_bytes +=
+                _read_opts->stats->uncompressed_bytes_read - before_size;
     }
-
-    const size_t batch_begin = dst->size();
-    bool ignored_physical_has_null = false;
-    RETURN_IF_ERROR(_process_batch(
-            [&]() { return _sparse_column_cache->next_batch(n, &ignored_physical_has_null); },
-            dst));
-    if (has_null != nullptr) {
-        *has_null = dst->has_null(batch_begin, dst->size());
-    }
-    return Status::OK();
+    return _finish_variant_v2_batch(*n, dst, has_null);
 }
 
 Status BinaryColumnExtractIterator::read_by_rowids(const rowid_t* rowids, const size_t count,
                                                    MutableColumnPtr& dst) {
     RETURN_IF_ERROR(_validate_destination(*dst));
-    if (_use_variant_v2) {
-        {
-            SCOPED_RAW_TIMER(&_read_opts->stats->variant_scan_sparse_column_timer_ns);
-            const int64_t before_size = _read_opts->stats->uncompressed_bytes_read;
-            RETURN_IF_ERROR(_sparse_column_cache->read_by_rowids(rowids, count));
-            _read_opts->stats->variant_scan_sparse_column_bytes +=
-                    _read_opts->stats->uncompressed_bytes_read - before_size;
-        }
-        return _finish_variant_v2_batch(count, dst, nullptr);
+    {
+        SCOPED_RAW_TIMER(&_read_opts->stats->variant_scan_sparse_column_timer_ns);
+        const int64_t before_size = _read_opts->stats->uncompressed_bytes_read;
+        RETURN_IF_ERROR(_sparse_column_cache->read_by_rowids(rowids, count));
+        _read_opts->stats->variant_scan_sparse_column_bytes +=
+                _read_opts->stats->uncompressed_bytes_read - before_size;
     }
-    return _process_batch([&]() { return _sparse_column_cache->read_by_rowids(rowids, count); },
-                          dst);
+    return _finish_variant_v2_batch(count, dst, nullptr);
 }
 
 Status BinaryColumnExtractIterator::_validate_destination(IColumn& dst) const {
-    if (_use_variant_v2) {
-        if (variant_v2::try_get_variant_v2_destination(dst) != nullptr) {
-            return Status::OK();
-        }
-        return Status::InvalidArgument("Variant V2 reader requires a ColumnVariantV2 destination");
+    if (variant_v2::try_get_variant_v2_destination(dst) != nullptr) {
+        return Status::OK();
     }
-
-    IColumn* values = &dst;
-    if (auto* nullable = check_and_get_column<ColumnNullable>(values)) {
-        values = &nullable->get_nested_column();
-    }
-    if (check_and_get_column<ColumnVariant>(values) == nullptr) {
-        return Status::InvalidArgument("Variant V1 reader requires a ColumnVariant destination");
-    }
-    return Status::OK();
+    return Status::InvalidArgument("Variant V2 reader requires a ColumnVariantV2 destination");
 }
 
 Status BinaryColumnExtractIterator::_finish_variant_v2_batch(size_t num_rows, MutableColumnPtr& dst,
@@ -117,34 +87,33 @@ Status BinaryColumnExtractIterator::_fill_variant_v2_path(MutableColumnPtr& dst,
         return Status::Corruption("Variant sparse input is not Map<String,String>");
     }
 
-    const auto& offsets = map->get_offsets();
+    if (num_rows != 0 && map->get_offsets().back() != paths->size()) {
+        return Status::Corruption("Variant sparse offsets consume {} of {} cells",
+                                  map->get_offsets().back(), paths->size());
+    }
+    // Compaction promotes one physical path. For a sparse row containing only a.b,
+    // assembling the a subtree would invent a non-null a and break path statistics.
+    DorisVector<StringRef> cells(num_rows);
+    DorisVector<uint8_t> missing(num_rows, 1);
     const StringRef requested {_path.data(), _path.size()};
-    DorisVector<StringRef> cells;
-    cells.reserve(num_rows);
-    DorisVector<uint8_t> missing;
-    missing.reserve(num_rows);
-    size_t previous_end = 0;
+    const auto& offsets = map->get_offsets();
     for (size_t row = 0; row < num_rows; ++row) {
-        const size_t end = offsets[ssize_t(row)];
-        if (end < previous_end || end > paths->size()) {
-            return Status::Corruption("Variant sparse row {} has invalid offset {}", row, end);
+        const size_t start = offsets[row - 1];
+        const size_t end = offsets[row];
+        // Corrupt offsets must not reach the binary search or cell decoder.
+        if (start > end || end > paths->size()) {
+            return Status::Corruption("Invalid Variant sparse offsets [{}, {}) for {} cells", start,
+                                      end, paths->size());
         }
-        const size_t lower =
-                find_variant_sparse_path_lower_bound(requested, *paths, previous_end, end);
-        if (lower < end && paths->get_data_at(lower) == requested) {
-            cells.push_back(values->get_data_at(lower));
-            missing.push_back(0);
-        } else {
-            cells.emplace_back();
-            missing.push_back(1);
+        // Readers binary-search by raw path bytes; a producer that violates the order is a bug.
+        DCHECK(is_variant_sparse_row_sorted(*paths, start, end));
+        const size_t pos = find_variant_sparse_path_lower_bound(requested, *paths, start, end);
+        // Prefix matches such as a.b belong to another physical path.
+        if (pos < end && paths->get_data_at(pos) == requested) {
+            cells[row] = values->get_data_at(pos);
+            missing[row] = 0;
         }
-        previous_end = end;
     }
-    if (previous_end != paths->size()) {
-        return Status::Corruption("Variant sparse offsets consume {} of {} cells", previous_end,
-                                  paths->size());
-    }
-
     ColumnNullable::MutablePtr assembled;
     RETURN_IF_ERROR(variant_v2::decode_v1_storage_cells(cells, {}, missing, &assembled));
     if (has_null != nullptr) {
@@ -155,29 +124,7 @@ Status BinaryColumnExtractIterator::_fill_variant_v2_path(MutableColumnPtr& dst,
 
 void BinaryColumnExtractIterator::_process_data_with_existing_sparse_column(MutableColumnPtr& dst,
                                                                             size_t num_rows) {
-    _fill_path_column(dst);
-}
-
-void BinaryColumnExtractIterator::_fill_path_column(MutableColumnPtr& dst) {
-    ColumnNullable* nullable_column = nullptr;
-    if (is_column_nullable(*dst)) {
-        nullable_column = assert_cast<ColumnNullable*>(dst.get());
-    }
-    ColumnVariant& var = nullable_column != nullptr
-                                 ? assert_cast<ColumnVariant&>(nullable_column->get_nested_column())
-                                 : assert_cast<ColumnVariant&>(*dst);
-    if (var.is_null_root()) {
-        var.add_sub_column({}, dst->size());
-    }
-    NullMap* null_map = nullable_column ? &nullable_column->get_null_map_data() : nullptr;
-    ColumnVariant::fill_path_column_from_sparse_data(
-            *var.get_subcolumn({}) /*root*/, null_map, StringRef {_path.data(), _path.size()},
-            _sparse_column_cache->binary_column->get_ptr(), 0,
-            _sparse_column_cache->binary_column->size());
-    var.incr_num_rows(_sparse_column_cache->binary_column->size());
-    var.get_sparse_column_mutable().resize(var.rows());
-    var.get_doc_value_column_mutable().resize(var.rows());
-    ENABLE_CHECK_CONSISTENCY(&var);
+    dst->insert_many_defaults(num_rows);
 }
 
 void BinaryColumnExtractIterator::_process_data_without_sparse_column(MutableColumnPtr& dst,

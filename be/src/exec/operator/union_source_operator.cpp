@@ -40,8 +40,7 @@ Status UnionSourceLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     SCOPED_TIMER(_init_timer);
     auto& p = _parent->cast<Parent>();
     if (p.get_child_count() != 0) {
-        ((UnionSharedState*)_dependency->shared_state())
-                ->data_queue.set_source_dependency(_shared_state->source_deps.front());
+        _shared_state->data_queue.set_source_dependency(_shared_state->source_deps.front());
     } else {
         _only_const_dependency = Dependency::create_shared(
                 _parent->operator_id(), _parent->node_id(), _parent->get_name() + "_DEPENDENCY");
@@ -117,8 +116,7 @@ Status UnionSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
             return Status::OK();
         }
         block->swap(*queue_block.block);
-        queue_block.block->clear_column_data(
-                operator_row_desc_before_projection().num_materialized_slots());
+        queue_block.block->clear_column_data(operator_row_desc_before_projection().num_slots());
         local_state._shared_state->data_queue.push_free_block(std::move(queue_block));
     }
     local_state.reached_limit(block, eos);

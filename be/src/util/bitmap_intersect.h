@@ -169,6 +169,18 @@ public:
         }
     }
 
+    bool has_same_keys(const BitmapIntersect& other) const {
+        if (_bitmaps.size() != other._bitmaps.size()) {
+            return false;
+        }
+        for (const auto& [key, bitmap] : _bitmaps) {
+            if (!other._bitmaps.contains(key)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void merge(const BitmapIntersect& other) {
         for (auto& kv : other._bitmaps) {
             if (_bitmaps.find(kv.first) != _bitmaps.end()) {
@@ -231,9 +243,11 @@ public:
         for (int32_t i = 0; i < bitmaps_size; i++) {
             T key;
             detail::Helper::read_from(&reader, &key);
-            BitmapValue bitmap(reader);
-            reader += bitmap.getSizeInBytes();
-            _bitmaps[key] = bitmap;
+            BitmapValue bitmap;
+            const size_t consumed = bitmap.deserialize_with_size(reader);
+            DCHECK_GT(consumed, 0);
+            reader += consumed;
+            _bitmaps[key] = std::move(bitmap);
         }
     }
 
@@ -257,6 +271,18 @@ public:
         if (_bitmaps.find(key) != _bitmaps.end()) {
             _bitmaps[key] |= bitmap;
         }
+    }
+
+    bool has_same_keys(const BitmapIntersect& other) const {
+        if (_bitmaps.size() != other._bitmaps.size()) {
+            return false;
+        }
+        for (const auto& [key, bitmap] : _bitmaps) {
+            if (!other._bitmaps.contains(key)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void merge(const BitmapIntersect& other) {
@@ -318,9 +344,11 @@ public:
         for (int32_t i = 0; i < bitmaps_size; i++) {
             std::string key;
             detail::Helper::read_from(&reader, &key);
-            BitmapValue bitmap(reader);
-            reader += bitmap.getSizeInBytes();
-            _bitmaps[key] = bitmap;
+            BitmapValue bitmap;
+            const size_t consumed = bitmap.deserialize_with_size(reader);
+            DCHECK_GT(consumed, 0);
+            reader += consumed;
+            _bitmaps[key] = std::move(bitmap);
         }
     }
 

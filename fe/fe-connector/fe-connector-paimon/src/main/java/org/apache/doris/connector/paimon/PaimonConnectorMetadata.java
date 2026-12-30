@@ -28,13 +28,20 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
+import org.apache.doris.connector.spi.search.ConnectorSearchOps;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.thrift.THiveTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
@@ -46,11 +53,14 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.PartitionPathUtils;
@@ -62,9 +72,12 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * {@link ConnectorMetadata} implementation for Paimon.
@@ -73,15 +86,17 @@ import java.util.Set;
  * getting table handles, and reading table schema. Scan planning,
  * predicate pushdown, and DML operations remain in fe-core.
  */
-public class PaimonConnectorMetadata implements ConnectorMetadata {
+public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSearchOps {
 
     private static final Logger LOG = LogManager.getLogger(PaimonConnectorMetadata.class);
+    private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
+    private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
 
     private final PaimonCatalogOps catalogOps;
     private final PaimonTypeMapping.Options typeMappingOptions;
     private final ConnectorContext context;
     // The connector's own injected catalog property map. Retained to resolve the catalog flavor
-    // for the HMS-only-props gate in createDatabase. This is the same data as
+    // for the catalog-flavor property gate in createDatabase. This is the same data as
     // session.getCatalogProperties() (the FE injects both from one source), but using the
     // directly-injected map avoids depending on the session being populated and is simpler.
     private final PaimonCatalogProperties catalogProperties;
@@ -94,9 +109,29 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
 
     // FIX-4: per-catalog latest-snapshot-id cache (injected by PaimonConnector, the long-lived owner) so the
     // query-begin pin serves a STABLE snapshot id across queries within the TTL (restores the legacy table
-    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl<=0 => always live) so the
+    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl=0 => always live) so the
     // existing direct-construction tests compile unchanged; production goes through the 5-arg ctor.
     private final PaimonLatestSnapshotCache latestSnapshotCache;
+
+    // Schema and physical coordinates are one immutable statement value, including for aliases.
+    private final Map<PaimonTableHandle, StatementPin> statementPins = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class StatementPin {
+        private final long snapshotId;
+        private final Optional<PaimonCatalogOps.PaimonSchemaSnapshot> schema;
+        private final Map<String, String> coordinates;
+
+        private StatementPin(long snapshotId, Optional<PaimonCatalogOps.PaimonSchemaSnapshot> schema,
+                Map<String, String> coordinates) {
+            this.snapshotId = snapshotId;
+            this.schema = schema;
+            this.coordinates = Collections.unmodifiableMap(new HashMap<>(coordinates));
+        }
+
+        private long schemaId() {
+            return schema.map(PaimonCatalogOps.PaimonSchemaSnapshot::schemaId).orElse(-1L);
+        }
+    }
 
     // PERF-06: cross-query DERIVED partition-view cache A (generic ConnectorMetadataCache), injected by the
     // owning PaimonConnector; null = no cross-query derived layer (the convenience/test ctors used by ~15
@@ -142,6 +177,78 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         this.schemaAtMemo = schemaAtMemo;
         this.latestSnapshotCache = latestSnapshotCache;
         this.partitionViewCache = partitionViewCache;
+    }
+
+    @Override
+    public ConnectorSearch prepareSearch(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorSearchRequest request) {
+        PaimonSearchArguments arguments = new PaimonSearchArguments(request);
+        ConnectorMvccSnapshot snapshot = arguments.timeTravel
+                .map(spec -> resolveTimeTravel(session, handle, spec))
+                .orElseGet(() -> beginQuerySnapshot(session, handle))
+                .orElseThrow(() -> new DorisConnectorException("Cannot resolve vector_search snapshot"));
+        PaimonTableHandle pinned = (PaimonTableHandle) applySnapshot(session, handle, snapshot);
+        // A search is scanned through its opaque handle, without a source CatalogRelation carrying the pin.
+        // Retain the resolved schema as well as the data fence, including for explicit time travel.
+        // Keep tag selectors: the tag can outlive its original snapshot file.
+        pinned = pinned.withScanOptions(PaimonScanParams.pinSearchSchema(
+                pinned.getScanOptions(), snapshot.getSchemaId()));
+        List<ConnectorColumn> columns = new ArrayList<>(getTableSchema(session, pinned, snapshot).getColumns());
+        columns.removeIf(column -> !column.isVisible());
+        if (columns.stream().anyMatch(column -> "_distance".equalsIgnoreCase(column.getName()))) {
+            throw new DorisConnectorException("vector_search output column '_distance' is reserved");
+        }
+        columns.add(new ConnectorColumn("_distance", ConnectorType.of("FLOAT"), null, false, null));
+        ConnectorVectorSearch vector = prepareVectorSearch(session, pinned,
+                new ConnectorVectorSearch(arguments.request, "_distance", true, Optional.empty()));
+        return new ConnectorSearch(pinned, columns, arguments.topK, arguments.offset,
+                ConnectorSearchLazyMaterialization.NONE, arguments.engineFilter(), Optional.of(vector), false);
+    }
+
+    @Override
+    public ConnectorSearch applyFilter(ConnectorSession session, ConnectorSearch search, ConnectorExpression filter) {
+        ConnectorVectorSearch vector = search.getVectorSearch().get();
+        return search.withVectorSearch(prepareVectorSearch(session, search.getScanHandle(),
+                new ConnectorVectorSearch(vector.getRequest(), vector.getDistanceColumn(), true, Optional.of(filter))));
+    }
+
+    private ConnectorVectorSearch prepareVectorSearch(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorVectorSearch vector) {
+        return new PaimonScanPlanProvider(catalogProperties, catalogOps, context, schemaAtMemo)
+                .prepareVectorSearch(session, handle, vector, session.getBackendCapabilities())
+                .orElseThrow(() -> new DorisConnectorException(
+                        "vector_search is not supported for this table, metric, reader or prefilter"));
+    }
+
+    @Override
+    public ConnectorTransaction beginTransaction(ConnectorSession session) {
+        return new PaimonConnectorTransaction(session.allocateTransactionId(), context);
+    }
+
+    @Override
+    public void validateStaticPartitionColumns(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> staticPartitionColumnNames) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        Set<String> partitionNames = new HashSet<>();
+        for (String name : paimonHandle.getPartitionKeys()) {
+            partitionNames.add(name.toLowerCase(java.util.Locale.ROOT));
+        }
+        for (String name : staticPartitionColumnNames) {
+            if (!partitionNames.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+                throw new DorisConnectorException("Column '" + name
+                        + "' is not a partition column of Paimon table");
+            }
+        }
+    }
+
+    @Override
+    public void validateWritePartitionNames(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> partitionNames) {
+        if (!partitionNames.isEmpty()) {
+            throw new DorisConnectorException("Paimon tables do not support PARTITION name lists; "
+                    + "use PARTITION (key = value) for static partitions or omit PARTITION "
+                    + "for dynamic partition overwrite");
+        }
     }
 
     @Override
@@ -224,8 +331,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 return Optional.<ConnectorTableHandle>of(handle);
             });
         } catch (Exception e) {
-            LOG.warn("Failed to get Paimon table handle: {}.{}", dbName, tableName, e);
-            return Optional.empty();
+            throw new DorisConnectorException("Failed to get Paimon table handle: " + dbName + "." + tableName, e);
         }
     }
 
@@ -236,20 +342,21 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // resolveTable branches on isSystemTable() to pick the 4-arg sys Identifier vs the 2-arg
         // base Identifier on a transient-table-null reload, so a sys handle reads its OWN rowType.
         Table table = resolveTable(paimonHandle);
-        // For a non-system data table, read the LATEST schema FRESH via the connector's schema manager
-        // (schemaManager().latest()), NOT the cached Table's rowType(): paimon's CachingCatalog returns a
-        // Table instance whose rowType() is FROZEN at load time, while an external ALTER ADD COLUMNS bumps
-        // the schema file (new schema id) WITHOUT a new snapshot — so rowType() (and the latest snapshot's
-        // schemaId) stay behind while schemaManager().latest() advances. Reading latest restores legacy
-        // PaimonExternalTable parity so a no-cache catalog (meta.cache.paimon.table.ttl-second=0) — and a
-        // with-cache catalog after REFRESH busts the FE schema cache — reflects the external schema change.
-        // partitionKeys/primaryKeys also come from the resolved latest schema (parity with the at-snapshot
-        // path; the handle's keys were built from the stale cached table). latestSchema() is empty for a
-        // non-DataTable backend (e.g. FormatTable) or a schema-less table -> fall back to rowType(). System
-        // tables (isSystemTable()) always keep their synthetic rowType() (no schema-version history; some
-        // are not DataTable). Sharing buildTableSchema with the at-snapshot path keeps the two from drifting.
+        // For a non-system data table, read the LATEST schema from the connector's schema manager, NOT the cached
+        // Table's rowType(): paimon's CachingCatalog returns a Table instance whose rowType() is FROZEN at load
+        // time, while an external ALTER ADD COLUMNS bumps the schema file (new schema id) WITHOUT a new snapshot —
+        // so rowType() (and the latest snapshot's schemaId) stay behind while schemaManager().latest() advances.
+        // The latest schema is the one pinned with the latest snapshot (latestPin), which a query binds too, so
+        // DESC (served from this read through the FE schema cache) and a query agree until the pin is reloaded or
+        // REFRESH invalidates it; it is read live on a miss and always when caching is off (ttl-second=0), which
+        // keeps legacy PaimonExternalTable parity for a no-cache catalog. partitionKeys/primaryKeys also come from
+        // that schema (parity with the at-snapshot path; the handle's keys were built from the stale cached
+        // table). It is empty for a non-DataTable backend (e.g. FormatTable) or a schema-less table -> fall back
+        // to rowType(). System tables (isSystemTable()) always keep their synthetic rowType() (no schema-version
+        // history; some are not DataTable). Sharing buildTableSchema with the at-snapshot path keeps the two from
+        // drifting.
         if (!paimonHandle.isSystemTable()) {
-            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = catalogOps.latestSchema(table);
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = latestPin(paimonHandle).schema;
             if (latest.isPresent()) {
                 PaimonCatalogOps.PaimonSchemaSnapshot schema = latest.get();
                 return buildTableSchema(
@@ -257,7 +364,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                         table,
                         schema.fields(),
                         schema.partitionKeys(),
-                        schema.primaryKeys());
+                        schema.primaryKeys(),
+                        true);
             }
         }
         return buildTableSchema(
@@ -265,7 +373,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 table,
                 table.rowType().getFields(),
                 paimonHandle.getPartitionKeys(),
-                table.primaryKeys());
+                table.primaryKeys(),
+                !paimonHandle.isSystemTable());
     }
 
     /**
@@ -303,20 +412,15 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // resolved table -- and its schemaAt read -- is byte-for-byte unchanged.
         PaimonTableHandle pinned = (PaimonTableHandle) applySnapshot(session, paimonHandle, snapshot);
         Table table = resolveTable(pinned);
-        // FIX-B-MC2: memoize the schemaAt schema-file read across queries. resolveTable + buildTableSchema
-        // still run every query (keeping the live coreOptions/properties current); only the schemaAt
-        // round-trip is skipped on a repeat. The memo is keyed by (pinned-handle-identity, schemaId) -- a
-        // pure function -- and owned by the per-catalog PaimonConnector. Key on the PINNED handle (which
-        // carries branchName in equals/hashCode) so a branch@schemaId and a base@same-schemaId cannot
-        // collide in this long-lived memo. resolveTable runs ONCE, outside the loader.
-        PaimonCatalogOps.PaimonSchemaSnapshot schema =
-                schemaAtMemo.getOrLoad(pinned, schemaId, () -> catalogOps.schemaAt(table, schemaId));
+        // Branch identity must be applied before consulting either statement or historical schemas.
+        PaimonCatalogOps.PaimonSchemaSnapshot schema = schemaForPin(pinned, table, schemaId);
         return buildTableSchema(
                 paimonHandle.getTableName(),
                 table,
                 schema.fields(),
                 schema.partitionKeys(),
-                schema.primaryKeys());
+                schema.primaryKeys(),
+                true);
     }
 
     /**
@@ -327,7 +431,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * ({@code $audit_log} = {@code rowkind} + the base rowType, plus {@code $ro} / {@code $binlog}), so it
      * follows whichever snapshot the pin selected. Resolve the view with the pin's options applied and map
      * THAT — the same {@code Table.copy} the scan path performs in
-     * {@code PaimonScanPlanProvider.resolveScanTable}. Going through {@code schemaAt} instead would return
+     * {@code PaimonScanTableResolver.resolveScanTable}. Going through {@code schemaAt} instead would return
      * the BASE table's historical fields and drop the view's own columns.
      *
      * <p>Without this arm the view's schema was bound from LATEST while the scan read the pinned snapshot:
@@ -345,12 +449,13 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 table,
                 table.rowType().getFields(),
                 paimonHandle.getPartitionKeys(),
-                table.primaryKeys());
+                table.primaryKeys(),
+                false);
     }
 
     /**
      * The SYSTEM table resolved with {@code snapshot}'s scan options layered on — the metadata-side twin of
-     * {@code PaimonScanPlanProvider.resolveScanTable}, so the schema the query binds and the columns the
+     * {@code PaimonScanTableResolver.resolveScanTable}, so the schema the query binds and the columns the
      * scan reads come from the SAME view instance. A null snapshot, or one carrying no {@code @options} pin,
      * leaves the resolution byte-for-byte identical to the un-pinned path.
      */
@@ -359,12 +464,13 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         PaimonTableHandle pinned = snapshot == null
                 ? paimonHandle
                 : (PaimonTableHandle) applySnapshot(session, paimonHandle, snapshot);
-        Table table = resolveTable(pinned);
         Map<String, String> scanOptions = pinned.getScanOptions();
-        if (scanOptions != null && !scanOptions.isEmpty() && PaimonScanParams.isOptionsPin(scanOptions)) {
-            return PaimonScanParams.applyOptions(table, scanOptions);
+        if (PaimonScanParams.preservesBoundSchema(scanOptions) || PaimonScanParams.isOptionsPin(scanOptions)) {
+            // Schema-derived wrappers must be built over the bound source before exposing their fields.
+            return new PaimonScanTableResolver(catalogProperties, catalogOps, context, schemaAtMemo)
+                    .resolveScanTable(pinned);
         }
-        return table;
+        return resolveTable(pinned);
     }
 
     /**
@@ -374,8 +480,15 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * ConnectorTableHandle, ConnectorMvccSnapshot)}) share ONE mapping and cannot drift.
      */
     private ConnectorTableSchema buildTableSchema(String tableName, Table table, List<DataField> fields,
-            List<String> partitionKeys, List<String> primaryKeys) {
+            List<String> partitionKeys, List<String> primaryKeys, boolean appendDataFileMetadataColumns) {
+        rejectMetadataColumnCollisions(fields);
         List<ConnectorColumn> columns = mapFields(fields, primaryKeys);
+        if (appendDataFileMetadataColumns) {
+            columns.add(new ConnectorColumn(PAIMON_FILE_PATH_COL, ConnectorType.of("STRING"),
+                    "Paimon raw data file path", false, null, false).invisible());
+            columns.add(new ConnectorColumn(PAIMON_ROW_POSITION_COL, ConnectorType.of("BIGINT"),
+                    "Paimon physical row position", false, null, false).invisible());
+        }
 
         // LinkedHashMap so the table-options order (used by SHOW CREATE TABLE's PROPERTIES) is
         // deterministic across runs.
@@ -438,11 +551,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * {@code "main"}: non-"main" branch system tables are unsupported (legacy parity, see
      * {@code PaimonSysExternalTable#getSysPaimonTable}).
      *
-     * <p>{@code forceJni} mirrors legacy {@code PaimonScanNode.shouldForceJniForSystemTable}: only
-     * {@code binlog} / {@code audit_log} / {@code row_tracking} are NAME-forced to the JNI reader (the
-     * {@link PaimonScanParams#requiresPaimonReader} set). Other sys tables ("ro", metadata tables) are NOT
-     * force-forced here; their JNI-vs-native routing is decided at scan time by split type (T19), so this
-     * must not over-force.
+     * <p>{@link PaimonScanParams#requiresPaimonSdkReader} identifies system tables whose rows
+     * cannot be reconstructed from raw files. The scan planner selects Rust or JNI for those tables.
      */
     @Override
     public Optional<ConnectorTableHandle> getSysTableHandle(ConnectorSession session,
@@ -472,14 +582,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // here instead would enter the authenticator a second time and would turn a missing base
         // table into a thrown RuntimeException rather than this method's Optional.empty() contract.
         //
-        // "Exactly the way the catalog builds it" includes building it over the UNDECORATED base:
-        // CatalogUtils#loadTable hands createSystemTable the raw FileStoreTableFactory#create
-        // result, and the decorator a catalog may add afterwards never reaches a system table,
-        // because it only wraps a FileStoreTable and no system table is one. That matters for $ro:
-        // ReadOptimizedTable#newScan builds its two-branch FallbackReadScan only when its immediate
-        // wrapped object is a FallbackReadFileStoreTable, so with a PrivilegedFileStoreTable in
-        // between it would plan the main branch alone through the pair's inherited
-        // newSnapshotReader() and silently drop every fallback-only partition.
+        // ReadOptimizedTable builds its two-branch FallbackReadScan only when its immediate
+        // wrapped object is the fallback pair. Keep that pair directly under the system wrapper.
         Table baseTable = base.getPaimonTable();
         FileStoreTable sysBase = baseTable instanceof FileStoreTable
                 ? PaimonTableDecorators.unwrapToFallbackOrBase((FileStoreTable) baseTable)
@@ -511,9 +615,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // #65984 widened the name-forced set to include row_tracking: like binlog/audit_log its rows
         // are materialized by the paimon reader itself, so the native reader would return wrong rows.
         // Single source of truth with the sys-table capability matrix (PaimonScanParams).
-        boolean forceJni = PaimonScanParams.requiresPaimonReader(sys);
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable(
-                base.getDatabaseName(), base.getTableName(), sys, forceJni);
+                base.getDatabaseName(), base.getTableName(), sys, PaimonScanParams.requiresPaimonSdkReader(sys));
         handle.setPaimonTable(sysTable);
         handle.setSysBaseTable(sysBase);
         // Validation must retain the decorated relation generation, while sysBaseTable intentionally
@@ -557,14 +660,143 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         if (paimonHandle.isSystemTable()) {
             return Optional.empty();
         }
-        // FIX-4: serve the latest snapshot id through the per-catalog cache so the with-cache catalog pins a
-        // STABLE id across queries (an external write made after the pin is invisible until the entry expires
-        // or REFRESH TABLE/CATALOG invalidates it). The live read (resolveTable + latestSnapshotId) runs only
-        // on a miss; when caching is disabled (ttl-second<=0, the no-cache catalog) it runs every call.
-        Identifier identifier = Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName());
-        long id = latestSnapshotCache.getOrLoad(identifier,
-                () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L));
-        return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(id).build());
+        // FIX-4: serve the latest snapshot id and schema id through the per-catalog cache so the with-cache
+        // catalog pins a STABLE pair across queries (an external write or schema change made after the pin is
+        // invisible until the entry is refreshed or REFRESH TABLE/CATALOG invalidates it). The live read runs only
+        // on a miss; when caching is disabled (ttl-second=0, the no-cache catalog) it runs every call.
+        StatementPin pin = latestStatementPin(paimonHandle);
+        return Optional.of(partitionSnapshot(pin.snapshotId, pin.schemaId(), pin.coordinates));
+    }
+
+    /**
+     * Pins a statement to the latest pin of its table. A cached pin can outlive the files it names: another engine
+     * dropped the table and created it again, or the pinned snapshot expired. A new statement then drops everything
+     * cached for the table and pins its current state, or every retry would fail on the same pin until it is
+     * reloaded (with ttl-second=-1, until REFRESH). A statement that is pinned already keeps its pin, so a table
+     * replaced while it runs still fails it.
+     */
+    private StatementPin latestStatementPin(PaimonTableHandle handle) {
+        try {
+            return pinLatest(handle);
+        } catch (RuntimeException e) {
+            if (!PaimonSchemaPin.isOutdated(e)) {
+                throw e;
+            }
+            latestSnapshotCache.invalidate(Identifier.create(handle.getDatabaseName(), handle.getTableName()));
+            // The handle can hold the replaced table object as well. Only loading by name tells a dropped table from
+            // an empty one.
+            handle.setPaimonTable(null);
+            Table current = resolveTable(handle);
+            if (!handle.getPartitionKeys().equals(current.partitionKeys())) {
+                throw PaimonSchemaPin.changed(e);
+            }
+            handle.setPaimonTable(current);
+            return pinLatest(handle);
+        }
+    }
+
+    private StatementPin pinLatest(PaimonTableHandle handle) {
+        PaimonLatestSnapshotCache.LatestPin latest = latestPin(handle);
+        return statementPin(handle, resolveTable(handle), latest.snapshotId, () -> latest.schema);
+    }
+
+    private ConnectorMvccSnapshot partitionSnapshot(long snapshotId, long schemaId, Map<String, String> coordinates) {
+        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder().snapshotId(snapshotId)
+                .schemaId(schemaId).retainSchema(schemaId >= 0);
+        if (!coordinates.isEmpty()) {
+            snapshot.properties(coordinates)
+                    .properties(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), snapshotId));
+            // A REST partition endpoint may list only the current partitions, independent of the pinned copy.
+            if (!PaimonCatalogProperties.REST.equals(catalogProperties.getFlavor())) {
+                snapshot.partitionValuesFingerprint(PaimonSchemaPin.fingerprint(coordinates));
+            }
+        }
+        return snapshot.build();
+    }
+
+    /**
+     * The latest pin of a table, served by {@link #latestSnapshotCache}: read live on a miss, and on every call when
+     * caching is off (ttl-second=0).
+     */
+    private PaimonLatestSnapshotCache.LatestPin latestPin(PaimonTableHandle handle) {
+        Identifier identifier = Identifier.create(handle.getDatabaseName(), handle.getTableName());
+        return latestSnapshotCache.getOrLoad(identifier,
+                () -> readMetadataAuthenticated(() -> readLatestPin(catalogOps, resolveTable(handle))));
+    }
+
+    /**
+     * Reads a table's latest snapshot id, then its latest schema. The schema is read second, so it is never older
+     * than the one the snapshot was written with; it can be newer (a schema change without a new snapshot), which
+     * a query reads the snapshot's data files with. Shared by a query's miss and the cache's background refresh
+     * ({@code PaimonConnector#loadLatestPin}).
+     */
+    static PaimonLatestSnapshotCache.LatestPin readLatestPin(PaimonCatalogOps catalogOps, Table table) {
+        long snapshotId = catalogOps.latestSnapshotId(table).orElse(-1L);
+        return new PaimonLatestSnapshotCache.LatestPin(snapshotId, catalogOps.latestSchema(table));
+    }
+
+    @Override
+    public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        return readMetadataAuthenticated(() -> {
+            // Read the requested files, never the current snapshot or its name-keyed cache.
+            Map<String, String> coordinates = PaimonSchemaPin.capture(resolveTable(paimonHandle), schemaId, snapshotId);
+            ConnectorMvccSnapshot restored = partitionSnapshot(snapshotId, schemaId, coordinates);
+            if (!restored.getPartitionValuesFingerprint().filter(fingerprint::equals).isPresent()) {
+                throw new DorisConnectorException("Paimon partition_values() snapshot changed; retry the query");
+            }
+            return restored;
+        });
+    }
+
+    private <T> T readMetadataAuthenticated(Supplier<T> read) {
+        // Table resolution can return before lazy schema/snapshot I/O; authenticate the actual read as well.
+        try {
+            return context.executeAuthenticated(read::get);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to read Paimon metadata", e);
+        }
+    }
+
+    /**
+     * The statement's pin of {@code handle}: {@code snapshotId} with the schema {@code schemaRead} returns, both read
+     * once per statement inside the authenticated context.
+     */
+    private StatementPin statementPin(PaimonTableHandle handle, Table table, long snapshotId,
+            Supplier<Optional<PaimonCatalogOps.PaimonSchemaSnapshot>> schemaRead) {
+        return statementPins.computeIfAbsent(handle, ignored -> readMetadataAuthenticated(() -> {
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> schema = schemaRead.get();
+            long schemaId = schema.map(PaimonCatalogOps.PaimonSchemaSnapshot::schemaId).orElse(-1L);
+            Map<String, String> coordinates = PaimonSchemaPin.capture(table, schemaId, snapshotId);
+            // Detect recreation between reading the schema and capturing its physical file coordinates.
+            schema.ifPresent(value -> PaimonSchemaPin.validateSchema(value, coordinates));
+            return new StatementPin(snapshotId, schema, coordinates);
+        }));
+    }
+
+    private PaimonCatalogOps.PaimonSchemaSnapshot schemaForPin(PaimonTableHandle handle, Table table, long schemaId) {
+        if (!PaimonScanParams.preservesBoundSchema(handle.getScanOptions())) {
+            return schemaAtMemo.getOrLoad(handle, schemaId,
+                    () -> readMetadataAuthenticated(() -> catalogOps.schemaAt(table, schemaId)));
+        }
+        return readMetadataAuthenticated(() -> {
+            PaimonSchemaPin.validate(table, handle.getScanOptions());
+            // INSERT replanning can replace this scope while retaining the source pin. Rehydrate
+            // the exact schema in the new scope without using the catalog's historical memo.
+            StatementPin pin = statementPins.computeIfAbsent(handle, ignored -> new StatementPin(
+                    Long.parseLong(handle.getScanOptions().getOrDefault(CoreOptions.SCAN_SNAPSHOT_ID.key(), "-1")),
+                    Optional.of(catalogOps.schemaAt(table, schemaId)),
+                    PaimonSchemaPin.coordinates(handle.getScanOptions())));
+            PaimonCatalogOps.PaimonSchemaSnapshot schema = pin.schema.orElseThrow(IllegalStateException::new);
+            if (schema.schemaId() >= 0 && schema.schemaId() != schemaId) {
+                throw new DorisConnectorException("Paimon statement schema changed; retry the statement");
+            }
+            PaimonSchemaPin.validateSchema(schema, handle.getScanOptions());
+            return schema;
+        });
     }
 
     @Override
@@ -606,12 +838,12 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      *       loads the branch as its OWN table (independent schema/snapshots, via the 3-arg branch
      *       Identifier through {@link PaimonTableHandle#withBranch}) and pins its LATEST snapshot —
      *       branches have NO in-branch time-travel (legacy {@code PaimonExternalTable} reads the
-     *       branch's {@code latestSnapshot()} only). The branch identity is carried to
+     *       branch's {@code latestSnapshot()} only). The current schema id is captured independently
+     *       because it can advance without a data snapshot. The branch identity is carried to
      *       {@link #applySnapshot} via an internal sentinel ({@code CoreOptions.BRANCH} key, NOT a
-     *       scan-copy option); no {@code scan.snapshot-id} is pinned (the branch reads its own latest).
-     *       An empty branch (no snapshot) pins {@code snapshotId=-1} and {@code schemaId=-1}: a benign
-     *       divergence from legacy's {@code schemaId=0L} — the resulting schema is identical (both
-     *       resolve to the branch's current schema), mirroring the INCREMENTAL empty-table -1 note.</li>
+     *       scan-copy option), together with the resolved data fence.
+     *       An empty branch also pins {@code snapshotId=-1}; both empty and non-empty branches bind
+     *       against the current branch schema.</li>
      * </ul>
      *
      * <p>CONTRACT DIFFERENCE (intentional, documented): legacy {@code PaimonUtil} THREW a
@@ -631,6 +863,11 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         if (paimonHandle.isSystemTable()) {
             return Optional.empty();
         }
+        return readMetadataAuthenticated(() -> resolveTimeTravelAuthenticated(session, paimonHandle, spec));
+    }
+
+    private Optional<ConnectorMvccSnapshot> resolveTimeTravelAuthenticated(
+            ConnectorSession session, PaimonTableHandle paimonHandle, ConnectorTimeTravelSpec spec) {
         Table table = resolveTable(paimonHandle);
         switch (spec.getKind()) {
             case SNAPSHOT_ID: {
@@ -720,19 +957,19 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 // latestSnapshot() only).
                 Table branchTable = resolveTable(paimonHandle.withBranch(branchName));
                 long snapshotId = catalogOps.latestSnapshotId(branchTable).orElse(-1L);
-                long schemaId = snapshotId < 0
-                        ? -1L
-                        : catalogOps.snapshotSchemaId(branchTable, snapshotId).orElse(-1L);
+                // A schema-only ALTER advances the branch schema without creating a data snapshot.
+                // Bind the branch's exact current schema independently of its latest data snapshot.
+                StatementPin pin = statementPin(paimonHandle.withBranch(branchName), branchTable, snapshotId,
+                        () -> catalogOps.latestSchema(branchTable));
+                long schemaId = pin.schemaId();
                 // Carry the branch identity to applySnapshot via an internal sentinel
                 // (CoreOptions.BRANCH key). Branch is a handle-IDENTITY change, not a scan-copy
                 // option: applySnapshot reads this sentinel and routes it to handle.withBranch (it is
-                // never threaded into Table.copy). No scan.snapshot-id is pinned (the branch table
-                // natively reads its own latest).
+                // never threaded into Table.copy). The data fence is applied after changing identity.
+                Map<String, String> coordinates = pin.coordinates;
                 return Optional.of(ConnectorMvccSnapshot.builder()
-                        .snapshotId(snapshotId)
-                        .schemaId(schemaId)
-                        .property(CoreOptions.BRANCH.key(), branchName)
-                        .build());
+                        .snapshotId(pin.snapshotId).schemaId(schemaId).properties(coordinates)
+                        .property(CoreOptions.BRANCH.key(), branchName).build());
             }
             case OPTIONS: {
                 // @options carries paimon's OWN scan-option vocabulary. Validate the keys, then RESOLVE
@@ -750,7 +987,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                     resolved = PaimonScanParams.pinOptionsToSnapshot(
                             spec.getOptions(), spec.getLatestSnapshotFence().getAsLong());
                 } else {
-                    resolved = PaimonScanParams.resolveOptions(table, spec.getOptions());
+                    resolved = PaimonScanParams.resolveOptions(table, spec.getOptions(),
+                            PaimonTableOptions.extractCompatible(catalogProperties.getRaw()));
                 }
                 String pinnedTag = resolved.get(CoreOptions.SCAN_TAG_NAME.key());
                 if (pinnedTag != null) {
@@ -773,9 +1011,16 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                         : pinnedSnapshotId(table, resolved);
                 // The statement fence pins data visibility, not schema time travel. Planning-only
                 // aliases must retain the latest-schema projection used by the plain relation.
-                long schemaId = usesStatementFence || pinnedId < 0
-                        ? -1L
-                        : catalogOps.snapshotSchemaId(table, pinnedId).orElse(-1L);
+                StatementPin pin = usesStatementFence ? statementPin(paimonHandle, table, pinnedId,
+                        () -> latestPin(paimonHandle).schema) : null;
+                long schemaId = pin != null ? pin.schemaId()
+                        : pinnedId < 0 ? -1L : catalogOps.snapshotSchemaId(table, pinnedId).orElse(-1L);
+                if (pin != null) {
+                    if (pin.snapshotId != pinnedId) {
+                        throw new DorisConnectorException("Paimon statement snapshot changed; retry the statement");
+                    }
+                    resolved.putAll(pin.coordinates);
+                }
                 // resolved is never empty for a startup selector; for a selector-free @options (e.g. only
                 // scan.manifest-parallelism) it is the user map verbatim, which applySnapshot still
                 // threads -- those keys tune HOW the scan runs, not WHICH version it reads.
@@ -892,8 +1137,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * <p>Threads the FULL {@code snapshot.getProperties()} map: this may be
      * {@code scan.snapshot-id=<id>} (snapshot-id / timestamp time-travel) OR
      * {@code scan.tag-name=<name>} (tag time-travel), whichever {@link #resolveTimeTravel} pinned.
-     * When {@code properties} is empty (the {@link #beginQuerySnapshot} latest-pin path, which
-     * carries no properties) it falls back to {@code scan.snapshot-id=<snapshotId>} for B5a parity.
+     * Latest pins also carry immutable schema/snapshot file coordinates for generation validation.
+     * Empty properties retain the legacy latest-pin interpretation, including its bound schema.
      *
      * <p>BRANCH is special: when the snapshot carries the {@code CoreOptions.BRANCH} sentinel (set by
      * {@link #resolveTimeTravel}'s BRANCH case), it is a handle-IDENTITY change, not a scan option —
@@ -919,36 +1164,34 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 return paimonHandle;
             }
             PaimonScanParams.validateSystemTableOptions(snapshot.getProperties());
-            return paimonHandle.withScanOptions(snapshot.getProperties());
+            return paimonHandle.withScanOptions(PaimonScanParams.withBoundSchema(
+                    snapshot.getProperties(), snapshot.getSchemaId()));
         }
         if (snapshot != null) {
             String branch = snapshot.getProperties().get(CoreOptions.BRANCH.key());
             if (branch != null) {
-                // Branch time-travel is a handle-identity change (a different table load), not a scan
-                // option: route to withBranch (which clears the transient base Table so resolveTable
-                // reloads the branch). The branch reads its own latest, so no scan.snapshot-id is
-                // pinned. Detected BEFORE the generic properties path so the branch sentinel never
-                // becomes a scan-copy option.
-                return paimonHandle.withBranch(branch);
+                // Branch identity and data visibility are independent: switching tables must not
+                // discard the resolved positive or empty fence when a branch commits during planning.
+                Map<String, String> options = new HashMap<>(snapshot.getProperties());
+                options.remove(CoreOptions.BRANCH.key());
+                options.putAll(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), snapshot.getSnapshotId()));
+                return paimonHandle.withBranch(branch).withScanOptions(
+                        PaimonScanParams.withBoundSchema(options, snapshot.getSchemaId()));
             }
             if (!snapshot.getProperties().isEmpty()) {
-                // Explicit time-travel: the connector already resolved the exact scan options
-                // (scan.snapshot-id OR scan.tag-name etc.) in resolveTimeTravel — thread them verbatim.
-                return paimonHandle.withScanOptions(snapshot.getProperties());
+                // Both latest and time-travel pins already carry their resolved scan options.
+                // Preserve the generation coordinates alongside those selectors.
+                return paimonHandle.withScanOptions(PaimonScanParams.withBoundSchema(
+                        snapshot.getProperties(), snapshot.getSchemaId()));
             }
         }
         if (snapshot == null) {
             return paimonHandle;
         }
-        if (snapshot.getSnapshotId() < 0) {
-            // Empty latest is still a statement-scoped state. Carry only Doris' internal marker;
-            // Paimon's scan.snapshot-id=-1 would address a non-existent snapshot file.
-            return paimonHandle.withScanOptions(
-                    PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), -1L));
-        }
-        Map<String, String> scanOptions = Collections.singletonMap(
-                CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(snapshot.getSnapshotId()));
-        return paimonHandle.withScanOptions(scanOptions);
+        // The latest statement fence owns both axes, even if no data snapshot exists yet.
+        return paimonHandle.withScanOptions(PaimonScanParams.withBoundSchema(
+                PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), snapshot.getSnapshotId()),
+                snapshot.getSchemaId()));
     }
 
     /**
@@ -1002,6 +1245,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // Reject a DISTRIBUTE BY clause up front (before the executeAuthenticated try, whose catch would rewrap
         // the message). Moved off fe-core CreateTableInfo.validate — the connector owns the paimon DDL rule.
         rejectDistribution(request);
+        rejectReservedMetadataColumns(request);
         Identifier id = Identifier.create(request.getDbName(), request.getTableName());
         Schema schema = PaimonSchemaBuilder.build(request);
         try {
@@ -1030,6 +1274,20 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         }
     }
 
+    void rejectReservedMetadataColumns(ConnectorCreateTableRequest request) {
+        for (ConnectorColumn column : request.getColumns()) {
+            rejectReservedMetadataColumnName(column.getName(), "create");
+        }
+    }
+
+    private static void rejectReservedMetadataColumnName(String name, String operation) {
+        if (PAIMON_FILE_PATH_COL.equalsIgnoreCase(name)
+                || PAIMON_ROW_POSITION_COL.equalsIgnoreCase(name)) {
+            throw new DorisConnectorException("Cannot " + operation
+                    + " Paimon table with reserved metadata column: " + name);
+        }
+    }
+
     /**
      * Drops the Paimon table behind {@code handle}.
      *
@@ -1055,6 +1313,252 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         LOG.info("dropped Paimon table {}", id);
     }
 
+    /**
+     * Sets table options for {@code ALTER TABLE ... SET (...)}. Every entry becomes a
+     * {@link SchemaChange#setOption} in ONE {@code alterTable} call: paimon validates the whole list against
+     * the new schema before committing it, so a rejected entry keeps the valid ones from being written too,
+     * and the table gets one new schema version rather than one per option.
+     *
+     * <p>{@code path} is rejected before the remote alter: paimon would commit it as an ordinary option, but
+     * changing it does not relocate the table. Paimon leaves that check to the engine
+     * ({@link SchemaManager#checkAlterTablePath}).
+     */
+    @Override
+    public void setTableProperties(ConnectorSession session, ConnectorTableHandle handle,
+            Map<String, String> properties) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        try {
+            properties.keySet().forEach(SchemaManager::checkAlterTablePath);
+        } catch (UnsupportedOperationException e) {
+            throw new DorisConnectorException("Failed to set properties for Paimon table "
+                    + Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName())
+                    + ": " + e.getMessage(), e);
+        }
+        List<SchemaChange> changes = new ArrayList<>(properties.size());
+        properties.forEach((key, value) -> changes.add(SchemaChange.setOption(key, value)));
+        alterTable(paimonHandle, changes, "set properties");
+    }
+
+    // ==================== DDL: Column evolution ====================
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumn column, ConnectorColumnPosition position) {
+        rejectReservedMetadataColumnName(column.getName(), "alter");
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        List<DataField> fields = loadRemoteFields(paimonHandle);
+        Map<String, DataField> fieldsByName = indexFieldsByName(fields);
+        rejectDuplicateColumn(fieldsByName.keySet(), column.getName());
+        validateEvolvedColumn(column);
+
+        SchemaChange.Move move = null;
+        if (position != null) {
+            move = position.isFirst()
+                    ? SchemaChange.Move.first(column.getName())
+                    : SchemaChange.Move.after(column.getName(),
+                            resolveRemoteField(fieldsByName, position.getAfterColumn()).name());
+        }
+        List<SchemaChange> changes = new ArrayList<>();
+        appendAddColumnChanges(changes, column, move);
+        alterTable(paimonHandle, changes, "add column " + column.getName());
+    }
+
+    @Override
+    public void addColumns(ConnectorSession session, ConnectorTableHandle handle,
+            List<ConnectorColumn> columns) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        Set<String> columnNames = new HashSet<>(indexFieldsByName(loadRemoteFields(paimonHandle)).keySet());
+        List<SchemaChange> changes = new ArrayList<>();
+        for (ConnectorColumn column : columns) {
+            rejectReservedMetadataColumnName(column.getName(), "alter");
+            rejectDuplicateColumn(columnNames, column.getName());
+            columnNames.add(column.getName().toLowerCase(java.util.Locale.ROOT));
+            validateEvolvedColumn(column);
+            appendAddColumnChanges(changes, column, null);
+        }
+        alterTable(paimonHandle, changes, "add columns");
+    }
+
+    @Override
+    public void dropColumn(ConnectorSession session, ConnectorTableHandle handle, String columnName) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        DataField field = resolveRemoteField(indexFieldsByName(loadRemoteFields(paimonHandle)), columnName);
+        alterTable(paimonHandle, Collections.singletonList(SchemaChange.dropColumn(field.name())),
+                "drop column " + field.name());
+    }
+
+    @Override
+    public void renameColumn(ConnectorSession session, ConnectorTableHandle handle,
+            String oldName, String newName) {
+        rejectReservedMetadataColumnName(newName, "alter");
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        Map<String, DataField> fieldsByName = indexFieldsByName(loadRemoteFields(paimonHandle));
+        DataField oldField = resolveRemoteField(fieldsByName, oldName);
+        DataField conflicting = fieldsByName.get(newName.toLowerCase(java.util.Locale.ROOT));
+        if (conflicting != null && conflicting != oldField) {
+            throw new DorisConnectorException(
+                    "Column " + newName + " conflicts with an existing Paimon column (case-insensitive)");
+        }
+        if (oldField.name().equals(newName)) {
+            return;
+        }
+        alterTable(paimonHandle,
+                Collections.singletonList(SchemaChange.renameColumn(oldField.name(), newName)),
+                "rename column " + oldField.name() + " to " + newName);
+    }
+
+    @Override
+    public void modifyColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumn column, ConnectorColumnPosition position) {
+        validateEvolvedColumn(column);
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        Map<String, DataField> fieldsByName = indexFieldsByName(loadRemoteFields(paimonHandle));
+        DataField current = resolveRemoteField(fieldsByName, column.getName());
+        DataType requested = requestedColumnType(column, current);
+        List<SchemaChange> changes = new ArrayList<>();
+
+        DataType requestedWithCurrentNullability = requested.copy(current.type().isNullable());
+        if (!current.type().equalsIgnoreFieldId(requestedWithCurrentNullability)) {
+            changes.add(SchemaChange.updateColumnType(current.name(), requestedWithCurrentNullability, true));
+        }
+        if (current.type().isNullable() != requested.isNullable()) {
+            changes.add(SchemaChange.updateColumnNullability(current.name(), requested.isNullable()));
+        }
+        if (!Objects.equals(current.description(), column.getComment())) {
+            changes.add(SchemaChange.updateColumnComment(current.name(), column.getComment()));
+        }
+        if (!Objects.equals(current.defaultValue(), column.getDefaultValue())) {
+            changes.add(SchemaChange.updateColumnDefaultValue(
+                    new String[] {current.name()}, column.getDefaultValue()));
+        }
+        if (position != null) {
+            SchemaChange.Move move = position.isFirst()
+                    ? SchemaChange.Move.first(current.name())
+                    : SchemaChange.Move.after(current.name(),
+                            resolveRemoteField(fieldsByName, position.getAfterColumn()).name());
+            changes.add(SchemaChange.updateColumnPosition(move));
+        }
+        alterTable(paimonHandle, changes, "modify column " + current.name());
+    }
+
+    @Override
+    public void reorderColumns(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> newOrder) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        List<DataField> fields = loadRemoteFields(paimonHandle);
+        Map<String, DataField> fieldsByName = indexFieldsByName(fields);
+        if (newOrder.size() != fields.size()) {
+            throw new DorisConnectorException("Reorder columns must contain every Paimon column exactly once");
+        }
+
+        List<String> remoteOrder = new ArrayList<>(newOrder.size());
+        Set<String> seen = new HashSet<>();
+        for (String columnName : newOrder) {
+            DataField field = resolveRemoteField(fieldsByName, columnName);
+            if (!seen.add(field.name().toLowerCase(java.util.Locale.ROOT))) {
+                throw new DorisConnectorException("Duplicate column in reorder columns: " + columnName);
+            }
+            remoteOrder.add(field.name());
+        }
+        List<String> currentOrder = fields.stream().map(DataField::name).collect(Collectors.toList());
+        if (currentOrder.equals(remoteOrder)) {
+            return;
+        }
+
+        List<SchemaChange> changes = new ArrayList<>();
+        changes.add(SchemaChange.updateColumnPosition(SchemaChange.Move.first(remoteOrder.get(0))));
+        for (int i = 1; i < remoteOrder.size(); i++) {
+            changes.add(SchemaChange.updateColumnPosition(
+                    SchemaChange.Move.after(remoteOrder.get(i), remoteOrder.get(i - 1))));
+        }
+        alterTable(paimonHandle, changes, "reorder columns");
+    }
+
+    private List<DataField> loadRemoteFields(PaimonTableHandle handle) {
+        try {
+            return context.executeAuthenticated(() -> {
+                Table table = PaimonTableResolver.resolve(catalogOps, handle);
+                return catalogOps.latestSchema(table)
+                        .map(PaimonCatalogOps.PaimonSchemaSnapshot::fields)
+                        .orElseGet(() -> table.rowType().getFields());
+            });
+        } catch (Exception e) {
+            throw new DorisConnectorException("Failed to load schema for Paimon table " + handle, e);
+        }
+    }
+
+    private static Map<String, DataField> indexFieldsByName(List<DataField> fields) {
+        Map<String, DataField> fieldsByName = new HashMap<>();
+        for (DataField field : fields) {
+            DataField previous = fieldsByName.put(field.name().toLowerCase(java.util.Locale.ROOT), field);
+            if (previous != null) {
+                throw new DorisConnectorException("Paimon table contains columns which differ only by case: "
+                        + previous.name() + " and " + field.name());
+            }
+        }
+        return fieldsByName;
+    }
+
+    private static DataField resolveRemoteField(Map<String, DataField> fieldsByName, String columnName) {
+        DataField field = fieldsByName.get(columnName.toLowerCase(java.util.Locale.ROOT));
+        if (field == null) {
+            throw new DorisConnectorException("Column " + columnName + " does not exist in Paimon table");
+        }
+        return field;
+    }
+
+    private static void rejectDuplicateColumn(Set<String> lowerCaseNames, String columnName) {
+        if (lowerCaseNames.contains(columnName.toLowerCase(java.util.Locale.ROOT))) {
+            throw new DorisConnectorException(
+                    "Column " + columnName + " conflicts with an existing Paimon column (case-insensitive)");
+        }
+    }
+
+    private static void validateEvolvedColumn(ConnectorColumn column) {
+        if (column.isAggregated()) {
+            throw new DorisConnectorException(
+                    "Paimon column does not support aggregation method: " + column.getName());
+        }
+        if (column.isAutoInc()) {
+            throw new DorisConnectorException(
+                    "Paimon column does not support AUTO_INCREMENT: " + column.getName());
+        }
+    }
+
+    private static void appendAddColumnChanges(List<SchemaChange> changes, ConnectorColumn column,
+            SchemaChange.Move move) {
+        changes.add(SchemaChange.addColumn(column.getName(),
+                PaimonTypeMapping.toPaimonType(column.getType()).copy(column.isNullable()),
+                column.getComment(), move));
+        if (column.getDefaultValue() != null) {
+            changes.add(SchemaChange.updateColumnDefaultValue(
+                    new String[] {column.getName()}, column.getDefaultValue()));
+        }
+    }
+
+    private DataType requestedColumnType(ConnectorColumn column, DataField current) {
+        ConnectorType currentConnectorType = PaimonTypeMapping.toConnectorType(current.type(), typeMappingOptions);
+        return currentConnectorType.equals(column.getType())
+                ? current.type().copy(column.isNullable())
+                : PaimonTypeMapping.toPaimonType(column.getType()).copy(column.isNullable());
+    }
+
+    private void alterTable(PaimonTableHandle handle, List<SchemaChange> changes, String operation) {
+        if (changes.isEmpty()) {
+            return;
+        }
+        Identifier identifier = Identifier.create(handle.getDatabaseName(), handle.getTableName());
+        try {
+            context.executeAuthenticated(() -> {
+                catalogOps.alterTable(identifier, changes);
+                return null;
+            });
+        } catch (Exception e) {
+            throw new DorisConnectorException("Failed to " + operation + " for Paimon table "
+                    + identifier + ": " + e.getMessage(), e);
+        }
+    }
+
     // ==================== DDL: Create/Drop Database ====================
 
     /**
@@ -1067,18 +1571,22 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * {@code MaxComputeConnectorMetadata.createDatabase}). If the db somehow exists, paimon throws
      * {@code DatabaseAlreadyExistException}, wrapped here as {@link DorisConnectorException}.
      *
-     * <p>The HMS-only-props gate is a pure local arg check (no remote call), so it runs BEFORE the
-     * authenticator — mirroring legacy {@code PaimonMetadataOps.performCreateDb}, which rejected
-     * non-empty properties for every catalog type except HMS. The remote create then runs inside
+     * <p>The catalog-flavor property gate is a pure local arg check (no remote call), so it runs BEFORE the
+     * authenticator — mirroring legacy {@code PaimonMetadataOps.performCreateDb}. HMS, JDBC, REST and DLF
+     * accept database properties; only HMS and DLF accept {@code location}. The remote create then runs inside
      * {@link ConnectorContext#executeAuthenticated} (D7=B legacy parity).
      */
     @Override
     public void createDatabase(ConnectorSession session, String dbName,
             Map<String, String> properties) {
         String flavor = catalogProperties.getFlavor();
-        if (!properties.isEmpty() && !PaimonCatalogProperties.HMS.equals(flavor)) {
+        if (!properties.isEmpty() && !supportsDatabaseProperties(flavor)) {
             throw new DorisConnectorException(
                     "Not supported: create database with properties for paimon catalog type: " + flavor);
+        }
+        if (properties.containsKey("location") && !supportsDatabaseLocation(flavor)) {
+            throw new DorisConnectorException("Not supported: database property 'location' for paimon catalog type: "
+                    + flavor + " because it does not determine the default table location");
         }
         try {
             context.executeAuthenticated(() -> {
@@ -1090,6 +1598,18 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                     "Failed to create Paimon database " + dbName + ": " + e.getMessage(), e);
         }
         LOG.info("created Paimon database {}", dbName);
+    }
+
+    private static boolean supportsDatabaseProperties(String flavor) {
+        return PaimonCatalogProperties.HMS.equals(flavor)
+                || PaimonCatalogProperties.JDBC.equals(flavor)
+                || PaimonCatalogProperties.REST.equals(flavor)
+                || PaimonCatalogProperties.DLF.equals(flavor);
+    }
+
+    private static boolean supportsDatabaseLocation(String flavor) {
+        return PaimonCatalogProperties.HMS.equals(flavor)
+                || PaimonCatalogProperties.DLF.equals(flavor);
     }
 
     /**
@@ -1147,9 +1667,14 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             ConnectorSession session, ConnectorTableHandle handle) {
         PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
         Table table = resolveTable(paimonHandle);
-        // Mirror getTableSchema(session, handle): for a non-system data table read the LATEST schema FRESH
-        // via schemaManager().latest(), NOT the cached Table's rowType(). paimon's CachingCatalog freezes
-        // rowType() at load time, while an external ALTER (e.g. RENAME COLUMN) bumps the schema file WITHOUT
+        Optional<Long> boundSchema = PaimonScanParams.boundSchemaId(paimonHandle.getScanOptions());
+        if (boundSchema.isPresent()) {
+            return buildColumnHandles(schemaForPin(paimonHandle, table, boundSchema.get()).fields(),
+                    !paimonHandle.isSystemTable());
+        }
+        // Mirror getTableSchema(session, handle): for a non-system data table read the LATEST schema, the one
+        // pinned with the latest snapshot (latestPin), NOT the cached Table's rowType(). paimon's CachingCatalog
+        // freezes rowType() at load time, while an external ALTER (e.g. RENAME COLUMN) bumps the schema file WITHOUT
         // a new snapshot — so a stale rowType() keeps the OLD column names. The handle map would then be
         // keyed by the old names, the renamed scan slot would miss the map and be silently dropped from the
         // scan's `columns`, and the schema-evolution dict's current(-1) entry would omit it -> the BE
@@ -1157,12 +1682,12 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // (aborts the BE). latestSchema() is empty for a non-DataTable/schema-less backend -> fall back to
         // rowType(). System tables keep their synthetic rowType() (no schema-version history).
         if (!paimonHandle.isSystemTable()) {
-            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = catalogOps.latestSchema(table);
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = latestPin(paimonHandle).schema;
             if (latest.isPresent()) {
-                return buildColumnHandles(latest.get().fields());
+                return buildColumnHandles(latest.get().fields(), true);
             }
         }
-        return buildColumnHandles(table.rowType().getFields());
+        return buildColumnHandles(table.rowType().getFields(), !paimonHandle.isSystemTable());
     }
 
     /**
@@ -1171,9 +1696,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * ({@link #getColumnHandles(ConnectorSession, ConnectorTableHandle)}) when there is no pinned
      * schema id (null snapshot or {@code schemaId < 0}).
      *
-     * <p>Keys the handles by the PINNED names via the SAME memoized {@link PaimonCatalogOps#schemaAt}
-     * read the at-snapshot {@link #getTableSchema(ConnectorSession, ConnectorTableHandle,
-     * ConnectorMvccSnapshot)} uses, so the handle names equal the pinned Doris schema the query slots
+     * <p>Keys handles by the same captured latest schema or memoized historical schema used by
+     * {@link #getTableSchema(ConnectorSession, ConnectorTableHandle, ConnectorMvccSnapshot)},
+     * so the handle names equal the pinned Doris schema the query slots
      * were bound to. Without this, a time-travel read across a RENAME would key the handles by the
      * latest names, the renamed column's pinned-name slot would miss the map and be silently dropped,
      * and the paimon field-id dict would omit that BE scan slot -&gt; BE StructNode out_of_range crash.</p>
@@ -1189,7 +1714,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             // leading `rowkind`). Build the handles from the pinned view's own rowType, the same source
             // systemTableSchemaAt binds the slots from, so the two cannot disagree.
             return buildColumnHandles(
-                    resolveSystemTableAt(session, sysCandidate, snapshot).rowType().getFields());
+                    resolveSystemTableAt(session, sysCandidate, snapshot).rowType().getFields(), false);
         }
         if (snapshot == null || snapshot.getSchemaId() < 0) {
             return getColumnHandles(session, handle);
@@ -1205,12 +1730,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         // version/tag/time pin only threads scan options resolveTable ignores -> table unchanged.
         PaimonTableHandle pinned = (PaimonTableHandle) applySnapshot(session, paimonHandle, snapshot);
         Table table = resolveTable(pinned);
-        // Key the memo on the PINNED handle (carries branchName in equals/hashCode): schemaAtMemo is
-        // per-catalog and long-lived, so keying on the base handle would let a branch@schemaId poison a
-        // later base@same-schemaId read (each has its own independently-evolved schema-<id>).
-        PaimonCatalogOps.PaimonSchemaSnapshot schema =
-                schemaAtMemo.getOrLoad(pinned, schemaId, () -> catalogOps.schemaAt(table, schemaId));
-        return buildColumnHandles(schema.fields());
+        // Use the same captured schema as slot binding, including its branch identity.
+        PaimonCatalogOps.PaimonSchemaSnapshot schema = schemaForPin(pinned, table, schemaId);
+        return buildColumnHandles(schema.fields(), true);
     }
 
     /**
@@ -1223,13 +1745,41 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         return true;
     }
 
-    private static Map<String, ConnectorColumnHandle> buildColumnHandles(List<DataField> fields) {
-        Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>(fields.size());
+    private static Map<String, ConnectorColumnHandle> buildColumnHandles(List<DataField> fields,
+            boolean appendDataFileMetadataColumns) {
+        rejectMetadataColumnCollisions(fields);
+        Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>(fields.size() + 2);
         for (int i = 0; i < fields.size(); i++) {
             String name = fields.get(i).name();
             handles.put(name, new PaimonColumnHandle(name, i));
         }
+        if (appendDataFileMetadataColumns) {
+            handles.put(PAIMON_FILE_PATH_COL, new PaimonColumnHandle(PAIMON_FILE_PATH_COL, -1));
+            handles.put(PAIMON_ROW_POSITION_COL,
+                    new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1));
+        }
         return handles;
+    }
+
+    /**
+     * Paimon does not reserve the metadata column names. An externally-created table can therefore
+     * contain a real physical column with one of these names. Appending a synthetic handle in that
+     * case would overwrite the physical handle and make a query return file metadata instead of the
+     * stored value. System tables may inherit a base table's fields (for example {@code $ro}), and
+     * {@link PaimonScanPlanProvider#classifyColumn(String)} also recognizes these names before a
+     * reader exists. Fail while exposing any schema/handles so an inherited physical field cannot
+     * reach the scan planner as a virtual metadata column.
+     */
+    private static void rejectMetadataColumnCollisions(List<DataField> fields) {
+        for (DataField field : fields) {
+            String name = field.name();
+            if (PAIMON_FILE_PATH_COL.equalsIgnoreCase(name)
+                    || PAIMON_ROW_POSITION_COL.equalsIgnoreCase(name)) {
+                throw new DorisConnectorException(
+                        "Paimon physical column '" + name
+                                + "' conflicts with a reserved metadata column name");
+            }
+        }
     }
 
     @Override
@@ -1285,7 +1835,12 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             return collectPartitions(paimonHandle);
         }
         ConnectorTableKey key = partitionViewCacheKey(paimonHandle);
-        return partitionViewCache.get(key, () -> collectPartitions(paimonHandle));
+        return partitionViewCache.get(key, () -> {
+            List<ConnectorPartitionInfo> partitions = collectPartitions(paimonHandle);
+            return partitionViewCache.isEnabled() && partitionViewCache.isWeightBounded()
+                    ? new PaimonPartitionView(key, partitions)
+                    : partitions;
+        });
     }
 
     /**
@@ -1299,18 +1854,14 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * and a new snapshot (data change, once the entry expires or REFRESH invalidates it) naturally mints a new key.
      *
      * <p><b>schemaId</b>: pinned {@code -1} ("unversioned" for that axis, matching
-     * {@link ConnectorTableKey}'s documented convention). Unlike iceberg, paimon's {@link PaimonTableHandle}
-     * carries no schemaId — {@code applySnapshot} threads only {@code scanOptions} (an opaque properties map;
-     * see its javadoc) onto the handle, and {@link #beginQuerySnapshot} (the common latest-pin path) never
-     * resolves a schemaId either (its {@code ConnectorMvccSnapshot} keeps the builder default {@code -1}). This
-     * is not a loss for THIS view: {@link #collectPartitions} derives its output from {@code partitionKeys}
+     * {@link ConnectorTableKey}'s documented convention). Statement-fenced handles bypass this cache.
+     * Unversioned partition views do not need a schema generation: {@link #collectPartitions} derives
+     * its output from {@code partitionKeys}
      * (fixed at handle-build time) and paimon's raw partition specs, and paimon partition columns are immutable
      * post-creation, so schema evolution (e.g. ADD COLUMN) does not change what this method computes.
      */
     private ConnectorTableKey partitionViewCacheKey(PaimonTableHandle paimonHandle) {
-        Identifier identifier = Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName());
-        long snapshotId = latestSnapshotCache.getOrLoad(identifier,
-                () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L));
+        long snapshotId = latestPin(paimonHandle).snapshotId;
         return new ConnectorTableKey(
                 paimonHandle.getDatabaseName(), paimonHandle.getTableName(), snapshotId, -1L);
     }
@@ -1324,6 +1875,13 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
      * the partition columns and escapes path-special characters in the name via the Paimon SDK.
      */
     private List<ConnectorPartitionInfo> collectPartitions(PaimonTableHandle paimonHandle) {
+        if (paimonHandle.getScanOptions().isEmpty()) {
+            return collectPartitionsAuthenticated(paimonHandle);
+        }
+        return readMetadataAuthenticated(() -> collectPartitionsAuthenticated(paimonHandle));
+    }
+
+    private List<ConnectorPartitionInfo> collectPartitionsAuthenticated(PaimonTableHandle paimonHandle) {
         if (PaimonScanParams.isPinnedEmptyScan(paimonHandle.getScanOptions())) {
             // Do not reopen latest metadata after the statement fenced an empty table.
             return Collections.emptyList();
@@ -1336,7 +1894,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         }
 
         Table resolvedTable = resolveTable(paimonHandle);
-        Map<String, String> scanOptions = paimonHandle.getScanOptions();
+        Map<String, String> scanOptions = PaimonScanParams.withCatalogOptions(
+                paimonHandle.getScanOptions(), PaimonTableOptions.extractCompatible(catalogProperties.getRaw()));
         boolean optionsPin = PaimonScanParams.isOptionsPin(scanOptions);
         Table table;
         if (optionsPin) {
@@ -1347,8 +1906,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             // partitions so EXPLAIN and block-rule accounting describe the same version as the scan.
             Table partitionTable = snapshotId == null
                     ? resolvedTable
-                    : resolvedTable.copy(Collections.singletonMap(
-                            CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId));
+                    : PaimonScanParams.copyWithHistoricalSchema(resolvedTable, PaimonScanParams.withCatalogOptions(
+                            Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId),
+                            PaimonTableOptions.extractCompatible(catalogProperties.getRaw())));
             // Partition projection never opens a data reader, so reader-only settings must not
             // invalidate metadata that a later relation-scoped override can make safe.
             // Metadata planning can also touch Paimon's global manifest executor, so apply the
@@ -1403,7 +1963,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             Map<String, String> spec = partition.spec();
             // Both lists are driven by partitionKeys (the partition-COLUMN order), NOT Paimon's spec
             // iteration order, so index i aligns with the partition-column type i that fe-core
-            // (PluginDrivenMvccExternalTable.toListPartitionItem) zips them against.
+            // (PluginDrivenExternalTable.toListPartitionItem) zips them against.
             // Per-value SQL-NULL flags:
             List<Boolean> nullFlags = new ArrayList<>(partitionKeys.size());
             // Ordered rendered values, supplied so fe-core never parses values back out of the name:
@@ -1426,7 +1986,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 String rendered;
                 if (isNull) {
                     // Genuine NULL partition value. Supply isNull=true so the FE bridge
-                    // (PluginDrivenMvccExternalTable.toListPartitionItem) builds a typed NullLiteral and
+                    // (PluginDrivenExternalTable.toListPartitionItem) builds a typed NullLiteral and
                     // `col IS NULL` selects it (MTMV refresh materializes the null rows) — aligning prune with
                     // the native scan path, which already materializes it as SQL NULL from the typed Java-null.
                     // The name is still normalized to the Doris-canonical sentinel (partition-name identity is
@@ -1448,7 +2008,14 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             String partitionPath = PartitionPathUtils.generatePartitionPath(renderedSpec);
             String partitionName = partitionPath.substring(0, partitionPath.length() - 1);
             if (!seenPartitionNames.add(partitionName)) {
-                throw new IllegalStateException("Duplicate Paimon partition name: " + partitionName);
+                // Paimon may render distinct typed values, notably NULL and an empty string, to the
+                // same physical partition name. The path-oriented Catalog Partition API has already
+                // lost that typed identity, so returning either entry would make Doris prune rows
+                // incorrectly. Match the branch-4.1 behavior and disable Doris-side partition
+                // pruning for the table; Paimon's scan planning remains authoritative.
+                LOG.warn("Ambiguous Paimon partition name {}; disable Doris partition pruning",
+                        partitionName);
+                return Collections.emptyList();
             }
             // partitionValues = renderedSpec (rendered/normalized), keyed by the remote column name:
             // downstream indexes by raw remote keys but reads the Hive-canonical rendered value (see the
@@ -1468,13 +2035,10 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
     }
 
     /**
-     * Returns the base-table row count = sum of planned-split row counts (legacy
-     * {@code PaimonExternalTable.fetchRowCount}: {@code rowCount > 0 ? rowCount : UNKNOWN}). Shared
-     * by normal AND system paimon tables: fe-core {@code PluginDrivenSysExternalTable} inherits
-     * {@code PluginDrivenExternalTable.fetchRowCount}, and {@link #resolveTable} is sys-aware, so a
-     * sys handle plans its OWN synthetic table's splits (closes Finding 5.1 with one override).
+     * Returns the base-table optimizer estimate from snapshot metadata without planning splits.
+     * System tables and scan modes without a whole-snapshot estimate report UNKNOWN.
      * Returns {@code Optional.empty()} (→ fe-core -1 / UNKNOWN) when the count is 0 (legacy parity)
-     * or planning fails (best-effort, like the other connector read paths — stats run in background
+     * or metadata loading fails (best-effort, like the other connector read paths — stats run in background
      * analysis / SHOW and must not surface a transient remote error as a query-killing exception).
      * {@code dataSize} is left UNKNOWN (-1): legacy computed no base-table dataSize here.
      */
@@ -1484,6 +2048,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
         long rowCount;
         try {
+            if (PaimonScanParams.getPinnedFileCreationTime(paimonHandle.getScanOptions()).isPresent()) {
+                return Optional.empty();
+            }
             Table table = PaimonReaderOptions.runtimeSafeTable(resolveTable(paimonHandle));
             table = runtimeSafeSystemTable(paimonHandle, table, Collections.emptyMap());
             PaimonReaderOptions.validateEffectiveTable(table);
@@ -1501,8 +2068,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
     /**
      * Row count AS OF the pinned snapshot, for a time-travel read. Applies the snapshot to the handle (the
      * SAME {@link #applySnapshot} the scan path uses) and copies its scan options onto the resolved table,
-     * so the summed split row counts reflect the pinned snapshot / branch / tag &mdash; matching the rows
-     * the scan reads instead of the latest count. Any failure degrades to empty, and the caller then falls
+     * so the estimate reflects the pinned snapshot / branch / tag instead of the latest count.
+     * Any failure degrades to empty, and the caller then falls
      * back to the latest cached estimate (estimate-only, never a correctness concern).
      */
     @Override
@@ -1511,6 +2078,11 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         if (snapshot == null) {
             return getTableStatistics(session, handle);
         }
+        return readMetadataAuthenticated(() -> getTableStatisticsAtSnapshot(session, handle, snapshot));
+    }
+
+    private Optional<ConnectorTableStatistics> getTableStatisticsAtSnapshot(
+            ConnectorSession session, ConnectorTableHandle handle, ConnectorMvccSnapshot snapshot) {
         long rowCount;
         try {
             PaimonTableHandle pinned = (PaimonTableHandle) applySnapshot(session, handle, snapshot);
@@ -1519,12 +2091,18 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 // first commit even though execution is still required to scan zero rows.
                 return Optional.empty();
             }
+            Map<String, String> scanOptions = PaimonScanParams.withCatalogOptions(
+                    pinned.getScanOptions(), PaimonTableOptions.extractCompatible(catalogProperties.getRaw()));
+            // applyOptions removes this Doris-only marker, but execution still filters files by it.
+            // This also covers scan.creation-time-millis when it resolves to a file-creation scan.
+            if (PaimonScanParams.getPinnedFileCreationTime(scanOptions).isPresent()) {
+                return Optional.empty();
+            }
             Table table = resolveTable(pinned);
-            Map<String, String> scanOptions = pinned.getScanOptions();
-            if (scanOptions != null && !scanOptions.isEmpty()) {
+            if (scanOptions != null && !scanOptions.isEmpty() && !pinned.isSystemTable()) {
                 table = PaimonScanParams.isOptionsPin(scanOptions)
                         ? PaimonScanParams.applyOptions(table, scanOptions)
-                        : table.copy(scanOptions);
+                        : PaimonScanParams.copyWithHistoricalSchema(table, scanOptions);
             }
             table = PaimonReaderOptions.runtimeSafeTable(table);
             table = runtimeSafeSystemTable(pinned, table, scanOptions);
@@ -1548,6 +2126,10 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             return systemTable;
         }
         Table dataTable = PaimonTableResolver.resolveSystemSource(catalogOps, handle, context);
+        if (PaimonScanParams.preservesBoundSchema(scanOptions)) {
+            return readMetadataAuthenticated(() -> PaimonReaderOptions.runtimeSafeSystemTable(
+                    handle.getSysTableName(), systemTable, dataTable, scanOptions));
+        }
         return PaimonReaderOptions.runtimeSafeSystemTable(
                 handle.getSysTableName(), systemTable, dataTable, scanOptions);
     }
@@ -1596,7 +2178,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                     connectorType,
                     comment,
                     nullable,
-                    null,
+                    field.defaultValue(),
                     true);
             // Legacy DESC parity (PaimonExternalTable.initSchema:356 / PaimonSysExternalTable:270): a
             // TIMESTAMP_WITH_LOCAL_TIME_ZONE column carries the WITH_TIMEZONE "Extra" marker via

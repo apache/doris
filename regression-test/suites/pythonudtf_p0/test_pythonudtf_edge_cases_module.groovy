@@ -21,6 +21,7 @@ suite("test_pythonudtf_edge_cases_module") {
     
     def pyPath = """${context.file.parent}/udtf_scripts/pyudtf.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python zip path: ${pyPath}".toString())
     
@@ -38,6 +39,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.handle_null_int",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -73,6 +76,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.handle_null_string",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -108,6 +113,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.handle_empty_array",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -146,6 +153,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.handle_null_struct",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -189,6 +198,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_empty_table",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -221,6 +232,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_single_row",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -256,6 +269,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_long_string",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -293,6 +308,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_large_array",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -330,6 +347,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.output_explosion",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -370,6 +389,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_special_numbers",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -411,6 +432,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_special_doubles",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -451,6 +474,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_special_strings",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -491,6 +516,8 @@ suite("test_pythonudtf_edge_cases_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.edge_cases_udtf.process_boundary_dates",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """

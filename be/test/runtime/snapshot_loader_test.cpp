@@ -70,6 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -111,20 +112,22 @@ static void set_up() {
     engine_ref = engine.get();
     Status s = engine->open();
     ASSERT_TRUE(s.ok()) << s;
-    ASSERT_TRUE(s.ok()) << s;
 
     ExecEnv* exec_env = doris::ExecEnv::GetInstance();
     cluster_info.token = "fake_token";
     exec_env->set_cluster_info(&cluster_info);
     exec_env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
     exec_env->set_storage_engine(std::move(engine));
-    s_server = new EvHttpServer(1234, 3);
+    // Port 0 lets the OS pick a free port. A fixed one fails to bind whenever another process,
+    // such as a second test process, is listening on it, and start() then aborts on a CHECK.
+    s_server = new EvHttpServer(0, 3);
     s_server->register_handler(GET, "/api/_tablet/_download", &mock_download_handler);
     s_server->register_handler(POST, "/api/_tablet/_download", &mock_download_handler);
     s_server->register_handler(HEAD, "/api/_tablet/_download", &mock_download_handler);
 
-    static_cast<void>(s_server->start());
-    address = "127.0.0.1:" + std::to_string(1234);
+    s_server->start();
+    ASSERT_NE(s_server->get_real_port(), 0);
+    address = "127.0.0.1:" + std::to_string(s_server->get_real_port());
     hostname = "http://" + address;
 }
 
@@ -269,6 +272,12 @@ public:
     static void TearDownTestSuite() { tear_down(); }
 };
 
+// No file cache is set up here, so it is off: with it on, removing a rowset looks one up in
+// Rowset::clear_cache().
+DORIS_TEST_SUITE_CONFIG(SnapshotLoaderTest) {
+    config::enable_file_cache = false;
+}
+
 TEST_F(SnapshotLoaderTest, NormalCase) {
     StorageEngine engine({});
     SnapshotLoader loader(engine, ExecEnv::GetInstance(), 1L, 2L);
@@ -329,6 +338,8 @@ TEST_F(SnapshotLoaderTest, NormalCase) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
+    // The engine records broken paths in config::broken_storage_path.
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120000.0.86400/10001/12345", storage_root_path);
@@ -352,6 +363,7 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120001.0.86400/10001/12345", storage_root_path);
@@ -498,7 +510,7 @@ TEST_F(SnapshotLoaderTest, TestLinkSameRowsetFiles) {
     remote_snapshot.local_snapshot_path = snapshot_path;
     remote_snapshot.remote_snapshot_path = remote_tablet_path;
     remote_snapshot.remote_be_addr.hostname = "127.0.0.1";
-    remote_snapshot.remote_be_addr.port = 1234;
+    remote_snapshot.remote_be_addr.port = s_server->get_real_port();
     remote_snapshot.remote_token = "fake_token";
 
     // 8. Download the snapshot

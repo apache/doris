@@ -1,0 +1,240 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_gram_policy_recovery", "p0") {
+    sql "SET enable_sql_cache=false"
+    // The condition cache must be off too: gram deliberately keeps its LIKE / REGEXP expression
+    // in _common_expr_ctxs_push_down for the row-level recheck, so the segment iterator never
+    // zeroes the condition cache digest, and that digest ignores enable_inverted_index_query.
+    // Left on, the index-on pass fills the per-segment granule cache and the index-off pass hits
+    // it, so both passes would read one and the same filter result and this parity check would
+    // degenerate into a tautology.
+    sql "SET enable_condition_cache=false"
+
+    // A successful lookup can still find the previous policy under the same name.
+    def dense3 = ["abc", "bcd", "cde", "def"]
+    def dense4 = ["abcd", "bcde", "cdef"]
+    def bigrams = ["ab", "bc", "cd", "de", "ef"]
+
+    // Reuse names across DROP/CREATE within this run only.
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def cleanup = { String table, String prefix ->
+        sql "DROP TABLE IF EXISTS ${table}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${prefix}_analyzer"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${prefix}_tokenizer"
+    }
+
+    def recovery = "gram_recovery_${runId}"
+    sql "DROP TABLE IF EXISTS test_gram_policy_recovery"
+    onFail { cleanup("test_gram_policy_recovery", recovery) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${recovery}_tokenizer PROPERTIES (
+        "type"="ngram", "mode"="dense", "min_gram"="3")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${recovery}_analyzer
+        PROPERTIES ("tokenizer"="${recovery}_tokenizer")"""
+    waitAnalyzerReady("${recovery}_analyzer", "abcdef", dense3)
+    qt_dense3_tokens """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+        TOKENIZE('abcdef', '"analyzer"="${recovery}_analyzer"')"""
+
+    sql """CREATE TABLE test_gram_policy_recovery (
+        id INT,
+        msg VARCHAR(128),
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${recovery}_analyzer")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
+                "inverted_index_storage_format"="SNII")"""
+    sql """INSERT INTO test_gram_policy_recovery VALUES
+        (1, 'abcdef'), (2, 'old abcdef row'), (3, 'unrelated'), (4, NULL)"""
+    sql "sync"
+
+    // Do not FORCE: the physical dense3 segment must survive in the recycle bin.
+    sql "DROP TABLE test_gram_policy_recovery"
+    sql "DROP INVERTED INDEX ANALYZER ${recovery}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${recovery}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${recovery}_tokenizer PROPERTIES (
+        "type"="ngram", "mode"="dense", "min_gram"="4")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${recovery}_analyzer
+        PROPERTIES ("tokenizer"="${recovery}_tokenizer")"""
+    waitAnalyzerReady("${recovery}_analyzer", "abcdef", dense4)
+    qt_dense4_tokens """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+        TOKENIZE('abcdef', '"analyzer"="${recovery}_analyzer"')"""
+    sql "RECOVER TABLE test_gram_policy_recovery"
+
+    // MATCH terms come out of the current (dense4) analyzer while the recovered segment was
+    // cut dense3: the index must step aside for such queries and let the scalar predicate
+    // answer, so the two passes agree here as they do for LIKE / REGEXP.
+    [false, true].each { useIndex ->
+        sql "SET enable_inverted_index_query=${useIndex}"
+        "order_qt_recovered_${useIndex}_like"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg LIKE '%abcdef%'""")
+        "order_qt_recovered_${useIndex}_regexp"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg REGEXP 'abc.*def'""")
+        "order_qt_recovered_${useIndex}_match_any"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_ANY 'abcdef'""")
+        "order_qt_recovered_${useIndex}_match_all"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_ALL 'abcdef'""")
+        // MATCH_REGEXP carries a raw pattern, but it is matched against terms: the scalar
+        // function against what the current analyzer cuts each row into, the index against the
+        // dictionary the segment was written with. On a dense3 segment read under a dense4
+        // analyzer those are different sets, so the index has to step aside here as well.
+        "order_qt_recovered_${useIndex}_match_regexp"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_REGEXP '^abcd\$'""")
+    }
+
+    // SEARCH TERM and EXACT reach the index as EQUAL, cut by the current (dense4) analyzer, and
+    // SEARCH has no scalar predicate to fall back on, so it cannot step aside the way MATCH does.
+    // A gram index refuses SEARCH instead of answering from the recovered dense3 dictionary.
+    sql "SET enable_inverted_index_query=true"
+    ["msg:abcdef", "msg:EXACT(abcdef)"].each { dsl ->
+        test {
+            sql "SELECT id FROM test_gram_policy_recovery WHERE search('${dsl}')"
+            exception "gram index"
+        }
+    }
+
+    // This writer sees dense4, while the recovered rowset retains its dense3 dictionary.
+    // Disable automatic compaction above so both physical schemes remain present together.
+    sql """INSERT INTO test_gram_policy_recovery VALUES
+        (5, 'new abcdef row'), (6, 'abc'), (7, 'another unrelated row'), (8, NULL)"""
+    sql "sync"
+    [false, true].each { useIndex ->
+        sql "SET enable_inverted_index_query=${useIndex}"
+        "order_qt_mixed_${useIndex}_like"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg LIKE '%abcdef%'""")
+        "order_qt_mixed_${useIndex}_regexp"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg REGEXP 'abc.*def'""")
+        // Three-character literals can prune dense3 but must not eliminate dense4 rows.
+        "order_qt_mixed_${useIndex}_short_like"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg LIKE '%abc%'""")
+        "order_qt_mixed_${useIndex}_short_regexp"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg REGEXP 'abc'""")
+        // dense3 and dense4 segments side by side: the index answers MATCH on the segment
+        // whose scheme the current analyzer shares and steps aside on the other.
+        "order_qt_mixed_${useIndex}_match_any"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_ANY 'abcdef'""")
+        "order_qt_mixed_${useIndex}_match_all"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_ALL 'abcdef'""")
+        "order_qt_mixed_${useIndex}_match_regexp"("""SELECT id FROM test_gram_policy_recovery
+            WHERE msg MATCH_REGEXP '^abcd\$'""")
+    }
+
+    // A second recovery, this time from a tokenizer that predates gram mode. Such a segment
+    // records no gram scheme, and its dictionary holds that tokenizer's own terms -- here
+    // bigrams. Once the policy is recreated in gram mode, an analyzed query is cut into grams
+    // that mean nothing in that dictionary, so the index has to step aside exactly as it does
+    // for a scheme that differs. "No scheme at all" is a mismatch, not an exemption.
+    def legacy = "gram_legacy_${runId}"
+    sql "DROP TABLE IF EXISTS test_gram_legacy_recovery"
+    onFail { cleanup("test_gram_legacy_recovery", legacy) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${legacy}_tokenizer PROPERTIES (
+        "type"="ngram", "min_gram"="2", "max_gram"="2")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${legacy}_analyzer
+        PROPERTIES ("tokenizer"="${legacy}_tokenizer")"""
+    waitAnalyzerReady("${legacy}_analyzer", "abcdef", bigrams)
+
+    sql """CREATE TABLE test_gram_legacy_recovery (
+        id INT,
+        msg VARCHAR(128),
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${legacy}_analyzer")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
+                "inverted_index_storage_format"="SNII")"""
+    sql """INSERT INTO test_gram_legacy_recovery VALUES
+        (1, 'abcdef'), (2, 'old abcdef row'), (3, 'unrelated'), (4, NULL)"""
+    sql "sync"
+
+    sql "DROP TABLE test_gram_legacy_recovery"
+    sql "DROP INVERTED INDEX ANALYZER ${legacy}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${legacy}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${legacy}_tokenizer PROPERTIES (
+        "type"="ngram", "mode"="dense", "min_gram"="3")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${legacy}_analyzer
+        PROPERTIES ("tokenizer"="${legacy}_tokenizer")"""
+    waitAnalyzerReady("${legacy}_analyzer", "abcdef", dense3)
+    sql "RECOVER TABLE test_gram_legacy_recovery"
+
+    [false, true].each { useIndex ->
+        sql "SET enable_inverted_index_query=${useIndex}"
+        "order_qt_legacy_${useIndex}_match_any"("""SELECT id FROM test_gram_legacy_recovery
+            WHERE msg MATCH_ANY 'abcdef'""")
+        "order_qt_legacy_${useIndex}_match_all"("""SELECT id FROM test_gram_legacy_recovery
+            WHERE msg MATCH_ALL 'abcdef'""")
+        "order_qt_legacy_${useIndex}_like"("""SELECT id FROM test_gram_legacy_recovery
+            WHERE msg LIKE '%abcdef%'""")
+    }
+    sql "SET enable_inverted_index_query=true"
+    cleanup("test_gram_legacy_recovery", legacy)
+
+    // The same mismatch seen from the other side: a segment cut in gram mode, recovered after its
+    // policy was recreated for a tokenizer that predates gram mode. The current analyzer now
+    // carries no scheme while the segment still does, and the segment's dictionary holds dense3
+    // grams, not the bigrams a MATCH query is cut into, so the index has to step aside here too.
+    // The bigram answers are pinned: parity alone would also hold if both passes came back empty.
+    def reverse = "gram_reverse_${runId}"
+    sql "DROP TABLE IF EXISTS test_gram_reverse_recovery"
+    onFail { cleanup("test_gram_reverse_recovery", reverse) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${reverse}_tokenizer PROPERTIES (
+        "type"="ngram", "mode"="dense", "min_gram"="3")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${reverse}_analyzer
+        PROPERTIES ("tokenizer"="${reverse}_tokenizer")"""
+    waitAnalyzerReady("${reverse}_analyzer", "abcdef", dense3)
+
+    sql """CREATE TABLE test_gram_reverse_recovery (
+        id INT,
+        msg VARCHAR(128),
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${reverse}_analyzer")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
+                "inverted_index_storage_format"="SNII")"""
+    sql """INSERT INTO test_gram_reverse_recovery VALUES
+        (1, 'abcd'), (2, 'xx abcd yy'), (3, 'nothing here'), (4, 'abce'), (5, 'zz bc zz'),
+        (6, NULL)"""
+    sql "sync"
+
+    sql "DROP TABLE test_gram_reverse_recovery"
+    sql "DROP INVERTED INDEX ANALYZER ${reverse}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${reverse}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${reverse}_tokenizer PROPERTIES (
+        "type"="ngram", "min_gram"="2", "max_gram"="2")"""
+    sql """CREATE INVERTED INDEX ANALYZER ${reverse}_analyzer
+        PROPERTIES ("tokenizer"="${reverse}_tokenizer")"""
+    waitAnalyzerReady("${reverse}_analyzer", "abcdef", bigrams)
+    sql "RECOVER TABLE test_gram_reverse_recovery"
+
+    def reverseIds = { String predicate ->
+        return sql("SELECT id FROM test_gram_reverse_recovery WHERE ${predicate} ORDER BY id")
+                .collect { it[0] as Integer }
+    }
+    // Bigrams of 'abcd' are ab, bc, cd; '^ab$' matches the term ab.
+    [
+        ["msg MATCH_ANY 'abcd'", [1, 2, 4, 5]],
+        ["msg MATCH_ALL 'abcd'", [1, 2]],
+        ["msg MATCH_REGEXP '^ab\$'", [1, 2, 4]],
+        ["msg LIKE '%abcd%'", [1, 2]],
+    ].each { entry ->
+        sql "SET enable_inverted_index_query=false"
+        def withoutIndex = reverseIds(entry[0])
+        sql "SET enable_inverted_index_query=true"
+        def withIndex = reverseIds(entry[0])
+        assertEquals(entry[1], withoutIndex, "scalar answer for ${entry[0]}")
+        assertEquals(withoutIndex, withIndex, "the index changed the answer for ${entry[0]}")
+    }
+    cleanup("test_gram_reverse_recovery", reverse)
+    // The policies live cluster-wide and the cluster is shared, so a suite that leaves
+    // its own behind eats into the instance-wide policy limit for everyone else.
+    cleanup("test_gram_policy_recovery", recovery)
+
+}

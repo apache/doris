@@ -100,8 +100,27 @@ suite("test_encryption_function") {
     sql """ insert into aes_encrypt_decrypt_tbl values(2,'Spark','AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4','abcdefghijklmnop12345678ABCDEFGH',unhex('000000000000000000000000'),'aes_256_gcm','This is an AAD mixed into the input');"""
     sql """ sync """
 
-    qt_sql_gcm_5 "SELECT id,TO_BASE64(AES_ENCRYPT(plain_txt,k,iv,mode,aad)) from aes_encrypt_decrypt_tbl order by id;"
-    qt_sql_gcm_6 "SELECT id,AES_DECRYPT(FROM_BASE64(enc_txt),k,'',mode,aad) from aes_encrypt_decrypt_tbl order by id;"
+    test {
+        sql "SELECT AES_ENCRYPT(plain_txt, k, iv, mode, aad) FROM aes_encrypt_decrypt_tbl"
+        exception "Argument at index 3 for function aes_encrypt must be constant"
+    }
+
+    qt_sql_gcm_5 """
+        SELECT id, TO_BASE64(AES_ENCRYPT(plain_txt, k, iv, 'aes_128_gcm', aad))
+        FROM aes_encrypt_decrypt_tbl WHERE id = 1
+        UNION ALL
+        SELECT id, TO_BASE64(AES_ENCRYPT(plain_txt, k, iv, 'aes_256_gcm', aad))
+        FROM aes_encrypt_decrypt_tbl WHERE id = 2
+        ORDER BY id
+    """
+    qt_sql_gcm_6 """
+        SELECT id, AES_DECRYPT(FROM_BASE64(enc_txt), k, '', 'aes_128_gcm', aad)
+        FROM aes_encrypt_decrypt_tbl WHERE id = 1
+        UNION ALL
+        SELECT id, AES_DECRYPT(FROM_BASE64(enc_txt), k, '', 'aes_256_gcm', aad)
+        FROM aes_encrypt_decrypt_tbl WHERE id = 2
+        ORDER BY id
+    """
 
     // test for const opt branch, only first column is not const
     qt_sql_gcm_7 "SELECT id,TO_BASE64(AES_ENCRYPT(plain_txt, '1234567890abcdef', '123456789012', 'aes_128_gcm', 'Some AAD')) from aes_encrypt_decrypt_tbl where id=1"
@@ -281,4 +300,14 @@ suite("test_encryption_function") {
 
     //four arg (column/const) with wrong mode
     qt_sql57 """ select sm4_decrypt(sm4_encrypt(k,"doris","abcdefghij", "SM4_128_CBC"),"doris","abcdefghij","SM4_555_CBC") from quantile_table2; """
+
+    // the session variable accepts the mode name in any letter case
+    sql "set block_encryption_mode=\"aes_256_cbc\";"
+    order_qt_sql58 "SELECT TO_BASE64(AES_ENCRYPT('text','F3229A0B371ED2D9441B830D21A390C3'));"
+    order_qt_sql59 "SELECT AES_DECRYPT(FROM_BASE64('3dym0E7/+1zbrLIaBVNHSw=='),'F3229A0B371ED2D9441B830D21A390C3');"
+    sql "set block_encryption_mode=\"sm4_128_cbc\";"
+    order_qt_sql60 "SELECT TO_BASE64(SM4_ENCRYPT('text','F3229A0B371ED2D9441B830D21A390C3'));"
+    order_qt_sql61 "SELECT SM4_DECRYPT(FROM_BASE64('FSYstvOmH2cXy7B/072Mug=='),'F3229A0B371ED2D9441B830D21A390C3');"
+    sql "set block_encryption_mode=\"\";"
+    order_qt_sql62 "SELECT AES_DECRYPT(AES_ENCRYPT('text', 'doris', '0123456789abcdef', 'aes_256_cfb'), 'doris', '0123456789abcdef', 'Aes_256_Cfb');"
 }

@@ -17,10 +17,13 @@
 
 package org.apache.doris.connector.hms;
 
+import org.apache.doris.connector.spi.scan.ConnectorScanContext;
+
 import java.io.Closeable;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 
 /**
@@ -86,7 +89,8 @@ public interface HmsClient extends Closeable {
      * @param dbName    database name
      * @param tableName table name
      * @return table info with SPI-typed columns
-     * @throws HmsClientException if the table is not found or operation fails
+     * @throws HmsClientException if the operation fails; confirmed table absence retains a
+     *         {@link org.apache.doris.connector.spi.ConnectorTableNotFoundException} cause
      */
     HmsTableInfo getTable(String dbName, String tableName);
 
@@ -103,7 +107,8 @@ public interface HmsClient extends Closeable {
      * @param dbName    database name
      * @param tableName table name
      * @return table info with SPI-typed columns, read fresh from the metastore
-     * @throws HmsClientException if the table is not found or operation fails
+     * @throws HmsClientException if the operation fails; confirmed table absence retains a
+     *         {@link org.apache.doris.connector.spi.ConnectorTableNotFoundException} cause
      */
     default HmsTableInfo getTableFresh(String dbName, String tableName) {
         return getTable(dbName, tableName);
@@ -133,6 +138,14 @@ public interface HmsClient extends Closeable {
     List<String> listPartitionNames(String dbName, String tableName,
             int maxParts);
 
+    default List<String> listPartitionNames(String dbName, String tableName, int maxParts,
+            ConnectorScanContext scanContext) {
+        scanContext.checkCancelled();
+        List<String> names = listPartitionNames(dbName, tableName, maxParts);
+        scanContext.checkCancelled();
+        return names;
+    }
+
     /**
      * Lists partition names bypassing any decorator cache (a FRESH metastore listing). SHOW PARTITIONS and the
      * {@code partitions} metadata TVF need a fresh view (legacy read the raw pooled client, never the metadata
@@ -153,16 +166,96 @@ public interface HmsClient extends Closeable {
     }
 
     /**
+     * Lists partitions matching an HMS filter expression.
+     *
+     * <p>This optional operation is used by selective scan planning to avoid enumerating every partition name
+     * before FE-side pruning. Implementations that do not support the metastore filter dialect keep the default
+     * and callers fall back to {@link #listPartitionNames(String, String, int)}.</p>
+     *
+     * @param dbName database name
+     * @param tableName table name
+     * @param filter HMS {@code get_partitions_by_filter} expression
+     * @return matching partition metadata
+     */
+    default List<HmsPartitionInfo> listPartitionsByFilter(String dbName, String tableName, String filter) {
+        throw new UnsupportedOperationException("listPartitionsByFilter is not supported by this client");
+    }
+
+    /**
      * Get partition metadata by partition names.
      *
      * @param dbName    database name
      * @param tableName table name
      * @param partNames partition name strings
-     * @return list of partition info
+     * @return exactly one partition per requested name, in request order
      * @throws HmsClientException if the operation fails
      */
     List<HmsPartitionInfo> getPartitions(String dbName, String tableName,
             List<String> partNames);
+
+    /**
+     * Returns the requested partitions that still exist, in request order. Missing partitions are omitted;
+     * duplicate, unexpected and malformed remote results remain errors. This is used when partition identities
+     * came from an earlier listing or snapshot and may disappear before their objects are loaded.
+     */
+    default List<HmsPartitionInfo> getExistingPartitions(String dbName, String tableName,
+            List<String> partNames) {
+        return getPartitions(dbName, tableName, partNames);
+    }
+
+    /**
+     * Returns partition objects together with transport-invocation batching statistics. Implementations that do not
+     * expose transport details retain the regular result and report a logical-only event.
+     */
+    default HmsPartitionBatchResult getPartitionsWithStats(String dbName, String tableName,
+            List<String> partNames) {
+        long startNanos = System.nanoTime();
+        List<HmsPartitionInfo> partitions = getPartitions(dbName, tableName, partNames);
+        HmsPartitionBatchStats stats = HmsPartitionBatchStats.builder()
+                .requestedItems(partNames.size())
+                .logicalElapsedNanos(System.nanoTime() - startNanos)
+                .build();
+        return new HmsPartitionBatchResult(partitions, stats);
+    }
+
+    /**
+     * Returns all requested objects, in request order, only if they are already cached. Never performs remote
+     * I/O or waits for an in-flight load. An empty Optional means at least one object is unavailable locally,
+     * including for clients without a cache. Used to keep warm lookups off the metadata executor.
+     */
+    default Optional<HmsPartitionBatchResult> getCachedPartitionsWithStats(
+            String dbName, String tableName, List<String> partNames) {
+        return Optional.empty();
+    }
+
+    /**
+     * Returns the requested partitions that still exist together with transport-invocation batching statistics.
+     * Implementations that do not expose transport details retain the omission-tolerant result and report a
+     * logical-only event.
+     */
+    default HmsPartitionBatchResult getExistingPartitionsWithStats(String dbName, String tableName,
+            List<String> partNames) {
+        long startNanos = System.nanoTime();
+        List<HmsPartitionInfo> partitions = getExistingPartitions(dbName, tableName, partNames);
+        HmsPartitionBatchStats stats = HmsPartitionBatchStats.builder()
+                .requestedItems(partNames.size())
+                .logicalElapsedNanos(System.nanoTime() - startNanos)
+                .build();
+        return new HmsPartitionBatchResult(partitions, stats);
+    }
+
+    /**
+     * Request-owned scan lookup. Implementations that split a lookup into physical requests check the context
+     * before each request. Caching decorators may share completed values, but must isolate cancellable loads
+     * from callers with a different context.
+     */
+    default HmsPartitionBatchResult getExistingPartitionsWithStats(String dbName, String tableName,
+            List<String> partNames, ConnectorScanContext scanContext) {
+        scanContext.checkCancelled();
+        HmsPartitionBatchResult result = getExistingPartitionsWithStats(dbName, tableName, partNames);
+        scanContext.checkCancelled();
+        return result;
+    }
 
     /**
      * Get a single partition by its values.
@@ -326,66 +419,6 @@ public interface HmsClient extends Closeable {
     default boolean partitionExists(String dbName, String tableName,
             List<String> partitionValues) {
         throw new UnsupportedOperationException("partitionExists is not supported by this client");
-    }
-
-    // ========== Phase 4: ACID transactions ==========
-    //
-    // Read-side ACID primitives for transactional Hive tables. Like the Phase 3 block, they default
-    // to throwing so read-only / non-transactional clients need not implement them.
-
-    /**
-     * Open a Hive ACID transaction.
-     *
-     * @param user the user opening the transaction
-     * @return the new transaction id
-     * @throws HmsClientException if the operation fails
-     */
-    default long openTxn(String user) {
-        throw new UnsupportedOperationException("openTxn is not supported by this client");
-    }
-
-    /**
-     * Commit a Hive ACID transaction (also releases the transaction's locks).
-     *
-     * @param txnId the transaction id
-     * @throws HmsClientException if the operation fails
-     */
-    default void commitTxn(long txnId) {
-        throw new UnsupportedOperationException("commitTxn is not supported by this client");
-    }
-
-    /**
-     * Get the valid-transaction / valid-write-id snapshot for a transactional table, as the two
-     * Hadoop-configuration entries ({@link HmsAcidConstants}) that BE consumes for ACID reads. On a
-     * metastore-incompatibility error the implementation degrades to a max watermark rather than
-     * failing the read.
-     *
-     * @param fullTableName        fully-qualified "db.table"
-     * @param currentTransactionId the reader's open transaction id
-     * @return map with {@link HmsAcidConstants#VALID_TXNS_KEY} and
-     *         {@link HmsAcidConstants#VALID_WRITEIDS_KEY}
-     * @throws HmsClientException if the operation fails
-     */
-    default Map<String, String> getValidWriteIds(String fullTableName, long currentTransactionId) {
-        throw new UnsupportedOperationException("getValidWriteIds is not supported by this client");
-    }
-
-    /**
-     * Acquire a shared (read) lock over a table and, if given, specific partitions, polling until the
-     * lock is granted or the timeout elapses.
-     *
-     * @param queryId        the query id (lock owner)
-     * @param txnId          the transaction id
-     * @param user           the requesting user
-     * @param dbName         database name
-     * @param tableName      table name
-     * @param partitionNames partitions to lock; empty locks the whole table
-     * @param timeoutMs      maximum time to wait for the lock, in milliseconds
-     * @throws HmsClientException if the lock cannot be acquired within the timeout
-     */
-    default void acquireSharedLock(String queryId, long txnId, String user, String dbName,
-            String tableName, List<String> partitionNames, long timeoutMs) {
-        throw new UnsupportedOperationException("acquireSharedLock is not supported by this client");
     }
 
     /**

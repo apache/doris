@@ -16,15 +16,19 @@
 // under the License.
 
 #include <gen_cpp/AgentService_types.h>
+#include <gen_cpp/cloud.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include "cloud/cloud_base_compaction.h"
 #include "cloud/cloud_cluster_info.h"
@@ -35,30 +39,44 @@
 #include "cloud/cloud_tablet_mgr.h"
 #include "cloud/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "cpp/sync_point.h"
-#include "io/fs/s3_file_system.h"
+#include "io/fs/obj_storage_file_system.h"
 #include "json2pb/json_to_pb.h"
+#include "storage/changelog.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
-#include "util/s3_util.h"
+#include "util/threadpool.h"
 #include "util/time.h"
 #include "util/uid_util.h"
 
 namespace doris {
 class TabletMap;
 
+namespace {
+
+void expect_segment_group_merge_ranges(const std::vector<cloud::SegmentGroupMergeRange>& actual,
+                                       const std::vector<cloud::SegmentGroupMergeRange>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(actual[i].segment_start, expected[i].segment_start);
+        EXPECT_EQ(actual[i].segment_end, expected[i].segment_end);
+        EXPECT_EQ(actual[i].merge_way_num, expected[i].merge_way_num);
+    }
+}
+
+} // namespace
+
 class CloudCompactionTest : public testing::Test {
     CloudCompactionTest() : _engine(CloudStorageEngine(EngineOptions {})) {}
     void SetUp() override {
-        config::compaction_promotion_size_mbytes = 1024;
-        config::compaction_promotion_ratio = 0.05;
-        config::compaction_promotion_min_size_mbytes = 64;
-        config::compaction_min_size_mbytes = 64;
+        _previous_cluster_info = ExecEnv::GetInstance()->cluster_info();
 
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
@@ -89,7 +107,7 @@ class CloudCompactionTest : public testing::Test {
         _cluster_info->_is_in_standby = false;
         ExecEnv::GetInstance()->_cluster_info = _cluster_info.get();
     }
-    void TearDown() override {}
+    void TearDown() override { ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info); }
 
     void init_rs_meta(RowsetMetaSharedPtr& pb1, int64_t start, int64_t end) {
         RowsetMetaPB rowset_meta_pb;
@@ -126,6 +144,7 @@ class CloudCompactionTest : public testing::Test {
     }
 
 protected:
+    ClusterInfo* _previous_cluster_info = nullptr;
     std::string _json_rowset_meta;
     TabletMetaSharedPtr _tablet_meta;
 
@@ -133,6 +152,16 @@ public:
     CloudStorageEngine _engine;
     std::shared_ptr<CloudClusterInfo> _cluster_info;
 };
+
+// The fixture's engine builds its size-based cumulative compaction policy when the fixture is
+// constructed, and the policy reads the promotion config then.
+DORIS_TEST_SUITE_CONFIG(CloudCompactionTest) {
+    config::cloud_unique_id = "CloudCompactionTest";
+    config::compaction_promotion_size_mbytes = 1024;
+    config::compaction_promotion_ratio = 0.05;
+    config::compaction_promotion_min_size_mbytes = 64;
+    config::compaction_min_size_mbytes = 64;
+}
 
 TEST_F(CloudCompactionTest, failure_base_compaction_tablet_sleep_test) {
     auto filter_out = [](CloudTablet* t) { return false; };
@@ -152,7 +181,7 @@ TEST_F(CloudCompactionTest, failure_base_compaction_tablet_sleep_test) {
                     .count() -
             100000);
     tablet1->set_last_base_compaction_failure_time(0);
-    tablet1->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    tablet1->tablet_meta()->set_disable_auto_compaction(false);
     tablet1->_approximate_num_rowsets = 10;
     tablet1->_approximate_cumu_num_rowsets = 0;
     mgr.put_tablet_for_UT(tablet1);
@@ -196,7 +225,7 @@ TEST_F(CloudCompactionTest, failure_cumu_compaction_tablet_sleep_test) {
                     .count() -
             100000);
     tablet1->set_last_cumu_compaction_failure_time(0);
-    tablet1->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    tablet1->tablet_meta()->set_disable_auto_compaction(false);
     tablet1->_approximate_cumu_num_deltas = 10;
     mgr.put_tablet_for_UT(tablet1);
 
@@ -223,35 +252,35 @@ TEST_F(CloudCompactionTest, failure_cumu_compaction_tablet_sleep_test) {
     ASSERT_EQ(tablets.size(), 0);
 }
 
-TEST_F(CloudCompactionTest, binlog_compaction_max_score_ignores_normal_tablets) {
-    auto filter_out = [](CloudTablet* t) { return !t->is_row_binlog_tablet(); };
+TEST_F(CloudCompactionTest, changelog_compaction_max_score_ignores_normal_tablets) {
+    auto filter_out = [](CloudTablet* t) { return !t->is_changelog_tablet(); };
     CloudTabletMgr mgr(_engine);
 
     auto normal_meta = std::make_shared<TabletMeta>(*_tablet_meta);
     normal_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_DATA);
     CloudTabletSPtr normal_tablet = std::make_shared<CloudTablet>(_engine, normal_meta);
     normal_tablet->tablet_meta()->_tablet_id = 10001;
-    normal_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    normal_tablet->tablet_meta()->set_disable_auto_compaction(false);
     normal_tablet->_approximate_cumu_num_deltas = 10;
     mgr.put_tablet_for_UT(normal_tablet);
 
-    auto binlog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
-    binlog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_ROW_BINLOG);
-    CloudTabletSPtr binlog_tablet = std::make_shared<CloudTablet>(_engine, binlog_meta);
-    binlog_tablet->tablet_meta()->_tablet_id = 10002;
-    binlog_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
-    binlog_tablet->_approximate_cumu_num_deltas = 7;
-    mgr.put_tablet_for_UT(binlog_tablet);
+    auto changelog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    CloudTabletSPtr changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
+    changelog_tablet->tablet_meta()->_tablet_id = 10002;
+    changelog_tablet->tablet_meta()->set_disable_auto_compaction(false);
+    changelog_tablet->_approximate_cumu_num_deltas = 7;
+    mgr.put_tablet_for_UT(changelog_tablet);
 
     CompactionScoreStats score_stats;
     std::vector<std::shared_ptr<CloudTablet>> tablets {};
-    Status st = mgr.get_topn_tablets_to_compact(1, CompactionType::CUMU_BINLOG_COMPACTION,
-                                                filter_out, &tablets, &score_stats);
+    Status st = mgr.get_topn_tablets_to_compact(1, CompactionType::CHANGELOG_COMPACTION, filter_out,
+                                                &tablets, &score_stats);
 
     ASSERT_EQ(st, Status::OK());
     ASSERT_TRUE(score_stats.scanned);
     ASSERT_EQ(tablets.size(), 1);
-    EXPECT_EQ(tablets.front()->tablet_id(), binlog_tablet->tablet_id());
+    EXPECT_EQ(tablets.front()->tablet_id(), changelog_tablet->tablet_id());
     EXPECT_EQ(score_stats.max_score, 7);
     EXPECT_EQ(score_stats.size_based_max_score, 0);
     EXPECT_EQ(score_stats.time_series_max_score, 0);
@@ -266,7 +295,7 @@ TEST_F(CloudCompactionTest, split_cumu_compaction_score_stats_before_filter) {
         tablet_meta->_tablet_id = tablet_id;
         tablet_meta->set_compaction_policy(std::string(compaction_policy));
         auto tablet = std::make_shared<CloudTablet>(_engine, tablet_meta);
-        tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+        tablet->tablet_meta()->set_disable_auto_compaction(false);
         tablet->_approximate_cumu_num_deltas = score;
         mgr.put_tablet_for_UT(tablet);
         return tablet;
@@ -295,7 +324,7 @@ TEST_F(CloudCompactionTest, generate_cloud_compaction_tasks_updates_policy_metri
     tablet_meta->_tablet_id = 11000;
     tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
     auto tablet = std::make_shared<CloudTablet>(_engine, tablet_meta);
-    tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    tablet->tablet_meta()->set_disable_auto_compaction(false);
     tablet->_approximate_cumu_num_deltas = 7;
     mgr.put_tablet_for_UT(tablet);
 
@@ -324,7 +353,7 @@ TEST_F(CloudCompactionTest, generate_cloud_compaction_tasks_updates_policy_metri
     time_series_meta->_tablet_id = 11001;
     time_series_meta->set_compaction_policy(std::string(CUMULATIVE_TIME_SERIES_POLICY));
     auto time_series = std::make_shared<CloudTablet>(_engine, time_series_meta);
-    time_series->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    time_series->tablet_meta()->set_disable_auto_compaction(false);
     time_series->_approximate_cumu_num_deltas = 13;
     mgr.put_tablet_for_UT(time_series);
 
@@ -336,40 +365,84 @@ TEST_F(CloudCompactionTest, generate_cloud_compaction_tasks_updates_policy_metri
     ASSERT_EQ(metrics->tablet_time_series_max_compaction_score->value(), 13);
 }
 
-TEST_F(CloudCompactionTest, generate_cloud_binlog_compaction_tasks_updates_only_binlog_metric) {
+TEST_F(CloudCompactionTest,
+       generate_cloud_changelog_compaction_tasks_updates_only_changelog_metric) {
     CloudTabletMgr& mgr = _engine.tablet_mgr();
 
     auto normal_meta = std::make_shared<TabletMeta>(*_tablet_meta);
     normal_meta->_tablet_id = 11002;
     normal_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_DATA);
     auto normal_tablet = std::make_shared<CloudTablet>(_engine, normal_meta);
-    normal_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    normal_tablet->tablet_meta()->set_disable_auto_compaction(false);
     normal_tablet->_approximate_cumu_num_deltas = 10;
     mgr.put_tablet_for_UT(normal_tablet);
 
-    auto binlog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
-    binlog_meta->_tablet_id = 11003;
-    binlog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_ROW_BINLOG);
-    auto binlog_tablet = std::make_shared<CloudTablet>(_engine, binlog_meta);
-    binlog_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
-    binlog_tablet->_approximate_cumu_num_deltas = 7;
-    mgr.put_tablet_for_UT(binlog_tablet);
+    auto changelog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    changelog_meta->_tablet_id = 11003;
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
+    changelog_tablet->tablet_meta()->set_disable_auto_compaction(false);
+    changelog_tablet->_approximate_cumu_num_deltas = 7;
+    mgr.put_tablet_for_UT(changelog_tablet);
 
     auto* metrics = DorisMetrics::instance();
     metrics->tablet_cumulative_max_compaction_score->set_value(101);
     metrics->tablet_size_based_max_compaction_score->set_value(102);
     metrics->tablet_time_series_max_compaction_score->set_value(103);
-    metrics->tablet_binlog_max_compaction_score->set_value(104);
+    metrics->tablet_changelog_max_compaction_score->set_value(104);
 
     auto tablets = _engine.generate_cloud_compaction_tasks_for_test(
-            CompactionType::CUMU_BINLOG_COMPACTION, true);
+            CompactionType::CHANGELOG_COMPACTION, true);
 
     ASSERT_EQ(tablets.size(), 1);
-    ASSERT_EQ(tablets[0]->tablet_id(), binlog_tablet->tablet_id());
-    ASSERT_EQ(metrics->tablet_binlog_max_compaction_score->value(), 7);
+    ASSERT_EQ(tablets[0]->tablet_id(), changelog_tablet->tablet_id());
+    ASSERT_EQ(metrics->tablet_changelog_max_compaction_score->value(), 7);
     ASSERT_EQ(metrics->tablet_cumulative_max_compaction_score->value(), 101);
     ASSERT_EQ(metrics->tablet_size_based_max_compaction_score->value(), 102);
     ASSERT_EQ(metrics->tablet_time_series_max_compaction_score->value(), 103);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, changelog_compaction_producer_ignores_ccr_switch) {
+    config::enable_feature_binlog = false;
+    config::disable_auto_compaction = false;
+    config::changelog_compaction_task_num_per_disk = 0;
+}
+
+TEST_F(CloudCompactionTest, changelog_compaction_producer_ignores_ccr_switch) {
+    ASSERT_TRUE(ThreadPoolBuilder("BaseCompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._base_compaction_thread_pool)
+                        .ok());
+    ASSERT_TRUE(ThreadPoolBuilder("CumuCompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._cumu_compaction_thread_pool)
+                        .ok());
+    ASSERT_TRUE(ThreadPoolBuilder("ChangelogCompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._changelog_compaction_thread_pool)
+                        .ok());
+
+    auto changelog_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    changelog_meta->_tablet_id = 11004;
+    changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
+    changelog_tablet->tablet_meta()->set_disable_auto_compaction(false);
+    changelog_tablet->_approximate_cumu_num_deltas = 7;
+    _engine.tablet_mgr().put_tablet_for_UT(changelog_tablet);
+
+    auto* metric = DorisMetrics::instance()->tablet_changelog_max_compaction_score;
+    metric->set_value(0);
+    _engine._stop_background_threads_latch.count_down();
+    _engine._changelog_compaction_tasks_producer_callback();
+    EXPECT_EQ(metric->value(), 7);
+
+    test::set_config(config::disable_auto_compaction, true);
+    metric->set_value(11);
+    _engine._changelog_compaction_tasks_producer_callback();
+    EXPECT_EQ(metric->value(), 11);
 }
 
 TEST_F(CloudCompactionTest, generate_cloud_compaction_tasks_clears_metrics_without_tablets) {
@@ -395,7 +468,7 @@ TEST_F(CloudCompactionTest, generate_cloud_compaction_tasks_clears_metrics_witho
 }
 
 static RowsetSharedPtr create_rowset(Version version, int num_segments, bool overlapping,
-                                     int data_size) {
+                                     int data_size, int num_key_columns = 1) {
     auto rs_meta = std::make_shared<RowsetMeta>();
     rs_meta->set_rowset_type(BETA_ROWSET); // important
     rs_meta->_rowset_meta_pb.set_start_version(version.first);
@@ -403,12 +476,70 @@ static RowsetSharedPtr create_rowset(Version version, int num_segments, bool ove
     rs_meta->set_num_segments(num_segments);
     rs_meta->set_segments_overlap(overlapping ? OVERLAPPING : NONOVERLAPPING);
     rs_meta->set_total_disk_size(data_size);
+    TabletSchemaPB tablet_schema_pb;
+    tablet_schema_pb.set_keys_type(DUP_KEYS);
+    for (int i = 0; i < num_key_columns + 1; ++i) {
+        ColumnPB* column = tablet_schema_pb.add_column();
+        column->set_unique_id(i);
+        column->set_name("c" + std::to_string(i));
+        column->set_type("INT");
+        column->set_is_key(i < num_key_columns);
+        column->set_is_nullable(false);
+    }
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(tablet_schema_pb);
+    rs_meta->set_tablet_schema(tablet_schema);
     RowsetSharedPtr rowset;
     Status st = RowsetFactory::create_rowset(nullptr, "", rs_meta, &rowset);
     if (!st.ok()) {
         return nullptr;
     }
     return rowset;
+}
+
+TEST_F(CloudCompactionTest, cumulative_global_lock_failure_keeps_thread_count_balanced) {
+    auto tablet_meta = std::make_shared<TabletMeta>(*_tablet_meta);
+    tablet_meta->_tablet_id = 12000;
+    auto tablet = std::make_shared<CloudTablet>(_engine, tablet_meta);
+
+    std::vector<RowsetSharedPtr> rowsets;
+    for (int64_t version = 0; version < config::cumulative_compaction_min_deltas; ++version) {
+        auto rowset = create_rowset(Version(version, version), 3, false, 16 * 1024 * 1024);
+        ASSERT_NE(rowset, nullptr);
+        rowsets.push_back(std::move(rowset));
+    }
+    {
+        std::unique_lock lock(tablet->get_header_lock());
+        tablet->add_rowsets(std::move(rowsets), false, lock);
+    }
+    tablet->last_sync_rowsets_time_s = 1;
+    tablet->_approximate_num_rowsets = 0;
+
+    ASSERT_TRUE(ThreadPoolBuilder("CumuCompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._cumu_compaction_thread_pool)
+                        .ok());
+
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& outcome) {
+        auto* result = try_any_cast_ret<Status>(outcome);
+        result->second = true;
+        result->first = Status::InternalError<false>("mock global compaction lock failure");
+    });
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+
+    ASSERT_EQ(_engine._cumu_compaction_thread_pool_used_threads, 0);
+    Status status = _engine.submit_compaction_task(tablet, CompactionType::CUMULATIVE_COMPACTION);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(_engine._cumu_compaction_thread_pool->wait_for(std::chrono::seconds(5)));
+
+    EXPECT_FALSE(_engine.has_cumu_compaction(tablet->tablet_id()));
+    EXPECT_EQ(_engine._cumu_compaction_thread_pool_used_threads, 0);
 }
 
 static RowsetSharedPtr create_delete_rowset(Version version) {
@@ -504,16 +635,16 @@ public:
 TEST_F(CloudCompactionTest, cumulative_result_requires_next_counter) {
     auto tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
     tablet->set_cumulative_compaction_cnt(1);
-    tablet->last_sync_time_s = 1;
+    tablet->last_sync_rowsets_time_s = 1;
     TestableCloudCompaction compaction(_engine, tablet);
 
     std::unique_lock lock(tablet->get_header_lock());
     EXPECT_FALSE(compaction.test_should_apply_cumulative_compaction_result(1));
-    EXPECT_EQ(tablet->last_sync_time_s, 1);
+    EXPECT_EQ(tablet->last_sync_rowsets_time_s, 1);
     EXPECT_TRUE(compaction.test_should_apply_cumulative_compaction_result(2));
-    EXPECT_EQ(tablet->last_sync_time_s, 1);
+    EXPECT_EQ(tablet->last_sync_rowsets_time_s, 1);
     EXPECT_FALSE(compaction.test_should_apply_cumulative_compaction_result(3));
-    EXPECT_EQ(tablet->last_sync_time_s, 0);
+    EXPECT_EQ(tablet->last_sync_rowsets_time_s, 0);
 }
 
 class TestableCloudCumulativeCompaction : public CloudCumulativeCompaction {
@@ -552,7 +683,7 @@ static CloudTabletSPtr create_cloud_tablet_with_rowsets(CloudStorageEngine& engi
     tablet->set_cumulative_layer_point(cumulative_point);
     tablet->fetch_add_approximate_num_rowsets(static_cast<int64_t>(num_rowsets) -
                                               tablet->fetch_add_approximate_num_rowsets(0));
-    tablet->last_sync_time_s = 1;
+    tablet->last_sync_rowsets_time_s = 1;
     return tablet;
 }
 
@@ -584,6 +715,208 @@ static std::shared_ptr<TestableCloudCumulativeCompaction> create_inflight_cumu_c
     auto compaction = std::make_shared<TestableCloudCumulativeCompaction>(engine, tablet);
     compaction->set_input_rowsets(input_rowsets);
     return compaction;
+}
+
+TEST_F(CloudCompactionTest, RowTtlCompactionFetchesCurrentPolicy) {
+    TabletMetaPB pb;
+    create_cloud_compaction_test_tablet_meta(10003)->to_meta_pb(&pb, false);
+    auto* schema = pb.mutable_schema();
+    schema->set_keys_type(DUP_KEYS);
+    auto* key = schema->add_column();
+    key->set_unique_id(0);
+    key->set_name("k");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    schema->set_ttl_col_idx(schema->column_size());
+    auto* ttl = schema->add_column();
+    ttl->set_unique_id(schema->column_size());
+    ttl->set_name(TTL_COL);
+    ttl->set_type("DATETIMEV2");
+    ttl->set_frac(6);
+    ttl->set_is_nullable(true);
+    ttl->set_aggregation("NONE");
+    schema->set_row_ttl_duration_us(100);
+    auto meta = std::make_shared<TabletMeta>();
+    meta->init_from_pb(pb);
+    auto tablet = std::make_shared<CloudTablet>(_engine, meta);
+    auto remote = std::make_shared<TabletMeta>(*meta);
+    RowTtlConfigPB policy;
+    policy.set_duration_us(0);
+    policy.set_config_version(1);
+    ASSERT_TRUE(remote->update_row_ttl_config(policy).ok());
+
+    auto rs_meta = std::make_shared<RowsetMeta>();
+    RowsetId rowset_id;
+    rowset_id.init(1);
+    rs_meta->set_rowset_id(rowset_id);
+    rs_meta->set_rowset_type(BETA_ROWSET);
+    rs_meta->set_rowset_state(VISIBLE);
+    rs_meta->set_version(Version(0, 2));
+    rs_meta->set_tablet_schema(meta->tablet_schema());
+    RowsetSharedPtr rowset;
+    ASSERT_TRUE(RowsetFactory::create_rowset(meta->tablet_schema(), "", rs_meta, &rowset).ok());
+    TestableCloudCompaction compaction(_engine, tablet);
+    compaction.set_input_rowsets({rowset});
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer cleanup([&] {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    });
+    int requests = 0;
+    sp->set_call_back("CloudMetaMgr::get_tablet_meta", [&](auto&& args) {
+        ++requests;
+        *try_any_cast<TabletMetaSharedPtr*>(args[1]) = remote;
+        try_any_cast_ret<Status>(args)->second = true;
+    });
+    ASSERT_TRUE(compaction.build_basic_info().ok());
+    EXPECT_EQ(1, requests);
+    EXPECT_EQ(0, compaction._cur_tablet_schema->row_ttl_duration_us());
+    EXPECT_EQ(1, meta->row_ttl_config().config_version());
+    EXPECT_EQ(100, rowset->tablet_schema()->row_ttl_duration_us());
+
+    sp->set_call_back("CloudMetaMgr::get_tablet_meta", [](auto&& args) {
+        auto* result = try_any_cast_ret<Status>(args);
+        result->first = Status::IOError("injected metadata refresh failure");
+        result->second = true;
+    });
+    EXPECT_FALSE(compaction.build_basic_info().ok());
+}
+
+TEST_F(CloudCompactionTest, changelog_ttl_snapshot_selects_expired_rowset) {
+    auto tablet_meta = create_cloud_compaction_test_tablet_meta(10000);
+    tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    BinlogConfig binlog_config(true, 10, 1024, 10, BinlogFormatPB::CHANGELOG, false);
+    tablet_meta->set_binlog_config(binlog_config);
+    constexpr int64_t kReferenceMs = 100000;
+    const int64_t reference_tso = kReferenceMs << kTsoLogicalBits;
+    _cluster_info->advance_changelog_ttl_reference_tso(reference_tso);
+    auto tablet = std::make_shared<CloudTablet>(_engine, tablet_meta);
+    TestableCloudCumulativeCompaction compaction(_engine, tablet);
+
+    compaction.snapshot_changelog_ttl();
+    const int64_t cutoff = changelog_ttl_cutoff_tso(reference_tso, 10);
+    ASSERT_EQ(compaction._changelog_ttl_cutoff_tso, cutoff);
+
+    auto expired = create_rowset(Version(2, 2), 1, false, 1024);
+    expired->rowset_meta()->set_num_rows(1);
+    expired->rowset_meta()->set_commit_tso(cutoff);
+    auto retained = create_rowset(Version(3, 3), 1, false, 1024);
+    retained->rowset_meta()->set_num_rows(1);
+    retained->rowset_meta()->set_commit_tso(cutoff + 1);
+
+    ASSERT_TRUE(tablet_meta->add_rs_meta(expired->rowset_meta()).ok());
+    EXPECT_LE(tablet->get_cloud_cumu_compaction_score(), 0);
+    EXPECT_TRUE(tablet->scan_expired_changelog_rowsets());
+
+    EXPECT_FALSE(compaction.pick_expired_changelog_rowset({expired, retained}));
+    tablet->_timestamped_version_tracker.add_version(Version(0, 1));
+    tablet->_timestamped_version_tracker.add_version(expired->version());
+    EXPECT_TRUE(compaction.pick_expired_changelog_rowset({expired, retained}));
+    ASSERT_EQ(compaction._input_rowsets.size(), 1);
+    EXPECT_EQ(compaction._input_rowsets.front(), expired);
+}
+
+TEST_F(CloudCompactionTest, changelog_ttl_cleanup_counted_as_compaction_finishes) {
+    auto tablet_meta = create_cloud_compaction_test_tablet_meta(10020);
+    tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    BinlogConfig binlog_config(true, 10, 1024, 10, BinlogFormatPB::CHANGELOG, false);
+    tablet_meta->set_binlog_config(binlog_config);
+    const int64_t reference_tso = 100000L << kTsoLogicalBits;
+    _cluster_info->advance_changelog_ttl_reference_tso(reference_tso);
+    const int64_t cutoff = changelog_ttl_cutoff_tso(reference_tso, 10);
+    auto tablet = std::make_shared<CloudTablet>(_engine, tablet_meta);
+    TestableCloudCumulativeCompaction compaction(_engine, tablet);
+    compaction.snapshot_changelog_ttl();
+
+    auto expired = create_rowset(Version(2, 2), 1, false, 1024);
+    expired->rowset_meta()->set_num_rows(1);
+    expired->rowset_meta()->set_commit_tso(cutoff);
+    auto retained = create_rowset(Version(3, 3), 1, false, 2048);
+    retained->rowset_meta()->set_num_rows(1);
+    retained->rowset_meta()->set_commit_tso(cutoff + 1);
+    compaction.set_input_rowsets({expired, retained});
+    compaction.set_output_rowset(create_rowset(Version(2, 3), 1, false, 2048));
+
+    auto* metrics = DorisMetrics::instance();
+    // Recording the success also counts the compaction in the cumulative compaction totals, which DorisMetricsTest
+    // reads as absolute values in this same process.
+    const int64_t cumulative_deltas = metrics->cumulative_compaction_deltas_total->value();
+    const int64_t cumulative_bytes = metrics->cumulative_compaction_bytes_total->value();
+    Defer restore_cumulative_totals {[&]() {
+        metrics->cumulative_compaction_deltas_total->set_value(cumulative_deltas);
+        metrics->cumulative_compaction_bytes_total->set_value(cumulative_bytes);
+    }};
+    const int64_t successes = metrics->changelog_ttl_cleanup_success_total->value();
+    const int64_t failures = metrics->changelog_ttl_cleanup_failed_total->value();
+    const int64_t reclaimed_bytes = metrics->changelog_ttl_reclaimed_bytes_total->value();
+    const int64_t started_s = UnixSeconds();
+    compaction.record_compaction_success(std::chrono::steady_clock::now());
+    EXPECT_EQ(metrics->changelog_ttl_cleanup_success_total->value(), successes + 1);
+    EXPECT_EQ(metrics->changelog_ttl_cleanup_failed_total->value(), failures);
+    // the expired rowset is dropped, the retained one is merged
+    EXPECT_EQ(metrics->changelog_ttl_reclaimed_bytes_total->value(), reclaimed_bytes + 1024);
+    const int64_t last_success_s = metrics->changelog_ttl_last_success_timestamp_seconds->value();
+    EXPECT_GE(last_success_s, started_s);
+    EXPECT_LE(last_success_s, UnixSeconds());
+
+    EXPECT_FALSE(compaction.record_compaction_failure(Status::InternalError("injected")).ok());
+    EXPECT_EQ(metrics->changelog_ttl_cleanup_success_total->value(), successes + 1);
+    EXPECT_EQ(metrics->changelog_ttl_cleanup_failed_total->value(), failures + 1);
+    EXPECT_EQ(metrics->changelog_ttl_reclaimed_bytes_total->value(), reclaimed_bytes + 1024);
+    EXPECT_EQ(metrics->changelog_ttl_last_success_timestamp_seconds->value(), last_success_s);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  changelog_ttl_prevents_cumulative_point_from_skipping_expired) {
+    config::enable_parallel_cumu_compaction = true;
+}
+
+TEST_F(CloudCompactionTest, changelog_ttl_prevents_cumulative_point_from_skipping_expired) {
+    auto tablet_meta = create_cloud_compaction_test_tablet_meta(10001);
+    tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    tablet_meta->set_compaction_policy(std::string(CUMULATIVE_CHANGELOG_POLICY));
+    BinlogConfig binlog_config(true, 1, 1024, 10, BinlogFormatPB::CHANGELOG, false);
+    tablet_meta->set_binlog_config(binlog_config);
+    _cluster_info->advance_changelog_ttl_reference_tso(2000L << kTsoLogicalBits);
+    auto expired = create_rowset(Version(2, 2), 1, false, 128 * 1024 * 1024);
+    expired->rowset_meta()->set_num_rows(1);
+    expired->rowset_meta()->set_data_disk_size(128 * 1024 * 1024);
+    expired->rowset_meta()->set_compaction_level(
+            ChangelogCumulativeCompactionPolicy::kChangelogCompactionMaxLevel - 1);
+    expired->rowset_meta()->set_commit_tso(1000L << kTsoLogicalBits);
+    auto tablet = create_cloud_tablet_with_rowsets(_engine, tablet_meta, 2, {expired});
+
+    TestableCloudCumulativeCompaction compaction(_engine, tablet);
+    compaction.snapshot_changelog_ttl();
+    auto st = compaction.advance_cumulative_point_before_pick(std::numeric_limits<int64_t>::max());
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_EQ(tablet->cumulative_layer_point(), 2);
+}
+
+TEST_F(CloudCompactionTest, changelog_ttl_picks_expired_rowset_before_cumulative_point) {
+    auto tablet_meta = create_cloud_compaction_test_tablet_meta(10002);
+    tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    tablet_meta->set_compaction_policy(std::string(CUMULATIVE_CHANGELOG_POLICY));
+    BinlogConfig binlog_config(true, 1, 1024, 10, BinlogFormatPB::CHANGELOG, false);
+    tablet_meta->set_binlog_config(binlog_config);
+    _cluster_info->advance_changelog_ttl_reference_tso(2000L << kTsoLogicalBits);
+    auto expired = create_rowset(Version(2, 2), 1, false, 128 * 1024 * 1024);
+    expired->rowset_meta()->set_num_rows(1);
+    expired->rowset_meta()->set_data_disk_size(128 * 1024 * 1024);
+    expired->rowset_meta()->set_compaction_level(
+            ChangelogCumulativeCompactionPolicy::kChangelogCompactionMaxLevel - 1);
+    expired->rowset_meta()->set_commit_tso(1000L << kTsoLogicalBits);
+    auto initial = create_rowset(Version(0, 1), 0, false, 0);
+    initial->rowset_meta()->set_num_rows(0);
+    auto tablet = create_cloud_tablet_with_rowsets(_engine, tablet_meta, 3, {initial, expired});
+
+    TestableCloudCumulativeCompaction compaction(_engine, tablet);
+    ASSERT_TRUE(compaction.prepare_compact().ok());
+    ASSERT_EQ(compaction._input_rowsets.size(), 2);
+    EXPECT_EQ(compaction._input_rowsets.front(), initial);
+    EXPECT_EQ(compaction._input_rowsets.back(), expired);
 }
 
 TEST_F(CloudCompactionTest, base_result_with_newer_cumulative_point_forces_sync) {
@@ -619,23 +952,19 @@ TEST_F(CloudCompactionTest, base_result_with_newer_cumulative_point_forces_sync)
 
         ASSERT_TRUE(compaction.modify_rowsets().ok());
         EXPECT_EQ(tablet->cumulative_layer_point(), 6);
-        EXPECT_EQ(tablet->last_sync_time_s, expected_sync_time);
+        EXPECT_EQ(tablet->last_sync_rowsets_time_s, expected_sync_time);
     };
 
     run_case(10008, 8, 0);
     run_case(10009, 6, 1);
 }
 
-TEST_F(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
-    auto old_min_deltas = config::cumulative_compaction_min_deltas;
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config([&] {
-        config::cumulative_compaction_min_deltas = old_min_deltas;
-        config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction;
-    });
+DORIS_TEST_CONFIG(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
     config::cumulative_compaction_min_deltas = 2;
     config::enable_parallel_cumu_compaction = true;
+}
 
+TEST_F(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
     {
         auto tablet_meta = create_cloud_compaction_test_tablet_meta(10001);
         auto tablet =
@@ -649,9 +978,9 @@ TEST_F(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
         TestableCloudCumulativeCompaction compaction(_engine, tablet);
         auto st = compaction.prepare_compact();
         ASSERT_TRUE(st.ok()) << st;
-        ASSERT_EQ(compaction.input_rowsets().size(), 3);
-        EXPECT_EQ(compaction.input_rowsets().front()->start_version(), 114);
-        EXPECT_EQ(compaction.input_rowsets().back()->end_version(), 116);
+        ASSERT_EQ(compaction._input_rowsets.size(), 3);
+        EXPECT_EQ(compaction._input_rowsets.front()->start_version(), 114);
+        EXPECT_EQ(compaction._input_rowsets.back()->end_version(), 116);
         _engine._submitted_cumu_compactions.clear();
     }
 
@@ -664,9 +993,9 @@ TEST_F(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
         TestableCloudCumulativeCompaction compaction(_engine, tablet);
         auto st = compaction.prepare_compact();
         ASSERT_TRUE(st.ok()) << st;
-        ASSERT_EQ(compaction.input_rowsets().size(), 2);
-        EXPECT_EQ(compaction.input_rowsets().front()->start_version(), 3);
-        EXPECT_EQ(compaction.input_rowsets().back()->end_version(), 4);
+        ASSERT_EQ(compaction._input_rowsets.size(), 2);
+        EXPECT_EQ(compaction._input_rowsets.front()->start_version(), 3);
+        EXPECT_EQ(compaction._input_rowsets.back()->end_version(), 4);
         _engine._submitted_cumu_compactions.clear();
     }
 
@@ -680,19 +1009,18 @@ TEST_F(CloudCompactionTest, cumulative_pick_uses_local_conflict_window) {
         TestableCloudCumulativeCompaction compaction(_engine, tablet);
         auto st = compaction.prepare_compact();
         ASSERT_TRUE(st.ok()) << st;
-        ASSERT_EQ(compaction.input_rowsets().size(), 3);
-        EXPECT_EQ(compaction.input_rowsets().front()->start_version(), 117);
-        EXPECT_EQ(compaction.input_rowsets().back()->end_version(), 119);
+        ASSERT_EQ(compaction._input_rowsets.size(), 3);
+        EXPECT_EQ(compaction._input_rowsets.front()->start_version(), 117);
+        EXPECT_EQ(compaction._input_rowsets.back()->end_version(), 119);
         _engine._submitted_cumu_compactions.clear();
     }
 }
 
-TEST_F(CloudCompactionTest, serial_suffix_compaction_on_running_tablet_keeps_point) {
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config(
-            [&] { config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction; });
+DORIS_TEST_CONFIG(CloudCompactionTest, serial_suffix_compaction_on_running_tablet_keeps_point) {
     config::enable_parallel_cumu_compaction = false;
+}
 
+TEST_F(CloudCompactionTest, serial_suffix_compaction_on_running_tablet_keeps_point) {
     auto* sync_point = SyncPoint::get_instance();
     Defer clear_sync_points([&] {
         sync_point->disable_processing();
@@ -719,12 +1047,11 @@ TEST_F(CloudCompactionTest, serial_suffix_compaction_on_running_tablet_keeps_poi
     EXPECT_FALSE(compaction.test_modify_rowsets().ok());
 }
 
-TEST_F(CloudCompactionTest, parallel_time_series_pick_preserves_raw_singletons) {
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config(
-            [&] { config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction; });
+DORIS_TEST_CONFIG(CloudCompactionTest, parallel_time_series_pick_preserves_raw_singletons) {
     config::enable_parallel_cumu_compaction = true;
+}
 
+TEST_F(CloudCompactionTest, parallel_time_series_pick_preserves_raw_singletons) {
     auto* sync_point = SyncPoint::get_instance();
     Defer clear_sync_points([&] {
         sync_point->disable_processing();
@@ -758,12 +1085,11 @@ TEST_F(CloudCompactionTest, parallel_time_series_pick_preserves_raw_singletons) 
     EXPECT_EQ(tablet->cumulative_layer_point(), 2);
 }
 
-TEST_F(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change) {
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config(
-            [&] { config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction; });
+DORIS_TEST_CONFIG(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change) {
     config::enable_parallel_cumu_compaction = true;
+}
 
+TEST_F(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change) {
     auto* sync_point = SyncPoint::get_instance();
     Defer clear_sync_points([&] {
         sync_point->disable_processing();
@@ -820,7 +1146,7 @@ TEST_F(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change
     auto tablet =
             create_cloud_tablet_with_rowsets(_engine, tablet_meta, 2, {2, 3, 4}, 100 * 1024 * 1024);
     TestableCloudCumulativeCompaction compaction(_engine, tablet);
-    config::enable_parallel_cumu_compaction = false;
+    test::set_config(config::enable_parallel_cumu_compaction, false);
     auto st = compaction.prepare_compact();
 
     EXPECT_TRUE(st.is<ErrorCode::CUMULATIVE_NO_SUITABLE_VERSION>()) << st;
@@ -828,15 +1154,15 @@ TEST_F(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change
     EXPECT_TRUE(commit_called);
     EXPECT_EQ(tablet->cumulative_compaction_cnt(), 0);
     EXPECT_EQ(tablet->cumulative_layer_point(), 2);
-    EXPECT_EQ(tablet->last_sync_time_s, 0);
+    EXPECT_EQ(tablet->last_sync_rowsets_time_s, 0);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  parallel_pick_advances_continuous_low_prefix_through_delete) {
+    config::enable_parallel_cumu_compaction = true;
 }
 
 TEST_F(CloudCompactionTest, parallel_pick_advances_continuous_low_prefix_through_delete) {
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config(
-            [&] { config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction; });
-    config::enable_parallel_cumu_compaction = true;
-
     auto* sync_point = SyncPoint::get_instance();
     Defer clear_sync_points([&] {
         sync_point->disable_processing();
@@ -902,12 +1228,11 @@ TEST_F(CloudCompactionTest, parallel_pick_advances_continuous_low_prefix_through
     EXPECT_EQ(tablet->cumulative_layer_point(), 163);
 }
 
-TEST_F(CloudCompactionTest, parallel_pick_does_not_advance_from_high_range_delete) {
-    auto old_parallel_cumu_compaction = config::enable_parallel_cumu_compaction;
-    Defer restore_config(
-            [&] { config::enable_parallel_cumu_compaction = old_parallel_cumu_compaction; });
+DORIS_TEST_CONFIG(CloudCompactionTest, parallel_pick_does_not_advance_from_high_range_delete) {
     config::enable_parallel_cumu_compaction = true;
+}
 
+TEST_F(CloudCompactionTest, parallel_pick_does_not_advance_from_high_range_delete) {
     auto* sync_point = SyncPoint::get_instance();
     Defer clear_sync_points([&] {
         sync_point->disable_processing();
@@ -943,20 +1268,16 @@ TEST_F(CloudCompactionTest, parallel_pick_does_not_advance_from_high_range_delet
 }
 
 TEST_F(CloudCompactionTest, test_set_storage_resource_from_input_rowsets) {
-    S3Conf s3_conf {.bucket = "bucket",
-                    .prefix = "prefix",
-                    .client_conf = {
-                            .endpoint = "endpoint",
-                            .region = "region",
-                            .ak = "ak",
-                            .sk = "sk",
-                            .token = "",
-                            .bucket = "",
-                            .role_arn = "",
-                            .external_id = "",
-                    }};
+    ObjStorageResourceConfig s3_conf {
+            .bucket = "bucket",
+            .prefix = "prefix",
+            .client = AwsObjStorageConfig {
+                    .connection = {.endpoint = "endpoint"},
+                    .auth = {.source = AccessKeyObjStorageAuth {.access_key = "ak",
+                                                                .secret_key = "sk"}},
+                    .region = "region"}};
     std::string resource_id = "10000";
-    auto res = io::S3FileSystem::create(std::move(s3_conf), resource_id);
+    auto res = io::ObjStorageFileSystem::create(std::move(s3_conf), resource_id);
     ASSERT_TRUE(res.has_value()) << res.error();
     auto fs = res.value();
     StorageResource storage_resource(fs);
@@ -1095,16 +1416,12 @@ TEST_F(CloudCompactionTest, test_set_storage_resource_from_input_rowsets) {
         ASSERT_FALSE(ctx.storage_resource.has_value());
     }
 }
-TEST_F(CloudCompactionTest, should_cache_compaction_output) {
-    auto old_write_index_file_only = config::enable_file_cache_write_index_file_only;
-    auto old_keep_base_compaction_output = config::enable_file_cache_keep_base_compaction_output;
-    Defer restore_config {[&] {
-        config::enable_file_cache_write_index_file_only = old_write_index_file_only;
-        config::enable_file_cache_keep_base_compaction_output = old_keep_base_compaction_output;
-    }};
+DORIS_TEST_CONFIG(CloudCompactionTest, should_cache_compaction_output) {
     config::enable_file_cache_write_index_file_only = false;
     config::enable_file_cache_keep_base_compaction_output = false;
+}
 
+TEST_F(CloudCompactionTest, should_cache_compaction_output) {
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, std::make_shared<TabletMeta>());
     CloudBaseCompaction cloud_base_compaction(_engine, tablet);
     cloud_base_compaction._input_rowsets_total_size = 0;
@@ -1147,12 +1464,335 @@ TEST_F(CloudCompactionTest, should_cache_compaction_output) {
     cloud_base_compaction._input_rowsets_cached_index_size = 50;
     ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
 
-    config::enable_file_cache_keep_base_compaction_output = true;
+    test::set_config(config::enable_file_cache_keep_base_compaction_output, true);
     ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
 
-    config::enable_file_cache_write_index_file_only = true;
+    test::set_config(config::enable_file_cache_write_index_file_only, true);
     ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
     LOG(INFO) << "should_cache_compaction_output done";
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, single_rowset_grouped_compaction_execution_path_conditions) {
+    config::enable_cloud_single_rowset_compaction = true;
+    config::cloud_single_rowset_compaction_min_segments = 4;
+    config::cloud_single_rowset_compaction_segment_group_size = 2;
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_execution_path_conditions) {
+    RowsetSharedPtr candidate = create_rowset(Version(2, 2), 4, true, 1024);
+    ASSERT_TRUE(candidate != nullptr);
+    const auto& tablet_schema = *candidate->tablet_schema();
+    EXPECT_TRUE(cloud::is_single_rowset_compaction_candidate(candidate));
+    EXPECT_TRUE(cloud::should_use_single_rowset_grouped_compaction({candidate}, tablet_schema,
+                                                                   CUMULATIVE_SIZE_BASED_POLICY));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction({candidate}, tablet_schema,
+                                                                    CUMULATIVE_TIME_SERIES_POLICY));
+
+    TabletSchemaPB cluster_key_schema_pb;
+    tablet_schema.to_schema_pb(&cluster_key_schema_pb);
+    cluster_key_schema_pb.set_keys_type(UNIQUE_KEYS);
+    cluster_key_schema_pb.add_cluster_key_uids(1);
+    TabletSchema cluster_key_schema;
+    cluster_key_schema.init_from_pb(cluster_key_schema_pb);
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction({candidate}, cluster_key_schema,
+                                                                    CUMULATIVE_SIZE_BASED_POLICY));
+
+    test::set_config(config::enable_cloud_single_rowset_compaction, false);
+    EXPECT_TRUE(cloud::is_single_rowset_compaction_candidate(candidate));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction({candidate}, tablet_schema,
+                                                                    CUMULATIVE_SIZE_BASED_POLICY));
+    test::set_config(config::enable_cloud_single_rowset_compaction, true);
+
+    RowsetSharedPtr non_overlapping = create_rowset(Version(3, 3), 4, false, 1024);
+    ASSERT_TRUE(non_overlapping != nullptr);
+    EXPECT_FALSE(cloud::is_single_rowset_compaction_candidate(non_overlapping));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction(
+            {non_overlapping}, tablet_schema, CUMULATIVE_SIZE_BASED_POLICY));
+
+    RowsetSharedPtr too_few_segments = create_rowset(Version(4, 4), 3, true, 1024);
+    ASSERT_TRUE(too_few_segments != nullptr);
+    EXPECT_FALSE(cloud::is_single_rowset_compaction_candidate(too_few_segments));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction(
+            {too_few_segments}, tablet_schema, CUMULATIVE_SIZE_BASED_POLICY));
+
+    RowsetSharedPtr grouped_candidate = create_rowset(Version(5, 5), 8, true, 1024);
+    ASSERT_TRUE(grouped_candidate != nullptr);
+    grouped_candidate->rowset_meta()->set_segments_overlap(NONOVERLAPPING_WITHIN_GROUP);
+    grouped_candidate->rowset_meta()->set_segment_group_sizes({2, 2, 2, 2});
+    EXPECT_TRUE(cloud::is_single_rowset_compaction_candidate(grouped_candidate));
+
+    RowsetSharedPtr grouped_with_too_few_groups = create_rowset(Version(6, 6), 8, true, 1024);
+    ASSERT_TRUE(grouped_with_too_few_groups != nullptr);
+    grouped_with_too_few_groups->rowset_meta()->set_segments_overlap(NONOVERLAPPING_WITHIN_GROUP);
+    grouped_with_too_few_groups->rowset_meta()->set_segment_group_sizes({3, 3, 2});
+    EXPECT_FALSE(cloud::is_single_rowset_compaction_candidate(grouped_with_too_few_groups));
+
+    RowsetSharedPtr no_key_columns = create_rowset(Version(7, 7), 4, true, 1024, 0);
+    ASSERT_TRUE(no_key_columns != nullptr);
+    EXPECT_TRUE(cloud::is_single_rowset_compaction_candidate(no_key_columns));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction(
+            {no_key_columns}, *no_key_columns->tablet_schema(), CUMULATIVE_SIZE_BASED_POLICY));
+
+    RowsetSharedPtr with_delete_predicate = create_rowset(Version(8, 8), 4, true, 1024);
+    ASSERT_TRUE(with_delete_predicate != nullptr);
+    DeletePredicatePB delete_predicate;
+    auto* in_predicate = delete_predicate.add_in_predicates();
+    in_predicate->set_column_name("c1");
+    in_predicate->add_values("1");
+    with_delete_predicate->rowset_meta()->set_delete_predicate(std::move(delete_predicate));
+    EXPECT_FALSE(cloud::is_single_rowset_compaction_candidate(with_delete_predicate));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction(
+            {with_delete_predicate}, tablet_schema, CUMULATIVE_SIZE_BASED_POLICY));
+
+    RowsetSharedPtr another_candidate = create_rowset(Version(9, 9), 4, true, 1024);
+    ASSERT_TRUE(another_candidate != nullptr);
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction(
+            {candidate, another_candidate}, tablet_schema, CUMULATIVE_SIZE_BASED_POLICY));
+    EXPECT_FALSE(cloud::should_use_single_rowset_grouped_compaction({}, tablet_schema,
+                                                                    CUMULATIVE_SIZE_BASED_POLICY));
+
+    CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
+    CloudCumulativeCompaction compaction(_engine, tablet);
+    compaction._input_rowsets = {candidate};
+    compaction._cur_tablet_schema = candidate->tablet_schema();
+    compaction._single_rowset_compaction_segment_group_size =
+            config::cloud_single_rowset_compaction_segment_group_size;
+    Compaction::MergeInputRowsetsResult result;
+    ASSERT_TRUE(compaction.prepare_merge_input_rowsets(&result).ok());
+    EXPECT_TRUE(compaction._single_rowset_compaction_segment_group_size.has_value());
+    EXPECT_TRUE(result.is_segment_grouped);
+    EXPECT_EQ(result.segment_group_size, config::cloud_single_rowset_compaction_segment_group_size);
+
+    _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_TIME_SERIES_POLICY));
+    CloudCumulativeCompaction time_series_compaction(_engine, tablet);
+    time_series_compaction._input_rowsets = {candidate};
+    time_series_compaction._cur_tablet_schema = candidate->tablet_schema();
+    Compaction::MergeInputRowsetsResult time_series_result;
+    ASSERT_TRUE(time_series_compaction.prepare_merge_input_rowsets(&time_series_result).ok());
+    EXPECT_FALSE(time_series_compaction._single_rowset_compaction_segment_group_size.has_value());
+    EXPECT_FALSE(time_series_result.is_segment_grouped);
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_builds_logical_group_ranges) {
+    RowsetMeta overlapping_meta;
+    overlapping_meta.set_num_segments(5);
+    overlapping_meta.set_segments_overlap(OVERLAPPING);
+
+    const auto overlapping_ranges = cloud::build_segment_group_merge_ranges(overlapping_meta, 2);
+    expect_segment_group_merge_ranges(overlapping_ranges,
+                                      {{.segment_start = 0, .segment_end = 2, .merge_way_num = 2},
+                                       {.segment_start = 2, .segment_end = 4, .merge_way_num = 2},
+                                       {.segment_start = 4, .segment_end = 5, .merge_way_num = 1}});
+
+    const auto single_overlapping_range =
+            cloud::build_segment_group_merge_ranges(overlapping_meta, 10);
+    expect_segment_group_merge_ranges(single_overlapping_range,
+                                      {{.segment_start = 0, .segment_end = 5, .merge_way_num = 5}});
+
+    overlapping_meta.set_segments_overlap(NONOVERLAPPING);
+    const auto nonoverlapping_ranges = cloud::build_segment_group_merge_ranges(overlapping_meta, 2);
+    expect_segment_group_merge_ranges(nonoverlapping_ranges,
+                                      {{.segment_start = 0, .segment_end = 2, .merge_way_num = 2},
+                                       {.segment_start = 2, .segment_end = 4, .merge_way_num = 2},
+                                       {.segment_start = 4, .segment_end = 5, .merge_way_num = 1}});
+
+    overlapping_meta.set_segments_overlap(OVERLAP_UNKNOWN);
+    const auto unknown_overlap_ranges =
+            cloud::build_segment_group_merge_ranges(overlapping_meta, 2);
+    expect_segment_group_merge_ranges(unknown_overlap_ranges,
+                                      {{.segment_start = 0, .segment_end = 2, .merge_way_num = 2},
+                                       {.segment_start = 2, .segment_end = 4, .merge_way_num = 2},
+                                       {.segment_start = 4, .segment_end = 5, .merge_way_num = 1}});
+
+    RowsetMeta grouped_meta;
+    grouped_meta.set_num_segments(5);
+    grouped_meta.set_segments_overlap(NONOVERLAPPING_WITHIN_GROUP);
+    grouped_meta.set_segment_group_sizes({2, 2, 1});
+
+    const auto grouped_ranges = cloud::build_segment_group_merge_ranges(grouped_meta, 2);
+    expect_segment_group_merge_ranges(grouped_ranges,
+                                      {{.segment_start = 0, .segment_end = 4, .merge_way_num = 2},
+                                       {.segment_start = 4, .segment_end = 5, .merge_way_num = 1}});
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_builds_group_range_boundaries) {
+    RowsetMeta grouped_meta;
+    grouped_meta.set_num_segments(5);
+    grouped_meta.set_segments_overlap(NONOVERLAPPING_WITHIN_GROUP);
+    grouped_meta.set_segment_group_sizes({2, 2, 1});
+
+    const auto single_range = cloud::build_segment_group_merge_ranges(grouped_meta, 10);
+    expect_segment_group_merge_ranges(single_range,
+                                      {{.segment_start = 0, .segment_end = 5, .merge_way_num = 3}});
+
+    grouped_meta.set_num_segments(10);
+    grouped_meta.set_segment_group_sizes({1, 2, 3, 4});
+    const auto exact_ranges = cloud::build_segment_group_merge_ranges(grouped_meta, 2);
+    expect_segment_group_merge_ranges(
+            exact_ranges, {{.segment_start = 0, .segment_end = 3, .merge_way_num = 2},
+                           {.segment_start = 3, .segment_end = 10, .merge_way_num = 2}});
+
+    grouped_meta.set_num_segments(15);
+    grouped_meta.set_segment_group_sizes({3, 1, 4, 2, 5});
+    const auto irregular_ranges = cloud::build_segment_group_merge_ranges(grouped_meta, 2);
+    expect_segment_group_merge_ranges(
+            irregular_ranges, {{.segment_start = 0, .segment_end = 4, .merge_way_num = 2},
+                               {.segment_start = 4, .segment_end = 10, .merge_way_num = 2},
+                               {.segment_start = 10, .segment_end = 15, .merge_way_num = 1}});
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_rejects_invalid_range_input) {
+    RowsetMeta rowset_meta;
+    rowset_meta.set_num_segments(5);
+    rowset_meta.set_segments_overlap(OVERLAPPING);
+    EXPECT_DEATH(static_cast<void>(cloud::build_segment_group_merge_ranges(rowset_meta, 1)), "");
+
+    RowsetMeta empty_rowset_meta;
+    empty_rowset_meta.set_segments_overlap(OVERLAPPING);
+    EXPECT_DEATH(static_cast<void>(cloud::build_segment_group_merge_ranges(empty_rowset_meta, 2)),
+                 "");
+
+    RowsetMetaPB invalid_group_layout_pb;
+    invalid_group_layout_pb.set_rowset_id(1);
+    invalid_group_layout_pb.set_num_segments(5);
+    invalid_group_layout_pb.set_segments_overlap_pb(NONOVERLAPPING_WITHIN_GROUP);
+
+    RowsetMeta empty_group_layout;
+    ASSERT_TRUE(empty_group_layout.init_from_pb(invalid_group_layout_pb));
+    EXPECT_DEATH(static_cast<void>(cloud::build_segment_group_merge_ranges(empty_group_layout, 2)),
+                 "");
+
+    invalid_group_layout_pb.add_segment_group_sizes(2);
+    invalid_group_layout_pb.add_segment_group_sizes(2);
+    RowsetMeta invalid_group_layout;
+    ASSERT_TRUE(invalid_group_layout.init_from_pb(invalid_group_layout_pb));
+    EXPECT_DEATH(
+            static_cast<void>(cloud::build_segment_group_merge_ranges(invalid_group_layout, 2)),
+            "");
+
+    invalid_group_layout_pb.clear_segment_group_sizes();
+    invalid_group_layout_pb.add_segment_group_sizes(2);
+    invalid_group_layout_pb.add_segment_group_sizes(0);
+    invalid_group_layout_pb.add_segment_group_sizes(3);
+    RowsetMeta zero_sized_group_layout;
+    ASSERT_TRUE(zero_sized_group_layout.init_from_pb(invalid_group_layout_pb));
+    EXPECT_DEATH(
+            static_cast<void>(cloud::build_segment_group_merge_ranges(zero_sized_group_layout, 2)),
+            "");
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_calculates_cumulative_point) {
+    CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
+    CloudCumulativeCompaction compaction(_engine, tablet);
+    compaction._input_rowsets = {create_rowset(Version(2, 2), 5, true, 1024)};
+    compaction._output_rowset = create_rowset(Version(2, 2), 5, false, 1024);
+    ASSERT_TRUE(compaction._input_rowsets.front() != nullptr);
+    ASSERT_TRUE(compaction._output_rowset != nullptr);
+    compaction._single_rowset_compaction_segment_group_size = 2;
+
+    EXPECT_TRUE(compaction.should_calculate_new_cumulative_point(2));
+    EXPECT_FALSE(compaction.should_calculate_new_cumulative_point(1));
+
+    compaction._output_rowset->rowset_meta()->set_segments_overlap(NONOVERLAPPING_WITHIN_GROUP);
+    compaction._output_rowset->rowset_meta()->set_segment_group_sizes({2, 2, 1});
+    EXPECT_FALSE(compaction.should_calculate_new_cumulative_point(2));
+
+    compaction._single_rowset_compaction_segment_group_size.reset();
+    EXPECT_TRUE(compaction.should_calculate_new_cumulative_point(1));
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, single_rowset_grouped_compaction_uses_selection_snapshot) {
+    config::enable_cloud_single_rowset_compaction = true;
+    config::cloud_single_rowset_compaction_min_segments = 4;
+    config::cloud_single_rowset_compaction_segment_group_size = 2;
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_uses_selection_snapshot) {
+    std::vector<RowsetSharedPtr> rowsets;
+    auto grouped_rowset = create_rowset(Version(2, 2), 4, true, 1024);
+    ASSERT_TRUE(grouped_rowset != nullptr);
+    rowsets.push_back(grouped_rowset);
+    for (int64_t version = 3; version <= 13; ++version) {
+        auto rowset = create_rowset(Version(version, version), 1, false, 1024);
+        ASSERT_TRUE(rowset != nullptr);
+        rowsets.push_back(std::move(rowset));
+    }
+
+    // The tablet takes the rowsets' schema. The schema object the fixture built _tablet_meta with
+    // comes from the process-wide schema cache, shared by every tablet built from an identical
+    // TTabletSchema, so it is replaced rather than rewritten.
+    _tablet_meta->_schema = grouped_rowset->tablet_schema();
+    _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
+    CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
+    {
+        std::unique_lock wlock(tablet->get_header_lock());
+        tablet->add_rowsets(std::move(rowsets), false, wlock, false);
+    }
+
+    for (const int32_t invalid_group_size : {0, 1}) {
+        test::set_config(config::cloud_single_rowset_compaction_segment_group_size,
+                         invalid_group_size);
+        CloudCumulativeCompaction invalid_config_compaction(_engine, tablet);
+        ASSERT_TRUE(invalid_config_compaction.pick_rowsets_to_compact().ok());
+        EXPECT_FALSE(
+                invalid_config_compaction._single_rowset_compaction_segment_group_size.has_value());
+    }
+    test::set_config(config::cloud_single_rowset_compaction_segment_group_size, 2);
+
+    CloudCumulativeCompaction compaction(_engine, tablet);
+    ASSERT_TRUE(compaction.pick_rowsets_to_compact().ok());
+    ASSERT_EQ(compaction._input_rowsets.size(), 1);
+    EXPECT_EQ(compaction._input_rowsets.front(), grouped_rowset);
+    ASSERT_TRUE(compaction._single_rowset_compaction_segment_group_size.has_value());
+    EXPECT_EQ(*compaction._single_rowset_compaction_segment_group_size, 2);
+
+    test::set_config(config::enable_cloud_single_rowset_compaction, false);
+    test::set_config(config::cloud_single_rowset_compaction_min_segments, 5);
+    test::set_config(config::cloud_single_rowset_compaction_segment_group_size, 3);
+
+    Compaction::MergeInputRowsetsResult result;
+    ASSERT_TRUE(compaction.prepare_merge_input_rowsets(&result).ok());
+    EXPECT_TRUE(compaction._single_rowset_compaction_segment_group_size.has_value());
+    EXPECT_TRUE(result.is_segment_grouped);
+    EXPECT_EQ(result.segment_group_size, 2);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  single_rowset_grouped_compaction_honors_notready_policy_filter) {
+    config::enable_cloud_single_rowset_compaction = true;
+    config::cloud_single_rowset_compaction_min_segments = 4;
+    config::enable_empty_rowset_compaction = false;
+}
+
+TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_honors_notready_policy_filter) {
+    std::vector<RowsetSharedPtr> rowsets;
+    // Keep enough older inputs mergeable after the NOTREADY policy filters versions 11 through 20.
+    for (int64_t version = 2; version <= 19; ++version) {
+        auto rowset = create_rowset(Version(version, version), 1, false, 1024);
+        ASSERT_TRUE(rowset != nullptr);
+        rowsets.push_back(std::move(rowset));
+    }
+    auto filtered_grouped_rowset = create_rowset(Version(20, 20), 4, true, 1024);
+    ASSERT_TRUE(filtered_grouped_rowset != nullptr);
+    rowsets.push_back(filtered_grouped_rowset);
+
+    // Replaced rather than rewritten, as in single_rowset_grouped_compaction_uses_selection_snapshot.
+    _tablet_meta->_schema = filtered_grouped_rowset->tablet_schema();
+    _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
+    _tablet_meta->set_tablet_state(TABLET_NOTREADY);
+    CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
+    tablet->set_alter_version(1);
+    {
+        std::unique_lock wlock(tablet->get_header_lock());
+        tablet->add_rowsets(std::move(rowsets), false, wlock, false);
+    }
+
+    CloudCumulativeCompaction compaction(_engine, tablet);
+    ASSERT_TRUE(compaction.pick_rowsets_to_compact().ok());
+    ASSERT_EQ(compaction._input_rowsets.size(), 9);
+    EXPECT_EQ(compaction._input_rowsets.front()->version(), Version(2, 2));
+    EXPECT_EQ(compaction._input_rowsets.back()->version(), Version(10, 10));
+    EXPECT_FALSE(compaction._single_rowset_compaction_segment_group_size.has_value());
 }
 
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_empty_input) {
@@ -1168,15 +1808,18 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_empty_input) {
     ASSERT_EQ(rowsets.size(), 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  test_truncate_rowsets_by_txn_size_single_rowset_under_limit) {
+    // Set a large max size
+    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
+}
+
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_single_rowset_under_limit) {
     // Create a single rowset
     std::vector<RowsetSharedPtr> rowsets;
     RowsetSharedPtr rowset1 = create_rowset(Version(2, 2), 1, false, 1024);
     ASSERT_TRUE(rowset1 != nullptr);
     rowsets.push_back(rowset1);
-
-    // Set a large max size
-    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1189,6 +1832,10 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_single_rowset_unde
     ASSERT_EQ(truncated_size, 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest, test_truncate_rowsets_by_txn_size_multiple_rowsets_all_fit) {
+    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
+}
+
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_multiple_rowsets_all_fit) {
     std::vector<RowsetSharedPtr> rowsets;
     for (int i = 0; i < 5; i++) {
@@ -1196,8 +1843,6 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_multiple_rowsets_a
         ASSERT_TRUE(rowset != nullptr);
         rowsets.push_back(rowset);
     }
-
-    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1210,6 +1855,11 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_multiple_rowsets_a
     ASSERT_EQ(truncated_size, 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exceeds_limit) {
+    // Set a very small max size to force truncation
+    config::compaction_txn_max_size_bytes = 50; // 50 bytes, should keep only a few rowsets
+}
+
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exceeds_limit) {
     std::vector<RowsetSharedPtr> rowsets;
     for (int i = 0; i < 10; i++) {
@@ -1217,9 +1867,6 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exceeds_limit) {
         ASSERT_TRUE(rowset != nullptr);
         rowsets.push_back(rowset);
     }
-
-    // Set a very small max size to force truncation
-    config::compaction_txn_max_size_bytes = 50; // 50 bytes, should keep only a few rowsets
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1233,14 +1880,17 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exceeds_limit) {
     ASSERT_GT(truncated_size, 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  test_truncate_rowsets_by_txn_size_first_rowset_exceeds_limit) {
+    // Set max size smaller than the first rowset's metadata size
+    config::compaction_txn_max_size_bytes = 1; // 1 byte
+}
+
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_first_rowset_exceeds_limit) {
     std::vector<RowsetSharedPtr> rowsets;
     RowsetSharedPtr rowset1 = create_rowset(Version(0, 0), 1, false, 1024);
     ASSERT_TRUE(rowset1 != nullptr);
     rowsets.push_back(rowset1);
-
-    // Set max size smaller than the first rowset's metadata size
-    config::compaction_txn_max_size_bytes = 1; // 1 byte
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1275,7 +1925,7 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exact_boundary) {
     }
 
     // Set max size to exactly the size of first rowset
-    config::compaction_txn_max_size_bytes = first_kept_size;
+    test::set_config(config::compaction_txn_max_size_bytes, first_kept_size);
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1289,6 +1939,10 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_exact_boundary) {
     ASSERT_GT(truncated_size, 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest, test_truncate_rowsets_by_txn_size_output_parameters) {
+    config::compaction_txn_max_size_bytes = 1024 * 1024;
+}
+
 TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_output_parameters) {
     std::vector<RowsetSharedPtr> rowsets;
     for (int i = 0; i < 3; i++) {
@@ -1296,8 +1950,6 @@ TEST_F(CloudCompactionTest, test_truncate_rowsets_by_txn_size_output_parameters)
         ASSERT_TRUE(rowset != nullptr);
         rowsets.push_back(rowset);
     }
-
-    config::compaction_txn_max_size_bytes = 1024 * 1024;
 
     int64_t kept_size = 0;
     int64_t truncated_size = 0;
@@ -1325,6 +1977,11 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_empty_input) 
     ASSERT_EQ(compaction.get_input_rowsets().size(), 0);
 }
 
+DORIS_TEST_CONFIG(CloudCompactionTest, test_apply_txn_size_truncation_and_log_no_truncation) {
+    // Set a large max size
+    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
+}
+
 TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_no_truncation) {
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
     TestableCloudCompaction compaction(_engine, tablet);
@@ -1339,13 +1996,15 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_no_truncation
 
     compaction.set_input_rowsets(rowsets);
 
-    // Set a large max size
-    config::compaction_txn_max_size_bytes = 1024 * 1024 * 1024; // 1GB
-
     size_t truncated = compaction.test_apply_txn_size_truncation_and_log("test_compaction");
 
     ASSERT_EQ(truncated, 0);
     ASSERT_EQ(compaction.get_input_rowsets().size(), 3);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, test_apply_txn_size_truncation_and_log_with_truncation) {
+    // Set a small max size to force truncation
+    config::compaction_txn_max_size_bytes = 100; // Very small to force truncation
 }
 
 TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_with_truncation) {
@@ -1362,15 +2021,17 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_with_truncati
 
     compaction.set_input_rowsets(rowsets);
 
-    // Set a small max size to force truncation
-    config::compaction_txn_max_size_bytes = 100; // Very small to force truncation
-
     size_t truncated = compaction.test_apply_txn_size_truncation_and_log("test_compaction");
 
     // Should have truncated some rowsets
     ASSERT_GT(truncated, 0);
     ASSERT_LT(compaction.get_input_rowsets().size(), 10);
     ASSERT_GT(compaction.get_input_rowsets().size(), 0);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, test_apply_txn_size_truncation_and_log_version_range) {
+    // Set a size that will keep first 5 rowsets
+    config::compaction_txn_max_size_bytes = 100; // Small enough to truncate
 }
 
 TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_version_range) {
@@ -1387,9 +2048,6 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_version_range
 
     compaction.set_input_rowsets(rowsets);
 
-    // Set a size that will keep first 5 rowsets
-    config::compaction_txn_max_size_bytes = 100; // Small enough to truncate
-
     size_t truncated = compaction.test_apply_txn_size_truncation_and_log("base_compaction");
 
     if (truncated > 0) {
@@ -1400,6 +2058,11 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_version_range
         // Last rowset version should be less than 19
         ASSERT_LT(compaction.get_input_rowsets().back()->end_version(), 20);
     }
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, test_apply_txn_size_truncation_and_log_single_large_rowset) {
+    // Set max size smaller than the rowset's metadata size
+    config::compaction_txn_max_size_bytes = 1;
 }
 
 TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_single_large_rowset) {
@@ -1414,13 +2077,64 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_single_large_
 
     compaction.set_input_rowsets(rowsets);
 
-    // Set max size smaller than the rowset's metadata size
-    config::compaction_txn_max_size_bytes = 1;
-
     size_t truncated = compaction.test_apply_txn_size_truncation_and_log("cumu_compaction");
 
     // Should keep at least 1 rowset even if it exceeds the limit
     ASSERT_EQ(truncated, 0);
     ASSERT_EQ(compaction.get_input_rowsets().size(), 1);
+}
+
+TEST_F(CloudCompactionTest, zombie_tablet_excluded_from_score_and_candidates) {
+    auto filter_out = [](CloudTablet* t) { return false; };
+    CloudTabletMgr mgr(_engine);
+
+    auto make_tablet = [&](int64_t tablet_id, TabletState state, bool has_alter_job,
+                           int64_t cumu_deltas) {
+        TabletMetaSharedPtr meta(new TabletMeta(
+                1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
+                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+        meta->_tablet_id = tablet_id;
+        meta->set_tablet_state(state);
+        auto tablet = std::make_shared<CloudTablet>(_engine, meta);
+        tablet->set_has_active_alter_job(has_alter_job);
+        tablet->_approximate_cumu_num_deltas = cumu_deltas;
+        tablet->tablet_meta()->set_disable_auto_compaction(false);
+        mgr.put_tablet_for_UT(tablet);
+        return tablet;
+    };
+
+    // A normal running tablet with a low score
+    auto running = make_tablet(20001, TABLET_RUNNING, true, 3);
+    // An in-progress schema change new tablet: NOT_READY with an active alter job
+    auto live_shadow = make_tablet(20002, TABLET_NOTREADY, true, 50);
+    // An abandoned shadow tablet: NOT_READY whose alter job has been cancelled
+    auto zombie = make_tablet(20003, TABLET_NOTREADY, false, 551);
+
+    ASSERT_FALSE(live_shadow->is_zombie_tablet());
+    ASSERT_TRUE(zombie->is_zombie_tablet());
+
+    CompactionScoreStats score_stats;
+    std::vector<std::shared_ptr<CloudTablet>> tablets;
+    Status st = mgr.get_topn_tablets_to_compact(10, CompactionType::CUMULATIVE_COMPACTION,
+                                                filter_out, &tablets, &score_stats);
+    ASSERT_EQ(st, Status::OK());
+    // The zombie contributes to neither the max score nor the candidates, while
+    // the in-progress schema change new tablet still counts
+    ASSERT_EQ(score_stats.max_score, 50);
+    ASSERT_EQ(tablets.size(), 2);
+    ASSERT_EQ(tablets[0]->tablet_id(), 20002);
+    for (auto& t : tablets) {
+        ASSERT_NE(t->tablet_id(), 20003);
+    }
+
+    // Once the alter job of the live shadow is gone as well, it becomes a zombie
+    // too and the max score falls back to the running tablet
+    live_shadow->set_has_active_alter_job(false);
+    st = mgr.get_topn_tablets_to_compact(10, CompactionType::CUMULATIVE_COMPACTION, filter_out,
+                                         &tablets, &score_stats);
+    ASSERT_EQ(st, Status::OK());
+    ASSERT_EQ(score_stats.max_score, 3);
+    ASSERT_EQ(tablets.size(), 1);
+    ASSERT_EQ(tablets[0]->tablet_id(), 20001);
 }
 } // namespace doris

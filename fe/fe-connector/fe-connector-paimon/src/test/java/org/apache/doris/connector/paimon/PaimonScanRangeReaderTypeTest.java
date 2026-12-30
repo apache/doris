@@ -17,8 +17,10 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.junit.jupiter.api.Assertions;
@@ -37,14 +39,7 @@ import org.junit.jupiter.api.Test;
  * SPI migration to {@code PaimonScanRange} dropped it (the thrift {@code TPaimonFileDesc} was built without
  * reader_type), so BE could not tell which paimon reader stack a split wanted.
  *
- * <p>There is deliberately NO {@link TPaimonReaderType#PAIMON_CPP} arm: upstream #66008 removed it from
- * {@code PaimonScanNode.setPaimonParams} because a logical {@code DataSplit} may span several files and
- * file-scanner-v2 has no split-aware paimon-cpp adapter. Under the default {@code enable_file_scanner_v2
- * = true}, a PAIMON_CPP range is HARD-REJECTED ({@code is_supported_jni_table_format} &rarr;
- * {@code _validate_scan_range} &rarr; "FileScannerV2 does not support table format paimon") with no
- * per-range fallback to the V1 scanner that still implements {@code PaimonCppReader}. So the JNI arm must
- * answer PAIMON_JNI unconditionally, and {@code enable_paimon_cpp_reader} is a plan-path no-op
- * (see {@code PaimonScanPlanProviderTest.cppReaderSessionFlagNoLongerChangesThePlan}).
+ * <p>A serialized logical split is always assigned to the Java JNI reader.
  */
 public class PaimonScanRangeReaderTypeTest {
 
@@ -55,6 +50,35 @@ public class PaimonScanRangeReaderTypeTest {
     }
 
     @Test
+    public void avroRawFileUsesNativeReaderWithoutColumnarRefinement() {
+        PaimonScanRange range = new PaimonScanRange.Builder()
+                .path("file:/warehouse/part.avro").fileFormat("avro").schemaId(17L).build();
+        TFileRangeDesc wireRange = new TFileRangeDesc();
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, wireRange);
+        Assertions.assertTrue(range.isNativeReadRange());
+        Assertions.assertFalse(range.supportsBeSplitRefinement());
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, wireRange.getFormatType());
+        Assertions.assertEquals(17L, format.getPaimonParams().getSchemaId());
+        Assertions.assertEquals(TPaimonReaderType.PAIMON_NATIVE, format.getPaimonParams().getReaderType());
+    }
+
+    @Test
+    public void avroPhysicalFilesKeepThePaimonSdkMergeReader() {
+        PaimonScanRange range = new PaimonScanRange.Builder()
+                .fileFormat("avro")
+                .paimonSplit("serialized-logical-split")
+                .build();
+        TFileRangeDesc wireRange = new TFileRangeDesc();
+        wireRange.setFormatType(TFileFormatType.FORMAT_AVRO);
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, wireRange);
+        Assertions.assertEquals(TFileFormatType.FORMAT_JNI, wireRange.getFormatType());
+        Assertions.assertEquals("avro", format.getPaimonParams().getFileFormat());
+        Assertions.assertEquals(TPaimonReaderType.PAIMON_JNI, format.getPaimonParams().getReaderType());
+    }
+
+    @Test
     public void jniSplitSetsReaderTypeJniAndNoPaimonTable() {
         // Any JNI split (a Java-object-serialized DataSplit, or a non-DataSplit system split).
         PaimonScanRange range = new PaimonScanRange.Builder()
@@ -62,18 +86,15 @@ public class PaimonScanRangeReaderTypeTest {
                 .paimonSplit("java-serialized-split")      // JNI marker (paimon.split prop present)
                 .build();
 
-        // MUTATION: dropping setReaderType, or reinstating a cpp arm, turns this red — with reader_type
-        // absent BE's V2 paimon reader can still infer JNI from paimon_split, but a PAIMON_CPP answer
-        // fails the query outright (see the class javadoc).
+        // Pin the explicit reader type so BE does not need to infer it from paimon_split.
         TTableFormatFileDesc formatDesc = populate(range);
         Assertions.assertTrue(formatDesc.getPaimonParams().isSetReaderType(),
                 "a JNI split must set reader_type so BE can pick the reader stack");
         Assertions.assertEquals(TPaimonReaderType.PAIMON_JNI,
                 formatDesc.getPaimonParams().getReaderType());
-        // paimon_table (the table root path) is read ONLY by the V1 PaimonCppReader, so #66008 stopped
-        // shipping it. MUTATION: re-adding setPaimonTable -> red.
+        // paimon_table is a deprecated compatibility field and is not needed by the JNI reader.
         Assertions.assertFalse(formatDesc.getPaimonParams().isSetPaimonTable(),
-                "paimon_table is cpp-reader-only state and must not be shipped");
+                "paimon_table must not be shipped to the JNI reader");
     }
 
     @Test
@@ -82,6 +103,7 @@ public class PaimonScanRangeReaderTypeTest {
         PaimonScanRange range = new PaimonScanRange.Builder()
                 .fileFormat("orc")
                 .path("s3://bkt/a/part-0.orc")
+                .originalFilePath("oss://bucket.endpoint/a/part-0.orc")
                 .schemaId(1L)
                 .build();
 
@@ -89,5 +111,49 @@ public class PaimonScanRangeReaderTypeTest {
         Assertions.assertTrue(formatDesc.getPaimonParams().isSetReaderType());
         Assertions.assertEquals(TPaimonReaderType.PAIMON_NATIVE,
                 formatDesc.getPaimonParams().getReaderType());
+        Assertions.assertEquals("oss://bucket.endpoint/a/part-0.orc",
+                formatDesc.getPaimonParams().getOriginalFilePath(),
+                "metadata columns must expose RawFile.path(), not the normalized BE read path");
     }
+
+    @Test
+    public void vectorSplitKeepsBucketPayloadAndRustDispatch() {
+        byte[] payload = new byte[] {1, 2, 3};
+        PaimonScanRange range = new PaimonScanRange.Builder()
+                .fileFormat("parquet")
+                .selfSplitWeight(7)
+                .vectorSplit(payload, "table:snapshot:partition:0")
+                .build();
+        payload[0] = 99;
+        TFileRangeDesc fileRange = new TFileRangeDesc();
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, fileRange);
+        Assertions.assertEquals(TPaimonReaderType.PAIMON_RUST, format.getPaimonParams().getReaderType());
+        Assertions.assertEquals("", format.getPaimonParams().getPaimonSplit());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonTable());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonTableSchemaJson());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonBranch());
+        Assertions.assertEquals(TPaimonVectorPayloadType.BUCKET_SPLIT_BYTES,
+                format.getPaimonParams().getVectorPayload().getPayloadType());
+        Assertions.assertArrayEquals(new byte[] {1, 2, 3}, format.getPaimonParams().getVectorPayload().getBytes());
+        Assertions.assertEquals(7, fileRange.getSelfSplitWeight());
+        Assertions.assertFalse(range.isNativeReadRange());
+        Assertions.assertEquals(-1, range.getPushDownRowCount());
+    }
+
+    @Test
+    public void vectorSplitIdentityDistinguishesBucketsAtTheSameTableRoot() {
+        PaimonScanRange first = new PaimonScanRange.Builder().path("file:///table")
+                .vectorSplit(new byte[] {1}, "table:7:partition:0").build();
+        PaimonScanRange second = new PaimonScanRange.Builder().path("file:///table")
+                .vectorSplit(new byte[] {2}, "table:7:partition:1").build();
+        Assertions.assertNotEquals(first.getSplitIdentity(), second.getSplitIdentity());
+        Assertions.assertEquals("table:7:partition:0", first.getSplitIdentity());
+        Assertions.assertEquals(first.getSplitIdentity(), new PaimonScanRange.Builder()
+                .vectorSplit(new byte[1_000_000], "table:7:partition:0").build().getSplitIdentity());
+        Assertions.assertEquals(first.getSplitIdentity(), new PaimonScanRange.Builder().path("file:///table")
+                .vectorSplit(new byte[] {1}, "table:7:partition:0").build()
+                .getSplitIdentity());
+    }
+
 }

@@ -17,14 +17,14 @@
 
 suite("test_variant_typed_path_bloom_filter", "nonConcurrent") {
     sql """DROP TABLE IF EXISTS test_variant_typed_path_bloom_filter"""
-    sql "set default_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
     sql "set enable_common_expr_pushdown = true"
     sql """
         CREATE TABLE test_variant_typed_path_bloom_filter (
             k bigint,
             v variant<'int_1' : int, properties(
-                "variant_max_subcolumns_count" = "2",
-                "variant_enable_typed_paths_to_sparse" = "false"
+                "variant_max_subcolumns_count" = "2"
             )>
         )
         DUPLICATE KEY(`k`)
@@ -37,10 +37,10 @@ suite("test_variant_typed_path_bloom_filter", "nonConcurrent") {
     """
     sql """
         INSERT INTO test_variant_typed_path_bloom_filter VALUES
-            (1, '{"int_1": 1}'),
-            (2, '{"int_1": 2}'),
-            (3, '{"int_1": 100}'),
-            (4, '{"int_1": 101}');
+            (1, parse_to_variant('{"int_1": 1}')),
+            (2, parse_to_variant('{"int_1": 2}')),
+            (3, parse_to_variant('{"int_1": 100}')),
+            (4, parse_to_variant('{"int_1": 101}'));
     """
     sql """sync"""
 

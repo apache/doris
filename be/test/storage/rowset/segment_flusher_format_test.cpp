@@ -51,27 +51,32 @@
 #include "core/block/block.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_nullable.h"
-#include "core/column/column_variant.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_map.h"
 #include "core/field.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
 #include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
+#include "exprs/function/parse/variant_string_parse.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
-#include "storage/binlog.h"
+#include "storage/changelog.h"
 #include "storage/data_dir.h"
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/bloom_filter/bloom_filter_index_reader.h"
+#include "storage/index/index_common_impl.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
-#include "storage/index/inverted/inverted_index_common.h"
-#include "storage/index/inverted/inverted_index_compound_reader.h"
-#include "storage/index/inverted/inverted_index_desc.h"
-#include "storage/index/inverted/inverted_index_parser.h"
+#include "storage/index/index_writer.h"
+#include "storage/index/inverted/analysis/inverted_index_parser.h"
+#include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/iterators.h"
 #include "storage/olap_define.h"
@@ -85,7 +90,7 @@
 #include "storage/rowset/segment_creator.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
-#include "storage/segment/segment_writer.h"
+#include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
@@ -93,6 +98,8 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
@@ -107,9 +114,9 @@ constexpr std::string_view kGoldenOutputDirEnv = "DORIS_SEGMENT_FLUSHER_GOLDEN_O
 // BE exec version is encoded in the checked-in golden Segments. Change it only when intentionally
 // regenerating all golden files.
 constexpr int32_t kGoldenBeExecVersion = 10;
-constexpr int32_t kRowBinlogSystemColumnCount = 3;
-constexpr size_t kExpectedGoldenCaseCount = 81;
-constexpr size_t kExpectedGoldenSegmentCount = 164;
+constexpr int32_t kChangelogSystemColumnCount = 3;
+constexpr size_t kExpectedGoldenCaseCount = 73;
+constexpr size_t kExpectedGoldenSegmentCount = 148;
 constexpr size_t kExternalIndexRows = 180;
 constexpr size_t kAnnDimensions = 4;
 constexpr std::array<std::string_view, 6> kGoldenProducerTests {
@@ -118,7 +125,7 @@ constexpr std::array<std::string_view, 6> kGoldenProducerTests {
         "SegmentFlusherFormatTest.EmbeddedAndExternalIndexesKeepTheirSegmentBytes",
         "SegmentFlusherFormatTest.ComplexObjectAndVariantValuesKeepTheirSegmentBytes",
         "SegmentFlusherFormatTest.RowStoreAndSegmentCreatorPathsKeepTheirSegmentBytes",
-        "SegmentFlusherTransformFormatTest.PartialUpdateAndRowBinlogPathsKeepTheirSegmentBytes",
+        "SegmentFlusherTransformFormatTest.PartialUpdateAndChangelogPathsKeepTheirSegmentBytes",
 };
 
 using GoldenManifest = std::map<std::string, std::set<std::string>>;
@@ -764,23 +771,38 @@ TabletSchemaSPtr create_complex_value_schema(TabletStorageFormatPB storage_forma
         schema_pb.set_bf_fpp(0.01);
     }
     auto add_agg_state_column = [&](int32_t unique_id, std::string_view name,
-                                    std::string_view function_name) {
+                                    std::string_view function_name,
+                                    const DataTypePtr& result_type) {
         auto* column = add_column(&schema_pb, unique_id, name, agg_state_type, false, false,
                                   function_name);
         column->set_result_is_nullable(false);
+        result_type->to_protobuf(column->mutable_agg_state_result_type());
         column->set_be_exec_version(kGoldenBeExecVersion);
         return column;
     };
-    auto* count = add_agg_state_column(8, "v_agg_count", "count");
+    auto* count =
+            add_agg_state_column(8, "v_agg_count", "count",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BIGINT, false));
     add_child_column(count, 801, "arg", kKeyTypes[3], false);
-    auto* hll_union = add_agg_state_column(9, "v_agg_hll_union", "hll_union");
+    auto* hll_union =
+            add_agg_state_column(9, "v_agg_hll_union", "hll_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_HLL, false));
     add_child_column(hll_union, 901, "arg", hll_type, false);
-    auto* array_agg = add_agg_state_column(10, "v_agg_array", "array_agg");
+    auto* array_agg = add_agg_state_column(
+            10, "v_agg_array", "array_agg",
+            std::make_shared<DataTypeArray>(
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(array_agg, 1001, "arg", kKeyTypes[3], true);
-    auto* map_agg = add_agg_state_column(11, "v_agg_map", "map_agg_v1");
+    auto* map_agg = add_agg_state_column(
+            11, "v_agg_map", "map_agg_v2",
+            std::make_shared<DataTypeMap>(
+                    DataTypeFactory::instance().create_data_type(TYPE_STRING, true),
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(map_agg, 1101, "key", kKeyTypes[12], true);
     add_child_column(map_agg, 1102, "value", kKeyTypes[3], true);
-    auto* bitmap_union = add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union");
+    auto* bitmap_union =
+            add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BITMAP, false));
     add_child_column(bitmap_union, 1201, "arg", bitmap_type, false);
 
     auto schema = std::make_shared<TabletSchema>();
@@ -832,14 +854,12 @@ Result<Block> create_complex_value_block(const TabletSchemaSPtr& schema, int seg
             variant_column->insert_default();
         } else if (nullable_complex_values) {
             auto& nullable = assert_cast<ColumnNullable&>(*variant_column);
-            auto& variant = assert_cast<ColumnVariant&>(nullable.get_nested_column());
-            VariantUtil::insert_root_scalar_field(
-                    variant, Field::create_field<TYPE_STRING>(String(variants[value_index])));
+            auto& variant = assert_cast<ColumnVariantV2&>(nullable.get_nested_column());
+            VariantUtil::insert_json_rows(variant, {std::string(variants[value_index])});
             nullable.get_null_map_column().insert_value(0);
         } else {
-            auto& variant = assert_cast<ColumnVariant&>(*variant_column);
-            VariantUtil::insert_root_scalar_field(
-                    variant, Field::create_field<TYPE_STRING>(String(variants[value_index])));
+            auto& variant = assert_cast<ColumnVariantV2&>(*variant_column);
+            VariantUtil::insert_json_rows(variant, {std::string(variants[value_index])});
         }
 
         const uint64_t count = 300 + segment_ordinal * 10 + row;
@@ -873,12 +893,12 @@ Result<Block> create_complex_value_block(const TabletSchemaSPtr& schema, int seg
     return block;
 }
 
-struct ComplexRowBinlogSchemas {
+struct ComplexChangelogSchemas {
     TabletSchemaSPtr source;
-    TabletSchemaSPtr row_binlog;
+    TabletSchemaSPtr changelog;
 };
 
-ComplexRowBinlogSchemas create_complex_row_binlog_schemas() {
+ComplexChangelogSchemas create_complex_changelog_schemas() {
     constexpr TypeCase array_type {.name = "array",
                                    .storage_type = "ARRAY",
                                    .length = OLAP_ARRAY_MAX_LENGTH,
@@ -924,37 +944,34 @@ ComplexRowBinlogSchemas create_complex_row_binlog_schemas() {
     source_pb.set_commit_tso_col_idx(6);
     source_pb.set_next_column_unique_id(7);
 
-    TabletSchemaPB row_binlog_pb;
-    row_binlog_pb.set_keys_type(DUP_KEYS);
-    row_binlog_pb.set_num_short_key_columns(1);
-    row_binlog_pb.set_num_rows_per_row_block(2);
-    row_binlog_pb.set_compression_type(LZ4F);
-    row_binlog_pb.set_storage_format(TABLET_STORAGE_FORMAT_V2);
+    TabletSchemaPB changelog_pb;
+    changelog_pb.set_keys_type(DUP_KEYS);
+    changelog_pb.set_num_short_key_columns(1);
+    changelog_pb.set_num_rows_per_row_block(2);
+    changelog_pb.set_compression_type(LZ4F);
+    changelog_pb.set_storage_format(TABLET_STORAGE_FORMAT_V2);
     for (int cid = 0; cid < 4; ++cid) {
-        row_binlog_pb.add_column()->CopyFrom(source_pb.column(cid));
+        changelog_pb.add_column()->CopyFrom(source_pb.column(cid));
     }
     for (int cid = 1; cid < 4; ++cid) {
-        row_binlog_pb.mutable_column(cid)->set_is_nullable(true);
+        changelog_pb.mutable_column(cid)->set_is_nullable(true);
     }
-    auto* tso = add_column(&row_binlog_pb, 4, BINLOG_TSO_COL, kKeyTypes[4], false, true);
+    auto* tso = add_column(&changelog_pb, 4, CHANGELOG_TSO_COL, kKeyTypes[4], false, true);
     tso->set_visible(false);
-    row_binlog_pb.set_binlog_tso_col_idx(4);
-    auto* lsn = add_column(&row_binlog_pb, 5, BINLOG_LSN_COL, kKeyTypes[4], false, false);
+    auto* lsn = add_column(&changelog_pb, 5, CHANGELOG_LSN_COL, kKeyTypes[4], false, false);
     lsn->set_visible(false);
-    row_binlog_pb.set_binlog_lsn_col_idx(5);
-    auto* op = add_column(&row_binlog_pb, 6, BINLOG_OP_COL, kKeyTypes[4], false, false);
+    auto* op = add_column(&changelog_pb, 6, CHANGELOG_OP_COL, kKeyTypes[4], false, false);
     op->set_visible(false);
-    row_binlog_pb.set_binlog_op_col_idx(6);
-    row_binlog_pb.set_next_column_unique_id(7);
+    changelog_pb.set_next_column_unique_id(7);
 
     auto source = std::make_shared<TabletSchema>();
     source->init_from_pb(source_pb);
-    auto row_binlog = std::make_shared<TabletSchema>();
-    row_binlog->init_from_pb(row_binlog_pb);
-    return {.source = std::move(source), .row_binlog = std::move(row_binlog)};
+    auto changelog = std::make_shared<TabletSchema>();
+    changelog->init_from_pb(changelog_pb);
+    return {.source = std::move(source), .changelog = std::move(changelog)};
 }
 
-Result<Block> create_complex_row_binlog_block(
+Result<Block> create_complex_changelog_block(
         const TabletSchemaSPtr& schema, int segment_ordinal,
         const std::shared_ptr<PartialUpdateInfo>& partial_update_info = nullptr) {
     const std::array<std::string_view, 3> arrays {"[10,20]", "[]", "[30,null]"};
@@ -1078,11 +1095,10 @@ Result<Block> create_variant_row_store_block(const TabletSchemaSPtr& schema, int
     for (size_t row = 0; row < rows; ++row) {
         RETURN_IF_ERROR_RESULT(append_text_value(
                 &block, 0, std::to_string(segment_ordinal * 100 + static_cast<int>(row))));
-        auto* variant = assert_cast<ColumnVariant*>(
+        auto* variant = assert_cast<ColumnVariantV2*>(
                 block.get_by_position(1).column->assert_mutable().get());
-        VariantUtil::insert_root_scalar_field(
-                *variant,
-                Field::create_field<TYPE_STRING>(String(variants[(row + segment_ordinal) % 3])));
+        VariantUtil::insert_json_rows(*variant,
+                                      {std::string(variants[(row + segment_ordinal) % 3])});
         RETURN_IF_ERROR_RESULT(append_text_value(
                 &block, 2,
                 fmt::format("segment-{}-row-{}-{}", segment_ordinal, row,
@@ -1188,10 +1204,9 @@ Result<Block> create_fixed_partial_update_block(const TabletSchemaSPtr& schema,
                 RETURN_IF_ERROR_RESULT(append_text_value(
                         &block, column_index, std::to_string(6000 + segment_ordinal * 10 + row)));
             } else if (name == "v_variant_updated") {
-                auto* variant = assert_cast<ColumnVariant*>(
+                auto* variant = assert_cast<ColumnVariantV2*>(
                         block.get_by_position(column_index).column->assert_mutable().get());
-                VariantUtil::insert_root_scalar_field(
-                        *variant, Field::create_field<TYPE_STRING>(String(variants[row])));
+                VariantUtil::insert_json_rows(*variant, {std::string(variants[row])});
             } else {
                 return ResultError(
                         Status::InternalError("unexpected fixed partial-update column {}", name));
@@ -1255,7 +1270,7 @@ Result<Block> create_flexible_partial_update_block(const TabletSchemaSPtr& schem
 }
 
 struct IntegerTabletBlockOptions {
-    bool include_binlog_columns = false;
+    bool include_changelog_columns = false;
     bool include_existing_key_delete = false;
 };
 
@@ -1277,16 +1292,16 @@ Result<Block> create_integer_tablet_block(const TabletSchemaSPtr& schema, int se
             } else if (name == SEQUENCE_COL) {
                 RETURN_IF_ERROR_RESULT(append_text_value(
                         &block, column_index, std::to_string(6000 + segment_ordinal * 10 + row)));
-            } else if (name == BINLOG_TSO_COL) {
-                DCHECK(options.include_binlog_columns);
+            } else if (name == CHANGELOG_TSO_COL) {
+                DCHECK(options.include_changelog_columns);
                 RETURN_IF_ERROR_RESULT(append_text_value(
                         &block, column_index, std::to_string(10000 + segment_ordinal * 10 + row)));
-            } else if (name == BINLOG_LSN_COL) {
-                DCHECK(options.include_binlog_columns);
+            } else if (name == CHANGELOG_LSN_COL) {
+                DCHECK(options.include_changelog_columns);
                 RETURN_IF_ERROR_RESULT(append_text_value(
                         &block, column_index, std::to_string(20000 + segment_ordinal * 10 + row)));
-            } else if (name == BINLOG_OP_COL) {
-                DCHECK(options.include_binlog_columns);
+            } else if (name == CHANGELOG_OP_COL) {
+                DCHECK(options.include_changelog_columns);
                 RETURN_IF_ERROR_RESULT(append_text_value(&block, column_index, "0"));
             } else if (name == COMMIT_TSO_COL) {
                 RETURN_IF_ERROR_RESULT(append_text_value(&block, column_index, "0"));
@@ -1303,10 +1318,10 @@ Result<Block> create_integer_tablet_block(const TabletSchemaSPtr& schema, int se
     return block;
 }
 
-Result<Block> create_binlog_partial_update_block(const TabletSchemaSPtr& schema,
-                                                 const PartialUpdateInfo& partial_update_info,
-                                                 int segment_ordinal,
-                                                 bool stale_first_existing_sequence = false) {
+Result<Block> create_changelog_partial_update_block(const TabletSchemaSPtr& schema,
+                                                    const PartialUpdateInfo& partial_update_info,
+                                                    int segment_ordinal,
+                                                    bool stale_first_existing_sequence = false) {
     Block block = schema->create_storage_block(partial_update_info.update_cids);
     for (int row = 0; row < 3; ++row) {
         for (size_t column_index = 0; column_index < block.columns(); ++column_index) {
@@ -1356,21 +1371,126 @@ Result<Block> create_mow_history_block(const TabletSchemaSPtr& schema) {
                 auto history_json = fmt::format("{{\"history\":true,\"key\":{}}}", key);
                 if (name == "v_variant_missing") {
                     auto& nullable = assert_cast<ColumnNullable&>(*variant_column);
-                    auto& variant = assert_cast<ColumnVariant&>(nullable.get_nested_column());
-                    VariantUtil::insert_root_scalar_field(
-                            variant,
-                            Field::create_field<TYPE_STRING>(String(std::move(history_json))));
+                    auto& variant = assert_cast<ColumnVariantV2&>(nullable.get_nested_column());
+                    VariantUtil::insert_json_rows(variant, {history_json});
                     nullable.get_null_map_column().insert_value(0);
                 } else {
-                    auto& variant = assert_cast<ColumnVariant&>(*variant_column);
-                    VariantUtil::insert_root_scalar_field(
-                            variant,
-                            Field::create_field<TYPE_STRING>(String(std::move(history_json))));
+                    auto& variant = assert_cast<ColumnVariantV2&>(*variant_column);
+                    VariantUtil::insert_json_rows(variant, {history_json});
                 }
             } else {
                 block.get_by_position(column_index).column->assert_mutable()->insert_default();
             }
         }
+    }
+    return block;
+}
+
+Result<Block> create_flexible_changelog_update_block(const TabletSchemaSPtr& schema) {
+    DORIS_CHECK_GE(schema->skip_bitmap_col_idx(), 0);
+    DORIS_CHECK(schema->has_sequence_col());
+
+    constexpr std::array<int, 9> keys {0, 0, 1, 2, 3, 3, 10, 11, 11};
+    constexpr std::array<int, 9> v1_values {7000, 0, 0, 7002, 0, 0, 0, 0, 0};
+    constexpr std::array<int64_t, 9> v2_values {0, 8000, 8001, 8002, 0, 0, 0, 0, 8011};
+    constexpr std::array<int, 9> sequence_values {6000, 0, 6001, 6002, 6003, 6004, 6010, 6011, 0};
+
+    Block block = schema->create_storage_block();
+    auto* skip_bitmap = assert_cast<ColumnBitmap*>(
+            block.get_by_position(schema->skip_bitmap_col_idx()).column->assert_mutable().get());
+    for (size_t row = 0; row < keys.size(); ++row) {
+        for (size_t column_index = 0; column_index < block.columns(); ++column_index) {
+            const auto& name = block.get_by_position(column_index).name;
+            if (name == "k1") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(keys[row])));
+            } else if (name == "v1") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(v1_values[row])));
+            } else if (name == "v2") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(v2_values[row])));
+            } else if (name == SEQUENCE_COL) {
+                RETURN_IF_ERROR_RESULT(append_text_value(&block, column_index,
+                                                         std::to_string(sequence_values[row])));
+            } else if (name == DELETE_SIGN) {
+                const bool is_delete = row == 4 || row == 6 || row == 7;
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, is_delete ? "1" : "0"));
+            } else if (name != SKIP_BITMAP_COL) {
+                block.get_by_position(column_index).column->assert_mutable()->insert_default();
+            }
+        }
+
+        BitmapValue skipped_columns;
+        const auto skip = [&](std::string_view name) {
+            const auto column_index = schema->field_index(std::string(name));
+            DORIS_CHECK_GE(column_index, 0);
+            skipped_columns.add(static_cast<uint64_t>(
+                    schema->column(static_cast<size_t>(column_index)).unique_id()));
+        };
+        if (row == 0 || row == 4 || row == 5 || row == 6 || row == 7) {
+            skip("v2");
+        }
+        if (row == 1 || row == 2 || row == 4 || row == 5 || row == 6 || row == 7 || row == 8) {
+            skip("v1");
+        }
+        if (row == 1 || row == 8) {
+            skip(SEQUENCE_COL);
+        }
+        if (row != 4 && row != 6 && row != 7) {
+            skip(DELETE_SIGN);
+        }
+        skip_bitmap->insert_value(std::move(skipped_columns));
+    }
+    return block;
+}
+
+struct FlexibleSequenceRow {
+    int key;
+    int v1;
+    int64_t v2;
+    int sequence;
+    bool is_delete;
+};
+
+Result<Block> create_flexible_sequence_block(const TabletSchemaSPtr& schema,
+                                             const std::vector<FlexibleSequenceRow>& rows) {
+    DORIS_CHECK_GE(schema->skip_bitmap_col_idx(), 0);
+    DORIS_CHECK(schema->has_sequence_col());
+
+    Block block = schema->create_storage_block();
+    auto* skip_bitmap = assert_cast<ColumnBitmap*>(
+            block.get_by_position(schema->skip_bitmap_col_idx()).column->assert_mutable().get());
+    const auto delete_sign_unique_id = schema->column(schema->delete_sign_idx()).unique_id();
+    for (const auto& row : rows) {
+        for (size_t column_index = 0; column_index < block.columns(); ++column_index) {
+            const auto& name = block.get_by_position(column_index).name;
+            if (name == "k1") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(row.key)));
+            } else if (name == "v1") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(row.v1)));
+            } else if (name == "v2") {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(row.v2)));
+            } else if (name == SEQUENCE_COL) {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, std::to_string(row.sequence)));
+            } else if (name == DELETE_SIGN) {
+                RETURN_IF_ERROR_RESULT(
+                        append_text_value(&block, column_index, row.is_delete ? "1" : "0"));
+            } else if (name != SKIP_BITMAP_COL) {
+                block.get_by_position(column_index).column->assert_mutable()->insert_default();
+            }
+        }
+
+        BitmapValue skipped_columns;
+        if (!row.is_delete) {
+            skipped_columns.add(static_cast<uint64_t>(delete_sign_unique_id));
+        }
+        skip_bitmap->insert_value(std::move(skipped_columns));
     }
     return block;
 }
@@ -2034,7 +2154,7 @@ Result<std::string> read_primary_key_bloom_payload(
             footer.primary_key_index_meta().bloom_filter_index().bloom_filter_index());
     RETURN_IF_ERROR_RESULT(bloom_reader.load(false, false, stats));
     std::unique_ptr<segment_v2::BloomFilterIndexIterator> bloom_iterator;
-    RETURN_IF_ERROR_RESULT(bloom_reader.new_iterator(&bloom_iterator, stats));
+    RETURN_IF_ERROR_RESULT(bloom_reader.new_iterator(&bloom_iterator, false, stats));
     std::unique_ptr<segment_v2::BloomFilter> bloom_filter;
     RETURN_IF_ERROR_RESULT(bloom_iterator->read_bloom_filter(0, &bloom_filter));
     if (bloom_filter == nullptr || bloom_filter->size() == 0) {
@@ -2058,26 +2178,13 @@ bool logical_field_vector_equal(const FieldVector& current, const FieldVector& g
     return true;
 }
 
-bool logical_variant_equal(const VariantMap& current, const VariantMap& golden) {
-    if (current.size() != golden.size()) {
-        return false;
-    }
-    auto current_entry = current.begin();
-    auto golden_entry = golden.begin();
-    for (; current_entry != current.end(); ++current_entry, ++golden_entry) {
-        const auto& current_value = current_entry->second;
-        const auto& golden_value = golden_entry->second;
-        if (current_entry->first != golden_entry->first ||
-            current_value.base_scalar_type_id != golden_value.base_scalar_type_id ||
-            current_value.num_dimensions != golden_value.num_dimensions ||
-            current_value.precision != golden_value.precision ||
-            current_value.scale != golden_value.scale ||
-            current_value.need_convert != golden_value.need_convert ||
-            !logical_field_equal(current_value.field, golden_value.field)) {
-            return false;
-        }
-    }
-    return true;
+std::string variant_field_json(const VariantField& field) {
+    struct StringWriter {
+        void write(const char* data, size_t size) { value.append(data, size); }
+        std::string value;
+    } writer;
+    to_json(field.ref(), writer);
+    return std::move(writer.value);
 }
 
 bool logical_field_equal(const Field& current, const Field& golden) {
@@ -2093,13 +2200,9 @@ bool logical_field_equal(const Field& current, const Field& golden) {
         return logical_field_vector_equal(current.get<TYPE_STRUCT>(), golden.get<TYPE_STRUCT>());
     case TYPE_MAP:
         return logical_field_vector_equal(current.get<TYPE_MAP>(), golden.get<TYPE_MAP>());
-    case TYPE_VARIANT: {
-        const auto& current_variant = current.get<TYPE_VARIANT>();
-        const auto& golden_variant = golden.get<TYPE_VARIANT>();
-        DORIS_CHECK(current_variant.is_legacy());
-        DORIS_CHECK(golden_variant.is_legacy());
-        return logical_variant_equal(current_variant.legacy_map(), golden_variant.legacy_map());
-    }
+    case TYPE_VARIANT:
+        return variant_field_json(current.get<TYPE_VARIANT>()) ==
+               variant_field_json(golden.get<TYPE_VARIANT>());
     case TYPE_JSONB: {
         const auto& current_jsonb = current.get<TYPE_JSONB>();
         const auto& golden_jsonb = golden.get<TYPE_JSONB>();
@@ -2141,9 +2244,7 @@ Result<LogicalSegmentContents> read_logical_segment(const std::string& path, uin
 
     auto read_schema = std::make_shared<ReadSchema>(schema->columns());
     OlapReaderStatistics stats;
-    StorageReadOptions read_options;
-    read_options.stats = &stats;
-    read_options.tablet_schema = schema;
+    StorageReadOptions read_options(stats);
     std::unique_ptr<RowwiseIterator> iterator;
     RETURN_IF_ERROR_RESULT(segment->new_iterator(read_schema, read_options, &iterator));
 
@@ -2228,19 +2329,19 @@ Status verify_segment_field(const Block& block, std::string_view column_name, si
                             const Field& expected) {
     const auto position = block.get_position_by_name(std::string(column_name));
     if (position < 0) {
-        return Status::InternalError("row-binlog Segment is missing column {}", column_name);
+        return Status::InternalError("changelog Segment is missing column {}", column_name);
     }
     Field actual;
     block.get_by_position(position).column->get(row_id, actual);
     if (!logical_field_equal(actual, expected)) {
-        return Status::InternalError("row-binlog Segment column {} row {} has an unexpected value",
+        return Status::InternalError("changelog Segment column {} row {} has an unexpected value",
                                      column_name, row_id);
     }
     return Status::OK();
 }
 
-Result<Block> read_row_binlog_segment(const TabletSharedPtr& tablet, std::string_view case_name,
-                                      uint32_t segment_id) {
+Result<Block> read_changelog_segment(const TabletSharedPtr& tablet, std::string_view case_name,
+                                     uint32_t segment_id) {
     const auto schema = tablet->tablet_schema();
     RowsetWriterContext read_context;
     read_context.tablet_schema = schema;
@@ -2256,9 +2357,9 @@ Result<Block> read_row_binlog_segment(const TabletSharedPtr& tablet, std::string
     return std::move(contents.block);
 }
 
-Status verify_row_binlog_partial_update_segment(const TabletSharedPtr& tablet,
-                                                std::string_view case_name, uint32_t segment_id) {
-    auto block_result = read_row_binlog_segment(tablet, case_name, segment_id);
+Status verify_changelog_partial_update_segment(const TabletSharedPtr& tablet,
+                                               std::string_view case_name, uint32_t segment_id) {
+    auto block_result = read_changelog_segment(tablet, case_name, segment_id);
     if (!block_result.has_value()) {
         return block_result.error();
     }
@@ -2271,7 +2372,8 @@ Status verify_row_binlog_partial_update_segment(const TabletSharedPtr& tablet,
     const auto key_base = static_cast<Int32>(segment_id * 10);
     for (size_t row_id = 0; row_id < block.rows(); ++row_id) {
         const auto key = key_base + static_cast<Int32>(row_id);
-        const auto operation = row_id < 2 ? ROW_BINLOG_UPDATE : ROW_BINLOG_APPEND;
+        const auto operation = row_id < 2 ? static_cast<int64_t>(ChangelogOp::UPDATE)
+                                          : static_cast<int64_t>(ChangelogOp::APPEND);
         RETURN_IF_ERROR(
                 verify_segment_field(block, "k1", row_id, Field::create_field<TYPE_INT>(key)));
         RETURN_IF_ERROR(verify_segment_field(
@@ -2285,15 +2387,15 @@ Status verify_row_binlog_partial_update_segment(const TabletSharedPtr& tablet,
             RETURN_IF_ERROR(verify_segment_field(block, "v2", row_id, Field {}));
         }
         RETURN_IF_ERROR(verify_segment_field(
-                block, BINLOG_OP_COL, row_id,
+                block, CHANGELOG_OP_COL, row_id,
                 Field::create_field<TYPE_BIGINT>(static_cast<Int64>(operation))));
     }
     return Status::OK();
 }
 
-Status verify_complex_row_binlog_segment(const TabletSharedPtr& tablet, std::string_view case_name,
-                                         uint32_t segment_id, const Block& expected) {
-    auto block_result = read_row_binlog_segment(tablet, case_name, segment_id);
+Status verify_complex_changelog_segment(const TabletSharedPtr& tablet, std::string_view case_name,
+                                        uint32_t segment_id, const Block& expected) {
+    auto block_result = read_changelog_segment(tablet, case_name, segment_id);
     if (!block_result.has_value()) {
         return block_result.error();
     }
@@ -2346,13 +2448,13 @@ Status verify_complex_row_binlog_segment(const TabletSharedPtr& tablet, std::str
     return Status::OK();
 }
 
-struct RowBinlogBeforeVerificationOptions {
+struct ChangelogBeforeVerificationOptions {
     std::string_view case_name;
 };
 
-Status verify_row_binlog_before_segment(const TabletSharedPtr& tablet, uint32_t segment_id,
-                                        const RowBinlogBeforeVerificationOptions& options) {
-    auto block_result = read_row_binlog_segment(tablet, options.case_name, segment_id);
+Status verify_changelog_before_segment(const TabletSharedPtr& tablet, uint32_t segment_id,
+                                       const ChangelogBeforeVerificationOptions& options) {
+    auto block_result = read_changelog_segment(tablet, options.case_name, segment_id);
     if (!block_result.has_value()) {
         return block_result.error();
     }
@@ -2365,7 +2467,8 @@ Status verify_row_binlog_before_segment(const TabletSharedPtr& tablet, uint32_t 
     const auto key_base = static_cast<Int32>(segment_id * 10);
     for (size_t row_id = 0; row_id < block.rows(); ++row_id) {
         const auto key = key_base + static_cast<Int32>(row_id);
-        const auto operation = row_id == 0 ? ROW_BINLOG_UPDATE : ROW_BINLOG_DELETE;
+        const auto operation = row_id == 0 ? static_cast<int64_t>(ChangelogOp::UPDATE)
+                                           : static_cast<int64_t>(ChangelogOp::DELETE);
         RETURN_IF_ERROR(
                 verify_segment_field(block, "k1", row_id, Field::create_field<TYPE_INT>(key)));
         RETURN_IF_ERROR(verify_segment_field(
@@ -2374,18 +2477,68 @@ Status verify_row_binlog_before_segment(const TabletSharedPtr& tablet, uint32_t 
                 block, "v2", row_id,
                 Field::create_field<TYPE_BIGINT>(static_cast<Int64>(200 + key))));
         RETURN_IF_ERROR(verify_segment_field(
-                block, BINLOG_OP_COL, row_id,
+                block, CHANGELOG_OP_COL, row_id,
                 Field::create_field<TYPE_BIGINT>(static_cast<Int64>(operation))));
         if (row_id < 2) {
             RETURN_IF_ERROR(verify_segment_field(
-                    block, "__BEFORE__v1__", row_id,
+                    block, changelog::build_before_column_name("v1"), row_id,
                     Field::create_field<TYPE_INT>(static_cast<Int32>(3000 + key))));
             RETURN_IF_ERROR(verify_segment_field(
-                    block, "__BEFORE__v2__", row_id,
+                    block, changelog::build_before_column_name("v2"), row_id,
                     Field::create_field<TYPE_BIGINT>(static_cast<Int64>(4000 + key))));
         } else {
-            RETURN_IF_ERROR(verify_segment_field(block, "__BEFORE__v1__", row_id, Field {}));
-            RETURN_IF_ERROR(verify_segment_field(block, "__BEFORE__v2__", row_id, Field {}));
+            RETURN_IF_ERROR(verify_segment_field(block, changelog::build_before_column_name("v1"),
+                                                 row_id, Field {}));
+            RETURN_IF_ERROR(verify_segment_field(block, changelog::build_before_column_name("v2"),
+                                                 row_id, Field {}));
+        }
+    }
+    return Status::OK();
+}
+
+Status verify_flexible_changelog_segment(const TabletSharedPtr& tablet,
+                                         std::string_view case_name) {
+    auto block_result = read_changelog_segment(tablet, case_name, 0);
+    if (!block_result.has_value()) {
+        return block_result.error();
+    }
+    const auto& block = block_result.value();
+    if (block.rows() != 6) {
+        return Status::InternalError("{} has {} rows, expected 6", case_name, block.rows());
+    }
+
+    constexpr std::array<Int32, 6> keys {0, 1, 2, 3, 10, 11};
+    constexpr std::array<Int32, 6> after_v1 {7000, 3001, 7002, 0, 3010, 0};
+    constexpr std::array<Int64, 6> after_v2 {8000, 8001, 8002, 0, 4010, 8011};
+    constexpr std::array<Int64, 6> operations {
+            static_cast<int64_t>(ChangelogOp::UPDATE), static_cast<int64_t>(ChangelogOp::UPDATE),
+            static_cast<int64_t>(ChangelogOp::APPEND), static_cast<int64_t>(ChangelogOp::APPEND),
+            static_cast<int64_t>(ChangelogOp::DELETE), static_cast<int64_t>(ChangelogOp::UPDATE)};
+    constexpr std::array<Int64, 6> lsns {1001, 1002, 1003, 1005, 1006, 1008};
+    for (size_t row = 0; row < block.rows(); ++row) {
+        RETURN_IF_ERROR(
+                verify_segment_field(block, "k1", row, Field::create_field<TYPE_INT>(keys[row])));
+        RETURN_IF_ERROR(verify_segment_field(block, "v1", row,
+                                             Field::create_field<TYPE_INT>(after_v1[row])));
+        RETURN_IF_ERROR(verify_segment_field(
+                block, "v2", row,
+                row == 3 ? Field {} : Field::create_field<TYPE_BIGINT>(after_v2[row])));
+        RETURN_IF_ERROR(verify_segment_field(block, CHANGELOG_OP_COL, row,
+                                             Field::create_field<TYPE_BIGINT>(operations[row])));
+        RETURN_IF_ERROR(verify_segment_field(block, CHANGELOG_LSN_COL, row,
+                                             Field::create_field<TYPE_BIGINT>(lsns[row])));
+        if (row == 2 || row == 3) {
+            RETURN_IF_ERROR(verify_segment_field(block, changelog::build_before_column_name("v1"),
+                                                 row, Field {}));
+            RETURN_IF_ERROR(verify_segment_field(block, changelog::build_before_column_name("v2"),
+                                                 row, Field {}));
+        } else {
+            RETURN_IF_ERROR(verify_segment_field(
+                    block, changelog::build_before_column_name("v1"), row,
+                    Field::create_field<TYPE_INT>(static_cast<Int32>(3000 + keys[row]))));
+            RETURN_IF_ERROR(verify_segment_field(
+                    block, changelog::build_before_column_name("v2"), row,
+                    Field::create_field<TYPE_BIGINT>(static_cast<Int64>(4000 + keys[row]))));
         }
     }
     return Status::OK();
@@ -2456,6 +2609,9 @@ Status compare_logical_segments(std::string_view case_name, uint32_t segment_id,
 }
 
 class SegmentFlusherFormatTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     Status verify_golden_segments(std::string_view case_name, const TabletSchemaSPtr& schema,
                                   const RowsetWriterContext& context,
@@ -2505,7 +2661,7 @@ protected:
             const auto current_path = file_writer_creator.path(segment_id);
             const auto golden_path =
                     fmt::format("{}/{}/segment_{}.dat", kGoldenDir, case_name, segment_id);
-            if (!context.write_binlog_opt().enable && context.partial_update_info != nullptr &&
+            if (!context.write_changelog_opt().enable && context.partial_update_info != nullptr &&
                 context.partial_update_info->is_partial_update()) {
                 // Partial update may intentionally change physical column/page order. Compare all
                 // stored columns and the primary-key index after reading both Segment files.
@@ -2544,9 +2700,6 @@ protected:
     }
 
     void SetUp() override {
-        _saved_enable_vertical_writer = config::enable_vertical_segment_writer;
-        _saved_compression_threshold_kb = config::segment_compression_threshold_kb;
-        _saved_omp_threads_limit = config::omp_threads_limit;
         _saved_omp_max_threads = omp_get_max_threads();
         if (std::getenv(kGoldenOutputDirEnv.data()) == nullptr) {
             ASSERT_TRUE(verify_checked_in_golden_root_manifest().ok());
@@ -2557,21 +2710,18 @@ protected:
         store_paths.emplace_back(std::string(kTestDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(store_paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
-        config::enable_vertical_segment_writer = _saved_enable_vertical_writer;
-        config::segment_compression_threshold_kb = _saved_compression_threshold_kb;
-        config::omp_threads_limit = _saved_omp_threads_limit;
         omp_set_num_threads(_saved_omp_max_threads);
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
     Result<std::vector<SegmentFingerprint>> flush_blocks(
             std::string_view case_name, const TabletSchemaSPtr& schema, std::vector<Block> blocks,
-            bool enable_vertical_writer, int32_t compression_threshold_kb = 0,
+            bool use_flush_single_block, int32_t compression_threshold_kb = 0,
             DataWriteType write_type = DataWriteType::TYPE_DIRECT,
             bool enable_unique_key_merge_on_write = false,
             const std::function<void(RowsetWriterContext&)>& configure_context = {}) {
@@ -2605,8 +2755,7 @@ protected:
             configure_context(context);
         }
 
-        config::enable_vertical_segment_writer = enable_vertical_writer;
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         std::vector<uint32_t> expected_segment_ids(blocks.size());
         std::iota(expected_segment_ids.begin(), expected_segment_ids.end(), 0);
 
@@ -2621,7 +2770,7 @@ protected:
         std::vector<uint32_t> vertical_segment_ids;
         SyncPoint::CallbackGuard vertical_writer_guard;
         sync_point->set_call_back(
-                "SegmentFlusher::flush_vertical_segment_writer",
+                "SegmentFlusher::write_block_path",
                 [&vertical_segment_ids](auto&& args) {
                     auto* segment_id = try_any_cast<uint32_t*>(args[0]);
                     vertical_segment_ids.push_back(*segment_id);
@@ -2630,23 +2779,36 @@ protected:
 
         SegmentFileCollection segment_files;
         InvertedIndexFileCollection index_files;
-        SegmentFlusher flusher(context, segment_files, index_files);
-        for (size_t segment_id = 0; segment_id < blocks.size(); ++segment_id) {
-            RETURN_IF_ERROR_RESULT(flusher.flush_single_block(&blocks[segment_id],
-                                                              static_cast<int32_t>(segment_id)));
+        if (use_flush_single_block) {
+            SegmentFlusher flusher(context, segment_files, index_files);
+            for (size_t segment_id = 0; segment_id < blocks.size(); ++segment_id) {
+                RETURN_IF_ERROR_RESULT(flusher.flush_single_block(
+                        &blocks[segment_id], static_cast<int32_t>(segment_id)));
+            }
+            RETURN_IF_ERROR_RESULT(flusher.close());
+        } else {
+            // The whole-schema single-group shape now exists only on the
+            // add_block feed (push load, horizontal compaction merge output,
+            // schema change), so that is what produces these cases: one
+            // add_block + flush per block keeps one segment per block.
+            SegmentCreator creator(context, segment_files, index_files);
+            for (auto& block : blocks) {
+                RETURN_IF_ERROR_RESULT(creator.add_block(&block));
+                RETURN_IF_ERROR_RESULT(creator.flush());
+            }
+            RETURN_IF_ERROR_RESULT(creator.close());
         }
-        RETURN_IF_ERROR_RESULT(flusher.close());
 
         if (segment_collector->segment_ids != expected_segment_ids) {
             return ResultError(Status::InternalError("unexpected collected segment ids"));
         }
         const auto expected_vertical_segment_ids =
-                enable_vertical_writer ? expected_segment_ids : std::vector<uint32_t> {};
+                use_flush_single_block ? expected_segment_ids : std::vector<uint32_t> {};
         if (vertical_segment_ids != expected_vertical_segment_ids) {
             return ResultError(Status::InternalError(
                     "unexpected Segment writer path for {}: vertical={}, expected {} vertical "
                     "flushes, observed {}",
-                    case_name, enable_vertical_writer, expected_vertical_segment_ids.size(),
+                    case_name, use_flush_single_block, expected_vertical_segment_ids.size(),
                     vertical_segment_ids.size()));
         }
         std::vector<SegmentFingerprint> fingerprints;
@@ -2691,7 +2853,7 @@ protected:
         context.file_writer_creator = file_writer_creator;
         context.segment_collector = segment_collector;
 
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         SegmentFileCollection segment_files;
         InvertedIndexFileCollection index_files;
         SegmentCreator creator(context, segment_files, index_files);
@@ -2733,18 +2895,18 @@ protected:
 
     Result<std::vector<SegmentFingerprint>> flush_twice(
             std::string_view case_name, const TabletSchemaSPtr& schema, std::vector<Block> blocks,
-            bool enable_vertical_writer, int32_t compression_threshold_kb = 0,
+            bool use_flush_single_block, int32_t compression_threshold_kb = 0,
             DataWriteType write_type = DataWriteType::TYPE_DIRECT,
             bool enable_unique_key_merge_on_write = false,
             const std::function<void(RowsetWriterContext&)>& configure_context = {}) {
-        auto first = flush_blocks(case_name, schema, blocks, enable_vertical_writer,
+        auto first = flush_blocks(case_name, schema, blocks, use_flush_single_block,
                                   compression_threshold_kb, write_type,
                                   enable_unique_key_merge_on_write, configure_context);
         if (!first.has_value()) {
             return unexpected(first.error());
         }
         auto second = flush_blocks(fmt::format("{}_repeat", case_name), schema, std::move(blocks),
-                                   enable_vertical_writer, compression_threshold_kb, write_type,
+                                   use_flush_single_block, compression_threshold_kb, write_type,
                                    enable_unique_key_merge_on_write, configure_context);
         if (!second.has_value()) {
             return unexpected(second.error());
@@ -2796,8 +2958,8 @@ protected:
                     }
                 }
             } else if (schema_column.is_variant_type()) {
-                const auto& variant = assert_cast<const ColumnVariant&>(block_column);
-                if (variant.is_scalar_variant() || !variant.is_finalized()) {
+                const auto& variant = assert_cast<const ColumnVariantV2&>(block_column);
+                if (variant.size() != contents.block.rows()) {
                     return ResultError(Status::InternalError(
                             "direct source for {} did not materialize its Variant column",
                             source_name));
@@ -2809,9 +2971,6 @@ protected:
     }
 
 private:
-    bool _saved_enable_vertical_writer = false;
-    int32_t _saved_compression_threshold_kb = 0;
-    int32_t _saved_omp_threads_limit = -1;
     int _saved_omp_max_threads = 1;
 };
 
@@ -2819,10 +2978,9 @@ class SegmentFlusherTransformFormatTest : public SegmentFlusherFormatTest {
 protected:
     void SetUp() override {
         SegmentFlusherFormatTest::SetUp();
-        _saved_storage_root_path = config::storage_root_path;
         _storage_root_path =
                 std::filesystem::absolute(fmt::format("{}/storage", kTestDir)).string();
-        config::storage_root_path = _storage_root_path;
+        test::set_config(config::storage_root_path, _storage_root_path);
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_storage_root_path).ok());
 
         EngineOptions options;
@@ -2841,7 +2999,6 @@ protected:
         _data_dir.reset();
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
-        config::storage_root_path = _saved_storage_root_path;
         SegmentFlusherFormatTest::TearDown();
     }
 
@@ -2894,6 +3051,12 @@ protected:
         RETURN_IF_ERROR_RESULT(writer->flush());
         RowsetSharedPtr rowset;
         RETURN_IF_ERROR_RESULT(writer->build(rowset));
+        // This helper constructs a visible historical rowset without going through publish. Keep
+        // its metadata consistent with the publish invariant enforced for TSO-enabled schemas.
+        if (schema->is_tso_enabled()) {
+            constexpr int64_t kHistoryCommitTso = 100;
+            rowset->make_visible(context.version, kHistoryCommitTso);
+        }
         return rowset;
     }
 
@@ -2908,14 +3071,16 @@ protected:
                                  std::move(block_result).value());
     }
 
-    struct BinlogTabletPair {
+    struct ChangelogTabletPair {
         TabletSharedPtr source_tablet;
-        TabletSharedPtr binlog_tablet;
+        TabletSharedPtr changelog_tablet;
     };
 
-    BinlogTabletPair create_binlog_tablets(int64_t tablet_id, bool enable_mow,
-                                           bool include_before_columns = false,
-                                           bool with_sequence = false) {
+    ChangelogTabletPair create_changelog_tablets(int64_t tablet_id, bool enable_mow,
+                                                 bool include_before_columns = false,
+                                                 bool with_sequence = false,
+                                                 bool flexible_partial_update = false) {
+        DORIS_CHECK(!flexible_partial_update || enable_mow);
         auto request = testutil::create_tablet_request(
                 tablet_id, 270068390, 10001, 1,
                 enable_mow ? TKeysType::UNIQUE_KEYS : TKeysType::DUP_KEYS,
@@ -2943,6 +3108,13 @@ protected:
             request.tablet_schema.__set_sequence_col_idx(
                     static_cast<int32_t>(request.tablet_schema.columns.size()) - 1);
         }
+        if (flexible_partial_update) {
+            auto skip_bitmap_column = testutil::create_tablet_column(
+                    {SKIP_BITMAP_COL, TPrimitiveType::BITMAP, false, true, TAggregationType::NONE});
+            skip_bitmap_column.__set_visible(false);
+            skip_bitmap_column.__set_default_value(std::string(1, '\0'));
+            request.tablet_schema.columns.push_back(std::move(skip_bitmap_column));
+        }
         auto find_source_column = [&](std::string_view name) -> TColumn& {
             auto& columns = request.tablet_schema.columns;
             const auto it =
@@ -2951,6 +3123,9 @@ protected:
             DORIS_CHECK(it != columns.end());
             return *it;
         };
+        if (flexible_partial_update) {
+            find_source_column("v1").__set_default_value("0");
+        }
         find_source_column("v2").__set_is_allow_null(true);
         if (enable_mow) {
             find_source_column(DELETE_SIGN).__set_visible(false);
@@ -2966,71 +3141,90 @@ protected:
         if (enable_mow) {
             request.__set_enable_unique_key_merge_on_write(true);
         }
-        testutil::enable_row_binlog(&request);
-        auto binlog_request = request;
-        binlog_request.tablet_id = tablet_id + 10000;
-        binlog_request.tablet_schema = testutil::create_row_binlog_tablet_schema(
+        testutil::enable_changelog(&request);
+        auto changelog_request = request;
+        changelog_request.tablet_id = tablet_id + 10000;
+        changelog_request.tablet_schema = testutil::create_changelog_tablet_schema(
                 request.tablet_schema, request.tablet_schema.schema_hash + 1);
-        binlog_request.__set_tablet_role(TTabletRole::TABLET_ROLE_ROW_BINLOG);
+        changelog_request.__set_tablet_role(TTabletRole::TABLET_ROLE_CHANGELOG);
         if (enable_mow) {
-            binlog_request.tablet_schema.__set_delete_sign_idx(-1);
-            binlog_request.tablet_schema.__set_version_col_idx(-1);
+            changelog_request.tablet_schema.__set_delete_sign_idx(-1);
+            changelog_request.tablet_schema.__set_version_col_idx(-1);
         }
-        binlog_request.tablet_schema.__set_commit_tso_col_idx(-1);
+        changelog_request.tablet_schema.__set_commit_tso_col_idx(-1);
         if (with_sequence) {
-            binlog_request.tablet_schema.__set_sequence_col_idx(-1);
+            changelog_request.tablet_schema.__set_sequence_col_idx(-1);
         }
-        auto find_binlog_column = [&](std::string_view name) -> TColumn& {
-            auto& columns = binlog_request.tablet_schema.columns;
+        auto find_changelog_column = [&](std::string_view name) -> TColumn& {
+            auto& columns = changelog_request.tablet_schema.columns;
             const auto it =
                     std::find_if(columns.begin(), columns.end(),
                                  [&](const TColumn& column) { return column.column_name == name; });
             DORIS_CHECK(it != columns.end());
             return *it;
         };
-        find_binlog_column("v1").__set_is_allow_null(true);
-        find_binlog_column("v2").__set_is_allow_null(true);
-        find_binlog_column(BINLOG_TSO_COL).__set_is_allow_null(true);
-        find_binlog_column(BINLOG_TSO_COL).__set_visible(false);
-        find_binlog_column(BINLOG_LSN_COL).__set_visible(false);
-        find_binlog_column(BINLOG_OP_COL).__set_visible(false);
-        int32_t binlog_tso_idx = static_cast<int32_t>(binlog_request.tablet_schema.columns.size()) -
-                                 kRowBinlogSystemColumnCount;
+        find_changelog_column("v1").__set_is_allow_null(true);
+        find_changelog_column("v2").__set_is_allow_null(true);
+        find_changelog_column(CHANGELOG_TSO_COL).__set_is_allow_null(true);
+        find_changelog_column(CHANGELOG_TSO_COL).__set_visible(false);
+        find_changelog_column(CHANGELOG_LSN_COL).__set_visible(false);
+        find_changelog_column(CHANGELOG_OP_COL).__set_visible(false);
+        int32_t changelog_tso_idx =
+                static_cast<int32_t>(changelog_request.tablet_schema.columns.size()) -
+                kChangelogSystemColumnCount;
         if (include_before_columns) {
-            auto before_v1 = find_binlog_column("v1");
-            before_v1.__set_column_name("__BEFORE__v1__");
+            auto before_v1 = find_changelog_column("v1");
+            before_v1.__set_column_name(changelog::build_before_column_name("v1"));
             before_v1.__set_is_key(false);
             before_v1.__set_is_allow_null(true);
-            auto before_v2 = find_binlog_column("v2");
-            before_v2.__set_column_name("__BEFORE__v2__");
+            auto before_v2 = find_changelog_column("v2");
+            before_v2.__set_column_name(changelog::build_before_column_name("v2"));
             before_v2.__set_is_key(false);
             before_v2.__set_is_allow_null(true);
-            binlog_request.tablet_schema.columns.insert(
-                    binlog_request.tablet_schema.columns.begin() + binlog_tso_idx,
+            changelog_request.tablet_schema.columns.insert(
+                    changelog_request.tablet_schema.columns.begin() + changelog_tso_idx,
                     std::move(before_v2));
-            binlog_request.tablet_schema.columns.insert(
-                    binlog_request.tablet_schema.columns.begin() + binlog_tso_idx,
+            changelog_request.tablet_schema.columns.insert(
+                    changelog_request.tablet_schema.columns.begin() + changelog_tso_idx,
                     std::move(before_v1));
-            binlog_tso_idx += 2;
+            // The golden schema assigned UIDs after inserting BEFORE columns. Assign
+            // this fresh fixture's final column order once, preserving the golden bytes.
+            auto& columns = changelog_request.tablet_schema.columns;
+            for (size_t cid = 0; cid < columns.size(); ++cid) {
+                columns[cid].__set_col_unique_id(static_cast<int32_t>(cid));
+            }
         }
-        binlog_request.tablet_schema.__set_binlog_tso_idx(binlog_tso_idx);
-        binlog_request.tablet_schema.__set_binlog_lsn_idx(binlog_tso_idx + 1);
-        binlog_request.tablet_schema.__set_binlog_op_idx(binlog_tso_idx + 2);
 
         RuntimeProfile profile("SegmentFlusherTransformFormatTest");
         EXPECT_TRUE(_engine->create_tablet(request, &profile).ok());
         auto source_tablet = _engine->tablet_manager()->get_tablet(tablet_id);
         EXPECT_NE(source_tablet, nullptr);
-        EXPECT_TRUE(_engine->create_tablet(binlog_request, &profile).ok());
-        auto binlog_tablet = _engine->tablet_manager()->get_tablet(binlog_request.tablet_id);
-        EXPECT_NE(binlog_tablet, nullptr);
+        if (flexible_partial_update) {
+            // TTabletSchema has no skip-bitmap ordinal. Production flexible-update schemas are
+            // persisted as TabletSchemaPB with this field set, so make the test-created schema
+            // match that representation before writing any rowset.
+            TabletSchemaPB schema_pb;
+            source_tablet->tablet_schema()->to_schema_pb(&schema_pb);
+            schema_pb.set_skip_bitmap_col_idx(
+                    source_tablet->tablet_schema()->field_index(SKIP_BITMAP_COL));
+            // The tablet's schema object comes from the process-wide schema cache, shared by every
+            // tablet built from an identical TTabletSchema, so the tablet gets a schema object of
+            // its own instead of having that one rewritten.
+            auto schema = std::make_shared<TabletSchema>();
+            schema->init_from_pb(schema_pb);
+            source_tablet->tablet_meta()->_schema = schema;
+            source_tablet->_max_version_schema = schema;
+        }
+        EXPECT_TRUE(_engine->create_tablet(changelog_request, &profile).ok());
+        auto changelog_tablet = _engine->tablet_manager()->get_tablet(changelog_request.tablet_id);
+        EXPECT_NE(changelog_tablet, nullptr);
         _tablets.push_back(source_tablet);
-        _tablets.push_back(binlog_tablet);
-        return {source_tablet, binlog_tablet};
+        _tablets.push_back(changelog_tablet);
+        return {source_tablet, changelog_tablet};
     }
 
-    BinlogTabletPair create_complex_row_binlog_tablets(const ComplexRowBinlogSchemas& schemas,
-                                                       int64_t tablet_id) {
+    ChangelogTabletPair create_complex_changelog_tablets(const ComplexChangelogSchemas& schemas,
+                                                         int64_t tablet_id) {
         auto source_tablet_meta = std::make_shared<TabletMeta>();
         source_tablet_meta->_tablet_id = tablet_id;
         DORIS_CHECK(source_tablet_meta->set_partition_id(10).ok());
@@ -3039,21 +3233,21 @@ protected:
         auto source_tablet = std::make_shared<Tablet>(*_engine, source_tablet_meta, _data_dir.get(),
                                                       fmt::format("format_ut_{}", tablet_id));
 
-        auto binlog_tablet_meta = std::make_shared<TabletMeta>();
-        binlog_tablet_meta->_tablet_id = tablet_id + 10000;
-        DORIS_CHECK(binlog_tablet_meta->set_partition_id(10).ok());
-        binlog_tablet_meta->_schema = schemas.row_binlog;
-        binlog_tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_ROW_BINLOG);
-        auto binlog_tablet = std::make_shared<Tablet>(
-                *_engine, binlog_tablet_meta, _data_dir.get(),
-                fmt::format("format_ut_{}", binlog_tablet_meta->_tablet_id));
+        auto changelog_tablet_meta = std::make_shared<TabletMeta>();
+        changelog_tablet_meta->_tablet_id = tablet_id + 10000;
+        DORIS_CHECK(changelog_tablet_meta->set_partition_id(10).ok());
+        changelog_tablet_meta->_schema = schemas.changelog;
+        changelog_tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+        auto changelog_tablet = std::make_shared<Tablet>(
+                *_engine, changelog_tablet_meta, _data_dir.get(),
+                fmt::format("format_ut_{}", changelog_tablet_meta->_tablet_id));
 
         _tablets.push_back(source_tablet);
-        _tablets.push_back(binlog_tablet);
-        return {source_tablet, binlog_tablet};
+        _tablets.push_back(changelog_tablet);
+        return {source_tablet, changelog_tablet};
     }
 
-    Status flush_row_binlog_block(
+    Status flush_changelog_block(
             std::string_view case_name, const TabletSchemaSPtr& schema, Block block,
             const std::function<void(RowsetWriterContext&)>& configure_context) const {
         const auto directory = fmt::format("{}/{}", kTestDir, case_name);
@@ -3078,6 +3272,64 @@ protected:
         return flusher.close();
     }
 
+    Status flush_blocks_without_golden(
+            std::string_view case_name, const TabletSchemaSPtr& schema, std::vector<Block> blocks,
+            bool enable_unique_key_merge_on_write,
+            const std::function<void(RowsetWriterContext&)>& configure_context,
+            std::shared_ptr<TestSegmentCollector>* output_collector) const {
+        const auto directory = fmt::format("{}/{}", kTestDir, case_name);
+        RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(directory));
+        auto file_writer_creator =
+                std::make_shared<LocalSegmentFileWriterCreator>(directory, schema);
+        auto segment_collector = std::make_shared<TestSegmentCollector>();
+        RowsetWriterContext context;
+        context.tablet_schema = schema;
+        context.tablet_path = directory;
+        context.tablet_id = 10001;
+        context.rowset_id.init(10002);
+        context.max_rows_per_segment = 1024;
+        context.write_type = DataWriteType::TYPE_DIRECT;
+        context.enable_unique_key_merge_on_write = enable_unique_key_merge_on_write;
+        context.file_writer_creator = file_writer_creator;
+        context.segment_collector = segment_collector;
+        configure_context(context);
+
+        auto* sync_point = SyncPoint::get_instance();
+        const bool sync_point_was_enabled = sync_point->get_enable();
+        sync_point->enable_processing();
+        Defer restore_sync_point {[sync_point, sync_point_was_enabled] {
+            if (!sync_point_was_enabled) {
+                sync_point->disable_processing();
+            }
+        }};
+        std::vector<uint32_t> vertical_segment_ids;
+        SyncPoint::CallbackGuard vertical_writer_guard;
+        sync_point->set_call_back(
+                "SegmentFlusher::write_block_path",
+                [&vertical_segment_ids](auto&& args) {
+                    vertical_segment_ids.push_back(*try_any_cast<uint32_t*>(args[0]));
+                },
+                &vertical_writer_guard);
+
+        SegmentFileCollection segment_files;
+        InvertedIndexFileCollection index_files;
+        SegmentFlusher flusher(context, segment_files, index_files);
+        for (size_t segment_id = 0; segment_id < blocks.size(); ++segment_id) {
+            RETURN_IF_ERROR(
+                    flusher.flush_single_block(&blocks[segment_id], cast_set<int32_t>(segment_id)));
+        }
+        RETURN_IF_ERROR(flusher.close());
+        // flush_single_block always feeds write_block, so every segment fires the sync point
+        if (vertical_segment_ids != segment_collector->segment_ids) {
+            return Status::InternalError(
+                    "unexpected Segment writer path for {}: expected {} write_block flushes, "
+                    "observed {}",
+                    case_name, segment_collector->segment_ids.size(), vertical_segment_ids.size());
+        }
+        *output_collector = std::move(segment_collector);
+        return Status::OK();
+    }
+
     void configure_partial_update_context(
             RowsetWriterContext& context, const TabletSharedPtr& tablet,
             const std::shared_ptr<PartialUpdateInfo>& partial_update_info,
@@ -3090,32 +3342,34 @@ protected:
         context.is_transient_rowset_writer = false;
     }
 
-    void configure_row_binlog_context(
+    void configure_changelog_context(
             RowsetWriterContext& context, const TabletSharedPtr& source_tablet,
-            const TabletSharedPtr& binlog_tablet,
+            const TabletSharedPtr& changelog_tablet,
             const std::shared_ptr<PartialUpdateInfo>& partial_update_info = nullptr,
-            const std::vector<RowsetSharedPtr>& history = {}, bool need_before = false) const {
-        context.tablet_id = binlog_tablet->tablet_id();
-        context.tablet = binlog_tablet;
-        context.data_dir = binlog_tablet->data_dir();
+            const std::vector<RowsetSharedPtr>& history = {}, bool need_before = false,
+            int64_t rows_per_segment = 3) const {
+        context.tablet_id = changelog_tablet->tablet_id();
+        context.tablet = changelog_tablet;
+        context.data_dir = changelog_tablet->data_dir();
         const bool source_is_transient = partial_update_info == nullptr && history.empty();
         std::shared_ptr<MowContext> source_mow_context;
         if (partial_update_info != nullptr || !history.empty()) {
             source_mow_context = make_mow_context(source_tablet->tablet_id(), history);
         }
-        context.write_binlog_opt().enable = true;
+        context.write_changelog_opt().enable = true;
         context.allocated_lsn_map = std::make_shared<segment_v2::SegmentAllocatedLsnMap>();
-        context.write_binlog_opt().set_need_before(need_before);
-        auto& options = context.write_binlog_opt().write_binlog_config();
+        context.write_changelog_opt().set_need_before(need_before);
+        auto& options = context.write_changelog_opt().write_changelog_config();
         options.source.tablet_schema = source_tablet->tablet_schema();
         options.source.base_tablet = source_tablet;
         options.source.partial_update_info = partial_update_info;
         options.source.mow_context = std::move(source_mow_context);
         options.source.is_transient_rowset_writer = source_is_transient;
         options.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        ASSERT_TRUE(testutil::resolve_test_changelog_layout(context).ok());
         for (int64_t segment_id = 0; segment_id < 2; ++segment_id) {
             auto lsn_ids = std::make_shared<std::vector<int64_t>>();
-            for (int64_t row = 0; row < 3; ++row) {
+            for (int64_t row = 0; row < rows_per_segment; ++row) {
                 lsn_ids->push_back(1000 + segment_id * 100 + row);
             }
             context.insert_segment_allocated_lsns(segment_id, std::move(lsn_ids));
@@ -3125,43 +3379,105 @@ protected:
     StorageEngine* _engine = nullptr;
     std::unique_ptr<DataDir> _data_dir;
     std::vector<TabletSharedPtr> _tablets;
-    std::string _saved_storage_root_path;
     std::string _storage_root_path;
 };
 
+TEST_F(SegmentFlusherTransformFormatTest, HorizontalCompactionSealsIndexesAfterPostingsAreWritten) {
+    // Verify the physical files even when cache population cannot expose a missing index.
+    test::set_config(config::enable_write_index_searcher_cache, false);
+    for (auto format : {InvertedIndexStorageFormatPB::V1, InvertedIndexStorageFormatPB::V2,
+                        InvertedIndexStorageFormatPB::V3}) {
+        SCOPED_TRACE(format);
+        auto schema = create_external_inverted_index_schema(format, false);
+        auto block_result = create_external_inverted_index_block(schema, 0);
+        ASSERT_TRUE(block_result.has_value()) << block_result.error();
+        auto block = std::move(block_result).value();
+        RowsetWriterContext context;
+        context.rowset_id.init(90000 + format);
+        context.tablet_id = 10001;
+        context.tablet_schema = schema;
+        context.tablet_path = _storage_root_path;
+        context.rowset_state = VISIBLE;
+        context.segments_overlap = NONOVERLAPPING;
+        context.version = {0, 3};
+        context.write_type = DataWriteType::TYPE_COMPACTION;
+        context.compaction_type = ReaderType::READER_FULL_COMPACTION;
+        context.columns_to_do_index_compaction.insert(1);
+        auto writer_result = RowsetFactory::create_rowset_writer(*_engine, context, false);
+        ASSERT_TRUE(writer_result.has_value()) << writer_result.error();
+        auto writer = std::move(writer_result).value();
+        ASSERT_TRUE(writer->add_block(&block).ok());
+        ASSERT_TRUE(writer->flush().ok());
+
+        auto* beta_writer = static_cast<BaseBetaRowsetWriter*>(writer.get());
+        ASSERT_EQ(beta_writer->index_file_writers().size(), 1);
+        auto* index_file_writer = beta_writer->index_file_writers().at(0).get();
+        EXPECT_FALSE(index_file_writer->_closed);
+        const auto* index_meta = schema->inverted_indexes().front();
+        std::unique_ptr<segment_v2::IndexColumnWriter> index_writer;
+        ASSERT_TRUE(segment_v2::IndexColumnWriter::create(&schema->column(1), &index_writer,
+                                                          index_file_writer, index_meta)
+                            .ok());
+        // Like index compaction, supply the postings only after the data segment has flushed.
+        const auto& values = assert_cast<const ColumnString&>(*block.get_by_position(1).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            auto value = values.get_data_at(row);
+            Slice slice(value.data, value.size);
+            ASSERT_TRUE(index_writer->add_values(reinterpret_cast<const uint8_t*>(&slice), 1).ok());
+        }
+        ASSERT_TRUE(index_writer->finish().ok());
+        RowsetSharedPtr rowset;
+        auto status = writer->build(rowset);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rowset->num_rows(), block.rows());
+        auto prefix = std::string(segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(
+                context.segment_path(0)));
+        status = verify_external_inverted_index_contents(prefix, format, schema, 0);
+        ASSERT_TRUE(status.ok()) << status;
+        auto path =
+                format == InvertedIndexStorageFormatPB::V1
+                        ? segment_v2::InvertedIndexDescriptor::get_index_file_path_v1(
+                                  prefix, index_meta->index_id(), index_meta->get_index_suffix())
+                        : segment_v2::InvertedIndexDescriptor::get_index_file_path_v2(prefix);
+        int64_t index_size = 0;
+        ASSERT_TRUE(io::global_local_filesystem()->file_size(path, &index_size).ok());
+        EXPECT_GT(index_size, 0);
+        EXPECT_EQ(rowset->index_disk_size(), index_size);
+    }
+}
+
 TEST_F(SegmentFlusherTransformFormatTest,
-       RowBinlogWritesNotNullComplexColumnsToNullableAfterColumns) {
-    const auto schemas = create_complex_row_binlog_schemas();
+       ChangelogWritesNotNullComplexColumnsToNullableAfterColumns) {
+    const auto schemas = create_complex_changelog_schemas();
 
     // The chain wraps the AFTER values before any writer sees them, so both
     // writers have to persist them. Pin the writer instead of inheriting the
-    // config default, which now sends binlog through the vertical one.
-    for (const bool enable_vertical_writer : {false, true}) {
-        config::enable_vertical_segment_writer = enable_vertical_writer;
-        const int64_t id_offset = enable_vertical_writer ? 100 : 0;
-        const std::string case_suffix = enable_vertical_writer ? "_vertical" : "";
+    // config default, which now sends changelog through the vertical one.
+    {
+        const int64_t id_offset = 100;
+        const std::string case_suffix = "_vertical";
 
-        auto full_update_tablets = create_complex_row_binlog_tablets(schemas, 22005 + id_offset);
-        auto full_update_block_result = create_complex_row_binlog_block(schemas.source, 0);
+        auto full_update_tablets = create_complex_changelog_tablets(schemas, 22005 + id_offset);
+        auto full_update_block_result = create_complex_changelog_block(schemas.source, 0);
         ASSERT_TRUE(full_update_block_result.has_value()) << full_update_block_result.error();
         auto full_update_block = std::move(full_update_block_result).value();
         const auto expected_full_update = full_update_block;
-        ASSERT_TRUE(flush_row_binlog_block(
-                            fmt::format("complex_row_binlog_full_update{}", case_suffix),
-                            schemas.row_binlog, std::move(full_update_block),
+        ASSERT_TRUE(flush_changelog_block(
+                            fmt::format("complex_changelog_full_update{}", case_suffix),
+                            schemas.changelog, std::move(full_update_block),
                             [this, full_update_tablets](RowsetWriterContext& context) {
-                                configure_row_binlog_context(context,
-                                                             full_update_tablets.source_tablet,
-                                                             full_update_tablets.binlog_tablet);
+                                configure_changelog_context(context,
+                                                            full_update_tablets.source_tablet,
+                                                            full_update_tablets.changelog_tablet);
                             })
                             .ok());
-        ASSERT_TRUE(verify_complex_row_binlog_segment(
-                            full_update_tablets.binlog_tablet,
-                            fmt::format("complex_row_binlog_full_update{}", case_suffix), 0,
+        ASSERT_TRUE(verify_complex_changelog_segment(
+                            full_update_tablets.changelog_tablet,
+                            fmt::format("complex_changelog_full_update{}", case_suffix), 0,
                             expected_full_update)
                             .ok());
 
-        auto partial_update_tablets = create_complex_row_binlog_tablets(schemas, 22006 + id_offset);
+        auto partial_update_tablets = create_complex_changelog_tablets(schemas, 22006 + id_offset);
         auto partial_update_info = std::make_shared<PartialUpdateInfo>();
         ASSERT_TRUE(partial_update_info
                             ->init(partial_update_tablets.source_tablet->tablet_id(), 1,
@@ -3170,28 +3486,29 @@ TEST_F(SegmentFlusherTransformFormatTest,
                                    {"k1", "v_array", "v_map", "v_struct"}, false, 0, 0, "UTC", "")
                             .ok());
         auto partial_update_block_result =
-                create_complex_row_binlog_block(schemas.source, 1, partial_update_info);
+                create_complex_changelog_block(schemas.source, 1, partial_update_info);
         ASSERT_TRUE(partial_update_block_result.has_value()) << partial_update_block_result.error();
         auto partial_update_block = std::move(partial_update_block_result).value();
         const auto expected_partial_update = partial_update_block;
-        ASSERT_TRUE(flush_row_binlog_block(
-                            fmt::format("complex_row_binlog_partial_update{}", case_suffix),
-                            schemas.row_binlog, std::move(partial_update_block),
+        ASSERT_TRUE(flush_changelog_block(
+                            fmt::format("complex_changelog_partial_update{}", case_suffix),
+                            schemas.changelog, std::move(partial_update_block),
                             [this, partial_update_tablets,
                              partial_update_info](RowsetWriterContext& context) {
-                                configure_row_binlog_context(
-                                        context, partial_update_tablets.source_tablet,
-                                        partial_update_tablets.binlog_tablet, partial_update_info);
+                                configure_changelog_context(context,
+                                                            partial_update_tablets.source_tablet,
+                                                            partial_update_tablets.changelog_tablet,
+                                                            partial_update_info);
                             })
                             .ok());
-        ASSERT_TRUE(verify_complex_row_binlog_segment(
-                            partial_update_tablets.binlog_tablet,
-                            fmt::format("complex_row_binlog_partial_update{}", case_suffix), 0,
+        ASSERT_TRUE(verify_complex_changelog_segment(
+                            partial_update_tablets.changelog_tablet,
+                            fmt::format("complex_changelog_partial_update{}", case_suffix), 0,
                             expected_partial_update)
                             .ok());
 
-        auto missing_update_tablets = create_complex_row_binlog_tablets(schemas, 22007 + id_offset);
-        auto history_block_result = create_complex_row_binlog_block(schemas.source, 0);
+        auto missing_update_tablets = create_complex_changelog_tablets(schemas, 22007 + id_offset);
+        auto history_block_result = create_complex_changelog_block(schemas.source, 0);
         ASSERT_TRUE(history_block_result.has_value()) << history_block_result.error();
         auto history_result =
                 write_mow_history(missing_update_tablets.source_tablet, schemas.source, 31011,
@@ -3207,43 +3524,210 @@ TEST_F(SegmentFlusherTransformFormatTest,
                                    0, "UTC", "")
                             .ok());
         auto missing_update_block_result =
-                create_complex_row_binlog_block(schemas.source, 0, missing_update_info);
+                create_complex_changelog_block(schemas.source, 0, missing_update_info);
         ASSERT_TRUE(missing_update_block_result.has_value()) << missing_update_block_result.error();
-        auto expected_missing_update_result = create_complex_row_binlog_block(schemas.source, 0);
+        auto expected_missing_update_result = create_complex_changelog_block(schemas.source, 0);
         ASSERT_TRUE(expected_missing_update_result.has_value())
                 << expected_missing_update_result.error();
-        ASSERT_TRUE(flush_row_binlog_block(
-                            fmt::format("complex_row_binlog_missing_update{}", case_suffix),
-                            schemas.row_binlog, std::move(missing_update_block_result).value(),
+        ASSERT_TRUE(flush_changelog_block(
+                            fmt::format("complex_changelog_missing_update{}", case_suffix),
+                            schemas.changelog, std::move(missing_update_block_result).value(),
                             [this, missing_update_tablets, missing_update_info,
                              history](RowsetWriterContext& context) {
-                                configure_row_binlog_context(context,
-                                                             missing_update_tablets.source_tablet,
-                                                             missing_update_tablets.binlog_tablet,
-                                                             missing_update_info, history);
+                                configure_changelog_context(context,
+                                                            missing_update_tablets.source_tablet,
+                                                            missing_update_tablets.changelog_tablet,
+                                                            missing_update_info, history);
                             })
                             .ok());
-        ASSERT_TRUE(verify_complex_row_binlog_segment(
-                            missing_update_tablets.binlog_tablet,
-                            fmt::format("complex_row_binlog_missing_update{}", case_suffix), 0,
+        ASSERT_TRUE(verify_complex_changelog_segment(
+                            missing_update_tablets.changelog_tablet,
+                            fmt::format("complex_changelog_missing_update{}", case_suffix), 0,
                             expected_missing_update_result.value())
                             .ok());
     }
 }
 
-TEST_F(SegmentFlusherFormatTest, VariantLogicalComparisonPreservesScalarTypes) {
-    VariantMap boolean_object;
-    boolean_object.try_emplace(
-            PathInData("different"),
-            FieldWithDataType {.field = Field::create_field<TYPE_BOOLEAN>(UInt8(1)),
-                               .base_scalar_type_id = TYPE_BOOLEAN});
-    VariantMap integer_object;
-    integer_object.try_emplace(PathInData("different"),
-                               FieldWithDataType {.field = Field::create_field<TYPE_INT>(Int32(1)),
-                                                  .base_scalar_type_id = TYPE_INT});
+TEST_F(SegmentFlusherTransformFormatTest,
+       FlexiblePartialUpdateChangelogMaterializesFullBeforeAndAfterRows) {
+    const auto tablets = create_changelog_tablets(22008, true, true, true, true);
+    ASSERT_NE(tablets.source_tablet, nullptr);
+    ASSERT_NE(tablets.changelog_tablet, nullptr);
 
-    auto boolean_variant = Field::create_field<TYPE_VARIANT>(std::move(boolean_object));
-    auto integer_variant = Field::create_field<TYPE_VARIANT>(std::move(integer_object));
+    auto history_result =
+            write_mow_history(tablets.source_tablet, tablets.source_tablet->tablet_schema(), 31012);
+    ASSERT_TRUE(history_result.has_value()) << history_result.error();
+    std::vector<RowsetSharedPtr> history {history_result.value()};
+
+    auto partial_update_info = std::make_shared<PartialUpdateInfo>();
+    ASSERT_TRUE(partial_update_info
+                        ->init(tablets.source_tablet->tablet_id(), 1,
+                               *tablets.source_tablet->tablet_schema(),
+                               UniqueKeyUpdateModePB::UPDATE_FLEXIBLE_COLUMNS,
+                               PartialUpdateNewRowPolicyPB::APPEND, {}, false, 0, 0, "UTC", "")
+                        .ok());
+    auto block_result =
+            create_flexible_changelog_update_block(tablets.source_tablet->tablet_schema());
+    ASSERT_TRUE(block_result.has_value()) << block_result.error();
+
+    constexpr std::string_view case_name = "mow_flexible_partial_changelog";
+    auto flush_status = flush_changelog_block(
+            case_name, tablets.changelog_tablet->tablet_schema(), std::move(block_result).value(),
+            [this, tablets, partial_update_info, history](RowsetWriterContext& context) {
+                configure_changelog_context(context, tablets.source_tablet,
+                                            tablets.changelog_tablet, partial_update_info, history,
+                                            true, 9);
+            });
+    ASSERT_TRUE(flush_status.ok()) << flush_status;
+
+    const auto verify_status =
+            verify_flexible_changelog_segment(tablets.changelog_tablet, case_name);
+    ASSERT_TRUE(verify_status.ok()) << verify_status;
+}
+
+TEST_F(SegmentFlusherTransformFormatTest,
+       FlexiblePartialUpdateChangelogKeepsSequenceLoserAlignedWithBaseRowId) {
+    const auto tablets = create_changelog_tablets(22009, true, false, true, true);
+    ASSERT_NE(tablets.source_tablet, nullptr);
+    ASSERT_NE(tablets.changelog_tablet, nullptr);
+
+    auto history_result =
+            write_mow_history(tablets.source_tablet, tablets.source_tablet->tablet_schema(), 31013);
+    ASSERT_TRUE(history_result.has_value()) << history_result.error();
+    std::vector<RowsetSharedPtr> history {history_result.value()};
+
+    auto partial_update_info = std::make_shared<PartialUpdateInfo>();
+    ASSERT_TRUE(partial_update_info
+                        ->init(tablets.source_tablet->tablet_id(), 1,
+                               *tablets.source_tablet->tablet_schema(),
+                               UniqueKeyUpdateModePB::UPDATE_FLEXIBLE_COLUMNS,
+                               PartialUpdateNewRowPolicyPB::APPEND, {}, false, 0, 0, "UTC", "")
+                        .ok());
+
+    const std::vector<FlexibleSequenceRow> rows {
+            {.key = 0, .v1 = 9000, .v2 = 9900, .sequence = 4999, .is_delete = false},
+            {.key = 1, .v1 = 9001, .v2 = 9901, .sequence = 5000, .is_delete = true},
+            {.key = 2, .v1 = 9002, .v2 = 9902, .sequence = 6002, .is_delete = false},
+    };
+    auto base_block_result =
+            create_flexible_sequence_block(tablets.source_tablet->tablet_schema(), rows);
+    ASSERT_TRUE(base_block_result.has_value()) << base_block_result.error();
+    auto changelog_block_result =
+            create_flexible_sequence_block(tablets.source_tablet->tablet_schema(), rows);
+    ASSERT_TRUE(changelog_block_result.has_value()) << changelog_block_result.error();
+
+    auto mow_context = make_mow_context(tablets.source_tablet->tablet_id(), history);
+    constexpr std::string_view base_case_name = "mow_flexible_sequence_alignment_base";
+    std::shared_ptr<TestSegmentCollector> base_collector;
+    auto base_flush_status = flush_blocks_without_golden(
+            base_case_name, tablets.source_tablet->tablet_schema(),
+            {std::move(base_block_result).value()}, true,
+            [this, tablets, partial_update_info, history,
+             mow_context](RowsetWriterContext& context) {
+                configure_partial_update_context(context, tablets.source_tablet,
+                                                 partial_update_info, history);
+                context.mow_context = mow_context;
+            },
+            &base_collector);
+    ASSERT_TRUE(base_flush_status.ok()) << base_flush_status;
+    ASSERT_NE(base_collector, nullptr);
+    ASSERT_EQ(base_collector->segment_ids, (std::vector<uint32_t> {0}));
+    ASSERT_EQ(base_collector->segment_statistics.size(), 1);
+    ASSERT_EQ(base_collector->segment_statistics[0].row_num, 3);
+
+    RowsetId writing_rowset_id;
+    writing_rowset_id.init(10002);
+    EXPECT_TRUE(mow_context->delete_bitmap->contains(
+            {writing_rowset_id, 0, DeleteBitmap::TEMP_VERSION_COMMON}, 0));
+    EXPECT_TRUE(mow_context->delete_bitmap->contains(
+            {writing_rowset_id, 0, DeleteBitmap::TEMP_VERSION_COMMON}, 1));
+    EXPECT_FALSE(mow_context->delete_bitmap->contains(
+            {writing_rowset_id, 0, DeleteBitmap::TEMP_VERSION_COMMON}, 2));
+
+    RowsetWriterContext base_read_context;
+    base_read_context.tablet_schema = tablets.source_tablet->tablet_schema();
+    base_read_context.tablet_id = tablets.source_tablet->tablet_id();
+    base_read_context.rowset_id = writing_rowset_id;
+    auto base_segment =
+            read_logical_segment(fmt::format("{}/{}/segment_0.dat", kTestDir, base_case_name), 0,
+                                 tablets.source_tablet->tablet_schema(), base_read_context, true);
+    ASSERT_TRUE(base_segment.has_value()) << base_segment.error();
+    ASSERT_EQ(base_segment->block.rows(), 3);
+    EXPECT_TRUE(verify_segment_field(base_segment->block, "k1", 0,
+                                     Field::create_field<TYPE_INT>(Int32(0)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(base_segment->block, "k1", 1,
+                                     Field::create_field<TYPE_INT>(Int32(1)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(base_segment->block, "k1", 2,
+                                     Field::create_field<TYPE_INT>(Int32(2)))
+                        .ok());
+
+    constexpr std::string_view changelog_case_name = "mow_flexible_sequence_alignment_changelog";
+    std::shared_ptr<TestSegmentCollector> changelog_collector;
+    auto changelog_flush_status = flush_blocks_without_golden(
+            changelog_case_name, tablets.changelog_tablet->tablet_schema(),
+            {std::move(changelog_block_result).value()}, false,
+            [this, tablets, partial_update_info, history,
+             mow_context](RowsetWriterContext& context) {
+                configure_changelog_context(context, tablets.source_tablet,
+                                            tablets.changelog_tablet, partial_update_info, history,
+                                            false, 3);
+                context.write_changelog_opt().write_changelog_config().source.mow_context =
+                        mow_context;
+            },
+            &changelog_collector);
+    ASSERT_TRUE(changelog_flush_status.ok()) << changelog_flush_status;
+    ASSERT_NE(changelog_collector, nullptr);
+    ASSERT_EQ(changelog_collector->segment_ids, (std::vector<uint32_t> {0}));
+    ASSERT_EQ(changelog_collector->segment_statistics.size(), 1);
+    ASSERT_EQ(changelog_collector->segment_statistics[0].row_num, 3);
+
+    auto changelog_segment =
+            read_changelog_segment(tablets.changelog_tablet, changelog_case_name, 0);
+    ASSERT_TRUE(changelog_segment.has_value()) << changelog_segment.error();
+    ASSERT_EQ(changelog_segment->rows(), 3);
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, "k1", 0,
+                                     Field::create_field<TYPE_INT>(Int32(0)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, "k1", 1,
+                                     Field::create_field<TYPE_INT>(Int32(1)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, "k1", 2,
+                                     Field::create_field<TYPE_INT>(Int32(2)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_LSN_COL, 0,
+                                     Field::create_field<TYPE_BIGINT>(Int64(1000)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_OP_COL, 0,
+                                     Field::create_field<TYPE_BIGINT>(
+                                             Int64(static_cast<int64_t>(ChangelogOp::UPDATE))))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_LSN_COL, 1,
+                                     Field::create_field<TYPE_BIGINT>(Int64(1001)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_OP_COL, 1,
+                                     Field::create_field<TYPE_BIGINT>(
+                                             Int64(static_cast<int64_t>(ChangelogOp::DELETE))))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_LSN_COL, 2,
+                                     Field::create_field<TYPE_BIGINT>(Int64(1002)))
+                        .ok());
+    EXPECT_TRUE(verify_segment_field(*changelog_segment, CHANGELOG_OP_COL, 2,
+                                     Field::create_field<TYPE_BIGINT>(
+                                             Int64(static_cast<int64_t>(ChangelogOp::APPEND))))
+                        .ok());
+}
+
+TEST_F(SegmentFlusherFormatTest, VariantLogicalComparisonPreservesScalarTypes) {
+    const auto encode = [](std::string_view json) {
+        JsonStringToVariantEncoder encoder({.throw_on_invalid_json = true});
+        encoder.add_json({json.data(), json.size()});
+        VariantBatchBuilder batch = encoder.finish_batch();
+        return Field::create_field<TYPE_VARIANT>(VariantField::from_ref(batch.value_at(0)));
+    };
+    auto boolean_variant = encode(R"({"different":true})");
+    auto integer_variant = encode(R"({"different":1})");
     EXPECT_TRUE(logical_field_equal(boolean_variant, boolean_variant));
     EXPECT_FALSE(logical_field_equal(boolean_variant, integer_variant));
 }
@@ -3281,7 +3765,7 @@ TEST_F(SegmentFlusherFormatTest, PhysicalMetadataOracleIgnoresOnlyPageOffsets) {
 
 TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
     auto run_case = [this](std::string_view name, const WideKeySchemaOptions& options,
-                           bool enable_vertical_writer) -> testing::AssertionResult {
+                           bool use_flush_single_block) -> testing::AssertionResult {
         auto schema = create_wide_key_schema(options);
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
@@ -3295,8 +3779,8 @@ TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
                 fmt::format("{}_{}_{}_{}", name,
                             options.storage_format == TABLET_STORAGE_FORMAT_V2 ? "v2" : "v3",
                             options.nullable_keys ? "nullable" : "not_nullable",
-                            enable_vertical_writer ? "vertical" : "horizontal");
-        auto result = flush_twice(case_name, schema, std::move(blocks), enable_vertical_writer, 0,
+                            use_flush_single_block ? "vertical" : "horizontal");
+        auto result = flush_twice(case_name, schema, std::move(blocks), use_flush_single_block, 0,
                                   DataWriteType::TYPE_DIRECT, options.enable_mow);
         if (!result.has_value()) {
             return testing::AssertionFailure() << result.error();
@@ -3382,7 +3866,7 @@ TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentByt
         TabletStorageFormatPB storage_format;
         bool nullable_values;
         bool with_bloom_filters;
-        bool enable_vertical_writer;
+        bool use_flush_single_block;
     };
     // Four pairwise cases cover storage format, nullability, writer implementation, and classic
     // Bloom filter generation across every scalar type that supports it.
@@ -3407,11 +3891,11 @@ TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentByt
                             scalar_case.storage_format == TABLET_STORAGE_FORMAT_V2 ? "v2" : "v3",
                             scalar_case.nullable_values ? "nullable" : "not_nullable",
                             scalar_case.with_bloom_filters ? "with_bloom" : "without_bloom",
-                            scalar_case.enable_vertical_writer ? "vertical" : "horizontal");
-        auto first = flush_blocks(case_name, schema, blocks, scalar_case.enable_vertical_writer);
+                            scalar_case.use_flush_single_block ? "vertical" : "horizontal");
+        auto first = flush_blocks(case_name, schema, blocks, scalar_case.use_flush_single_block);
         ASSERT_TRUE(first.has_value()) << first.error();
         auto second = flush_blocks(case_name + "_repeat", schema, std::move(blocks),
-                                   scalar_case.enable_vertical_writer);
+                                   scalar_case.use_flush_single_block);
         ASSERT_TRUE(second.has_value()) << second.error();
         ASSERT_EQ(first.value(), second.value()) << case_name;
     }
@@ -3421,7 +3905,7 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
     struct EmbeddedIndexCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
-        bool enable_vertical_writer;
+        bool use_flush_single_block;
     };
     constexpr std::array embedded_index_cases {
             EmbeddedIndexCase {TABLET_STORAGE_FORMAT_V2, false, false},
@@ -3442,11 +3926,11 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
                 fmt::format("embedded_bloom_{}_{}_{}",
                             index_case.storage_format == TABLET_STORAGE_FORMAT_V2 ? "v2" : "v3",
                             index_case.nullable_values ? "nullable" : "not_nullable",
-                            index_case.enable_vertical_writer ? "vertical" : "horizontal");
-        auto first = flush_blocks(case_name, schema, blocks, index_case.enable_vertical_writer);
+                            index_case.use_flush_single_block ? "vertical" : "horizontal");
+        auto first = flush_blocks(case_name, schema, blocks, index_case.use_flush_single_block);
         ASSERT_TRUE(first.has_value()) << first.error();
         auto second = flush_blocks(case_name + "_repeat", schema, std::move(blocks),
-                                   index_case.enable_vertical_writer);
+                                   index_case.use_flush_single_block);
         ASSERT_TRUE(second.has_value()) << second.error();
         ASSERT_EQ(first.value(), second.value()) << case_name;
     }
@@ -3459,7 +3943,7 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
         InvertedIndexStorageFormatPB storage_format;
         std::string_view storage_format_name;
         bool nullable_value;
-        bool enable_vertical_writer;
+        bool use_flush_single_block;
     };
     constexpr std::array external_index_cases {
             ExternalIndexCase {InvertedIndexStorageFormatPB::V1, "v1", false, false},
@@ -3481,9 +3965,9 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
         const auto case_name =
                 fmt::format("external_inverted_{}_{}_{}", index_case.storage_format_name,
                             index_case.nullable_value ? "nullable" : "not_nullable",
-                            index_case.enable_vertical_writer ? "vertical" : "horizontal");
+                            index_case.use_flush_single_block ? "vertical" : "horizontal");
         auto result = flush_twice(case_name, schema, std::move(blocks),
-                                  index_case.enable_vertical_writer);
+                                  index_case.use_flush_single_block);
         ASSERT_TRUE(result.has_value()) << result.error();
         for (const auto& segment : result.value()) {
             ASSERT_EQ(segment.auxiliary_files.size(), 1) << case_name;
@@ -3493,11 +3977,11 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
 
     // Faiss HNSW construction uses OpenMP above 100 vectors. Keep construction single-threaded so
     // the repeat semantic queries exercise a reproducible graph; raw index bytes are not compared.
-    config::omp_threads_limit = 1;
+    test::set_config(config::omp_threads_limit, 1);
     for (const auto& [storage_format, storage_format_name] :
          std::array {kInvertedIndexFormats[1], kInvertedIndexFormats[2]}) {
         auto schema = create_ann_index_schema(storage_format);
-        for (const bool enable_vertical_writer : {false, true}) {
+        for (const bool use_flush_single_block : {false, true}) {
             std::vector<Block> blocks;
             for (int segment_id = 0; segment_id < 2; ++segment_id) {
                 auto block_result = create_ann_index_block(schema, segment_id);
@@ -3505,8 +3989,8 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
                 blocks.push_back(std::move(block_result).value());
             }
             const auto case_name = fmt::format("ann_{}_{}", storage_format_name,
-                                               enable_vertical_writer ? "vertical" : "horizontal");
-            auto result = flush_twice(case_name, schema, std::move(blocks), enable_vertical_writer);
+                                               use_flush_single_block ? "vertical" : "horizontal");
+            auto result = flush_twice(case_name, schema, std::move(blocks), use_flush_single_block);
             ASSERT_TRUE(result.has_value()) << result.error();
             for (const auto& segment : result.value()) {
                 ASSERT_EQ(segment.auxiliary_files.size(), 1) << case_name;
@@ -3516,26 +4000,65 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
     }
 }
 
+TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPreloading) {
+    auto schema = create_complex_value_schema(TABLET_STORAGE_FORMAT_V3,
+                                              /*nullable_complex_values=*/false,
+                                              /*with_variant_bloom_filter=*/true);
+    auto block = create_complex_value_block(schema, /*segment_id=*/0, /*nullable_values=*/false);
+    ASSERT_TRUE(block.has_value()) << block.error();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->create_file(fmt::format("{}/inline_variant_indexes.dat", kTestDir),
+                                      &file_writer)
+                        .ok());
+
+    RowsetWriterContext context;
+    context.tablet_schema = schema;
+    context.write_type = DataWriteType::TYPE_DIRECT;
+    segment_v2::VerticalSegmentWriterOptions opts;
+    opts.rowset_ctx = &context;
+    segment_v2::VerticalSegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts,
+                                             nullptr);
+    ASSERT_TRUE(writer.write_block(&block.value(), 0, block.value().rows()).ok());
+    const uint64_t tail_start = file_writer->bytes_appended();
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    const uint64_t footer_start = file_writer->bytes_appended();
+    EXPECT_GT(index_size, footer_start - tail_start);
+
+    uint64_t segment_size = 0;
+    segment_v2::SegmentIndexFileCacheInfo preload;
+    ASSERT_TRUE(writer.finalize_footer(&segment_size, &preload).ok());
+    ASSERT_EQ(preload.index_ranges.size(), 2);
+    EXPECT_EQ(preload.index_ranges[0].offset, tail_start);
+    EXPECT_EQ(preload.index_ranges[0].size, footer_start - tail_start);
+    EXPECT_EQ(preload.index_ranges[1].offset, footer_start);
+    EXPECT_EQ(preload.index_ranges[1].size, segment_size - footer_start);
+}
+
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {
     constexpr int32_t kNoCompressionThresholdKb = 1'000'000;
     struct ComplexCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
         bool with_variant_bloom_filter;
-        bool enable_vertical_writer;
+        bool use_flush_single_block;
+        // only flush_single_block honours segment_compression_threshold_kb
         bool compressed;
     };
     constexpr std::array complex_cases {
             ComplexCase {TABLET_STORAGE_FORMAT_V2, false, false, false, true},
-            ComplexCase {TABLET_STORAGE_FORMAT_V2, false, true, false, false},
+            ComplexCase {TABLET_STORAGE_FORMAT_V2, false, true, false, true},
             ComplexCase {TABLET_STORAGE_FORMAT_V2, true, false, true, true},
             ComplexCase {TABLET_STORAGE_FORMAT_V2, true, true, true, false},
             ComplexCase {TABLET_STORAGE_FORMAT_V3, false, false, true, false},
             ComplexCase {TABLET_STORAGE_FORMAT_V3, false, true, true, true},
-            ComplexCase {TABLET_STORAGE_FORMAT_V3, true, false, false, false},
+            ComplexCase {TABLET_STORAGE_FORMAT_V3, true, false, false, true},
             ComplexCase {TABLET_STORAGE_FORMAT_V3, true, true, false, true},
     };
     for (const auto& complex_case : complex_cases) {
+        ASSERT_TRUE(complex_case.use_flush_single_block || complex_case.compressed)
+                << "the add_block feed never disables compression";
         auto schema = create_complex_value_schema(complex_case.storage_format,
                                                   complex_case.nullable_values,
                                                   complex_case.with_variant_bloom_filter);
@@ -3554,13 +4077,13 @@ TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBy
                             complex_case.nullable_values ? "nullable" : "not_nullable",
                             complex_case.with_variant_bloom_filter ? "with_variant_bloom"
                                                                    : "without_variant_bloom",
-                            complex_case.enable_vertical_writer ? "vertical" : "horizontal",
+                            complex_case.use_flush_single_block ? "vertical" : "horizontal",
                             complex_case.compressed ? "compressed" : "uncompressed");
-        auto first = flush_blocks(case_name, schema, blocks, complex_case.enable_vertical_writer,
+        auto first = flush_blocks(case_name, schema, blocks, complex_case.use_flush_single_block,
                                   compression_threshold_kb);
         ASSERT_TRUE(first.has_value()) << first.error();
         auto second = flush_blocks(case_name + "_repeat", schema, std::move(blocks),
-                                   complex_case.enable_vertical_writer, compression_threshold_kb);
+                                   complex_case.use_flush_single_block, compression_threshold_kb);
         ASSERT_TRUE(second.has_value()) << second.error();
         ASSERT_EQ(first.value(), second.value()) << case_name;
     }
@@ -3569,7 +4092,7 @@ TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBy
 TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentBytes) {
     auto run_plain_row_store_case = [this](std::string_view case_name,
                                            const TabletSchemaSPtr& schema, DataWriteType write_type,
-                                           bool enable_vertical_writer,
+                                           bool use_flush_single_block,
                                            bool enable_mow) -> testing::AssertionResult {
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
@@ -3591,7 +4114,7 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
             }
             blocks.push_back(std::move(block));
         }
-        auto result = flush_twice(case_name, schema, std::move(blocks), enable_vertical_writer, 0,
+        auto result = flush_twice(case_name, schema, std::move(blocks), use_flush_single_block, 0,
                                   write_type, enable_mow);
         if (!result.has_value()) {
             return testing::AssertionFailure() << result.error();
@@ -3601,7 +4124,7 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
 
     struct RowStoreWriteCase {
         DataWriteType write_type;
-        bool enable_vertical_writer;
+        bool use_flush_single_block;
     };
     constexpr std::array write_cases {
             RowStoreWriteCase {DataWriteType::TYPE_DEFAULT, false},
@@ -3613,9 +4136,9 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
     for (const auto& write_case : write_cases) {
         const auto case_name =
                 fmt::format("row_store_dup_{}_{}", static_cast<int>(write_case.write_type),
-                            write_case.enable_vertical_writer ? "vertical" : "horizontal");
+                            write_case.use_flush_single_block ? "vertical" : "horizontal");
         ASSERT_TRUE(run_plain_row_store_case(case_name, schema, write_case.write_type,
-                                             write_case.enable_vertical_writer, false));
+                                             write_case.use_flush_single_block, false));
     }
     auto mor_schema = create_row_store_schema(UNIQUE_KEYS, false);
     ASSERT_TRUE(run_plain_row_store_case("row_store_unique_mor_1_horizontal", mor_schema,
@@ -3636,7 +4159,7 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
     for (const auto& write_case : write_cases) {
         const auto case_name =
                 fmt::format("variant_row_store_{}_{}", static_cast<int>(write_case.write_type),
-                            write_case.enable_vertical_writer ? "vertical" : "horizontal");
+                            write_case.use_flush_single_block ? "vertical" : "horizontal");
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
             auto variant_block =
@@ -3654,7 +4177,7 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
             blocks.push_back(std::move(block));
         }
         auto result = flush_twice(case_name, variant_row_store_schema, std::move(blocks),
-                                  write_case.enable_vertical_writer, 0, write_case.write_type);
+                                  write_case.use_flush_single_block, 0, write_case.write_type);
         ASSERT_TRUE(result.has_value()) << result.error();
     }
 
@@ -3667,12 +4190,11 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
     ASSERT_EQ(variant_add_block_result.value().size(), 3);
 }
 
-TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepTheirSegmentBytes) {
-    // Both writers replay flexible partial update. The vertical baselines were
-    // recorded from the legacy in-writer fill; the horizontal ones pin the path
-    // the transform chain newly opened (the legacy horizontal writer rejected
-    // flexible, so no legacy baseline can exist for it).
-    constexpr std::array kFlexiblePartialWriterModes {false, true};
+TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndChangelogPathsKeepTheirSegmentBytes) {
+    // Partial update and changelog loads only flush through write_block, so that
+    // is the feed these cases pin. The vertical baselines were recorded from
+    // the legacy in-writer fill.
+    constexpr std::array kFlexiblePartialFlushModes {true};
     auto record = [](Result<std::vector<SegmentFingerprint>> result) {
         if (!result.has_value()) {
             return testing::AssertionFailure() << result.error();
@@ -3694,7 +4216,7 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                                PartialUpdateNewRowPolicyPB::APPEND, fixed_update_columns, false, 0,
                                0, "UTC", "")
                         .ok());
-    for (const bool enable_vertical_writer : {false, true}) {
+    for (const bool use_flush_single_block : {true}) {
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
             auto block_result = create_fixed_partial_update_block(
@@ -3703,9 +4225,9 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
             blocks.push_back(std::move(block_result).value());
         }
         const auto case_name =
-                fmt::format("fixed_partial_{}", enable_vertical_writer ? "vertical" : "horizontal");
+                fmt::format("fixed_partial_{}", use_flush_single_block ? "vertical" : "horizontal");
         ASSERT_TRUE(record(flush_twice(case_name, fixed_schema, std::move(blocks),
-                                       enable_vertical_writer, 0, DataWriteType::TYPE_DIRECT, true,
+                                       use_flush_single_block, 0, DataWriteType::TYPE_DIRECT, true,
                                        [this, fixed_tablet, fixed_partial_update,
                                         fixed_history](RowsetWriterContext& context) {
                                            configure_partial_update_context(context, fixed_tablet,
@@ -3725,7 +4247,7 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                                UniqueKeyUpdateModePB::UPDATE_FLEXIBLE_COLUMNS,
                                PartialUpdateNewRowPolicyPB::APPEND, {}, false, 0, 0, "UTC", "")
                         .ok());
-    for (const bool enable_vertical_writer : kFlexiblePartialWriterModes) {
+    for (const bool use_flush_single_block : kFlexiblePartialFlushModes) {
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
             auto block_result = create_flexible_partial_update_block(flexible_schema, segment_id);
@@ -3733,9 +4255,9 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
             blocks.push_back(std::move(block_result).value());
         }
         const auto case_name = fmt::format("flexible_partial_{}",
-                                           enable_vertical_writer ? "vertical" : "horizontal");
+                                           use_flush_single_block ? "vertical" : "horizontal");
         ASSERT_TRUE(record(flush_twice(case_name, flexible_schema, std::move(blocks),
-                                       enable_vertical_writer, 0, DataWriteType::TYPE_DIRECT, true,
+                                       use_flush_single_block, 0, DataWriteType::TYPE_DIRECT, true,
                                        [this, flexible_tablet, flexible_partial_update,
                                         flexible_history](RowsetWriterContext& context) {
                                            configure_partial_update_context(
@@ -3761,7 +4283,7 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
         if (!status.ok()) {
             return testing::AssertionFailure() << status;
         }
-        for (const bool enable_vertical_writer : {false, true}) {
+        for (const bool use_flush_single_block : {true}) {
             std::vector<Block> blocks;
             for (int segment_id = 0; segment_id < 2; ++segment_id) {
                 auto block_result = create_fixed_partial_update_block(sequence_fixed_schema,
@@ -3772,9 +4294,9 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                 blocks.push_back(std::move(block_result).value());
             }
             const auto case_name = fmt::format("{}_{}", sequence_case,
-                                               enable_vertical_writer ? "vertical" : "horizontal");
+                                               use_flush_single_block ? "vertical" : "horizontal");
             auto recorded = record(flush_twice(
-                    case_name, sequence_fixed_schema, std::move(blocks), enable_vertical_writer, 0,
+                    case_name, sequence_fixed_schema, std::move(blocks), use_flush_single_block, 0,
                     DataWriteType::TYPE_DIRECT, true,
                     [this, sequence_fixed_tablet, partial_update,
                      sequence_fixed_history](RowsetWriterContext& context) {
@@ -3807,7 +4329,7 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                                UniqueKeyUpdateModePB::UPDATE_FLEXIBLE_COLUMNS,
                                PartialUpdateNewRowPolicyPB::APPEND, {}, false, 0, 0, "UTC", "")
                         .ok());
-    for (const bool enable_vertical_writer : kFlexiblePartialWriterModes) {
+    for (const bool use_flush_single_block : kFlexiblePartialFlushModes) {
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
             auto block_result =
@@ -3816,10 +4338,10 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
             blocks.push_back(std::move(block_result).value());
         }
         const auto case_name = fmt::format("flexible_partial_sequence_row_store_{}",
-                                           enable_vertical_writer ? "vertical" : "horizontal");
+                                           use_flush_single_block ? "vertical" : "horizontal");
         ASSERT_TRUE(record(
                 flush_twice(case_name, sequence_flexible_schema, std::move(blocks),
-                            enable_vertical_writer, 0, DataWriteType::TYPE_DIRECT, true,
+                            use_flush_single_block, 0, DataWriteType::TYPE_DIRECT, true,
                             [this, sequence_flexible_tablet, sequence_flexible_partial_update,
                              sequence_flexible_history](RowsetWriterContext& context) {
                                 configure_partial_update_context(context, sequence_flexible_tablet,
@@ -3849,7 +4371,7 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                                PartialUpdateNewRowPolicyPB::APPEND, transform_fixed_update_columns,
                                false, 0, 0, "UTC", "")
                         .ok());
-    for (const bool enable_vertical_writer : {false, true}) {
+    for (const bool use_flush_single_block : {true}) {
         std::vector<Block> blocks;
         for (int segment_id = 0; segment_id < 2; ++segment_id) {
             auto block_result = create_fixed_partial_update_block(
@@ -3858,10 +4380,10 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
             blocks.push_back(std::move(block_result).value());
         }
         const auto case_name = fmt::format("fixed_partial_sequence_variant_row_store_{}",
-                                           enable_vertical_writer ? "vertical" : "horizontal");
+                                           use_flush_single_block ? "vertical" : "horizontal");
         ASSERT_TRUE(record(
                 flush_twice(case_name, transform_fixed_schema, std::move(blocks),
-                            enable_vertical_writer, 0, DataWriteType::TYPE_DIRECT, true,
+                            use_flush_single_block, 0, DataWriteType::TYPE_DIRECT, true,
                             [this, transform_fixed_tablet, transform_fixed_partial_update,
                              transform_fixed_history](RowsetWriterContext& context) {
                                 configure_partial_update_context(context, transform_fixed_tablet,
@@ -3870,141 +4392,105 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                             })));
     }
 
-    auto plain_binlog_tablets = create_binlog_tablets(22001, false);
-    auto plain_source_tablet = plain_binlog_tablets.source_tablet;
-    auto plain_binlog_tablet = plain_binlog_tablets.binlog_tablet;
+    auto plain_changelog_tablets = create_changelog_tablets(22001, false);
+    auto plain_source_tablet = plain_changelog_tablets.source_tablet;
+    auto plain_changelog_tablet = plain_changelog_tablets.changelog_tablet;
     ASSERT_NE(plain_source_tablet, nullptr);
-    ASSERT_NE(plain_binlog_tablet, nullptr);
-    std::vector<Block> plain_binlog_blocks;
-    for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result =
-                create_integer_tablet_block(plain_source_tablet->tablet_schema(), segment_id);
-        ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        plain_binlog_blocks.push_back(std::move(block_result).value());
-    }
-    ASSERT_TRUE(record(flush_twice(
-            "plain_row_binlog_horizontal", plain_binlog_tablet->tablet_schema(),
-            std::move(plain_binlog_blocks), false, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, plain_source_tablet, plain_binlog_tablet](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, plain_source_tablet, plain_binlog_tablet);
-            })));
-
-    // The chain derives the binlog rows before any writer runs, so both writers
-    // can write them. The vertical one is the default now that the flusher no
-    // longer forces binlog onto the horizontal writer. These vertical baselines
-    // came out byte-identical to the horizontal ones recorded from the legacy
+    ASSERT_NE(plain_changelog_tablet, nullptr);
+    // The chain derives the changelog rows before any writer runs. These baselines
+    // came out byte-identical to the ones recorded from the legacy horizontal
     // writer, so they inherit that oracle instead of only pinning today.
-    std::vector<Block> plain_binlog_blocks_vertical;
+    std::vector<Block> plain_changelog_blocks_vertical;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
         auto block_result =
                 create_integer_tablet_block(plain_source_tablet->tablet_schema(), segment_id);
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        plain_binlog_blocks_vertical.push_back(std::move(block_result).value());
+        plain_changelog_blocks_vertical.push_back(std::move(block_result).value());
     }
     ASSERT_TRUE(record(flush_twice(
-            "plain_row_binlog_vertical", plain_binlog_tablet->tablet_schema(),
-            std::move(plain_binlog_blocks_vertical), true, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, plain_source_tablet, plain_binlog_tablet](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, plain_source_tablet, plain_binlog_tablet);
+            "plain_changelog_vertical", plain_changelog_tablet->tablet_schema(),
+            std::move(plain_changelog_blocks_vertical), true, 0, DataWriteType::TYPE_DIRECT, false,
+            [this, plain_source_tablet, plain_changelog_tablet](RowsetWriterContext& context) {
+                configure_changelog_context(context, plain_source_tablet, plain_changelog_tablet);
             })));
 
-    auto mow_binlog_tablets = create_binlog_tablets(22002, true);
-    auto mow_source_tablet = mow_binlog_tablets.source_tablet;
-    auto mow_binlog_tablet = mow_binlog_tablets.binlog_tablet;
+    auto mow_changelog_tablets = create_changelog_tablets(22002, true);
+    auto mow_source_tablet = mow_changelog_tablets.source_tablet;
+    auto mow_changelog_tablet = mow_changelog_tablets.changelog_tablet;
     ASSERT_NE(mow_source_tablet, nullptr);
-    ASSERT_NE(mow_binlog_tablet, nullptr);
-    std::vector<Block> plain_mow_binlog_blocks;
+    ASSERT_NE(mow_changelog_tablet, nullptr);
+    std::vector<Block> plain_mow_changelog_blocks;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
         auto block_result =
                 create_integer_tablet_block(mow_source_tablet->tablet_schema(), segment_id);
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        plain_mow_binlog_blocks.push_back(std::move(block_result).value());
+        plain_mow_changelog_blocks.push_back(std::move(block_result).value());
     }
     ASSERT_TRUE(record(flush_twice(
-            "plain_mow_row_binlog_horizontal", mow_binlog_tablet->tablet_schema(),
-            std::move(plain_mow_binlog_blocks), false, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, mow_source_tablet, mow_binlog_tablet](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, mow_source_tablet, mow_binlog_tablet);
+            "plain_mow_changelog_vertical", mow_changelog_tablet->tablet_schema(),
+            std::move(plain_mow_changelog_blocks), true, 0, DataWriteType::TYPE_DIRECT, false,
+            [this, mow_source_tablet, mow_changelog_tablet](RowsetWriterContext& context) {
+                configure_changelog_context(context, mow_source_tablet, mow_changelog_tablet);
             })));
-    auto binlog_history_result =
+    auto changelog_history_result =
             write_mow_history(mow_source_tablet, mow_source_tablet->tablet_schema(), 31003);
-    ASSERT_TRUE(binlog_history_result.has_value()) << binlog_history_result.error();
-    std::vector<RowsetSharedPtr> binlog_history {binlog_history_result.value()};
-    auto binlog_partial_update = std::make_shared<PartialUpdateInfo>();
-    ASSERT_TRUE(binlog_partial_update
+    ASSERT_TRUE(changelog_history_result.has_value()) << changelog_history_result.error();
+    std::vector<RowsetSharedPtr> changelog_history {changelog_history_result.value()};
+    auto changelog_partial_update = std::make_shared<PartialUpdateInfo>();
+    ASSERT_TRUE(changelog_partial_update
                         ->init(mow_source_tablet->tablet_id(), 1,
                                *mow_source_tablet->tablet_schema(),
                                UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                                PartialUpdateNewRowPolicyPB::APPEND, {"k1", "v1"}, false, 0, 0,
                                "UTC", "")
                         .ok());
-    std::vector<Block> mow_binlog_blocks;
+    std::vector<Block> mow_changelog_blocks_vertical;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result = create_binlog_partial_update_block(mow_source_tablet->tablet_schema(),
-                                                               *binlog_partial_update, segment_id);
+        auto block_result = create_changelog_partial_update_block(
+                mow_source_tablet->tablet_schema(), *changelog_partial_update, segment_id);
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        mow_binlog_blocks.push_back(std::move(block_result).value());
+        mow_changelog_blocks_vertical.push_back(std::move(block_result).value());
     }
     ASSERT_TRUE(record(flush_twice(
-            "mow_row_binlog_horizontal", mow_binlog_tablet->tablet_schema(),
-            std::move(mow_binlog_blocks), false, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, mow_source_tablet, mow_binlog_tablet, binlog_partial_update,
-             binlog_history](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, mow_source_tablet, mow_binlog_tablet,
-                                             binlog_partial_update, binlog_history);
+            "mow_changelog_vertical", mow_changelog_tablet->tablet_schema(),
+            std::move(mow_changelog_blocks_vertical), true, 0, DataWriteType::TYPE_DIRECT, false,
+            [this, mow_source_tablet, mow_changelog_tablet, changelog_partial_update,
+             changelog_history](RowsetWriterContext& context) {
+                configure_changelog_context(context, mow_source_tablet, mow_changelog_tablet,
+                                            changelog_partial_update, changelog_history);
             })));
     for (uint32_t segment_id = 0; segment_id < 2; ++segment_id) {
-        const auto status = verify_row_binlog_partial_update_segment(
-                mow_binlog_tablet, "mow_row_binlog_horizontal", segment_id);
+        const auto status = verify_changelog_partial_update_segment(
+                mow_changelog_tablet, "mow_changelog_vertical", segment_id);
         ASSERT_TRUE(status.ok()) << status;
     }
 
-    std::vector<Block> mow_binlog_blocks_vertical;
-    for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result = create_binlog_partial_update_block(mow_source_tablet->tablet_schema(),
-                                                               *binlog_partial_update, segment_id);
-        ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        mow_binlog_blocks_vertical.push_back(std::move(block_result).value());
-    }
-    ASSERT_TRUE(record(flush_twice(
-            "mow_row_binlog_vertical", mow_binlog_tablet->tablet_schema(),
-            std::move(mow_binlog_blocks_vertical), true, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, mow_source_tablet, mow_binlog_tablet, binlog_partial_update,
-             binlog_history](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, mow_source_tablet, mow_binlog_tablet,
-                                             binlog_partial_update, binlog_history);
-            })));
-    for (uint32_t segment_id = 0; segment_id < 2; ++segment_id) {
-        const auto status = verify_row_binlog_partial_update_segment(
-                mow_binlog_tablet, "mow_row_binlog_vertical", segment_id);
-        ASSERT_TRUE(status.ok()) << status;
-    }
-
-    auto sequence_binlog_tablets = create_binlog_tablets(22004, true, false, true);
-    auto sequence_source_tablet = sequence_binlog_tablets.source_tablet;
-    auto sequence_binlog_tablet = sequence_binlog_tablets.binlog_tablet;
+    auto sequence_changelog_tablets = create_changelog_tablets(22004, true, false, true);
+    auto sequence_source_tablet = sequence_changelog_tablets.source_tablet;
+    auto sequence_changelog_tablet = sequence_changelog_tablets.changelog_tablet;
     ASSERT_NE(sequence_source_tablet, nullptr);
-    ASSERT_NE(sequence_binlog_tablet, nullptr);
-    auto sequence_binlog_history_result = write_mow_history(
+    ASSERT_NE(sequence_changelog_tablet, nullptr);
+    auto sequence_changelog_history_result = write_mow_history(
             sequence_source_tablet, sequence_source_tablet->tablet_schema(), 31010);
-    ASSERT_TRUE(sequence_binlog_history_result.has_value())
-            << sequence_binlog_history_result.error();
-    std::vector<RowsetSharedPtr> sequence_binlog_history {sequence_binlog_history_result.value()};
-    auto sequence_binlog_partial_update = std::make_shared<PartialUpdateInfo>();
-    ASSERT_TRUE(sequence_binlog_partial_update
+    ASSERT_TRUE(sequence_changelog_history_result.has_value())
+            << sequence_changelog_history_result.error();
+    std::vector<RowsetSharedPtr> sequence_changelog_history {
+            sequence_changelog_history_result.value()};
+    auto sequence_changelog_partial_update = std::make_shared<PartialUpdateInfo>();
+    ASSERT_TRUE(sequence_changelog_partial_update
                         ->init(sequence_source_tablet->tablet_id(), 1,
                                *sequence_source_tablet->tablet_schema(),
                                UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                                PartialUpdateNewRowPolicyPB::APPEND,
                                {"k1", "v1", std::string(SEQUENCE_COL)}, false, 0, 0, "UTC", "")
                         .ok());
-    std::vector<Block> sequence_binlog_blocks;
+    std::vector<Block> sequence_changelog_blocks;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result = create_binlog_partial_update_block(
-                sequence_source_tablet->tablet_schema(), *sequence_binlog_partial_update,
+        auto block_result = create_changelog_partial_update_block(
+                sequence_source_tablet->tablet_schema(), *sequence_changelog_partial_update,
                 segment_id, /*stale_first_existing_sequence=*/true);
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        sequence_binlog_blocks.push_back(std::move(block_result).value());
+        sequence_changelog_blocks.push_back(std::move(block_result).value());
     }
     std::vector<std::pair<bool, int>> sequence_lookup_results;
     {
@@ -4019,12 +4505,12 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
         SyncPoint::CallbackGuard lookup_guard;
         sync_point->set_call_back(
                 "BaseTablet::lookup_row_key:found",
-                [sequence_source_tablet, sequence_binlog_history,
+                [sequence_source_tablet, sequence_changelog_history,
                  &sequence_lookup_results](auto&& args) {
                     auto* tablet = try_any_cast<BaseTablet*>(args[0]);
                     auto* rowset = try_any_cast<Rowset*>(args[1]);
                     if (tablet != sequence_source_tablet.get() ||
-                        rowset != sequence_binlog_history.front().get()) {
+                        rowset != sequence_changelog_history.front().get()) {
                         return;
                     }
                     sequence_lookup_results.emplace_back(try_any_cast<bool>(args[2]),
@@ -4032,14 +4518,14 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                 },
                 &lookup_guard);
         ASSERT_TRUE(record(flush_twice(
-                "mow_sequence_row_binlog_horizontal", sequence_binlog_tablet->tablet_schema(),
-                std::move(sequence_binlog_blocks), false, 0, DataWriteType::TYPE_DIRECT, false,
-                [this, sequence_source_tablet, sequence_binlog_tablet,
-                 sequence_binlog_partial_update,
-                 sequence_binlog_history](RowsetWriterContext& context) {
-                    configure_row_binlog_context(
-                            context, sequence_source_tablet, sequence_binlog_tablet,
-                            sequence_binlog_partial_update, sequence_binlog_history);
+                "mow_sequence_changelog_vertical", sequence_changelog_tablet->tablet_schema(),
+                std::move(sequence_changelog_blocks), true, 0, DataWriteType::TYPE_DIRECT, false,
+                [this, sequence_source_tablet, sequence_changelog_tablet,
+                 sequence_changelog_partial_update,
+                 sequence_changelog_history](RowsetWriterContext& context) {
+                    configure_changelog_context(
+                            context, sequence_source_tablet, sequence_changelog_tablet,
+                            sequence_changelog_partial_update, sequence_changelog_history);
                 })));
     }
     ASSERT_EQ(sequence_lookup_results.size(), 8);
@@ -4054,20 +4540,21 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
         EXPECT_EQ(sequence_lookup_results[index].second, expected_sequence_lookup_statuses[index]);
     }
     for (uint32_t segment_id = 0; segment_id < 2; ++segment_id) {
-        const auto status = verify_row_binlog_partial_update_segment(
-                sequence_binlog_tablet, "mow_sequence_row_binlog_horizontal", segment_id);
+        const auto status = verify_changelog_partial_update_segment(
+                sequence_changelog_tablet, "mow_sequence_changelog_vertical", segment_id);
         ASSERT_TRUE(status.ok()) << status;
     }
 
-    auto before_binlog_tablets = create_binlog_tablets(22003, true, true);
-    auto before_source_tablet = before_binlog_tablets.source_tablet;
-    auto before_binlog_tablet = before_binlog_tablets.binlog_tablet;
+    auto before_changelog_tablets = create_changelog_tablets(22003, true, true);
+    auto before_source_tablet = before_changelog_tablets.source_tablet;
+    auto before_changelog_tablet = before_changelog_tablets.changelog_tablet;
     ASSERT_NE(before_source_tablet, nullptr);
-    ASSERT_NE(before_binlog_tablet, nullptr);
-    auto before_binlog_history_result =
+    ASSERT_NE(before_changelog_tablet, nullptr);
+    auto before_changelog_history_result =
             write_mow_history(before_source_tablet, before_source_tablet->tablet_schema(), 31006);
-    ASSERT_TRUE(before_binlog_history_result.has_value()) << before_binlog_history_result.error();
-    std::vector<RowsetSharedPtr> before_binlog_history {before_binlog_history_result.value()};
+    ASSERT_TRUE(before_changelog_history_result.has_value())
+            << before_changelog_history_result.error();
+    std::vector<RowsetSharedPtr> before_changelog_history {before_changelog_history_result.value()};
     auto before_upsert_info = std::make_shared<PartialUpdateInfo>();
     ASSERT_TRUE(before_upsert_info
                         ->init(before_source_tablet->tablet_id(), 1,
@@ -4075,66 +4562,45 @@ TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndRowBinlogPathsKeepThei
                                UniqueKeyUpdateModePB::UPSERT, PartialUpdateNewRowPolicyPB::APPEND,
                                {}, false, 0, 0, "UTC", "")
                         .ok());
-    std::vector<Block> before_binlog_blocks;
-    for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result =
-                create_integer_tablet_block(before_source_tablet->tablet_schema(), segment_id,
-                                            {.include_existing_key_delete = true});
-        ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        before_binlog_blocks.push_back(std::move(block_result).value());
-    }
-    auto before_result = flush_twice(
-            "mow_row_binlog_before", before_binlog_tablet->tablet_schema(), before_binlog_blocks,
-            false, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, before_source_tablet, before_binlog_tablet, before_upsert_info,
-             before_binlog_history](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, before_source_tablet, before_binlog_tablet,
-                                             before_upsert_info, before_binlog_history, true);
-            });
-    ASSERT_TRUE(before_result.has_value()) << before_result.error();
-    for (uint32_t segment_id = 0; segment_id < 2; ++segment_id) {
-        const auto status = verify_row_binlog_before_segment(
-                before_binlog_tablet, segment_id, {.case_name = "mow_row_binlog_before"});
-        ASSERT_TRUE(status.ok()) << status;
-    }
-
     // The BEFORE columns are the one group the derive builds itself instead of
-    // handing through as COW pointers, so they get the vertical writer too.
-    std::vector<Block> before_binlog_blocks_vertical;
+    // handing through as COW pointers.
+    std::vector<Block> before_changelog_blocks_vertical;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
         auto block_result =
                 create_integer_tablet_block(before_source_tablet->tablet_schema(), segment_id,
                                             {.include_existing_key_delete = true});
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        before_binlog_blocks_vertical.push_back(std::move(block_result).value());
+        before_changelog_blocks_vertical.push_back(std::move(block_result).value());
     }
     auto before_vertical_result = flush_twice(
-            "mow_row_binlog_before_vertical", before_binlog_tablet->tablet_schema(),
-            before_binlog_blocks_vertical, true, 0, DataWriteType::TYPE_DIRECT, false,
-            [this, before_source_tablet, before_binlog_tablet, before_upsert_info,
-             before_binlog_history](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, before_source_tablet, before_binlog_tablet,
-                                             before_upsert_info, before_binlog_history, true);
+            "mow_changelog_before_vertical", before_changelog_tablet->tablet_schema(),
+            before_changelog_blocks_vertical, true, 0, DataWriteType::TYPE_DIRECT, false,
+            [this, before_source_tablet, before_changelog_tablet, before_upsert_info,
+             before_changelog_history](RowsetWriterContext& context) {
+                configure_changelog_context(context, before_source_tablet, before_changelog_tablet,
+                                            before_upsert_info, before_changelog_history, true);
             });
     ASSERT_TRUE(before_vertical_result.has_value()) << before_vertical_result.error();
     for (uint32_t segment_id = 0; segment_id < 2; ++segment_id) {
-        const auto status = verify_row_binlog_before_segment(
-                before_binlog_tablet, segment_id, {.case_name = "mow_row_binlog_before_vertical"});
+        const auto status =
+                verify_changelog_before_segment(before_changelog_tablet, segment_id,
+                                                {.case_name = "mow_changelog_before_vertical"});
         ASSERT_TRUE(status.ok()) << status;
     }
 
-    std::vector<Block> compacted_binlog_blocks;
+    std::vector<Block> compacted_changelog_blocks;
     for (int segment_id = 0; segment_id < 2; ++segment_id) {
-        auto block_result = create_integer_tablet_block(
-                plain_binlog_tablet->tablet_schema(), segment_id, {.include_binlog_columns = true});
+        auto block_result =
+                create_integer_tablet_block(plain_changelog_tablet->tablet_schema(), segment_id,
+                                            {.include_changelog_columns = true});
         ASSERT_TRUE(block_result.has_value()) << block_result.error();
-        compacted_binlog_blocks.push_back(std::move(block_result).value());
+        compacted_changelog_blocks.push_back(std::move(block_result).value());
     }
     ASSERT_TRUE(record(flush_twice(
-            "compacted_row_binlog_horizontal", plain_binlog_tablet->tablet_schema(),
-            std::move(compacted_binlog_blocks), false, 0, DataWriteType::TYPE_COMPACTION, false,
-            [this, plain_source_tablet, plain_binlog_tablet](RowsetWriterContext& context) {
-                configure_row_binlog_context(context, plain_source_tablet, plain_binlog_tablet);
+            "compacted_changelog_vertical", plain_changelog_tablet->tablet_schema(),
+            std::move(compacted_changelog_blocks), true, 0, DataWriteType::TYPE_COMPACTION, false,
+            [this, plain_source_tablet, plain_changelog_tablet](RowsetWriterContext& context) {
+                configure_changelog_context(context, plain_source_tablet, plain_changelog_tablet);
             })));
 }
 

@@ -17,10 +17,17 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.HashDistributionInfo;
+import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
@@ -29,27 +36,47 @@ import org.apache.doris.nereids.rules.RulePromise;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.implementation.AggregateStrategies;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Ln;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate.PushDownAggOp;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanConstructor;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 
 public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSupported {
@@ -139,14 +166,41 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
     }
 
     @Test
-    public void testNullableFileCountDoesNotUseV1StorageLayerAggregate() {
+    public void testNullableFileCountIgnoresDeprecatedScannerOption() {
         LogicalAggregate<LogicalFileScan> aggregate = newNullableFileCountAggregate();
         CascadesContext context = MemoTestUtils.createCascadesContext(aggregate);
         context.getConnectContext().getSessionVariable().enableFileScannerV2 = false;
 
         PlanChecker.from(context)
                 .applyImplementation(storageLayerAggregateWithoutProjectForFileScan())
-                .nonMatch(physicalStorageLayerAggregate());
+                .matches(logicalAggregate(
+                        physicalStorageLayerAggregate().when(agg -> agg.getAggOp() == PushDownAggOp.COUNT
+                                && agg.getCountArgumentExprIds().equals(
+                                        ImmutableList.of(aggregate.child().getOutput().get(0).getExprId())))));
+    }
+
+    @Test
+    public void testFileCountStarKeepsInputsOfRetainedAssertions() {
+        LogicalFileScan scan = newFileScan(Type.BOOLEAN, false);
+        Alias assertion = new Alias(new AssertTrue(scan.getOutput().get(0),
+                new VarcharLiteral("expected true")), "checked");
+        Rule rule = new AggregateStrategies().buildRules().stream()
+                .filter(r -> r.getRuleType() == RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT_FOR_FILE_SCAN)
+                .findFirst().get();
+        for (boolean retained : new boolean[] {true, false}) {
+            LogicalProject<LogicalFileScan> project = new LogicalProject<>(
+                    ImmutableList.of(retained ? assertion : scan.getOutput().get(0)), scan);
+            LogicalAggregate<LogicalProject<LogicalFileScan>> count = new LogicalAggregate<>(
+                    Collections.emptyList(), ImmutableList.of(new Alias(new Count(), "count_star")),
+                    true, Optional.empty(), project);
+            PlanChecker checker = PlanChecker.from(MemoTestUtils.createCascadesContext(count))
+                    .applyImplementation(rule);
+            if (retained) {
+                checker.nonMatch(physicalStorageLayerAggregate());
+            } else {
+                checker.matches(logicalAggregate(logicalProject(physicalStorageLayerAggregate())));
+            }
+        }
     }
 
     @Test
@@ -165,7 +219,15 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
     }
 
     private LogicalAggregate<LogicalFileScan> newNullableFileCountAggregate() {
-        Column nullableColumn = new Column("value", Type.INT, true);
+        LogicalFileScan fileScan = newFileScan(Type.INT, true);
+        return new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(fileScan.getOutput().get(0)), "count")),
+                true, Optional.empty(), fileScan);
+    }
+
+    private LogicalFileScan newFileScan(Type type, boolean nullable) {
+        Column nullableColumn = new Column("value", type, nullable);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any()))
                 .thenReturn(SelectedPartitions.NOT_PRUNED);
@@ -181,13 +243,108 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
         Mockito.when(database.getCatalog()).thenReturn(catalog);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.when(table.getDatabase()).thenReturn(database);
-        LogicalFileScan fileScan = new LogicalFileScan(new RelationId(1), table,
+        return new LogicalFileScan(new RelationId(1), table,
                 ImmutableList.of("catalog", "db"), Collections.emptyList(),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
-        return new LogicalAggregate<>(
-                Collections.emptyList(),
-                ImmutableList.of(new Alias(new Count(fileScan.getOutput().get(0)), "count")),
-                true, Optional.empty(), fileScan);
+    }
+
+    @Test
+    public void testFileMinMaxUnsafeCast() {
+        for (boolean projected : new boolean[] {false, true}) {
+            for (boolean nullable : new boolean[] {false, true}) {
+                for (boolean strict : new boolean[] {false, true}) {
+                    checkFileMinMaxCast(Type.BIGINT, IntegerType.INSTANCE, nullable, projected, strict, false);
+                    checkFileMinMaxCast(Type.DOUBLE, IntegerType.INSTANCE, nullable, projected, strict, false);
+                    checkFileMinMaxCast(DecimalV3Type.createDecimalV3Type(3, 2).toCatalogDataType(),
+                            DecimalV3Type.createDecimalV3Type(2, 1), nullable, projected, strict, false);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testFileMinMaxSafeCast() {
+        for (boolean projected : new boolean[] {false, true}) {
+            for (boolean nullable : new boolean[] {false, true}) {
+                checkFileMinMaxCast(Type.INT, BigIntType.INSTANCE, nullable, projected, false, true);
+                checkFileMinMaxCast(Type.INT, DoubleType.INSTANCE, nullable, projected, false, true);
+                checkFileMinMaxCast(DecimalV3Type.createDecimalV3Type(3, 2).toCatalogDataType(),
+                        DecimalV3Type.createDecimalV3Type(4, 2), nullable, projected, false, true);
+            }
+        }
+    }
+
+    @Test
+    public void testFileMinMaxFloatingCast() {
+        for (boolean projected : new boolean[] {false, true}) {
+            for (boolean nullable : new boolean[] {false, true}) {
+                for (boolean strict : new boolean[] {false, true}) {
+                    checkFileMinMaxCast(Type.DOUBLE, FloatType.INSTANCE, nullable, projected, strict, false);
+                    checkFileMinMaxCast(Type.FLOAT, DoubleType.INSTANCE, nullable, projected, strict, false);
+                    checkFileMinMaxCast(DecimalV3Type.createDecimalV3TypeNotCheck256(76, 60).toCatalogDataType(),
+                            FloatType.INSTANCE, nullable, projected, strict, false);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testOlapMinMaxCast() {
+        for (boolean projected : new boolean[] {false, true}) {
+            for (boolean nullable : new boolean[] {false, true}) {
+                for (boolean strict : new boolean[] {false, true}) {
+                    checkOlapMinMaxCast(Type.BIGINT, IntegerType.INSTANCE, nullable, projected, strict, false);
+                    checkOlapMinMaxCast(Type.DOUBLE, FloatType.INSTANCE, nullable, projected, strict, false);
+                    checkOlapMinMaxCast(Type.INT, BigIntType.INSTANCE, nullable, projected, strict, true);
+                }
+            }
+        }
+    }
+
+    private void checkOlapMinMaxCast(Type sourceType, DataType targetType, boolean nullable,
+            boolean projected, boolean strict, boolean expectedPushdown) {
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(1, "cast_table", 0);
+        scan.getTable().getFullSchema().get(0).setType(sourceType);
+        scan.getTable().getFullSchema().get(0).setIsAllowNull(nullable);
+        checkMinMaxCast(scan, targetType, projected, strict, expectedPushdown);
+    }
+
+    private void checkFileMinMaxCast(Type sourceType, DataType targetType, boolean nullable,
+            boolean projected, boolean strict, boolean expectedPushdown) {
+        checkMinMaxCast(newFileScan(sourceType, nullable), targetType, projected, strict, expectedPushdown);
+    }
+
+    private void checkMinMaxCast(LogicalRelation scan, DataType targetType,
+            boolean projected, boolean strict, boolean expectedPushdown) {
+        Expression argument = new Cast(scan.getOutput().get(0), targetType, true, strict);
+        Plan child = scan;
+        RuleType ruleType = scan instanceof LogicalFileScan
+                ? RuleType.STORAGE_LAYER_AGGREGATE_WITHOUT_PROJECT_FOR_FILE_SCAN
+                : RuleType.STORAGE_LAYER_AGGREGATE_WITHOUT_PROJECT;
+        if (projected) {
+            Alias alias = new Alias(argument, "cast_value");
+            child = new LogicalProject<>(ImmutableList.of(alias), scan);
+            argument = alias.toSlot();
+            ruleType = scan instanceof LogicalFileScan
+                    ? RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT_FOR_FILE_SCAN
+                    : RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT;
+        }
+        LogicalAggregate<Plan> aggregate = new LogicalAggregate<>(Collections.emptyList(),
+                ImmutableList.of(new Alias(new Min(argument), "min"), new Alias(new Max(argument), "max")),
+                true, Optional.empty(), child);
+        CascadesContext context = MemoTestUtils.createCascadesContext(aggregate);
+        context.getConnectContext().getSessionVariable().enableStrictCast = strict;
+        RuleType selectedRuleType = ruleType;
+        Rule rule = new AggregateStrategies().buildRules().stream()
+                .filter(candidate -> candidate.getRuleType() == selectedRuleType).findFirst().get();
+        PlanChecker checker = PlanChecker.from(context).applyImplementation(rule);
+        if (expectedPushdown) {
+            checker.matches(projected
+                    ? logicalAggregate(logicalProject(physicalStorageLayerAggregate()))
+                    : logicalAggregate(physicalStorageLayerAggregate()));
+        } else {
+            checker.nonMatch(physicalStorageLayerAggregate());
+        }
     }
 
     @Override
@@ -260,6 +417,31 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
     }
 
     @Test
+    public void testCountOnIndexRejectsIsNullOnProjectedCountSlot() {
+        LogicalOlapScan olapScan = PlanConstructor.newLogicalOlapScan(2, "count_alias", 0);
+        Index invertedIndex = new Index(1L, "idx_name", ImmutableList.of("name"),
+                IndexType.INVERTED, null, "");
+        olapScan.getTable().getIndexIdToMeta().values().forEach(
+                meta -> meta.setIndexes(ImmutableList.of(invertedIndex)));
+
+        LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                ImmutableSet.of(new IsNull(olapScan.getOutput().get(1))), olapScan);
+        LogicalProject<LogicalFilter<LogicalOlapScan>> project = new LogicalProject<>(
+                ImmutableList.of(new Alias(olapScan.getOutput().get(1), "x")), filter);
+        LogicalAggregate<LogicalProject<LogicalFilter<LogicalOlapScan>>> aggregate = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(project.getOutput().get(0)), "count_x"),
+                        new Alias(new Count(), "count_star")),
+                true, Optional.empty(), project);
+        CascadesContext context = MemoTestUtils.createCascadesContext(aggregate);
+        context.getConnectContext().getSessionVariable().setEnablePushDownCountOnIndex(true);
+
+        PlanChecker.from(context)
+                .applyImplementation(countOnIndex())
+                .matches(logicalAggregate(logicalProject(logicalFilter(logicalOlapScan()))));
+    }
+
+    @Test
     void testProjectionCheck() {
         LogicalOlapScan olapScan = PlanConstructor.newLogicalOlapScan(1, "tbl", 0);
         LogicalProject<LogicalOlapScan> project = new LogicalProject<>(
@@ -285,6 +467,76 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
                 );
     }
 
+    @Test
+    void testVariantSubcolumnAndMixAggNotPushedDown() {
+        Column kCol = new Column("k", Type.INT, true, AggregateType.NONE, false, "0", "");
+        Column vCol = new Column("v", Type.VARIANT, false, AggregateType.NONE, false, null, "");
+        ImmutableList<Column> columns = ImmutableList.of(kCol, vCol);
+        HashDistributionInfo distInfo = new HashDistributionInfo(1, ImmutableList.of(kCol));
+        OlapTable table = new OlapTable(100L, "t_variant_agg", columns, KeysType.DUP_KEYS,
+                new PartitionInfo(), distInfo);
+        table.setIndexMeta(-1, "t_variant_agg", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+
+        LogicalOlapScan olapScan = new LogicalOlapScan(RelationId.createGenerator().getNextId(), table,
+                ImmutableList.of("db"));
+        SlotReference kSlot = (SlotReference) olapScan.getOutput().get(0);
+        SlotReference vSlot = (SlotReference) olapScan.getOutput().get(1);
+
+        List<String> subPath = ImmutableList.of("b");
+        LogicalOlapScan scanWithSubcol = olapScan.withColToSubPathsMap(
+                ImmutableMap.of("v", ImmutableSet.of(subPath)));
+        SlotReference scanKSlot = (SlotReference) scanWithSubcol.getOutput().get(0);
+        SlotReference scanVSlot = (SlotReference) scanWithSubcol.getOutput().get(1);
+        SlotReference vbSlot = scanWithSubcol.getSubPathToSlotMap().get(scanVSlot).get(subPath);
+        Assertions.assertNotNull(vbSlot);
+        Assertions.assertNotEquals(scanVSlot.getExprId(), vbSlot.getExprId());
+        Assertions.assertTrue(vbSlot.nullable());
+        LogicalProject<LogicalOlapScan> projectSubcol = new LogicalProject<>(
+                ImmutableList.of(new Alias(vbSlot, "vb"), scanKSlot), scanWithSubcol);
+
+        // COUNT(v['b']) on VARIANT NOT NULL must not push COUNT because subcolumn slot is nullable.
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> countSubcolAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(projectSubcol.getOutput().get(0)), "cnt_vb")),
+                true, Optional.empty(), projectSubcol);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(countSubcolAgg))
+                .applyImplementation(storageLayerAggregateWithProject())
+                .nonMatch(physicalStorageLayerAggregate());
+
+        // MIN(k), COUNT(v['b']) must not push MIX on VARIANT subcolumn.
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> mixSubcolAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(
+                        new Alias(new Min(projectSubcol.getOutput().get(1)), "min_k"),
+                        new Alias(new Count(projectSubcol.getOutput().get(0)), "cnt_vb")),
+                true, Optional.empty(), projectSubcol);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(mixSubcolAgg))
+                .applyImplementation(storageLayerAggregateWithProject())
+                .nonMatch(physicalStorageLayerAggregate());
+
+        // MIN(k), COUNT(v) on VARIANT NOT NULL must not push MIX because VARIANT has no zone map.
+        LogicalAggregate<LogicalOlapScan> mixRootAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(
+                        new Alias(new Min(kSlot), "min_k"),
+                        new Alias(new Count(vSlot), "cnt_v")),
+                true, Optional.empty(), olapScan);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(mixRootAgg))
+                .applyImplementation(storageLayerAggregateWithoutProject())
+                .nonMatch(physicalStorageLayerAggregate());
+
+        // COUNT(v) on VARIANT NOT NULL root can still push COUNT.
+        LogicalAggregate<LogicalOlapScan> countRootAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(vSlot), "cnt_v")),
+                true, Optional.empty(), olapScan);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(countRootAgg))
+                .applyImplementation(storageLayerAggregateWithoutProject())
+                .matches(logicalAggregate(
+                        physicalStorageLayerAggregate().when(a -> a.getAggOp() == PushDownAggOp.COUNT)));
+    }
+
     private Rule storageLayerAggregateWithoutProject() {
         return new AggregateStrategies().buildRules()
                 .stream()
@@ -306,6 +558,14 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
         return new AggregateStrategies().buildRules()
                 .stream()
                 .filter(rule -> rule.getRuleType() == RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT)
+                .findFirst()
+                .get();
+    }
+
+    private Rule countOnIndex() {
+        return new AggregateStrategies().buildRules()
+                .stream()
+                .filter(rule -> rule.getRuleType() == RuleType.COUNT_ON_INDEX)
                 .findFirst()
                 .get();
     }

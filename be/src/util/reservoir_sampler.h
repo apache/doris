@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <pdqsort.h>
-
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -30,6 +28,7 @@
 #include "core/pod_array_fwd.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -329,6 +328,8 @@ public:
         rng.seed(123456);
     }
 
+    bool empty() const { return total_values == 0; }
+
     double quantileInterpolated(double level) {
         if (samples.empty()) {
             return std::numeric_limits<double>::quiet_NaN();
@@ -454,7 +455,7 @@ private:
             return;
         }
         sorted = true;
-        pdqsort(samples.begin(), samples.end(), std::less<double>());
+        doris::sort(samples.begin(), samples.end(), std::less<double>());
     }
 };
 

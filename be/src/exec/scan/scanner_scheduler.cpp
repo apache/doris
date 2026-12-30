@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -32,8 +33,8 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "exec/operator/scan_operator.h"
 #include "exec/pipeline/pipeline_task.h"
-#include "exec/scan/file_scanner.h"
 #include "exec/scan/olap_scanner.h" // IWYU pragma: keep
 #include "exec/scan/scan_node.h"
 #include "exec/scan/scanner.h"
@@ -75,17 +76,7 @@ Status ScannerScheduler::submit(std::shared_ptr<ScannerContext> ctx,
     TabletStorageType type = scanner_delegate->_scanner->get_storage_type();
     auto sumbit_task = [&]() {
         auto work_func = [scanner_ref = scan_task, ctx]() {
-            auto status = [&] {
-                RETURN_IF_CATCH_EXCEPTION(_scanner_scan(ctx, scanner_ref));
-                return Status::OK();
-            }();
-
-            if (!status.ok()) {
-                scanner_ref->set_status(status);
-                ctx->push_back_scan_task(scanner_ref);
-                return true;
-            }
-            return scanner_ref->is_eos();
+            return execute_scan_task(ctx, scanner_ref);
         };
         SimplifiedScanTask simple_scan_task = {work_func, ctx, scan_task};
         return this->submit_scan_task(simple_scan_task);
@@ -94,14 +85,31 @@ Status ScannerScheduler::submit(std::shared_ptr<ScannerContext> ctx,
     Status submit_status = sumbit_task();
     if (!submit_status.ok()) {
         // User will see TooManyTasks error. It looks like a more reasonable error.
-        Status scan_task_status = Status::TooManyTasks(
-                "Failed to submit scanner to scanner pool reason:" +
-                std::string(submit_status.msg()) + "|type:" + std::to_string(type));
+        Status scan_task_status =
+                Status::TooManyTasks("Failed to submit scanner to scanner pool reason:" +
+                                     std::string(submit_status.msg()) +
+                                     "|type:" + std::to_string(static_cast<int>(type)));
         scan_task->set_status(scan_task_status);
         return scan_task_status;
     }
 
     return Status::OK();
+}
+
+bool ScannerScheduler::execute_scan_task(const std::shared_ptr<ScannerContext>& ctx,
+                                         const std::shared_ptr<ScanTask>& scan_task) {
+    // Both schedulers admit tasks differently, but exceptions must always become a completed task
+    // so the operator observes the error and releases the task's in-flight concurrency slot.
+    auto status = [&] {
+        RETURN_IF_CATCH_EXCEPTION(_scanner_scan(ctx, scan_task));
+        return Status::OK();
+    }();
+    if (!status.ok()) {
+        scan_task->set_status(status);
+        ctx->push_completed_scan_task(scan_task);
+        return true;
+    }
+    return scan_task->is_eos();
 }
 
 void handle_reserve_memory_failure(RuntimeState* state, std::shared_ptr<ScannerContext> ctx,
@@ -154,7 +162,7 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 #ifndef __APPLE__
     // The configuration item is used to lower the priority of the scanner thread,
     // typically employed to ensure CPU scheduling for write operations.
-    if (config::scan_thread_nice_value != 0 && scanner->get_name() != FileScanner::NAME) {
+    if (config::scan_thread_nice_value != 0) {
         Thread::set_thread_nice_value();
     }
 #endif
@@ -176,6 +184,7 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
     Status status = Status::OK();
     bool eos = false;
+    scan_task->resource_wait = false;
     auto append_late_arrival_runtime_filter = [&] {
         Status rf_status = scanner->try_append_late_arrival_runtime_filter();
         if (!rf_status.ok()) {
@@ -184,11 +193,15 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         }
     };
 
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            RuntimeState* state = ctx->state(); DCHECK(nullptr != state);
+    try {
+        auto scan = [&] {
+            RuntimeState* state = ctx->state();
+            DCHECK(nullptr != state);
             // scanner->open may alloc plenty amount of memory(read blocks of data),
             // so better to also check low memory and clear free blocks here.
-            if (ctx->low_memory_mode()) { ctx->clear_free_blocks(); }
+            if (ctx->low_memory_mode()) {
+                ctx->clear_free_blocks();
+            }
 
             if (scanner->is_pruned_by_runtime_filter()) {
                 if (!scanner->is_open()) {
@@ -222,10 +235,14 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                 scanner->set_opened();
             }
 
-            if (!eos) { append_late_arrival_runtime_filter(); }
+            if (!eos) {
+                append_late_arrival_runtime_filter();
+            }
 
             // After processing late RFs, check whether this scanner's scan range was pruned.
-            if (!eos && scanner->is_pruned_by_runtime_filter()) { eos = true; }
+            if (!eos && scanner->is_pruned_by_runtime_filter()) {
+                eos = true;
+            }
 
             size_t raw_bytes_threshold = config::doris_scanner_row_bytes;
             if (ctx->low_memory_mode()) {
@@ -237,7 +254,9 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
             bool first_read = true;
             int64_t limit = scanner->limit();
-            if (UNLIKELY(ctx->done())) { eos = true; } else if (!eos) {
+            if (UNLIKELY(ctx->done())) {
+                eos = true;
+            } else if (!eos) {
                 do {
                     DEFER_RELEASE_RESERVED();
                     BlockUPtr free_block;
@@ -264,6 +283,17 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                     // We got a new created block or a reused block.
                     status = scanner->get_block_after_projects(state, free_block.get(), &eos);
                     first_read = false;
+                    if (status.is<ErrorCode::NEED_SEND_AGAIN>()) {
+                        // A pool waiter must release this worker so a queued lease holder can
+                        // resume (including a workload group with just one scan thread).
+                        // The reader retains its split/deadline and produced no output to publish.
+                        DCHECK_EQ(free_block->rows(), 0);
+                        scan_task->resource_wait = true;
+                        ctx->inc_block_usage(free_block->allocated_bytes());
+                        scan_task->cached_block = std::move(free_block);
+                        status = Status::OK();
+                        break;
+                    }
                     if (!status.ok()) {
                         LOG(WARNING) << "Scan thread read Scanner failed: " << status.to_string();
                         break;
@@ -296,12 +326,13 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                     }
                 } while (false);
             }
-
-            if (UNLIKELY(!status.ok())) {
-                scan_task->set_status(status);
-                eos = true;
-            },
-            status);
+        };
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(scan(), status);
+    } catch (const std::exception& e) {
+        // The macro only handles doris::Exception. Deferred expression cloning can
+        // throw std::bad_alloc, e.g. when resizing the projection vector.
+        status = Status::InternalError("Catch std::exception: {}", e.what());
+    }
 
     if (UNLIKELY(!status.ok())) {
         scan_task->set_status(status);
@@ -324,7 +355,7 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
             "{}, eos: {}, status: {}",
             ctx->ctx_id, ctx->num_scheduled_scanners(), eos, status.to_string());
 
-    ctx->push_back_scan_task(scan_task);
+    ctx->push_completed_scan_task(scan_task);
 }
 // NOLINTEND(readability-function-cognitive-complexity,readability-function-size)
 

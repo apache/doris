@@ -188,8 +188,7 @@ public class MetaServiceProxy {
         String address = Config.meta_service_endpoint;
         address = address.replaceAll("^[\"']|[\"']$", "");
         MetaServiceClient service = serviceMap.get(address);
-        if (service != null && service.isNormalState() && !service.isConnectionAgeExpired()
-                && service.isUsingLatestChannelConfig()) {
+        if (service != null && service.isNormalState() && !service.isConnectionAgeExpired()) {
             return service;
         }
 
@@ -209,11 +208,6 @@ public class MetaServiceProxy {
                 service = null;
             }
             if (service != null && service.isConnectionAgeExpired()) {
-                serviceMap.remove(address);
-                removedClient = service;
-                service = null;
-            }
-            if (service != null && !service.isUsingLatestChannelConfig()) {
                 serviceMap.remove(address);
                 removedClient = service;
                 service = null;
@@ -243,6 +237,12 @@ public class MetaServiceProxy {
 
         public <Response> Response executeRequest(String methodName, Function<MetaServiceClient, Response> function,
                 Function<Response, Cloud.MetaServiceResponseStatus> statusExtractor) throws RpcException {
+            return executeRequest(methodName, function, statusExtractor, true);
+        }
+
+        public <Response> Response executeRequest(String methodName, Function<MetaServiceClient, Response> function,
+                Function<Response, Cloud.MetaServiceResponseStatus> statusExtractor, boolean retryRpcFailure)
+                throws RpcException {
             long maxRetries = Config.meta_service_rpc_retry_cnt;
             for (long tried = 1; tried <= maxRetries; tried++) {
                 MetaServiceClient client = null;
@@ -280,7 +280,7 @@ public class MetaServiceProxy {
                         default:
                             shouldRetry = false;
                     }
-                    if (!shouldRetry || tried >= maxRetries) {
+                    if (!retryRpcFailure || !shouldRetry || tried >= maxRetries) {
                         throw new RpcException("", sre.getMessage(), sre);
                     }
                 } catch (RpcException e) {
@@ -288,7 +288,7 @@ public class MetaServiceProxy {
                 } catch (Exception e) {
                     requestFailed = true;
                     LOG.warn("failed to request meta servive trycnt {}", tried, e);
-                    if (tried >= maxRetries) {
+                    if (!retryRpcFailure || tried >= maxRetries) {
                         throw new RpcException("", e.getMessage(), e);
                     }
                 } finally {
@@ -318,6 +318,12 @@ public class MetaServiceProxy {
      */
     private <Response> Response executeWithMetrics(String methodName, Function<MetaServiceClient, Response> function,
             Function<Response, Cloud.MetaServiceResponseStatus> statusExtractor) throws RpcException {
+        return executeWithMetrics(methodName, function, statusExtractor, true);
+    }
+
+    private <Response> Response executeWithMetrics(String methodName, Function<MetaServiceClient, Response> function,
+            Function<Response, Cloud.MetaServiceResponseStatus> statusExtractor, boolean retryRpcFailure)
+            throws RpcException {
         long startTime = System.currentTimeMillis();
         if (MetricRepo.isInit && Config.isCloudMode()) {
             CloudMetrics.META_SERVICE_RPC_ALL_TOTAL.increase(1L);
@@ -325,7 +331,7 @@ public class MetaServiceProxy {
         }
 
         try {
-            Response response = w.executeRequest(methodName, function, statusExtractor);
+            Response response = w.executeRequest(methodName, function, statusExtractor, retryRpcFailure);
             if (MetricRepo.isInit && Config.isCloudMode()) {
                 CloudMetrics.META_SERVICE_RPC_LATENCY.getOrAdd(methodName)
                         .update(System.currentTimeMillis() - startTime);
@@ -421,7 +427,7 @@ public class MetaServiceProxy {
     public Cloud.CommitTxnResponse commitTxn(Cloud.CommitTxnRequest request)
             throws RpcException {
         return executeWithMetrics("commitTxn", (client) -> client.commitTxn(request),
-                Cloud.CommitTxnResponse::getStatus);
+                Cloud.CommitTxnResponse::getStatus, !request.hasCommitTso() || request.getCommitTso() <= 0);
     }
 
     public Cloud.AbortTxnResponse abortTxn(Cloud.AbortTxnRequest request)
@@ -468,6 +474,12 @@ public class MetaServiceProxy {
             throws RpcException {
         return executeWithMetrics("checkTxnConflict", (client) -> client.checkTxnConflict(request),
                 Cloud.CheckTxnConflictResponse::getStatus);
+    }
+
+    public Cloud.AdvanceTsoFenceResponse advanceTsoFence(Cloud.AdvanceTsoFenceRequest request)
+            throws RpcException {
+        return executeWithMetrics("advanceTsoFence", (client) -> client.advanceTsoFence(request),
+                Cloud.AdvanceTsoFenceResponse::getStatus);
     }
 
     public Cloud.CleanTxnLabelResponse cleanTxnLabel(Cloud.CleanTxnLabelRequest request)
@@ -518,51 +530,6 @@ public class MetaServiceProxy {
     public Cloud.GetTabletStatsResponse getTabletStats(Cloud.GetTabletStatsRequest request) throws RpcException {
         return executeWithMetrics("getTabletStats", (client) -> client.getTabletStats(request),
                 Cloud.GetTabletStatsResponse::getStatus);
-    }
-
-    public Cloud.CreateStageResponse createStage(Cloud.CreateStageRequest request) throws RpcException {
-        return executeWithMetrics("createStage", (client) -> client.createStage(request),
-                Cloud.CreateStageResponse::getStatus);
-    }
-
-    public Cloud.GetStageResponse getStage(Cloud.GetStageRequest request) throws RpcException {
-        return executeWithMetrics("getStage", (client) -> client.getStage(request), Cloud.GetStageResponse::getStatus);
-    }
-
-    public Cloud.DropStageResponse dropStage(Cloud.DropStageRequest request) throws RpcException {
-        return executeWithMetrics("dropStage", (client) -> client.dropStage(request),
-                Cloud.DropStageResponse::getStatus);
-    }
-
-    public Cloud.GetIamResponse getIam(Cloud.GetIamRequest request) throws RpcException {
-        return executeWithMetrics("getIam", (client) -> client.getIam(request), Cloud.GetIamResponse::getStatus);
-    }
-
-    public Cloud.BeginCopyResponse beginCopy(Cloud.BeginCopyRequest request) throws RpcException {
-        return executeWithMetrics("beginCopy", (client) -> client.beginCopy(request),
-                Cloud.BeginCopyResponse::getStatus);
-    }
-
-    public Cloud.FinishCopyResponse finishCopy(Cloud.FinishCopyRequest request) throws RpcException {
-        return executeWithMetrics("finishCopy", (client) -> client.finishCopy(request),
-                Cloud.FinishCopyResponse::getStatus);
-    }
-
-    public Cloud.GetCopyJobResponse getCopyJob(Cloud.GetCopyJobRequest request) throws RpcException {
-        return executeWithMetrics("getCopyJob", (client) -> client.getCopyJob(request),
-                Cloud.GetCopyJobResponse::getStatus);
-    }
-
-    public Cloud.GetCopyFilesResponse getCopyFiles(Cloud.GetCopyFilesRequest request)
-            throws RpcException {
-        return executeWithMetrics("getCopyFiles", (client) -> client.getCopyFiles(request),
-                Cloud.GetCopyFilesResponse::getStatus);
-    }
-
-    public Cloud.FilterCopyFilesResponse filterCopyFiles(Cloud.FilterCopyFilesRequest request)
-            throws RpcException {
-        return executeWithMetrics("filterCopyFiles", (client) -> client.filterCopyFiles(request),
-                Cloud.FilterCopyFilesResponse::getStatus);
     }
 
     public Cloud.AlterClusterResponse alterCluster(Cloud.AlterClusterRequest request)
@@ -650,8 +617,8 @@ public class MetaServiceProxy {
                 Cloud.GetPrepareTxnByCoordinatorResponse::getStatus);
     }
 
-    public Cloud.CreateInstanceResponse createInstance(Cloud.CreateInstanceRequest request) throws RpcException {
-        return executeWithMetrics("createInstance", (client) -> client.createInstance(request),
+    public Cloud.CreateInstanceResponse bootstrapInstance(Cloud.BootstrapInstanceRequest request) throws RpcException {
+        return executeWithMetrics("bootstrapInstance", (client) -> client.bootstrapInstance(request),
                 Cloud.CreateInstanceResponse::getStatus);
     }
 

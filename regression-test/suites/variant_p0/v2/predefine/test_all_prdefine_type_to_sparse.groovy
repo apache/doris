@@ -16,15 +16,16 @@
 // under the License.
 
 suite("test_all_prdefine_type_to_sparse", "p0,nonConcurrent") {
-    setFeConfigTemporary([enable_variant_v2: true]) {
-    assertTrue(getFeConfig("enable_variant_v2").toBoolean())
     def variantV2Function = "parse_to_variant"
 
     sql """ set describe_extend_variant_column = true """
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_doc_mode = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
 
     def tableName = "test_all_prdefine_type_to_sparse"
     sql "DROP TABLE IF EXISTS ${tableName}"
+    // typed paths to sparse is internal: only the session variable sets it
+    sql "set debug_variant_enable_typed_paths_to_sparse = true"
     sql """
         CREATE TABLE ${tableName} (
         `id` bigint NOT NULL,
@@ -64,14 +65,14 @@ suite("test_all_prdefine_type_to_sparse", "p0,nonConcurrent") {
                 'array_ipv4_*':array<ipv4>,
                 'array_ipv6_*':array<ipv6>,
                 properties (
-                    "variant_enable_typed_paths_to_sparse" = "true",
                     "variant_max_subcolumns_count" = "1",
-                    "variant_sparse_hash_shard_count" = "3"
+                    "variant_doc_hash_shard_count" = "3"
                 )
             > NOT NULL
     ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1 PROPERTIES ( "replication_allocation" = "tag.location.default: 1", "disable_auto_compaction" = "true")
 
     """
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
 
     sql """
          INSERT INTO ${tableName} VALUES
@@ -367,11 +368,10 @@ suite("test_all_prdefine_type_to_sparse", "p0,nonConcurrent") {
 
     check_table();
 
-    sql """ insert into ${tableName}  values (616, ${variantV2Function}('{"other_1": "1"}')),(617, ${variantV2Function}('{"other_1": "2"}')),(618, ${variantV2Function}('{"other_1": "3"}')),(619, ${variantV2Function}('{"other_1": "4"}')),(620, ${variantV2Function}('{"other_1": "5"}')),(621, ${variantV2Function}('{"other_1": "6"}')),(622, ${variantV2Function}('{"other_1": "7"}')),(623, ${variantV2Function}('{"other_1": "8"}')),(624, ${variantV2Function}('{"other_1": "9"}')),(625, ${variantV2Function}('{"other_1": "10"}')),
-    (626, ${variantV2Function}('{"other_1": "11"}')),(627, ${variantV2Function}('{"other_1": "12"}')),(628, ${variantV2Function}('{"other_1": "13"}')),(629, ${variantV2Function}('{"other_1": "14"}')),(630, ${variantV2Function}('{"other_1": "15"}')),(631, ${variantV2Function}('{"other_1": "16"}')),(632, ${variantV2Function}('{"other_1": "17"}')),(633, ${variantV2Function}('{"other_1": "18"}')),(634, ${variantV2Function}('{"other_1": "19"}')),(635, ${variantV2Function}('{"other_1": "20"}')),
-    (636, ${variantV2Function}('{"other_1": "21"}')),(637, ${variantV2Function}('{"other_1": "22"}')),(638, ${variantV2Function}('{"other_1": "23"}')),(639, ${variantV2Function}('{"other_1": "24"}')),(640, ${variantV2Function}('{"other_1": "25"}')),(641, ${variantV2Function}('{"other_1": "26"}')),(642, ${variantV2Function}('{"other_1": "27"}')),(643, ${variantV2Function}('{"other_1": "28"}')),(644, ${variantV2Function}('{"other_1": "29"}')),(645, ${variantV2Function}('{"other_1": "30"}')),
-    (646, ${variantV2Function}('{"other_1": "31"}')),(647, ${variantV2Function}('{"other_1": "32"}')),(648, ${variantV2Function}('{"other_1": "33"}')),(649, ${variantV2Function}('{"other_1": "34"}')),(650, ${variantV2Function}('{"other_1": "35"}')); """
+    sql """insert into ${tableName}
+        select number + 616, ${variantV2Function}(concat('{"other_1":"', number + 1, '"}'))
+        from numbers("number" = "35")"""
 
     check_table();
-    }
+
 }

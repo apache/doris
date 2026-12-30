@@ -22,11 +22,11 @@
 
 #include "core/column/column_vector.h"
 #include "core/column/common_column_test.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "exprs/function/cast/cast_to_decimal_test.h"
-#include "util/json/json_parser.h"
 #include "util/string_parser.hpp"
 
 namespace doris {
@@ -67,7 +67,8 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         int64_t duration_ns = 0;
         {
             SCOPED_RAW_TIMER(&duration_ns);
-            EXPECT_TRUE(fn(ctx.get(), block, {0}, 1, block.rows(), nullptr));
+            EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
+                           block.rows(), nullptr));
         }
         auto result = block.get_by_position(1).column;
         EXPECT_EQ(result->size(), orig_line_count * 10);
@@ -108,7 +109,8 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         int64_t duration_ns = 0;
         {
             SCOPED_RAW_TIMER(&duration_ns);
-            EXPECT_TRUE(fn(ctx.get(), block, {0}, 1, block.rows(), nullptr));
+            EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
+                           block.rows(), nullptr));
         }
 
         auto result = block.get_by_position(1).column;
@@ -164,7 +166,8 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         int64_t duration_ns = 0;
         {
             SCOPED_RAW_TIMER(&duration_ns);
-            EXPECT_TRUE(fn(ctx.get(), block, {0}, 1, block.rows(), nullptr));
+            EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
+                           block.rows(), nullptr));
         }
 
         auto result = block.get_by_position(1).column;

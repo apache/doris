@@ -18,16 +18,19 @@
 package org.apache.doris.load.loadv2;
 
 import org.apache.doris.catalog.TokenManager;
+import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class TokenManagerTest {
 
-    @Before
+    @BeforeEach
     public void runBefore() {
         FeConstants.runningUnitTest = true;
     }
@@ -35,18 +38,18 @@ public class TokenManagerTest {
     @Test
     public void testTokenCheck() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.start();
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token = tokenManager.acquireToken();
-        Assert.assertTrue(tokenManager.checkAuthToken(token));
+        Assertions.assertTrue(tokenManager.checkAuthToken(token));
     }
 
     @Test
     public void testSameToken() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.start();
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token1 = tokenManager.acquireToken();
         String token2 = tokenManager.acquireToken();
-        Assert.assertNotNull(token1);
-        Assert.assertEquals(token1, token2);
+        Assertions.assertNotNull(token1);
+        Assertions.assertEquals(token1, token2);
     }
 }

@@ -90,7 +90,7 @@ suite('test_manager_interface_5',"p0") {
 
             // 3. test cancel query by query id
             url = "http://${fe.Host}:${fe.HttpPort}/rest/v2/manager/query/kill/${queryid2}?is_all_node=true"
-            (code, out, err) = curl("POST", url, null, 10, context.config.jdbcUser, context.config.jdbcPassword)
+            (code, out, err) = opsPost(url, null, 10, 10, context.config.jdbcUser, context.config.jdbcPassword)
             logger.info("${out}")
             assertTrue(code == 0)
         })

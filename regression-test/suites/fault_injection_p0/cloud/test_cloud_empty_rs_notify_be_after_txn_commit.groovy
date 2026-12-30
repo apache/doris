@@ -62,7 +62,7 @@ suite("test_cloud_empty_rs_notify_be_after_txn_commit", "nonConcurrent") {
         assert detail instanceof List
         assert detail.size() == 1
         def compactionUrl = detail[0]["CompactionStatus"]
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         def tabletJson = parseJson(out.trim())
         assert tabletJson.rowsets instanceof List
         return tabletJson.rowsets

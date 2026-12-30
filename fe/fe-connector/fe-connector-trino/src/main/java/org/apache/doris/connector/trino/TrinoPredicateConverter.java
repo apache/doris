@@ -35,6 +35,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import org.apache.logging.log4j.LogManager;
@@ -44,8 +46,8 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoField;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -77,7 +79,10 @@ public class TrinoPredicateConverter {
         }
         try {
             return doConvert(expr);
-        } catch (Exception e) {
+        } catch (UnsupportedOperationException e) {
+            LOG.debug("Expression is not eligible for Trino predicate pushdown: {}", e.getMessage());
+            return TupleDomain.all();
+        } catch (RuntimeException e) {
             LOG.warn("Failed to convert expression to Trino TupleDomain: {}", e.getMessage());
             return TupleDomain.all();
         }
@@ -102,11 +107,8 @@ public class TrinoPredicateConverter {
     private TupleDomain<ColumnHandle> convertAnd(ConnectorAnd and) {
         TupleDomain<ColumnHandle> result = TupleDomain.all();
         for (ConnectorExpression child : and.getConjuncts()) {
-            try {
-                result = result.intersect(doConvert(child));
-            } catch (Exception e) {
-                LOG.warn("Failed to convert AND child: {}", e.getMessage());
-            }
+            // Let convert() discard the entire constraint if any conjunct fails.
+            result = result.intersect(doConvert(child));
         }
         return result;
     }
@@ -115,11 +117,6 @@ public class TrinoPredicateConverter {
      * Folds EVERY disjunct: {@link ConnectorOr} carries a flattened N-ary list, so reading only the
      * first two arms would silently narrow {@code a=1 OR a=2 OR a=3} down to {@code a IN (1, 2)} and
      * lose rows the source never returns (BE re-evaluation can only remove rows, never add them back).
-     *
-     * <p>Unlike {@link #convertAnd}, a failing arm is deliberately NOT caught here: skipping an AND
-     * conjunct only widens the pushed predicate, while dropping an OR arm narrows it. Letting the
-     * failure propagate makes {@link #convert} degrade to {@code TupleDomain.all()} - no pushdown at
-     * all - which is the only safe outcome. OR is all-or-nothing, matching IcebergPredicateConverter.
      */
     private TupleDomain<ColumnHandle> convertOr(ConnectorOr or) {
         List<TupleDomain<ColumnHandle>> parts = Lists.newArrayList();
@@ -138,6 +135,12 @@ public class TrinoPredicateConverter {
         String colName = extractColumnName(cmp.getLeft());
         ColumnHandle handle = columnHandleMap.get(colName);
         Type type = columnMetadataMap.get(colName).getType();
+        // Trino pads CHAR with spaces for ordering, whereas Doris compares the materialized bytes.
+        if (type instanceof CharType && cmp.getOperator() != ConnectorComparison.Operator.EQ
+                && cmp.getOperator() != ConnectorComparison.Operator.EQ_FOR_NULL
+                && cmp.getOperator() != ConnectorComparison.Operator.NE) {
+            throw new UnsupportedOperationException("CHAR ordering differs from Doris");
+        }
         Object value = convertLiteralValue(type, cmp.getRight());
 
         Domain domain;
@@ -262,36 +265,62 @@ public class TrinoPredicateConverter {
                 return (long) Float.floatToIntBits(((Number) value).floatValue());
             case "DoubleType":
                 return ((Number) value).doubleValue();
-            case "ShortDecimalType": {
-                BigDecimal bd = toBigDecimal(value);
-                int scale = type.getTypeParameters().isEmpty()
-                        ? bd.scale()
-                        : ((io.trino.spi.type.DecimalType) type).getScale();
-                return bd.movePointRight(scale).longValueExact();
-            }
+            case "ShortDecimalType":
             case "LongDecimalType": {
-                BigDecimal bd = toBigDecimal(value);
-                int scale = ((io.trino.spi.type.DecimalType) type).getScale();
-                return Int128.valueOf(bd.movePointRight(scale).toBigIntegerExact());
+                DecimalType decimal = (DecimalType) type;
+                // Trino stores an unscaled integer in units of the column's scale, not the literal's.
+                BigDecimal scaled = toBigDecimal(value).movePointRight(decimal.getScale());
+                try {
+                    return decimal.isShort() ? scaled.longValueExact() : Int128.valueOf(scaled.toBigIntegerExact());
+                } catch (ArithmeticException e) {
+                    throw new UnsupportedOperationException("Inexact Trino decimal bound", e);
+                }
             }
             case "CharType":
             case "VarbinaryType":
             case "VarcharType":
-                return Slices.utf8Slice(String.valueOf(value));
+                return convertStringLiteralValue(literal);
             case "DateType": {
                 if (value instanceof LocalDate) {
                     return ((LocalDate) value).toEpochDay();
                 }
                 return Long.parseLong(String.valueOf(value));
             }
-            case "ShortTimestampType": {
-                if (value instanceof LocalDateTime) {
-                    LocalDateTime ldt = (LocalDateTime) value;
-                    long epochSecond = ldt.toEpochSecond(ZoneOffset.UTC);
-                    long micros = ldt.get(ChronoField.MICRO_OF_SECOND);
-                    return epochSecond * 1_000_000L + micros;
+            case "ShortTimestampType":
+            case "LongTimestampType": {
+                // Doris retains microseconds; an exact remote bound would discard finer values
+                // that decode to the same Doris timestamp.
+                if (((io.trino.spi.type.TimestampType) type).getPrecision() > 6) {
+                    throw new UnsupportedOperationException("Timestamp precision exceeds Doris precision");
                 }
-                return Long.parseLong(String.valueOf(value));
+                LocalDateTime dateTime = (LocalDateTime) value;
+                long micros = dateTime.toEpochSecond(ZoneOffset.UTC) * 1_000_000L
+                        + dateTime.getNano() / 1000;
+                return typeName.equals("ShortTimestampType") ? micros
+                        : new io.trino.spi.type.LongTimestamp(micros, 0);
+            }
+            case "ShortTimestampWithTimeZoneType":
+            case "LongTimestampWithTimeZoneType": {
+                if (((io.trino.spi.type.TimestampWithTimeZoneType) type).getPrecision() > 6) {
+                    throw new UnsupportedOperationException("Timestamp precision exceeds Doris precision");
+                }
+                // The engine normalizes TIMESTAMPTZ literals to UTC before crossing the SPI.
+                if (!"TIMESTAMPTZ".equalsIgnoreCase(literal.getType().getTypeName())) {
+                    throw new UnsupportedOperationException("Zoned pushdown requires an instant literal");
+                }
+                java.time.Instant instant = ((LocalDateTime) value).toInstant(ZoneOffset.UTC);
+                long millis = instant.toEpochMilli();
+                int picosOfMilli = (instant.getNano() % 1_000_000) * 1000;
+                if (typeName.equals("ShortTimestampWithTimeZoneType")) {
+                    // Truncating a range bound could exclude matching rows at the source.
+                    if (picosOfMilli != 0) {
+                        throw new UnsupportedOperationException("Sub-millisecond bound in a millisecond domain");
+                    }
+                    return io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone(
+                            millis, io.trino.spi.type.TimeZoneKey.UTC_KEY);
+                }
+                return io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                        millis, picosOfMilli, io.trino.spi.type.TimeZoneKey.UTC_KEY);
             }
             default:
                 throw new UnsupportedOperationException(
@@ -304,5 +333,21 @@ public class TrinoPredicateConverter {
             return (BigDecimal) value;
         }
         return new BigDecimal(String.valueOf(value));
+    }
+
+    private Object convertStringLiteralValue(ConnectorLiteral literal) {
+        if (literal.isNull()) {
+            return null;
+        }
+        String literalType = literal.getType().getTypeName().toUpperCase(Locale.ROOT);
+        switch (literalType) {
+            case "CHAR":
+            case "VARCHAR":
+            case "STRING":
+                return Slices.utf8Slice((String) literal.getValue());
+            default:
+                throw new UnsupportedOperationException(
+                        "Cannot convert Doris literal type " + literalType + " to a Trino string type");
+        }
     }
 }

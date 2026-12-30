@@ -19,18 +19,22 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.coercion.ComplexDataType;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 
@@ -60,16 +64,59 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         && expression.child(1).isLiteral());
     }
 
-    private boolean scanMatchShortCircuitCondition(LogicalOlapScan olapScan) {
-        if (!ConnectContext.get().getSessionVariable().isEnableShortCircuitQuery()) {
+    @VisibleForTesting
+    boolean scanMatchShortCircuitCondition(LogicalOlapScan olapScan) {
+        ConnectContext connectContext = ConnectContext.get();
+        if (!connectContext.getSessionVariable().isEnableShortCircuitQuery()) {
+            return false;
+        }
+        // A protocol whose client pulls the result from the backend has no result to pull for a
+        // short circuit (see FlightProtocolAdapter.supportsShortCircuitPointQuery). This has to be
+        // decided here at plan time rather than when picking the executor: OlapScanNode.computeTabletInfo
+        // and several rewrite and property rules read StatementContext.isShortCircuitQuery() while
+        // building the plan. See #67368.
+        if (!connectContext.getProtocolAdapter().supportsShortCircuitPointQuery()) {
+            return false;
+        }
+        // Lazy point-query pruning does not preserve explicit PARTITION/TABLET restrictions.
+        // Keep these queries on the normal execution path so the physical scan enforces them.
+        if (!olapScan.getManuallySpecifiedPartitions().isEmpty()
+                || !olapScan.getManuallySpecifiedTabletIds().isEmpty()) {
             return false;
         }
         OlapTable olapTable = olapScan.getTable();
-        if (olapTable.hasVariantColumns()) {
+        // Remote Doris metadata refresh replaces the RemoteOlapTable instance. A prepared context retains the old
+        // instance, so its table-local topology version cannot observe remote partition changes.
+        if (olapTable instanceof RemoteOlapTable) {
             return false;
         }
-        return olapTable.getEnableLightSchemaChange() && olapTable.getEnableUniqueKeyMergeOnWrite()
-                        && olapTable.storeRowColumn();
+        if (olapTable.hasVariantColumns() || olapTable.hasRowTtl()) {
+            return false;
+        }
+        if (!olapTable.getEnableLightSchemaChange() || !olapTable.getEnableUniqueKeyMergeOnWrite()
+                || !olapTable.storeRowColumn()) {
+            return false;
+        }
+        // The point query executor only fills visible key columns from the predicates, so a table
+        // with hidden key columns (unique-key IVM MVs carry __DORIS_IVM_ROW_ID_COL__) cannot build
+        // a complete BE key.
+        return olapTable.getBaseSchema(true).stream().noneMatch(column -> column.isKey() && !column.isVisible());
+    }
+
+    private boolean supportsProjection(Set<Slot> slots) {
+        // Row-store blobs can predate a nested schema change. Check input columns, since even
+        // a scalar result can decode an old layout. Binary aggregate states have no nested fields.
+        for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)) {
+                return false;
+            }
+            SlotReference ref = (SlotReference) slot;
+            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType() instanceof ComplexDataType
+                    || ref.getOriginalColumn().map(c -> c.getType().isComplexType()).orElse(false)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // set short circuit flag and return the original plan
@@ -96,7 +143,8 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                 RuleType.SHOR_CIRCUIT_POINT_QUERY.build(
                         logicalResultSink(logicalProject(logicalFilter(logicalOlapScan()
                             .when(this::scanMatchShortCircuitCondition)
-                    ).when(this::filterMatchShortCircuitCondition)))
+                    ).when(this::filterMatchShortCircuitCondition))
+                        .when(project -> supportsProjection(project.getInputSlots())))
                         .thenApply(ctx -> {
                             return shortCircuit(ctx.root, ctx.root.child().child().child().getTable(),
 
@@ -106,6 +154,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalFilter(logicalOlapScan()
                                 .when(this::scanMatchShortCircuitCondition)
                         ).when(this::filterMatchShortCircuitCondition))
+                                .when(sink -> supportsProjection(sink.getInputSlots()))
                                 .thenApply(ctx -> {
                                     return shortCircuit(ctx.root, ctx.root.child().child().getTable(),
                                             ctx.root.child().getConjuncts(), ctx.statementContext);

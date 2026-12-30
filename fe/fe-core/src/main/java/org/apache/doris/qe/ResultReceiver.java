@@ -18,10 +18,12 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.common.Status;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
 import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.rpc.BackendServiceProxy.BackendRpcTarget;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.rpc.TCustomProtocolFactory;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -35,6 +37,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
+import org.apache.thrift.transport.TTransportException;
 
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -50,7 +53,6 @@ public class ResultReceiver {
     private Status runStatus = new Status();
     private long packetIdx = 0;
     private long timeoutTs = 0;
-    private TNetworkAddress address;
     private Types.PUniqueId queryId;
     private Types.PUniqueId instanceId;
     private Long backendId;
@@ -58,14 +60,26 @@ public class ResultReceiver {
     private volatile Future<InternalService.PFetchDataResult> fetchDataAsyncFuture = null;
     private Boolean enableParallelResultSink = false;
 
+    private final BackendRpcTarget target;
     int maxMsgSizeOfResultReceiver;
 
     public ResultReceiver(TUniqueId queryId, TUniqueId tid, Long backendId, TNetworkAddress address, long timeoutTs,
             int maxMsgSizeOfResultReceiver, Boolean enableParallelResultSink) {
+        this(queryId, tid, backendId, address, timeoutTs, maxMsgSizeOfResultReceiver, enableParallelResultSink, true);
+    }
+
+    public ResultReceiver(TUniqueId queryId, TUniqueId tid, Long backendId, TNetworkAddress address, long timeoutTs,
+            int maxMsgSizeOfResultReceiver, Boolean enableParallelResultSink, boolean internalRpc) {
+        this(queryId, tid, backendId, new BackendRpcTarget(address, BackendServiceProxy.getInstance(internalRpc)),
+                timeoutTs, maxMsgSizeOfResultReceiver, enableParallelResultSink);
+    }
+
+    public ResultReceiver(TUniqueId queryId, TUniqueId tid, Long backendId, BackendRpcTarget target, long timeoutTs,
+            int maxMsgSizeOfResultReceiver, Boolean enableParallelResultSink) {
+        this.target = target;
         this.queryId = Types.PUniqueId.newBuilder().setHi(queryId.hi).setLo(queryId.lo).build();
         this.instanceId = Types.PUniqueId.newBuilder().setHi(tid.hi).setLo(tid.lo).build();
         this.backendId = backendId;
-        this.address = address;
         this.timeoutTs = timeoutTs;
         this.maxMsgSizeOfResultReceiver = maxMsgSizeOfResultReceiver;
         this.enableParallelResultSink = enableParallelResultSink;
@@ -85,8 +99,7 @@ public class ResultReceiver {
                 .setRespInAttachment(false)
                 .build();
         try {
-            fetchDataAsyncFuture = BackendServiceProxy.getInstance().fetchDataAsyncWithCallback(address, request,
-                    callback);
+            fetchDataAsyncFuture = target.fetch(request, callback);
         } catch (RpcException e) {
             LOG.warn("fetch result rpc exception, finstId={}", DebugUtil.printId(getRealFinstId()), e);
             SimpleScheduler.addToBlacklist(backendId, e.getMessage());
@@ -157,6 +170,23 @@ public class ResultReceiver {
                     return null;
                 }
 
+                // Test hook: lose the first response that carries rows, the way a failed fetch_data RPC
+                // does (THRIFT_RPC_ERROR, as the ExecutionException branch below reports it), at a point
+                // where the BE has produced the rows -- and so the query's scans have read their input.
+                // StmtExecutor.handleQueryWithRetry then retries the query, which is what this exercises.
+                // Only a session's own query qualifies: the point is armed for a number of hits, which
+                // isEnable spends, and an internal query (auto-analyze, say) fetching rows at the same
+                // time would otherwise take the hit meant for the query under test.
+                if (pResult.hasRowBatch() && pResult.getRowBatch().size() > 0
+                        && ConnectContext.get() != null && !ConnectContext.get().getState().isInternal()
+                        && DebugPointUtil.isEnable("ResultReceiver.getNext.dropDataBatch")) {
+                    LOG.warn("debug point ResultReceiver.getNext.dropDataBatch: dropping packet {} of finstId={}",
+                            pResult.getPacketSeq(), DebugUtil.printId(getRealFinstId()));
+                    status.updateStatus(TStatusCode.THRIFT_RPC_ERROR,
+                            "fetch result rpc failed (debug point ResultReceiver.getNext.dropDataBatch)");
+                    return null;
+                }
+
                 packetIdx++;
                 isDone = pResult.getEos();
 
@@ -172,7 +202,7 @@ public class ResultReceiver {
                     try {
                         deserializer.deserialize(resultBatch, serialResult);
                     } catch (TException e) {
-                        if (e.getMessage().contains("MaxMessageSize reached")) {
+                        if (isMessageSizeExceeded(e)) {
                             throw new TException(
                                     "MaxMessageSize reached, try increase max_msg_size_of_result_receiver");
                         } else {
@@ -207,6 +237,16 @@ public class ResultReceiver {
             status.updateStatus(runStatus.getErrorCode(), runStatus.getErrorMsg());
         }
         return rowBatch;
+    }
+
+    // Thrift 0.24 reports an exceeded max message size as MESSAGE_SIZE_LIMIT; older
+    // versions only carried the "MaxMessageSize reached" text on END_OF_FILE.
+    static boolean isMessageSizeExceeded(TException e) {
+        if (e instanceof TTransportException
+                && ((TTransportException) e).getType() == TTransportException.MESSAGE_SIZE_LIMIT) {
+            return true;
+        }
+        return e.getMessage() != null && e.getMessage().contains("MaxMessageSize reached");
     }
 
     public synchronized void cancel(Status reason) {

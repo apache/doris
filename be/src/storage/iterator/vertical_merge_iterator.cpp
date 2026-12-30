@@ -22,7 +22,10 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <stdlib.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <ostream>
 
 #include "cloud/config.h"
@@ -37,6 +40,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "util/debug_points.h"
 
 namespace doris {
 using namespace ErrorCode;
@@ -250,23 +254,39 @@ Status RowSourcesBuffer::_serialize() {
     if (rows == 0) {
         return Status::OK();
     }
-    // write size
+    // 1. Write 8-byte row count header
     ssize_t bytes_written = ::write(_fd, &rows, sizeof(rows));
     if (bytes_written != sizeof(size_t)) {
         LOG(WARNING) << "failed to write buffer size to file, bytes_written=" << bytes_written;
         return Status::InternalError("fail to write buffer size to file");
     }
-    // write data
-    bytes_written = ::write(_fd, _buffer.data(), _buffer.size() * sizeof(UInt16));
-    if (bytes_written != _buffer.size() * sizeof(UInt16)) {
-        LOG(WARNING) << "failed to write buffer data to file, bytes_written=" << bytes_written
-                     << " buffer size=" << _buffer.size() * sizeof(UInt16);
-        return Status::InternalError("fail to write buffer size to file");
+    // 2. Write payload in a loop because Linux caps a single write() at
+    // 0x7ffff000 (2147479552) bytes.
+    const char* data_ptr = reinterpret_cast<const char*>(_buffer.data());
+    size_t total_bytes = rows * sizeof(UInt16);
+    size_t max_io_bytes = total_bytes;
+    DBUG_EXECUTE_IF("RowSourcesBuffer._serialize.max_io_bytes",
+                    { max_io_bytes = dp->param<size_t>("value", total_bytes); });
+    size_t offset = 0;
+    while (offset < total_bytes) {
+        size_t chunk_bytes = std::min(total_bytes - offset, max_io_bytes);
+        bytes_written = ::write(_fd, data_ptr + offset, chunk_bytes);
+        if (bytes_written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes_written <= 0) {
+            LOG(WARNING) << "failed to write buffer data to file, bytes_written=" << bytes_written
+                         << ", total_written=" << offset << ", buffer size=" << total_bytes
+                         << ", err=" << (bytes_written < 0 ? strerror(errno) : "short write");
+            return Status::InternalError("failed to write buffer data to file");
+        }
+        offset += static_cast<size_t>(bytes_written);
     }
     return Status::OK();
 }
 
 Status RowSourcesBuffer::_deserialize() {
+    // 1. Read 8-byte row count header
     size_t rows = 0;
     ssize_t bytes_read = ::read(_fd, &rows, sizeof(rows));
     if (bytes_read == 0) {
@@ -276,13 +296,28 @@ Status RowSourcesBuffer::_deserialize() {
         LOG(WARNING) << "failed to read buffer size from file, bytes_read=" << bytes_read;
         return Status::InternalError("failed to read buffer size from file");
     }
+    // 2. Read payload in a loop because Linux caps a single read() at
+    // 0x7ffff000 (2147479552) bytes.
     _buffer.resize(rows);
-    auto& internal_data = _buffer;
-    bytes_read = ::read(_fd, internal_data.data(), rows * sizeof(UInt16));
-    if (bytes_read != rows * sizeof(UInt16)) {
-        LOG(WARNING) << "failed to read buffer data from file, bytes_read=" << bytes_read
-                     << ", expect bytes=" << rows * sizeof(UInt16);
-        return Status::InternalError("failed to read buffer data from file");
+    char* data_ptr = reinterpret_cast<char*>(_buffer.data());
+    size_t total_bytes = rows * sizeof(UInt16);
+    size_t max_io_bytes = total_bytes;
+    DBUG_EXECUTE_IF("RowSourcesBuffer._deserialize.max_io_bytes",
+                    { max_io_bytes = dp->param<size_t>("value", total_bytes); });
+    size_t offset = 0;
+    while (offset < total_bytes) {
+        size_t chunk_bytes = std::min(total_bytes - offset, max_io_bytes);
+        bytes_read = ::read(_fd, data_ptr + offset, chunk_bytes);
+        if (bytes_read < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes_read <= 0) {
+            LOG(WARNING) << "failed to read buffer data from file, bytes_read=" << bytes_read
+                         << ", total_read=" << offset << ", expect bytes=" << total_bytes
+                         << ", err=" << (bytes_read < 0 ? strerror(errno) : "unexpected EOF");
+            return Status::InternalError("failed to read buffer data from file");
+        }
+        offset += static_cast<size_t>(bytes_read);
     }
     return Status::OK();
 }
@@ -417,7 +452,6 @@ Status VerticalMergeIteratorContext::init(const StorageReadOptions& opts,
         return Status::OK();
     }
     _block_row_max = opts.block_row_max;
-    _record_rowids = opts.record_rowids;
     RETURN_IF_ERROR(_load_next_block());
     if (sample_info != nullptr) {
         sample_info->bytes += bytes();
@@ -517,14 +551,6 @@ Status VerticalMergeIteratorContext::_load_next_block() {
                 return st;
             }
         }
-        if (UNLIKELY(_record_rowids)) {
-            RETURN_IF_ERROR(_iter->current_block_row_locations(&_block_row_locations));
-            for (auto i = 0; i < _block_row_locations.size(); i++) {
-                RowLocation& row_location = _block_row_locations[i];
-                _block_row_locations[i] =
-                        RowLocation(_rowset_id, row_location.segment_id, row_location.row_id);
-            }
-        }
     } while (_block->rows() == 0);
     _index_in_block = -1;
     _valid = true;
@@ -536,9 +562,6 @@ Status VerticalHeapMergeIterator::next_batch(Block* block) {
     size_t row_idx = 0;
     VerticalMergeIteratorContext* pre_ctx = nullptr;
     std::vector<RowSource> tmp_row_sources;
-    if (UNLIKELY(_record_rowids)) {
-        _block_row_locations.resize(_block_row_max);
-    }
     while (_get_size(block) < _block_row_max) {
         if (_merge_heap.empty()) {
             VLOG_NOTICE << "_merge_heap empty";
@@ -547,14 +570,12 @@ Status VerticalHeapMergeIterator::next_batch(Block* block) {
 
         auto ctx = _merge_heap.top();
         _merge_heap.pop();
-        if (ctx->is_same()) {
-            tmp_row_sources.emplace_back(ctx->order(), true);
-        } else {
-            tmp_row_sources.emplace_back(ctx->order(), false);
-        }
-        if (ctx->is_same() &&
-            ((_keys_type == KeysType::UNIQUE_KEYS && _key_group_cluster_key_idxes.empty()) ||
-             _keys_type == KeysType::AGG_KEYS)) {
+        const bool merged =
+                ctx->is_same() &&
+                ((_keys_type == KeysType::UNIQUE_KEYS && _key_group_cluster_key_idxes.empty()) ||
+                 _keys_type == KeysType::AGG_KEYS);
+        tmp_row_sources.emplace_back(ctx->order(), merged);
+        if (merged) {
             // skip cur row, copy pre ctx
             ++_merged_rows;
             if (pre_ctx) {
@@ -568,9 +589,6 @@ Status VerticalHeapMergeIterator::next_batch(Block* block) {
                     RETURN_IF_ERROR(pre_ctx->copy_rows(block));
                 }
                 pre_ctx = ctx;
-            }
-            if (UNLIKELY(_record_rowids)) {
-                _block_row_locations[row_idx] = ctx->current_row_location();
             }
             row_idx++;
             if (ctx->is_cur_block_finished() || row_idx >= _block_row_max) {
@@ -592,7 +610,7 @@ Status VerticalHeapMergeIterator::next_batch(Block* block) {
                  ++next_order) {
                 auto& next_ctx = _ori_iter_ctx[next_order];
                 DCHECK(next_ctx);
-                RETURN_IF_ERROR(next_ctx->init(_opts));
+                RETURN_IF_ERROR(next_ctx->init(*_opts));
                 if (next_ctx->valid()) {
                     _merge_heap.push(next_ctx.get());
                     break;
@@ -608,16 +626,13 @@ Status VerticalHeapMergeIterator::next_batch(Block* block) {
     if (!_merge_heap.empty()) {
         return Status::OK();
     }
-    if (UNLIKELY(_record_rowids)) {
-        _block_row_locations.resize(row_idx);
-    }
     return Status::EndOfFile("no more data in segment");
 }
 
 Status VerticalHeapMergeIterator::init(const StorageReadOptions& opts,
                                        CompactionSampleInfo* sample_info) {
     DCHECK(_origin_iters.size() == _iterator_init_flags.size());
-    _record_rowids = opts.record_rowids;
+    _opts.emplace(opts);
     if (_origin_iters.empty()) {
         return Status::OK();
     }
@@ -627,7 +642,7 @@ Status VerticalHeapMergeIterator::init(const StorageReadOptions& opts,
     for (size_t seg_order = 0; seg_order < num_iters; ++seg_order) {
         auto& iter = _origin_iters[seg_order];
         auto ctx = std::make_unique<VerticalMergeIteratorContext>(
-                std::move(iter), _rowset_ids[seg_order], seg_order, _seq_col_idx, _context_stats,
+                std::move(iter), seg_order, _seq_col_idx, _context_stats,
                 opts.use_insert_order_when_same, _key_group_cluster_key_idxes);
         _ori_iter_ctx.push_back(std::move(ctx));
     }
@@ -653,7 +668,6 @@ Status VerticalHeapMergeIterator::init(const StorageReadOptions& opts,
         }
     }
 
-    _opts = opts;
     _block_row_max = opts.block_row_max;
     return Status::OK();
 }
@@ -662,9 +676,6 @@ Status VerticalHeapMergeIterator::init(const StorageReadOptions& opts,
 Status VerticalFifoMergeIterator::next_batch(Block* block) {
     size_t row_idx = 0;
     std::vector<RowSource> tmp_row_sources;
-    if (UNLIKELY(_record_rowids)) {
-        _block_row_locations.resize(_block_row_max);
-    }
     while (_get_size(block) < _block_row_max) {
         if (_cur_iter_ctx == nullptr) {
             VLOG_NOTICE << "_merge_list empty";
@@ -675,9 +686,6 @@ Status VerticalFifoMergeIterator::next_batch(Block* block) {
 
         // Fifo only for duplicate no key
         _cur_iter_ctx->add_cur_batch();
-        if (UNLIKELY(_record_rowids)) {
-            _block_row_locations[row_idx] = _cur_iter_ctx->current_row_location();
-        }
         row_idx++;
         if (_cur_iter_ctx->is_cur_block_finished() || row_idx >= _block_row_max) {
             // current block finished, ctx not advance
@@ -694,10 +702,10 @@ Status VerticalFifoMergeIterator::next_batch(Block* block) {
                  cur_order++) {
                 auto& next_iter = _origin_iters[cur_order];
                 std::unique_ptr<VerticalMergeIteratorContext> next_ctx(
-                        new VerticalMergeIteratorContext(
-                                std::move(next_iter), _rowset_ids[cur_order], cur_order,
-                                _seq_col_idx, _context_stats, _opts.use_insert_order_when_same));
-                RETURN_IF_ERROR(next_ctx->init(_opts));
+                        new VerticalMergeIteratorContext(std::move(next_iter), cur_order,
+                                                         _seq_col_idx, _context_stats,
+                                                         _opts->use_insert_order_when_same));
+                RETURN_IF_ERROR(next_ctx->init(*_opts));
                 if (next_ctx->valid()) {
                     _cur_iter_ctx.swap(next_ctx);
                     break;
@@ -710,9 +718,6 @@ Status VerticalFifoMergeIterator::next_batch(Block* block) {
     if (_cur_iter_ctx) {
         return Status::OK();
     }
-    if (UNLIKELY(_record_rowids)) {
-        _block_row_locations.resize(row_idx);
-    }
     return Status::EndOfFile("no more data in segment");
 }
 
@@ -720,7 +725,7 @@ Status VerticalFifoMergeIterator::init(const StorageReadOptions& opts,
                                        CompactionSampleInfo* sample_info) {
     DCHECK(_origin_iters.size() == _iterator_init_flags.size());
     DCHECK(_keys_type == KeysType::DUP_KEYS);
-    _record_rowids = opts.record_rowids;
+    _opts.emplace(opts);
     if (_origin_iters.empty()) {
         return Status::OK();
     }
@@ -734,9 +739,9 @@ Status VerticalFifoMergeIterator::init(const StorageReadOptions& opts,
     // will not be pushed into heap, we should init next one util we find a valid iter
     // so this rowset can work in heap
     for (auto& iter : _origin_iters) {
-        std::unique_ptr<VerticalMergeIteratorContext> ctx(new VerticalMergeIteratorContext(
-                std::move(iter), _rowset_ids[seg_order], seg_order, _seq_col_idx, _context_stats,
-                opts.use_insert_order_when_same));
+        std::unique_ptr<VerticalMergeIteratorContext> ctx(
+                new VerticalMergeIteratorContext(std::move(iter), seg_order, _seq_col_idx,
+                                                 _context_stats, opts.use_insert_order_when_same));
         RETURN_IF_ERROR(ctx->init(opts, sample_info));
         if (!ctx->valid()) {
             ++seg_order;
@@ -747,7 +752,6 @@ Status VerticalFifoMergeIterator::init(const StorageReadOptions& opts,
         break;
     }
 
-    _opts = opts;
     _block_row_max = opts.block_row_max;
     return Status::OK();
 }
@@ -786,7 +790,7 @@ Status VerticalMaskMergeIterator::next_row(IteratorRowRef* ref) {
     uint16_t order = row_source.get_source_num();
     auto& ctx = _origin_iter_ctx[order];
     // init ctx and this ctx must be valid
-    RETURN_IF_ERROR(ctx->init(_opts, _sample_info));
+    RETURN_IF_ERROR(ctx->init(*_opts, _sample_info));
     DCHECK(ctx->valid());
 
     if (UNLIKELY(ctx->is_first_row())) {
@@ -820,7 +824,7 @@ Status VerticalMaskMergeIterator::unique_key_next_row(IteratorRowRef* ref) {
         auto row_source = _row_sources_buf->current();
         uint16_t order = row_source.get_source_num();
         auto& ctx = _origin_iter_ctx[order];
-        RETURN_IF_ERROR(ctx->init(_opts, _sample_info));
+        RETURN_IF_ERROR(ctx->init(*_opts, _sample_info));
         DCHECK(ctx->valid());
         if (!ctx->valid()) {
             LOG(INFO) << "VerticalMergeIteratorContext not valid";
@@ -877,7 +881,7 @@ Status VerticalMaskMergeIterator::unique_key_next_batch(std::vector<RowBatch>* b
         auto& ctx = _origin_iter_ctx[order];
 
         // Initialize context
-        RETURN_IF_ERROR(ctx->init(_opts, _sample_info));
+        RETURN_IF_ERROR(ctx->init(*_opts, _sample_info));
         if (!ctx->valid()) {
             return Status::InternalError("VerticalMergeIteratorContext not valid");
         }
@@ -963,16 +967,26 @@ Status VerticalMaskMergeIterator::next_batch(Block* block) {
         uint16_t order = _row_sources_buf->current().get_source_num();
         DCHECK(order < _origin_iter_ctx.size());
         auto& ctx = _origin_iter_ctx[order];
-        RETURN_IF_ERROR(ctx->init(_opts, _sample_info));
+        RETURN_IF_ERROR(ctx->init(*_opts, _sample_info));
         DCHECK(ctx->valid());
         if (!ctx->valid()) {
             LOG(INFO) << "VerticalMergeIteratorContext not valid";
             return Status::InternalError("VerticalMergeIteratorContext not valid");
         }
 
-        // find max same source count in cur ctx
+        // The key group marks merged, delete-sign and TTL-expired rows in the shared mask. Every
+        // later value group must advance its source iterator for those rows without copying them.
+        if (_row_sources_buf->current().agg_flag()) {
+            _row_sources_buf->advance();
+            RETURN_IF_ERROR(ctx->advance());
+            _filtered_rows++;
+            st = _row_sources_buf->has_remaining();
+            continue;
+        }
+
+        // Find a run that is both from the same source and not masked by the key group.
         size_t limit = std::min(ctx->remain_rows(), _block_row_max - rows);
-        auto same_source_cnt = _row_sources_buf->same_source_count(order, limit);
+        auto same_source_cnt = _row_sources_buf->same_source_continuous_non_agg_count(order, limit);
         _row_sources_buf->advance(same_source_cnt);
         // copy rows to block
         RETURN_IF_ERROR(ctx->copy_rows(block, same_source_cnt));
@@ -988,15 +1002,13 @@ Status VerticalMaskMergeIterator::next_batch(Block* block) {
 
 Status VerticalMaskMergeIterator::init(const StorageReadOptions& opts,
                                        CompactionSampleInfo* sample_info) {
+    _opts.emplace(opts);
     if (_origin_iters.empty()) {
         return Status::OK();
     }
     _schema = &(*_origin_iters.begin())->schema();
-    _opts = opts;
-
-    RowsetId rs_id;
     for (auto& iter : _origin_iters) {
-        auto ctx = std::make_unique<VerticalMergeIteratorContext>(std::move(iter), rs_id, -1, -1,
+        auto ctx = std::make_unique<VerticalMergeIteratorContext>(std::move(iter), -1, -1,
                                                                   _context_stats);
         _origin_iter_ctx.push_back(std::move(ctx));
     }
@@ -1010,21 +1022,21 @@ Status VerticalMaskMergeIterator::init(const StorageReadOptions& opts,
 // interfaces to create vertical merge iterator
 std::shared_ptr<RowwiseIterator> new_vertical_heap_merge_iterator(
         std::vector<RowwiseIteratorUPtr>&& inputs, const std::vector<bool>& iterator_init_flag,
-        const std::vector<RowsetId>& rowset_ids, KeysType keys_type, int32_t seq_col_idx,
-        RowSourcesBuffer* row_sources, VerticalCompactionContextStats* context_stats,
+        KeysType keys_type, int32_t seq_col_idx, RowSourcesBuffer* row_sources,
+        VerticalCompactionContextStats* context_stats,
         std::vector<uint32_t> key_group_cluster_key_idxes) {
-    return std::make_shared<VerticalHeapMergeIterator>(
-            std::move(inputs), iterator_init_flag, rowset_ids, keys_type, seq_col_idx, row_sources,
-            context_stats, key_group_cluster_key_idxes);
+    return std::make_shared<VerticalHeapMergeIterator>(std::move(inputs), iterator_init_flag,
+                                                       keys_type, seq_col_idx, row_sources,
+                                                       context_stats, key_group_cluster_key_idxes);
 }
 
 std::shared_ptr<RowwiseIterator> new_vertical_fifo_merge_iterator(
         std::vector<RowwiseIteratorUPtr>&& inputs, const std::vector<bool>& iterator_init_flag,
-        const std::vector<RowsetId>& rowset_ids, KeysType keys_type, int32_t seq_col_idx,
-        RowSourcesBuffer* row_sources, VerticalCompactionContextStats* context_stats) {
+        KeysType keys_type, int32_t seq_col_idx, RowSourcesBuffer* row_sources,
+        VerticalCompactionContextStats* context_stats) {
     return std::make_shared<VerticalFifoMergeIterator>(std::move(inputs), iterator_init_flag,
-                                                       rowset_ids, keys_type, seq_col_idx,
-                                                       row_sources, context_stats);
+                                                       keys_type, seq_col_idx, row_sources,
+                                                       context_stats);
 }
 
 std::shared_ptr<RowwiseIterator> new_vertical_mask_merge_iterator(

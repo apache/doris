@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "common/status.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr_fwd.h"
@@ -45,6 +47,7 @@
 namespace doris {
 class BlockCompressionCodec;
 class DataTypeSerDe;
+struct RawFixedComparisonOperands;
 namespace io {
 class BufferedStreamReader;
 struct IOContext;
@@ -63,6 +66,8 @@ struct ColumnChunkRange {
 struct ParquetReaderCompat {
     bool parquet_816_padding = false;
     bool data_page_v2_always_compressed = false;
+    // Legacy parquet-mr and Arrow writers can under-report null_count.
+    bool null_count_trusted = true;
 };
 
 ParquetReaderCompat parquet_reader_compat(const std::string& created_by);
@@ -82,6 +87,11 @@ Status validate_dictionary_page_size(const tparquet::PageHeader& header, int32_t
 Status validate_compressed_page_size(tparquet::CompressionCodec::type codec,
                                      const Slice& compressed_data,
                                      size_t expected_uncompressed_size);
+
+// Bind once per reader consumer so each decoded span can reuse the same operands.
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id);
 
 struct ColumnChunkReaderStatistics {
     int64_t decompress_time = 0;
@@ -177,6 +187,11 @@ public:
                               ParquetDecodeContext& context, ParquetMaterializationState& state,
                               ColumnSelectVector& select_vector);
 
+    Status materialize_flat_numeric(IColumn& values, const DataTypeSerDe& serde,
+                                    ParquetDecodeContext& context,
+                                    ParquetMaterializationState& state, const uint8_t* nulls,
+                                    size_t num_values, size_t num_nulls);
+
     bool supports_fused_nullable_selection(IColumn& column) const;
 
     Status materialize_fused_nullable_values(MutableColumnPtr& doris_column,
@@ -258,7 +273,8 @@ public:
     // Get page decoder
     Decoder* get_page_decoder() { return _page_decoder; }
 
-    void release_decoder_scratch(size_t max_retained_bytes) {
+    void release_decoder_scratch(size_t max_retained_bytes, bool release_decompress = true) {
+        _page_reader->release_scratch(max_retained_bytes);
         for (auto& [encoding, decoder] : _decoders) {
             decoder->release_scratch(max_retained_bytes);
         }
@@ -266,7 +282,7 @@ public:
         _rep_level_decoder.release_scratch(max_retained_bytes);
         _def_level_decoder.release_scratch(max_retained_bytes);
         if (_selected_dictionary_indices.capacity() * sizeof(uint32_t) > max_retained_bytes) {
-            std::vector<uint32_t>().swap(_selected_dictionary_indices);
+            DorisVector<uint32_t>().swap(_selected_dictionary_indices);
         }
         if (_binary_predicate_refs.capacity() * sizeof(StringRef) > max_retained_bytes) {
             std::vector<StringRef>().swap(_binary_predicate_refs);
@@ -274,6 +290,30 @@ public:
         if (_binary_projected_refs.capacity() * sizeof(StringRef) > max_retained_bytes) {
             std::vector<StringRef>().swap(_binary_projected_refs);
         }
+        if (release_decompress) {
+            release_decompression_scratch(max_retained_bytes);
+        }
+    }
+
+    bool can_age_decompression_scratch(size_t active_bytes, size_t max_retained_bytes) const {
+        if (_decompress_buf_size <= max_retained_bytes ||
+            _active_decompress_bytes > _decompress_buf_size / 2) {
+            return false;
+        }
+        if (active_bytes <= max_retained_bytes) {
+            return true;
+        }
+        // Bounded dictionary ID work can push aggregate active size over budget even when
+        // the page only needs half of the old decompression allocation.
+        if (_current_encoding != tparquet::Encoding::RLE_DICTIONARY || _page_decoder == nullptr) {
+            return false;
+        }
+        const size_t dictionary_bytes = _page_decoder->active_scratch_bytes();
+        return dictionary_bytes != 0 && dictionary_bytes <= active_bytes &&
+               active_bytes - dictionary_bytes <= max_retained_bytes;
+    }
+
+    void release_decompression_scratch(size_t max_retained_bytes) {
         if (_decompress_buf_size > max_retained_bytes) {
             if (_page_uses_decompress_buf) {
                 // Keep the request until the page boundary because decoders still point into this
@@ -292,7 +332,8 @@ public:
 
     size_t retained_decoder_scratch_bytes() const {
         size_t bytes = _decompress_buf_size + _rep_level_decoder.retained_scratch_bytes() +
-                       _def_level_decoder.retained_scratch_bytes();
+                       _def_level_decoder.retained_scratch_bytes() +
+                       _page_reader->retained_scratch_bytes();
         for (const auto& [encoding, decoder] : _decoders) {
             bytes += decoder->retained_scratch_bytes();
         }
@@ -304,7 +345,7 @@ public:
     size_t active_decoder_scratch_bytes() const {
         // Only the current encoding is active. Old decoder instances retain reusable capacity but
         // must not make the high-water policy treat their last batch as current working memory.
-        return _active_decompress_bytes +
+        return _active_decompress_bytes + _page_reader->active_scratch_bytes() +
                (_page_decoder == nullptr ? 0 : _page_decoder->active_scratch_bytes()) +
                _rep_level_decoder.active_scratch_bytes() +
                _def_level_decoder.active_scratch_bytes() +
@@ -395,7 +436,7 @@ private:
 
     void _reserve_decompress_buf(size_t size);
     int32_t _get_type_length();
-    void _insert_page_into_cache(const std::vector<uint8_t>& level_bytes, const Slice& payload);
+    void _try_cache_page(const Slice& level_bytes, const Slice& payload, bool decompressed);
 
     Status _get_uncompressed_levels(const tparquet::DataPageHeaderV2& page_v2, Slice& page_data);
     Status _skip_nested_rows_in_page(size_t num_rows);
@@ -434,6 +475,8 @@ private:
 
     LevelDecoder _rep_level_decoder;
     LevelDecoder _def_level_decoder;
+    // Parsed headers contribute exactly once. This is a complete physical prefix only while
+    // no indexed page has been skipped unverified; otherwise sequential fallback is rejected.
     size_t _chunk_parsed_values = 0;
     // this page remaining rep/def nums
     // if max_rep_level = 0 / max_def_level = 0, this value retail hava value.
@@ -454,6 +497,7 @@ private:
     Slice _v2_def_levels;
     bool _dict_checked = false;
     bool _first_data_page_parsed = false;
+    bool _skipped_unverified_indexed_page = false;
     bool _has_dict = false;
     bool _nested_row_started = false;
     Decoder* _page_decoder = nullptr;
@@ -464,7 +508,9 @@ private:
     // Plain or Dictionary encoding. If the dictionary grows too big, the encoding will fall back to the plain encoding
     std::unordered_map<int, std::unique_ptr<Decoder>> _decoders;
     NullMap _nullable_selection_nulls;
-    std::vector<uint32_t> _selected_dictionary_indices;
+    // The non-NULL path can retain a full decoded fragment even after compacting a sparse mask.
+    // Charge that allocation to the scan's query rather than the process's untracked heap.
+    DorisVector<uint32_t> _selected_dictionary_indices;
     std::vector<StringRef> _binary_predicate_refs;
     std::vector<StringRef> _binary_projected_refs;
     ColumnChunkReaderStatistics _chunk_statistics;

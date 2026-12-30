@@ -24,11 +24,15 @@
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/types.h"
 #include "exprs/function/cast_type_to_either.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -47,22 +51,49 @@ public:
 
     bool is_variadic() const override { return false; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        if (arguments[0]->is_nullable()) {
+            return make_nullable(std::make_shared<DataTypeString>());
+        }
         return std::make_shared<DataTypeString>();
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto column = block.get_by_position(arguments[0]).column;
-        const auto& column_data = assert_cast<const ColumnFloat64*>(column.get())->get_data();
+        const auto& result_type = block.get_by_position(result).type;
+        const auto nulls = FunctionNullMap::collect<1>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(result,
+                                      result_type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
+        const auto input =
+                ColumnView<TYPE_DOUBLE>::create(block.get_by_position(arguments[0]).column);
+        const auto* mask = nulls.data();
         auto col_res = ColumnString::create();
         fmt::memory_buffer buffer;
 
-        for (auto i = 0; i < input_rows_count; ++i) {
-            auto res_data = format_number(buffer, column_data[i]);
+        auto append = [&](double value) {
+            auto res_data = format_number(buffer, value);
             col_res->insert_data(res_data.data(), res_data.length());
+        };
+        // Only mixed batches need to substitute zero for values hidden by NULL.
+        if (mask) {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                append(mask[i] ? 0.0 : input.value_at(i));
+            }
+        } else {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                append(input.value_at(i));
+            }
         }
-        block.replace_by_position(result, std::move(col_res));
+        if (result_type->is_nullable()) {
+            block.replace_by_position(result, nulls.wrap(std::move(col_res)));
+        } else {
+            block.replace_by_position(result, std::move(col_res));
+        }
         return Status::OK();
     }
 

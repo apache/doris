@@ -18,10 +18,8 @@
 suite("test_mysql_varbinary_with_udf", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
 
         sql """drop catalog if exists mysql_varbinary_udf_catalog """
@@ -45,6 +43,7 @@ suite("test_mysql_varbinary_with_udf", "p0,external") {
 
         def jarPath = """${context.file.parent}/../../../../javaudf_p0/jars/java-udf-case-jar-with-dependencies.jar"""
         scp_udf_file_to_all_be(jarPath)
+        scp_udf_file_to_all_fe(jarPath)
         log.info("Jar path: ${jarPath}".toString())
 
         try_sql("DROP FUNCTION IF EXISTS udf_test_varbinary(varbinary);")

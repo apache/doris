@@ -20,17 +20,32 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/string_ref.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
+#include "exec/runtime_filter/runtime_int32_set.h"
 #include "exprs/create_predicate_function.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "util/hash_util.hpp"
 
 namespace doris {
+namespace {
+
+std::shared_ptr<HybridSetBase> create_runtime_in_set(PrimitiveType type, bool null_aware) {
+    if (type == TYPE_INT) {
+        return std::make_shared<RuntimeInt32Set>(null_aware);
+    }
+    if (type == TYPE_BIGINT) {
+        return std::make_shared<RuntimeInt64Set>(null_aware);
+    }
+    return std::shared_ptr<HybridSetBase>(create_set(type, null_aware));
+}
+
+} // namespace
+
 RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         : RuntimeFilterWrapper(params->column_return_type, params->filter_type, params->filter_id,
                                State::UNINITED, params->max_in_num) {
     switch (_filter_type) {
     case RuntimeFilterType::IN_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         return;
     }
     // Only use in nested loop join not need set null aware
@@ -46,7 +61,7 @@ RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         return;
     }
     case RuntimeFilterType::IN_OR_BLOOM_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         _bloom_filter_func.reset(create_bloom_filter(_column_return_type, params->null_aware));
         _bloom_filter_func->init_params(params);
         return;
@@ -76,7 +91,7 @@ Status RuntimeFilterWrapper::init(const size_t real_size) {
     if (get_real_type() == RuntimeFilterType::IN_FILTER && real_size > _max_in_num) {
         set_state(RuntimeFilterWrapper::State::DISABLED, "reach max in num");
     }
-    if (_bloom_filter_func) {
+    if (get_real_type() == RuntimeFilterType::BLOOM_FILTER) {
         RETURN_IF_ERROR(_bloom_filter_func->init_with_fixed_length(real_size));
     }
     return Status::OK();
@@ -125,6 +140,9 @@ bool RuntimeFilterWrapper::build_bf_by_runtime_size() const {
     return _bloom_filter_func ? _bloom_filter_func->build_bf_by_runtime_size() : false;
 }
 
+// Pre-existing size/complexity debt from the per-filter-type switch below, already over
+// threshold before this change; not addressed here to keep this diff focused.
+// NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
 Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other) {
     DORIS_CHECK(!_bucket_prune_hashes_started.load());
     if (_state == State::DISABLED) {
@@ -190,8 +208,9 @@ Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other) {
                     RETURN_IF_ERROR(_change_to_bloom_filter());
                 }
             } else {
-                // case1&case2: use input bf directly and insert hybrid set data into bf
-                _bloom_filter_func = other->_bloom_filter_func;
+                // Use a private copy before adding this IN set; the input Bloom may still be
+                // read by its own consumers.
+                RETURN_IF_ERROR(other->_bloom_filter_func->clone(&_bloom_filter_func, true));
                 RETURN_IF_ERROR(_change_to_bloom_filter());
             }
         } else {
@@ -209,6 +228,29 @@ Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other) {
         return Status::InternalError("unknown runtime filter");
     }
     set_state(State::READY);
+    return Status::OK();
+}
+
+Status RuntimeFilterWrapper::clone(std::shared_ptr<RuntimeFilterWrapper>* res) const {
+    auto cloned = std::make_shared<RuntimeFilterWrapper>(_column_return_type, _filter_type,
+                                                         _filter_id, _state.load(), _max_in_num);
+    cloned->_disable_always_true_logic = _disable_always_true_logic;
+    cloned->_reason.update(_reason.status());
+    if (_hybrid_set) {
+        cloned->_hybrid_set = create_runtime_in_set(_column_return_type, _hybrid_set->null_aware());
+        cloned->_hybrid_set->insert(_hybrid_set.get());
+    }
+    if (_minmax_func) {
+        cloned->_minmax_func.reset(_minmax_func->clone());
+    }
+    if (_bloom_filter_func) {
+        // An IN_OR_BLOOM filter which is still an IN filter never reads its bloom filter: a
+        // later merge which changes the copy to a bloom filter either re-initializes the bloom
+        // filter or clones the input one first. So do not copy the unused bloom filter.
+        RETURN_IF_ERROR(_bloom_filter_func->clone(
+                &cloned->_bloom_filter_func, get_real_type() == RuntimeFilterType::BLOOM_FILTER));
+    }
+    *res = std::move(cloned);
     return Status::OK();
 }
 
@@ -301,6 +343,8 @@ Status RuntimeFilterWrapper::_assign(const PInFilter& in_filter, bool contain_nu
     }
     case TYPE_TIMESTAMPTZ:
         [[fallthrough]];
+    case TYPE_TIMESTAMP_NS:
+        [[fallthrough]];
     case TYPE_DATETIMEV2: {
         batch_assign(in_filter, [](std::shared_ptr<HybridSetBase>& set, PColumnValue& column) {
             auto date_v2_val = column.longval();
@@ -308,8 +352,7 @@ Status RuntimeFilterWrapper::_assign(const PInFilter& in_filter, bool contain_nu
         });
         break;
     }
-    case TYPE_DATETIME:
-    case TYPE_DATE: {
+    case TYPE_DATETIME: {
         batch_assign(in_filter, [](std::shared_ptr<HybridSetBase>& set, PColumnValue& column) {
             const auto& string_val_ref = column.stringval();
             VecDateTimeValue datetime_val;
@@ -318,6 +361,17 @@ Status RuntimeFilterWrapper::_assign(const PInFilter& in_filter, bool contain_nu
                     {string_val_ref.c_str(), string_val_ref.length()}, datetime_val, nullptr,
                     params);
             set->insert(&datetime_val);
+        });
+        break;
+    }
+    case TYPE_DATE: {
+        batch_assign(in_filter, [](std::shared_ptr<HybridSetBase>& set, PColumnValue& column) {
+            const auto& string_val_ref = column.stringval();
+            VecDateTimeValue date_val;
+            CastParameters params;
+            CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE>(
+                    {string_val_ref.c_str(), string_val_ref.length()}, date_val, nullptr, params);
+            set->insert(&date_val);
         });
         break;
     }
@@ -409,6 +463,21 @@ Status RuntimeFilterWrapper::_assign(const PInFilter& in_filter, bool contain_nu
         });
         break;
     }
+    case TYPE_UUID: {
+        batch_assign(in_filter, [](std::shared_ptr<HybridSetBase>& set, PColumnValue& column) {
+            const auto string_val = column.stringval();
+            StringParser::ParseResult result;
+            const auto value = StringParser::string_to_int<uint128_t>(string_val.c_str(),
+                                                                      string_val.length(), &result);
+            if (result != StringParser::PARSE_SUCCESS) {
+                throw Exception(ErrorCode::INTERNAL_ERROR,
+                                "Failed to parse UUID value '{}' in runtime filter assign",
+                                string_val);
+            }
+            set->insert(&value);
+        });
+        break;
+    }
     default: {
         return Status::InternalError("not support assign to in filter, type: " +
                                      type_to_string(_column_return_type));
@@ -494,13 +563,14 @@ Status RuntimeFilterWrapper::_assign(const PMinMaxFilter& minmax_filter, bool co
     }
     case TYPE_TIMESTAMPTZ:
         [[fallthrough]];
+    case TYPE_TIMESTAMP_NS:
+        [[fallthrough]];
     case TYPE_DATETIMEV2: {
         int64_t min_val = minmax_filter.min_val().longval();
         int64_t max_val = minmax_filter.max_val().longval();
         return _minmax_func->assign(&min_val, &max_val);
     }
-    case TYPE_DATETIME:
-    case TYPE_DATE: {
+    case TYPE_DATETIME: {
         const auto& min_val_ref = minmax_filter.min_val().stringval();
         const auto& max_val_ref = minmax_filter.max_val().stringval();
         VecDateTimeValue min_val;
@@ -509,6 +579,19 @@ Status RuntimeFilterWrapper::_assign(const PMinMaxFilter& minmax_filter, bool co
         CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE_TIME>(
                 {min_val_ref.c_str(), min_val_ref.length()}, min_val, nullptr, params);
         CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE_TIME>(
+                {max_val_ref.c_str(), max_val_ref.length()}, max_val, nullptr, params);
+        return _minmax_func->assign(&min_val, &max_val);
+    }
+    case TYPE_DATE: {
+        const auto& min_val_ref = minmax_filter.min_val().stringval();
+        const auto& max_val_ref = minmax_filter.max_val().stringval();
+        VecDateTimeValue min_val;
+        VecDateTimeValue max_val;
+        CastParameters params;
+        // Preserve the DATE tag so the consumer creates DATE literals for DATE scan predicates.
+        CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE>(
+                {min_val_ref.c_str(), min_val_ref.length()}, min_val, nullptr, params);
+        CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE>(
                 {max_val_ref.c_str(), max_val_ref.length()}, max_val, nullptr, params);
         return _minmax_func->assign(&min_val, &max_val);
     }
@@ -596,6 +679,22 @@ Status RuntimeFilterWrapper::_assign(const PMinMaxFilter& minmax_filter, bool co
         if (result != StringParser::PARSE_SUCCESS) {
             return Status::InternalError(
                     "Failed to parse IPV6 max value '{}' in minmax filter assign", max_string_val);
+        }
+        return _minmax_func->assign(&min_val, &max_val);
+    }
+    case TYPE_UUID: {
+        const auto min_string_val = minmax_filter.min_val().stringval();
+        const auto max_string_val = minmax_filter.max_val().stringval();
+        StringParser::ParseResult result;
+        auto min_val = StringParser::string_to_int<uint128_t>(min_string_val.c_str(),
+                                                              min_string_val.length(), &result);
+        if (result != StringParser::PARSE_SUCCESS) {
+            return Status::InternalError("Failed to parse UUID min value '{}'", min_string_val);
+        }
+        auto max_val = StringParser::string_to_int<uint128_t>(max_string_val.c_str(),
+                                                              max_string_val.length(), &result);
+        if (result != StringParser::PARSE_SUCCESS) {
+            return Status::InternalError("Failed to parse UUID max value '{}'", max_string_val);
         }
         return _minmax_func->assign(&min_val, &max_val);
     }

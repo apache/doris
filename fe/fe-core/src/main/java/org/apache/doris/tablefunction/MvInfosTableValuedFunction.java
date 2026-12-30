@@ -59,7 +59,8 @@ public class MvInfosTableValuedFunction extends MetadataTableValuedFunction {
             new Column("QuerySql", ScalarType.createStringType()),
             new Column("MvProperties", ScalarType.createStringType()),
             new Column("MvPartitionInfo", ScalarType.createStringType()),
-            new Column("SyncWithBaseTables", ScalarType.createType(PrimitiveType.BOOLEAN)));
+            new Column("SyncWithBaseTables", ScalarType.createType(PrimitiveType.BOOLEAN)),
+            new Column("IvmBaseTableStreams", ScalarType.createStringType()));
 
     private static final ImmutableMap<String, Integer> COLUMN_TO_INDEX;
 
@@ -113,7 +114,7 @@ public class MvInfosTableValuedFunction extends MetadataTableValuedFunction {
         metaScanRange.setMetadataType(TMetadataType.MATERIALIZED_VIEWS);
         TMaterializedViewsMetadataParams mtmvParam = new TMaterializedViewsMetadataParams();
         mtmvParam.setDatabase(databaseName);
-        mtmvParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentity().toThrift());
+        mtmvParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
         metaScanRange.setMaterializedViewsParams(mtmvParam);
         if (LOG.isDebugEnabled()) {
             LOG.debug("getMetaScanRange() end");

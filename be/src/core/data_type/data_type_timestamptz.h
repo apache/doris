@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <boost/iterator/iterator_facade.hpp>
 #include <memory>
 #include <string>
@@ -56,9 +54,7 @@ public:
         return "TimeStampTz(" + std::to_string(_scale) + ")";
     }
 
-    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override {
-        scalar_type->set_scale(_scale);
-    }
+    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override;
 
     void to_pb_column_meta(PColumnMeta* col_meta) const override;
 

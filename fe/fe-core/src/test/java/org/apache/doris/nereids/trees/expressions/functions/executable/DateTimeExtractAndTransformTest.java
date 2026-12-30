@@ -19,13 +19,20 @@ package org.apache.doris.nereids.trees.expressions.functions.executable;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.qe.ConnectContext;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -34,6 +41,87 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 class DateTimeExtractAndTransformTest {
+    @Test
+    void testCalendarDiffAtMonthEnd() {
+        assertCalendarDiff("2023-03-01 11:00:00", "2023-01-31 12:00:00", 1, 0, 0);
+        assertCalendarDiff("2023-03-01 11:00:00", "2022-11-30 12:00:00", 3, 1, 0);
+        assertCalendarDiff("2021-03-01 11:00:00", "2020-02-29 12:00:00", 12, 4, 1);
+        assertCalendarDiff("2023-02-28 11:00:00", "2023-01-31 12:00:00", 0, 0, 0);
+        assertCalendarDiff("2023-03-31 11:00:00", "2023-01-31 12:00:00", 1, 0, 0);
+        assertCalendarDiff("2021-02-28 11:00:00", "2020-02-29 12:00:00", 11, 3, 0);
+        assertCalendarDiff("2021-03-01 11:00:00", "2020-03-01 12:00:00", 11, 3, 0);
+        assertCalendarDiff("2021-03-01 12:00:00", "2020-03-01 12:00:00", 12, 4, 1);
+        Assertions.assertEquals(new BigIntLiteral(1), DateTimeExtractAndTransform.monthsDiff(
+                new DateV2Literal("2023-03-01"), new DateTimeV2Literal("2023-01-31 12:00:00")));
+        Assertions.assertEquals(new BigIntLiteral(-1), DateTimeExtractAndTransform.monthsDiff(
+                new DateTimeV2Literal("2023-01-31 12:00:00"), new DateV2Literal("2023-03-01")));
+    }
+
+    private void assertCalendarDiff(String end, String start, long months, long quarters, long years) {
+        // Check both argument positions, including the negative differences used by pruning.
+        for (int sign : new int[] {1, -1}) {
+            String left = sign == 1 ? end : start;
+            String right = sign == 1 ? start : end;
+            DateTimeV2Literal dt1 = new DateTimeV2Literal(left);
+            DateTimeV2Literal dt2 = new DateTimeV2Literal(right);
+            TimeStampNsLiteral ns1 = new TimeStampNsLiteral(left);
+            TimeStampNsLiteral ns2 = new TimeStampNsLiteral(right);
+            TimestampTzLiteral tz1 = new TimestampTzLiteral(left);
+            TimestampTzLiteral tz2 = new TimestampTzLiteral(right);
+            BigIntLiteral expectedMonths = new BigIntLiteral(sign * months);
+            BigIntLiteral expectedQuarters = new BigIntLiteral(sign * quarters);
+            BigIntLiteral expectedYears = new BigIntLiteral(sign * years);
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(dt1, dt2));
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(ns1, ns2));
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(tz1, tz2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(dt1, dt2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(ns1, ns2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(tz1, tz2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(dt1, dt2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(ns1, ns2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(tz1, tz2));
+        }
+    }
+
+    @Test
+    void testAdditionalTimestampNsCalendarFunctions() {
+        TimeStampNsLiteral leapDay = new TimeStampNsLiteral("2024-02-29 12:34:56.123456789");
+        Assertions.assertEquals(new SmallIntLiteral((short) 2004),
+                DateTimeExtractAndTransform.yearOfWeek(
+                        new TimeStampNsLiteral("2005-01-01 23:59:59.999999999")));
+        Assertions.assertEquals(new IntegerLiteral(45296),
+                DateTimeExtractAndTransform.timeToSec(leapDay));
+        Assertions.assertEquals(new DoubleLiteral(1),
+                DateTimeExtractAndTransform.monthsBetween(
+                        new TimeStampNsLiteral("2024-03-31 23:59:59.999999999"),
+                        new TimeStampNsLiteral("2024-02-29 00:00:00.000000001"),
+                        BooleanLiteral.TRUE));
+        Assertions.assertEquals(new DateV2Literal("2262-04-14"),
+                DateTimeExtractAndTransform.nextDay(
+                        TimeStampNsLiteral.getMaxValue(), new StringLiteral("MON")));
+        Assertions.assertEquals(new DateV2Literal("1677-09-20"),
+                DateTimeExtractAndTransform.previousDay(
+                        TimeStampNsLiteral.getMinValue(), new StringLiteral("MON")));
+    }
+
+    @Test
+    void testUnixTimestampMatchesBeDstTransitionPolicy() {
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().setTimeZone("America/New_York");
+        context.setThreadLocalInfo();
+        try {
+            DecimalV3Literal gap = (DecimalV3Literal) DateTimeExtractAndTransform.unixTimestamp(
+                    new TimeStampNsLiteral("2024-03-10 02:30:00.123456789"));
+            Assertions.assertEquals(new BigDecimal("1710055800.123456789"), gap.getValue());
+
+            DecimalV3Literal overlap = (DecimalV3Literal) DateTimeExtractAndTransform.unixTimestamp(
+                    new TimeStampNsLiteral("2024-11-03 01:30:00.123456789"));
+            Assertions.assertEquals(new BigDecimal("1730611800.123456789"), overlap.getValue());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     @Test
     void testSpecialDateWeeks() {
         // test week/yearweek for 0000-01-01/02
@@ -166,15 +254,46 @@ class DateTimeExtractAndTransformTest {
         DecimalV3Literal dec = new DecimalV3Literal(big);
         Assertions.assertThrows(AnalysisException.class,
                 () -> DateTimeExtractAndTransform.fromUnixTime(dec));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromUnixTime(new BigIntLiteral(Long.MAX_VALUE)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("100000000000000000000"))));
+    }
+
+    @Test
+    void testFromUnixTimeNanosecondFractionFormats() {
+        VarcharLiteral microsecondFormat = new VarcharLiteral("%s.%f");
+        Assertions.assertEquals(new VarcharLiteral("00.000000"),
+                DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.000000001")), microsecondFormat));
+        Assertions.assertEquals(new VarcharLiteral("00.123456"),
+                DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.123456499")), microsecondFormat));
+        Assertions.assertEquals(new VarcharLiteral("00.123457"),
+                DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.123456500")), microsecondFormat));
+        Assertions.assertEquals(new VarcharLiteral("01.000000"),
+                DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.999999500")), microsecondFormat));
+
+        Assertions.assertEquals(new VarcharLiteral("00.999999500"),
+                DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.999999500")),
+                        new VarcharLiteral("%s.%n")));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromUnixTime(
+                        new DecimalV3Literal(new BigDecimal("0.999999500")),
+                        new VarcharLiteral("%s.%f|%n")));
     }
 
     @Test
     void testConvertTzDstTransition() {
-        // Spring gap maps skipped local times to the transition instant.
+        // Move gap input forward by the gap length. Keep the fraction.
         Assertions.assertEquals(
-                new DateTimeV2Literal("2021-03-28 01:00:00"),
+                new DateTimeV2Literal("2021-03-28 01:15:00.123456"),
                 DateTimeExtractAndTransform.convertTz(
-                        new DateTimeV2Literal("2021-03-28 02:15:00"),
+                        new DateTimeV2Literal("2021-03-28 02:15:00.123456"),
                         new VarcharLiteral("Europe/Paris"),
                         new VarcharLiteral("UTC")));
         Assertions.assertEquals(
@@ -188,6 +307,12 @@ class DateTimeExtractAndTransformTest {
                 DateTimeExtractAndTransform.convertTz(
                         new DateTimeV2Literal("2021-03-28 03:00:00"),
                         new VarcharLiteral("Europe/Paris"),
+                        new VarcharLiteral("UTC")));
+        Assertions.assertEquals(
+                new TimeStampNsLiteral("2024-10-05 15:45:00.123456789"),
+                DateTimeExtractAndTransform.convertTz(
+                        new TimeStampNsLiteral("2024-10-06 02:15:00.123456789"),
+                        new VarcharLiteral("Australia/Lord_Howe"),
                         new VarcharLiteral("UTC")));
         // Fall overlap uses the pre-transition offset.
         Assertions.assertEquals(

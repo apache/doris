@@ -18,34 +18,33 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
-import org.apache.doris.connector.cache.MetaCacheEntry;
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCache;
+import org.apache.doris.connector.cache.MetaCacheDefinition;
+import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
+import org.apache.doris.connector.cache.ScopePath;
 
-import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DeleteFile;
-import org.apache.iceberg.ManifestContent;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ManifestFile;
-import org.apache.iceberg.ManifestFiles;
-import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.Table;
 
-import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg manifest's parsed files, keyed by {@link IcebergManifestEntryKey}
- * (manifest path + content). Ported from the legacy fe-core {@code IcebergExternalMetaCache} manifest entry +
- * {@code IcebergManifestCacheLoader}, now backed by the shared {@link MetaCacheEntry} framework
+ * (manifest path + content + inherited first row ID). Ported from the legacy fe-core
+ * {@code IcebergExternalMetaCache} manifest entry +
+ * {@code IcebergManifestCacheLoader}, now backed by the shared {@link MetaCache} framework
  * (independent-copy meta-cache migration).
  *
  * <p>Consumed by {@link IcebergScanPlanProvider}'s manifest-level planning path (gated by
@@ -63,7 +62,8 @@ import java.util.function.Supplier;
  * {@link IcebergConnector#invalidateAll()}, mirroring legacy catalog-wide {@code group.invalidateAll()}) and
  * dropped wholesale when the {@link IcebergConnector} is rebuilt (ADD/MODIFY CATALOG). Overflow is bounded by
  * Caffeine {@code maximumSize} eviction (re-reads are harmless — the value is immutable). The parse loader runs
- * OUTSIDE Caffeine's compute lock (manual miss-load, single-flight per key).
+ * outside Caffeine's compute lock. Unclassified misses are isolated, and only decoded plaintext
+ * values are retained and shared across requests.
  */
 final class IcebergManifestCache {
 
@@ -73,8 +73,9 @@ final class IcebergManifestCache {
     /** Leak backstop for the per-scan stats stash (see {@link #statsByQuery}); far above any live entry's life. */
     private static final long DEFAULT_STATS_TTL_SECONDS = 300L;
 
-    private final MetaCacheEntry<IcebergManifestEntryKey, ManifestCacheValue> entry;
-    private final MetaCacheEntry<SnapshotKey, Set<Integer>> equalityDeleteFieldIds;
+    private final CatalogMetaCache owner;
+    private final MetaCache<IcebergManifestEntryKey, ManifestCacheValue> entry;
+    private final MetaCache<SnapshotKey, Set<Integer>> equalityDeleteFieldIds;
 
     /** Immutable snapshot key for the compact equality-delete field-id projection. */
     private static final class SnapshotKey {
@@ -117,9 +118,9 @@ final class IcebergManifestCache {
 
     /** One in-flight statement's manifest-cache access tally, plus a touch stamp for the leak sweep. */
     private static final class ScanStats {
-        long hits;
-        long misses;
-        long failures;
+        final LongAdder hits = new LongAdder();
+        final LongAdder misses = new LongAdder();
+        final LongAdder failures = new LongAdder();
         volatile long lastTouchNanos;
 
         ScanStats(long nowNanos) {
@@ -128,21 +129,54 @@ final class IcebergManifestCache {
     }
 
     IcebergManifestCache() {
-        this(DEFAULT_MANIFEST_CACHE_CAPACITY);
+        this(CatalogMetaCache.unmanaged(), DEFAULT_MANIFEST_CACHE_CAPACITY);
+    }
+
+    IcebergManifestCache(CatalogMetaCache owner) {
+        this(owner, Collections.emptyMap());
+    }
+
+    IcebergManifestCache(CatalogMetaCache owner, Map<String, String> properties) {
+        this(owner, DEFAULT_MANIFEST_CACHE_CAPACITY, DEFAULT_STATS_TTL_SECONDS,
+                System::nanoTime, properties);
     }
 
     IcebergManifestCache(int maxSize) {
-        this(maxSize, DEFAULT_STATS_TTL_SECONDS, System::nanoTime);
+        this(CatalogMetaCache.unmanaged(), maxSize);
+    }
+
+    private IcebergManifestCache(CatalogMetaCache owner, int maxSize) {
+        this(owner, maxSize, DEFAULT_STATS_TTL_SECONDS, System::nanoTime, Collections.emptyMap());
     }
 
     /** Visible for testing: injectable stats TTL + clock so the leak sweep is deterministic without sleeping. */
     IcebergManifestCache(int maxSize, long statsTtlSeconds, LongSupplier nanoClock) {
+        this(CatalogMetaCache.unmanaged(), maxSize, statsTtlSeconds, nanoClock);
+    }
+
+    private IcebergManifestCache(
+            CatalogMetaCache owner, int maxSize, long statsTtlSeconds, LongSupplier nanoClock) {
+        this(owner, maxSize, statsTtlSeconds, nanoClock, Collections.emptyMap());
+    }
+
+    private IcebergManifestCache(
+            CatalogMetaCache owner, int maxSize, long statsTtlSeconds, LongSupplier nanoClock,
+            Map<String, String> properties) {
+        this.owner = owner;
         // Always enabled, no expiry, capacity-bounded (CACHE_NO_TTL == -1 means "no expiration", enabled).
-        CacheSpec spec = CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, Math.max(1, maxSize));
-        this.entry = new MetaCacheEntry<>("iceberg-manifest", null, spec,
-                ForkJoinPool.commonPool(), false, true, 0L, true);
-        this.equalityDeleteFieldIds = new MetaCacheEntry<>("iceberg-equality-delete-field-ids", null, spec,
-                ForkJoinPool.commonPool(), false, true, 0L, true);
+        CacheSpec defaultSpec = CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, Math.max(1, maxSize));
+        CacheSpec spec = CacheSpec.fromProperties(properties, "iceberg", "manifest", defaultSpec);
+        this.entry = owner.create(MetaCacheDefinition
+                .<IcebergManifestEntryKey, ManifestCacheValue>builder(
+                        "iceberg-manifest", spec, ignored -> ScopePath.catalog())
+                .sizeEstimator(IcebergCacheSizeEstimator::estimateManifestEntry)
+                .retainIf(ManifestCacheValue::isCacheable)
+                .build());
+        this.equalityDeleteFieldIds = owner.create(MetaCacheDefinition
+                .<SnapshotKey, Set<Integer>>builder(
+                        "iceberg-equality-delete-field-ids", defaultSpec, ignored -> ScopePath.catalog())
+                .sizeEstimator(MetaCacheSizeEstimators.reflective())
+                .build());
         this.statsTtlNanos = TimeUnit.SECONDS.toNanos(Math.max(1L, statsTtlSeconds));
         this.nanoClock = nanoClock;
     }
@@ -159,34 +193,90 @@ final class IcebergManifestCache {
                 ignored -> Collections.unmodifiableSet(new HashSet<>(loader.get())));
     }
 
-    /**
-     * Returns the parsed files for {@code manifest}, loading (and reading from storage) only on a miss. The
-     * loader runs OUTSIDE Caffeine's compute lock (manual miss-load; single-flight per key), so a same-key
-     * miss parses at most once.
-     */
+    /** One-shot callers own their table; planning uses the statement's retained reader instead. */
     ManifestCacheValue getManifestCacheValue(ManifestFile manifest, Table table) {
-        IcebergManifestEntryKey key = IcebergManifestEntryKey.of(manifest);
-        return entry.get(key, k -> loadManifestCacheValue(manifest, table, k.getContent()));
+        return getManifestCacheValue(manifest, table, null);
+    }
+
+    /** The elected read completes here; the returned observer cannot cancel another consumer's I/O. */
+    CompletionStage<ManifestCacheValue> getManifestCacheValueFuture(
+            ManifestFile manifest, Table table, String queryId) {
+        try (IcebergManifestReader reader = new IcebergManifestReader(this, table, queryId, () -> { })) {
+            return reader.readFuture(manifest);
+        }
+    }
+
+    /** Cached-only probe: avoids futures and executor traffic on the warm planning path. */
+    ManifestCacheValue getCachedManifestValue(ManifestFile manifest, String queryId) {
+        return getCachedManifestValue(manifest, null, queryId);
+    }
+
+    ManifestCacheValue getCachedManifestValue(ManifestFile manifest, Table table, String queryId) {
+        if (manifest.keyMetadata() != null) {
+            return null;
+        }
+        // This probe also runs under the prefetch queue lock. Bind ambiguous provenance only on the elected
+        // read path, which can still reuse the parsed payload without holding that lock during storage I/O.
+        IcebergV4FileIO paths = table == null ? null : IcebergV4FileIO.find(table.io());
+        if (paths != null && !paths.isManifestPrepared(manifest)) {
+            return null;
+        }
+        ManifestCacheValue value = entry.getIfPresent(manifestKey(manifest, table));
+        if (value != null && queryId != null && !queryId.isEmpty()) {
+            touch(queryId).hits.increment();
+        }
+        return value;
     }
 
     /**
      * Same as {@link #getManifestCacheValue(ManifestFile, Table)} but tallies this access as a hit or miss under
      * {@code queryId} (a hit == the entry was already cached BEFORE this load, matching the legacy
-     * {@code getIfPresent(key) != null} probe). Within one statement the manifest-level plan processes manifests
-     * sequentially, so the per-query counters need no synchronization. A blank queryId is not recorded.
+     * {@code getIfPresent(key) != null} probe). Concurrent prefetch shares the per-query atomic counters.
+     * A blank queryId is not recorded.
      */
     ManifestCacheValue getManifestCacheValue(ManifestFile manifest, Table table, String queryId) {
-        IcebergManifestEntryKey key = IcebergManifestEntryKey.of(manifest);
-        boolean hit = entry.getIfPresent(key) != null;
+        try (IcebergManifestReader reader = new IcebergManifestReader(this, table, queryId, () -> { })) {
+            return reader.read(manifest);
+        }
+    }
+
+    /** Uses one stable statement identity while retaining only values classified as plaintext. */
+    ManifestCacheValue readForStatement(ManifestFile manifest, Table table, Object loadScope, boolean privateRead) {
+        IcebergV4FileIO paths = IcebergV4FileIO.find(table.io());
+        if (paths != null) {
+            paths.prepareManifest(manifest);
+        }
+        IcebergManifestEntryKey key = manifestKey(manifest, table);
+        return privateRead ? IcebergManifestLoader.read(manifest, table, manifest.content(), false)
+                : entry.getForLoadScope(key, loadScope, k -> IcebergManifestLoader.read(
+                        manifest, table, k.getContent(), entry.isWeightBounded()));
+    }
+
+    void recordStatementAccess(ManifestFile manifest, Table table, String queryId, boolean allowCacheHit) {
+        recordAccess(manifestKey(manifest, table), queryId, allowCacheHit);
+    }
+
+    static IcebergManifestEntryKey manifestKey(ManifestFile manifest, Table table) {
+        if (table instanceof BaseTable && ((BaseTable) table).operations().current().formatVersion() >= 4) {
+            // Parsed files inherit the descriptor's raw manifest location. Physical aliases cannot share
+            // that provenance across table bases, even when they open the same immutable manifest bytes.
+            return new IcebergManifestEntryKey(manifest.path(),
+                    manifest.content(), table.location(), manifest.snapshotId(),
+                    manifest.sequenceNumber(), manifest.firstRowId());
+        }
+        return IcebergManifestEntryKey.of(manifest);
+    }
+
+    private void recordAccess(IcebergManifestEntryKey key, String queryId, boolean allowCacheHit) {
         if (queryId != null && !queryId.isEmpty()) {
+            boolean hit = allowCacheHit && entry.getIfPresent(key) != null;
             ScanStats stats = touch(queryId);
             if (hit) {
-                stats.hits++;
+                stats.hits.increment();
             } else {
-                stats.misses++;
+                stats.misses.increment();
             }
         }
-        return entry.get(key, k -> loadManifestCacheValue(manifest, table, k.getContent()));
     }
 
     /**
@@ -195,7 +285,7 @@ final class IcebergManifestCache {
      */
     void recordFailure(String queryId) {
         if (queryId != null && !queryId.isEmpty()) {
-            touch(queryId).failures++;
+            touch(queryId).failures.increment();
         }
     }
 
@@ -210,7 +300,7 @@ final class IcebergManifestCache {
         ScanStats stats = statsByQuery.remove(queryId);
         return stats == null
                 ? new long[] {0L, 0L, 0L}
-                : new long[] {stats.hits, stats.misses, stats.failures};
+                : new long[] {stats.hits.sum(), stats.misses.sum(), stats.failures.sum()};
     }
 
     /** Fetch (or lazily create) this query's tally, opportunistically aging out leaked entries first. */
@@ -232,54 +322,21 @@ final class IcebergManifestCache {
         statsByQuery.entrySet().removeIf(e -> nowNanos - e.getValue().lastTouchNanos >= statsTtlNanos);
     }
 
-    private static ManifestCacheValue loadManifestCacheValue(ManifestFile manifest, Table table,
-            ManifestContent content) {
-        try {
-            if (content == ManifestContent.DELETES) {
-                return ManifestCacheValue.forDeleteFiles(loadDeleteFiles(manifest, table));
-            }
-            return ManifestCacheValue.forDataFiles(loadDataFiles(manifest, table));
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to read iceberg manifest " + manifest.path(), e);
-        }
-    }
-
-    private static List<DataFile> loadDataFiles(ManifestFile manifest, Table table) throws IOException {
-        List<DataFile> dataFiles = new ArrayList<>();
-        // .copy() is mandatory: the ManifestReader iterator reuses the same object across iterations.
-        try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, table.io())) {
-            for (DataFile dataFile : reader) {
-                dataFiles.add(dataFile.copy());
-            }
-        }
-        return dataFiles;
-    }
-
-    private static List<DeleteFile> loadDeleteFiles(ManifestFile manifest, Table table) throws IOException {
-        List<DeleteFile> deleteFiles = new ArrayList<>();
-        try (ManifestReader<DeleteFile> reader =
-                ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
-            for (DeleteFile deleteFile : reader) {
-                deleteFiles.add(deleteFile.copy());
-            }
-        }
-        return deleteFiles;
-    }
-
     /**
      * REFRESH CATALOG hook: drop every cached manifest. Called by {@link IcebergConnector#invalidateAll()}
      * (catalog-wide invalidation); table-level invalidation (REFRESH TABLE) intentionally does not.
      */
     void invalidateAll() {
-        entry.invalidateAll();
-        equalityDeleteFieldIds.invalidateAll();
+        owner.invalidateCatalog();
+        statsByQuery.clear();
+    }
+
+    void clearStats() {
         statsByQuery.clear();
     }
 
     /** Test-only: current number of cached entries (accurate map membership, not Caffeine's estimate). */
     int size() {
-        int[] count = {0};
-        entry.forEach((key, value) -> count[0]++);
-        return count[0];
+        return Math.toIntExact(entry.size());
     }
 }

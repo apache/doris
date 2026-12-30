@@ -20,13 +20,16 @@ package org.apache.doris.cloud.alter;
 import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.common.AnalysisException;
@@ -41,6 +44,7 @@ import org.apache.doris.proto.InternalService;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.base.Preconditions;
@@ -53,6 +57,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -130,6 +135,7 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
                 add(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY);
                 add(PropertyAnalyzer.PROPERTIES_PARTITION_RETENTION_COUNT);
                 add(PropertyAnalyzer.PROPERTIES_VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP);
+                add(PropertyAnalyzer.PROPERTIES_PARTITION_INVERTED_INDEX_STORAGE_FORMAT);
             }
         };
         List<String> notAllowedProps = properties.keySet().stream().filter(s -> !allowedProps.contains(s))
@@ -145,6 +151,26 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
         List<Partition> partitions = Lists.newArrayList();
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
         UpdatePartitionMetaParam param = new UpdatePartitionMetaParam();
+        TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat = null;
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_INVERTED_INDEX_STORAGE_FORMAT)) {
+            invertedIndexFileStorageFormat =
+                    PropertyAnalyzer.analyzePartitionInvertedIndexFileStorageFormat(new HashMap<>(properties));
+            if (invertedIndexFileStorageFormat == null) {
+                return;
+            }
+            olapTable.readLock();
+            try {
+                if (invertedIndexFileStorageFormat == olapTable.getPartitionInvertedIndexFileStorageFormat()) {
+                    LOG.info("partitionInvertedIndexFileStorageFormat:{} is equal with table format:{}",
+                            invertedIndexFileStorageFormat, olapTable.getPartitionInvertedIndexFileStorageFormat());
+                    return;
+                }
+            } finally {
+                olapTable.readUnlock();
+            }
+            properties.put(PropertyAnalyzer.PROPERTIES_PARTITION_INVERTED_INDEX_STORAGE_FORMAT,
+                    invertedIndexFileStorageFormat.name());
+        }
 
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FILE_CACHE_TTL_SECONDS)) {
             long ttlSeconds = PropertyAnalyzer.analyzeTTL(properties);
@@ -381,6 +407,8 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
             }
             param.verticalCompactionNumColumnsPerGroup = verticalCompactionNumColumnsPerGroup;
             param.type = UpdatePartitionMetaParam.TabletMetaType.VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP;
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_INVERTED_INDEX_STORAGE_FORMAT)) {
+            // Existing tablet metadata retains its creation-time format.
         } else {
             LOG.warn("invalid properties:{}", properties);
             throw new UserException("invalid properties");
@@ -392,6 +420,13 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
 
         olapTable.writeLockOrDdlException();
         try {
+            // Serialize this invariant with values-index ADD, which also holds the table write lock.
+            if (invertedIndexFileStorageFormat != null
+                    && invertedIndexFileStorageFormat != TInvertedIndexFileStorageFormat.SNII
+                    && olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex)) {
+                throw new DdlException(
+                        "VARIANT values index requires partition.inverted_index_storage_format=SNII");
+            }
             checkPartitionRetentionCount(olapTable, properties);
             Env.getCurrentEnv().modifyTableProperties(db, olapTable, properties);
         } finally {
@@ -402,8 +437,34 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
         DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), olapTable, false);
     }
 
+    @Override
+    protected void updatePartitionProperties(Database db, OlapTable table, Partition partition,
+            long storagePolicyId, int isInMemory, TabletBinlogConfig binlogConfig, String compactionPolicy,
+            Map<String, Long> timeSeriesCompactionConfig, int skipWriteIndexOnLoad,
+            int disableAutoCompaction, int verticalCompactionNumColumnsPerGroup) throws UserException {
+        Preconditions.checkNotNull(binlogConfig);
+        UpdatePartitionMetaParam param = new UpdatePartitionMetaParam();
+        param.binlogConfig = binlogConfig;
+        param.type = UpdatePartitionMetaParam.TabletMetaType.BINLOG_CONFIG;
+        updateCloudPartitionMeta(table, partition, param);
+    }
+
+    @Override
+    protected void updatePartitionProperties(Database db, OlapTable table, Partition partition,
+            long storagePolicyId, int isInMemory, TabletBinlogConfig binlogConfig, String compactionPolicy,
+            Map<String, Long> timeSeriesCompactionConfig, int skipWriteIndexOnLoad,
+            int disableAutoCompaction, int verticalCompactionNumColumnsPerGroup, RowTtlConfig rowTtlConfig)
+            throws UserException {
+        Preconditions.checkNotNull(rowTtlConfig);
+        UpdatePartitionMetaParam param = new UpdatePartitionMetaParam();
+        param.rowTtlConfig = rowTtlConfig;
+        param.type = UpdatePartitionMetaParam.TabletMetaType.ROW_TTL;
+        updateCloudPartitionMeta(table, partition, param);
+    }
+
     private static class UpdatePartitionMetaParam {
         public enum TabletMetaType {
+            ROW_TTL,
             INMEMORY,
             PERSISTENT,
             TTL_SECONDS,
@@ -419,6 +480,7 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
             DISABLE_AUTO_COMPACTION,
             ENABLE_MOW_LIGHT_DELETE,
             VERTICAL_COMPACTION_NUM_COLUMNS_PER_GROUP,
+            BINLOG_CONFIG,
         }
 
         TabletMetaType type;
@@ -437,22 +499,38 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
         boolean disableAutoCompaction = false;
         boolean enableMowLightDelete = false;
         int verticalCompactionNumColumnsPerGroup = 5;
+        TabletBinlogConfig binlogConfig;
+        RowTtlConfig rowTtlConfig;
     }
 
     public void updateCloudPartitionMeta(Database db,
             String tableName,
             String partitionName,
             UpdatePartitionMetaParam param) throws UserException {
-        List<Long> tabletIds = new ArrayList<>();
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        Partition partition;
         olapTable.readLock();
         try {
-            Partition partition = olapTable.getPartition(partitionName);
+            partition = olapTable.getPartition(partitionName);
             if (partition == null) {
                 throw new DdlException(
                         "Partition[" + partitionName + "] does not exist in table[" + olapTable.getName() + "]");
             }
-            for (MaterializedIndex index : partition.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
+        } finally {
+            olapTable.readUnlock();
+        }
+        updateCloudPartitionMeta(olapTable, partition, param);
+    }
+
+    private void updateCloudPartitionMeta(OlapTable olapTable, Partition partition,
+            UpdatePartitionMetaParam param) throws UserException {
+        List<Long> tabletIds = new ArrayList<>();
+        olapTable.readLock();
+        try {
+            boolean includeChangelog = param.type != UpdatePartitionMetaParam.TabletMetaType.COMPACTION_POLICY
+                    && param.type != UpdatePartitionMetaParam.TabletMetaType.ROW_TTL;
+            for (MaterializedIndex index
+                    : partition.getMaterializedIndices(IndexExtState.VISIBLE, includeChangelog)) {
                 for (Tablet tablet : index.getTablets()) {
                     tabletIds.add(tablet.getId());
                 }
@@ -460,6 +538,11 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
         } finally {
             olapTable.readUnlock();
         }
+        updateCloudTabletMeta(olapTable.getName(), tabletIds, param);
+    }
+
+    private void updateCloudTabletMeta(String tableName, List<Long> tabletIds,
+            UpdatePartitionMetaParam param) throws UserException {
         for (int index = 0; index < tabletIds.size();) {
             int nextIndex = tabletIds.size() - index > Config.cloud_txn_tablet_batch_size
                     ? index + Config.cloud_txn_tablet_batch_size
@@ -470,6 +553,9 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
                 Cloud.TabletMetaInfoPB.Builder infoBuilder = Cloud.TabletMetaInfoPB.newBuilder();
                 infoBuilder.setTabletId(tabletIds.get(index));
                 switch (param.type) {
+                    case ROW_TTL:
+                        infoBuilder.setRowTtlConfig(param.rowTtlConfig.toPb());
+                        break;
                     case PERSISTENT:
                         infoBuilder.setIsPersistent(param.isPersistent);
                         break;
@@ -524,6 +610,9 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
                         infoBuilder.setVerticalCompactionNumColumnsPerGroup(
                                 param.verticalCompactionNumColumnsPerGroup);
                         break;
+                    case BINLOG_CONFIG:
+                        infoBuilder.setBinlogConfig(param.binlogConfig.toProtobuf());
+                        break;
                     default:
                         throw new UserException("Unknown TabletMetaType");
                 }
@@ -548,13 +637,17 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
                 throw new UserException(response.getStatus().getMsg());
             }
 
+            if (param.rowTtlConfig != null && (!response.hasRowTtlConfigVersion()
+                    || response.getRowTtlConfigVersion() != param.rowTtlConfig.getConfigVersion())) {
+                throw new UserException("Meta service did not acknowledge the row TTL configuration version");
+            }
             notifyBackendsToSyncTabletMeta(tableName, updateTabletReq.getTabletMetaInfosList().stream()
                     .map(Cloud.TabletMetaInfoPB::getTabletId)
                     .collect(Collectors.toList()));
         }
     }
 
-    void notifyBackendsToSyncTabletMeta(String tableName, List<Long> tabletIds) {
+    public static void notifyBackendsToSyncTabletMeta(String tableName, List<Long> tabletIds) {
         if (tabletIds.isEmpty()) {
             return;
         }

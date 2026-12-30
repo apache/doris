@@ -85,12 +85,17 @@ while [[ $# -gt 0 ]]; do
     )
 done
 if [[ "${SPEC_LIB}" != "" ]]; then
-    # ARROW_ADBC_FLIGHTSQL is a companion archive of arrow_adbc rather than a
-    # package of its own: it has no build function, build_arrow_adbc() only copies
-    # the prebuilt driver out of it. Its name therefore never appears on a command
-    # line, so narrowing to the named entries alone leaves it unfetched and
-    # `build-thirdparty.sh arrow_adbc` dies on the missing source directory.
-    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]] &&
+    # Arrow builds xsimd and Brotli from their source archives.
+    if [[ " ${SPEC_ARCHIVES[*]} " == *' ARROW '* ]]; then
+        for arrow_companion in XSIMD BROTLI; do
+            if [[ " ${SPEC_ARCHIVES[*]} " != *" ${arrow_companion} "* ]]; then
+                SPEC_ARCHIVES+=("${arrow_companion}")
+            fi
+        done
+    fi
+
+    # arrow_adbc installs the patched test driver from a companion binary archive.
+    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE:-}" ]] &&
         [[ " ${SPEC_ARCHIVES[*]} " == *' ARROW_ADBC '* ]] &&
         [[ " ${SPEC_ARCHIVES[*]} " != *' ARROW_ADBC_FLIGHTSQL '* ]]; then
         SPEC_ARCHIVES+=('ARROW_ADBC_FLIGHTSQL')
@@ -254,6 +259,11 @@ for TP_ARCH in "${TP_ARCHIVES[@]}"; do
         echo "Failed to fetch ${!NAME}"
         exit 1
     fi
+    # Binary companions need the pinned SHA-256 even when an archive was reused from a mirror/cache.
+    SHA256SUM="${TP_ARCH}_SHA256"
+    if [[ -n "${!SHA256SUM:-}" ]]; then
+        printf '%s  %s\n' "${!SHA256SUM}" "${TP_SOURCE_DIR}/${!NAME}" | sha256sum -c -
+    fi
 done
 echo "===== Checking all thirdpart archives...done"
 
@@ -280,7 +290,13 @@ for TP_ARCH in "${TP_ARCHIVES[@]}"; do
         if [[ "${!NAME}" =~ ${SUFFIX_TGZ} ]]; then
             echo "${TP_SOURCE_DIR}/${!NAME}"
             echo "${TP_SOURCE_DIR}/${!SOURCE}"
-            if ! "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/"; then
+            tar_members=()
+            if [[ "${TP_ARCH}" == 'AVRO' ]]; then
+                # BSD tar mistakes Hadoop CRC sidecars in Avro's Java fixtures for macOS metadata.
+                # Only the C++ source and release notices are needed for the native dependency.
+                tar_members=("${!SOURCE}/lang/c++" "${!SOURCE}/LICENSE.txt" "${!SOURCE}/NOTICE.txt")
+            fi
+            if ! "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${tar_members[@]}"; then
                 echo "Failed to untar ${!NAME}"
                 exit 1
             fi
@@ -367,20 +383,6 @@ echo "===== Patching thirdparty archives..."
 # This is to avoid duplicated patch.
 ###################################################################################
 PATCHED_MARK="patched_mark"
-ARROW_PAIMON_PATCH_FINGERPRINT_MARK="patched_mark_arrow_paimon_fingerprint"
-ARROW_PAIMON_BUILD_FINGERPRINT=""
-if [[ " ${TP_ARCHIVES[*]} " =~ " ARROW " ||
-      " ${TP_ARCHIVES[*]} " =~ " PAIMON_CPP " ]]; then
-    ARROW_PAIMON_BUILD_FINGERPRINT="$(arrow_paimon_build_fingerprint)"
-fi
-
-reset_arrow_paimon_source() {
-    local archive_name="$1"
-    local source_name="$2"
-    echo "Resetting ${source_name} because its patch state is incomplete or stale"
-    rm -rf "${TP_SOURCE_DIR:?}/${source_name}"
-    "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${archive_name}" -C "${TP_SOURCE_DIR}/"
-}
 
 # glog patch
 if [[ " ${TP_ARCHIVES[*]} " =~ " GLOG " ]]; then
@@ -400,17 +402,6 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " GLOG " ]]; then
         cd -
     fi
     echo "Finished patching ${GLOG_SOURCE}"
-fi
-
-# snappy patch to fix sign-compare warning
-if [[ " ${TP_ARCHIVES[*]} " =~ " SNAPPY " ]]; then
-    cd "${TP_SOURCE_DIR}/${SNAPPY_SOURCE}"
-    if [[ ! -f "${PATCHED_MARK}" ]]; then
-        patch -p1 <"${TP_PATCH_DIR}/snappy-1.1.10-sign-compare.patch"
-        touch "${PATCHED_MARK}"
-    fi
-    cd -
-    echo "Finished patching ${SNAPPY_SOURCE}"
 fi
 
 # mysql patch
@@ -486,16 +477,8 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " ARROW " ]]; then
         cd -
     fi
     if [[ "${ARROW_SOURCE}" == "arrow-apache-arrow-24.0.0" ]]; then
-        arrow_fingerprint_mark="${TP_SOURCE_DIR}/${ARROW_SOURCE}/${ARROW_PAIMON_PATCH_FINGERPRINT_MARK}"
-        if ! [[ -f "${TP_SOURCE_DIR}/${ARROW_SOURCE}/${PATCHED_MARK}" &&
-               -f "${arrow_fingerprint_mark}" ]] ||
-           [[ "$(<"${arrow_fingerprint_mark}")" != "${ARROW_PAIMON_BUILD_FINGERPRINT}" ]]; then
-            reset_arrow_paimon_source "${ARROW_NAME}" "${ARROW_SOURCE}"
-            cd "${TP_SOURCE_DIR}/${ARROW_SOURCE}"
-            # Paimon-cpp parquet patches: row-group-aware batch reader, max_row_group_size,
-            # GetBufferedSize(), int96 NANO guard, and Thrift_VERSION empty fix.
-            patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-paimon.patch"
-
+        cd "${TP_SOURCE_DIR}/${ARROW_SOURCE}"
+        if [[ ! -f "${PATCHED_MARK}" ]]; then
             # Introducing the parameter that forces writing INT96 timestamps for
             # compatibility with the Doris Parquet writer.
             patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-force-write-int96-timestamps.patch"
@@ -503,21 +486,29 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " ARROW " ]]; then
             # Add Parquet LZO page decompression support used by file scanner v2.
             patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-lzo.patch"
             touch "${PATCHED_MARK}"
-            printf '%s\n' "${ARROW_PAIMON_BUILD_FINGERPRINT}" \
-                >"${ARROW_PAIMON_PATCH_FINGERPRINT_MARK}"
-            cd -
         fi
+        # Arrow also verifies the overridden Brotli archive against its own SHA256.
+        # A separate marker updates sources that already have the other Arrow patches.
+        if [[ ! -f "${PATCHED_MARK}_brotli_1_0_10" ]]; then
+            patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-brotli-1.0.10.patch"
+            touch "${PATCHED_MARK}_brotli_1_0_10"
+        fi
+        cd -
     fi
     echo "Finished patching ${ARROW_SOURCE}"
 fi
 
-# arrow-adbc patch adds the pre-generated JNI header, so that building the JNI
-# bridge needs no Maven. See the patch header for how to regenerate it.
+# Keep the JNI-header and connection-info patches independent so cached sources
+# with an existing JNI marker still receive the native server-info isolation fix.
 if [[ " ${TP_ARCHIVES[*]} " =~ " ARROW_ADBC " ]]; then
     cd "${TP_SOURCE_DIR}/${ARROW_ADBC_SOURCE}"
     if [[ ! -f "${PATCHED_MARK}" ]]; then
         patch -p1 <"${TP_PATCH_DIR}/apache-arrow-adbc-24-pregenerated-jni-header.patch"
         touch "${PATCHED_MARK}"
+    fi
+    if [[ ! -f "${PATCHED_MARK}_connection_info" ]]; then
+        patch -p1 <"${TP_PATCH_DIR}/apache-arrow-adbc-24-connection-info.patch"
+        touch "${PATCHED_MARK}_connection_info"
     fi
     cd -
     echo "Finished patching ${ARROW_ADBC_SOURCE}"
@@ -525,10 +516,10 @@ fi
 
 # patch librdkafka to avoid crash
 if [[ " ${TP_ARCHIVES[*]} " =~ " LIBRDKAFKA " ]]; then
-    if [[ "${LIBRDKAFKA_SOURCE}" == "librdkafka-2.11.0" ]]; then
+    if [[ "${LIBRDKAFKA_SOURCE}" == "librdkafka-2.16.0" ]]; then
         cd "${TP_SOURCE_DIR}/${LIBRDKAFKA_SOURCE}"
         if [[ ! -f "${PATCHED_MARK}" ]]; then
-            patch -p0 <"${TP_PATCH_DIR}/librdkafka-2.11.0.patch"
+            patch -p0 <"${TP_PATCH_DIR}/librdkafka-2.16.0.patch"
             touch "${PATCHED_MARK}"
         fi
         cd -
@@ -552,10 +543,10 @@ fi
 # patch libunwind so Doris can force GNU libunwind to use the BE PHDR cache
 # without changing ordinary dl_iterate_phdr callers.
 if [[ " ${TP_ARCHIVES[*]} " =~ " LIBUNWIND " ]]; then
-    if [[ "${LIBUNWIND_SOURCE}" = "libunwind-1.6.2" ]]; then
+    if [[ "${LIBUNWIND_SOURCE}" = "libunwind-1.8.3" ]]; then
         cd "${TP_SOURCE_DIR}/${LIBUNWIND_SOURCE}"
         if [[ ! -f "${PATCHED_MARK}" ]]; then
-            patch -p1 <"${TP_PATCH_DIR}/libunwind-1.6.2-doris-phdr-cache.patch"
+            patch -p1 <"${TP_PATCH_DIR}/libunwind-1.8.3-doris-phdr-cache.patch"
             touch "${PATCHED_MARK}"
         fi
         cd -
@@ -751,22 +742,6 @@ else
     fi
 fi
 
-# patch thrift
-if [[ " ${TP_ARCHIVES[*]} " =~ " THRIFT " ]]; then
-    if [[ "${THRIFT_SOURCE}" == 'thrift-0.16.0' ]]; then
-        cd "${TP_SOURCE_DIR}/${THRIFT_SOURCE}"
-        if [[ ! -f "${PATCHED_MARK}" ]]; then
-            for patch_file in "${TP_PATCH_DIR}"/thrift-*; do
-                echo "patch ${patch_file}"
-                patch -p1 --ignore-whitespace <"${patch_file}"
-            done
-            touch "${PATCHED_MARK}"
-        fi
-        cd -
-    fi
-    echo "Finished patching ${THRIFT_SOURCE}"
-fi
-
 # patch re2
 if [[ " ${TP_ARCHIVES[*]} " =~ " RE2 " ]]; then
     if [[ "${RE2_SOURCE}" == 're2-2021-02-02' ]]; then
@@ -794,41 +769,25 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " AZURE " ]]; then
     echo "Finished patching ${AZURE_SOURCE}"
 fi
 
-# patch paimon-cpp
-if [[ " ${TP_ARCHIVES[*]} " =~ " PAIMON_CPP " ]]; then
-    PAIMON_CPP_ARROW_24_PATCHED_MARK="patched_mark_arrow_24"
-    PAIMON_CPP_ARROW_24_COMPUTE_PATCHED_MARK="patched_mark_arrow_24_compute"
-    paimon_fingerprint_mark="${TP_SOURCE_DIR}/${PAIMON_CPP_SOURCE}/${ARROW_PAIMON_PATCH_FINGERPRINT_MARK}"
-    if ! [[ -f "${TP_SOURCE_DIR}/${PAIMON_CPP_SOURCE}/${PATCHED_MARK}" &&
-           -f "${TP_SOURCE_DIR}/${PAIMON_CPP_SOURCE}/${PAIMON_CPP_ARROW_24_PATCHED_MARK}" &&
-           -f "${TP_SOURCE_DIR}/${PAIMON_CPP_SOURCE}/${PAIMON_CPP_ARROW_24_COMPUTE_PATCHED_MARK}" &&
-           -f "${paimon_fingerprint_mark}" ]] ||
-       [[ "$(<"${paimon_fingerprint_mark}")" != "${ARROW_PAIMON_BUILD_FINGERPRINT}" ]]; then
-        reset_arrow_paimon_source "${PAIMON_CPP_NAME}" "${PAIMON_CPP_SOURCE}"
-        cd "${TP_SOURCE_DIR}/${PAIMON_CPP_SOURCE}"
-        patch -p1 <"${TP_PATCH_DIR}/paimon-cpp-buildutils-static-deps.patch"
-        patch -p1 <"${TP_PATCH_DIR}/paimon-cpp-arrow-24-compatibility.patch"
-        patch -p1 <"${TP_PATCH_DIR}/paimon-cpp-arrow-24-compute.patch"
-        touch "${PATCHED_MARK}"
-        touch "${PAIMON_CPP_ARROW_24_PATCHED_MARK}"
-        touch "${PAIMON_CPP_ARROW_24_COMPUTE_PATCHED_MARK}"
-        printf '%s\n' "${ARROW_PAIMON_BUILD_FINGERPRINT}" \
-            >"${ARROW_PAIMON_PATCH_FINGERPRINT_MARK}"
-        cd -
-    fi
-    echo "Finished patching ${PAIMON_CPP_SOURCE}"
-fi
-
-# Patch lance-c with the scan execution statistics API from upstream PR #64.
+# Foyer remains a local patch until its cache interface is accepted upstream.
+# All search fixes are supplied by the immutable lance-c dependency revision.
 if [[ " ${TP_ARCHIVES[*]} " =~ " LANCE_C " ]]; then
-    if [[ "${LANCE_C_SOURCE}" == "lance-c-0.1.7" ]]; then
-        cd "${TP_SOURCE_DIR}/${LANCE_C_SOURCE}"
-        if [[ ! -f "${PATCHED_MARK}" ]]; then
-            patch -p1 <"${TP_PATCH_DIR}/lance-c-0.1.7-pr-64.patch"
-            touch "${PATCHED_MARK}"
-        fi
-        cd -
+    foyer_patch_checksum="$(cksum < "${TP_PATCH_DIR}/lance-c-foyer.patch")"
+    foyer_patch_marker="${TP_SOURCE_DIR}/${LANCE_C_SOURCE}/${PATCHED_MARK}_foyer"
+    # A new local patch must also replace previously patched cached sources.
+    # Empty markers from older builds cannot identify the applied patch version.
+    if [[ -f "${foyer_patch_marker}" ]] &&
+        [[ "$(cat "${foyer_patch_marker}")" != "${foyer_patch_checksum}" ]]; then
+        rm -rf "${TP_SOURCE_DIR}/${LANCE_C_SOURCE}"
+        "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${LANCE_C_NAME}" -C "${TP_SOURCE_DIR}/"
     fi
+    cd "${TP_SOURCE_DIR}/${LANCE_C_SOURCE}"
+    if [[ ! -f "${PATCHED_MARK}_foyer" ]]; then
+        patch --batch --forward --reject-file=- --fuzz=0 --no-backup-if-mismatch -s \
+            -p1 <"${TP_PATCH_DIR}/lance-c-foyer.patch"
+        printf '%s\n' "${foyer_patch_checksum}" > "${PATCHED_MARK}_foyer"
+    fi
+    cd -
     echo "Finished patching ${LANCE_C_SOURCE}"
 fi
 
@@ -856,6 +815,33 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " BOOST " ]]; then
     fi
     cd -
     echo "Finished patching ${BOOST_SOURCE}"
+fi
+
+# Clang on AArch64 supports __int128. Keep the existing hash mixer patch and
+# accelerate ARM control scans without changing the eight-byte group layout.
+if [[ " ${TP_ARCHIVES[*]} " =~ " PARALLEL_HASHMAP " ]]; then
+    (
+        cd "${TP_SOURCE_DIR}/${PARALLEL_HASHMAP_SOURCE}"
+        if [[ ! -f "${PATCHED_MARK}_aarch64_int128" ]]; then
+            patch -p1 <"${TP_PATCH_DIR}/parallel-hashmap-1.3.8-aarch64-int128.patch"
+            touch "${PATCHED_MARK}_aarch64_int128"
+        fi
+        neon_patch="${TP_PATCH_DIR}/parallel-hashmap-1.3.8-arm-neon.patch"
+        # A run can stop after patching but before writing the marker. Check the
+        # source even when the marker exists: the old insertion-only patch could
+        # be applied twice and still leave a marker claiming success.
+        # --forward prevents either dry-run probe from automatically changing direction.
+        if ! patch --dry-run --batch --forward --reverse --fuzz=0 -p1 \
+            <"${neon_patch}" >/dev/null 2>&1; then
+            rm -f "${PATCHED_MARK}_arm_neon"
+            # Check every hunk before modifying any file; partial or incompatible
+            # sources must fail without accepting or further applying the patch.
+            patch --dry-run --batch --forward --fuzz=0 -p1 <"${neon_patch}"
+            patch --batch --forward --fuzz=0 -p1 <"${neon_patch}"
+        fi
+        touch "${PATCHED_MARK}_arm_neon"
+    )
+    echo "Finished patching ${PARALLEL_HASHMAP_SOURCE} (AArch64 int128 and ARM NEON)"
 fi
 
 # vim: ts=4 sw=4 ts=4 tw=100:

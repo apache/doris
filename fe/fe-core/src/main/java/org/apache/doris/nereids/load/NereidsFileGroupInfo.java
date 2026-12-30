@@ -28,6 +28,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileGroupInfo;
 import org.apache.doris.datasource.scan.FilePartitionUtils;
@@ -234,6 +235,10 @@ public class NereidsFileGroupInfo {
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             TFileFormatType formatType = formatType(context.fileGroup.getFileFormatProperties().getFormatName(),
                     fileStatus.path);
+            // Broker Load and COPY use the same round-robin policy for unsplittable files.
+            if (jobType == FileGroupInfo.JobType.BULK_LOAD && formatType == TFileFormatType.FORMAT_AVRO) {
+                ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+            }
             TFileCompressType compressType = Util.getOrInferCompressType(
                     context.fileGroup.getFileFormatProperties().getCompressionType(),
                     fileStatus.path);
@@ -276,8 +281,8 @@ public class NereidsFileGroupInfo {
                         fileStatus.path);
                 context.params.setCompressType(compressType);
                 FilePartitionUtils.ParsedColumnsFromPath columnsFromPath =
-                        FilePartitionUtils.parseColumnsFromPathWithNullInfo(fileStatus.path,
-                                context.fileGroup.getColumnNamesFromPath(), true, false);
+                        FilePartitionUtils.parseColumnsFromPathWithNullInfoForLoad(fileStatus.path,
+                                context.fileGroup.getColumnNamesFromPath(), true);
                 List<String> columnsFromPathKeys = context.fileGroup.getColumnNamesFromPath();
                 TFileRangeDesc rangeDesc = createFileRangeDesc(0, fileStatus, fileStatus.size,
                         columnsFromPath.getValues(), columnsFromPathKeys, columnsFromPath.getIsNull());
@@ -329,8 +334,8 @@ public class NereidsFileGroupInfo {
                     fileStatus.path);
             context.params.setCompressType(compressType);
             FilePartitionUtils.ParsedColumnsFromPath columnsFromPath =
-                    FilePartitionUtils.parseColumnsFromPathWithNullInfo(fileStatus.path,
-                            context.fileGroup.getColumnNamesFromPath(), true, false);
+                    FilePartitionUtils.parseColumnsFromPathWithNullInfoForLoad(fileStatus.path,
+                            context.fileGroup.getColumnNamesFromPath(), true);
             List<String> columnsFromPathKeys = context.fileGroup.getColumnNamesFromPath();
             // Assign scan range locations only for broker load.
             // stream load has only one file, and no need to set multi scan ranges.

@@ -36,7 +36,7 @@ import org.apache.doris.nereids.trees.plans.algebra.ShuffleType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.JoinUtils;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
@@ -258,16 +258,6 @@ public abstract class AbstractPhysicalJoin<
     }
 
     @Override
-    public String getFingerprint() {
-        List<Object> args = Lists.newArrayList(
-                "type", joinType,
-                "hashCondition", hashJoinConjuncts,
-                "otherCondition", otherJoinConjuncts,
-                "markCondition", markJoinConjuncts);
-        return Utils.toSqlString("JOIN", args.toArray());
-    }
-
-    @Override
     public String toString() {
         List<Object> args = Lists.newArrayList(
                 "stats", statistics,
@@ -291,8 +281,8 @@ public abstract class AbstractPhysicalJoin<
             args.add("RFs");
             args.add(runtimeFilters.stream().map(rf -> rf.toString() + " ").collect(Collectors.toList()));
         }
-        return Utils.toSqlString(this.getClass().getSimpleName() + "[" + id.asInt() + "]" + getGroupIdWithPrefix(),
-                args.toArray());
+        return Utils.toSqlString(this.getClass().getSimpleName() + "[" + id.asInt() + "]"
+                + getGroupIdWithPrefix(), args.toArray());
     }
 
     /**

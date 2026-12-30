@@ -16,11 +16,11 @@
 // under the License.
 
 suite("regression_test_variant_predefine_hirachinal", "variant_type"){
-    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    def variantV2Function = "parse_to_variant"
     def table_name = "var_rs"
     sql "DROP TABLE IF EXISTS ${table_name}"
 
-    sql "set default_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_doc_mode = false"
     sql """
             CREATE TABLE IF NOT EXISTS ${table_name} (
                 k bigint,

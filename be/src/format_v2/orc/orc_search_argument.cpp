@@ -943,6 +943,17 @@ std::optional<OrcSargComparisonLiteral> make_integer_to_floating_comparison_lite
     };
 }
 
+bool has_unsafe_timestamp_bounds(const OrcSargColumn& column, const ::orc::Literal& literal) {
+    if (column.predicate_type != ::orc::PredicateDataType::TIMESTAMP) {
+        return false;
+    }
+    const auto timestamp = literal.getTimestamp();
+    // ORC reconstructs negative timestamp statistics with truncating division, which can
+    // produce a non-canonical nanos component. The exact epoch is unsafe too because its
+    // half-up lower bound is -500ns. Leave these predicates to Doris row filtering.
+    return timestamp.second < 0 || (timestamp.second == 0 && timestamp.nanos == 0);
+}
+
 std::optional<OrcSargComparisonLiteral> make_comparison_literal_for_sarg(
         const OrcSargColumn& column, const VExprSPtr& source_expr, const VExprSPtr& literal_expr,
         TExprOpcode::type normalized_op, const cctz::time_zone& timezone) {
@@ -981,14 +992,8 @@ std::optional<OrcSargComparisonLiteral> make_comparison_literal_for_sarg(
     if (!literal.has_value()) {
         return std::nullopt;
     }
-    if (column.predicate_type == ::orc::PredicateDataType::TIMESTAMP) {
-        const auto timestamp = literal->getTimestamp();
-        // ORC reconstructs negative timestamp statistics with truncating division, which can
-        // produce a non-canonical nanos component. The exact epoch is unsafe too because its
-        // half-up lower bound is -500ns. Leave these predicates to Doris row filtering.
-        if (timestamp.second < 0 || (timestamp.second == 0 && timestamp.nanos == 0)) {
-            return std::nullopt;
-        }
+    if (has_unsafe_timestamp_bounds(column, *literal)) {
+        return std::nullopt;
     }
     return OrcSargComparisonLiteral {
             .literal = *literal,
@@ -1064,11 +1069,8 @@ std::optional<std::vector<::orc::Literal>> make_in_literals_for_sarg(
         if (!literal.has_value()) {
             return std::nullopt;
         }
-        if (column.predicate_type == ::orc::PredicateDataType::TIMESTAMP) {
-            const auto timestamp = literal->getTimestamp();
-            if (timestamp.second < 0 || (timestamp.second == 0 && timestamp.nanos == 0)) {
-                return std::nullopt;
-            }
+        if (has_unsafe_timestamp_bounds(column, *literal)) {
+            return std::nullopt;
         }
         literals.push_back(*literal);
     }
@@ -1136,7 +1138,13 @@ std::optional<OrcSargColumn> sarg_column_for_null_safe_equal_null(
         if (!is_null_literal(expr->children()[literal_idx])) {
             return std::nullopt;
         }
-        return sarg_column_for_slot_or_safe_cast(request, root_type, expr->children()[slot_idx]);
+        auto column =
+                sarg_column_for_slot_or_safe_cast(request, root_type, expr->children()[slot_idx]);
+        // A NULL struct contributes no values or null flags to its children in ORC.
+        if (column && column->orc_type->getParent() != &root_type) {
+            return std::nullopt;
+        }
+        return column;
     };
     auto column = column_if_other_child_is_null_literal(0, 1);
     if (column.has_value()) {
@@ -1334,6 +1342,25 @@ bool can_emit_timestamp_sarg(const OrcSargColumn& column, const cctz::time_zone&
     return TimezoneUtils::try_get_fixed_offset_seconds(timezone, &offset_seconds);
 }
 
+OrcSargNode make_in_node(OrcSargColumn column, std::vector<::orc::Literal> literals) {
+    DORIS_CHECK(!literals.empty());
+    // SQL equates signed zeros, but ORC Bloom filters hash their different bit patterns.
+    // Keep both in one IN leaf: separate x = +0 and x = -0 leaves are merged by ORC.
+    if (column.predicate_type == ::orc::PredicateDataType::FLOAT) {
+        const auto zero = std::ranges::find_if(
+                literals, [](const auto& literal) { return literal.getFloat() == 0.0; });
+        if (zero != literals.end()) {
+            literals.emplace_back(-zero->getFloat());
+        }
+    }
+    return OrcSargNode {
+            .kind = literals.size() == 1 ? OrcSargNodeKind::EQUALS : OrcSargNodeKind::IN,
+            .column = column,
+            .literals = std::move(literals),
+            .children = {},
+    };
+}
+
 OrcSargNode make_comparison_node(OrcSargComparison comparison) {
     OrcSargNodeKind kind;
     bool negate = false;
@@ -1365,21 +1392,13 @@ OrcSargNode make_comparison_node(OrcSargComparison comparison) {
         __builtin_unreachable();
     }
 
-    auto node = make_literal_node(kind, comparison.column, std::move(comparison.literal));
+    auto node = kind == OrcSargNodeKind::EQUALS
+                        ? make_in_node(comparison.column, {comparison.literal})
+                        : make_literal_node(kind, comparison.column, comparison.literal);
     if (negate) {
         return make_not_node(std::move(node));
     }
     return node;
-}
-
-OrcSargNode make_in_node(OrcSargColumn column, std::vector<::orc::Literal> literals) {
-    DORIS_CHECK(!literals.empty());
-    return OrcSargNode {
-            .kind = literals.size() == 1 ? OrcSargNodeKind::EQUALS : OrcSargNodeKind::IN,
-            .column = column,
-            .literals = std::move(literals),
-            .children = {},
-    };
 }
 
 OrcSargNode make_is_null_node(OrcSargColumn column) {
@@ -1465,7 +1484,7 @@ private:
         case TExprOpcode::FILTER_NOT_IN:
             return compile_in(*normalized, is_negated);
         case TExprOpcode::INVALID_OPCODE:
-            return compile_is_null(*normalized);
+            return compile_is_null(*normalized, is_negated);
         default:
             return std::nullopt;
         }
@@ -1600,7 +1619,7 @@ private:
         return node;
     }
 
-    std::optional<OrcSargNode> compile_is_null(const VExprSPtr& expr) const {
+    std::optional<OrcSargNode> compile_is_null(const VExprSPtr& expr, bool is_negated) const {
         if (expr->node_type() != TExprNodeType::FUNCTION_CALL || expr->children().size() != 1) {
             return std::nullopt;
         }
@@ -1613,8 +1632,14 @@ private:
         if (!column.has_value()) {
             return std::nullopt;
         }
+        // A child with hasNull=false can still be NULL through its parent. Only prune
+        // nested fields when the predicate, including surrounding NOTs, requires a value.
+        const bool is_not_null = function_name == "is_not_null_pred";
+        if (is_not_null == is_negated && column->orc_type->getParent() != &_root_type) {
+            return std::nullopt;
+        }
         auto node = make_is_null_node(*column);
-        if (function_name == "is_not_null_pred") {
+        if (is_not_null) {
             node = make_not_node(std::move(node));
         }
         return node;

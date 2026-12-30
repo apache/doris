@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NeedSessionVarGuard;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
@@ -27,6 +28,7 @@ import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.LargeIntType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.qe.ConnectContext;
@@ -36,7 +38,8 @@ import com.google.common.base.Preconditions;
 import java.util.List;
 
 /** AggregateFunction 'sum_map'. */
-public class SumMap extends MapAggregateFunction {
+public class SumMap extends MapAggregateFunction
+        implements NeedSessionVarGuard, LegacyAggStateResultTypeResolver {
 
     public SumMap(Expression arg) {
         this(false, arg);
@@ -48,6 +51,18 @@ public class SumMap extends MapAggregateFunction {
 
     private SumMap(AggregateFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    @Override
+    public DataType resolveLegacyAggStateResultType(DataType storedInput) {
+        MapType map = (MapType) storedInput;
+        if (!(map.getValueType() instanceof DecimalV3Type)) {
+            return getDataType();
+        }
+        DecimalV3Type value = (DecimalV3Type) map.getValueType();
+        int resultPrecision = LegacyAggStateResultTypeResolver.legacyMapValuePrecision(value);
+        DecimalV3Type resultValue = DecimalV3Type.createDecimalV3TypeNotCheck256(resultPrecision, value.getScale());
+        return MapType.of(map.getKeyType(), resultValue);
     }
 
     @Override
@@ -88,17 +103,7 @@ public class SumMap extends MapAggregateFunction {
     }
 
     private static DecimalV3Type sumDecimalArgumentType(DataType valueType) {
-        DecimalV3Type decimalType = DecimalV3Type.forType(valueType);
-        boolean enableDecimal256 = false;
-        ConnectContext connectContext = ConnectContext.get();
-        if (connectContext != null) {
-            enableDecimal256 = connectContext.getSessionVariable().isEnableDecimal256();
-        }
-        if (decimalType.getPrecision() > DecimalV3Type.MAX_DECIMAL128_PRECISION && !enableDecimal256) {
-            int scale = Math.min(DecimalV3Type.MAX_DECIMAL128_PRECISION, decimalType.getScale());
-            return DecimalV3Type.createDecimalV3Type(DecimalV3Type.MAX_DECIMAL128_PRECISION, scale);
-        }
-        return decimalType;
+        return DecimalV3Type.narrowToDecimal128IfDisabled(DecimalV3Type.forType(valueType));
     }
 
     @Override

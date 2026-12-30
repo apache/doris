@@ -62,7 +62,7 @@ suite("test_vertical_compaction_agg_state") {
             ('a',collect_set_state('aa'))
             """
 
-        qt_select_default """ SELECT user_id,collect_set_merge(agg_user_id) FROM ${tableName} t group by user_id ORDER BY user_id;"""
+        qt_select_default """ SELECT user_id,array_sort(collect_set_merge(agg_user_id)) FROM ${tableName} t group by user_id ORDER BY user_id;"""
 
         sql """ INSERT INTO ${tableName} VALUES
              ('b',collect_set_state('b'))
@@ -84,7 +84,7 @@ suite("test_vertical_compaction_agg_state") {
         int rowCount = 0
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            (code, out, err) = curl("GET", tablet.CompactionStatus)
+            (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

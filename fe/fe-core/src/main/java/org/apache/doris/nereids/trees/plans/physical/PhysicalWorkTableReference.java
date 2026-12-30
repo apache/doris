@@ -29,7 +29,7 @@ import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import java.util.List;
 import java.util.Objects;
@@ -86,7 +86,7 @@ public class PhysicalWorkTableReference extends PhysicalRelation {
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalWorkTableReference(relationId, cteId, outputs,
-                nameParts, groupExpression, getLogicalProperties(), physicalProperties, statistics));
+                nameParts, groupExpression, logicalProperties.get(), physicalProperties, statistics));
     }
 
     @Override

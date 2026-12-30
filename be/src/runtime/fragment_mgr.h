@@ -19,7 +19,6 @@
 
 #include <brpc/closure_guard.h>
 #include <gen_cpp/FrontendService_types.h>
-#include <gen_cpp/QueryPlanExtra_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/types.pb.h>
 
@@ -48,11 +47,9 @@ class IOBufAsZeroCopyInputStream;
 }
 
 namespace doris {
-extern bvar::Adder<uint64_t> g_fragment_executing_count;
-extern bvar::Status<uint64_t> g_fragment_last_active_time;
-
 class PipelineFragmentContext;
 class QueryContext;
+class DescriptorTbl;
 class ExecEnv;
 struct FrontendInfo;
 class ThreadPool;
@@ -62,8 +59,6 @@ class RuntimeProfile;
 class RuntimeState;
 class TPipelineFragmentParams;
 class TPipelineInstanceParams;
-class TScanColumnDesc;
-class TScanOpenParams;
 class Thread;
 class WorkloadQueryInfo;
 
@@ -140,15 +135,6 @@ public:
     void cancel_worker();
 
     void debug(std::stringstream& ss) override;
-
-    // input: TQueryPlanInfo fragment_instance_id
-    // output: selected_columns
-    // execute external query, all query info are packed in TScanOpenParams
-    Status exec_external_plan_fragment(const TScanOpenParams& params,
-                                       const TQueryPlanInfo& t_query_plan_info,
-                                       const TUniqueId& query_id,
-                                       const TUniqueId& fragment_instance_id,
-                                       std::vector<TScanColumnDesc>* selected_columns);
 
     Status apply_filterv2(const PPublishFilterRequestV2* request,
                           butil::IOBufAsZeroCopyInputStream* attach_data);
@@ -266,4 +252,6 @@ private:
 
 uint64_t get_fragment_executing_count();
 uint64_t get_fragment_last_active_time();
+void increment_fragment_executing_count();
+void decrement_fragment_executing_count();
 } // namespace doris

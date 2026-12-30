@@ -17,8 +17,11 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorStatementScopes;
+import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorWriteOps;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
@@ -40,16 +43,58 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Tests for the per-statement {@link ConnectorStatementScope}: the {@link ConnectorStatementScope#NONE} no-op,
  * the memoizing {@link ConnectorStatementScopeImpl}, the {@link StatementContext} hosting + per-execution
- * reset a reused prepared statement relies on, and that {@link ExecuteCommand} actually invokes that reset on
- * every execution (external/connector tables are planned through the reused prepared context, so a missing
- * reset would leak one execution's loaded table into the next — see {@code executeCommandResetsConnectorScope*}).
+ * reset primitive, and that {@link ExecuteCommand} allocates a fresh StatementContext (and therefore a fresh
+ * connector scope) on every execution (external/connector tables are planned through the context, so a missing
+ * fresh context would leak one execution's loaded table into the next — see
+ * {@code executeCommandAllocatesFreshConnectorScopePerExecution}).
  */
 public class ConnectorStatementScopeTest {
+
+    @Test
+    public void activeSplitProducersDeferStatementResourceClosure() {
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        AtomicInteger closes = new AtomicInteger();
+        scope.computeIfAbsent("metadata", () -> (AutoCloseable) closes::incrementAndGet);
+        Runnable releaseFirst = scope.retain();
+        Runnable releaseSecond = scope.retain();
+        scope.closeAll();
+        Assertions.assertEquals(0, closes.get());
+        releaseFirst.run();
+        Assertions.assertEquals(0, closes.get());
+        releaseSecond.run();
+        Assertions.assertEquals(1, closes.get());
+        scope.closeAll();
+        Assertions.assertEquals(1, closes.get());
+    }
+
+    @Test
+    public void lookupDoesNotLoadAndRespectsPlanningAndStatementCleanup() {
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        Assertions.assertNull(scope.getIfPresent("missing"));
+        Object table = scope.computeIfAbsent("table", Object::new);
+        Object planning = scope.computeIfAbsentForPlanning("planning", Object::new);
+        Assertions.assertSame(table, scope.getIfPresent("table"));
+        Assertions.assertSame(planning, scope.getIfPresent("planning"));
+        scope.endPlanning();
+        Assertions.assertNull(scope.getIfPresent("planning"));
+        Assertions.assertSame(table, scope.getIfPresent("table"));
+        scope.closeAll();
+        Assertions.assertNull(scope.getIfPresent("table"));
+        Assertions.assertNull(ConnectorStatementScope.NONE.getIfPresent("table"));
+    }
 
     @Test
     public void noneNeverMemoizes() {
@@ -90,6 +135,106 @@ public class ConnectorStatementScopeTest {
 
         Object b = scope.computeIfAbsent("B", Object::new);
         Assertions.assertNotSame(firstA, b, "different keys are isolated (cross-catalog / cross-table)");
+    }
+
+    @Test
+    public void nonePlanningValuesAreNeverMemoized() {
+        // Under NONE a value only planning reads is loaded on every call too, and ending planning has nothing to do.
+        // MUTATION: NONE memoizing planning values -> one load -> red.
+        AtomicInteger loads = new AtomicInteger();
+        Supplier<Object> loader = () -> {
+            loads.incrementAndGet();
+            return new Object();
+        };
+        ConnectorStatementScope none = ConnectorStatementScope.NONE;
+
+        Assertions.assertNotSame(none.computeIfAbsentForPlanning("k", loader),
+                none.computeIfAbsentForPlanning("k", loader));
+        none.endPlanning();
+        Assertions.assertEquals(2, loads.get(), "NONE must run the loader every time (no memo)");
+    }
+
+    @Test
+    public void endPlanningDropsOnlyThePlanningValues() throws Exception {
+        // Identical scans share their planned ranges only within one plan, so a value only planning reads is dropped
+        // when planning ends, while the values the statement keeps (its tables, metadata, transactions) stay until
+        // closeAll. A later plan of the same statement registers the value again, and the end of that plan drops it.
+        // MUTATION: endPlanning dropping nothing, dropping every value, or forgetting a value registered again -> red.
+        ConnectorStatementScope scope = new ConnectorStatementScopeImpl();
+        AtomicInteger memoLoads = new AtomicInteger();
+        Supplier<Object> memoLoader = () -> {
+            memoLoads.incrementAndGet();
+            return new Object();
+        };
+        Object memo = scope.computeIfAbsentForPlanning("memo", memoLoader);
+        Assertions.assertSame(memo, scope.computeIfAbsentForPlanning("memo", memoLoader),
+                "within one plan the value is shared");
+        Object table = scope.computeIfAbsent("table", Object::new);
+        AtomicInteger closes = new AtomicInteger();
+        AutoCloseable metadata = () -> closes.incrementAndGet();
+        scope.computeIfAbsent("metadata", () -> metadata);
+
+        scope.endPlanning();
+
+        Assertions.assertSame(table, scope.computeIfAbsent("table", Object::new), "statement values outlive planning");
+        Object memoOfNextPlan = scope.computeIfAbsentForPlanning("memo", memoLoader);
+        Assertions.assertNotSame(memo, memoOfNextPlan, "the next plan of the statement loads the value again");
+        scope.endPlanning();
+        Assertions.assertNotSame(memoOfNextPlan, scope.computeIfAbsentForPlanning("memo", memoLoader));
+        Assertions.assertEquals(3, memoLoads.get());
+
+        scope.closeAll();
+        Assertions.assertEquals(1, closes.get(), "closeAll still closes the statement values");
+    }
+
+    @Test
+    public void planningValueMustHoldNothingToClose() {
+        // endPlanning drops a value without closing it, so a closeable one would leak. MUTATION: dropping the check
+        // -> no exception -> red.
+        ConnectorStatementScope scope = new ConnectorStatementScopeImpl();
+        AutoCloseable closeable = () -> { };
+
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> scope.computeIfAbsentForPlanning("closeable", () -> closeable));
+    }
+
+    @Test
+    public void releasingPlannerResourcesEndsThePlanningOfTheScope() {
+        // NereidsPlanner.planWithLock releases the planner resources when planning is over, which ends connector
+        // planning; a statement no connector has touched has no scope to end. MUTATION: releasePlannerResources not
+        // ending connector planning -> red.
+        StatementContext ctx = new StatementContext();
+        ctx.releasePlannerResources();
+        ConnectorStatementScope scope = ctx.getOrCreateConnectorStatementScope();
+        Object memo = scope.computeIfAbsentForPlanning("memo", Object::new);
+        Object table = scope.computeIfAbsent("table", Object::new);
+
+        ctx.releasePlannerResources();
+
+        Assertions.assertSame(scope, ctx.getOrCreateConnectorStatementScope(), "ending planning keeps the scope");
+        Assertions.assertSame(table, scope.computeIfAbsent("table", Object::new));
+        Assertions.assertNotSame(memo, scope.computeIfAbsentForPlanning("memo", Object::new));
+    }
+
+    @Test
+    public void releasingPlannerResourcesEndsPlanningWhenAResourceFailsToClose() {
+        // A table lock that fails to unlock still reaches the caller, after the planning values are gone.
+        // MUTATION: ending connector planning only after the release succeeded -> the memo survives -> red.
+        StatementContext ctx = new StatementContext();
+        ConnectorStatementScope scope = ctx.getOrCreateConnectorStatementScope();
+        Object memo = scope.computeIfAbsentForPlanning("memo", Object::new);
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.needReadLockWhenPlan()).thenReturn(true);
+        Mockito.when(table.tryReadLock(Mockito.anyLong(), Mockito.any(TimeUnit.class))).thenReturn(true);
+        Mockito.when(table.getNameWithFullQualifiers()).thenReturn("internal.db.t");
+        IllegalStateException unlockFailure = new IllegalStateException("unlock failed");
+        Mockito.doThrow(unlockFailure).when(table).readUnlock();
+        ctx.getTables().put(Arrays.asList("internal", "db", "t"), table);
+        ctx.lock();
+
+        Assertions.assertSame(unlockFailure,
+                Assertions.assertThrows(IllegalStateException.class, ctx::releasePlannerResources));
+        Assertions.assertNotSame(memo, scope.computeIfAbsentForPlanning("memo", Object::new));
     }
 
     @Test
@@ -165,6 +310,100 @@ public class ConnectorStatementScopeTest {
     }
 
     @Test
+    public void closedScopeRefusesToLoadAndHandsOutNothing() {
+        // The statement is over once closeAll() ran. A pump that outlives it (a split producer still listing
+        // files: stopping it only flags it) must not load a value, such as a borrowed table, that nothing would
+        // close any more. MUTATION: dropping the closed check in computeIfAbsent -> the loader runs -> red.
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        scope.computeIfAbsent("plain", Object::new);
+        scope.closeAll();
+
+        AtomicInteger loads = new AtomicInteger();
+        Supplier<AutoCloseable> loader = () -> {
+            loads.incrementAndGet();
+            return () -> { };
+        };
+        Assertions.assertTrue(scope.isClosed());
+        Assertions.assertThrows(CancellationException.class, () -> scope.computeIfAbsent("lease", loader));
+        Assertions.assertThrows(CancellationException.class,
+                () -> scope.computeIfAbsentForPlanning("memo", () -> {
+                    loads.incrementAndGet();
+                    return new Object();
+                }));
+        Assertions.assertEquals(0, loads.get(), "a closed scope never runs a loader");
+        Assertions.assertNull(scope.getIfPresent("plain"), "a closed scope hands out nothing it held");
+    }
+
+    @Test
+    public void valueLoadedWhileTheScopeClosesIsReleasedOnceByItsCaller() throws Exception {
+        // closeAll() can run while a pump is inside a loader. The value is not in the scope yet, so closeAll cannot
+        // release it; it used to land in the closed scope afterwards and never be closed. The caller that loaded it
+        // releases it now and gets CancellationException instead of the value.
+        // MUTATION: dropping the closed check after the load -> closes==0 and the caller gets the value -> red.
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger closes = new AtomicInteger();
+        ExecutorService pump = Executors.newSingleThreadExecutor();
+        try {
+            Future<AutoCloseable> load = pump.submit(() -> scope.computeIfAbsent("lease", () -> {
+                loading.countDown();
+                try {
+                    Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                return (AutoCloseable) closes::incrementAndGet;
+            }));
+            Assertions.assertTrue(loading.await(5, TimeUnit.SECONDS));
+            scope.closeAll();
+            release.countDown();
+
+            ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
+                    () -> load.get(5, TimeUnit.SECONDS));
+            Assertions.assertInstanceOf(CancellationException.class, failure.getCause());
+            Assertions.assertEquals(1, closes.get(), "the caller releases the value closeAll could not see");
+            scope.closeAll();
+            Assertions.assertEquals(1, closes.get(), "and nothing releases it a second time");
+        } finally {
+            release.countDown();
+            pump.shutdownNow();
+        }
+    }
+
+    @Test
+    public void sessionBuiltAfterTheScopeClosesRunsAsOfflineWork() {
+        // What still builds a session on a statement that has ended (the lineage of an INSERT, say) must neither
+        // fail in nor memoize into the closed scope: it captures NONE and the direct scheduler, as offline work
+        // does. A session captured before the close keeps the closed scope and is refused, so a split producer
+        // holding it stops instead of borrowing a table nothing returns.
+        // MUTATION: capturing the closed scope for a new session -> building it throws -> red.
+        ConnectContext ctx = new ConnectContext();
+        ctx.setThreadLocalInfo();
+        try {
+            StatementContext stmtCtx = new StatementContext();
+            ctx.setStatementContext(stmtCtx);
+            ConnectorSession before = ConnectorSessionBuilder.from(ctx).withCatalogId(1L).build();
+            ConnectorStatementScope live = stmtCtx.getOrCreateConnectorStatementScope();
+            Assertions.assertSame(live, before.getStatementScope());
+
+            live.closeAll();
+
+            ConnectorSession after = ConnectorSessionBuilder.from(ctx).withCatalogId(1L).build();
+            Assertions.assertSame(ConnectorStatementScope.NONE, after.getStatementScope());
+            Assertions.assertSame(ConnectorTaskScheduler.DIRECT,
+                    after.getTaskScheduler(ConnectorTaskScheduler.Stage.SPLIT));
+            AtomicInteger loads = new AtomicInteger();
+            Assertions.assertThrows(CancellationException.class, () -> ConnectorStatementScopes.resolveInStatement(
+                    before, "test_table", "db", "tbl", loads::incrementAndGet));
+            Assertions.assertEquals(0, loads.get(), "a session of the ended statement loads nothing");
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
     public void resetClosesTheDroppedScopeBeforeStartingFresh() {
         // A prepared EXECUTE / retry reuses one StatementContext and calls resetConnectorStatementScope() at the
         // start of each execution/attempt. Reset must CLOSE the outgoing scope's closeable values (else the prior
@@ -184,44 +423,60 @@ public class ConnectorStatementScopeTest {
     }
 
     @Test
-    public void executeCommandResetsConnectorScopePerExecution() throws Exception {
-        // WIRING test: the reset above is only load-bearing if ExecuteCommand.run() actually calls it. A prepared
-        // statement reuses ONE StatementContext across every EXECUTE, and an EXTERNAL/connector table is planned
-        // through that reused context each execution (external tables never take the OLAP short-circuit fast path;
-        // they always fall to the normal executor.execute() planner, which re-resolves the table per execution).
-        // So run() must drop the connector per-statement scope at the top of every execution, or a prior execution's
-        // memoized (loaded) table leaks into the next. The tests above cover only the reset PRIMITIVE; this covers
-        // that the command invokes it. MUTATION: delete `statementContext.resetConnectorStatementScope()` from
-        // ExecuteCommand.run() -> the seeded value survives -> the assertNotSame below flips -> red.
+    public void executeCommandAllocatesFreshConnectorScopePerExecution() throws Exception {
+        // WIRING test: a prepared statement lives as long as its connection, so ExecuteCommand must not let one
+        // execution's connector state leak into the next. Previously run() reused ONE StatementContext and reset
+        // its connector per-statement scope at the top of every execution; now it allocates a brand-new
+        // StatementContext per EXECUTE (dropping the previous one, whose per-statement maps were the OOM source
+        // on long-lived connections), so the fresh context starts with a brand-new connector scope by
+        // construction. External/connector tables never take the OLAP short-circuit fast path; they always fall
+        // to the normal executor.execute() planner, which re-resolves the table per execution through that fresh
+        // context. MUTATION: reverting to reusing one StatementContext across executions (without a reset) -> the
+        // seeded value survives in the context still used by the next execution -> the assertNotSame below flips
+        // -> red.
         StatementContext statementContext = new StatementContext();
-        // Seed a value the way a first execution's connector planning would (one loaded table the statement shares).
+        // Seed values the way a first execution's connector planning would (one loaded table the statement
+        // shares, plus closeable metadata that must be finalized when the context is dropped).
         ConnectorStatementScope firstScope = statementContext.getOrCreateConnectorStatementScope();
         Object memoizedTable = firstScope.computeIfAbsent("table:1", Object::new);
+        AtomicInteger closes = new AtomicInteger();
+        AutoCloseable closeable = () -> closes.incrementAndGet();
+        firstScope.computeIfAbsent("closeable:1", () -> closeable);
 
-        // A prepared statement wrapping that reused StatementContext, with a plain (non-cache, non-insert) plan.
+        // A prepared statement wrapping that StatementContext, with a plain (non-cache, non-insert) plan.
         LogicalPlan plan = Mockito.mock(LogicalPlan.class);
         PrepareCommand prepareCommand = Mockito.mock(PrepareCommand.class);
         Mockito.when(prepareCommand.getLogicalPlan()).thenReturn(plan);
 
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
-        PreparedStatementContext preparedStmtCtx = new PreparedStatementContext(
-                prepareCommand, ctx, statementContext, "SELECT * FROM ext_catalog.db.t WHERE id = ?");
-        Mockito.when(ctx.getPreparedStementContext("s")).thenReturn(preparedStmtCtx);
         // Force the plain-SELECT path: skip the OLAP group-commit fast path so run() falls to executor.execute().
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.enableGroupCommitFullPrepare = false;
         Mockito.when(ctx.getSessionVariable()).thenReturn(sessionVariable);
+        PreparedStatementContext preparedStmtCtx = new PreparedStatementContext(
+                prepareCommand, ctx, statementContext, "SELECT * FROM ext_catalog.db.t WHERE id = ?");
+        Mockito.when(ctx.getPreparedStementContext("s")).thenReturn(preparedStmtCtx);
         Mockito.when(ctx.getStatementContext()).thenReturn(statementContext);
 
-        // A no-op executor: we pin the reset wiring, not the planner. execute() is a mock no-op.
+        // A no-op executor: we pin the fresh-context wiring, not the planner. execute() is a mock no-op.
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(executor.getContext()).thenReturn(ctx);
 
         new ExecuteCommand("s", prepareCommand, statementContext).run(ctx, executor);
 
-        ConnectorStatementScope secondScope = statementContext.getOrCreateConnectorStatementScope();
+        // run() must swap in a fresh StatementContext for this execution, releasing the previous one...
+        StatementContext nextContext = preparedStmtCtx.getStatementContext();
+        Assertions.assertNotSame(statementContext, nextContext,
+                "ExecuteCommand allocates a fresh StatementContext per EXECUTE so the old one is released");
+        // ...finalizing the outgoing scope's closeable connector values (COM_STMT_EXECUTE has no per-statement
+        // StatementContext.close() finally, so dropping the context must close the scope, or closeable metadata
+        // and active connector transactions would be abandoned and never finalized by GC).
+        Assertions.assertEquals(1, closes.get(),
+                "dropping the outgoing context finalizes its closeable connector values");
+        // ...and whose connector scope is brand-new, so a prior execution's memoized connector table cannot leak.
+        ConnectorStatementScope secondScope = nextContext.getOrCreateConnectorStatementScope();
         Assertions.assertNotSame(firstScope, secondScope,
-                "ExecuteCommand drops the reused context's connector scope so the next execution starts fresh");
+                "the fresh context starts with a fresh connector scope");
         Assertions.assertNotSame(memoizedTable, secondScope.computeIfAbsent("table:1", Object::new),
                 "a prior execution's memoized connector table must not leak into the next EXECUTE");
     }

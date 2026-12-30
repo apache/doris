@@ -225,6 +225,8 @@ private:
     friend class Decompressor;
     LzopDecompressor()
             : Decompressor(CompressType::LZOP), _header_info(), _is_header_loaded(false) {}
+    static Status decompress_block(const uint8_t* input, uint32_t compressed_size, uint8_t* output,
+                                   uint32_t uncompressed_size);
     Status init() override;
 
 private:

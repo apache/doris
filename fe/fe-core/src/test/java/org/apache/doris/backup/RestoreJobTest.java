@@ -21,8 +21,11 @@ import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
+import org.apache.doris.catalog.AggStateType;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
@@ -32,8 +35,10 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MarkedCountDownLatch;
@@ -47,10 +52,10 @@ import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -61,6 +66,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Adler32;
@@ -124,7 +130,7 @@ public class RestoreJobTest {
     @SuppressWarnings("rawtypes")
     private MockedConstruction<MarkedCountDownLatch> mockedMarkedCountDownLatch;
 
-    @Before
+    @BeforeEach
     public void setUp() throws Exception {
         db = CatalogMocker.mockDb();
         backupHandler = new MockBackupHandler(env);
@@ -219,7 +225,7 @@ public class RestoreJobTest {
         backupMeta = new BackupMeta(tbls, resources);
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
         if (mockedEnvStatic != null) {
             mockedEnvStatic.close();
@@ -227,6 +233,28 @@ public class RestoreJobTest {
         if (mockedMarkedCountDownLatch != null) {
             mockedMarkedCountDownLatch.close();
         }
+    }
+
+    @Test
+    public void testRestoreAggStateSignatures() {
+        mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
+        Mockito.when(env.getFunctionRegistry()).thenReturn(new FunctionRegistry());
+        OlapTable legacy = tableWithStateInRollup(10L, null);
+        OlapTable narrow = tableWithStateInRollup(20L, ScalarType.createDecimalV3Type(38, 2));
+        OlapTable wide = tableWithStateInRollup(30L, ScalarType.createDecimalV3Type(76, 2));
+        Assertions.assertEquals(RestoreJob.aggStateSignatures(legacy), RestoreJob.aggStateSignatures(narrow));
+        Assertions.assertNotEquals(RestoreJob.aggStateSignatures(legacy), RestoreJob.aggStateSignatures(wide));
+        Assertions.assertNotEquals(RestoreJob.aggStateSignatures(narrow), RestoreJob.aggStateSignatures(wide));
+    }
+
+    private OlapTable tableWithStateInRollup(long rollupId, Type resultType) {
+        AggStateType state = new AggStateType("sum", true, Lists.newArrayList(ScalarType.createDecimalV3Type(18, 2)),
+                Lists.newArrayList(false), resultType);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getIndexNameToId()).thenReturn(Map.of("base", 1L, "rollup", rollupId));
+        Mockito.when(table.getSchemaByIndexId(1L, true)).thenReturn(Lists.newArrayList(new Column("k", Type.INT)));
+        Mockito.when(table.getSchemaByIndexId(rollupId, true)).thenReturn(Lists.newArrayList(new Column("s", state)));
+        return table;
     }
 
     @Test
@@ -265,10 +293,10 @@ public class RestoreJobTest {
 
         RestoreJob job2 = RestoreJob.read(in);
 
-        Assert.assertEquals(job.getJobId(), job2.getJobId());
-        Assert.assertEquals(job.getDbId(), job2.getDbId());
-        Assert.assertEquals(job.getCreateTime(), job2.getCreateTime());
-        Assert.assertEquals(job.getType(), job2.getType());
+        Assertions.assertEquals(job.getJobId(), job2.getJobId());
+        Assertions.assertEquals(job.getDbId(), job2.getDbId());
+        Assertions.assertEquals(job.getCreateTime(), job2.getCreateTime());
+        Assertions.assertEquals(job.getType(), job2.getType());
 
         // 3. delete files
         in.close();
@@ -295,7 +323,40 @@ public class RestoreJobTest {
         job.resetPartitionForRestore(localTbl, remoteTbl, partName, alloc);
 
         Partition localPart = remoteTbl.getPartition(partName);
-        Assert.assertEquals(localPart.getVisibleVersion(), visibleVersion);
-        Assert.assertEquals(localPart.getNextVersion(), visibleVersion + 1);
+        Assertions.assertEquals(localPart.getVisibleVersion(), visibleVersion);
+        Assertions.assertEquals(localPart.getNextVersion(), visibleVersion + 1);
+    }
+
+    @Test
+    public void testNonAtomicForceReplaceNormalizedOnReplay() throws Exception {
+        RestoreJob nonAtomicJob = new RestoreJob(label, "2018-01-01 01:01:01", db.getId(), db.getFullName(),
+                jobInfo, false, new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false,
+                false, false, false /* isAtomicRestore */, true /* isForceReplace */, env, 20000L);
+        Assertions.assertFalse(nonAtomicJob.isForceReplace);
+
+        Path path = Files.createTempFile("restoreJobForceReplace", "tmp");
+        try {
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayed = RestoreJob.read(in);
+                Assertions.assertFalse(replayed.isAtomicRestore);
+                Assertions.assertFalse(replayed.isForceReplace);
+            }
+
+            // Legacy job persisted before normalization with raw force_replace=true and atomic_restore=false.
+            nonAtomicJob.properties.put("force_replace", "true");
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayedLegacy = RestoreJob.read(in);
+                Assertions.assertFalse(replayedLegacy.isAtomicRestore);
+                Assertions.assertFalse(replayedLegacy.isForceReplace);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 }

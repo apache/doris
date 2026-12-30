@@ -17,16 +17,19 @@
 
 package org.apache.doris.httpv2.rest;
 
+import org.apache.doris.analysis.LimitElement;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.HttpURLUtil;
-import org.apache.doris.common.util.InternalHttpsUtils;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.httpv2.client.InternalHttpClientProvider;
+import org.apache.doris.httpv2.client.InternalHttpClientProviderFactory;
 import org.apache.doris.httpv2.controller.BaseController;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
+import org.apache.doris.httpv2.exception.BadRequestException;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.master.MetaHelper;
 import org.apache.doris.qe.ConnectContext;
@@ -37,7 +40,6 @@ import com.google.common.base.Strings;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.codec.digest.DigestUtils;
-import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.springframework.http.HttpEntity;
@@ -45,7 +47,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.view.RedirectView;
 
@@ -55,13 +56,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collections;
+import java.util.List;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
-import javax.net.ssl.HttpsURLConnection;
 
 public class RestBaseController extends BaseController {
 
@@ -74,7 +74,41 @@ public class RestBaseController extends BaseController {
     protected static final String TXN_OPERATION_KEY = "txn_operation";
     protected static final String SINGLE_REPLICA_KEY = "single_replica";
     protected static final String FORWARD_MASTER_UT_TEST = "forward_master_ut_test";
+    private static final String PARAM_LIMIT = "limit";
+    private static final String PARAM_OFFSET = "offset";
     private static final Logger LOG = LogManager.getLogger(RestBaseController.class);
+
+    /**
+     * Apply the limit and offset query parameters to a list.
+     */
+    protected <T> List<T> paginate(HttpServletRequest request, List<T> rows) {
+        String limitString = request.getParameter(PARAM_LIMIT);
+        String offsetString = request.getParameter(PARAM_OFFSET);
+
+        if (Strings.isNullOrEmpty(limitString)) {
+            if (!Strings.isNullOrEmpty(offsetString)) {
+                throw new BadRequestException("Param offset should be set with param limit");
+            }
+            return new LimitElement(0, -1).applyTo(rows);
+        }
+
+        long limit = parseNonNegativeLong(limitString, PARAM_LIMIT);
+        long offset = Strings.isNullOrEmpty(offsetString)
+                ? 0 : parseNonNegativeLong(offsetString, PARAM_OFFSET);
+        return new LimitElement(offset, limit).applyTo(rows);
+    }
+
+    private long parseNonNegativeLong(String value, String parameterName) {
+        try {
+            long parsedValue = Long.parseLong(value);
+            if (parsedValue >= 0) {
+                return parsedValue;
+            }
+        } catch (NumberFormatException ignored) {
+            // Converted to a stable bad-request response below.
+        }
+        throw new BadRequestException("Param " + parameterName + " should be a non-negative integer");
+    }
 
     public ActionAuthorizationInfo executeCheckPassword(HttpServletRequest request,
                                                         HttpServletResponse response) throws UnauthorizedException {
@@ -103,10 +137,12 @@ public class RestBaseController extends BaseController {
         return buildRedirectUrl(request.getScheme(), request, addr, requestPath, queryString);
     }
 
-    // BE's stream-load listener never terminates TLS, so BE-bound redirects must stay "http".
+    // Start from the BE's ordinary HTTP endpoint. An extension may normalize it to HTTPS.
     protected String buildRedirectUrlToBackend(HttpServletRequest request, TNetworkAddress addr,
             String requestPath, String queryString) {
-        return buildRedirectUrl("http", request, addr, requestPath, queryString);
+        String url = buildRedirectUrl("http", request, addr, requestPath, queryString);
+        return InternalHttpClientProviderFactory.getProvider()
+                .normalizeInternalUrl(url, InternalHttpClientProvider.Target.BE);
     }
 
     private String buildRedirectUrl(String scheme, HttpServletRequest request, TNetworkAddress addr,
@@ -146,7 +182,7 @@ public class RestBaseController extends BaseController {
         return redirectView;
     }
 
-    // Use for redirects whose destination is a BE (e.g. stream load), which never speaks HTTPS.
+    // Use for redirects whose destination is a BE (for example, stream load).
     public RedirectView redirectToBackend(HttpServletRequest request, TNetworkAddress addr) {
         RedirectView redirectView = new RedirectView(
                 buildRedirectUrlToBackend(request, addr, request.getRequestURI(), request.getQueryString()));
@@ -290,6 +326,10 @@ public class RestBaseController extends BaseController {
     }
 
     public Object forwardToMaster(HttpServletRequest request, @Nullable Object body) {
+        return forwardToMaster(request, body, request.getMethod());
+    }
+
+    protected Object forwardToMaster(HttpServletRequest request, @Nullable Object body, String method) {
         try {
             Env env = Env.getCurrentEnv();
             String redirectUrl = null;
@@ -300,8 +340,6 @@ public class RestBaseController extends BaseController {
                 redirectUrl = HttpURLUtil.buildInternalFeUrl(
                         env.getMasterHost(), request.getRequestURI(), request.getQueryString());
             }
-            String method = request.getMethod();
-
             HttpHeaders headers = new HttpHeaders();
             for (String headerName : Collections.list(request.getHeaderNames())) {
                 // remove Content-Length because RestTemplate will recalculate Content-Length for request body
@@ -318,25 +356,8 @@ public class RestBaseController extends BaseController {
 
             HttpEntity<Object> entity = new HttpEntity<>(body, headers);
 
-            RestTemplate restTemplate;
-            if (Config.enable_https) {
-                SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory() {
-                    @Override
-                    protected void prepareConnection(HttpURLConnection conn, String httpMethod)
-                            throws IOException {
-                        if (conn instanceof HttpsURLConnection) {
-                            HttpsURLConnection https = (HttpsURLConnection) conn;
-                            https.setSSLSocketFactory(
-                                    InternalHttpsUtils.getSslContext().getSocketFactory());
-                            https.setHostnameVerifier(NoopHostnameVerifier.INSTANCE);
-                        }
-                        super.prepareConnection(conn, httpMethod);
-                    }
-                };
-                restTemplate = new RestTemplate(factory);
-            } else {
-                restTemplate = new RestTemplate();
-            }
+            RestTemplate restTemplate = InternalHttpClientProviderFactory.getProvider()
+                    .getRestTemplate(InternalHttpClientProvider.Target.FE);
 
             ResponseEntity<Object> responseEntity;
             switch (method) {

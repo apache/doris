@@ -18,6 +18,7 @@
 #include "runtime/query_cache/query_cache.h"
 
 #include <limits>
+#include <utility>
 
 #include "cloud/config.h"
 #include "common/logging.h"
@@ -67,24 +68,30 @@ int64_t QueryCacheHandle::get_cache_total_rows() {
     return ((QueryCache::CacheValue*)(result_ptr))->total_rows;
 }
 
-void QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
-                        const std::vector<int>& slot_orders, int64_t cache_size,
-                        int64_t delta_count) {
+Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
+                          const std::vector<int>& slot_orders, int64_t cache_size,
+                          int64_t delta_count) {
+    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
+    // An entry larger than its target shard can never be admitted, and a disabled cache
+    // admits nothing. Skip it before copying the blocks.
+    if (std::cmp_greater(cache_size, max_entry_charge(key))) {
+        return Status::OK();
+    }
+
     CacheResult cache_result;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
         ScopedMutableBlock scoped_mutable_block(cache_result.back().get());
         auto& mutable_block = scoped_mutable_block.mutable_block();
-        auto st = mutable_block.merge(*block_data);
-        DORIS_CHECK(st.ok());
+        RETURN_IF_ERROR(mutable_block.merge(*block_data));
     }
     auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
             version, std::move(cache_result), slot_orders, delta_count, cache_size);
 
-    QueryCacheHandle(this, LRUCachePolicy::insert(key, (void*)cache_value_ptr.release(), cache_size,
-                                                  cache_size, CachePriority::NORMAL));
-    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
+    QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), cache_size,
+                                                         cache_size, CachePriority::NORMAL));
+    return Status::OK();
 }
 
 bool QueryCache::lookup(const CacheKey& key, int64_t version, doris::QueryCacheHandle* handle) {
@@ -190,8 +197,8 @@ std::shared_ptr<QueryCacheInstanceDecision> QueryCacheRuntime::get_or_make_decis
 void QueryCacheRuntime::_make_decision(const std::vector<TScanRangeParams>& scan_ranges,
                                        QueryCacheInstanceDecision* decision) {
     decision->mode = QueryCacheInstanceDecision::Mode::MISS;
-    if (_binlog_scan) {
-        // A row-binlog scan reads a different data stream under the same plan
+    if (_changelog_scan) {
+        // A changelog scan reads a different data stream under the same plan
         // digest: it must neither serve cached blocks nor write its output
         // back (that would poison the cache for normal queries).
         decision->key_valid = false;

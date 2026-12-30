@@ -29,12 +29,16 @@
 #include "exec/exchange/local_exchange_sink_operator.h"
 #include "exec/exchange/local_exchange_source_operator.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/descriptor_helper.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-class LocalExchangerTest : public testing::Test {
+class LocalExchangerTest : public testing::TestWithParam<int> {
 public:
     LocalExchangerTest() = default;
     ~LocalExchangerTest() override = default;
@@ -81,8 +85,8 @@ TEST_F(LocalExchangerTest, ShuffleExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit =
-            (num_partitions - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_partitions - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::pair<std::vector<uint32_t>, int>> hash_vals_and_value;
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
@@ -95,7 +99,6 @@ TEST_F(LocalExchangerTest, ShuffleExchanger) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -335,7 +338,8 @@ TEST_F(LocalExchangerTest, PassthroughExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = num_sources + 1;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -346,7 +350,6 @@ TEST_F(LocalExchangerTest, PassthroughExchanger) {
     shared_state->exchanger =
             PassthroughExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -532,14 +535,66 @@ TEST_F(LocalExchangerTest, PassthroughExchanger) {
     }
 }
 
-TEST_F(LocalExchangerTest, PassToOneExchanger) {
+TEST_F(LocalExchangerTest, FePlannedPassToOneUsesOneDownstreamSource) {
+    constexpr int num_instances = 4;
+    _query_options.__set_enable_share_hash_table_for_broadcast_join(false);
+    TPipelineFragmentParams params;
+    auto context = std::make_shared<PipelineFragmentContext>(
+            _query_id, params, _query_ctx, ExecEnv::GetInstance(), [](RuntimeState*, Status*) {});
+    context->_num_instances = num_instances;
+    context->_total_instances = num_instances;
+    context->_runtime_state = RuntimeState::create_unique(_query_id, _fragment_id, _query_options,
+                                                          _query_ctx->query_globals,
+                                                          ExecEnv::GetInstance(), _query_ctx.get());
+
+    auto downstream_pipe = context->add_pipeline();
+    downstream_pipe->set_num_tasks(1);
+    auto upstream_pipe = downstream_pipe;
+
+    TLocalExchangeNode local_exchange_node;
+    local_exchange_node.__set_partition_type(TLocalPartitionType::PASS_TO_ONE);
+    TPlanNode tnode;
+    tnode.__set_node_type(TPlanNodeType::LOCAL_EXCHANGE_NODE);
+    tnode.__set_node_id(0);
+    tnode.__set_num_children(1);
+    tnode.__set_local_exchange_node(local_exchange_node);
+    tnode.__set_row_tuples({0});
+
+    ObjectPool pool;
+    TDescriptorTableBuilder desc_builder;
+    TTupleDescriptorBuilder().build(&desc_builder);
+    DescriptorTbl* descs = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, desc_builder.desc_tbl(), &descs).ok());
+    OperatorPtr op;
+    OperatorPtr cache_op;
+    ASSERT_TRUE(context->_create_operator(&pool, tnode, *descs, op, upstream_pipe,
+                                          /*parent_idx=*/-1, /*child_idx=*/0,
+                                          /*followed_by_shuffled_operator=*/false,
+                                          /*require_bucket_distribution=*/false, cache_op)
+                        .ok());
+    ASSERT_EQ(context->_deferred_exchangers.size(), 1);
+    EXPECT_EQ(downstream_pipe->num_tasks(), 1);
+    EXPECT_EQ(upstream_pipe->num_tasks(), num_instances);
+
+    auto shared_state = context->_deferred_exchangers.front().shared_state;
+    EXPECT_EQ(shared_state->source_deps.size(), 1);
+    EXPECT_EQ(shared_state->mem_counters.size(), 1);
+    ASSERT_TRUE(context->_create_deferred_local_exchangers().ok());
+    ASSERT_NE(shared_state->exchanger, nullptr);
+    EXPECT_EQ(shared_state->exchanger->get_type(), TLocalPartitionType::PASS_TO_ONE);
+    EXPECT_EQ(shared_state->exchanger->_num_senders, num_instances);
+    EXPECT_EQ(shared_state->exchanger->_num_sources, 1);
+}
+
+TEST_P(LocalExchangerTest, PassToOneExchanger) {
     int num_sink = 4;
-    int num_sources = 4;
+    int num_sources = GetParam();
     int free_block_limit = 0;
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -550,11 +605,12 @@ TEST_F(LocalExchangerTest, PassToOneExchanger) {
     shared_state->exchanger =
             PassToOneExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
     auto* exchanger = (PassToOneExchanger*)shared_state->exchanger.get();
+    EXPECT_EQ(exchanger->_num_senders, num_sink);
+    EXPECT_EQ(exchanger->_num_sources, num_sources);
     for (size_t i = 0; i < num_sink; i++) {
         auto* compute_hash_value_timer =
                 ADD_TIMER(profile, "ComputeHashValueTime" + std::to_string(i));
@@ -585,10 +641,9 @@ TEST_F(LocalExchangerTest, PassToOneExchanger) {
                 "MemoryUsage" + std::to_string(i), TUnit::BYTES, "", 1);
         shared_state->mem_counters[i] = _local_states[i]->_memory_used_counter;
     }
-
     {
-        // Enqueue `num_blocks` blocks with 10 rows for each data queue.
-        for (size_t i = 0; i < num_sources; i++) {
+        // Enqueue `num_blocks` blocks with 10 rows from every sender.
+        for (size_t i = 0; i < num_sink; i++) {
             for (size_t j = 0; j < num_blocks; j++) {
                 Block in_block;
                 DataTypePtr int_type = std::make_shared<DataTypeInt32>();
@@ -744,6 +799,8 @@ TEST_F(LocalExchangerTest, PassToOneExchanger) {
     }
 }
 
+INSTANTIATE_TEST_SUITE_P(SourceCardinality, LocalExchangerTest, testing::Values(4, 1));
+
 TEST_F(LocalExchangerTest, BroadcastExchanger) {
     int num_sink = 4;
     int num_sources = 4;
@@ -751,7 +808,8 @@ TEST_F(LocalExchangerTest, BroadcastExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -762,7 +820,6 @@ TEST_F(LocalExchangerTest, BroadcastExchanger) {
     shared_state->exchanger =
             BroadcastExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -962,7 +1019,8 @@ TEST_F(LocalExchangerTest, AdaptivePassthroughExchanger) {
     // We want the sink dependency to remain ready while i < num_sources - 1 (mem reaches
     // 1536 after i=2) and to block once any sink call from i=num_sources-1 starts (mem
     // would jump past the limit to 1664).
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -973,7 +1031,6 @@ TEST_F(LocalExchangerTest, AdaptivePassthroughExchanger) {
     shared_state->exchanger =
             AdaptivePassthroughExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1189,7 +1246,6 @@ TEST_F(LocalExchangerTest, TestShuffleExchangerWrongMap) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1332,7 +1388,6 @@ TEST_F(LocalExchangerTest, ShuffleExchangerRestoreOutputBlockOnAddRowsError) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1397,4 +1452,5 @@ TEST_F(LocalExchangerTest, ShuffleExchangerRestoreOutputBlockOnAddRowsError) {
     EXPECT_EQ(output_block.rows(), 1);
     EXPECT_NO_THROW(output_block.check_number_of_rows());
 }
+
 } // namespace doris

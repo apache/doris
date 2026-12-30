@@ -17,22 +17,32 @@
 
 package org.apache.doris.mysql.authenticate.ldap;
 
+import org.apache.doris.analysis.TablePattern;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.LdapConfig;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.PrivBitSet;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.mysql.privilege.Privilege;
 import org.apache.doris.mysql.privilege.Role;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.PrivInfo;
 
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.Set;
 
 public class LdapManagerTest {
 
@@ -43,15 +53,21 @@ public class LdapManagerTest {
     private static final String MISSING_LDAP_DEFAULT_ROLE = "missing_ldap_default_role";
 
     private LdapClient ldapClient = Mockito.mock(LdapClient.class);
+    private String previousAuthenticationType;
+    private String[] previousDefaultRoles;
 
-    @Before
+    @BeforeEach
     public void setUp() {
+        previousAuthenticationType = Config.authentication_type;
+        previousDefaultRoles = LdapConfig.ldap_default_roles;
         Config.authentication_type = "ldap";
         LdapConfig.ldap_default_roles = new String[0];
     }
 
-    @After
+    @AfterEach
     public void tearDown() {
+        Config.authentication_type = previousAuthenticationType;
+        LdapConfig.ldap_default_roles = previousDefaultRoles;
         LdapConfig.ldap_allow_empty_pass = false;
     }
 
@@ -90,13 +106,13 @@ public class LdapManagerTest {
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
         LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-        Assert.assertNotNull(ldapUserInfo);
-        String paloRoleString = ldapUserInfo.getRoles().toString();
-        Assert.assertTrue(paloRoleString.contains("information_schema"));
-        Assert.assertTrue(paloRoleString.contains("Select_priv"));
+        Assertions.assertNotNull(ldapUserInfo);
+        String paloRoleString = ldapManager.getUserRoles(USER1).toString();
+        Assertions.assertTrue(paloRoleString.contains("information_schema"));
+        Assertions.assertTrue(paloRoleString.contains("Select_priv"));
 
         mockClient(false, false);
-        Assert.assertNull(ldapManager.getUserInfo(USER2));
+        Assertions.assertNull(ldapManager.getUserInfo(USER2));
     }
 
     @Test
@@ -104,14 +120,14 @@ public class LdapManagerTest {
         LdapManager ldapManager = new LdapManager();
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
-        Assert.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
+        Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
         LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-        Assert.assertNotNull(ldapUserInfo);
-        Assert.assertTrue(ldapUserInfo.isSetPasswd());
-        Assert.assertEquals("123", ldapUserInfo.getPasswd());
+        Assertions.assertNotNull(ldapUserInfo);
+        Assertions.assertTrue(ldapUserInfo.isSetPasswd());
+        Assertions.assertEquals("123", ldapUserInfo.getPasswd());
 
         mockClient(true, false);
-        Assert.assertFalse(ldapManager.checkUserPasswd(USER2, "123"));
+        Assertions.assertFalse(ldapManager.checkUserPasswd(USER2, "123"));
     }
 
     @Test
@@ -121,11 +137,11 @@ public class LdapManagerTest {
         LdapManager ldapManager = new LdapManager();
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
-        Assert.assertTrue(ldapManager.checkUserPasswd(USER1, ""));
+        Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, ""));
         LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-        Assert.assertNotNull(ldapUserInfo);
-        Assert.assertTrue(ldapUserInfo.isSetPasswd());
-        Assert.assertEquals("", ldapUserInfo.getPasswd());
+        Assertions.assertNotNull(ldapUserInfo);
+        Assertions.assertTrue(ldapUserInfo.isSetPasswd());
+        Assertions.assertEquals("", ldapUserInfo.getPasswd());
     }
 
     @Test
@@ -136,13 +152,13 @@ public class LdapManagerTest {
         LdapManager ldapManager = new LdapManager();
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
-        Assert.assertFalse(ldapManager.checkUserPasswd(USER1, ""));
+        Assertions.assertFalse(ldapManager.checkUserPasswd(USER1, ""));
 
-        Assert.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
+        Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
         LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-        Assert.assertNotNull(ldapUserInfo);
-        Assert.assertTrue(ldapUserInfo.isSetPasswd());
-        Assert.assertEquals("123", ldapUserInfo.getPasswd());
+        Assertions.assertNotNull(ldapUserInfo);
+        Assertions.assertTrue(ldapUserInfo.isSetPasswd());
+        Assertions.assertEquals("123", ldapUserInfo.getPasswd());
     }
 
     @Test
@@ -152,14 +168,14 @@ public class LdapManagerTest {
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
         //empty password succeeds and gets cached while the flag is still enabled.
-        Assert.assertTrue(ldapManager.checkUserPasswd(USER1, ""));
-        Assert.assertEquals("", ldapManager.getUserInfo(USER1).getPasswd());
+        Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, ""));
+        Assertions.assertEquals("", ldapManager.getUserInfo(USER1).getPasswd());
 
         //once disabled, the cached entry must not short-circuit the new check
         LdapConfig.ldap_allow_empty_pass = false;
-        Assert.assertFalse(ldapManager.checkUserPasswd(USER1, ""));
+        Assertions.assertFalse(ldapManager.checkUserPasswd(USER1, ""));
         //a non-empty password still authenticates against the same cached entry
-        Assert.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
+        Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, "123"));
     }
 
     @Test
@@ -171,7 +187,7 @@ public class LdapManagerTest {
         mockClient(true, true);
 
         LdapManager spyManager = Mockito.spy(ldapManager);
-        Assert.assertFalse(spyManager.checkUserPasswd(USER1, ""));
+        Assertions.assertFalse(spyManager.checkUserPasswd(USER1, ""));
         Mockito.verify(spyManager, Mockito.times(0)).getUserInfo(USER1);
     }
 
@@ -182,7 +198,7 @@ public class LdapManagerTest {
         LdapManager ldapManager = new LdapManager();
         Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
         mockClient(true, true);
-        Assert.assertFalse(ldapManager.checkUserPasswd(USER1, null));
+        Assertions.assertFalse(ldapManager.checkUserPasswd(USER1, null));
     }
 
     @Test
@@ -197,10 +213,11 @@ public class LdapManagerTest {
             mockAuth(envMockedStatic, ldapGroupRole, ldapDefaultRole);
 
             LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-            Assert.assertNotNull(ldapUserInfo);
-            Assert.assertFalse(ldapUserInfo.getRoles().contains(ldapGroupRole));
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapDefaultRole));
-            Assert.assertEquals(2, ldapUserInfo.getRoles().size());
+            Assertions.assertNotNull(ldapUserInfo);
+            Set<Role> roles = ldapManager.getUserRoles(USER1);
+            Assertions.assertFalse(roles.contains(ldapGroupRole));
+            Assertions.assertTrue(roles.contains(ldapDefaultRole));
+            Assertions.assertEquals(2, roles.size());
         }
     }
 
@@ -216,10 +233,11 @@ public class LdapManagerTest {
             mockAuth(envMockedStatic, ldapGroupRole, ldapDefaultRole, false);
 
             LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-            Assert.assertNotNull(ldapUserInfo);
-            Assert.assertFalse(ldapUserInfo.getRoles().contains(ldapGroupRole));
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapDefaultRole));
-            Assert.assertEquals(2, ldapUserInfo.getRoles().size());
+            Assertions.assertNotNull(ldapUserInfo);
+            Set<Role> roles = ldapManager.getUserRoles(USER1);
+            Assertions.assertFalse(roles.contains(ldapGroupRole));
+            Assertions.assertTrue(roles.contains(ldapDefaultRole));
+            Assertions.assertEquals(2, roles.size());
         }
     }
 
@@ -235,10 +253,11 @@ public class LdapManagerTest {
             mockAuth(envMockedStatic, ldapGroupRole, ldapDefaultRole);
 
             LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-            Assert.assertNotNull(ldapUserInfo);
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapGroupRole));
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapDefaultRole));
-            Assert.assertEquals(3, ldapUserInfo.getRoles().size());
+            Assertions.assertNotNull(ldapUserInfo);
+            Set<Role> roles = ldapManager.getUserRoles(USER1);
+            Assertions.assertTrue(roles.contains(ldapGroupRole));
+            Assertions.assertTrue(roles.contains(ldapDefaultRole));
+            Assertions.assertEquals(3, roles.size());
         }
     }
 
@@ -254,10 +273,71 @@ public class LdapManagerTest {
             mockAuth(envMockedStatic, ldapGroupRole, ldapDefaultRole);
 
             LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(USER1);
-            Assert.assertNotNull(ldapUserInfo);
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapGroupRole));
-            Assert.assertTrue(ldapUserInfo.getRoles().contains(ldapDefaultRole));
-            Assert.assertEquals(3, ldapUserInfo.getRoles().size());
+            Assertions.assertNotNull(ldapUserInfo);
+            Set<Role> roles = ldapManager.getUserRoles(USER1);
+            Assertions.assertTrue(roles.contains(ldapGroupRole));
+            Assertions.assertTrue(roles.contains(ldapDefaultRole));
+            Assertions.assertEquals(3, roles.size());
         }
+    }
+
+    @Test
+    public void testCachedLdapMembershipUsesCurrentRolePrivileges() throws Exception {
+        Auth auth = new Auth();
+        LdapManager ldapManager = auth.getLdapManager();
+        Deencapsulation.setField(ldapManager, "ldapClient", ldapClient);
+        LdapConfig.ldap_default_roles = new String[] {LDAP_DEFAULT_ROLE};
+        mockClient(true, true, new ArrayList<>(Arrays.asList(LDAP_GROUP_ROLE)));
+        UserIdentity user = UserIdentity.createAnalyzedUserIdentWithIp(USER1, "%");
+        TablePattern pattern = new TablePattern("audit_db", "audit_table");
+        pattern.analyze();
+        PrivInfo groupRole = new PrivInfo(LDAP_GROUP_ROLE, "");
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAuth()).thenReturn(auth);
+        Mockito.when(env.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
+
+        try (MockedStatic<Env> currentEnv = Mockito.mockStatic(Env.class)) {
+            currentEnv.when(Env::getCurrentEnv).thenReturn(env);
+            auth.replayCreateRole(groupRole);
+            auth.replayCreateRole(new PrivInfo(LDAP_DEFAULT_ROLE, ""));
+            auth.replayGrant(rolePrivilege(pattern, Privilege.LOAD_PRIV, LDAP_DEFAULT_ROLE));
+            auth.replayGrant(rolePrivilege(pattern, Privilege.SELECT_PRIV, LDAP_GROUP_ROLE));
+
+            String password = "synthetic-ldap-password";
+            Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, password));
+            Assertions.assertTrue(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+
+            auth.replayRevoke(rolePrivilege(pattern, Privilege.SELECT_PRIV, LDAP_GROUP_ROLE));
+            Assertions.assertFalse(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+            auth.replayGrant(rolePrivilege(pattern, Privilege.SELECT_PRIV, LDAP_GROUP_ROLE));
+            Assertions.assertTrue(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+
+            auth.dropRole(LDAP_GROUP_ROLE, false);
+            Assertions.assertFalse(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+            Assertions.assertTrue(hasTablePrivilege(auth, user, PrivPredicate.LOAD));
+            Assertions.assertTrue(ldapManager.checkUserPasswd(USER1, password));
+            Assertions.assertTrue(ldapManager.getUserRoles(USER1).stream()
+                    .anyMatch(role -> LdapManager.LDAP_DEFAULT_ROLE.equals(role.getRoleName())));
+
+            auth.replayCreateRole(groupRole);
+            Assertions.assertFalse(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+            auth.replayGrant(rolePrivilege(pattern, Privilege.SELECT_PRIV, LDAP_GROUP_ROLE));
+            Assertions.assertTrue(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+            auth.replayDropRole(groupRole);
+            Assertions.assertFalse(hasTablePrivilege(auth, user, PrivPredicate.SELECT));
+            Assertions.assertTrue(hasTablePrivilege(auth, user, PrivPredicate.LOAD));
+            Assertions.assertTrue(hasTablePrivilege(auth, UserIdentity.ROOT, PrivPredicate.SELECT));
+        }
+        Mockito.verify(ldapClient, Mockito.times(1)).getGroups(USER1);
+        Mockito.verify(ldapClient, Mockito.times(1)).checkPassword(USER1, "synthetic-ldap-password");
+    }
+
+    private static PrivInfo rolePrivilege(TablePattern pattern, Privilege privilege, String role) {
+        return new PrivInfo(null, pattern, PrivBitSet.of(privilege), null, role, Map.of());
+    }
+
+    private static boolean hasTablePrivilege(Auth auth, UserIdentity user, PrivPredicate privilege) {
+        return Deencapsulation.invoke(auth, "checkTblPriv", user, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "audit_db", "audit_table", privilege);
     }
 }

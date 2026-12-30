@@ -29,7 +29,7 @@ import org.apache.doris.nereids.trees.plans.algebra.Sink;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -159,7 +159,8 @@ public class PhysicalFileSink<CHILD_TYPE extends Plan> extends PhysicalSink<CHIL
 
     @Override
     public PhysicalFileSink<CHILD_TYPE> resetLogicalProperties() {
-        return new PhysicalFileSink<>(outputExprs, filePath, format, properties, groupExpression, null,
-                physicalProperties, statistics, child());
+        return rebuildKeepingStates(this,
+                new PhysicalFileSink<>(outputExprs, filePath, format, properties, groupExpression, null,
+                physicalProperties, statistics, child()));
     }
 }

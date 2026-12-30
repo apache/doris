@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <boost/intrusive/detail/algo_type.hpp>
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive/list_hook.hpp>

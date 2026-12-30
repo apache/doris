@@ -22,6 +22,8 @@
 #include <rapidjson/writer.h>
 #include <zlib.h>
 
+#include <string_view>
+
 #include "common/logging.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column_nullable.h"
@@ -34,7 +36,8 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "exec/common/endian.h"
-#include "exec/sink/writer/iceberg/iceberg_writer_compatibility.h"
+#include "exec/sink/sink_common.h"
+#include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exprs/vexpr.h"
 #include "format/table/deletion_vector.h"
 #include "format/table/iceberg_delete_file_reader_helper.h"
@@ -148,14 +151,16 @@ Status VIcebergDeleteSink::init_properties(ObjectPool* pool) {
         _compress_type = delete_sink.compress_type;
     }
 
-    // Get output path and table location
-    if (delete_sink.__isset.output_path) {
-        _output_path = delete_sink.output_path;
+    // Every FE version sends both forms of the data location (see IcebergOutputLocation). Without
+    // the table's own form the commit could only record the address BE wrote the file at, e.g.
+    // s3://b/db/t/data/delete_pos_x.parquet for an oss:// table, which other engines resolve with
+    // the wrong file system.
+    if (delete_sink.output_path.empty() || delete_sink.table_location.empty()) {
+        return Status::InternalError(
+                "Iceberg delete sink must carry output_path and table_location, got '{}' and '{}'",
+                delete_sink.output_path, delete_sink.table_location);
     }
-
-    if (delete_sink.__isset.table_location) {
-        _table_location = delete_sink.table_location;
-    }
+    _output_location.emplace(delete_sink.output_path, delete_sink.table_location);
 
     // Get Hadoop configuration
     if (delete_sink.__isset.hadoop_config) {
@@ -204,7 +209,7 @@ Status VIcebergDeleteSink::init_properties(ObjectPool* pool) {
 Status VIcebergDeleteSink::open(RuntimeState* state, RuntimeProfile* profile) {
     _state = state;
 
-    RETURN_IF_ERROR(validate_iceberg_external_file_report_ack(state->query_options()));
+    RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
 
     // Initialize counters
     _written_rows_counter = ADD_COUNTER(profile, "RowsWritten", TUnit::UNIT);
@@ -222,12 +227,16 @@ Status VIcebergDeleteSink::open(RuntimeState* state, RuntimeProfile* profile) {
 
     LOG(INFO) << fmt::format(
             "VIcebergDeleteSink opened: delete_type={}, output_path={}, format_version={}",
-            to_string(_delete_type), _output_path, _format_version);
+            to_string(_delete_type), _t_sink.iceberg_delete_sink.output_path, _format_version);
 
     return Status::OK();
 }
 
 Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
+    return write(block, nullptr);
+}
+
+Status VIcebergDeleteSink::write(const Block& block, const IColumn* unchecked_merge_operations) {
     SCOPED_TIMER(_send_data_timer);
 
     if (block.rows() == 0) {
@@ -241,7 +250,7 @@ Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
     }
 
     // Extract $row_id column and group by file_path
-    RETURN_IF_ERROR(_collect_position_deletes(block, _file_deletions));
+    RETURN_IF_ERROR(_collect_position_deletes(block, _file_deletions, unchecked_merge_operations));
 
     if (_written_rows_counter) {
         COUNTER_UPDATE(_written_rows_counter, block.rows());
@@ -251,6 +260,11 @@ Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
 }
 
 Status VIcebergDeleteSink::close(Status close_status) {
+    return close(std::move(close_status), std::nullopt);
+}
+
+Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> delete_only_rows,
+                                 bool count_from_files) {
     SCOPED_TIMER(_close_timer);
 
     if (!close_status.ok()) {
@@ -258,6 +272,15 @@ Status VIcebergDeleteSink::close(Status close_status) {
                                     close_status.to_string());
         _cleanup_created_files();
         return close_status;
+    }
+
+    if (_saw_unchecked_standalone_deletes) {
+        DORIS_CHECK(delete_only_rows.has_value());
+        int64_t distinct_deletes = 0;
+        for (auto& [path, deletion] : _file_deletions) {
+            distinct_deletes += deletion.merge_standalone_deletes();
+        }
+        delete_only_rows = distinct_deletes;
     }
 
     Status write_status = Status::OK();
@@ -275,6 +298,22 @@ Status VIcebergDeleteSink::close(Status close_status) {
     if (!write_status.ok()) {
         _cleanup_created_files();
         return write_status;
+    }
+
+    // MERGE supplies its sink-wide action count, including zero for UPDATE-only input. Ordinary
+    // DELETE leaves it unset. Attach it to one item so multiple files do not multiply the count.
+    if (delete_only_rows.has_value() && !_commit_data_list.empty()) {
+        if (count_from_files) {
+            // Unchecked delete-only MERGE may repeat a target. Both writers report distinct
+            // positions in affected_rows. A V3 row_count also includes prior deletions.
+            int64_t distinct_deletes = 0;
+            for (const auto& commit : _commit_data_list) {
+                DCHECK(commit.__isset.affected_rows);
+                distinct_deletes += commit.affected_rows;
+            }
+            delete_only_rows = distinct_deletes;
+        }
+        _commit_data_list.front().__set_delete_only_rows(*delete_only_rows);
     }
 
     // Update counters
@@ -346,8 +385,42 @@ int VIcebergDeleteSink::_get_row_id_column_index(const Block& block) {
     return -1;
 }
 
-Status VIcebergDeleteSink::_collect_position_deletes(
-        const Block& block, std::map<std::string, IcebergFileDeletion>& file_deletions) {
+void IcebergFileDeletion::add_position(uint64_t position, bool unchecked_standalone_delete) {
+    // UPDATE already counts its replacement data row. It owns the position regardless of
+    // which action arrives first, even when the other action is in a different block.
+    if (unchecked_standalone_delete) {
+        if (!rows_to_delete.contains(position)) {
+            if (!standalone_deletes) {
+                standalone_deletes = std::make_unique<roaring::Roaring64Map>();
+            }
+            standalone_deletes->add(position);
+        }
+        return;
+    }
+    if (standalone_deletes && standalone_deletes->removeChecked(position) &&
+        standalone_deletes->isEmpty()) {
+        standalone_deletes.reset();
+    }
+    rows_to_delete.add(position);
+}
+
+int64_t IcebergFileDeletion::merge_standalone_deletes() {
+    if (!standalone_deletes) {
+        return 0;
+    }
+    const auto count = standalone_deletes->cardinality();
+    if (rows_to_delete.isEmpty()) {
+        rows_to_delete.swap(*standalone_deletes);
+    } else {
+        rows_to_delete |= *standalone_deletes;
+    }
+    standalone_deletes.reset();
+    return count;
+}
+
+Status VIcebergDeleteSink::_collect_position_deletes(const Block& block,
+                                                     IcebergFileDeletions& file_deletions,
+                                                     const IColumn* unchecked_merge_operations) {
     // Find row id column
     int row_id_col_idx = _get_row_id_column_index(block);
     if (row_id_col_idx < 0) {
@@ -444,55 +517,56 @@ Status VIcebergDeleteSink::_collect_position_deletes(
         }
     }
 
+    // The MERGE sink supplies the operation column only for unchecked blocks with standalone DELETEs.
+    _saw_unchecked_standalone_deletes |= unchecked_merge_operations != nullptr;
+
     // Group by file_path using roaring bitmap
     for (size_t i = 0; i < block.rows(); ++i) {
-        std::string file_path = file_path_col->get_data_at(i).to_string();
-        int64_t row_position = row_position_col->get_element(i);
+        const auto file_path = file_path_col->get_data_at(i).to_string_view();
+        const int64_t row_position = row_position_col->get_element(i);
         if (row_position < 0) {
             return Status::InternalError("Invalid row_position {} in row_id column", row_position);
         }
 
-        int32_t partition_spec_id = _partition_spec_id;
-        std::string partition_data_json = _partition_data_json;
-        if (spec_id_col != nullptr) {
-            partition_spec_id = spec_id_col->get_element(i);
-        }
-        if (partition_data_col != nullptr) {
-            partition_data_json = partition_data_col->get_data_at(i).to_string();
-        }
+        const int32_t partition_spec_id =
+                spec_id_col ? spec_id_col->get_element(i) : _partition_spec_id;
+        const std::string_view partition_data_json =
+                partition_data_col ? partition_data_col->get_data_at(i).to_string_view()
+                                   : std::string_view(_partition_data_json);
 
-        auto [iter, inserted] = file_deletions.emplace(
-                file_path, IcebergFileDeletion(partition_spec_id, partition_data_json));
-        if (!inserted) {
-            if (iter->second.partition_spec_id != partition_spec_id ||
-                iter->second.partition_data_json != partition_data_json) {
-                LOG(WARNING) << fmt::format(
-                        "Mismatched partition info for file {}, existing spec_id={}, data={}, "
-                        "new spec_id={}, data={}",
-                        file_path, iter->second.partition_spec_id, iter->second.partition_data_json,
-                        partition_spec_id, partition_data_json);
-            }
+        // The views borrow this block's storage. Only a new file needs owned strings.
+        auto iter = file_deletions.lower_bound(file_path);
+        if (iter == file_deletions.end() || iter->first != file_path) {
+            iter = file_deletions.try_emplace(iter, std::string(file_path), partition_spec_id,
+                                              std::string(partition_data_json));
+        } else if (iter->second.partition_spec_id != partition_spec_id ||
+                   iter->second.partition_data_json != partition_data_json) {
+            LOG(WARNING) << fmt::format(
+                    "Mismatched partition info for file {}, existing spec_id={}, data={}, "
+                    "new spec_id={}, data={}",
+                    file_path, iter->second.partition_spec_id, iter->second.partition_data_json,
+                    partition_spec_id, partition_data_json);
         }
-        iter->second.rows_to_delete.add(static_cast<uint64_t>(row_position));
+        const bool standalone_delete = unchecked_merge_operations &&
+                                       unchecked_merge_operations->get_int(i) == kDeleteOperation;
+        iter->second.add_position(static_cast<uint64_t>(row_position), standalone_delete);
     }
 
     return Status::OK();
 }
 
 Status VIcebergDeleteSink::_write_position_delete_files(
-        const std::map<std::string, IcebergFileDeletion>& file_deletions) {
+        const IcebergFileDeletions& file_deletions) {
+    DORIS_CHECK(_output_location.has_value());
     constexpr size_t kBatchSize = 4096;
     for (const auto& [data_file_path, deletion] : file_deletions) {
         if (deletion.rows_to_delete.isEmpty()) {
             continue;
         }
-        // Generate unique delete file path
-        std::string delete_file_path = _generate_delete_file_path(data_file_path);
-
         // Create delete file writer
         auto writer = VIcebergDeleteFileWriterFactory::create_writer(
-                TFileContent::POSITION_DELETES, delete_file_path, _file_format_type,
-                _compress_type);
+                TFileContent::POSITION_DELETES, *_output_location,
+                _delete_file_name(data_file_path), _file_format_type, _compress_type);
 
         // Build column names for position delete
         std::vector<std::string> column_names = {"file_path", "pos"};
@@ -506,7 +580,7 @@ Status VIcebergDeleteSink::_write_position_delete_files(
                 writer->open(_state, _state->runtime_profile(), _position_delete_output_expr_ctxs,
                              column_names, _hadoop_conf, _file_type, _broker_addresses);
         if (writer->file_system() != nullptr) {
-            _created_files.emplace_back(writer->file_system(), delete_file_path);
+            _created_files.emplace_back(writer->file_system(), writer->write_path());
         }
         RETURN_IF_ERROR(open_status);
 
@@ -543,7 +617,7 @@ Status VIcebergDeleteSink::_write_position_delete_files(
         _delete_file_count++;
 
         VLOG(1) << fmt::format("Written position delete file: path={}, rows={}, referenced_file={}",
-                               delete_file_path, commit_data.row_count, data_file_path);
+                               writer->write_path(), commit_data.row_count, data_file_path);
     }
 
     return Status::OK();
@@ -642,7 +716,8 @@ std::string VIcebergDeleteSink::_get_file_extension() const {
 }
 
 Status VIcebergDeleteSink::_write_deletion_vector_files(
-        const std::map<std::string, IcebergFileDeletion>& file_deletions) {
+        const IcebergFileDeletions& file_deletions) {
+    DORIS_CHECK(_output_location.has_value());
     std::vector<DeletionVectorBlob> blobs;
     for (const auto& [data_file_path, deletion] : file_deletions) {
         if (deletion.rows_to_delete.isEmpty()) {
@@ -687,13 +762,15 @@ Status VIcebergDeleteSink::_write_deletion_vector_files(
         return Status::OK();
     }
 
-    std::string puffin_path = _generate_puffin_file_path();
+    const std::string puffin_file_name = _puffin_file_name();
     int64_t puffin_file_size = 0;
-    RETURN_IF_ERROR(_write_puffin_file(puffin_path, &blobs, &puffin_file_size));
+    RETURN_IF_ERROR(_write_puffin_file(_output_location->write_path(puffin_file_name), &blobs,
+                                       &puffin_file_size));
+    const std::string commit_path = _output_location->commit_path(puffin_file_name);
 
     for (const auto& blob : blobs) {
         TIcebergCommitData commit_data;
-        commit_data.__set_file_path(puffin_path);
+        commit_data.__set_file_path(commit_path);
         commit_data.__set_row_count(blob.merged_count);
         commit_data.__set_affected_rows(blob.delete_count);
         commit_data.__set_file_size(puffin_file_size);
@@ -803,37 +880,15 @@ std::string VIcebergDeleteSink::_build_puffin_footer_json(
     return {buffer.GetString(), buffer.GetSize()};
 }
 
-std::string VIcebergDeleteSink::_generate_delete_file_path(
-        const std::string& referenced_data_file) {
-    // Generate unique delete file name using UUID
-    std::string uuid = generate_uuid_string();
-    std::string file_name;
-
-    std::string file_extension = _get_file_extension();
-    file_name =
-            fmt::format("delete_pos_{}_{}{}", uuid,
-                        std::hash<std::string> {}(referenced_data_file) % 10000000, file_extension);
-
-    // Combine with output path or table location
-    std::string base_path = _output_path.empty() ? _table_location : _output_path;
-
-    // Ensure base path ends with /
-    if (!base_path.empty() && base_path.back() != '/') {
-        base_path += '/';
-    }
-
-    // Delete files are data files in Iceberg, write under data location
-    return fmt::format("{}{}", base_path, file_name);
+std::string VIcebergDeleteSink::_delete_file_name(const std::string& referenced_data_file) const {
+    // Delete files live in the data location itself, next to the partition directories.
+    return fmt::format("delete_pos_{}_{}{}", generate_uuid_string(),
+                       std::hash<std::string> {}(referenced_data_file) % 10000000,
+                       _get_file_extension());
 }
 
-std::string VIcebergDeleteSink::_generate_puffin_file_path() {
-    std::string uuid = generate_uuid_string();
-    std::string file_name = fmt::format("delete_dv_{}.puffin", uuid);
-    std::string base_path = _output_path.empty() ? _table_location : _output_path;
-    if (!base_path.empty() && base_path.back() != '/') {
-        base_path += '/';
-    }
-    return fmt::format("{}{}", base_path, file_name);
+std::string VIcebergDeleteSink::_puffin_file_name() const {
+    return fmt::format("delete_dv_{}.puffin", generate_uuid_string());
 }
 
 } // namespace doris

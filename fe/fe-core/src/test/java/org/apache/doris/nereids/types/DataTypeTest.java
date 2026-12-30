@@ -17,12 +17,24 @@
 
 package org.apache.doris.nereids.types;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
+import org.apache.doris.nereids.types.coercion.DateLikeType;
 import org.apache.doris.nereids.types.coercion.FractionalType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 import org.apache.doris.nereids.types.coercion.NumericType;
+import org.apache.doris.nereids.types.coercion.ScaleTimeType;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -31,6 +43,92 @@ import org.junit.jupiter.api.Test;
 import java.util.Random;
 
 public class DataTypeTest {
+    @Test
+    public void testSpatialSqlModeKeepsOrdinaryVariantRendering() {
+        Type variant = new org.apache.doris.catalog.VariantType();
+        for (Type type : ImmutableList.of(variant,
+                new org.apache.doris.catalog.ArrayType(variant),
+                new org.apache.doris.catalog.MapType(Type.STRING, variant),
+                new org.apache.doris.catalog.StructType(new org.apache.doris.catalog.StructField("v", variant)))) {
+            String expected = type.toSql();
+            Assertions.assertTrue(expected.contains("PROPERTIES"));
+            Assertions.assertEquals(expected, type.toSql(false));
+            Assertions.assertEquals(expected, type.toSql(true));
+            Column column = new Column("v", type);
+            Assertions.assertEquals(column.toSql(), column.toSql(false, false, false, true));
+        }
+    }
+
+    @Test
+    public void testSpatialCrsRoundTripAcrossBackslashModes() {
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            DataType mixed = DataType.fromCatalogType(new org.apache.doris.catalog.StructType(
+                    new org.apache.doris.catalog.StructField("stamp", ScalarType.createDatetimeV2Type(3)),
+                    new org.apache.doris.catalog.StructField("shape",
+                            ScalarType.createGeometryType("projjson:custom\\crs"))));
+            for (long mode : new long[] {0, SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES}) {
+                context.getSessionVariable().setSqlMode(mode);
+                for (DataType type : ImmutableList.of(new GeometryType("projjson:custom\\crs"),
+                        new GeographyType("projjson:custom\\'crs", "spherical"),
+                        ArrayType.of(new GeometryType("projjson:custom\\crs")),
+                        MapType.of(StringType.INSTANCE, new GeographyType("projjson:custom\\crs", "spherical")),
+                        mixed)) {
+                    Assertions.assertEquals(type, DataType.convertFromString(type.toSql()));
+                    Type catalogType = type.toCatalogDataType();
+                    boolean noBackslashEscapes = mode != 0;
+                    String typeSql = catalogType.toSql(noBackslashEscapes);
+                    Assertions.assertEquals(type, DataType.convertFromString(typeSql));
+                    if (!noBackslashEscapes) {
+                        Assertions.assertEquals(catalogType.toSql(), typeSql);
+                    }
+                    Column column = new Column("shape", catalogType);
+                    String ddl = "CREATE TABLE spatial_crs ("
+                            + column.toSql(false, false, false, noBackslashEscapes) + ")";
+                    CreateTableCommand command = (CreateTableCommand) new NereidsParser().parseSingle(ddl);
+                    Assertions.assertEquals(type,
+                            command.getCreateTableInfo().getColumnDefinitions().get(0).getType());
+                }
+                Assertions.assertTrue(mixed.toCatalogDataType().toSql(mode != 0).contains("datetimev2(3)"));
+            }
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testSpatialSqlTypeParsingAndRoundTrip() {
+        Assertions.assertEquals(new GeometryType("OGC:CRS84"), DataType.convertFromString("GEOMETRY"));
+        Assertions.assertEquals(new GeographyType("OGC:CRS84", "spherical"), DataType.convertFromString("GEOGRAPHY"));
+        Assertions.assertEquals(new GeographyType("OGC:CRS84", "spherical"),
+                DataType.convertFromString("GEOGRAPHY('OGC:CRS84', 'SPHERICAL')"));
+        for (DataType type : ImmutableList.of(new GeometryType("EPSG:3857"),
+                new GeometryType("projjson:custom'crs"),
+                new GeometryType("projjson:custom\\crs"),
+                new GeographyType("projjson:custom\\crs", "spherical"),
+                new GeographyType("projjson:custom'crs", "spherical"),
+                new GeographyType("OGC:CRS84", "vincenty"),
+                ArrayType.of(new GeometryType("EPSG:4326")))) {
+            Assertions.assertEquals(type, DataType.convertFromString(type.toSql()));
+        }
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DataType.convertFromString("GEOMETRY('OGC:CRS84', 'spherical')"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> DataType.convertFromString("GEOGRAPHY('OGC:CRS84', 'unknown')"));
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            NereidsParser parser = new NereidsParser();
+            Assertions.assertInstanceOf(CreateTableCommand.class, parser.parseSingle(
+                    "CREATE TABLE spatial_types (geometry GEOMETRY('EPSG:3857'), geography GEOGRAPHY)"));
+            Assertions.assertInstanceOf(AlterTableCommand.class, parser.parseSingle(
+                    "ALTER TABLE spatial_types ADD COLUMN shape GEOGRAPHY('OGC:CRS84', 'vincenty')"));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     @Test
     public void testDataTypeEquals() {
         DecimalV2Type decimalV2Type1 = DecimalV2Type.createDecimalV2Type(27, 9);
@@ -70,8 +168,79 @@ public class DataTypeTest {
     }
 
     @Test
+    public void testVariantTypeEqualityComparesSerializeTypeOnlyForCountZero() {
+        VariantType v1Zero = new VariantType(ImmutableList.of(), 0, false, 10000, 0, false, 0L, 64, false,
+                TVariantSerializeType.V1);
+        VariantType v2Zero = new VariantType(ImmutableList.of(), 0, false, 10000, 0, false, 0L, 64, false,
+                TVariantSerializeType.V2);
+        Assertions.assertNotEquals(v1Zero, v2Zero);
+        VariantType v1Counted = new VariantType(ImmutableList.of(), 2048, false, 10000, 0, false, 0L, 64, false,
+                TVariantSerializeType.V1);
+        VariantType v2Counted = new VariantType(ImmutableList.of(), 2048, false, 10000, 0, false, 0L, 64, false,
+                TVariantSerializeType.V2);
+        Assertions.assertEquals(v1Counted, v2Counted);
+        Assertions.assertEquals(v1Counted.hashCode(), v2Counted.hashCode());
+        Assertions.assertNotEquals(v1Counted, v1Zero);
+        // the catalog round trip keeps the serialize type
+        Assertions.assertEquals(TVariantSerializeType.V2,
+                ((VariantType) DataType.fromCatalogType(v2Zero.toCatalogDataType())).getVariantSerializeType());
+    }
+
+    @Test
     void testFromPrimitiveType() {
         Assertions.assertEquals(DataType.fromCatalogType(Type.STRING), StringType.INSTANCE);
+        Assertions.assertSame(TimeStampNsType.INSTANCE,
+                DataType.fromCatalogType(Type.TIMESTAMP_NS));
+        Assertions.assertSame(TimeStampNsType.INSTANCE,
+                DataType.legacyTypeToNereidsType().get(Type.TIMESTAMP_NS.getPrimitiveType()));
+    }
+
+    @Test
+    void testTimeStampNsValidation() {
+        DataType timestampNs = TimeStampNsType.INSTANCE;
+        Assertions.assertDoesNotThrow(timestampNs::validateDataType);
+        Assertions.assertInstanceOf(DateLikeType.class, timestampNs);
+        Assertions.assertInstanceOf(ScaleTimeType.class, timestampNs);
+        Assertions.assertTrue(timestampNs.isDateLikeType());
+        Assertions.assertTrue(timestampNs.isTimeStampNsType());
+        Assertions.assertFalse(timestampNs.isDateTimeV2Type());
+        Assertions.assertFalse(timestampNs.isTimeStampTzType());
+        Assertions.assertEquals(ScalarType.TIMESTAMP_NS_SCALE, TimeStampNsType.INSTANCE.getScale());
+        Assertions.assertEquals(8, timestampNs.width());
+        Assertions.assertEquals("timestamp_ns", timestampNs.toSql());
+        Assertions.assertSame(TimeStampNsType.INSTANCE,
+                TimeStampNsType.INSTANCE.scaleTypeForType(DateTimeV2Type.MAX));
+        Assertions.assertSame(TimeStampNsType.INSTANCE,
+                TimeStampNsType.INSTANCE.forTypeFromString(
+                        new StringLiteral("2024-01-02 03:04:05.123456789")));
+        Assertions.assertInstanceOf(TimeStampNsLiteral.class,
+                ((DateLikeType) timestampNs).fromString("2024-01-02 03:04:05.123456789"));
+        Assertions.assertEquals(86400, timestampNs.rangeLength(20240102000000D, 20240101000000D));
+        Assertions.assertEquals(DateTimeV2Type.of(4), DateTimeV2Type.forType(
+                DecimalV2Type.createDecimalV2Type(12, 4)));
+        Assertions.assertEquals(DateTimeV2Type.of(5), DateTimeV2Type.forType(
+                DecimalV3Type.createDecimalV3Type(12, 5)));
+    }
+
+    @Test
+    void testTimeV2PromotionKeepsMicrosecondPrecision() {
+        Assertions.assertEquals(
+                ImmutableList.of(DateTimeV2Type.MAX, StringType.INSTANCE),
+                TimeV2Type.of(6).getAllPromotions());
+    }
+
+    @Test
+    void testImplicitDateTimeV2PrecisionKeepsMicrosecondCompatibility() {
+        Assertions.assertEquals(DateTimeV2Type.MAX,
+                DateTimeV2Type.forType(StringType.INSTANCE));
+        Assertions.assertEquals(DateTimeV2Type.MAX,
+                DateTimeV2Type.forType(DecimalV3Type.createDecimalV3Type(18, 9)));
+        Assertions.assertEquals(DateTimeV2Type.MAX,
+                DateTimeV2Type.forTypeFromString("1st Jun 2007 09:45:30"));
+        Assertions.assertEquals(DateTimeV2Type.MAX,
+                DateTimeV2Type.forType(DateTimeV2Type.MAX));
+        Assertions.assertEquals(DateTimeV2Type.MAX,
+                DateTimeV2Type.forTypeFromString("2024-01-01 00:00:00.123456789"));
     }
 
     @Test
@@ -121,6 +290,19 @@ public class DataTypeTest {
 
         // datetimev2
         Assertions.assertEquals(DateTimeV2Type.of(3), DataType.convertFromString("datetimev2(3)"));
+        Assertions.assertSame(TimeStampNsType.INSTANCE, DataType.convertFromString("timestamp_ns"));
+        for (String datetimeType : ImmutableList.of("datetime", "datetimev2")) {
+            for (int invalidScale = 7; invalidScale <= 9; invalidScale++) {
+                int scale = invalidScale;
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> DataType.convertFromString(datetimeType + "(" + scale + ")"));
+            }
+        }
+        for (int invalidScale : ImmutableList.of(0, 1, 6, 7, 8, 9)) {
+            int scale = invalidScale;
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> DataType.convertFromString("timestamp_ns(" + scale + ")"));
+        }
         // hll
         Assertions.assertEquals(HllType.INSTANCE, DataType.convertFromString("hll"));
         // bitmap
@@ -131,21 +313,45 @@ public class DataTypeTest {
         Assertions.assertEquals(JsonType.INSTANCE, DataType.convertFromString("json"));
         // array
         Assertions.assertEquals(ArrayType.of(IntegerType.INSTANCE), DataType.convertFromString("array<int>"));
+        Assertions.assertEquals(ArrayType.of(TimeStampNsType.INSTANCE),
+                DataType.convertFromString("array<timestamp_ns>"));
         // map
         Assertions.assertEquals(MapType.of(IntegerType.INSTANCE, IntegerType.INSTANCE), DataType.convertFromString("map<int, int>"));
+        Assertions.assertEquals(MapType.of(TimeStampNsType.INSTANCE, TimeStampNsType.INSTANCE),
+                DataType.convertFromString("map<timestamp_ns, timestamp_ns>"));
         // struct
         Assertions.assertEquals(new StructType(ImmutableList.of(new StructField("a", IntegerType.INSTANCE, true, ""))), DataType.convertFromString("struct<a: int>"));
+        Assertions.assertEquals(
+                new StructType(ImmutableList.of(
+                        new StructField("ts", TimeStampNsType.INSTANCE, true, ""))),
+                DataType.convertFromString("struct<ts: timestamp_ns>"));
 
     }
 
     @Test
     public void testIsInjectiveCastToForPrimitiveTypes() {
+        assertSafeCast(NullType.INSTANCE, IntegerType.INSTANCE);
         assertSafeCast(IntegerType.INSTANCE, IntegerType.INSTANCE);
         assertSafeCast(IntegerType.INSTANCE, BigIntType.INSTANCE);
         assertUnsafeCast(BigIntType.INSTANCE, IntegerType.INSTANCE);
+        assertSafeCast(TinyIntType.INSTANCE, FloatType.INSTANCE);
+        assertSafeCast(SmallIntType.INSTANCE, FloatType.INSTANCE);
+        assertUnsafeCast(IntegerType.INSTANCE, FloatType.INSTANCE);
+        assertSafeCast(FloatType.INSTANCE, DoubleType.INSTANCE);
+        assertUnsafeCast(FloatType.INSTANCE, StringType.INSTANCE);
+        assertSafeCast(IntegerType.INSTANCE, DoubleType.INSTANCE);
+        assertUnsafeCast(BigIntType.INSTANCE, DoubleType.INSTANCE);
+
+        // DECIMALV2 is deprecated. Treat every cast involving it as non-injective, even when the
+        // declared domains suggest that the cast is an identity or widening conversion.
+        assertUnsafeCast(NullType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(BooleanType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(IntegerType.INSTANCE, DecimalV2Type.createDecimalV2Type(9, 0));
+        assertUnsafeCast(BigIntType.INSTANCE, DecimalV2Type.createDecimalV2Type(27, 0));
         assertSafeCast(IntegerType.INSTANCE, DecimalV3Type.createDecimalV3Type(10, 0));
         assertUnsafeCast(IntegerType.INSTANCE, DecimalV3Type.createDecimalV3Type(9, 0));
         assertUnsafeCast(LargeIntType.INSTANCE, DecimalV3Type.createDecimalV3Type(38, 0));
+        assertSafeCast(LargeIntType.INSTANCE, DecimalV3Type.createDecimalV3TypeNotCheck256(39, 0));
 
         assertSafeCast(BooleanType.INSTANCE, DecimalV3Type.createDecimalV3Type(1, 0));
         assertUnsafeCast(BooleanType.INSTANCE, DecimalV3Type.createDecimalV3Type(1, 1));
@@ -153,17 +359,66 @@ public class DataTypeTest {
         assertSafeCast(DecimalV3Type.createDecimalV3Type(6, 2), DecimalV3Type.createDecimalV3Type(8, 3));
         assertUnsafeCast(DecimalV3Type.createDecimalV3Type(6, 2), DecimalV3Type.createDecimalV3Type(6, 1));
         assertUnsafeCast(DecimalV3Type.createDecimalV3Type(6, 2), DecimalV3Type.createDecimalV3Type(5, 2));
+        DecimalV2Type narrowDecimalV2 = DecimalV2Type.createDecimalV2Type(2, 0);
+        assertUnsafeCast(narrowDecimalV2, DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(DecimalV2Type.SYSTEM_DEFAULT, narrowDecimalV2);
+        assertUnsafeCast(narrowDecimalV2, DecimalV3Type.createDecimalV3Type(27, 9));
+        assertUnsafeCast(narrowDecimalV2, DecimalV3Type.createDecimalV3Type(26, 9));
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(27, 9), narrowDecimalV2);
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(28, 9), DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(27, 10), DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(narrowDecimalV2, TinyIntType.INSTANCE);
+        assertUnsafeCast(narrowDecimalV2, FloatType.INSTANCE);
+        assertUnsafeCast(narrowDecimalV2, DoubleType.INSTANCE);
+        assertUnsafeCast(narrowDecimalV2, StringType.INSTANCE);
+        assertSafeCast(DecimalV3Type.createDecimalV3Type(15, 0), DoubleType.INSTANCE);
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(16, 0), DoubleType.INSTANCE);
+        assertSafeCast(DecimalV3Type.createDecimalV3Type(15, 6), DoubleType.INSTANCE);
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(16, 6), DoubleType.INSTANCE);
+        assertUnsafeCast(DecimalV3Type.createDecimalV3Type(6, 2), IntegerType.INSTANCE);
 
+        assertSafeCast(DateType.INSTANCE, DateTimeType.INSTANCE);
+        assertSafeCast(DateType.INSTANCE, DateTimeV2Type.of(0));
+        assertSafeCast(DateType.INSTANCE, IntegerType.INSTANCE);
+        assertSafeCast(DateType.INSTANCE, DoubleType.INSTANCE);
+        assertSafeCast(DateV2Type.INSTANCE, DateType.INSTANCE);
+        assertSafeCast(DateV2Type.INSTANCE, DateTimeType.INSTANCE);
+        assertSafeCast(DateV2Type.INSTANCE, IntegerType.INSTANCE);
+        assertSafeCast(DateV2Type.INSTANCE, StringType.INSTANCE);
         assertSafeCast(DateTimeType.INSTANCE, DateTimeV2Type.of(0));
+        assertSafeCast(DateTimeType.INSTANCE, BigIntType.INSTANCE);
+        assertSafeCast(DateTimeType.INSTANCE, DoubleType.INSTANCE);
         assertSafeCast(DateTimeV2Type.of(0), DateTimeType.INSTANCE);
+        assertSafeCast(DateTimeV2Type.of(0), BigIntType.INSTANCE);
+        assertSafeCast(DateTimeV2Type.of(0), DoubleType.INSTANCE);
         assertSafeCast(DateTimeV2Type.of(3), DateTimeV2Type.of(6));
         assertUnsafeCast(DateTimeV2Type.of(3), DateTimeType.INSTANCE);
+        assertUnsafeCast(DateTimeV2Type.of(3), BigIntType.INSTANCE);
+        assertUnsafeCast(DateTimeV2Type.of(3), DoubleType.INSTANCE);
         assertUnsafeCast(DateTimeType.INSTANCE, DateType.INSTANCE);
+        assertSafeCast(TimeV2Type.of(0), FloatType.INSTANCE);
+        assertUnsafeCast(TimeV2Type.of(1), FloatType.INSTANCE);
+        assertSafeCast(TimeV2Type.MAX, BigIntType.INSTANCE);
+        assertSafeCast(TimeV2Type.MAX, LargeIntType.INSTANCE);
+        assertSafeCast(TimeV2Type.MAX, DoubleType.INSTANCE);
+        assertUnsafeCast(TimeV2Type.MAX, IntegerType.INSTANCE);
+        assertSafeCast(TimeStampNsType.INSTANCE, TimeStampNsType.INSTANCE);
+        assertSafeCast(TimeStampNsType.INSTANCE, StringType.INSTANCE);
+        assertUnsafeCast(TimeStampNsType.INSTANCE, DateTimeV2Type.MAX);
+        assertUnsafeCast(DateTimeV2Type.MAX, TimeStampNsType.INSTANCE);
+
+        assertSafeCast(IPv4Type.INSTANCE, IPv6Type.INSTANCE);
+        assertSafeCast(IPv4Type.INSTANCE, StringType.INSTANCE);
+        assertSafeCast(IPv6Type.INSTANCE, StringType.INSTANCE);
+        assertUnsafeCast(IPv6Type.INSTANCE, IPv4Type.INSTANCE);
 
         assertSafeCast(VarcharType.createVarcharType(10), VarcharType.createVarcharType(20));
         assertSafeCast(VarcharType.createVarcharType(10), StringType.INSTANCE);
         assertSafeCast(VarcharType.createVarcharType(20), VarcharType.createVarcharType(10));
         assertSafeCast(StringType.INSTANCE, VarcharType.createVarcharType(10));
+        assertSafeCast(StringType.INSTANCE, VarBinaryType.createVarBinaryType(10));
+        assertSafeCast(VarBinaryType.createVarBinaryType(10), StringType.INSTANCE);
+        assertSafeCast(VarBinaryType.createVarBinaryType(10), VarBinaryType.createVarBinaryType(2));
 
         VariantType v1 = new VariantType(100);
         VariantType anotherV1 = new VariantType(200);
@@ -172,14 +427,36 @@ public class DataTypeTest {
     }
 
     @Test
+    public void testIsInjectiveCastToForDateTypes() {
+        for (DataType source : ImmutableList.of(DateType.INSTANCE, DateV2Type.INSTANCE)) {
+            assertSafeCast(source, DateType.INSTANCE);
+            assertSafeCast(source, DateV2Type.INSTANCE);
+            assertSafeCast(source, DateTimeType.INSTANCE);
+            for (int scale = 0; scale <= DateTimeV2Type.MAX_SCALE; scale++) {
+                assertSafeCast(source, DateTimeV2Type.of(scale));
+            }
+            assertUnsafeCast(source, TimeStampTzType.MAX);
+            assertUnsafeCast(source, TimeStampNsType.INSTANCE);
+            assertUnsafeCast(DateTimeV2Type.MAX, source);
+        }
+    }
+
+    @Test
     public void testIsInjectiveCastToForComplexTypes() {
         assertSafeCast(ArrayType.of(IntegerType.INSTANCE), ArrayType.of(BigIntType.INSTANCE));
         assertUnsafeCast(ArrayType.of(BigIntType.INSTANCE), ArrayType.of(IntegerType.INSTANCE));
+        assertUnsafeCast(ArrayType.of(DecimalV2Type.SYSTEM_DEFAULT),
+                ArrayType.of(DecimalV2Type.SYSTEM_DEFAULT));
 
-        assertSafeCast(MapType.of(IntegerType.INSTANCE, VarcharType.createVarcharType(10)),
-                MapType.of(BigIntType.INSTANCE, StringType.INSTANCE));
+        MapType intVarcharMap = MapType.of(IntegerType.INSTANCE, VarcharType.createVarcharType(10));
+        assertSafeCast(intVarcharMap, intVarcharMap);
+        MapType decimalV2Map = MapType.of(IntegerType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT);
+        assertUnsafeCast(decimalV2Map, decimalV2Map);
+        assertUnsafeCast(intVarcharMap, MapType.of(BigIntType.INSTANCE, StringType.INSTANCE));
         assertUnsafeCast(MapType.of(BigIntType.INSTANCE, VarcharType.createVarcharType(10)),
                 MapType.of(IntegerType.INSTANCE, StringType.INSTANCE));
+        assertUnsafeCast(ArrayType.of(intVarcharMap),
+                ArrayType.of(MapType.of(BigIntType.INSTANCE, StringType.INSTANCE)));
 
         StructType intStringStruct = new StructType(ImmutableList.of(
                 new StructField("a", IntegerType.INSTANCE, true, ""),
@@ -194,9 +471,9 @@ public class DataTypeTest {
         assertUnsafeCast(bigintStringStruct, intStringStruct);
         assertUnsafeCast(intOnlyStruct, intStringStruct);
 
-        assertSafeCast(ArrayType.of(IntegerType.INSTANCE), StringType.INSTANCE);
-        assertSafeCast(MapType.of(IntegerType.INSTANCE, StringType.INSTANCE), StringType.INSTANCE);
-        assertSafeCast(intStringStruct, StringType.INSTANCE);
+        assertUnsafeCast(ArrayType.of(IntegerType.INSTANCE), StringType.INSTANCE);
+        assertUnsafeCast(MapType.of(IntegerType.INSTANCE, StringType.INSTANCE), StringType.INSTANCE);
+        assertUnsafeCast(intStringStruct, StringType.INSTANCE);
     }
 
     @Test

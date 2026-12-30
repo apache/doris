@@ -17,28 +17,28 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
 #include <parallel_hashmap/phmap.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
 #include "core/column/column.h"
-#include "core/column/column_variant.h"
 #include "core/data_type/data_type.h"
 #include "core/field.h"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "storage/segment/variant/variant_compaction_paths.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/json/json_parser.h"
 
 namespace doris {
 class TabletSchema;
@@ -48,26 +48,17 @@ struct VariantStatisticsPB;
 } // namespace segment_v2
 class Block;
 class IColumn;
+using MutableColumnPtr = IColumn::MutablePtr;
 struct ColumnWithTypeAndName;
-class SimdJSONParser;
 enum class ExtractType;
-template <typename ParserImpl>
-class JSONDataParser;
 template <typename T>
 class ColumnStr;
 using ColumnString = ColumnStr<UInt32>;
-using JsonParser = JSONDataParser<SimdJSONParser>;
 } // namespace doris
 
 const std::string SPARSE_COLUMN_PATH = "__DORIS_VARIANT_SPARSE__";
 const std::string DOC_VALUE_COLUMN_PATH = "__DORIS_VARIANT_DOC_VALUE__";
 namespace doris::variant_util {
-
-// Convert a restricted glob pattern into a regex (for tests/internal use).
-Status glob_to_regex(const std::string& glob_pattern, std::string* regex_pattern);
-
-// Match a glob pattern against a path using RE2.
-bool glob_match_re2(const std::string& glob_pattern, const std::string& candidate_path);
 
 using PathToNoneNullValues = std::unordered_map<std::string, int64_t>;
 using PathToDataTypes = std::unordered_map<PathInData, std::vector<DataTypePtr>, PathInData::Hash>;
@@ -88,6 +79,8 @@ struct VariantExtendedInfo {
     PathToNoneNullValues path_to_none_null_values; // key: path, value: number of none null values
     std::unordered_set<std::string> sparse_paths;  // sparse paths in this variant column
     std::unordered_set<std::string> typed_paths;   // typed paths in this variant column
+    // dynamic paths that input segments extracted as subcolumns; typed subcolumns record no stats
+    std::unordered_set<std::string> extracted_paths;
     std::unordered_set<PathInData, PathInData::Hash>
             nested_paths;               // nested paths in this variant column
     PathToDataTypes path_to_data_types; // key: path, value: data types
@@ -110,7 +103,7 @@ struct ExtraInfo {
     // -1 indicates it's not a Frontend generated column
     int32_t unique_id = -1;
     int32_t parent_unique_id = -1;
-    PathInData path_info;
+    PathInData path_info {};
 };
 
 TabletColumn get_column_by_type(const DataTypePtr& data_type, const std::string& name,
@@ -146,35 +139,41 @@ void inherit_column_attributes(const TabletColumn& source, TabletColumn& target,
 // Align variant subcolumn BF inheritance with FE BF-supported types.
 bool is_bf_supported_by_fe_for_variant_subcolumn(FieldType type);
 
-// get sorted subcolumns of variant
-ColumnVariant::Subcolumns get_sorted_subcolumns(const ColumnVariant::Subcolumns& subcolumns);
-
 bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* old_schema,
                            int32_t new_col_idx, int32_t old_col_idx);
 
-// create ColumnMap<String, String>
+// create engine-side ColumnMap<String, String> for variant sparse/doc storage payloads.
+MutableColumnPtr create_variant_binary_column();
+
+// create TabletColumn Map<String, String> for sparse storage
 TabletColumn create_sparse_column(const TabletColumn& variant);
 
 // Create one bucket sparse column: name = variant.name_lower_case() + "." + SPARSE_COLUMN_PATH + ".b{index}"
 TabletColumn create_sparse_shard_column(const TabletColumn& variant, int bucket_index);
 
+// Physical doc bucket stored as MAP<STRING, STRING>.
 TabletColumn create_doc_value_column(const TabletColumn& variant, int bucket_index);
+
+// Decoded doc bucket used in compaction blocks, nullable with a SQL NULL default for old segments.
+TabletColumn create_doc_value_compaction_column(const TabletColumn& variant, int bucket_index);
 
 // Compute bucket id for given path string using SipHash64(path) % bucket_num.
 uint32_t variant_binary_shard_of(const StringRef& path, uint32_t bucket_num);
 
 void get_field_info(const Field& field, FieldInfo* info);
 
-// inherit index from parent column
+// inherit index from parent column. escape_dots is the owning tablet schema's
+// variant_escape_dots_in_keys; it also escapes '%' in the index suffix.
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
                    TabletIndexes& sub_column_indexes, FieldType column_type,
-                   const std::string& suffix_path, bool is_array_nested_type = false);
+                   const std::string& suffix_path, bool is_array_nested_type, bool escape_dots);
 
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
-                   TabletIndexes& sub_column_indexes, const TabletColumn& column);
+                   TabletIndexes& sub_column_indexes, const TabletColumn& column, bool escape_dots);
 
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
-                   TabletIndexes& sub_column_indexes, const segment_v2::ColumnMetaPB& column_pb);
+                   TabletIndexes& sub_column_indexes, const segment_v2::ColumnMetaPB& column_pb,
+                   bool escape_dots);
 
 Status update_least_schema_internal(const std::map<PathInData, DataTypes>& subcolumns_types,
                                     TabletSchemaSPtr& common_schema, int32_t variant_col_unique_id,
@@ -185,11 +184,23 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
                               const std::string& path,
                               TabletSchema::SubColumnInfo* sub_column_info);
 
+// RESTORE or RECOVER can leave a logical values index on a legacy segment.
+inline bool supports_values_index_format(InvertedIndexStorageFormatPB format) {
+    return format == InvertedIndexStorageFormatPB::SNII;
+}
+
 class VariantCompactionUtil {
 public:
+    static bool has_writable_values_index(const TabletSchema& schema);
+    static Status plan_values_index_compaction(
+            const std::vector<RowsetSharedPtr>& rowsets, bool expand_subcolumns,
+            const std::set<std::pair<int32_t, int64_t>>& native_indexes, TabletSchemaSPtr& schema,
+            VariantCompactionPathsSPtr* paths);
+
     // get the subpaths and sparse paths for the variant column
-    static void get_subpaths(int32_t max_subcolumns_count, const PathToNoneNullValues& path_stats,
-                             TabletSchema::PathsSetInfo& paths_set_info);
+    static void get_subpaths(int32_t max_subcolumns_count, VariantSerializeTypePB serialize_type,
+                             const PathToNoneNullValues& path_stats,
+                             VariantCompactionPaths& paths_set_info);
 
     // collect extended info from the variant column
     static Status aggregate_variant_extended_info(
@@ -199,14 +210,18 @@ public:
     // collect path stats from the variant column
     static Status aggregate_path_to_stats(
             const RowsetSharedPtr& rs,
-            std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats);
+            std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats,
+            std::unordered_set<int32_t>* capped_uids = nullptr);
 
-    // Build the temporary schema for compaction, this will reduce the memory usage of compacting variant columns
+    // Build the temporary schema for compaction, this will reduce the memory usage of compacting
+    // variant columns. `paths` receives that schema's variant path layout.
     static Status get_extended_compaction_schema(const std::vector<RowsetSharedPtr>& rowsets,
-                                                 TabletSchemaSPtr& target);
+                                                 TabletSchemaSPtr& target,
+                                                 VariantCompactionPathsMap& paths,
+                                                 const std::set<int32_t>& skip_roots = {});
 
-    // Used to collect all the subcolumns types of variant column from rowsets
-    static TabletSchemaSPtr calculate_variant_extended_schema(
+    // Collect the complete extended DESC schema, or return a metadata/merge error.
+    static Result<TabletSchemaSPtr> calculate_variant_extended_schema(
             const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema);
 
     // Check if the path stats are consistent between inputs rowsets and output rowset.
@@ -221,54 +236,26 @@ public:
                                         size_t num_rows);
 
     static void get_compaction_subcolumns_from_subpaths(
-            TabletSchema::PathsSetInfo& paths_set_info, const TabletColumnPtr parent_column,
+            VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
             const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
             const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema);
 
-    static void get_compaction_subcolumns_from_data_types(
-            TabletSchema::PathsSetInfo& paths_set_info, const TabletColumnPtr parent_column,
-            const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-            TabletSchemaSPtr& output_schema);
+    static void get_compaction_subcolumns_from_data_types(VariantCompactionPaths& paths_set_info,
+                                                          const TabletColumnPtr parent_column,
+                                                          const TabletSchemaSPtr& target,
+                                                          const PathToDataTypes& path_to_data_types,
+                                                          TabletSchemaSPtr& output_schema);
 
     static Status get_compaction_typed_columns(const TabletSchemaSPtr& target,
                                                const std::unordered_set<std::string>& typed_paths,
                                                const TabletColumnPtr parent_column,
                                                TabletSchemaSPtr& output_schema,
-                                               TabletSchema::PathsSetInfo& paths_set_info);
+                                               VariantCompactionPaths& paths_set_info);
 
     static Status get_compaction_nested_columns(
             const std::unordered_set<PathInData, PathInData::Hash>& nested_paths,
             const PathToDataTypes& path_to_data_types, const TabletColumnPtr parent_column,
-            TabletSchemaSPtr& output_schema, TabletSchema::PathsSetInfo& paths_set_info);
+            TabletSchemaSPtr& output_schema, VariantCompactionPaths& paths_set_info);
 };
-
-// parse a batch of json strings into column object, throws doris::Execption when failed
-// only UT test
-void parse_json_to_variant(IColumn& column, const ColumnString& raw_json_column,
-                           const ParseConfig& config);
-
-// Parse variant columns by picking variant positions from `variant_pos` and using provided ParseConfigs.
-// only UT test
-Status parse_and_materialize_variant_columns(Block& block, const std::vector<uint32_t>& variant_pos,
-                                             const std::vector<ParseConfig>& configs);
-
-// parse a single json, throws doris::Execption when failed
-void parse_json_to_variant(IColumn& column, const StringRef& jsons, JsonParser* parser,
-                           const ParseConfig& config);
-
-// Select the V1 parse target used by the storage write path for the given schema column.
-ParseConfig::ParseTo select_storage_variant_parse_target(const TabletColumn& column,
-                                                         const ParseConfig& config);
-
-// Parse variant columns by picking variant positions from `column_pos` and generating ParseConfig
-// based on tablet schema settings (flatten nested / doc snapshot mode).
-Status parse_and_materialize_variant_columns(Block& block, const TabletSchema& tablet_schema,
-                                             const std::vector<uint32_t>& column_pos);
-
-// Parse doc snapshot column (paths/values/offsets stored in ColumnVariant) into per-path subcolumns.
-// NOTE: Returned map keys are `std::string_view` pointing into the underlying doc snapshot paths
-// column, so the input `variant` must outlive the returned map.
-phmap::flat_hash_map<std::string_view, ColumnVariant::Subcolumn> materialize_docs_to_subcolumns_map(
-        const ColumnVariant& variant, size_t expected_unique_paths = 0);
 
 } // namespace  doris::variant_util

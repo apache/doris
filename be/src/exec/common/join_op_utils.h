@@ -18,18 +18,18 @@
 #pragma once
 
 // Lightweight join-op level types split out of join_utils.h so that
-// exec/pipeline/dependency.h (which holds JoinOpVariants / AsofIndexVariant
+// exec/pipeline/shared_state.h (which holds JoinOpVariants / AsofIndexVariant
 // members by value) does not have to see the hash-table machinery.
 // Everything here depends only on thrift enums and std containers.
 
 #include <gen_cpp/PlanNodes_types.h>
-#include <pdqsort.h>
 
 #include <cstdint>
 #include <variant>
 #include <vector>
 
 #include "common/compiler_util.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -52,16 +52,17 @@ inline bool is_asof_join(TJoinOp::type join_op) {
     return join_op == TJoinOp::ASOF_LEFT_INNER_JOIN || join_op == TJoinOp::ASOF_LEFT_OUTER_JOIN;
 }
 
-template <int JoinOpType>
+template <TJoinOp::type JoinOpType>
 inline constexpr bool is_asof_join_op_v =
         JoinOpType == TJoinOp::ASOF_LEFT_INNER_JOIN || JoinOpType == TJoinOp::ASOF_LEFT_OUTER_JOIN;
 
-template <int JoinOpType>
+template <TJoinOp::type JoinOpType>
 inline constexpr bool is_asof_outer_join_op_v = JoinOpType == TJoinOp::ASOF_LEFT_OUTER_JOIN;
 
 // ASOF JOIN index with inline values for cache-friendly branchless binary search.
 // IntType is the integer representation of the ASOF column value:
-//   uint32_t for DateV2, uint64_t for DateTimeV2 and TimestampTZ.
+//   uint32_t for DateV2, uint64_t for DateTimeV2 and TimestampTZ,
+//   int64_t for TimestampNs.
 // Rows are sorted by asof_value during build, then materialized into SoA arrays
 // so probe-side binary search only touches the ASOF values hot path.
 template <typename IntType>
@@ -84,8 +85,8 @@ struct AsofIndexGroup {
             return;
         }
         if (entries.size() > 1) {
-            pdqsort(entries.begin(), entries.end(),
-                    [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
+            doris::sort(entries.begin(), entries.end(),
+                        [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
         }
 
         asof_values.resize(entries.size());
@@ -150,8 +151,9 @@ struct AsofIndexGroup {
 };
 
 // Type-erased container for all ASOF index groups.
-// DateV2 -> uint32_t, DateTimeV2/TimestampTZ -> uint64_t.
-using AsofIndexVariant = std::variant<std::monostate, std::vector<AsofIndexGroup<uint32_t>>,
-                                      std::vector<AsofIndexGroup<uint64_t>>>;
+// DateV2 -> uint32_t, DateTimeV2/TimestampTZ -> uint64_t, TimestampNs -> int64_t.
+using AsofIndexVariant =
+        std::variant<std::monostate, std::vector<AsofIndexGroup<uint32_t>>,
+                     std::vector<AsofIndexGroup<uint64_t>>, std::vector<AsofIndexGroup<int64_t>>>;
 
 } // namespace doris

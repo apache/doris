@@ -16,7 +16,7 @@
 // under the License.
 
 suite("array_contains_with_index_doc_value", "p0") {
-    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    def variantV2Function = "parse_to_variant"
     // prepare test table
     def indexTblName = "tai"
     def resultColumns = "apply_date, id, sort_json_object_keys(cast(inventors as json))"
@@ -27,7 +27,7 @@ suite("array_contains_with_index_doc_value", "p0") {
         sql """ set enable_profile = true;"""
 
     sql "DROP TABLE IF EXISTS ${indexTblName}"
-    sql """ set default_variant_enable_doc_mode = true """
+    sql """ set debug_variant_enable_doc_mode = true """
     // create 1 replica table
     def storageFormat = "V2"
     sql """

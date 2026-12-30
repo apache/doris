@@ -16,48 +16,20 @@
 // under the License.
 
 // when compaction for one rowsets with multiple segments, the delete bitmap can be deleted
+import org.apache.doris.regression.util.NodeType
+
 suite("test_mow_compact_multi_segments", "nonConcurrent") {
     GetDebugPoint().clearDebugPointsForAllFEs()
     GetDebugPoint().clearDebugPointsForAllBEs()
     def tableName = "test_mow_compact_multi_segments"
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort)
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
 
     def getTabletStatus = { tablet, rowsetIndex, lastRowsetSegmentNum, enableAssert = false ->
         String compactionUrl = tablet["CompactionStatus"]
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -81,20 +53,7 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET http://${be_host}:${be_http_port}")
-        sb.append("/api/delete_bitmap/count_local?verbose=true&tablet_id=")
-        sb.append(tablet_id)
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
-        logger.info("Get local delete bitmap count status:  =" + code + ", out=" + out)
-        assertEquals(code, 0)
-        def deleteBitmapStatus = parseJson(out.trim())
-        return deleteBitmapStatus
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "local", true)
     }
 
     def waitForCompaction = { tablet ->
@@ -105,23 +64,7 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         def running = true
         do {
             Thread.sleep(1000)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -134,15 +77,15 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     // _batch_size is 8192 in vtablet_writer.cpp
     onFinish {
         GetDebugPoint().clearDebugPointsForAllBEs()
-        reset_be_param("doris_scanner_row_bytes")
-        reset_be_param("tablet_rowset_stale_sweep_time_sec")
+        set_original_be_param("doris_scanner_row_bytes", originalParams["doris_scanner_row_bytes"])
+        set_original_be_param("tablet_rowset_stale_sweep_time_sec", originalParams["tablet_rowset_stale_sweep_time_sec"])
     }
     GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
     GetDebugPoint().enableDebugPointForAllBEs("CumulativeCompaction.modify_rowsets.delete_expired_stale_rowset")
     GetDebugPoint().enableDebugPointForAllBEs("Tablet.delete_expired_stale_rowset.start_delete_unused_rowset")
-    get_be_param("doris_scanner_row_bytes")
+    originalParams["doris_scanner_row_bytes"] = get_be_param("doris_scanner_row_bytes")
     set_be_param("doris_scanner_row_bytes", "1")
-    get_be_param("tablet_rowset_stale_sweep_time_sec")
+    originalParams["tablet_rowset_stale_sweep_time_sec"] = get_be_param("tablet_rowset_stale_sweep_time_sec")
     set_be_param("tablet_rowset_stale_sweep_time_sec", "0")
 
     tableName = "test_compact_multi_segments_"
@@ -164,6 +107,8 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     def tablet = tablets[0]
     String tablet_id = tablet.TabletId
     def backend_id = tablet.BackendId
+    def backend_ip = backendId_to_backendIP.get(backend_id)
+    def backend_http_port = backendId_to_backendHttpPort.get(backend_id)
 
     // load 1
     streamLoad {
@@ -190,9 +135,17 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     getTabletStatus(tablet, 2, 3)
 
     // trigger compaction
-    GetDebugPoint().enableDebugPointForAllBEs("CloudSizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
+    // The cloud and the local cumulative policies are different classes with their own debug point,
+    // and this suite runs in both deployments, so pin the input rowsets on both. Without the local
+    // one, the storage-compute-coupled BE picks the input rowsets by size/score: [2-2] alone is
+    // below both thresholds and is skipped, and the next round merges [2-2] with [3-3].
+    GetDebugPoint().enableDebugPoint(backend_ip, backend_http_port as int, NodeType.BE,
+            "CloudSizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
             [tablet_id: "${tablet.TabletId}", start_version: 2, end_version: 2])
-    def (code, out, err) = be_run_cumulative_compaction(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id), tablet_id)
+    GetDebugPoint().enableDebugPoint(backend_ip, backend_http_port as int, NodeType.BE,
+            "SizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
+            [tablet_id: "${tablet.TabletId}", start_version: 2, end_version: 2])
+    def (code, out, err) = be_run_cumulative_compaction(backend_ip, backend_http_port, tablet_id)
     logger.info("Run compaction: code=" + code + ", out=" + out + ", err=" + err)
     assertEquals(code, 0)
     def compactJson = parseJson(out.trim())
@@ -204,7 +157,9 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         }
         sleep(100)
     }
-    getTabletStatus(tablet, 2, 1)
+    // enableAssert: the loop above exits on timeout as well, so assert the segment count here
+    // instead of letting a compaction that never ran slip through to the next step.
+    getTabletStatus(tablet, 2, 1, true)
     sql """ select * from ${tableName} limit 1; """
 
     // load 2
@@ -234,9 +189,13 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     logger.info("local delete bitmap 1: " + local_dm)
 
     // trigger compaction for load 2
-    GetDebugPoint().enableDebugPointForAllBEs("CloudSizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
+    GetDebugPoint().enableDebugPoint(backend_ip, backend_http_port as int, NodeType.BE,
+            "CloudSizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
             [tablet_id: "${tablet.TabletId}", start_version: 3, end_version: 3])
-    (code, out, err) = be_run_cumulative_compaction(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id), tablet_id)
+    GetDebugPoint().enableDebugPoint(backend_ip, backend_http_port as int, NodeType.BE,
+            "SizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets",
+            [tablet_id: "${tablet.TabletId}", start_version: 3, end_version: 3])
+    (code, out, err) = be_run_cumulative_compaction(backend_ip, backend_http_port, tablet_id)
     logger.info("Run compaction: code=" + code + ", out=" + out + ", err=" + err)
     assertEquals(code, 0)
     compactJson = parseJson(out.trim())
@@ -249,7 +208,9 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         }
         sleep(100)
     }
-    getTabletStatus(tablet, 3, 1)
+    // enableAssert: the loop above exits on timeout as well, so assert the segment count here
+    // instead of letting a compaction that never ran slip through to the next step.
+    getTabletStatus(tablet, 3, 1, true)
 
     GetDebugPoint().enableDebugPointForAllBEs("DeleteBitmapAction._handle_show_local_delete_bitmap_count.vacuum_stale_rowsets") // cloud
     GetDebugPoint().enableDebugPointForAllBEs("DeleteBitmapAction._handle_show_local_delete_bitmap_count.start_delete_unused_rowset") // local

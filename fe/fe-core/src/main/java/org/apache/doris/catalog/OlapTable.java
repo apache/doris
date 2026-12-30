@@ -23,7 +23,6 @@ import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.backup.Status;
 import org.apache.doris.backup.Status.ErrCode;
-import org.apache.doris.binlog.BinlogUtils;
 import org.apache.doris.catalog.DistributionInfo.DistributionInfoType;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
@@ -34,6 +33,7 @@ import org.apache.doris.catalog.Tablet.TabletStatus;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.clone.TabletScheduler;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.catalog.CloudReplica;
@@ -46,7 +46,6 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.GlobRegexUtil;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.DeepCopy;
@@ -72,11 +71,11 @@ import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.service.FrontendOptions;
-import org.apache.doris.statistics.AnalysisInfo;
-import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
-import org.apache.doris.statistics.BaseAnalysisTask;
-import org.apache.doris.statistics.HistogramTask;
-import org.apache.doris.statistics.OlapAnalysisTask;
+import org.apache.doris.statistics.analysis.AnalysisInfo;
+import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
+import org.apache.doris.statistics.analysis.BaseAnalysisTask;
+import org.apache.doris.statistics.analysis.HistogramTask;
+import org.apache.doris.statistics.analysis.OlapAnalysisTask;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -125,6 +124,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
@@ -187,9 +188,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "itp", alternate = {"idToPartition"})
     @Getter
     protected ConcurrentHashMap<Long, Partition> idToPartition = new ConcurrentHashMap<>();
-    // handled in postgsonprocess
+    // Incremented only when the formal partition id set changes. Prepared short-circuit point query cache uses this
+    // to invalidate stale partition pruning metadata without reacting to ordinary data writes. This is transient and
+    // rebuilt from zero after deserialization because prepared statement cache is also in-memory.
+    private transient AtomicLong partitionTopologyVersion = new AtomicLong(0L);
+    // handled in postgsonprocess. Sorted, and weakly consistent so that lock-free readers
+    // (e.g. EXPLAIN plan rendering) never hit ConcurrentModificationException while the table
+    // write lock holder adds/drops partitions.
     @Getter
-    protected Map<String, Partition> nameToPartition = Maps.newTreeMap();
+    protected Map<String, Partition> nameToPartition = new ConcurrentSkipListMap<>();
 
     @SerializedName(value = "di", alternate = {"distributionInfo"})
     private DistributionInfo defaultDistributionInfo;
@@ -242,6 +249,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // This value is set when get the table version from meta-service, 0 means version is not cached yet
     private volatile long lastTableVersionCachedTimeMs = 0;
     private volatile long cachedTableVersion = -1;
+
+    // Commit notifications cannot clear invalidation: their versions may precede the missing commit result.
+    private final AtomicLong tableVersionCacheEpoch = new AtomicLong();
+    private final AtomicLong refreshedTableVersionCacheEpoch = new AtomicLong();
 
     private ReadWriteLock versionLock = Config.isCloudMode() ? new ReentrantReadWriteLock(true) : null;
 
@@ -300,6 +311,35 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public void setBinlogConfig(BinlogConfig binlogConfig) {
         getOrCreatTableProperty().setBinlogConfig(binlogConfig);
+    }
+
+    public ChangelogConfig getChangelogConfig() {
+        return getOrCreatTableProperty().getChangelogConfig();
+    }
+
+    public void setChangelogConfig(ChangelogConfig changelogConfig) {
+        getOrCreatTableProperty().setChangelogConfig(changelogConfig);
+    }
+
+    // The binlog config shipped to BE and Meta Service with every tablet of this table.
+    public TabletBinlogConfig getTabletBinlogConfig() {
+        return TabletBinlogConfig.of(getBinlogConfig(), getChangelogConfig());
+    }
+
+    /**
+     * Whether the table still enables changelog through "binlog.format" = "ROW", the configuration the
+     * changelog.* properties replaced. Such a table keeps its metadata as it is but has neither CCR binlog nor
+     * changelog: queries, loads and every DDL except DROP fail with {@link #getLegacyChangelogMessage()}.
+     */
+    public boolean isLegacyChangelog() {
+        return tableProperty != null && tableProperty.isLegacyChangelog();
+    }
+
+    public String getLegacyChangelogMessage() {
+        return "Table " + getQualifiedName() + " was created with \""
+                + PropertyAnalyzer.PROPERTIES_LEGACY_BINLOG_FORMAT + "\" = \"ROW\", which is no longer supported;"
+                + " drop the table and create it again with \"" + PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE
+                + "\" = \"true\"";
     }
 
     public void setIsBeingSynced(boolean isBeingSynced) {
@@ -537,8 +577,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         indexNameToId.put(indexName, indexId);
     }
 
-    // rebuild the full schema of table
-    // the order of columns in fullSchema is meaningless
+    // Keep base columns first, then append index columns in a deterministic order.
     public void rebuildFullSchema() {
         fullSchema.clear();
         nameToColumn.clear();
@@ -546,7 +585,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             fullSchema.add(baseColumn);
             nameToColumn.put(baseColumn.getName(), baseColumn);
         }
-        for (MaterializedIndexMeta indexMeta : getIndexIdToMeta().values()) {
+        // Fresh and Gson-restored metadata can have different map iteration orders.
+        // Group commit producers and consumers planned on different FEs need the same layout.
+        for (MaterializedIndexMeta indexMeta : new TreeMap<>(getIndexIdToMeta()).values()) {
             for (Column column : indexMeta.getSchema()) {
                 if (!nameToColumn.containsKey(column.getDefineName())) {
                     fullSchema.add(column);
@@ -569,7 +610,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         List<Column> newDistributionColumns = distributionInfo.getDistributionColumns()
                 .stream()
                 .map(Column::getName)
-                .map(this::getBaseColumn)
+                .map(colName -> Preconditions.checkNotNull(
+                        getBaseColumn(colName, true),
+                        "Distribution column %s not found in base schema of table %s", colName, this.name))
                 .map(Column::new)
                 .collect(Collectors.toList());
 
@@ -601,7 +644,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public Map<String, Long> getIndexNameToId() {
         return ImmutableMap.copyOf(Maps.filterValues(indexNameToId, indexId ->
-                indexIdToMeta.containsKey(indexId) && !indexIdToMeta.get(indexId).isRowBinlogIndex()));
+                indexIdToMeta.containsKey(indexId) && !indexIdToMeta.get(indexId).isChangelogIndex()));
     }
 
     public Map<String, Long> getMutableIndexNameToId() {
@@ -726,12 +769,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getVisibleIndex(false);
     }
 
-    public List<MaterializedIndex> getVisibleIndex(boolean includeRowBinlog) {
+    public List<MaterializedIndex> getVisibleIndex(boolean includeChangelog) {
         Optional<Partition> partition = idToPartition.values().stream().findFirst();
         if (!partition.isPresent()) {
             partition = tempPartitions.getAllPartitions().stream().findFirst();
         }
-        return partition.isPresent() ? partition.get().getMaterializedIndices(IndexExtState.VISIBLE, includeRowBinlog)
+        return partition.isPresent() ? partition.get().getMaterializedIndices(IndexExtState.VISIBLE, includeChangelog)
                 : Collections.emptyList();
     }
 
@@ -827,6 +870,35 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return Status.OK;
     }
 
+    private boolean hasInvertedOrAnnIndex() {
+        return hasIndexOfType(IndexType.INVERTED) || hasIndexOfType(IndexType.ANN);
+    }
+
+    public boolean hasSameStorageSchema(OlapTable other) {
+        boolean checkInvertedIndexFormat = hasInvertedOrAnnIndex() || other.hasInvertedOrAnnIndex();
+        if (indexNameToId.size() != other.indexNameToId.size()
+                || getEnableUniqueKeyMergeOnWrite() != other.getEnableUniqueKeyMergeOnWrite()
+                || (checkInvertedIndexFormat
+                        && getInvertedIndexFileStorageFormat() != other.getInvertedIndexFileStorageFormat())) {
+            return false;
+        }
+        for (Map.Entry<String, Long> entry : indexNameToId.entrySet()) {
+            Long otherIdxId = other.indexNameToId.get(entry.getKey());
+            if (otherIdxId == null
+                    || getKeysTypeByIndexId(entry.getValue()) != other.getKeysTypeByIndexId(otherIdxId)
+                    || !Lists.transform(getSchemaByIndexId(entry.getValue(), true), ColumnToThrift::toThrift).equals(
+                    Lists.transform(other.getSchemaByIndexId(otherIdxId, true), ColumnToThrift::toThrift))) {
+                return false;
+            }
+        }
+        List<Column> baseSchema = getBaseSchema(true);
+        List<Column> otherBaseSchema = other.getBaseSchema(true);
+        return getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, baseSchema)))
+                .equals(other.getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, otherBaseSchema))));
+    }
+
     /**
      * Set the related properties when is_being_synced properties is true.
      *
@@ -881,7 +953,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             indexIdToMeta.put(newIdxId, indexMeta);
             indexNameToId.put(entry.getValue(), newIdxId);
 
-            if (!indexMeta.isRowBinlogIndex()) {
+            if (!indexMeta.isChangelogIndex()) {
                 origDataIdxIdToName.put(entry.getKey(), entry.getValue());
             }
         }
@@ -1057,29 +1129,18 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             colocatePersistInfos.add(info);
         }
 
-        // reset the indexes and update the indexes in materialized index meta too.
+        // Secondary index IDs are table-scoped and embedded in inverted index file names/headers in BE.
+        // Keep upstream index IDs unchanged during restore and propagate them to materialized index metas.
         if (this.indexes != null) {
             List<Index> indexes = this.indexes.getIndexes();
-            for (Index idx : indexes) {
-                long newIdxId;
-                if (Config.restore_reset_index_id) {
-                    newIdxId = env.getNextId();
-                } else {
-                    // The index id from the upstream is used, if restore_reset_index_id is not set.
-                    //
-                    // This is because the index id is used as a part of inverted file name/header
-                    // in BE. During restore, the inverted file is copied from the upstream to the
-                    // downstream. If the index id is changed, it might cause the BE to fail to find
-                    // the inverted files.
-                    newIdxId = idx.getIndexId();
-                }
-                idx.setIndexId(newIdxId);
-            }
             for (Map.Entry<Long, MaterializedIndexMeta> entry : indexIdToMeta.entrySet()) {
                 entry.getValue().setIndexes(indexes);
             }
         }
 
+        // Remapping IDs can change index order. Rebuild before publishing the table
+        // so its layout matches the schema reconstructed by Gson on other FEs.
+        rebuildFullSchema();
         return Status.OK;
     }
 
@@ -1087,17 +1148,17 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getIndexIdToMeta().size();
     }
 
-    public int getIndexNumber(boolean includeRowBinlog) {
-        return getIndexIdToMeta(includeRowBinlog).size();
+    public int getIndexNumber(boolean includeChangelog) {
+        return getIndexIdToMeta(includeChangelog).size();
     }
 
     public Map<Long, MaterializedIndexMeta> getIndexIdToMeta() {
         return getIndexIdToMeta(false);
     }
 
-    public Map<Long, MaterializedIndexMeta> getIndexIdToMeta(boolean includeRowBinlog) {
-        return includeRowBinlog ? ImmutableMap.copyOf(indexIdToMeta)
-                : ImmutableMap.copyOf(Maps.filterValues(indexIdToMeta, meta -> !meta.isRowBinlogIndex()));
+    public Map<Long, MaterializedIndexMeta> getIndexIdToMeta(boolean includeChangelog) {
+        return includeChangelog ? ImmutableMap.copyOf(indexIdToMeta)
+                : ImmutableMap.copyOf(Maps.filterValues(indexIdToMeta, meta -> !meta.isChangelogIndex()));
     }
 
     public Map<Long, MaterializedIndexMeta> getMutableIndexIdToMeta() {
@@ -1112,8 +1173,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getCopiedIndexIdToMeta(false);
     }
 
-    public Map<Long, MaterializedIndexMeta> getCopiedIndexIdToMeta(boolean includeRowBinlog) {
-        return new HashMap<>(getIndexIdToMeta(includeRowBinlog));
+    public Map<Long, MaterializedIndexMeta> getCopiedIndexIdToMeta(boolean includeChangelog) {
+        return new HashMap<>(getIndexIdToMeta(includeChangelog));
     }
 
     public MaterializedIndexMeta getIndexMetaByIndexId(long indexId) {
@@ -1124,9 +1185,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getIndexIdListExceptBaseIndex(false);
     }
 
-    public List<Long> getIndexIdListExceptBaseIndex(boolean includeRowBinlog) {
+    public List<Long> getIndexIdListExceptBaseIndex(boolean includeChangelog) {
         List<Long> result = Lists.newArrayList();
-        for (Long indexId : getIndexIdToMeta(includeRowBinlog).keySet()) {
+        for (Long indexId : getIndexIdToMeta(includeChangelog).keySet()) {
             if (indexId != baseIndexId) {
                 result.add(indexId);
             }
@@ -1138,8 +1199,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getIndexIdList(false);
     }
 
-    public List<Long> getIndexIdList(boolean includeRowBinlog) {
-        return Lists.newArrayList(getIndexIdToMeta(includeRowBinlog).keySet());
+    public List<Long> getIndexIdList(boolean includeChangelog) {
+        return Lists.newArrayList(getIndexIdToMeta(includeChangelog).keySet());
     }
 
     // schema
@@ -1152,9 +1213,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getIndexIdToSchema(full, false);
     }
 
-    public Map<Long, List<Column>> getIndexIdToSchema(boolean full, boolean includeRowBinlog) {
+    public Map<Long, List<Column>> getIndexIdToSchema(boolean full, boolean includeChangelog) {
         Map<Long, List<Column>> result = Maps.newHashMap();
-        for (Map.Entry<Long, MaterializedIndexMeta> entry : getIndexIdToMeta(includeRowBinlog).entrySet()) {
+        for (Map.Entry<Long, MaterializedIndexMeta> entry : getIndexIdToMeta(includeChangelog).entrySet()) {
             result.put(entry.getKey(), entry.getValue().getSchema(full));
         }
         return result;
@@ -1165,9 +1226,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getCopiedIndexIdToSchema(full, false);
     }
 
-    public Map<Long, List<Column>> getCopiedIndexIdToSchema(boolean full, boolean includeRowBinlog) {
+    public Map<Long, List<Column>> getCopiedIndexIdToSchema(boolean full, boolean includeChangelog) {
         Map<Long, List<Column>> result = Maps.newHashMap();
-        for (Map.Entry<Long, MaterializedIndexMeta> entry : getIndexIdToMeta(includeRowBinlog).entrySet()) {
+        for (Map.Entry<Long, MaterializedIndexMeta> entry : getIndexIdToMeta(includeChangelog).entrySet()) {
             result.put(entry.getKey(), new ArrayList<>(entry.getValue().getSchema(full)));
         }
         return result;
@@ -1228,6 +1289,39 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
         }
         return null;
+    }
+
+    public boolean hasRowTtl() {
+        return getTtlColumn() != null;
+    }
+
+    public Column getTtlColumn() {
+        return getColumn(Column.TTL_COL);
+    }
+
+    public String getRowTtlCol() {
+        return tableProperty == null ? null : tableProperty.getRowTtlCol();
+    }
+
+    public long getRowTtlDurationMicros() {
+        return tableProperty == null ? -1 : tableProperty.getRowTtlDurationMicros();
+    }
+
+    public RowTtlConfig getRowTtlConfig() {
+        if (tableProperty == null) {
+            return new RowTtlConfig(-1, 0);
+        }
+        Map<String, String> properties = tableProperty.getProperties();
+        return new RowTtlConfig(getRowTtlDurationMicros(),
+                Long.parseLong(properties.getOrDefault(RowTtlConfig.VERSION_PROPERTY, "0")));
+    }
+
+    public int getRowTtlTimeZoneOffsetSeconds() {
+        return tableProperty == null ? 0 : tableProperty.getRowTtlTimeZoneOffsetSeconds();
+    }
+
+    public boolean isDirectRowTtl() {
+        return hasRowTtl() && getRowTtlCol() == null;
     }
 
     // schemaHash
@@ -1335,8 +1429,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public void addPartition(Partition partition) {
-        idToPartition.put(partition.getId(), partition);
+        Partition previousPartition = idToPartition.put(partition.getId(), partition);
         nameToPartition.put(partition.getName(), partition);
+        if (previousPartition == null) {
+            bumpPartitionTopologyVersion();
+        }
     }
 
     // This is a private method.
@@ -1352,6 +1449,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         if (partition != null) {
             idToPartition.remove(partition.getId());
             nameToPartition.remove(partitionName);
+            bumpPartitionTopologyVersion();
             RecyclePartitionParam recyclePartitionParam = new RecyclePartitionParam();
             fillInfo(partition, recyclePartitionParam);
             dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, reserveTablets);
@@ -1380,7 +1478,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.dataProperty,
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
-                        recyclePartitionParam.isMutable);
+                        recyclePartitionParam.isMutable,
+                        recyclePartitionParam.invertedIndexFileStorageFormat);
 
             } else if (partitionInfo.getType() == PartitionType.LIST) {
                 // construct a dummy range
@@ -1400,7 +1499,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.dataProperty,
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
-                        recyclePartitionParam.isMutable);
+                        recyclePartitionParam.isMutable,
+                        recyclePartitionParam.invertedIndexFileStorageFormat);
             } else {
                 // unpartition
                 // construct a dummy range and dummy list.
@@ -1419,7 +1519,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         recyclePartitionParam.dataProperty,
                         recyclePartitionParam.replicaAlloc,
                         recyclePartitionParam.isInMemory,
-                        recyclePartitionParam.isMutable);
+                        recyclePartitionParam.isMutable,
+                        recyclePartitionParam.invertedIndexFileStorageFormat);
             }
         } else if (!reserveTablets) {
             Env.getCurrentEnv().onErasePartition(partition);
@@ -1535,7 +1636,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
      * Get the materialized index for scan planning.
      *
      * <p>Default behavior is equivalent to {@link Partition#getIndex(long)}.
-     * Wrapper tables may override this to redirect index selection (e.g. row-binlog wrapper
+     * Wrapper tables may override this to redirect index selection (e.g. changelog wrapper
      * uses the base index's tablets while keeping a different schema/index meta).
      */
     public MaterializedIndex getPartitionIndex(Partition partition, long indexId) {
@@ -1647,6 +1748,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public List<Long> getPartitionIds() {
         return new ArrayList<>(idToPartition.keySet());
+    }
+
+    public long getPartitionTopologyVersion() {
+        return partitionTopologyVersion.get();
+    }
+
+    private void bumpPartitionTopologyVersion() {
+        partitionTopologyVersion.incrementAndGet();
     }
 
     public Set<String> getCopiedBfColumns() {
@@ -1986,6 +2095,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             sb.append(indexMeta.getStorageType());
         }
 
+        if (getVariantEscapeDotsInKeys()) {
+            sb.append("variant_escape_dots_in_keys=true");
+        }
+
         // bloom filter
         if (bfColumns != null && !bfColumns.isEmpty()) {
             for (String bfCol : bfColumns) {
@@ -2079,6 +2192,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @Override
     public void gsonPostProcess() throws IOException {
+        partitionTopologyVersion = new AtomicLong(0L);
 
         // HACK: the index id in MaterializedIndexMeta is not equals to the index id
         // saved in OlapTable, because the table restore from snapshot is not reset
@@ -2098,6 +2212,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         // for each idToPartition, add partition to nameToPartition
         for (Partition partition : idToPartition.values()) {
             nameToPartition.put(partition.getName(), partition);
+        }
+        if (isLegacyChangelog()) {
+            LOG.warn(getLegacyChangelogMessage());
         }
 
         if (autoIncrementGenerator != null) {
@@ -2222,6 +2339,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         recyclePartitionParam.replicaAlloc = partitionInfo.getReplicaAllocation(partition.getId());
         recyclePartitionParam.isInMemory = partitionInfo.getIsInMemory(partition.getId());
         recyclePartitionParam.isMutable = partitionInfo.getIsMutable(partition.getId());
+        recyclePartitionParam.invertedIndexFileStorageFormat =
+                partitionInfo.getInvertedIndexFileStorageFormat(partition.getId());
         recyclePartitionParam.partitionItem = partitionInfo.getItem(partition.getId());
         recyclePartitionParam.partition = partition;
     }
@@ -2239,6 +2358,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
         idToPartition.put(newPartition.getId(), newPartition);
         nameToPartition.put(newPartition.getName(), newPartition);
+        bumpPartitionTopologyVersion();
 
         DataProperty dataProperty = partitionInfo.getDataProperty(oldPartition.getId());
         ReplicaAllocation replicaAlloc = partitionInfo.getReplicaAllocation(oldPartition.getId());
@@ -2262,10 +2382,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             partitionInfo.addPartition(newPartition.getId(), dataProperty, replicaAlloc, isInMemory, isMutable);
         }
 
+        partitionInfo.setInvertedIndexFileStorageFormat(newPartition.getId(),
+                getPartitionInvertedIndexFileStorageFormat());
         return oldPartition;
     }
 
     public void checkNormalStateForAlter() throws DdlException {
+        if (isLegacyChangelog()) {
+            throw new DdlException(getLegacyChangelogMessage());
+        }
         if (state != OlapTableState.NORMAL) {
             throw new DdlException("Table[" + name + "]'s state(" + state.toString()
                     + ") is not NORMAL. Do not allow doing ALTER ops");
@@ -2385,85 +2510,87 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getSchemaByIndexId(baseIndexId, full);
     }
 
-    public boolean needRowBinlog() {
-        return getBinlogConfig().isEnableForStreaming();
+    public boolean hasChangelog() {
+        return getChangelogConfig().isEnable();
     }
 
-    // Whether the base table physically stores the row LSN column (dup table with row binlog).
+    public boolean hasChangelogTtl() {
+        return getChangelogConfig().isTtlEnabled();
+    }
+
+    // Whether the base table physically stores the row LSN column (dup table with changelog).
     public boolean hasRowLsnColumn() {
         return getBaseSchema(true).stream().anyMatch(Column::isRowLsnColumn);
     }
 
-    public void createNewRowBinlogMeta(IdGeneratorBuffer idGeneratorBuffer, long dbId)
+    public void createChangelogIndexMeta(IdGeneratorBuffer idGeneratorBuffer, long dbId)
             throws DdlException {
         writeLock();
         try {
-            List<Column> schema = generateTableRowBinlogSchema();
+            List<Column> schema = generateTableChangelogSchema();
             long indexId = idGeneratorBuffer.getNextId();
-            MaterializedIndexMeta rowBinlogMeta = new MaterializedIndexMeta(indexId, schema,
+            MaterializedIndexMeta changelogIndexMeta = new MaterializedIndexMeta(indexId, schema,
                     this.getBaseSchemaVersion(), Util.generateSchemaHash(),
                     this.getBaseIndexMeta().getShortKeyColumnCount(), TStorageType.COLUMN,
                     KeysType.DUP_KEYS, null, null, getQualifiedDbName(), null);
-            rowBinlogMeta.initSchemaColumnUniqueId();
-            rowBinlogMeta.setRowBinlogIndexId(indexId);
-            this.setRowBinlogMeta(rowBinlogMeta, BinlogUtils.wrapBinlogName(this.name));
+            changelogIndexMeta.initSchemaColumnUniqueId();
+            changelogIndexMeta.setChangelogIndexId(indexId);
+            this.setChangelogIndexMeta(changelogIndexMeta, ChangelogUtils.wrapChangelogIndexName(this.name));
 
             // todo: support multi column for autoIncrementGenerator
             if (autoIncrementGenerator != null) {
-                throw new DdlException("enable binlog isn't allowed on the table with auto-increment column");
+                throw new DdlException("enable changelog isn't allowed on the table with auto-increment column");
             }
         } finally {
             writeUnlock();
         }
     }
 
-    public void setRowBinlogMeta(MaterializedIndexMeta rowBinlogMeta, String indexName) {
-        long rowBinlogIndexId = getBaseIndexMeta().getRowBinlogIndexId();
-        if (rowBinlogIndexId > 0) {
-            indexIdToMeta.remove(rowBinlogIndexId);
+    public void setChangelogIndexMeta(MaterializedIndexMeta changelogIndexMeta, String indexName) {
+        long changelogIndexId = getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId > 0) {
+            indexIdToMeta.remove(changelogIndexId);
             indexNameToId.remove(indexName);
-            getBaseIndexMeta().resetRowBinlogIndexId();
+            getBaseIndexMeta().resetChangelogIndexId();
         }
-        if (rowBinlogMeta == null) {
+        if (changelogIndexMeta == null) {
             return;
         }
-        rowBinlogIndexId = rowBinlogMeta.getIndexId();
-        rowBinlogMeta.setRowBinlogIndexId(rowBinlogIndexId);
-        getBaseIndexMeta().setRowBinlogIndexId(rowBinlogIndexId);
-        indexIdToMeta.put(rowBinlogIndexId, rowBinlogMeta);
-        indexNameToId.put(indexName, rowBinlogIndexId);
+        changelogIndexId = changelogIndexMeta.getIndexId();
+        changelogIndexMeta.setChangelogIndexId(changelogIndexId);
+        getBaseIndexMeta().setChangelogIndexId(changelogIndexId);
+        indexIdToMeta.put(changelogIndexId, changelogIndexMeta);
+        indexNameToId.put(indexName, changelogIndexId);
     }
 
-    public MaterializedIndexMeta getRowBinlogMeta() {
-        Preconditions.checkState(needRowBinlog());
-        long rowBinlogIndexId = getBaseIndexMeta().getRowBinlogIndexId();
-        if (rowBinlogIndexId <= 0) {
+    public MaterializedIndexMeta getChangelogIndexMeta() {
+        Preconditions.checkState(hasChangelog());
+        long changelogIndexId = getBaseIndexMeta().getChangelogIndexId();
+        if (changelogIndexId <= 0) {
             return null;
         }
-        return indexIdToMeta.get(rowBinlogIndexId);
+        return indexIdToMeta.get(changelogIndexId);
     }
 
     public MaterializedIndexMeta getBaseIndexMeta() {
         return indexIdToMeta.get(baseIndexId);
     }
 
-    public List<Column> generateTableRowBinlogSchema() {
-        List<Column> tableRowBinlogSchema = new ArrayList<>();
-        boolean needHistoricalValue = getBinlogConfig().getNeedHistoricalValue();
+    public List<Column> generateTableChangelogSchema() {
+        List<Column> tableChangelogSchema = new ArrayList<>();
+        boolean needHistoricalValue = getChangelogConfig().getNeedHistoricalValue();
         List<Column> beforeColumns = new ArrayList<>();
 
         for (Column column : getBaseSchema(true)) {
             if (!column.isVisible() && !column.isKey()) {
                 continue;
             }
-            Preconditions.checkState(!column.getType().isVariantType(),
-                    "binlog<Row> does not support VARIANT column: " + column.getName());
             Preconditions.checkState(!column.isAutoInc(),
-                    "binlog<Row> does not support AUTO_INCREMENT column: " + column.getName());
+                    "changelog does not support AUTO_INCREMENT column: " + column.getName());
             if (column.isKey()) {
-                tableRowBinlogSchema.add(Column.generateRowBinlogKeyColumn(column));
+                tableChangelogSchema.add(Column.generateChangelogKeyColumn(column));
             } else {
-                tableRowBinlogSchema.add(Column.generateAfterValueColumn(column));
+                tableChangelogSchema.add(Column.generateAfterValueColumn(column));
                 if (needHistoricalValue) {
                     beforeColumns.add(Column.generateBeforeValueColumn(column));
                 }
@@ -2474,25 +2601,25 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             Preconditions.checkState(keysType == KeysType.PRIMARY_KEYS
                             || (keysType == KeysType.UNIQUE_KEYS && getEnableUniqueKeyMergeOnWrite()),
                     "only mow table support record historical value");
-            tableRowBinlogSchema.addAll(beforeColumns);
+            tableChangelogSchema.addAll(beforeColumns);
         }
 
-        tableRowBinlogSchema.add(new ColumnDef(Column.BINLOG_TSO_COL,
+        tableChangelogSchema.add(new ColumnDef(Column.CHANGELOG_TSO_COL,
                 ScalarType.createType(PrimitiveType.BIGINT), false, AggregateType.NONE, true, -1,
-                ColumnDef.DefaultValue.NOT_SET, "doris binlog tso column", false).toColumn());
-        tableRowBinlogSchema.add(new ColumnDef(Column.BINLOG_LSN_COL, ScalarType.createType(PrimitiveType.BIGINT),
+                ColumnDef.DefaultValue.NOT_SET, "doris changelog tso column", false).toColumn());
+        tableChangelogSchema.add(new ColumnDef(Column.CHANGELOG_LSN_COL, ScalarType.createType(PrimitiveType.BIGINT),
                 false, AggregateType.NONE, false, -1, ColumnDef.DefaultValue.NOT_SET,
-                "doris binlog lsn column", false).toColumn());
-        tableRowBinlogSchema.add(new ColumnDef(Column.BINLOG_OPERATION_COL,
+                "doris changelog lsn column", false).toColumn());
+        tableChangelogSchema.add(new ColumnDef(Column.CHANGELOG_OP_COL,
                 ScalarType.createType(PrimitiveType.BIGINT), false, AggregateType.NONE, false, -1,
-                ColumnDef.DefaultValue.NOT_SET, "doris binlog operation column", false).toColumn());
+                ColumnDef.DefaultValue.NOT_SET, "doris changelog operation column", false).toColumn());
 
-        for (Column column : tableRowBinlogSchema) {
+        for (Column column : tableChangelogSchema) {
             if (!column.isKey()) {
                 column.setAggregationTypeImplicit(true);
             }
         }
-        return tableRowBinlogSchema;
+        return tableChangelogSchema;
     }
 
     @Override
@@ -2528,7 +2655,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public Column getBaseColumn(String columnName) {
-        for (Column column : getBaseSchema()) {
+        return getBaseColumn(columnName, Util.showHiddenColumns());
+    }
+
+    public Column getBaseColumn(String columnName, boolean full) {
+        for (Column column : getBaseSchema(full)) {
             if (column.getName().equalsIgnoreCase(columnName)) {
                 return column;
             }
@@ -2702,6 +2833,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildPartitionRetentionCount();
     }
 
+    public boolean requiresColumnUniqueIds() {
+        return getEnableLightSchemaChange() || hasChangelog();
+    }
+
     public boolean getEnableLightSchemaChange() {
         if (tableProperty != null) {
             return tableProperty.getUseSchemaLightChange();
@@ -2827,6 +2962,18 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildVariantEnableFlattenNested();
     }
 
+    public boolean getVariantEscapeDotsInKeys() {
+        return tableProperty != null && tableProperty.getVariantEscapeDotsInKeys();
+    }
+
+    public void setVariantEscapeDotsInKeys(boolean value) {
+        if (value) {
+            TableProperty property = getOrCreatTableProperty();
+            property.modifyTableProperties(PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS, "true");
+            property.buildVariantEscapeDotsInKeys();
+        }
+    }
+
     @Deprecated
     public Boolean variantEnableFlattenNested() {
         if (tableProperty != null) {
@@ -2841,11 +2988,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     /**
-     * Returns whether table-level TSO is enabled by row binlog format.
+     * Returns whether table-level TSO is enabled by changelog.
      */
     public Boolean enableTso() {
         if (tableProperty != null) {
-            return getBinlogConfig().isRowFormat();
+            return getChangelogConfig().isEnable();
         }
         return false;
     }
@@ -3196,6 +3343,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildInvertedIndexFileStorageFormat();
     }
 
+    public void setPartitionInvertedIndexFileStorageFormat(
+            TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat) {
+        getOrCreatTableProperty().modifyTableProperties(
+                PropertyAnalyzer.PROPERTIES_PARTITION_INVERTED_INDEX_STORAGE_FORMAT,
+                invertedIndexFileStorageFormat.name());
+    }
+
     public TStorageFormat getStorageFormat() {
         if (tableProperty == null) {
             return TStorageFormat.DEFAULT;
@@ -3208,6 +3362,23 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return TInvertedIndexFileStorageFormat.V2;
         }
         return tableProperty.getInvertedIndexFileStorageFormat();
+    }
+
+    public TInvertedIndexFileStorageFormat getPartitionInvertedIndexFileStorageFormat() {
+        if (!Config.enable_partition_inverted_index_storage_format_rollout) {
+            return getInvertedIndexFileStorageFormat();
+        }
+        TInvertedIndexFileStorageFormat format = tableProperty == null
+                ? null : tableProperty.getPartitionInvertedIndexFileStorageFormat();
+        return format != null ? format : getInvertedIndexFileStorageFormat();
+    }
+
+    public TInvertedIndexFileStorageFormat getInvertedIndexFileStorageFormatForPartition(long partitionId) {
+        if (!Config.enable_partition_inverted_index_storage_format_rollout) {
+            return getInvertedIndexFileStorageFormat();
+        }
+        TInvertedIndexFileStorageFormat format = partitionInfo.getInvertedIndexFileStorageFormat(partitionId);
+        return format != null ? format : getInvertedIndexFileStorageFormat();
     }
 
     public TCompressionType getCompressionType() {
@@ -3233,14 +3404,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
      * Validate that the table supports flexible partial update.
      * Checks the following constraints:
      * 1. Must be MoW unique key table
-     * 2. Must have skip_bitmap column
-     * 3. Must have light_schema_change enabled
-     * 4. Cannot have variant columns
+     * 2. Every materialized index must have a skip_bitmap column
+     * 3. Must have skip_bitmap column
+     * 4. Must have light_schema_change enabled
+     * 5. Cannot have variant columns
      * @throws UserException if any constraint is not satisfied
      */
     public void validateForFlexiblePartialUpdate() throws UserException {
         if (!getEnableUniqueKeyMergeOnWrite()) {
             throw new UserException("Flexible partial update is only supported in unique table MoW");
+        }
+        boolean hasIndexWithoutSkipBitmap = getIndexIdListExceptBaseIndex().stream()
+                .map(indexId -> getSchemaByIndexId(indexId, true))
+                .anyMatch(schema -> schema.stream().noneMatch(Column::isSkipBitmapColumn));
+        if (hasIndexWithoutSkipBitmap) {
+            throw new UserException("Flexible partial update requires every materialized index"
+                    + " to contain the skip bitmap hidden column.");
         }
         if (!hasSkipBitmapColumn()) {
             throw new UserException("Flexible partial update can only support table with skip bitmap hidden column."
@@ -3322,9 +3501,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildReplicaAllocation();
     }
 
-    // for light schema change
+    // Changelog writes also require stable source UIDs when light schema change DDL is disabled.
     public void initSchemaColumnUniqueId() {
-        if (!getEnableLightSchemaChange()) {
+        if (!requiresColumnUniqueIds()) {
             return;
         }
 
@@ -3351,12 +3530,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
         }
 
-        if (needRowBinlog()) {
-            // use auto-increment allocator to improve locality of Binlog LSN.
+        if (hasChangelog()) {
+            // use auto-increment allocator to improve locality of changelog LSN.
             Preconditions.checkState(autoIncrementGenerator == null);
-            MaterializedIndexMeta rowBinlogMeta = getRowBinlogMeta();
-            Preconditions.checkNotNull(rowBinlogMeta);
-            autoIncrementGenerator = new AutoIncrementGenerator(dbId, id, Column.BINLOG_LSN_AUTO_INC_ID, 1L);
+            MaterializedIndexMeta changelogIndexMeta = getChangelogIndexMeta();
+            Preconditions.checkNotNull(changelogIndexMeta);
+            autoIncrementGenerator = new AutoIncrementGenerator(dbId, id, Column.CHANGELOG_LSN_AUTO_INC_ID, 1L);
             autoIncrementGenerator.setEditLog(Env.getCurrentEnv().getEditLog());
         }
     }
@@ -3541,7 +3720,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @VisibleForTesting
     protected boolean isCachedTableVersionExpired() {
         // -1 means no cache yet, need to fetch from MS
-        if (cachedTableVersion == -1) {
+        if (cachedTableVersion == -1 || tableVersionCacheEpoch.get() != refreshedTableVersionCacheEpoch.get()) {
             return true;
         }
         ConnectContext ctx = ConnectContext.get();
@@ -3555,13 +3734,18 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public boolean isCachedTableVersionExpired(long expirationMs) {
         // -1 means no cache yet, need to fetch from MS
-        if (cachedTableVersion == -1 || expirationMs <= 0) {
+        if (cachedTableVersion == -1 || expirationMs <= 0
+                || tableVersionCacheEpoch.get() != refreshedTableVersionCacheEpoch.get()) {
             return true;
         }
         return System.currentTimeMillis() - lastTableVersionCachedTimeMs > expirationMs;
     }
 
-    public void setCachedTableVersion(long version) {
+    public void invalidateCachedTableVersion() {
+        tableVersionCacheEpoch.incrementAndGet();
+    }
+
+    public synchronized void setCachedTableVersion(long version) {
         if (version >= cachedTableVersion) {
             cachedTableVersion = version;
             lastTableVersionCachedTimeMs = System.currentTimeMillis();
@@ -3582,6 +3766,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return getCachedTableVersion();
         }
 
+        long cacheEpoch = tableVersionCacheEpoch.get();
         // get version rpc
         Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached())
@@ -3608,6 +3793,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
             // update cache
             setCachedTableVersion(version);
+            refreshedTableVersionCacheEpoch.accumulateAndGet(cacheEpoch, Math::max);
             return version;
         } catch (RpcException e) {
             LOG.warn("get version from meta service failed", e);
@@ -3672,9 +3858,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     private static List<Long> getVisibleVersionInBatchFromMs(List<OlapTable> tables) {
         List<Long> dbIds = new ArrayList<>(tables.size());
         List<Long> tableIds = new ArrayList<>(tables.size());
+        List<Long> cacheEpochs = new ArrayList<>(tables.size());
         for (OlapTable table : tables) {
             dbIds.add(table.getDatabase().getId());
             tableIds.add(table.getId());
+            cacheEpochs.add(table.tableVersionCacheEpoch.get());
         }
 
         List<Long> versions = getVisibleVersionFromMeta(dbIds, tableIds);
@@ -3683,11 +3871,16 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         Preconditions.checkState(tables.size() == versions.size());
         for (int i = 0; i < tables.size(); i++) {
             tables.get(i).setCachedTableVersion(versions.get(i));
+            tables.get(i).refreshedTableVersionCacheEpoch.accumulateAndGet(cacheEpochs.get(i), Math::max);
         }
         return versions;
     }
 
     public static List<Long> getVisibleVersionFromMeta(List<Long> dbIds, List<Long> tableIds) {
+        return getVisibleVersionFromMeta(dbIds, tableIds, Config.metaServiceRpcRetryTimes());
+    }
+
+    public static List<Long> getVisibleVersionFromMeta(List<Long> dbIds, List<Long> tableIds, int maxAttempts) {
         // get version rpc
         Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached())
@@ -3701,7 +3894,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 .build();
 
         try {
-            Cloud.GetVersionResponse resp = VersionHelper.getVersionFromMeta(request);
+            Cloud.GetVersionResponse resp = VersionHelper.getVersionFromMeta(request, maxAttempts);
             if (resp.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 throw new RpcException("get table visible version", "unexpected status " + resp.getStatus());
             }
@@ -3875,9 +4068,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         private long remoteSegmentSize;        // single replica
 
         @Getter
-        private long localBinlogSize;          // single replica binlog size
+        private long localChangelogSize;          // single replica changelog size
         @Getter
-        private long totalReplicaBinlogSize;
+        private long totalReplicaChangelogSize;
 
         public Statistics() {
             this.dbName = null;
@@ -3897,8 +4090,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             this.localSegmentSize = 0L;
             this.remoteInvertedIndexSize = 0L;
             this.remoteSegmentSize = 0L;
-            this.localBinlogSize = 0L;
-            this.totalReplicaBinlogSize = 0L;
+            this.localChangelogSize = 0L;
+            this.totalReplicaChangelogSize = 0L;
         }
 
         public Statistics(String dbName, String tableName,
@@ -3907,7 +4100,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 long rowsetCount, long segmentCount,
                 long localInvertedIndexSize, long localSegmentSize,
                 long remoteInvertedIndexSize, long remoteSegmentSize,
-                long localBinlogSize, long totalReplicaBinlogSize) {
+                long localChangelogSize, long totalReplicaChangelogSize) {
 
             this.dbName = dbName;
             this.tableName = tableName;
@@ -3928,8 +4121,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             this.remoteInvertedIndexSize = remoteInvertedIndexSize;
             this.remoteSegmentSize = remoteSegmentSize;
 
-            this.localBinlogSize = localBinlogSize;
-            this.totalReplicaBinlogSize = totalReplicaBinlogSize;
+            this.localChangelogSize = localChangelogSize;
+            this.totalReplicaChangelogSize = totalReplicaChangelogSize;
         }
     }
 
@@ -3949,16 +4142,16 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return statistics.getRemoteDataSize();
     }
 
-    public long getBinlogSize() {
-        return getBinlogSize(false);
+    public long getChangelogSize() {
+        return getChangelogSize(false);
     }
 
-    public long getBinlogSize(boolean singleReplica) {
+    public long getChangelogSize(boolean singleReplica) {
         if (singleReplica) {
-            return statistics.getLocalBinlogSize();
+            return statistics.getLocalChangelogSize();
         }
 
-        return statistics.getTotalReplicaBinlogSize();
+        return statistics.getTotalReplicaChangelogSize();
     }
 
     public long getReplicaCount() {
@@ -4019,58 +4212,86 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getInvertedIndex(column, subPath, null);
     }
 
-    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+    public boolean hasVariantValuesIndex(Column column) {
+        return indexes != null && getInvertedIndexes(column).stream().anyMatch(Index::isVariantValuesIndex);
+    }
+
+    /**
+     * The VARIANT values index that serves whole-document MATCH for the given analyzer.
+     */
+    public Index getVariantValuesIndex(Column column, String analyzer) {
         if (indexes == null) {
             return null;
         }
-        List<Index> invertedIndexes = new ArrayList<>();
-        for (Index index : indexes.getIndexes()) {
-            if (index.getIndexType() == IndexType.INVERTED) {
-                List<String> columns = index.getColumns();
-                if (columns != null && !columns.isEmpty() && column.getName().equals(columns.get(0))) {
-                    invertedIndexes.add(index);
-                }
-            }
+        List<Index> candidates = filterIndexesByAnalyzer(getInvertedIndexes(column).stream()
+                .filter(Index::isVariantValuesIndex).collect(Collectors.toList()), analyzer);
+        return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
+    /** Look up an index using logical key components, encoding only at the storage metadata boundary. */
+    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+        return getInvertedIndexByStoragePath(column, toVariantStoragePath(subPath), analyzer);
+    }
+
+    /** Variant sub path components in storage spelling: each key is escaped when the table escapes dots. */
+    public List<String> toVariantStoragePath(List<String> subPath) {
+        if (subPath == null || !getVariantEscapeDotsInKeys()) {
+            return subPath;
         }
+        return subPath.stream().map(PropertyAnalyzer::encodeVariantPathComponent).collect(Collectors.toList());
+    }
+
+    /** Look up an index using a sub path already in storage spelling, such as a translated slot's. */
+    public Index getInvertedIndexByStoragePath(Column column, List<String> storagePath, String analyzer) {
+        if (indexes == null) {
+            return null;
+        }
+        // Generic index lookup serves paths and SEARCH. Only root MATCH uses the explicit
+        // getVariantValuesIndex entry point.
+        List<Index> invertedIndexes = getInvertedIndexes(column).stream()
+                .filter(index -> !index.isVariantValuesIndex()).collect(Collectors.toList());
 
         List<Index> filteredInvertedIndexes = filterIndexesByAnalyzer(invertedIndexes, analyzer);
 
-        if (subPath == null || subPath.isEmpty()) {
+        if (storagePath == null || storagePath.isEmpty()) {
             return filteredInvertedIndexes.size() == 1 ? filteredInvertedIndexes.get(0)
                 : filteredInvertedIndexes.stream().filter(Index::isAnalyzedInvertedIndex).findFirst().orElse(null);
         }
 
-        // subPath is not empty, means it is a variant column, find the field pattern from children
-        String subPathString = String.join(".", subPath);
+        // subPath is not empty, means it is a variant column, find the field pattern from children.
+        // The first match wins, the same as the BE writer that picks the physical index of a subcolumn
+        // (variant_util.cpp), so a write and a query on one path land on the same index even when
+        // the predefined patterns overlap.
+        String subPathString = String.join(".", storagePath);
         String fieldPattern = "";
         if (column.getChildren() != null) {
             for (Column child : column.getChildren()) {
                 String childName = child.getName();
                 if (child.getFieldPatternType() == PatternType.MATCH_NAME_GLOB) {
                     try {
-                        com.google.re2j.Pattern compiled = GlobRegexUtil.getOrCompilePattern(childName);
-                        if (compiled.matcher(subPathString).matches()) {
+                        java.nio.file.PathMatcher matcher = java.nio.file.FileSystems.getDefault()
+                                .getPathMatcher("glob:" + childName);
+                        if (matcher.matches(java.nio.file.Paths.get(subPathString))) {
                             fieldPattern = childName;
+                            break;
                         }
-                    } catch (com.google.re2j.PatternSyntaxException | IllegalArgumentException e) {
+                    } catch (Exception e) {
                         continue;
                     }
                 } else if (child.getFieldPatternType() == PatternType.MATCH_NAME) {
                     if (childName.equals(subPathString)) {
                         fieldPattern = childName;
+                        break;
                     }
                 }
             }
         }
 
         List<Index> invertedIndexesWithFieldPattern = new ArrayList<>();
-        for (Index index : indexes.getIndexes()) {
-            if (index.getIndexType() == IndexType.INVERTED) {
-                List<String> columns = index.getColumns();
-                if (columns != null && !columns.isEmpty() && column.getName().equals(columns.get(0))
-                                        && fieldPattern.equals(index.getInvertedIndexFieldPattern())) {
-                    invertedIndexesWithFieldPattern.add(index);
-                }
+        // Reuse the same root-excluded candidates for the field-pattern path.
+        for (Index index : invertedIndexes) {
+            if (fieldPattern.equals(index.getInvertedIndexFieldPattern())) {
+                invertedIndexesWithFieldPattern.add(index);
             }
         }
         List<Index> filteredFieldPatternIndexes = filterIndexesByAnalyzer(invertedIndexesWithFieldPattern, analyzer);
@@ -4082,6 +4303,19 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                                         : filteredFieldPatternIndexes.stream()
                                         .filter(Index::isAnalyzedInvertedIndex).findFirst().orElse(null);
         }
+    }
+
+    private List<Index> getInvertedIndexes(Column column) {
+        List<Index> invertedIndexes = new ArrayList<>();
+        for (Index index : indexes.getIndexes()) {
+            if (index.getIndexType() == IndexType.INVERTED) {
+                List<String> columns = index.getColumns();
+                if (columns != null && !columns.isEmpty() && column.getName().equalsIgnoreCase(columns.get(0))) {
+                    invertedIndexes.add(index);
+                }
+            }
+        }
+        return invertedIndexes;
     }
 
     /**
@@ -4158,10 +4392,20 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return original;
         }
         List<Index> matched = new ArrayList<>();
+        List<Index> named = new ArrayList<>();
         for (Index index : original) {
             if (InvertedIndexUtil.isAnalyzerMatched(index.getProperties(), analyzer)) {
                 matched.add(index);
+            } else if (InvertedIndexUtil.isAnalyzerNameMatched(index.getProperties(), analyzer)) {
+                named.add(index);
             }
+        }
+        // A built-in IK index is matched by its effective configuration, but an index created
+        // before that rule existed may be configured differently. When it is the only index that
+        // carries the requested name, keep serving the request from it as before; the predicate
+        // sends that index's own mode and lowercase settings to BE.
+        if (matched.isEmpty() && named.size() == 1) {
+            return named;
         }
         return matched;
     }
@@ -4183,17 +4427,24 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public void checkAsTableStreamBaseTable(BaseTableStream.StreamScanType streamScanType) throws DdlException {
-        if (!needRowBinlog()) {
+        if (hasRowTtl()) {
+            throw new DdlException("CREATE STREAM is not supported on tables with row TTL. Table "
+                    + getQualifiedName() + ".");
+        }
+        if (isLegacyChangelog()) {
+            throw new DdlException(getLegacyChangelogMessage());
+        }
+        if (!hasChangelog()) {
             throw new DdlException("Base Olap table " + getQualifiedName()
-                    + " need to enable row binlog for table stream");
+                    + " need to enable changelog for table stream");
         }
         if (streamScanType.equals(BaseTableStream.StreamScanType.MIN_DELTA)
                 && (getKeysType().equals(KeysType.PRIMARY_KEYS)
                 || (getKeysType().equals(KeysType.UNIQUE_KEYS)))
-                && (!getBinlogConfig().getNeedHistoricalValue() || !isUniqKeyMergeOnWrite())) {
+                && (!getChangelogConfig().getNeedHistoricalValue() || !isUniqKeyMergeOnWrite())) {
             throw new DdlException("MIN_DELTA table stream requires base mow table to enable "
-                    + "binlog.need_historical_value=true. Table " + getQualifiedName()
-                    + " doesn't enable historical value in row binlog.");
+                    + "changelog.need_historical_value=true. Table " + getQualifiedName()
+                    + " doesn't enable historical value in changelog.");
         }
     }
 }

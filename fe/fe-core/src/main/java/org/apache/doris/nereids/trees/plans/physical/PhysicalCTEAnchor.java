@@ -29,7 +29,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.statistics.Statistics;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -142,8 +142,8 @@ public class PhysicalCTEAnchor<
 
     @Override
     public PhysicalCTEAnchor<Plan, Plan> resetLogicalProperties() {
-        return new PhysicalCTEAnchor<>(cteId, groupExpression, null, physicalProperties,
-                statistics, child(0), child(1));
+        return rebuildKeepingStates(this, new PhysicalCTEAnchor<>(cteId, groupExpression, null, physicalProperties,
+                statistics, child(0), child(1)));
     }
 
     @Override

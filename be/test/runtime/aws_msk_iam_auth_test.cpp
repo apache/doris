@@ -17,13 +17,17 @@
 
 #include "runtime/aws_msk_iam_auth.h"
 
+#include <aws/core/auth/AWSCredentials.h>
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "common/config.h"
 #include "common/status.h"
+#include "cpp/aws_sdk.h"
+#include "testutil/container_credentials_endpoint.h"
 
 namespace doris {
 
@@ -213,6 +217,49 @@ TEST_F(AwsMskIamAuthTest, TestOAuthCallbackCreationWithExternalIdWithoutRoleArn)
     auto callback = AwsMskIamOAuthCallback::create_from_properties(
             properties, "b-1.test-msk.us-east-1.amazonaws.com:9098");
     ASSERT_EQ(callback, nullptr);
+}
+
+TEST_F(AwsMskIamAuthTest, ContainerProviderReadsTokenFileForPodIdentity) {
+    ensure_aws_sdk_initialized(doris::config::aws_log_level);
+
+    ContainerCredentialsEndpoint endpoint;
+    ASSERT_TRUE(endpoint.start());
+
+    ContainerCredentialsEnvGuard env;
+    const std::string token_path = env.token_file_path("msk_container");
+    env.write_token_file(token_path, "token-one");
+    env.set_pod_identity(endpoint.url(), token_path);
+
+    config.credentials_provider = "CONTAINER";
+    AwsMskIamAuth auth(config);
+
+    Aws::Auth::AWSCredentials credentials;
+    ASSERT_TRUE(auth.get_credentials(&credentials).ok());
+    EXPECT_EQ(credentials.GetAWSAccessKeyId(), "AKIDTEST");
+    EXPECT_EQ(credentials.GetSessionToken(), "SESSIONTEST");
+
+    const auto auth_headers = endpoint.auth_headers();
+    ASSERT_FALSE(auth_headers.empty());
+    EXPECT_EQ(auth_headers.back(), "token-one");
+}
+
+TEST_F(AwsMskIamAuthTest, EcsProviderAliasReachesContainerCredentialsEndpoint) {
+    ensure_aws_sdk_initialized(doris::config::aws_log_level);
+
+    ContainerCredentialsEndpoint endpoint;
+    ASSERT_TRUE(endpoint.start());
+
+    ContainerCredentialsEnvGuard env;
+    const std::string token_path = env.token_file_path("msk_ecs_alias");
+    env.write_token_file(token_path, "token-one");
+    env.set_pod_identity(endpoint.url(), token_path);
+
+    config.credentials_provider = "ECS";
+    AwsMskIamAuth auth(config);
+
+    Aws::Auth::AWSCredentials credentials;
+    ASSERT_TRUE(auth.get_credentials(&credentials).ok());
+    EXPECT_EQ(credentials.GetAWSAccessKeyId(), "AKIDTEST");
 }
 
 // Integration test - only runs if AWS credentials are available

@@ -17,11 +17,14 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -32,6 +35,8 @@ import java.util.Set;
  * The type is {@code "hms"} to match the existing catalog type in CatalogFactory.</p>
  */
 public class HiveConnectorProvider implements ConnectorProvider {
+
+    static final Set<String> DELEGATED_ENGINES = Collections.singleton(HiveTableType.PAIMON.connectorType());
 
     @Override
     public String getType() {
@@ -54,6 +59,11 @@ public class HiveConnectorProvider implements ConnectorProvider {
     }
 
     @Override
+    public Set<String> delegatedCreateTableEngineNames() {
+        return DELEGATED_ENGINES;
+    }
+
+    @Override
     public boolean providesEventSource() {
         // HiveConnector returns an HmsEventSource, and an HMS catalog must seed its event cursor even on an
         // FE that never queries it (see MetastoreEventSyncDriver).
@@ -61,13 +71,35 @@ public class HiveConnectorProvider implements ConnectorProvider {
     }
 
     /**
-     * Binds and validates through the typed holder; the ALTER door reaches this same method through the
-     * SPI default {@code validatePropertiesForUpdate}, which validates the merged candidate.
+     * Binds and validates through the typed holder. ALTER validates the merged candidate while distinguishing
+     * explicitly submitted cache keys from unknown entries persisted by another connector version.
      * {@code IllegalArgumentException} — which both halves throw — is required: it is the only type
      * {@code PluginDrivenExternalCatalog.checkProperties} unwraps, preserving the message verbatim.
      */
     @Override
     public void validateProperties(Map<String, String> properties) {
         HiveCatalogProperties.of(properties).checkCreateTimeOnlyRules();
+    }
+
+    @Override
+    public void validatePropertiesForUpdate(
+            Map<String, String> currentProperties, Map<String, String> updatedProperties) {
+        Map<String, String> candidate = currentProperties == null
+                ? new HashMap<>() : new HashMap<>(currentProperties);
+        candidate.putAll(updatedProperties);
+        HiveCatalogProperties.of(candidate).checkCreateTimeOnlyRules(updatedProperties);
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface() {
+        // Every key the HMS client may take its endpoint from: hive.metastore.uris, its documented alias
+        // uri, and Hive 3's metastore.thrift.uris, which the client reads first. The engine's SSRF gate rejects
+        // an intranet target there at CREATE / ALTER CATALOG, including both DLF endpoint spellings.
+        // Credential aliases come from the metastore binder; keytab paths are not secret values.
+        return ConnectorSecuritySurface.ofSsrfEndpoints(HiveCatalogProperties.HIVE_METASTORE_URIS,
+                HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
+                // The DLF SDK accepts bare hosts and connects to them over HTTPS.
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 }

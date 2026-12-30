@@ -20,14 +20,14 @@ package org.apache.doris.connector.cache;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalLong;
 
 /**
- * Pins the shared {@link CacheSpec} validators and parsing (the single source of truth after the
- * three prior copies — fe-core {@code datasource.metacache.CacheSpec}, the {@code connector.api.cache}
- * mirror, and the connectors' hand-rolled checks — were collapsed here).
+ * Pins the shared {@link CacheSpec} validators and parsing after the prior copies and hand-rolled checks were
+ * collapsed here.
  *
  * <p><b>WHY this matters:</b> this class restores the legacy CREATE/ALTER CATALOG meta-cache property
  * validation that was dropped at the SPI cutover. The validators MUST throw {@link IllegalArgumentException}
@@ -189,41 +189,13 @@ public class CacheSpecTest {
     }
 
     @Test
-    public void ofConnectorTtlFoldsNonPositiveToDisabled() {
-        // A positive ttl passes through unchanged and stays enabled.
-        CacheSpec positive = CacheSpec.ofConnectorTtl(60, 100);
-        Assertions.assertTrue(positive.isEnable());
-        Assertions.assertEquals(60, positive.getTtlSecond());
-        Assertions.assertEquals(100, positive.getCapacity());
-        Assertions.assertTrue(CacheSpec.isCacheEnabled(
-                positive.isEnable(), positive.getTtlSecond(), positive.getCapacity()));
-
-        // ttl == 0 is already the disable sentinel and stays disabled.
-        CacheSpec zero = CacheSpec.ofConnectorTtl(0, 100);
-        Assertions.assertEquals(CacheSpec.CACHE_TTL_DISABLE_CACHE, zero.getTtlSecond());
-        Assertions.assertFalse(CacheSpec.isCacheEnabled(
-                zero.isEnable(), zero.getTtlSecond(), zero.getCapacity()));
-
-        // The load-bearing case: a NEGATIVE ttl must FOLD to the disable sentinel (0), NOT pass through as the
-        // -1 "no expiration (enabled)" sentinel. Without the fold, a negative operator value would silently
-        // produce a never-expiring cache -- the exact bug this factory replaces the per-cache ternary to avoid.
-        CacheSpec minusOne = CacheSpec.ofConnectorTtl(CacheSpec.CACHE_NO_TTL, 100);
-        Assertions.assertEquals(CacheSpec.CACHE_TTL_DISABLE_CACHE, minusOne.getTtlSecond());
-        Assertions.assertFalse(CacheSpec.isCacheEnabled(
-                minusOne.isEnable(), minusOne.getTtlSecond(), minusOne.getCapacity()));
-
-        CacheSpec minusTwo = CacheSpec.ofConnectorTtl(-2, 100);
-        Assertions.assertEquals(CacheSpec.CACHE_TTL_DISABLE_CACHE, minusTwo.getTtlSecond());
-        Assertions.assertFalse(CacheSpec.isCacheEnabled(
-                minusTwo.isEnable(), minusTwo.getTtlSecond(), minusTwo.getCapacity()));
-    }
-
-    @Test
     public void isCacheEnabledMatchesLegacyFormula() {
         Assertions.assertTrue(CacheSpec.isCacheEnabled(true, CacheSpec.CACHE_NO_TTL, 1));
         Assertions.assertFalse(CacheSpec.isCacheEnabled(false, CacheSpec.CACHE_NO_TTL, 1));
         Assertions.assertFalse(CacheSpec.isCacheEnabled(true, 0, 1));
         Assertions.assertFalse(CacheSpec.isCacheEnabled(true, CacheSpec.CACHE_NO_TTL, 0));
+        // DDL rejects a TTL below -1, but a catalog created before that check can still carry one: it reads live.
+        Assertions.assertFalse(CacheSpec.isCacheEnabled(true, -2, 1));
     }
 
     @Test
@@ -246,5 +218,137 @@ public class CacheSpecTest {
         Assertions.assertFalse(
                 CacheSpec.isMetaCacheKeyForEngine("meta.cache.paimon.table.ttl-second", "iceberg"));
         Assertions.assertFalse(CacheSpec.isMetaCacheKeyForEngine(null, "iceberg"));
+    }
+
+    @Test
+    public void parsesAndValidatesWeightProperties() {
+        Assertions.assertEquals(1024L, CacheSpec.parseWeight("1KB", "weight", false, 0L));
+        Assertions.assertEquals(512L, CacheSpec.parseWeight("25%", "weight", true, 2048L));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.parseWeight("1.5GB", "weight", false, 0L));
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("meta.cache.max-weight", "2GB");
+        properties.put("meta.cache.iceberg.table.max-weight", "1GB");
+        CacheSpec.checkWeightProperties(properties, "iceberg", "table");
+
+        properties.put("meta.cache.iceberg.table.max-weight", "3GB");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(properties, "iceberg", "table"));
+
+        properties.put("meta.cache.iceberg.table.max-weight", "0");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(properties, "iceberg", "table"));
+
+        properties.put("meta.cache.iceberg.table.max-weight", "1GB");
+        properties.put("meta.cache.iceberg.unknown.max-weight", "1MB");
+        Assertions.assertDoesNotThrow(() -> CacheSpec.checkWeightProperties(properties, "iceberg", "table"));
+
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(properties, properties, "iceberg", "table"));
+        Assertions.assertDoesNotThrow(() -> CacheSpec.checkWeightProperties(
+                properties, Collections.singletonMap("comment", "updated"), "iceberg", "table"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> CacheSpec.checkWeightProperties(
+                properties, Collections.singletonMap("meta.cache.iceberg.max-weight", "1MB"), "iceberg", "table"));
+
+        properties.clear();
+        properties.put("meta.cache.max-weight", "invalid");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkCatalogWeightProperty(properties));
+    }
+
+    @Test
+    public void submittedEngineKeysMustNameAKnownOptionWithAValueOfItsType() {
+        IllegalArgumentException misspelled = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkSubmittedEngineProperties(
+                        Collections.singletonMap("meta.cache.iceberg.table.max-weigth", "16MB"), "iceberg"));
+        Assertions.assertEquals("Unknown external meta cache property: meta.cache.iceberg.table.max-weigth",
+                misspelled.getMessage());
+        for (String key : new String[] {"meta.cache.iceberg.max-weight", "meta.cache.iceberg.enable",
+                "meta.cache.iceberg..enable", "meta.cache.iceberg.table."}) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> CacheSpec.checkSubmittedEngineProperties(
+                    Collections.singletonMap(key, "1"), "iceberg"), key);
+        }
+        IllegalArgumentException enable = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkSubmittedEngineProperties(
+                        Collections.singletonMap("meta.cache.iceberg.table.enable", "1"), "iceberg"));
+        Assertions.assertEquals("The parameter meta.cache.iceberg.table.enable is wrong, value is 1",
+                enable.getMessage());
+        IllegalArgumentException ttl = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkSubmittedEngineProperties(
+                        Collections.singletonMap("meta.cache.iceberg.table.ttl-second", "-2"), "iceberg"));
+        Assertions.assertEquals("The parameter meta.cache.iceberg.table.ttl-second is wrong, value is -2",
+                ttl.getMessage());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> CacheSpec.checkSubmittedEngineProperties(
+                Collections.singletonMap("meta.cache.iceberg.manifest.capacity", "-1"), "iceberg"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> CacheSpec.checkSubmittedEngineProperties(
+                Collections.singletonMap("meta.cache.iceberg.manifest.max-weight", "0"), "iceberg"));
+
+        // Entries are not checked: a newer connector may read one this version does not know. Other engines'
+        // keys, the catalog weight and plain properties belong to other validators.
+        Map<String, String> accepted = new HashMap<>();
+        accepted.put("meta.cache.iceberg.schema.ttl-second", "0");
+        accepted.put("meta.cache.iceberg.future_entry.enable", "TRUE");
+        accepted.put("meta.cache.iceberg.table.ttl-second", "-1");
+        accepted.put("meta.cache.iceberg.table.capacity", "0");
+        accepted.put("meta.cache.iceberg.table.max-weight", "64MB");
+        accepted.put("meta.cache.paimon.table.enable", "1");
+        accepted.put("meta.cache.max-weight", "1GB");
+        accepted.put("comment", "x");
+        CacheSpec.checkSubmittedEngineProperties(accepted, "iceberg");
+    }
+
+    @Test
+    public void checkWeightPropertiesValidatesOnlyTheSubmittedEngineKeys() {
+        Map<String, String> stored = new HashMap<>();
+        stored.put("meta.cache.iceberg.table.max-weigth", "16MB");
+        stored.put("meta.cache.iceberg.table.enable", "1");
+        Assertions.assertDoesNotThrow(() -> CacheSpec.checkWeightProperties(
+                stored, Collections.singletonMap("comment", "updated"), "iceberg", "table"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> CacheSpec.checkWeightProperties(
+                stored, Collections.singletonMap("meta.cache.iceberg.table.enable", "yes"), "iceberg", "table"));
+    }
+
+    @Test
+    public void submittedWeightsMayNotExceedTheGlobalLimit() {
+        OptionalLong global = OptionalLong.of(1024L * 1024 * 1024);
+        Map<String, String> catalogAbove = Collections.singletonMap("meta.cache.max-weight", "2GB");
+        IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(catalogAbove, catalogAbove, global, "iceberg", "table"));
+        Assertions.assertEquals("meta.cache.max-weight (2147483648 bytes) can not exceed the FE global max weight"
+                + " external_meta_cache_max_weight (1073741824 bytes)", e.getMessage());
+        Map<String, String> catalogAtLimit = Collections.singletonMap("meta.cache.max-weight", "1GB");
+        CacheSpec.checkWeightProperties(catalogAtLimit, catalogAtLimit, global, "iceberg", "table");
+
+        // Without a catalog weight the global limit bounds an entry weight; with one the catalog weight does.
+        Map<String, String> entryAbove = Collections.singletonMap("meta.cache.iceberg.table.max-weight", "2GB");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(entryAbove, entryAbove, global, "iceberg", "table"));
+        Map<String, String> limitedCatalog = new HashMap<>(entryAbove);
+        limitedCatalog.put("meta.cache.max-weight", "1GB");
+        IllegalArgumentException parent = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CacheSpec.checkWeightProperties(limitedCatalog, entryAbove, global, "iceberg", "table"));
+        Assertions.assertEquals("meta.cache.iceberg.table.max-weight can not exceed meta.cache.max-weight",
+                parent.getMessage());
+
+        // A stored weight is not compared again, e.g. after the limit was lowered, and no limit bounds nothing.
+        CacheSpec.checkWeightProperties(catalogAbove, Collections.singletonMap("comment", "updated"), global,
+                "iceberg", "table");
+        CacheSpec.checkWeightProperties(catalogAbove, catalogAbove, OptionalLong.empty(), "iceberg", "table");
+        CacheSpec.checkSubmittedWeightsAgainstGlobal(entryAbove, entryAbove, global, "paimon");
+    }
+
+    @Test
+    public void invalidPersistedEntryWeightFallsBackToUnbounded() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("meta.cache.hive.file.max-weight", "invalid");
+        CacheSpec spec = CacheSpec.fromProperties(
+                properties, "hive", "file", CacheSpec.of(true, 60L, 100L));
+        Assertions.assertFalse(spec.getMaxWeight().isPresent());
+
+        properties.put("meta.cache.hive.file.max-weight", "0");
+        spec = CacheSpec.fromProperties(properties, "hive", "file",
+                CacheSpec.of(true, 10L, 100L));
+        Assertions.assertFalse(spec.getMaxWeight().isPresent());
     }
 }

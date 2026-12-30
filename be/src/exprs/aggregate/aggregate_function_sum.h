@@ -22,7 +22,9 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "common/compiler_util.h"
@@ -35,6 +37,7 @@
 #include "core/field.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "util/simd/bits.h"
 
 namespace doris {
 class Arena;
@@ -87,6 +90,8 @@ public:
 
     String get_name() const override { return "sum"; }
 
+    bool supports_streaming_agg_run_serialization() const override { return is_decimal(TResult); }
+
     AggregateFunctionSum(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionSum<T, TResult, Data>>(
                       argument_types_),
@@ -101,6 +106,10 @@ public:
     }
 
     bool is_trivial() const override { return true; }
+
+    WindowSpillStrategy window_spill_strategy() const override {
+        return WindowSpillStrategy::PARTITION_REDUCE;
+    }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena&) const override {
@@ -145,7 +154,28 @@ public:
     }
 
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
-                                           const size_t num_rows, Arena&) const override {
+                                           size_t num_rows, Arena&) const override {
+        streaming_agg_serialize_to_column_with_null_map<false>(columns, dst, num_rows, nullptr);
+    }
+
+    // Nullable streaming writes the native fixed-width state directly. NULL rows get the
+    // empty state without constructing one temporary aggregate object per input row.
+    void streaming_agg_serialize_to_column_with_null_map(const IColumn** columns,
+                                                         MutableColumnPtr& dst, size_t num_rows,
+                                                         const UInt8* null_map) const {
+        // Select the loop once per batch. A map can contain only zeros, so its
+        // presence does not mean that the batch contains a NULL row.
+        if (null_map) {
+            streaming_agg_serialize_to_column_with_null_map<true>(columns, dst, num_rows, null_map);
+        } else {
+            streaming_agg_serialize_to_column_with_null_map<false>(columns, dst, num_rows, nullptr);
+        }
+    }
+
+    template <bool has_null_map>
+    void streaming_agg_serialize_to_column_with_null_map(const IColumn** columns,
+                                                         MutableColumnPtr& dst, size_t num_rows,
+                                                         const UInt8* null_map) const {
         auto& col = assert_cast<ColumnFixedLengthObject&>(*dst);
         auto& src = assert_cast<const ColVecType&>(*columns[0]);
         DCHECK(col.item_size() == sizeof(Data))
@@ -153,10 +183,34 @@ public:
         col.resize(num_rows);
         auto* src_data = src.get_data().data();
         auto* dst_data = col.get_data().data();
+        if constexpr (has_null_map) {
+            if (!simd::contain_zero(null_map, num_rows)) {
+                // A fully masked load can still be slow. For an all-NULL batch, write
+                // empty states without loading the input values. For example, NULL
+                // with a hidden payload of 7 must produce a zero SUM state.
+                std::fill_n(reinterpret_cast<Data*>(dst_data), num_rows, Data {});
+                return;
+            }
+        }
+        using ResultType = typename PrimitiveTypeTraits<TResult>::CppType;
         for (size_t i = 0; i != num_rows; ++i) {
             auto& state = *reinterpret_cast<Data*>(&dst_data[sizeof(Data) * i]);
-            state.sum = typename PrimitiveTypeTraits<TResult>::CppType(src_data[i]);
+            if constexpr (has_null_map) {
+                // Select the value before the store. Each row needs one output store.
+                state.sum = null_map[i] ? ResultType {} : ResultType(src_data[i]);
+            } else {
+                // This loop neither tests nor reads a NULL map.
+                state.sum = ResultType(src_data[i]);
+            }
         }
+    }
+
+    void deserialize_from_column_row(AggregateDataPtr __restrict place, const IColumn& column,
+                                     size_t row, Arena&) const override {
+        DCHECK_LT(row, column.size());
+        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
+        const auto* data = reinterpret_cast<const Data*>(col.get_data().data());
+        this->data(place) = data[row];
     }
 
     void deserialize_and_merge_from_column_range(AggregateDataPtr __restrict place,
@@ -171,12 +225,25 @@ public:
         }
     }
 
+    bool needs_deserialize_and_merge_scratch() const override { return false; }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
         const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
         const auto* data = col.get_data().data();
         this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+    }
+
+    template <bool selected, typename MarkValid>
+    void deserialize_and_merge_vec_with_null_map(const AggregateDataPtr* places, size_t offset,
+                                                 const IColumn& column, const UInt8* null_map,
+                                                 Arena& arena, size_t rows,
+                                                 const MarkValid& mark_valid) const {
+        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
+        this->template merge_vec_with_null_map<selected>(
+                places, offset, reinterpret_cast<ConstAggregateDataPtr>(col.get_data().data()),
+                null_map, arena, rows, mark_valid);
     }
 
     void deserialize_and_merge_vec_selected(const AggregateDataPtr* places, size_t offset,
@@ -205,7 +272,12 @@ public:
         return std::make_shared<DataTypeFixedLengthObject>();
     }
 
-    bool supported_incremental_mode() const override { return true; }
+    // Floating-point accumulation is not exactly invertible: subtracting an outgoing
+    // value cannot restore the rounding lost when it was added, so a value that has
+    // left the frame would still distort later results. Recompute such frames instead.
+    bool supported_incremental_mode() const override {
+        return !std::is_floating_point_v<typename PrimitiveTypeTraits<TResult>::CppType>;
+    }
 
     NO_SANITIZE_UNDEFINED void execute_function_with_incremental(
             int64_t partition_start, int64_t partition_end, int64_t frame_start, int64_t frame_end,

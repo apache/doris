@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import groovy.json.JsonSlurper
 import java.net.ServerSocket
@@ -60,8 +61,8 @@ suite('test_file_cache_warmup_read_metrics_docker', 'docker') {
         'DORIS_CLOUD_AK=minioadmin',
         'DORIS_CLOUD_SK=minioadmin',
         "DORIS_CLOUD_BUCKET=${minioBucket}",
-        "DORIS_CLOUD_ENDPOINT=host.docker.internal:${minioPort}",
-        "DORIS_CLOUD_EXTERNAL_ENDPOINT=host.docker.internal:${minioPort}",
+        "DORIS_CLOUD_ENDPOINT=http://host.docker.internal:${minioPort}",
+        "DORIS_CLOUD_EXTERNAL_ENDPOINT=http://host.docker.internal:${minioPort}",
         'DORIS_CLOUD_REGION=us-east-1',
         'DORIS_CLOUD_PROVIDER=S3',
     ]
@@ -99,7 +100,7 @@ suite('test_file_cache_warmup_read_metrics_docker', 'docker') {
                 -e MINIO_ROOT_USER=minioadmin \
                 -e MINIO_ROOT_PASSWORD=minioadmin \
                 -e MINIO_DOMAIN=host.docker.internal \
-                minio/minio:RELEASE.2024-11-07T00-52-20Z \
+                doristhirdpartydocker/minio:RELEASE.2024-11-07T00-52-20Z \
                 server /data --console-address ':9001'
         """
         waitForCondition({
@@ -195,11 +196,7 @@ suite('test_file_cache_warmup_read_metrics_docker', 'docker') {
     }
 
     def clearFileCache = { ip, httpPort ->
-        def response = new URL("http://${ip}:${httpPort}/api/file_cache?op=clear&sync=true").text
-        def json = new JsonSlurper().parseText(response)
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${httpPort} failed: ${json.status}")
-        }
+        WarmupMetricsUtils.clearFileCache(ip, httpPort.toString())
     }
 
     def clearFileCacheOnCluster = { clusterName ->

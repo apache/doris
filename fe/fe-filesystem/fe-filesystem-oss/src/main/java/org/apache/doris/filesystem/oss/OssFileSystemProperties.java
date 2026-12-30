@@ -70,6 +70,9 @@ public final class OssFileSystemProperties
 
     private static final Pattern ENDPOINT_PATTERN =
             Pattern.compile("^(?:https?://)?(?:s3\\.)?oss-([a-z0-9-]+?)(?:-internal)?\\.aliyuncs\\.com$");
+    // Endpoint-only DLF catalogs need the same derived region to bind their OSS storage configuration.
+    private static final Pattern DLF_ENDPOINT_PATTERN =
+            Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
 
     private static final String JINDO_OSS_FILE_SYSTEM_IMPL =
             "com.aliyun.jindodata.oss.JindoOssFileSystem";
@@ -77,28 +80,35 @@ public final class OssFileSystemProperties
             "com.aliyun.jindodata.oss.JindoOSS";
 
     @ConnectorProperty(names = {ENDPOINT, "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT",
-            "dlf.endpoint", "dlf.catalog.endpoint", "fs.oss.endpoint", "OSS_ENDPOINT"},
+            "fs.oss.endpoint", "OSS_ENDPOINT"},
             required = false,
             description = "The endpoint of OSS.")
     private String endpoint = "";
 
+    @ConnectorProperty(names = {"dlf.endpoint", "dlf.catalog.endpoint"}, required = false,
+            description = "The DLF metadata endpoint.")
+    private String dlfEndpoint = "";
+
+    // Access-key aliases must not escape through typed diagnostic rendering.
     @ConnectorProperty(names = {ACCESS_KEY, "s3.access_key", "s3.access-key-id", "AWS_ACCESS_KEY",
             "access_key", "ACCESS_KEY", "dlf.access_key", "dlf.catalog.accessKeyId",
             "fs.oss.accessKeyId", "OSS_ACCESS_KEY"},
             required = false,
+            sensitive = true,
             description = "The access key of OSS.")
     private String accessKey = "";
 
     @ConnectorProperty(names = {SECRET_KEY, "s3.secret_key", "s3.secret-access-key",
             "AWS_SECRET_KEY", "secret_key", "SECRET_KEY", "dlf.secret_key",
-            "dlf.catalog.secret_key", "fs.oss.accessKeySecret", "OSS_SECRET_KEY"},
+            "dlf.catalog.secret_key", "dlf.catalog.accessKeySecret", "fs.oss.accessKeySecret", "OSS_SECRET_KEY"},
             required = false,
             sensitive = true,
             description = "The secret key of OSS.")
     private String secretKey = "";
 
+    // A DLF region must bind identically for metadata and storage, including the SDK spelling.
     @ConnectorProperty(names = {REGION, "s3.region", "AWS_REGION", "region", "REGION",
-            "dlf.region", "iceberg.rest.signing-region", "OSS_REGION"},
+            "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"},
             required = false,
             isRegionField = true,
             description = "The region of OSS.")
@@ -110,7 +120,8 @@ public final class OssFileSystemProperties
     private String dlfAccessPublic = "false";
 
     @ConnectorProperty(names = {SESSION_TOKEN, "s3.session_token", "s3.session-token",
-            "session_token", "fs.oss.securityToken", "OSS_SESSION_TOKEN", "OSS_TOKEN", "AWS_TOKEN"},
+            "session_token", "dlf.session_token", "dlf.catalog.sessionToken", "dlf.catalog.securityToken",
+            "fs.oss.securityToken", "OSS_SESSION_TOKEN", "OSS_TOKEN", "AWS_TOKEN"},
             required = false,
             sensitive = true,
             description = "The session token of OSS.")
@@ -239,25 +250,22 @@ public final class OssFileSystemProperties
 
     private Map<String, String> toBackendKv() {
         Map<String, String> kv = new HashMap<>();
+        // Select the BE OSS chain via provider=OSS without forwarding FE env credentials or
+        // forcing AWS_CREDENTIALS_PROVIDER_TYPE=ANONYMOUS when static keys are absent.
+        kv.put("provider", "OSS");
         putIfNotBlank(kv, "AWS_ENDPOINT", endpoint);
         putIfNotBlank(kv, "AWS_REGION", region);
-        putIfNotBlank(kv, "AWS_ACCESS_KEY", accessKey);
-        putIfNotBlank(kv, "AWS_SECRET_KEY", secretKey);
-        putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        if (hasStaticCredentials()) {
+            kv.put("AWS_ACCESS_KEY", accessKey);
+            kv.put("AWS_SECRET_KEY", secretKey);
+            putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        }
         putIfNotBlank(kv, "AWS_BUCKET", bucket);
-        putIfNotBlank(kv, "AWS_ROLE_ARN", roleArn);
-        putIfNotBlank(kv, "AWS_EXTERNAL_ID", externalId);
         putIfNotBlank(kv, "AWS_ROOT_PATH", rootPath);
         kv.put("AWS_MAX_CONNECTIONS", maxConnections);
         kv.put("AWS_REQUEST_TIMEOUT_MS", requestTimeoutMs);
         kv.put("AWS_CONNECTION_TIMEOUT_MS", connectionTimeoutMs);
         kv.put("use_path_style", usePathStyle);
-        // Mirror fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
-        // anonymous access (no static credentials) emits ANONYMOUS; otherwise the key is omitted so
-        // BE uses SimpleAWSCredentialsProvider. OSS never configures a provider type explicitly.
-        if (StringUtils.isBlank(accessKey) && StringUtils.isBlank(secretKey)) {
-            kv.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        }
         return Collections.unmodifiableMap(kv);
     }
 
@@ -368,31 +376,21 @@ public final class OssFileSystemProperties
     }
 
     private void normalize() {
-        // Legacy AbstractS3CompatibleProperties.setEndpointIfPossible leg 2 (inherited by fe-core
-        // OSSProperties): derive the endpoint from the raw "uri" property when no endpoint key is
-        // set; parse failures are swallowed exactly like fe-core. Runs before the endpoint/region
-        // derivation so a uri-derived endpoint feeds region extraction and the standard-endpoint
-        // rewrite below, matching the legacy ordering.
+        boolean dlfPublicAccess = ConnectorPropertiesUtils.parseBooleanProperty(
+                dlfAccessPublic, "dlf.access.public");
+        String endpointForRegion = endpoint;
         if (StringUtils.isBlank(endpoint)) {
-            String derived = LegacyS3Uri.deriveEndpointQuietly(rawProperties, usePathStyle,
-                    forceParsingByStandardUrl);
-            if (StringUtils.isNotBlank(derived)) {
-                endpoint = derived;
+            endpointForRegion = StringUtils.defaultString(LegacyS3Uri.deriveEndpointQuietly(
+                    rawProperties, usePathStyle, forceParsingByStandardUrl));
+            if (ENDPOINT_PATTERN.matcher(endpointForRegion).matches()) {
+                endpoint = endpointForRegion;
             }
         }
-        if (StringUtils.isBlank(region) && StringUtils.isNotBlank(endpoint)) {
-            region = extractRegion(endpoint).orElse("");
+        if (StringUtils.isBlank(region)) {
+            region = extractRegion(endpointForRegion).or(() -> extractRegion(dlfEndpoint)).orElse("");
         }
         if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)) {
-            endpoint = getOssEndpoint(region, Boolean.parseBoolean(dlfAccessPublic));
-        }
-        // Align fe-core OSSProperties.initNormalizeAndCheckProps: any endpoint that is not a
-        // standard OSS endpoint (e.g. the S3-compatible s3.<region>.aliyuncs.com spelling) is
-        // rewritten to oss-<region>[-internal].aliyuncs.com. Guarded on a non-blank region:
-        // with a blank region validate() throws first, exactly like fe-core.
-        if (StringUtils.isNotBlank(region)
-                && (StringUtils.isBlank(endpoint) || !ENDPOINT_PATTERN.matcher(endpoint).matches())) {
-            endpoint = getOssEndpoint(region, Boolean.parseBoolean(dlfAccessPublic));
+            endpoint = getOssEndpoint(region, dlfPublicAccess);
         }
     }
 
@@ -406,6 +404,10 @@ public final class OssFileSystemProperties
 
     private static Optional<String> extractRegion(String endpoint) {
         Matcher matcher = ENDPOINT_PATTERN.matcher(endpoint.toLowerCase(Locale.ROOT));
+        if (matcher.matches()) {
+            return Optional.of(matcher.group(1));
+        }
+        matcher = DLF_ENDPOINT_PATTERN.matcher(endpoint.toLowerCase(Locale.ROOT));
         if (matcher.matches()) {
             return Optional.of(matcher.group(1));
         }

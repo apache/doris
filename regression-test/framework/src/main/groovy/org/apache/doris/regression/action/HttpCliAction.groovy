@@ -22,9 +22,11 @@ import groovy.transform.stc.ClosureParams
 import groovy.transform.stc.FromString
 import groovy.util.logging.Slf4j
 import org.apache.doris.regression.suite.SuiteContext
+import org.apache.doris.regression.util.Http
 import org.apache.http.client.methods.HttpDelete
 import org.apache.http.client.methods.HttpGet
 import org.apache.http.client.methods.HttpPost
+import org.apache.http.client.methods.HttpPut
 import org.apache.http.entity.StringEntity
 import org.apache.http.entity.ContentType
 import org.apache.http.impl.client.CloseableHttpClient
@@ -91,6 +93,13 @@ class HttpCliAction implements SuiteAction {
     void endpoint(String endpoint) { this.endpoint = endpoint }
     void uri(Closure<String> uriSupplier) { this.uri = uriSupplier.call() }
     void uri(String uri) { this.uri = uri }
+    void opsUri(String uri, String user = "", String password = "") {
+        def request = Http.opsRequest(uri, user, password)
+        this.uri = request.url
+        if (request.user) {
+            basicAuthorization(request.user, request.password)
+        }
+    }
     void header(String key, String value) { this.headers.put(key, value) }
 
     void basicAuthorization(String user, String password) {
@@ -152,6 +161,11 @@ class HttpCliAction implements SuiteAction {
                 HttpDelete httpDelete = new HttpDelete(uri)
                 headers.each { k, v -> httpDelete.setHeader(k, v) }
                 result = executeRequest(httpDelete)
+            } else if (op == "put") {
+                HttpPut httpPut = new HttpPut(uri)
+                headers.each { k, v -> httpPut.setHeader(k, v) }
+                httpPut.setEntity(new StringEntity(body, ContentType.APPLICATION_JSON))
+                result = executeRequest(httpPut)
             } else {
                 HttpPost httpPost = new HttpPost(uri)
                 headers.each { k, v -> httpPost.setHeader(k, v) }

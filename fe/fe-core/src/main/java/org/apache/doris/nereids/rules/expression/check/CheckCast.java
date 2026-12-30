@@ -29,6 +29,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.CharType;
+import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -50,9 +51,11 @@ import org.apache.doris.nereids.types.SmallIntType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
+import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.VariantType;
@@ -88,6 +91,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.remove(DateV2Type.class);
         allowedTypes.remove(DateTimeType.class);
         allowedTypes.remove(DateTimeV2Type.class);
+        allowedTypes.remove(TimeStampNsType.class);
         allowedTypes.remove(TimeV2Type.class);
         allowedTypes.add(JsonType.class);
         allowedTypes.add(VariantType.class);
@@ -117,6 +121,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DateV2Type.class);
         allowedTypes.add(DateTimeType.class);
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(DateType.class, allowedTypes);
@@ -130,6 +135,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DateV2Type.class);
         allowedTypes.add(DateTimeType.class);
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeV2Type.class);
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(VariantType.class);
@@ -143,15 +149,32 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DateV2Type.class);
         allowedTypes.add(DateTimeType.class);
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeV2Type.class);
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(VariantType.class);
         allowedTypes.add(TimeStampTzType.class);
         strictCastWhiteList.put(DateTimeV2Type.class, allowedTypes);
 
+        // TimestampNs
+        allowedTypes = Sets.newHashSet();
+        allowedTypes.add(BigIntType.class);
+        allowedTypes.add(LargeIntType.class);
+        allowedTypes.add(DateType.class);
+        allowedTypes.add(DateV2Type.class);
+        allowedTypes.add(DateTimeType.class);
+        allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
+        allowedTypes.add(TimeV2Type.class);
+        allowToStringLikeType(allowedTypes);
+        allowedTypes.add(VariantType.class);
+        allowedTypes.add(TimeStampTzType.class);
+        strictCastWhiteList.put(TimeStampNsType.class, allowedTypes);
+
         // timestamp tz
         allowedTypes = Sets.newHashSet();
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeStampTzType.class);
         allowToStringLikeType(allowedTypes);
         strictCastWhiteList.put(TimeStampTzType.class, allowedTypes);
@@ -167,6 +190,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DateV2Type.class);
         allowedTypes.add(DateTimeType.class);
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeV2Type.class);
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(VariantType.class);
@@ -177,8 +201,10 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowToBasicType(allowedTypes);
         allowedTypes.add(IPv4Type.class);
         allowedTypes.add(IPv6Type.class);
+        allowedTypes.add(UuidType.class);
         allowedTypes.add(VarBinaryType.class);
         allowedTypes.add(TimeStampTzType.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowToComplexType(allowedTypes);
         allowedTypes.remove(HllType.class);
         allowedTypes.remove(BitmapType.class);
@@ -201,6 +227,13 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(IPv6Type.class, allowedTypes);
+
+        // UUID
+        allowedTypes = Sets.newHashSet();
+        allowedTypes.add(UuidType.class);
+        allowToStringLikeType(allowedTypes);
+        allowedTypes.add(VariantType.class);
+        strictCastWhiteList.put(UuidType.class, allowedTypes);
 
         // bitmap
         allowedTypes = Sets.newHashSet();
@@ -253,6 +286,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.remove(DateV2Type.class);
         allowedTypes.remove(DateTimeType.class);
         allowedTypes.remove(DateTimeV2Type.class);
+        allowedTypes.remove(TimeStampNsType.class);
         allowedTypes.remove(TimeV2Type.class);
         allowedTypes.add(ArrayType.class);
         allowedTypes.add(StructType.class);
@@ -264,6 +298,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes = Sets.newHashSet();
         allowToBasicType(allowedTypes);
         allowToComplexType(allowedTypes);
+        allowedTypes.add(UuidType.class);
         allowedTypes.remove(JsonType.class);
         strictCastWhiteList.put(VariantType.class, allowedTypes);
 
@@ -281,6 +316,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DoubleType.class);
         unStrictCastWhiteList.put(DateTimeType.class, allowedTypes);
         unStrictCastWhiteList.put(DateTimeV2Type.class, allowedTypes);
+        unStrictCastWhiteList.put(TimeStampNsType.class, allowedTypes);
 
         // Time
         allowedTypes = Sets.newHashSet();
@@ -304,6 +340,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(DateV2Type.class);
         allowedTypes.add(DateTimeType.class);
         allowedTypes.add(DateTimeV2Type.class);
+        allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeV2Type.class);
         allowToStringLikeType(allowedTypes);
     }
@@ -329,17 +366,18 @@ public class CheckCast implements ExpressionPatternRuleFactory {
     @Override
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
         return ImmutableList.of(
-                matchesType(Cast.class).thenApply(ctx -> {
-                    Cast cast = ctx.expr;
-                    DataType originalType = cast.child().getDataType();
-                    DataType targetType = cast.getDataType();
-                    if (!check(originalType, targetType, SessionVariable.enableStrictCast())) {
-                        throw new AnalysisException("cannot cast " + originalType.toSql()
-                                + " to " + targetType.toSql());
-                    }
-                    return cast;
-                }).toRule(ExpressionRuleType.CHECK_CAST)
+                matchesType(Cast.class).then(CheckCast::validate).toRule(ExpressionRuleType.CHECK_CAST)
         );
+    }
+
+    /** Validate a bound cast after expression rewrites. */
+    public static Cast validate(Cast cast) {
+        DataType source = cast.child().getDataType();
+        DataType target = cast.getDataType();
+        if (!check(source, target, SessionVariable.enableStrictCast())) {
+            throw new AnalysisException("cannot cast " + source.toSql() + " to " + target.toSql());
+        }
+        return cast;
     }
 
     public static boolean checkWithLooseAggState(DataType originalType, DataType targetType, boolean isStrictMode) {
@@ -355,6 +393,23 @@ public class CheckCast implements ExpressionPatternRuleFactory {
      */
     public static boolean check(DataType originalType, DataType targetType,
             boolean isStrictMode, boolean looseAggState) {
+        if (originalType.typeContainsFile() || targetType.typeContainsFile()) {
+            return false;
+        }
+        // Variant V1 has no spatial primitive, including leaves of Array/Map/Struct.
+        // A generic Variant cast must not admit these values and lose their type metadata.
+        if ((targetType.isVariantType() && originalType.toCatalogDataType().typeContainsSpatialType())
+                || (originalType.isVariantType() && targetType.toCatalogDataType().typeContainsSpatialType())) {
+            return false;
+        }
+        if (originalType instanceof ConnectorComputeVariantType && targetType.isVariantType()) {
+            // The connector marker and ordinary Variant share the V2 runtime carrier. Allow the
+            // marker to cross the sink boundary without relaxing casts between stored Variant layouts.
+            return true;
+        }
+        if (targetType instanceof ConnectorComputeVariantType) {
+            return VariantType.isSupportedComputeV2CastSource(originalType);
+        }
         if (originalType.isVariantType() && (targetType instanceof PrimitiveType || targetType.isArrayType())) {
             // variant could cast to primitive types and array
             return true;
@@ -386,6 +441,11 @@ public class CheckCast implements ExpressionPatternRuleFactory {
                     || !unStrictCastWhiteList.get(originalType.getClass()).contains(targetType.getClass())) {
                 return false;
             }
+        }
+        // Parsing text or JSON into a container cannot construct typed spatial leaves.
+        if ((originalType instanceof CharacterType || originalType.isJsonType())
+                && targetType.isComplexType() && targetType.toCatalogDataType().typeContainsSpatialType()) {
+            return false;
         }
         // The following code is old check logic.
         if (originalType instanceof CharacterType && !(targetType instanceof PrimitiveType)) {

@@ -52,6 +52,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +111,11 @@ public class TrinoScanPlanProvider implements ConnectorScanPlanProvider {
             // Build constraint from filter expression
             Constraint constraint = buildConstraint(filter, trinoHandle);
 
+            // Trino's applyFilter contract excludes an unsatisfiable constraint.
+            if (constraint.getSummary().isNone()) {
+                return Collections.emptyList();
+            }
+
             // Apply filter pushdown
             Optional<ConstraintApplicationResult<io.trino.spi.connector.ConnectorTableHandle>>
                     filterResult = metadata.applyFilter(connSession, currentTrinoHandle, constraint);
@@ -117,8 +123,10 @@ public class TrinoScanPlanProvider implements ConnectorScanPlanProvider {
                 currentTrinoHandle = filterResult.get().getHandle();
             }
 
-            // Apply limit pushdown
-            if (limit > 0) {
+            // A TupleDomain may be a widened approximation of the Doris predicate, and the embedded
+            // connector may retain part of it. Applying LIMIT before Doris evaluates the residual can
+            // permanently discard matching rows. With no filter, the ordering is unambiguous and safe.
+            if (shouldApplyLimit(limit, filter)) {
                 Optional<LimitApplicationResult<io.trino.spi.connector.ConnectorTableHandle>>
                         limitResult = metadata.applyLimit(connSession, currentTrinoHandle, limit);
                 if (limitResult.isPresent()) {
@@ -258,6 +266,10 @@ public class TrinoScanPlanProvider implements ConnectorScanPlanProvider {
                 trinoHandle.getColumnMetadataMap());
         TupleDomain<ColumnHandle> tupleDomain = converter.convert(filter.get());
         return new Constraint(tupleDomain);
+    }
+
+    static boolean shouldApplyLimit(long limit, Optional<ConnectorExpression> filter) {
+        return limit > 0 && !filter.isPresent();
     }
 
     // Serialize only the projected columns, in the same order (and with the same filter)

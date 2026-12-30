@@ -16,8 +16,6 @@
 // under the License.
 
 suite("regression_test_variant_types", "var_view,nonConcurrent") {
-    setFeConfigTemporary([enable_variant_v2: true]) {
-    assertTrue(getFeConfig("enable_variant_v2").toBoolean())
     def variantV2Function = "parse_to_variant"
     def table_name = "test_variant_types"
     def checkSupportedValues = {
@@ -34,16 +32,17 @@ suite("regression_test_variant_types", "var_view,nonConcurrent") {
             from ${table_name} where id = 2"""
     }
 
-    sql " set default_variant_enable_doc_mode = false "
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
-    sql """ set default_variant_max_sparse_column_statistics_size = 10 """
-    sql """ set default_variant_sparse_hash_shard_count = 10 """
+    sql " set debug_variant_enable_doc_mode = false "
+    sql " set debug_variant_doc_materialization_min_rows = 0 "
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_max_sparse_column_statistics_size = 10 """
+    sql """ set debug_variant_doc_hash_shard_count = 10 """
     sql "drop table if exists ${table_name}"
 
     sql """
         create table ${table_name} (
             id int,
-            var variant<properties("variant_max_subcolumns_count" = "0")>
+            var variant<properties("variant_max_subcolumns_count" = "2048")>
         ) engine = olap
         duplicate key (id)
         distributed by hash(id) buckets 1
@@ -97,7 +96,7 @@ suite("regression_test_variant_types", "var_view,nonConcurrent") {
     sql """
         create table ${table_name} (
             id int,
-            var variant<properties("variant_max_subcolumns_count" = "0")>
+            var variant<properties("variant_max_subcolumns_count" = "2048")>
         ) engine = olap
         duplicate key (id)
         distributed by hash(id) buckets 1
@@ -125,5 +124,5 @@ suite("regression_test_variant_types", "var_view,nonConcurrent") {
     qt_sql """select * from ${table_name} order by id"""
 
     qt_sql_array_json "desc ${table_name}"
-    }
+
 }

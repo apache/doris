@@ -157,6 +157,28 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, RevokeMemoryReturnsCancelAtEntry) {
     expect_cancelled(probe_operator->revoke_memory(_helper.runtime_state.get()));
 }
 
+TEST_F(PartitionedHashJoinProbeOperatorTest, SpilledProbeMakesTaskBlockable) {
+    auto [probe, build_sink] = _helper.create_operators();
+    auto* state = _helper.runtime_state.get();
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared_state;
+    _helper.create_probe_local_state(state, probe.get(), shared_state);
+
+    auto execution_lock = _helper.pipeline_task->try_acquire_execution_lock();
+    ASSERT_TRUE(execution_lock);
+    const auto& sink = _helper.pipeline_task->_sink;
+    state->emplace_sink_local_state(sink->operator_id(),
+                                    DummySinkLocalState::create_unique(sink.get(), state));
+
+    shared_state->_is_spilled = false;
+    EXPECT_FALSE(_helper.pipeline_task->_refresh_blockable_hint());
+    EXPECT_FALSE(_helper.pipeline_task->blockable_hint());
+
+    shared_state->_is_spilled = true;
+    EXPECT_FALSE(sink->is_blockable(state));
+    EXPECT_TRUE(_helper.pipeline_task->_refresh_blockable_hint());
+    EXPECT_TRUE(_helper.pipeline_task->blockable_hint());
+}
+
 TEST_F(PartitionedHashJoinProbeOperatorTest, debug_string) {
     auto [probe_operator, sink_operator] = _helper.create_operators();
 
@@ -364,6 +386,12 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, CloseReleasesSpillResources) {
     ASSERT_EQ(local_state->_current_partition.probe_file, nullptr);
     ASSERT_TRUE(local_state->_queue_probe_blocks.empty());
     ASSERT_TRUE(local_state->_closed);
+
+    // close() queues physical deletion; stop the periodic GC thread and drain its queue
+    // before checking that the files are gone.
+    auto* spill_file_manager = ExecEnv::GetInstance()->spill_file_mgr();
+    spill_file_manager->stop();
+    spill_file_manager->gc(10000);
 
     expect_spill_file_deleted(queued_build_file);
     expect_spill_file_deleted(queued_probe_file);

@@ -33,13 +33,12 @@ import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.catalog.AliasFunction;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
@@ -56,6 +55,7 @@ import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.datasource.doris.source.RemoteDorisScanNode;
+import org.apache.doris.datasource.plugin.ConnectorWritePlanContext;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -66,6 +66,8 @@ import org.apache.doris.nereids.properties.DistributionSpec;
 import org.apache.doris.nereids.properties.DistributionSpecAllSingleton;
 import org.apache.doris.nereids.properties.DistributionSpecAny;
 import org.apache.doris.nereids.properties.DistributionSpecExecutionAny;
+import org.apache.doris.nereids.properties.DistributionSpecExternalTableSinkHashPartitioned;
+import org.apache.doris.nereids.properties.DistributionSpecExternalTableSinkUnPartitioned;
 import org.apache.doris.nereids.properties.DistributionSpecGather;
 import org.apache.doris.nereids.properties.DistributionSpecHash;
 import org.apache.doris.nereids.properties.DistributionSpecHiveTableSinkHashPartitioned;
@@ -81,6 +83,7 @@ import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWind
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -91,12 +94,11 @@ import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WindowFrame;
-import org.apache.doris.nereids.trees.expressions.functions.Udf;
+import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
-import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunction;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -108,6 +110,7 @@ import org.apache.doris.nereids.trees.plans.algebra.Aggregate;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalJoin;
+import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalSort;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalAssertNumRows;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalBaseExternalTableSink;
@@ -130,6 +133,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalIntersect;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeTVFScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
@@ -214,8 +218,14 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.tablefunction.FileTableValuedFunction;
+import org.apache.doris.tablefunction.HdfsTableValuedFunction;
+import org.apache.doris.tablefunction.HttpTableValuedFunction;
+import org.apache.doris.tablefunction.LocalTableValuedFunction;
+import org.apache.doris.tablefunction.S3TableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
-import org.apache.doris.thrift.TBinlogScanType;
+import org.apache.doris.thrift.TChangelogScanType;
+import org.apache.doris.thrift.TExternalTableSinkWriterAssignment;
 import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TResultSinkType;
@@ -251,7 +261,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -289,11 +298,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      */
     public PlanFragment translatePlan(PhysicalPlan physicalPlan) {
         PlanFragment rootFragment = physicalPlan.accept(this, context);
-        if (CollectionUtils.isEmpty(rootFragment.getOutputExprs())) {
-            List<Expr> outputExprs = Lists.newArrayList();
-            physicalPlan.getOutput().stream().map(Slot::getExprId)
-                    .forEach(exprId -> outputExprs.add(context.findSlotRef(exprId)));
-            rootFragment.setOutputExprs(outputExprs);
+        boolean canTranslateRootOutput = physicalPlan.getOutput().stream()
+                .allMatch(slot -> context.findSlotRef(slot.getExprId()) != null);
+        // Prefer the final physical output slots when they are fully bound.
+        // If they are not bound, preserve the explicit root fragment output exprs installed by
+        // child translation, e.g. for defer materialize topn followed by a projection.
+        if (canTranslateRootOutput || CollectionUtils.isEmpty(rootFragment.getOutputExprs())) {
+            rootFragment.setOutputExprs(translateOutputExprs(physicalPlan.getOutput()));
         }
         Collections.reverse(context.getPlanFragments());
         if (context.getSessionVariable() != null && context.getSessionVariable().forbidUnknownColStats) {
@@ -330,7 +341,15 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     public PlanFragment visitPhysicalDistribute(PhysicalDistribute<? extends Plan> distribute,
             PlanTranslatorContext context) {
         Plan upstream = distribute.child(); // now they're in one fragment but will be split by ExchangeNode.
-        PlanFragment upstreamFragment = upstream.accept(this, context);
+        // The exchange keeps the upstream fragment apart from any fragment-merging ancestor,
+        // so an aggregate fused into BucketedAggregationNode below it is safe.
+        int fragmentMergeChildDepth = context.enterExchangeBoundary();
+        PlanFragment upstreamFragment;
+        try {
+            upstreamFragment = upstream.accept(this, context);
+        } finally {
+            context.exitExchangeBoundary(fragmentMergeChildDepth);
+        }
         List<List<Expr>> upstreamDistributeExprs = getDistributeExprs(upstream);
 
         DistributionSpec targetDistribution = distribute.getDistributionSpec();
@@ -384,6 +403,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // its source partition is targetDataPartition. and outputPartition is UNPARTITIONED now, will be set when
         // visit its SinkNode
         PlanFragment downstreamFragment = new PlanFragment(context.nextFragmentId(), exchangeNode, targetDataPartition);
+        downstreamFragment.setOutputExprs(translateOutputExprs(distribute.getOutput()));
         if (targetDistribution instanceof DistributionSpecGather
                 || targetDistribution instanceof DistributionSpecStorageGather) {
             // gather to one instance
@@ -472,7 +492,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 
@@ -559,7 +580,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // BE as the __DORIS_ICEBERG_ROWID_COL__ block column (a real hidden column), and viceberg_delete_sink
         // resolves it by block-name, not by output-expr name.
         rootFragment.setSink(buildPluginRowLevelDmlSink(deleteSink, WriteOperation.DELETE,
-                false, false, deleteSink.getBoundWriteMetadataIdentity()));
+                false, false, deleteSink.getBoundWriteMetadataIdentity(), context));
         return rootFragment;
     }
 
@@ -590,19 +611,19 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             outputExprs.add(slotRef);
         }
         rootFragment.setOutputExprs(outputExprs);
-        // The MERGE/UPDATE target is a PluginDrivenExternalTable: route through the connector's
-        // PluginDrivenTableSink with WriteOperation.MERGE so the connector's planWrite emits its
-        // TIcebergMergeSink dialect (which threads its own sort_fields).
-        // SQL MERGE INTO carries the cardinality requirement onto the write handle; UPDATE shares this
-        // sink dialect but has no such rule, so it threads false (see PhysicalExternalRowLevelMergeSink).
-        rootFragment.setSink(buildPluginRowLevelDmlSink(mergeSink, WriteOperation.MERGE,
+        // UPDATE and SQL MERGE share the plugin BE sink dialect, but their per-operation connector
+        // behavior differs. The existing SQL-MERGE cardinality requirement is set only by the MERGE
+        // builder, so preserve the statement identity when selecting the connector write operation.
+        WriteOperation rowLevelOperation = mergeSink.isRequireMergeCardinalityCheck()
+                ? WriteOperation.MERGE : WriteOperation.UPDATE;
+        rootFragment.setSink(buildPluginRowLevelDmlSink(mergeSink, rowLevelOperation,
                 mergeSink.isWritesDataFiles(), mergeSink.isRequireMergeCardinalityCheck(),
-                mergeSink.getBoundWriteMetadataIdentity()));
+                mergeSink.getBoundWriteMetadataIdentity(), context));
         return rootFragment;
     }
 
     /**
-     * Builds the plugin-driven sink for an iceberg row-level DML (DELETE / MERGE) whose target has
+     * Builds the plugin-driven sink for an iceberg row-level DML (DELETE / UPDATE / MERGE) whose target has
      * been flipped to a {@link PluginDrivenExternalTable}. Mirrors {@link #visitPhysicalConnectorTableSink}'s
      * connector resolution (catalog -&gt; connector -&gt; metadata -&gt; pinned table handle) but threads the
      * given {@link WriteOperation} so the connector's {@code planWrite} dispatches to its DELETE / MERGE BE sink
@@ -615,7 +636,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private PluginDrivenTableSink buildPluginRowLevelDmlSink(
             PhysicalBaseExternalTableSink<? extends Plan> sink, WriteOperation writeOperation,
             boolean writesDataFiles, boolean requireMergeCardinalityCheck,
-            String boundWriteMetadataIdentity) {
+            String boundWriteMetadataIdentity, PlanTranslatorContext context) {
         PluginDrivenExternalTable targetTable = (PluginDrivenExternalTable) sink.getTargetTable();
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) targetTable.getCatalog();
 
@@ -645,16 +666,17 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         Set<WriteOperation> writeOps = writePlanProvider == null
                 ? EnumSet.noneOf(WriteOperation.class)
                 : writePlanProvider.supportedOperations();
-        if (!(writeOps.contains(WriteOperation.DELETE) || writeOps.contains(WriteOperation.MERGE))) {
+        if (!writeOps.contains(writeOperation)) {
             throw new AnalysisException(
                     "Connector '" + catalog.getName() + "' (type: " + catalog.getType()
-                            + ") does not support row-level DML operations");
+                            + ") does not support " + writeOperation + " row-level DML");
         }
         // writeSortInfo == null: a row-level DML has no engine-resolved write sort (MERGE's sort lives in the
         // connector's TIcebergMergeSink.sort_fields, DELETE is unsorted).
         return new PluginDrivenTableSink(targetTable, writePlanProvider, connSession,
                 providerTableHandle, connectorColumns, connectorColumns, null, writeOperation,
-                writesDataFiles, requireMergeCardinalityCheck, boundWriteMetadataIdentity, metadata);
+                writesDataFiles, requireMergeCardinalityCheck, boundWriteMetadataIdentity, metadata,
+                context.getBeExecVersion());
     }
 
     @Override
@@ -668,11 +690,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 (PluginDrivenExternalTable) connectorTableSink.getTargetTable();
         PluginDrivenExternalCatalog catalog =
                 (PluginDrivenExternalCatalog) targetTable.getCatalog();
-
-        // Get write config from the connector
-        Connector connector = catalog.getConnector();
-        ConnectorSession connSession = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(connSession, connector);
+        ConnectorWritePlanContext writePlanContext = connectorTableSink.getWritePlanContext();
+        ConnectorSession connSession = writePlanContext.getSession();
+        ConnectorMetadata metadata = writePlanContext.getMetadata();
 
         // Convert sink columns to connector columns for INSERT SQL generation. The whole type is
         // converted (see the row-level DML arm): a bare primitive tag drops an ARRAY/MAP/STRUCT
@@ -686,7 +706,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // Sort ordinals are consumed against the sink output. BindSink puts positional writes in physical
         // bound-schema order, while name-mapped writes keep user order. Preserve that coordinate space so
         // partial/static INSERTs cannot sort another slot.
-        List<ConnectorColumn> boundOutputColumns = targetTable.requiresFullSchemaWriteOrder()
+        List<ConnectorColumn> boundOutputColumns = writePlanContext.requiresFullSchemaWriteOrder()
                 ? connectorTableSink.getBoundTargetSchema().stream()
                         .map(PhysicalPlanTranslator::toWriteConnectorColumn)
                         .collect(java.util.stream.Collectors.toList())
@@ -698,19 +718,14 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // Resolve the table handle first so BOTH the INSERT-admission gate and the write provider are chosen
         // per-table (a heterogeneous gateway routes iceberg-on-HMS to its sibling by the handle type);
         // byte-identical for every single-format connector (the per-handle overloads default to connector-level).
-        ConnectorTableHandle providerTableHandle = metadata.getTableHandle(connSession,
-                targetTable.getRemoteDbName(), targetTable.getRemoteName())
-                .orElseThrow(() -> new AnalysisException(
-                        "Table not found: " + targetTable.getRemoteDbName()
-                                + "." + targetTable.getRemoteName()
-                                + " in catalog " + catalog.getName()));
-        // Resolve the provider once: it both admits INSERT and plans the sink (see the row-level DML arm).
-        ConnectorWritePlanProvider writePlanProvider = connector.getWritePlanProvider(providerTableHandle);
+        ConnectorTableHandle providerTableHandle = writePlanContext.getTableHandle();
+        ConnectorWritePlanProvider writePlanProvider = writePlanContext.getProvider();
+        WriteOperation writeOperation = connectorWriteOperation(connectorTableSink);
         if (writePlanProvider == null
-                || !writePlanProvider.supportedOperations().contains(WriteOperation.INSERT)) {
+                || !writePlanProvider.supportedOperations().contains(writeOperation)) {
             throw new AnalysisException(
                     "Connector '" + catalog.getName() + "' (type: " + catalog.getType()
-                            + ") does not support INSERT operations");
+                            + ") does not support " + writeOperation + " operations");
         }
 
         // Preserve the generation captured from the exact remote table load that supplied the bound schema.
@@ -724,20 +739,32 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 writePlanProvider.getWriteSortColumns(connSession, providerTableHandle, boundOutputColumns),
                 connectorTableSink, context);
 
-        // A distributed rewrite_data_files INSERT-SELECT threads WriteOperation.REWRITE so the connector's
-        // planWrite enters its REWRITE arm (RewriteFiles semantics) instead of the plain-INSERT append; the
-        // rewrite marker rides on the sink (PhysicalConnectorTableSink.isRewrite), not on a ConnectContext or
-        // an instanceof Iceberg. Ordinary connector INSERTs keep WriteOperation.INSERT (byte-identical).
-        WriteOperation writeOperation = connectorTableSink.isRewrite()
-                ? WriteOperation.REWRITE : WriteOperation.INSERT;
         // The write list can omit explicit/static-partition columns, but schema-drift validation must
         // retain the complete generation captured by BindSink instead of comparing that subset.
         PluginDrivenTableSink providerSink = new PluginDrivenTableSink(targetTable,
                 writePlanProvider, connSession, providerTableHandle, connectorColumns,
-                boundTargetColumns, writeSortInfo, writeOperation, false,
-                boundWriteMetadataIdentity, metadata);
+                boundTargetColumns, writeSortInfo, writeOperation, true, false,
+                boundWriteMetadataIdentity, metadata, context.getBeExecVersion());
         rootFragment.setSink(providerSink);
         return rootFragment;
+    }
+
+    private WriteOperation connectorWriteOperation(PhysicalConnectorTableSink<?> sink) {
+        if (sink.getDmlCommandType() == null) {
+            // Legacy connector sinks do not carry a DML command type. Preserve their existing
+            // INSERT/REWRITE admission behavior while row-level sinks pass an explicit type.
+            return sink.isRewrite() ? WriteOperation.REWRITE : WriteOperation.INSERT;
+        }
+        switch (sink.getDmlCommandType()) {
+            case DELETE:
+                return WriteOperation.DELETE;
+            case UPDATE:
+                return WriteOperation.UPDATE;
+            case MERGE:
+                return WriteOperation.MERGE;
+            default:
+                return sink.isRewrite() ? WriteOperation.REWRITE : WriteOperation.INSERT;
+        }
     }
 
     private static ConnectorColumn toWriteConnectorColumn(Column column) {
@@ -757,9 +784,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         List<Expr> orderingExprs = Lists.newArrayList();
         List<Boolean> isAscOrder = Lists.newArrayList();
         List<Boolean> nullsFirst = Lists.newArrayList();
+        int outputOffset = connectorTableSink.hasRowOperationColumn() ? 1 : 0;
         for (ConnectorWriteSortColumn sortColumn : sortColumns) {
             orderingExprs.add(context.findSlotRef(
-                    connectorTableSink.getOutput().get(sortColumn.getColumnIndex()).getExprId()));
+                    connectorTableSink.getOutput().get(
+                            sortColumn.getColumnIndex() + outputOffset).getExprId()));
             isAscOrder.add(sortColumn.isAsc());
             nullsFirst.add(sortColumn.isNullsFirst());
         }
@@ -776,9 +805,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 fileSink.getProperties()
         );
 
-        List<Expr> outputExprs = Lists.newArrayList();
-        fileSink.getOutput().stream().map(Slot::getExprId)
-                .forEach(exprId -> outputExprs.add(context.findSlotRef(exprId)));
+        List<Expr> outputExprs = translateOutputExprs(fileSink.getOutput());
         sinkFragment.setOutputExprs(outputExprs);
 
         // generate colLabels
@@ -786,7 +813,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         // TODO: should not call legacy planner analyze in Nereids
         try {
-            outFile.analyze(outputExprs, labels, true);
+            outFile.analyze(outputExprs, labels);
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
@@ -822,6 +849,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // Forward the pruned partitions so the connector reads only the surviving partitions
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
+            if (fileScan instanceof PhysicalLazyMaterializeFileScan) {
+                pluginScanNode.setTopnLazyMaterializedColumns(
+                        lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
+            }
+            fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied
             // is decided in PluginDrivenScanNode by the connector's supportsTableSample() capability: a
             // connector whose split ranges carry byte lengths (Hive) samples; the others no-op with a
@@ -871,6 +903,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @NotNull
     private PlanFragment getPlanFragmentForPhysicalFileScan(PhysicalFileScan fileScan, PlanTranslatorContext context,
             ScanNode scanNode) {
+        scanNode.setEnableConditionCache(true);
         scanNode.setNereidsId(fileScan.getId());
         context.getNereidsIdToPlanNodeIdMap().put(fileScan.getId(), scanNode.getId());
         scanNode.setPushDownAggNoGrouping(context.getRelationPushAggOp(fileScan.getRelationId()));
@@ -928,6 +961,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         OlapScanNode olapScanNode = new OlapScanNode(context.nextPlanNodeId(), tupleDescriptor, "OlapScanNode",
                 context.getScanContext());
+        olapScanNode.setEnableConditionCache(
+                !ExpressionUtils.containsNonCacheableExpression(olapScan.getVirtualColumns()));
         olapScanNode.setNereidsId(olapScan.getId());
         context.getNereidsIdToPlanNodeIdMap().put(olapScan.getId(), olapScanNode.getId());
         olapScanNode.setDistributeExprLists(getDistributeExpr(olapScan));
@@ -1126,14 +1161,28 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
+        }
+    }
+
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
+        if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
+            scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+            scanNode.setPushDownCountSlotIds(ImmutableList.of());
+        }
+        scanNode.setEnableConditionCache(true);
         scanNode.setDistributeExprLists(getDistributeExpr(tvfRelation));
         scanNode.setNereidsId(tvfRelation.getId());
         context.getNereidsIdToPlanNodeIdMap().put(tvfRelation.getId(), scanNode.getId());
@@ -1178,6 +1227,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             return visitBucketedFusion(aggregate, context);
         }
 
+        countPushDownFileTvf(aggregate, ConnectContext.get().getSessionVariable()).ifPresent(tvf -> {
+            context.setRelationPushAggOp(tvf.getRelationId(), TPushAggOp.COUNT);
+            context.setRelationPushCountArgumentExprIds(tvf.getRelationId(), ImmutableList.of());
+        });
         PlanFragment inputPlanFragment = aggregate.child(0).accept(this, context);
         List<List<Expr>> distributeExprLists = getDistributeExprs(aggregate.child(0));
 
@@ -1244,7 +1297,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // agg(update serialize) <- child, also set colocate = true
             if (aggregate.getAggregateParam().aggMode.consumeAggregateBuffer
                     && child instanceof PhysicalHashAggregate
-                    && !((PhysicalHashAggregate<Plan>) child).getAggregateParam().aggMode.consumeAggregateBuffer
+                    && !((PhysicalHashAggregate<Plan>) child).getAggregateParam().aggMode
+                            .consumeAggregateBuffer
                     && inputPlanFragment.getPlanRoot() instanceof AggregationNode) {
                 AggregationNode childAgg = (AggregationNode) inputPlanFragment.getPlanRoot();
                 childAgg.setColocate(true);
@@ -1278,6 +1332,47 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         return inputPlanFragment;
+    }
+
+    /** Match only row-count aggregates over an unfiltered external file TVF. */
+    static Optional<PhysicalTVFRelation> countPushDownFileTvf(
+            PhysicalHashAggregate<? extends Plan> aggregate, SessionVariable sessionVariable) {
+        Plan child = aggregate.child(0);
+        if (child instanceof PhysicalProject) {
+            PhysicalProject<?> project = (PhysicalProject<?>) child;
+            // COUNT readers synthesize column values, but retained expressions still execute on those columns.
+            if (project.getProjects().stream()
+                    .anyMatch(expression -> expression.containsType(NoneMovableFunction.class))
+                    || project.getMultiLayerProjects().stream().flatMap(List::stream)
+                            .anyMatch(expression -> expression.containsType(NoneMovableFunction.class))) {
+                return Optional.empty();
+            }
+        }
+        Plan tvfChild = child instanceof PhysicalProject && child.child(0) instanceof PhysicalTVFRelation
+                ? child.child(0) : child;
+        Set<AggregateFunction> aggregateFunctions = aggregate.getAggregateFunctions();
+        AggregateFunction aggregateFunction = aggregateFunctions.size() == 1
+                ? aggregateFunctions.iterator().next() : null;
+        if (tvfChild instanceof PhysicalTVFRelation
+                && isCountPushDownFileTvf(((PhysicalTVFRelation) tvfChild).getFunction().getCatalogFunction())
+                && aggregate.getGroupByExpressions().isEmpty()
+                && aggregateFunction instanceof Count
+                && ((Count) aggregateFunction).isCountStar()
+                && !aggregateFunction.isDistinct()
+                && !aggregate.getAggregateParam().aggMode.consumeAggregateBuffer
+                && sessionVariable.enablePushDownNoGroupAgg()
+                && sessionVariable.isEnableCountPushDownForExternalTable()) {
+            return Optional.of((PhysicalTVFRelation) tvfChild);
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isCountPushDownFileTvf(TableValuedFunctionIf catalogFunction) {
+        return catalogFunction instanceof FileTableValuedFunction
+                || catalogFunction instanceof HdfsTableValuedFunction
+                || catalogFunction instanceof HttpTableValuedFunction
+                || catalogFunction instanceof LocalTableValuedFunction
+                || catalogFunction instanceof S3TableValuedFunction;
     }
 
     @Override
@@ -1447,9 +1542,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanNode planNode = inputFragment.getPlanRoot();
         // the three nodes don't support conjuncts, need create a SelectNode to filter data
         if (planNode instanceof ExchangeNode || planNode instanceof SortNode || planNode instanceof UnionNode) {
-            SelectNode selectNode = new SelectNode(context.nextPlanNodeId(), planNode);
-            selectNode.setNereidsId(filter.getId());
-            context.getNereidsIdToPlanNodeIdMap().put(filter.getId(), selectNode.getId());
+            SelectNode selectNode = createSelectNode(filter, planNode, context);
             addConjunctsToPlanNode(filter, selectNode, context);
             addPlanRoot(inputFragment, selectNode, filter);
         } else {
@@ -1460,12 +1553,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         || CollectionUtils.isNotEmpty(planNode.getProjectList())
                         // already have limit on this node, filter need execute after limit, so need a new node
                         || planNode.hasLimit()) {
-                    planNode = new SelectNode(context.nextPlanNodeId(), planNode);
-                    planNode.setNereidsId(filter.getId());
+                    planNode = createSelectNode(filter, planNode, context);
                     // NOTE: can't collect planNode.getId() on filter's child, such as scan node
                     // since if the filter is embedded into scan, the id mapping relation is not correct
                     // i.e, the physical filter's nereids's id will be mapped to final plan's scan node
-                    context.getNereidsIdToPlanNodeIdMap().put(filter.getId(), planNode.getId());
                     addPlanRoot(inputFragment, planNode, filter);
                 }
                 addConjunctsToPlanNode(filter, planNode, context);
@@ -1479,6 +1570,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputFragment;
     }
 
+    private SelectNode createSelectNode(AbstractPhysicalPlan physicalPlan, PlanNode child,
+            PlanTranslatorContext context) {
+        SelectNode selectNode = new SelectNode(context.nextPlanNodeId(), child);
+        selectNode.setNereidsId(physicalPlan.getId());
+        context.getNereidsIdToPlanNodeIdMap().put(physicalPlan.getId(), selectNode.getId());
+        selectNode.setDistributeExprLists(getDistributeExpr(physicalPlan));
+        selectNode.setChildrenDistributeExprLists(getDistributeExprs(physicalPlan.child(0)));
+        return selectNode;
+    }
+
     @Override
     public PlanFragment visitPhysicalGenerate(PhysicalGenerate<? extends Plan> generate,
             PlanTranslatorContext context) {
@@ -1487,10 +1588,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .map(e -> ExpressionTranslator.translate(e, context))
                 .collect(Collectors.toCollection(ArrayList::new));
         TupleDescriptor tupleDescriptor = generateTupleDesc(generate.getGeneratorOutput(), null, context);
+        // Start with the full row. Only a project attached to this node can tell us which
+        // child values it will read after expansion. The function calls above keep their input slots.
         List<TupleId> childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        if (childOutputTupleIds == null || childOutputTupleIds.isEmpty()) {
-            childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        }
         List<SlotId> outputSlotIds = Stream.concat(childOutputTupleIds.stream(),
                         Stream.of(tupleDescriptor.getId()))
                 .map(id -> context.getTupleDesc(id).getSlots())
@@ -2096,7 +2196,56 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputFragment;
     }
 
-    // TODO: generate expression mapping when be project could do in ExecNode.
+    /**
+     * Choose which child values to repeat for each row produced by a table function.
+     * For example, consider a child with slots [id#0, arr#1] and UNNEST(arr) producing x#2.
+     * The numbers below are example slot IDs.
+     * <ul>
+     *   <li>COUNT(x) needs only [x#2] after expansion. The function still reads arr#1.</li>
+     *   <li>COUNT(*) can project a constant, but the generator still produces [x#2] to carry
+     *       the expanded row count. An empty array contributes no rows to an inner UNNEST.</li>
+     *   <li>SUM(id), SUM(x) need [id#3, x#2]. The BE copies id#0 into the new slot id#3
+     *       for each element. Both slots represent the same Nereids ExprId.</li>
+     * </ul>
+     */
+    private void pruneTableFunctionChildSlots(TableFunctionNode node, PhysicalProject<?> project,
+            PlanTranslatorContext context) {
+        Set<ExprId> required = project.getInputSlots().stream().map(Slot::getExprId).collect(Collectors.toSet());
+        // Predicates already have physical SlotIds. Compare them with project inputs by ExprId.
+        // Even for COUNT(*), LEFT JOIN LATERAL ... ON x > k needs k to decide which rows match.
+        Set<SlotId> predicateSlots = Sets.newHashSet();
+        node.getConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        node.getExpandConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        predicateSlots.forEach(id -> required.add(context.findExprId(id)));
+
+        List<SlotDescriptor> childSlots = context.getTupleDesc(node.getChild(0)).stream()
+                .flatMap(tuple -> tuple.getSlots().stream()).collect(Collectors.toList());
+        List<SlotDescriptor> retained = childSlots.stream()
+                .filter(slot -> required.contains(context.findExprId(slot.getId())))
+                .collect(Collectors.toList());
+        if (retained.size() == childSlots.size()) {
+            // The original tuples already describe the desired row. Keep their slot IDs.
+            return;
+        }
+
+        // Build a separate tuple so the child and the function arguments keep their descriptors.
+        // sourceIds[i] identifies the child value that fills slot i of the new tuple.
+        List<Integer> sourceIds = new ArrayList<>(retained.size());
+        TupleDescriptor output = retained.isEmpty() ? null : context.generateTupleDesc();
+        Map<SlotId, SlotRef> replacements = new HashMap<>();
+        Map<ExprId, Slot> slots = project.child().getOutput().stream()
+                .collect(Collectors.toMap(Slot::getExprId, s -> s, (existing, replacement) -> existing));
+        for (SlotDescriptor source : retained) {
+            sourceIds.add(source.getId().asInt());
+            ExprId exprId = context.findExprId(source.getId());
+            context.createSlotDesc(output, (SlotReference) slots.get(exprId));
+            if (predicateSlots.contains(source.getId())) {
+                replacements.put(source.getId(), context.findSlotRef(exprId));
+            }
+        }
+        node.setChildProjection(sourceIds, output, replacements);
+    }
+
     @Override
     public PlanFragment visitPhysicalProject(PhysicalProject<? extends Plan> project, PlanTranslatorContext context) {
         if (project.child(0) instanceof AbstractPhysicalJoin) {
@@ -2112,11 +2261,17 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanNode inputPlanNode = inputFragment.getPlanRoot();
         // this means already have project on this node, filter need execute after project, so need a new node
         if (CollectionUtils.isNotEmpty(inputPlanNode.getProjectList())) {
-            SelectNode selectNode = new SelectNode(context.nextPlanNodeId(), inputPlanNode);
-            selectNode.setNereidsId(project.getId());
-            context.getNereidsIdToPlanNodeIdMap().put(project.getId(), selectNode.getId());
+            SelectNode selectNode = createSelectNode(project, inputPlanNode, context);
             addPlanRoot(inputFragment, selectNode, project);
             inputPlanNode = selectNode;
+        }
+
+        // Each CTE consumer projects into its own multicast sink. Pruning the shared producer
+        // for a consumer of x would remove id and n needed by another consumer of id + n.
+        if (!(inputFragment instanceof MultiCastPlanFragment) && inputPlanNode instanceof TableFunctionNode) {
+            // createSlotDesc updates the ExprId mapping. Translate every projection layer,
+            // including common expressions, only after the retained slots have their new IDs.
+            pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);
         }
 
         List<Expr> projectionExprs = null;
@@ -2246,7 +2401,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             for (Expr expr : expandConjuncts) {
                 Expr.extractSlots(expr, requiredSlotIdSet);
             }
-            tableFunctionNode.setOutputSlotIds(Lists.newArrayList(requiredSlotIdSet));
+            // A later layer may read a temporary slot for x + k. That slot is created by
+            // the first projection, so only x and k belong to the table function's row here.
+            tableFunctionNode.setOutputSlotIds(tableFunctionNode.getTupleIds().stream()
+                    .flatMap(id -> context.getTupleDesc(id).getSlots().stream())
+                    .map(SlotDescriptor::getId).filter(requiredSlotIdSet::contains)
+                    .collect(Collectors.toList()));
         }
 
         if (inputPlanNode instanceof ScanNode) {
@@ -2272,8 +2432,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     public PlanFragment visitPhysicalRecursiveUnion(PhysicalRecursiveUnion<? extends Plan, ? extends Plan> recursiveCte,
             PlanTranslatorContext context) {
         List<PlanFragment> childrenFragments = new ArrayList<>();
-        for (Plan plan : recursiveCte.children()) {
-            childrenFragments.add(plan.accept(this, context));
+        // Like a join or a set operation, a recursive union consumes its children's fragments
+        // without an exchange boundary, so bucketed fusion must not delete the exchange that
+        // keeps an olap scan in a fragment of its own.
+        context.enterFragmentMergeChild();
+        try {
+            for (Plan plan : recursiveCte.children()) {
+                childrenFragments.add(plan.accept(this, context));
+            }
+        } finally {
+            context.exitFragmentMergeChild();
         }
         List<List<Expr>> distributeExprLists = getDistributeExprs(recursiveCte.children().toArray(new Plan[0]));
         TupleDescriptor setTuple = generateTupleDesc(recursiveCte.getOutput(), null, context);
@@ -2424,32 +2592,15 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             setOperationNode.setColocate(true);
         }
 
-        // Storage-bucketed children only appear when the FE local shuffle planner is active:
-        // ChildrenPropertiesRegulator and RequestPropertyDeriver both gate the bucket-shuffle
-        // alternative on enableLocalShufflePlanner. Gate the marker on the same flag so the
-        // dependency is explicit and a future planner change that produced a STORAGE_BUCKETED
-        // distribution outside the local-shuffle planner cannot silently mark BUCKET_SHUFFLE here.
-        //
-        // Within that gate a storage-bucketed child means the regulator chose the bucket shuffle
-        // alternative (it enforces the other children onto the basic child's buckets), so the marker
-        // simply follows that decision. It must not re-check the table id independently: the basic
-        // child selection in the regulator is the single place that vets the layout, and re-checking
-        // here could suppress a bucket shuffle the property model already committed to and desync a
-        // parent that aligned to the set operation output.
-        //
-        // Unlike hash join, BUCKET_SHUFFLE is not exclusive with isColocate above: for a set
-        // operation isColocate describes the bucket-aligned scheduling of the fragment (the
-        // basic child scans buckets directly), while BUCKET_SHUFFLE describes how the other
-        // children arrive (bucket-shuffle exchanges). Both routes converge to the same
-        // bucket-hash local exchange requirement in SetOperationNode.enforceAndDeriveLocalExchange.
-        if (context.getSessionVariable() != null
-                && context.getSessionVariable().isEnableLocalShufflePlanner()) {
-            for (Plan child : setOperation.children()) {
-                PhysicalPlan childPhysicalPlan = (PhysicalPlan) child;
-                if (JoinUtils.isStorageBucketed(childPhysicalPlan.getPhysicalProperties())) {
-                    setOperationNode.setDistributionMode(DistributionMode.BUCKET_SHUFFLE);
-                    break;
-                }
+        // The regulator has already chosen whether bucket shuffle is legal and aligned the
+        // other children to the basic child's buckets. Preserve that decision even when local
+        // shuffle is disabled: scheduling still needs the marker to fill missing bucket receivers.
+        // Colocate describes the basic scan's scheduling; BUCKET_SHUFFLE describes incoming data.
+        for (Plan child : setOperation.children()) {
+            PhysicalPlan childPhysicalPlan = (PhysicalPlan) child;
+            if (JoinUtils.isStorageBucketed(childPhysicalPlan.getPhysicalProperties())) {
+                setOperationNode.setDistributionMode(DistributionMode.BUCKET_SHUFFLE);
+                break;
             }
         }
 
@@ -2648,7 +2799,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // cube and rollup already convert to grouping sets in LogicalPlanBuilder.withAggregate()
         GroupingInfo groupingInfo = new GroupingInfo(outputTuple, preRepeatExprs);
 
-        List<Set<Integer>> repeatSlotIdList = repeat.computeRepeatSlotIdList(getSlotIds(outputTuple), outputSlots);
+        List<Integer> slotIdList = getSlotIds(outputTuple);
+        List<Set<Integer>> repeatSlotIdList = repeat.computeRepeatSlotIdList(slotIdList, outputSlots);
         Set<Integer> allSlotId = repeatSlotIdList.stream()
                 .flatMap(Set::stream)
                 .collect(ImmutableSet.toImmutableSet());
@@ -2789,6 +2941,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputPlanFragment;
     }
 
+    /** The names of the columns a lazily materialized scan leaves to the second phase. */
+    private static List<String> lazyColumnNames(List<Slot> lazySlots) {
+        return lazySlots.stream()
+                .map(slot -> ((SlotReference) slot).getOriginalColumn().map(Column::getName).orElse(slot.getName()))
+                .collect(Collectors.toList());
+    }
+
     static boolean canUseRowStoreForLazySlots(List<Slot> lazySlots) {
         return RowStoreFetchChecker.canUseRowStoreForLazySlots(lazySlots);
     }
@@ -2831,12 +2990,17 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @Override
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
+        if (scanNode instanceof PluginDrivenScanNode) {
+            ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
+                    lazyColumnNames(tvfRelation.getLazySlots()));
+        }
+        scanNode.setEnableConditionCache(true);
         scanNode.setDistributeExprLists(getDistributeExpr(tvfRelation));
         scanNode.setNereidsId(tvfRelation.getId());
         context.getNereidsIdToPlanNodeIdMap().put(tvfRelation.getId(), scanNode.getId());
@@ -2944,7 +3108,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private void updateScanSlotsMaterialization(ScanNode scanNode,
             Set<SlotId> requiredSlotIdSet, Set<SlotId> requiredByProjectSlotIdSet,
             PlanTranslatorContext context) {
-        Set<SlotId> requiredWithVirtualColumns = Sets.newHashSet(requiredSlotIdSet);
+        Set<SlotId> requiredWithVirtualColumns = Sets.newHashSet(requiredByProjectSlotIdSet);
         for (SlotDescriptor virtualSlot : scanNode.getTupleDesc().getSlots()) {
             Expr virtualColumn = virtualSlot.getVirtualColumn();
             if (virtualColumn == null) {
@@ -2959,16 +3123,30 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     .collect(Collectors.toSet());
             requiredWithVirtualColumns.addAll(virtualColumnInputSlotIds);
         }
+        if (scanNode instanceof PluginDrivenScanNode) {
+            PluginDrivenScanNode pluginScan = (PluginDrivenScanNode) scanNode;
+            preserveConnectorMustReadSlots(pluginScan, requiredWithVirtualColumns);
+            // Only predicate inputs outside the projection, virtual inputs and mandatory reads can disappear.
+            Set<SlotId> filterOnly = Sets.newHashSet(requiredSlotIdSet);
+            filterOnly.removeAll(requiredWithVirtualColumns);
+            pluginScan.setFilterOnlySlots(filterOnly);
+        }
+        requiredWithVirtualColumns.addAll(requiredSlotIdSet);
         if (scanNode instanceof OlapScanNode) {
             preserveStorageSemanticSlots((OlapScanNode) scanNode, requiredWithVirtualColumns, false);
             preserveExtraStorageKeySlots((OlapScanNode) scanNode, requiredWithVirtualColumns);
-        } else if (scanNode instanceof PluginDrivenScanNode) {
-            preserveConnectorMustReadSlots((PluginDrivenScanNode) scanNode, requiredWithVirtualColumns);
         }
         // Find the smallest column, for count(*) or other situation that slot is empty after prune
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3046,19 +3224,19 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
     /**
      * Adds the columns the storage reader needs beyond the query's projection, routing to the one
-     * case the table and read mode call for: row-binlog bookkeeping, the snapshot commit TSO, or
+     * case the table and read mode call for: changelog bookkeeping, the snapshot commit TSO, or
      * the merge sequence column. No SQL statement names any of them.
      */
     private void preserveStorageSemanticSlots(OlapScanNode scanNode, Set<SlotId> requiredSlotIds,
             boolean requireSequenceForLazyMaterialization) {
-        if (scanNode.getOlapTable() instanceof RowBinlogTableWrapper
+        if (scanNode.getOlapTable() instanceof OlapChangelogTableWrapper
                 && scanNode.getScanParams() != null
                 && scanNode.getScanParams().incrementalRead()) {
-            preserveRowBinlogSemanticSlots(scanNode, requiredSlotIds);
+            preserveChangelogSemanticSlots(scanNode, requiredSlotIds);
             return;
         }
         if (scanNode.getOlapTable() instanceof OlapTableWrapper
-                && !(scanNode.getOlapTable() instanceof RowBinlogTableWrapper)) {
+                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)) {
             preserveSnapshotCommitTsoSlot(scanNode, requiredSlotIds);
         }
         preserveMergeSequenceSlots(scanNode, requiredSlotIds, requireSequenceForLazyMaterialization);
@@ -3089,11 +3267,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      * DETAIL needs BEFORE images only for projected values. APPEND_ONLY never groups and needs
      * neither keys nor BEFORE images.
      */
-    private void preserveRowBinlogSemanticSlots(OlapScanNode scanNode, Set<SlotId> requiredSlotIds) {
-        RowBinlogTableWrapper wrapper = (RowBinlogTableWrapper) scanNode.getOlapTable();
-        TBinlogScanType scanType = OlapScanNode.parseBinlogScanType(
+    private void preserveChangelogSemanticSlots(OlapScanNode scanNode, Set<SlotId> requiredSlotIds) {
+        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) scanNode.getOlapTable();
+        TChangelogScanType scanType = OlapScanNode.parseChangelogScanType(
                 scanNode.getScanParams(), wrapper.getOriginTable());
-        if (scanType == TBinlogScanType.NONE) {
+        if (scanType == TChangelogScanType.NONE) {
             return;
         }
 
@@ -3103,9 +3281,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .collect(Collectors.toMap(
                         slot -> slot.getColumn().getName(), slot -> slot, (left, right) -> left));
 
-        preserveStorageSlot(slotByName.get(Column.BINLOG_TSO_COL), requiredSlotIds);
-        preserveStorageSlot(slotByName.get(Column.BINLOG_OPERATION_COL), requiredSlotIds);
-        if (scanType == TBinlogScanType.APPEND_ONLY) {
+        preserveStorageSlot(slotByName.get(Column.CHANGELOG_TSO_COL), requiredSlotIds);
+        preserveStorageSlot(slotByName.get(Column.CHANGELOG_OP_COL), requiredSlotIds);
+        if (scanType == TChangelogScanType.APPEND_ONLY) {
             return;
         }
 
@@ -3116,30 +3294,26 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
 
-        if (!wrapper.getOriginTable().getBinlogConfig().getNeedHistoricalValue()) {
-            // Row-binlog schemas without historical values have no before-image columns, so there
-            // are no before-image storage dependencies to preserve.
-            return;
-        }
-        boolean preserveCompleteRow = scanType == TBinlogScanType.MIN_DELTA;
-        for (SlotDescriptor slot : scanSlots) {
-            Column column = slot.getColumn();
-            if (column == null || column.isKey() || isRowBinlogInternalColumn(column)
-                    || (!preserveCompleteRow && !requiredSlotIds.contains(slot.getId()))) {
+        Map<Integer, SlotDescriptor> slotByUid = scanSlots.stream()
+                .filter(slot -> slot.getColumn() != null)
+                .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
+        boolean preserveCompleteRow = scanType == TChangelogScanType.MIN_DELTA;
+        for (Pair<Column, Column> pair : wrapper.getChangelogReadColumnPairs()) {
+            SlotDescriptor current = slotByUid.get(pair.first.getUniqueId());
+            SlotDescriptor before = slotByUid.get(pair.second.getUniqueId());
+            // A preceding lazy-materialization projection may already have removed an
+            // unrelated DETAIL pair. MIN_DELTA must retain every pair at each pruning pass.
+            if (!preserveCompleteRow && current == null && before == null) {
                 continue;
             }
-            preserveStorageSlot(slot, requiredSlotIds);
-            preserveStorageSlot(slotByName.get(Column.generateBeforeColName(column.getName())),
-                    requiredSlotIds);
+            Preconditions.checkState(current != null && before != null,
+                    "Changelog semantic slots must exist before physical pruning");
+            if (preserveCompleteRow || requiredSlotIds.contains(current.getId())
+                    || requiredSlotIds.contains(before.getId())) {
+                preserveStorageSlot(current, requiredSlotIds);
+                preserveStorageSlot(before, requiredSlotIds);
+            }
         }
-    }
-
-    private boolean isRowBinlogInternalColumn(Column column) {
-        String columnName = column.getName();
-        return columnName.startsWith(Column.BINLOG_BEFORE_PREFIX)
-                || columnName.equals(Column.BINLOG_LSN_COL)
-                || columnName.equals(Column.BINLOG_OPERATION_COL)
-                || columnName.equals(Column.BINLOG_TSO_COL);
     }
 
     /**
@@ -3208,10 +3382,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3219,7 +3393,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        // Scan tuples still expose unused schema columns after logical expression validation.
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**
@@ -3245,7 +3423,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         private int typePriority(SlotDescriptor s) {
             if (s.getType().isNumericType() || s.getType().isDateType() || s.getType().isBoolean()
-                    || s.getType().isTimeType() || s.getType().isIP()) {
+                    || s.getType().isTimeType() || s.getType().isIP() || s.getType().isUuid()) {
                 return 1;
             } else if (s.getType().isStringType()) {
                 return 2;
@@ -3260,6 +3438,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private void addConjunctsToPlanNode(PhysicalFilter<? extends Plan> filter,
             PlanNode planNode,
             PlanTranslatorContext context) {
+        if (planNode instanceof ScanNode
+                && ExpressionUtils.containsNonCacheableExpression(filter.getConjuncts())) {
+            planNode.setEnableConditionCache(false);
+        }
         for (Expression conjunct : filter.getConjuncts()) {
             for (Expression singleConjunct : ExpressionUtils.extractConjunctionToSet(conjunct)) {
                 planNode.addConjunct(ExpressionTranslator.translate(singleConjunct, context));
@@ -3296,43 +3478,21 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      */
     private boolean shouldUseBucketedFusion(PhysicalHashAggregate<? extends Plan> aggregate,
             PlanTranslatorContext context) {
-        // Shared eligibility: session var, single-BE, GROUP BY, smooth upgrade
-        if (!AggregateUtils.isBucketedHashAggEnabled(aggregate.getGroupByExpressions().size())) {
-            return false;
-        }
-        // Must be one-phase: GLOBAL + INPUT_TO_RESULT
-        if (aggregate.getAggPhase() != AggPhase.GLOBAL
-                || aggregate.getAggMode() != AggMode.INPUT_TO_RESULT) {
-            return false;
-        }
-        // BucketedAggregationNode always finalizes into the output tuple slot
-        // types (need_finalize=true, isPartial=false), so fusing an aggregate
-        // whose functions produce buffers (partial) would fail the BE
-        // result-type check: the slot type of a buffer-producing function is
-        // Varchar while the function's final return type (e.g. DOUBLE for
-        // stddev) is what insert_result_into writes. The one-phase GLOBAL
-        // dedup aggregate of a 3-phase DISTINCT plan has exactly this shape —
-        // the node itself is INPUT_TO_RESULT but its non-distinct functions
-        // run in INPUT_TO_BUFFER mode — and must stay on the regular
-        // AggregationNode path, which serializes when isPartial.
-        if (containsPartialAggFunction(aggregate)) {
-            return false;
-        }
-        // Exclude one-phase-only aggregates (e.g. GROUP_CONCAT with ORDER BY).
-        // BucketedAggregationNode has no sort-info field, so fusing would drop
-        // the aggregate ORDER BY contract. Only aggregates supporting two-phase
-        // execution can be safely fused.
-        if (!supportsTwoPhaseAgg(aggregate)) {
-            return false;
-        }
-        // BucketedAggregationNode does not support sortByGroupKey (PushTopnToAgg
-        // optimization). Regular AggregationNode fills sort info; fusing would drop it.
-        if (aggregate.getTopnPushInfo() != null) {
-            return false;
-        }
         // Child must be PhysicalDistribute with hash distribution matching group keys
         Plan child = aggregate.child(0);
         if (!(child instanceof PhysicalDistribute)) {
+            return false;
+        }
+        // Shared eligibility (also used by the regulator, the cost model and the
+        // output property deriver):
+        // session var, single-BE, GROUP BY, spill / query cache off, smooth upgrade,
+        // no UDAF, one-phase GLOBAL INPUT_TO_RESULT, no partial (buffer-producing)
+        // function, two-phase capable functions, no pushed TopN, child hash-distributed
+        // by exactly the GROUP BY keys. A distribute on a strict subset of them
+        // (agg_shuffle_use_parent_key) must be kept: the parent consumes the aggregate
+        // without an exchange and relies on that distribution.
+        if (!AggregateUtils.isBucketedHashAggFusible(aggregate,
+                ((PhysicalDistribute<?>) child).getDistributionSpec())) {
             return false;
         }
         // Bucketed fusion bypasses the distribute/exchange and builds directly on the
@@ -3350,28 +3510,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // UnassignedJobBuilder: "Not supported multiple scan multiple OlapTable but
         // not contains colocate join or bucket shuffle join"), and fusing over a
         // nested aggregate would break the bucket alignment between stages.
-        if (!isSingleOlapScanPipeline(aggregate.child(0).child(0))) {
+        if (!AggregateUtils.isSingleOlapScanPipeline(aggregate.child(0).child(0))) {
             return false;
         }
-        // The parent is a fragment-merging node (join / set-op) that consumes this
-        // fragment without an exchange boundary: fusing removes the exchange that
-        // keeps the scan in its own fragment, so multiple scans would end up in the
-        // same fragment and the scan-assignment would fail. Only fuse when the
-        // parent chain keeps an exchange boundary (e.g. a top-level aggregate).
-        if (context.isInFragmentMergeChild()) {
-            return false;
-        }
-        DistributionSpec distSpec = ((PhysicalDistribute<?>) child).getDistributionSpec();
-        if (!(distSpec instanceof DistributionSpecHash)) {
-            return false;
-        }
-        List<ExprId> distKeys = ((DistributionSpecHash) distSpec).getOrderedShuffledColumns();
-        List<ExprId> groupByKeys = aggregate.getGroupByExpressions().stream()
-                .filter(SlotReference.class::isInstance)
-                .map(SlotReference.class::cast)
-                .map(SlotReference::getExprId)
-                .collect(Collectors.toList());
-        return distKeys.equals(groupByKeys);
+        // The parent is a fragment-merging node (join / set-op / recursive union) that
+        // consumes this fragment without an exchange boundary: fusing removes the
+        // exchange that keeps the scan in its own fragment, so multiple scans would end
+        // up in the same fragment and the scan-assignment would fail. A distribute
+        // between the merging node and this aggregate clears the context (see
+        // visitPhysicalDistribute), because its exchange keeps the fused fragment apart.
+        return !context.isInFragmentMergeChild();
     }
 
     /** Returns true if the plan subtree contains a physical CTE consumer. */
@@ -3381,94 +3529,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
         for (Plan child : plan.children()) {
             if (containsCTEConsumer(child)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Returns true if the plan subtree is a unary pipeline over exactly one olap
-     * scan, i.e. it translates into a single-scan fragment that bucketed fusion
-     * can safely build upon. Subtrees containing fragment-merging or
-     * distribution-changing nodes (join / set-op / CTE / nested aggregate /
-     * storage-layer aggregate) are rejected.
-     */
-    private boolean isSingleOlapScanPipeline(Plan plan) {
-        if (plan instanceof PhysicalOlapScan) {
-            return true;
-        }
-        if (plan instanceof PhysicalHashJoin
-                || plan instanceof PhysicalNestedLoopJoin
-                || plan instanceof PhysicalSetOperation
-                || plan instanceof PhysicalCTEConsumer
-                || plan instanceof PhysicalCTEAnchor
-                || plan instanceof PhysicalHashAggregate
-                || plan instanceof PhysicalStorageLayerAggregate) {
-            return false;
-        }
-        if (plan.children().size() == 1) {
-            return isSingleOlapScanPipeline(plan.child(0));
-        }
-        return false;
-    }
-
-    /**
-     * Check whether all aggregate functions in this physical hash aggregate
-     * support two-phase execution. One-phase-only aggregates (e.g. GROUP_CONCAT
-     * with ORDER BY) cannot be bucketed because BucketedAggregationNode does not
-     * carry sort-info metadata (aggSortInfos); fusing them would drop the
-     * aggregate ORDER BY contract and produce unordered results.
-     */
-    private boolean supportsTwoPhaseAgg(PhysicalHashAggregate<? extends Plan> aggregate) {
-        for (NamedExpression o : aggregate.getOutputExpressions()) {
-            AtomicBoolean foundOnePhaseOnly = new AtomicBoolean(false);
-            o.foreach(c -> {
-                if (c instanceof OrderExpression) {
-                    // Any aggregate function with an internal ORDER BY
-                    // (e.g. GROUP_CONCAT(... ORDER BY ...)) needs sort-info
-                    // metadata, which BucketedAggregationNode does not carry.
-                    foundOnePhaseOnly.set(true);
-                    return true;
-                }
-                if (c instanceof AggregateExpression) {
-                    AggregateFunction func = ((AggregateExpression) c).getFunction();
-                    if (!func.supportAggregatePhase(AggregatePhase.TWO)) {
-                        foundOnePhaseOnly.set(true);
-                        return true;
-                    }
-                }
-                return false;
-            });
-            if (foundOnePhaseOnly.get()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Check whether the aggregate's output contains any buffer-producing
-     * (partial) aggregate function, i.e. an AggregateExpression in a mode with
-     * productAggregateBuffer=true. BucketedAggregationNode cannot carry such
-     * functions: it always finalizes into the output tuple slot types, while a
-     * buffer-producing function's slot type is the serialized Varchar type
-     * (AggregateExpression.getDataType) — writing the final result (e.g. DOUBLE
-     * for stddev) into that String column fails the BE result-type check.
-     */
-    private boolean containsPartialAggFunction(PhysicalHashAggregate<? extends Plan> aggregate) {
-        for (NamedExpression o : aggregate.getOutputExpressions()) {
-            AtomicBoolean foundPartial = new AtomicBoolean(false);
-            o.foreach(c -> {
-                if (c instanceof AggregateExpression) {
-                    if (((AggregateExpression) c).getAggregateParam().aggMode.productAggregateBuffer) {
-                        foundPartial.set(true);
-                    }
-                    return true;
-                }
-                return false;
-            });
-            if (foundPartial.get()) {
                 return true;
             }
         }
@@ -3516,7 +3576,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 AggregateInfo.AggPhase.FIRST);
 
         BucketedAggregationNode bucketedAggNode = new BucketedAggregationNode(
-                context.nextPlanNodeId(), inputPlanFragment.getPlanRoot(), aggInfo, true);
+                context.nextPlanNodeId(), inputPlanFragment.getPlanRoot(), aggInfo, true,
+                context.getSessionVariable().bucketedAggNumBuckets);
 
         bucketedAggNode.setNereidsId(aggregate.getId());
         context.getNereidsIdToPlanNodeIdMap().put(aggregate.getId(), bucketedAggNode.getId());
@@ -3640,6 +3701,20 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         for (Expression e : groupByExpressions) {
             if (e instanceof SlotReference && outputExpressions.stream().anyMatch(o -> o.anyMatch(e::equals))) {
                 groupSlots.add((SlotReference) e);
+            } else if (!(e instanceof SlotReference)) {
+                SlotReference outputAliasSlot = outputExpressions.stream()
+                        .filter(Alias.class::isInstance)
+                        .map(Alias.class::cast)
+                        .filter(outputAlias -> outputAlias.child().equals(e))
+                        .map(Alias::toSlot)
+                        .map(SlotReference.class::cast)
+                        .findFirst()
+                        .orElse(null);
+                if (outputAliasSlot != null) {
+                    groupSlots.add(outputAliasSlot);
+                    continue;
+                }
+                groupSlots.add(new SlotReference(e.toSql(), e.getDataType(), e.nullable(), ImmutableList.of()));
             } else {
                 groupSlots.add(new SlotReference(e.toSql(), e.getDataType(), e.nullable(), ImmutableList.of()));
             }
@@ -3719,6 +3794,35 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             return new DataPartition(partitionType, partitionExprs);
         } else if (distributionSpec instanceof DistributionSpecOlapTableSinkHashPartitioned) {
             return DataPartition.TABLET_ID;
+        } else if (distributionSpec instanceof DistributionSpecExternalTableSinkHashPartitioned) {
+            DistributionSpecExternalTableSinkHashPartitioned externalSpec
+                    = (DistributionSpecExternalTableSinkHashPartitioned) distributionSpec;
+            List<Expr> partitionExprs = Lists.newArrayList();
+            for (ExprId partitionExprId : externalSpec.getOutputColumnExprIds()) {
+                if (childOutputIds.contains(partitionExprId)) {
+                    partitionExprs.add(context.findSlotRef(partitionExprId));
+                }
+            }
+            Preconditions.checkState(partitionExprs.size()
+                            == externalSpec.getOutputColumnExprIds().size(),
+                    "External sink route expressions must be present in child output");
+            TExternalTableSinkWriterAssignment writerAssignment;
+            switch (externalSpec.getWriterAssignment()) {
+                case IDENTITY:
+                    writerAssignment = TExternalTableSinkWriterAssignment.IDENTITY;
+                    break;
+                case SKEWED:
+                    writerAssignment = TExternalTableSinkWriterAssignment.SKEWED;
+                    break;
+                default:
+                    throw new IllegalStateException("Unsupported external sink writer assignment: "
+                            + externalSpec.getWriterAssignment());
+            }
+            return new DataPartition(TPartitionType.EXTERNAL_TABLE_SINK_HASH_PARTITIONED,
+                    partitionExprs, externalSpec.getPartitionFunction(),
+                    externalSpec.getPartitionFunctionOptions(), writerAssignment);
+        } else if (distributionSpec instanceof DistributionSpecExternalTableSinkUnPartitioned) {
+            return new DataPartition(TPartitionType.EXTERNAL_TABLE_SINK_UNPARTITIONED);
         } else if (distributionSpec instanceof DistributionSpecHiveTableSinkHashPartitioned) {
             DistributionSpecHiveTableSinkHashPartitioned partitionSpecHash =
                     (DistributionSpecHiveTableSinkHashPartitioned) distributionSpec;
@@ -3729,9 +3833,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     partitionExprs.add(context.findSlotRef(partitionExprId));
                 }
             }
-            return new DataPartition(TPartitionType.HIVE_TABLE_SINK_HASH_PARTITIONED, partitionExprs);
+            return DataPartition.forHiveTableSink(partitionExprs, context.getBeExecVersion());
         } else if (distributionSpec instanceof DistributionSpecHiveTableSinkUnPartitioned) {
-            return new DataPartition(TPartitionType.HIVE_TABLE_SINK_UNPARTITIONED);
+            return DataPartition.forHiveTableSink(Collections.emptyList(), context.getBeExecVersion());
         } else if (distributionSpec instanceof DistributionSpecMerge) {
             DistributionSpecMerge mergeSpec = (DistributionSpecMerge) distributionSpec;
             Expr operationExpr = context.findSlotRef(mergeSpec.getOperationExprId());
@@ -3774,6 +3878,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      * refer pr: optimize topn query if order by columns is prefix of sort keys of table (#10694)
      */
     private boolean checkPushSort(SortNode sortNode, OlapTable olapTable) {
+        if (olapTable.hasRowTtl()) {
+            return false;
+        }
         // Ensure limit is less than threshold
         if (sortNode.getLimit() <= 0
                 || sortNode.getLimit() > context.getSessionVariable().topnOptLimitThreshold) {
@@ -3836,6 +3943,18 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         return true;
+    }
+
+    private List<Expr> translateOutputExprs(List<? extends Slot> outputSlots) {
+        List<Expr> outputExprs = Lists.newArrayListWithCapacity(outputSlots.size());
+        for (Slot slot : outputSlots) {
+            SlotRef slotRef = context.findSlotRef(slot.getExprId());
+            Preconditions.checkNotNull(slotRef,
+                    "missing SlotRef for ExprId %s (%s) during output expr translation",
+                    slot.getExprId(), slot);
+            outputExprs.add(slotRef);
+        }
+        return outputExprs;
     }
 
     private boolean isComplexDataType(DataType dataType) {
@@ -3955,54 +4074,33 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         boolean result;
         if (plan instanceof PhysicalHashAggregate) {
             PhysicalHashAggregate<? extends Plan> aggregate = (PhysicalHashAggregate<? extends Plan>) plan;
-            if (hasUndeterministicExpression(aggregate.getGroupByExpressions())
-                    || hasUndeterministicExpression(aggregate.getOutputExpressions())) {
+            if (ExpressionUtils.containsNonCacheableExpression(aggregate.getGroupByExpressions())
+                    || ExpressionUtils.containsNonCacheableExpression(aggregate.getOutputExpressions())) {
                 result = true;
             } else {
                 result = hasUndeterministicExpression(aggregate.child());
             }
         } else if (plan instanceof PhysicalFilter) {
             PhysicalFilter<? extends Plan> filter = (PhysicalFilter<? extends Plan>) plan;
-            if (hasUndeterministicExpression(filter.getExpressions())) {
+            if (ExpressionUtils.containsNonCacheableExpression(filter.getExpressions())) {
                 result = true;
             } else {
                 result = hasUndeterministicExpression(filter.child());
             }
         } else if (plan instanceof PhysicalProject) {
             PhysicalProject<? extends Plan> project = (PhysicalProject<? extends Plan>) plan;
-            if (hasUndeterministicExpression(project.getProjects())) {
+            if (ExpressionUtils.containsNonCacheableExpression(project.getProjects())) {
                 result = true;
             } else {
                 result = hasUndeterministicExpression(project.child());
             }
         } else if (plan instanceof PhysicalOlapScan) {
-            result = false;
+            result = ExpressionUtils.containsNonCacheableExpression(((PhysicalOlapScan) plan).getVirtualColumns());
         } else {
             // unsupported for query cache
             result = true;
         }
         plan.setMutableState(cacheKey, result);
         return result;
-    }
-
-    private boolean hasUndeterministicExpression(Collection<? extends Expression> expressions) {
-        for (Expression groupByExpression : expressions) {
-            if (groupByExpression.containsType(AliasFunction.class, Udf.class, UniqueFunction.class)) {
-                return true;
-            }
-
-            boolean nonDeterministic = groupByExpression.anyMatch(e -> {
-                if (e instanceof Expression) {
-                    if (!((Expression) e).isDeterministic()) {
-                        return true;
-                    }
-                }
-                return false;
-            });
-            if (nonDeterministic) {
-                return true;
-            }
-        }
-        return false;
     }
 }

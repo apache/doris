@@ -54,6 +54,7 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
 
     private final String name;
     private final CTEId cteId;
+    // Insertion order is the consumer column order, including repeated producer slots.
     private final Map<Slot, Slot> consumerToProducerOutputMap;
     private final Multimap<Slot, Slot> producerToConsumerOutputMap;
 
@@ -112,7 +113,8 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
                 slotRef != null ? slotRef.getOriginalTable().orElse(null) : null,
                 slotRef != null ? slotRef.getOriginalColumn().orElse(null) : null,
                 slotRef != null ? slotRef.getOneLevelTable().orElse(null) : null,
-                slotRef != null ? slotRef.getOneLevelColumn().orElse(null) : null);
+                slotRef != null ? slotRef.getOneLevelColumn().orElse(null) : null,
+                slotRef != null ? slotRef.getSubPath() : ImmutableList.of());
     }
 
     public Map<Slot, Slot> getConsumerToProducerOutputMap() {
@@ -159,7 +161,7 @@ public class LogicalCTEConsumer extends LogicalRelation implements BlockFuncDeps
 
     @Override
     public List<Slot> computeOutput() {
-        return ImmutableList.copyOf(producerToConsumerOutputMap.values());
+        return ImmutableList.copyOf(consumerToProducerOutputMap.keySet());
     }
 
     @Override

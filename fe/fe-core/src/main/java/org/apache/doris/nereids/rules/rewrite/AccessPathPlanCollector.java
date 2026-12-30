@@ -18,6 +18,12 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.analysis.ColumnAccessPathType;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
+import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectAccessPathResult;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectorContext;
@@ -33,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeMap
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -48,6 +55,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
+import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
@@ -101,21 +109,35 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     for (Expression child : function.children()) {
                         exprCollector.collect(child);
                     }
+                } else if (function.arity() == 1
+                        && function.child(0).getDataType().isVariantType()
+                        && !isNestedGroupVariant(function.child(0))) {
+                    // A generator may change the Variant container kind, which the legacy path
+                    // cannot encode. Preserve the whole input container so residual values stay visible.
+                    exprCollector.collect(function.child(0));
                 } else {
+                    if (function.arity() > 1) {
+                        // Every argument of a multi-argument explode determines how many rows it
+                        // generates, including one whose generated field is never read: in
+                        // explode(v1, v2) AS (x1, x2), a row with v1 = [{"k":1}] and v2 = [1, 2]
+                        // yields two rows even if only x1 is used. Keep the whole container of each
+                        // ordinary Variant argument, not only of those whose field is referenced.
+                        for (Expression argument : function.children()) {
+                            if (argument.getDataType().isVariantType() && !isNestedGroupVariant(argument)) {
+                                exprCollector.collect(argument);
+                            }
+                        }
+                    }
                     for (CollectAccessPathResult accessPath : accessPaths) {
                         List<String> path = accessPath.getPath();
                         if (function.arity() == 1) {
                             // $c$1.VALUES.b
                             CollectorContext argumentContext = new CollectorContext(context, false);
                             argumentContext.setType(accessPath.getType());
-                            if (function.child(0).getDataType().isVariantType()) {
-                                argumentContext.getAccessPathBuilder()
-                                        .addSuffix(path.subList(1, path.size()));
-                            } else {
-                                argumentContext.getAccessPathBuilder()
-                                        .addSuffix(AccessPathInfo.ACCESS_ALL)
-                                        .addSuffix(path.subList(1, path.size()));
+                            if (!isNestedGroupVariant(function.child(0))) {
+                                argumentContext.getAccessPathBuilder().addSuffix(AccessPathInfo.ACCESS_ALL);
                             }
+                            argumentContext.getAccessPathBuilder().addSuffix(path.subList(1, path.size()));
                             function.child(0).accept(exprCollector, argumentContext);
                             continue;
                         } else if (path.size() >= 2) {
@@ -125,9 +147,13 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             int colIndex = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
                             CollectorContext argumentContext = new CollectorContext(context, false);
                             argumentContext.setType(accessPath.getType());
-                            if (function.child(colIndex).getDataType().isVariantType()) {
-                                argumentContext.getAccessPathBuilder()
-                                        .addSuffix(path.subList(2, path.size()));
+                            if (function.child(colIndex).getDataType().isVariantType()
+                                    && !isNestedGroupVariant(function.child(colIndex))) {
+                                // Its whole container is collected above, so an output-field path
+                                // must not narrow it.
+                                continue;
+                            } else if (function.child(colIndex).getDataType().isVariantType()) {
+                                argumentContext.getAccessPathBuilder().addSuffix(path.subList(2, path.size()));
                             } else {
                                 argumentContext.getAccessPathBuilder()
                                         .addSuffix(AccessPathInfo.ACCESS_ALL)
@@ -230,6 +256,17 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             }
         }
         return generate.child().accept(this, context);
+    }
+
+    // element_at keeps only the max sub-column count of a Variant input, so a NestedGroup argument
+    // such as v['arr'] is recognized by the column its element_at chain reads.
+    private static boolean isNestedGroupVariant(Expression argument) {
+        Expression root = argument;
+        while (root instanceof ElementAt && root.child(0).getDataType().isVariantType()) {
+            root = root.child(0);
+        }
+        return root.getDataType() instanceof VariantType
+                && ((VariantType) root.getDataType()).getEnableNestedGroup();
     }
 
     @Override
@@ -341,16 +378,48 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalOlapScan(LogicalOlapScan olapScan, StatementContext context) {
+        OlapTable table = olapScan.getTable();
+        KeysType keysType = table.getIndexMetaByIndexId(olapScan.getSelectedIndexId()).getKeysType();
+        if (table instanceof OlapTableWrapper) {
+            table = ((OlapTableWrapper) table).getOriginTable();
+        } else if (table instanceof OlapTableStreamWrapper) {
+            table = ((OlapTableStreamWrapper) table).getBaseTable();
+        }
         for (Slot slot : olapScan.getOutput()) {
             if (!shouldCollectAccessPath(slot)) {
                 continue;
             }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
-                scanSlotToAccessPaths.put(slot, new ArrayList<>(accessPaths));
+                Column column = slot instanceof SlotReference
+                        ? ((SlotReference) slot).getOriginalColumn().orElse(null) : null;
+                scanSlotToAccessPaths.put(slot, column != null && requiresStorageData(table, keysType, column)
+                        ? normalizeDataSkippingOnlyAccessPaths(accessPaths) : new ArrayList<>(accessPaths));
             }
         }
         return null;
+    }
+
+    // Storage compares keys and sequences and aggregates values before evaluating the SQL expressions.
+    private static boolean requiresStorageData(OlapTable table, KeysType keysType, Column column) {
+        if (!column.isVisible()) {
+            return true;
+        }
+        if (keysType == KeysType.AGG_KEYS) {
+            // REPLACE selects by row order; REPLACE_IF_NOT_NULL also needs the null map, not the payload.
+            return column.isKey() || !column.getAggregationType().isReplaceFamily();
+        }
+        if (keysType != KeysType.UNIQUE_KEYS) {
+            return false;
+        }
+        if (column.isKey() && !table.getEnableUniqueKeyMergeOnWrite()) {
+            return true;
+        }
+        String name = column.getName();
+        TableProperty properties = table.getTableProperty();
+        return name.equalsIgnoreCase(table.getSequenceMapCol())
+                || (properties != null && properties.hasColumnSeqMapping()
+                        && properties.getColumnSeqMapping().keySet().stream().anyMatch(name::equalsIgnoreCase));
     }
 
     @Override
@@ -361,7 +430,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
-                scanSlotToAccessPaths.put(slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
+                scanSlotToAccessPaths.put(
+                        slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
             }
         }
         return null;
@@ -375,7 +445,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
-                scanSlotToAccessPaths.put(slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
+                scanSlotToAccessPaths.put(
+                        slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
             }
         }
         return null;
@@ -408,10 +479,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         List<CollectAccessPathResult> normalizedAccessPaths = new ArrayList<>();
         for (CollectAccessPathResult accessPath : accessPaths) {
             List<String> path = accessPath.getPath();
-            if (isDataSkippingOnlyAccessPath(path) && path.size() > 1) {
-                // NULL/OFFSET suffixes are OLAP segment-reader-only optimizations. External
-                // table and TVF readers use access paths as real nested field paths, so read
-                // the referenced column/sub-column normally instead of sending a pseudo field.
+            if (path.size() > 1 && accessPath.getType() == ColumnAccessPathType.META) {
+                // Drop just the synthetic NULL/OFFSET suffix so ordinary subfield pruning still applies.
                 normalizedAccessPaths.add(new CollectAccessPathResult(
                         new ArrayList<>(path.subList(0, path.size() - 1)),
                         accessPath.isPredicate(),
@@ -421,14 +490,5 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             }
         }
         return normalizedAccessPaths;
-    }
-
-    private static boolean isDataSkippingOnlyAccessPath(List<String> path) {
-        if (path.isEmpty()) {
-            return false;
-        }
-        String lastComponent = path.get(path.size() - 1);
-        return AccessPathInfo.ACCESS_NULL.equals(lastComponent)
-                || AccessPathInfo.ACCESS_OFFSET.equals(lastComponent);
     }
 }

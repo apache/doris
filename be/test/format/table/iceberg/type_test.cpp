@@ -40,6 +40,12 @@ TEST(BinaryTypeTest, to_string) {
     EXPECT_EQ(binary_type.type_id(), TypeID::BINARY);
 }
 
+TEST(VariantTypeTest, to_string) {
+    VariantType variant_type;
+    EXPECT_EQ(variant_type.to_string(), "variant");
+    EXPECT_EQ(variant_type.type_id(), TypeID::VARIANT);
+}
+
 TEST(FixedTypeTest, to_string) {
     FixedType fixed_type(16);
     EXPECT_EQ(fixed_type.to_string(), "fixed[16]");
@@ -59,13 +65,34 @@ TEST(StringTypeTest, to_string) {
 }
 
 TEST(TimestampTypeTest, to_string) {
-    TimestampType timestamp_type_with_utc(true);
+    TimestampTzType timestamp_type_with_utc;
     EXPECT_EQ(timestamp_type_with_utc.to_string(), "timestamptz");
-    EXPECT_EQ(timestamp_type_with_utc.type_id(), TypeID::TIMESTAMP);
+    EXPECT_EQ(timestamp_type_with_utc.type_id(), TypeID::TIMESTAMPTZ);
 
-    TimestampType timestamp_type_without_utc(false);
+    TimestampType timestamp_type_without_utc;
     EXPECT_EQ(timestamp_type_without_utc.to_string(), "timestamp");
     EXPECT_EQ(timestamp_type_without_utc.type_id(), TypeID::TIMESTAMP);
+
+    TimestampNsType timestamp_ns;
+    EXPECT_EQ(timestamp_ns.to_string(), "timestamp_ns");
+    EXPECT_EQ(timestamp_ns.type_id(), TypeID::TIMESTAMP_NS);
+
+    TimestampTzNsType timestamptz_ns;
+    EXPECT_EQ(timestamptz_ns.to_string(), "timestamptz_ns");
+    EXPECT_EQ(timestamptz_ns.type_id(), TypeID::TIMESTAMPTZ_NS);
+}
+
+TEST(TimestampTypeTest, ParsedTimestampKindsHaveDistinctIds) {
+    const char* names[] = {"timestamp", "timestamptz", "timestamp_ns", "timestamptz_ns"};
+    // Type-based dispatch must preserve both the timestamp unit and timezone semantics.
+    for (int i = 0; i < 4; ++i) {
+        auto type = Types::from_primitive_string(names[i]);
+        EXPECT_EQ(type->to_string(), names[i]);
+        for (int j = 0; j < i; ++j) {
+            EXPECT_NE(type->type_id(), Types::from_primitive_string(names[j])->type_id())
+                    << names[i] << " and " << names[j];
+        }
+    }
 }
 
 TEST(TimeTypeTest, to_string) {
@@ -118,13 +145,98 @@ TEST(PrimitiveTypesTest, from_primitive_string) {
     EXPECT_EQ(Types::from_primitive_string("double")->type_id(), TypeID::DOUBLE);
     EXPECT_EQ(Types::from_primitive_string("date")->type_id(), TypeID::DATE);
     EXPECT_EQ(Types::from_primitive_string("time")->type_id(), TypeID::TIME);
-    EXPECT_EQ(Types::from_primitive_string("timestamptz")->type_id(), TypeID::TIMESTAMP);
+    EXPECT_EQ(Types::from_primitive_string("timestamptz")->type_id(), TypeID::TIMESTAMPTZ);
     EXPECT_EQ(Types::from_primitive_string("timestamp")->type_id(), TypeID::TIMESTAMP);
+    EXPECT_EQ(Types::from_primitive_string("timestamp_ns")->type_id(), TypeID::TIMESTAMP_NS);
+    EXPECT_EQ(Types::from_primitive_string("timestamptz_ns")->type_id(), TypeID::TIMESTAMPTZ_NS);
     EXPECT_EQ(Types::from_primitive_string("string")->type_id(), TypeID::STRING);
     EXPECT_EQ(Types::from_primitive_string("uuid")->type_id(), TypeID::UUID);
     EXPECT_EQ(Types::from_primitive_string("binary")->type_id(), TypeID::BINARY);
+    EXPECT_EQ(Types::from_primitive_string("variant")->type_id(), TypeID::VARIANT);
     EXPECT_EQ(Types::from_primitive_string("fixed[16]")->type_id(), TypeID::FIXED);
     EXPECT_EQ(Types::from_primitive_string("decimal(10, 2)")->type_id(), TypeID::DECIMAL);
+}
+
+namespace {
+
+void check_geometry_type_string(const std::string& name, const std::string& crs) {
+    auto type = Types::from_primitive_string(name);
+    ASSERT_EQ(type->type_id(), TypeID::GEOMETRY);
+    EXPECT_EQ(static_cast<const GeometryType&>(*type).crs(), crs);
+    EXPECT_EQ(type->to_string(), "geometry(" + crs + ")");
+}
+
+void check_geography_type_string(const std::string& name, const std::string& crs,
+                                 const std::string& algorithm) {
+    auto type = Types::from_primitive_string(name);
+    ASSERT_EQ(type->type_id(), TypeID::GEOGRAPHY);
+    const auto& geography = static_cast<const GeographyType&>(*type);
+    EXPECT_EQ(geography.crs(), crs);
+    EXPECT_EQ(geography.algorithm(), algorithm);
+    EXPECT_EQ(type->to_string(), "geography(" + crs + ", " + algorithm + ")");
+}
+
+} // namespace
+
+TEST(SpatialTypeTest, ParsesDefaultsAndAlgorithmShorthand) {
+    for (const auto& name : {"geometry", "GeOmEtRy \t"}) {
+        SCOPED_TRACE(name);
+        check_geometry_type_string(name, GeometryType::DEFAULT_CRS);
+    }
+    check_geometry_type_string("Geometry( \tOGC:CRS84 \t)", " \tOGC:CRS84 \t");
+    for (const auto& name : {"geography", "GeOgRaPhY \t", "geography(OGC:CRS84)"}) {
+        SCOPED_TRACE(name);
+        check_geography_type_string(name, GeographyType::DEFAULT_CRS,
+                                    GeographyType::DEFAULT_ALGORITHM);
+    }
+    for (const auto& name :
+         {"Geography( \tOGC:CRS84 \t)", "Geography( \tOGC:CRS84 \t, \tspherical \t)"}) {
+        SCOPED_TRACE(name);
+        check_geography_type_string(name, " \tOGC:CRS84 \t", GeographyType::DEFAULT_ALGORITHM);
+    }
+    check_geography_type_string("GeOgRaPhY( \tCustom:Zone(A) \t, \tKaRnEy \t)",
+                                " \tCustom:Zone(A) \t", "KaRnEy");
+}
+
+TEST(SpatialTypeTest, PreservesCustomCrsCommasAndParentheses) {
+    // Match Iceberg 1.12 GeometryType/GeographyType.toString(), including opaque CRS punctuation.
+    for (const std::string crs :
+         {R"(projjson:{"a":1,"b":2})", R"(projjson:{"name":"Local (A), CRS","axes":[1,2]})",
+          "Custom:Zone(Inner(A))", "Custom:Comma,Token", "Custom:Closing)Only",
+          "Custom:Opening(Only"}) {
+        SCOPED_TRACE(crs);
+        check_geometry_type_string("geometry(" + crs + ")", crs);
+        for (const std::string algorithm :
+             {"spherical", "vincenty", "thomas", "andoyer", "karney"}) {
+            const std::string geography_name = "geography(" + crs + ", " + algorithm + ")";
+            check_geography_type_string(geography_name, crs, algorithm);
+        }
+    }
+    check_geography_type_string("geography(Custom:Comma,Token)", "Custom:Comma,Token",
+                                GeographyType::DEFAULT_ALGORITHM);
+    check_geography_type_string(R"(geography(projjson:{"a":1,"b":2}))", R"(projjson:{"a":1,"b":2})",
+                                GeographyType::DEFAULT_ALGORITHM);
+}
+
+TEST(SpatialTypeTest, PreservesCanonicalCrsWhitespaceAndEmbeddedNulls) {
+    for (const auto& crs : std::vector<std::string> {" custom:zone ", "\tcustom:zone\t", " \t",
+                                                     std::string("custom:\0zone", 12),
+                                                     std::string("custom)\0zone", 12)}) {
+        SCOPED_TRACE(crs);
+        check_geometry_type_string("geometry(" + crs + ")", crs);
+        check_geography_type_string("geography(" + crs + ", spherical)", crs, "spherical");
+        check_geography_type_string("geography(" + crs + ")", crs, "spherical");
+    }
+}
+
+TEST(SpatialTypeTest, RejectsEmptyParametersAndMalformedTypes) {
+    for (const auto& name :
+         {"geometry()", "geography()", "geography(, spherical)", "geography(OGC:CRS84,)",
+          "geography(OGC:CRS84, \t)", "geometry(OGC:CRS84", "geography(OGC:CRS84, spherical",
+          "geometry_extra", "geography_extra"}) {
+        SCOPED_TRACE(name);
+        EXPECT_THROW(Types::from_primitive_string(name), doris::Exception);
+    }
 }
 
 TEST(MapTypeTest, test_basic_functions) {

@@ -62,7 +62,7 @@ suite("test_file_cache_remote_index_byte_metrics", "docker") {
     }
 
     def clearFileCache = { String host, Object httpPort ->
-        def result = Http.GET("http://${host}:${httpPort}/api/file_cache?op=clear&sync=true", true, false)
+        def result = Http.opsGet("http://${host}:${httpPort}/api/file_cache?op=clear&sync=true", true, false)
         assertEquals("OK", result.status)
     }
 

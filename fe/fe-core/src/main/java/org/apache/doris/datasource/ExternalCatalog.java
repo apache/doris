@@ -37,14 +37,17 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.Version;
+import org.apache.doris.common.util.ExceptionDiagnosticUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.MetaCacheCleanup;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.datasource.doris.RemoteDorisExternalDatabase;
 import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
 import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
 import org.apache.doris.datasource.log.InitCatalogLog;
-import org.apache.doris.datasource.metacache.CacheSpec;
+import org.apache.doris.datasource.metacache.FeMetaCacheEntry;
 import org.apache.doris.datasource.metacache.IdNameIndex;
-import org.apache.doris.datasource.metacache.MetaCacheEntry;
 import org.apache.doris.datasource.metacache.NameCacheValue;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.datasource.test.TestExternalCatalog;
@@ -65,7 +68,6 @@ import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.math.NumberUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -73,13 +75,16 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -166,10 +171,15 @@ public abstract class ExternalCatalog
     private String errorMsg = "";
 
     private boolean objectCreated = false;
+    private transient boolean closed;
     protected TransactionManager transactionManager;
-    protected MetaCacheEntry<String, NameCacheValue> databaseNames;
-    protected MetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> databases;
+    protected FeMetaCacheEntry<String, NameCacheValue> databaseNames;
+    protected FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> databases;
     protected transient IdNameIndex dbIdNameIndex = new IdNameIndex("external database");
+    // Guarded by this catalog. The interval must outlive replacement database/table objects.
+    private transient volatile long tableLookupRefreshGeneration;
+    private transient int activeTableLookupRefreshes;
+
     protected ExecutionAuthenticator executionAuthenticator;
     protected ThreadPoolExecutor threadPoolWithPreAuth;
 
@@ -211,11 +221,11 @@ public abstract class ExternalCatalog
         // set default value to true, no matter is replaying or not.
         // After 4.0, all external catalogs will use meta cache by default.
         catalogProperty.addProperty(USE_META_CACHE, String.valueOf(DEFAULT_USE_META_CACHE));
-        if (catalogProperty.getOrDefault(CatalogProperty.ENABLE_MAPPING_VARBINARY, "").isEmpty()) {
-            catalogProperty.setEnableMappingVarbinary(false);
-        }
-        if (catalogProperty.getOrDefault(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ, "").isEmpty()) {
-            catalogProperty.setEnableMappingTimestampTz(false);
+        // New CREATE logs include the marker. Preserve old replayed values so master promotion
+        // can migrate them through a replicated ALTER log rather than a process-local rewrite.
+        if (!isReplay) {
+            catalogProperty.setEnableMappingVarbinary(true);
+            catalogProperty.setEnableMappingTimestampTz(true);
         }
     }
 
@@ -292,6 +302,15 @@ public abstract class ExternalCatalog
     }
 
     /**
+     * Whether this catalog can resolve databases/tables via the live (no-cache) path
+     * ({@link #getDbNullableWithoutCache}), which uses {@code equalsIgnoreCase} in mode 2 and
+     * default-locale lowercasing for database names in mode 1.
+     */
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return false;
+    }
+
+    /**
      * Returns whether the shared table-schema cache should be skipped for the current session (the schema-level
      * analog of {@link #shouldBypassTableNameCache}).
      *
@@ -330,6 +349,7 @@ public abstract class ExternalCatalog
      * So you have to make sure the client of third system is initialized before any method was called.
      */
     public final synchronized void makeSureInitialized() {
+        Preconditions.checkState(!closed, "Catalog %s has been removed", name);
         if (LOG.isDebugEnabled()) {
             LOG.debug("start to init catalog {}:{}", name, id);
         }
@@ -348,8 +368,13 @@ public abstract class ExternalCatalog
                 this.errorMsg = "";
             }
         } catch (Exception e) {
-            LOG.warn("failed to init catalog {}:{}", name, id, e);
-            this.errorMsg = ExceptionUtils.getRootCauseMessage(e);
+            this.errorMsg = initErrorMessage(e);
+            String diagnosticTrace = initErrorStackTrace(e);
+            if (diagnosticTrace != null) {
+                LOG.warn("failed to init catalog {}:{}: {}", name, id, diagnosticTrace);
+            } else {
+                LOG.warn("failed to init catalog {}:{}", name, id, e);
+            }
             throw new RuntimeException("Failed to init catalog: " + name + ", error: " + this.errorMsg, e);
         } finally {
             isInitializing = false;
@@ -366,7 +391,16 @@ public abstract class ExternalCatalog
      * {@code alter catalog ... set properties} triggers {@link #resetToUninitialized(boolean)}.
      */
     protected void recordDeferredInitError(Throwable t) {
-        this.errorMsg = ExceptionUtils.getRootCauseMessage(t);
+        this.errorMsg = initErrorMessage(t);
+    }
+
+    public static String initErrorMessage(Throwable error) {
+        return ExceptionDiagnosticUtils.message(error);
+    }
+
+    @Nullable
+    public static String initErrorStackTrace(Throwable error) {
+        return ExceptionDiagnosticUtils.sanitizedStackTrace(error);
     }
 
     protected final void initLocalObjects() {
@@ -395,25 +429,25 @@ public abstract class ExternalCatalog
                 Config.external_cache_expire_time_seconds_after_access,
                 1);
         // Build one immutable names snapshot so list and lower-case index share the same cache version.
-        databaseNames = new MetaCacheEntry<>(
+        databaseNames = new FeMetaCacheEntry<>(
                 name + ".database_names",
                 ignored -> NameCacheValue.of(getFilteredDatabaseNames()),
                 namesSpec,
                 Env.getCurrentEnv().getExtMetaCacheMgr().commonRefreshExecutor(),
                 true,
-                MetaCacheEntry.singleKeyStripeCount());
+                FeMetaCacheEntry.singleKeyStripeCount());
 
         CacheSpec objectSpec = CacheSpec.of(
                 true,
                 Config.external_cache_expire_time_seconds_after_access,
                 Math.max(Config.max_meta_object_cache_num, 1));
         // Object entries keep the sync removal listener semantics and therefore do not enable auto refresh.
-        databases = MetaCacheEntry.withSyncRemovalListener(
+        databases = FeMetaCacheEntry.withSyncRemovalListener(
                 name + ".databases",
                 localDbName -> buildDbForInit(null, localDbName, Util.genIdByName(name, localDbName), logType, true),
                 objectSpec,
                 Env.getCurrentEnv().getExtMetaCacheMgr().commonRefreshExecutor(),
-                MetaCacheEntry.defaultObjectStripeCount(),
+                FeMetaCacheEntry.defaultObjectStripeCount(),
                 (key, value, cause) -> value.resetMetaToUninitialized());
     }
 
@@ -435,6 +469,11 @@ public abstract class ExternalCatalog
     protected void checkProperties(CatalogProperty property) throws DdlException {
         // check refresh parameter of catalog
         Map<String, String> properties = property.getProperties();
+        try {
+            checkMetaCacheWeightProperties(properties);
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage());
+        }
         if (properties.containsKey(CatalogMgr.METADATA_REFRESH_INTERVAL_SEC)) {
             try {
                 int metadataRefreshIntervalSec = Integer.parseInt(
@@ -456,6 +495,38 @@ public abstract class ExternalCatalog
         }
     }
 
+    /** Strict CREATE/ALTER validation for the core metadata-cache namespace owned by this catalog. */
+    protected void checkMetaCacheWeightProperties(Map<String, String> properties) {
+        CacheSpec.checkWeightProperties(properties, coreMetaCacheEngine(), "schema");
+    }
+
+    /** The engine of the core metadata-cache namespace that fe-core owns for this catalog. */
+    protected String coreMetaCacheEngine() {
+        return "default";
+    }
+
+    /**
+     * CREATE / ALTER CATALOG only, never on replay: the meta cache keys this statement submits for the engine of the
+     * core metadata-cache namespace must be well formed, and the weights it submits must not exceed the FE-global
+     * limit. A connector checks the keys of its own engines when it validates the statement's properties.
+     */
+    public void checkSubmittedMetaCacheProperties(Map<String, String> effectiveProperties,
+            Map<String, String> submittedProperties) throws DdlException {
+        checkSubmittedMetaCacheProperties(effectiveProperties, submittedProperties,
+                MetaCacheGovernance.globalMaxWeight());
+    }
+
+    void checkSubmittedMetaCacheProperties(Map<String, String> effectiveProperties,
+            Map<String, String> submittedProperties, OptionalLong globalMaxWeight) throws DdlException {
+        try {
+            CacheSpec.checkSubmittedEngineProperties(submittedProperties, coreMetaCacheEngine());
+            CacheSpec.checkSubmittedWeightsAgainstGlobal(
+                    effectiveProperties, submittedProperties, globalMaxWeight, coreMetaCacheEngine());
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage());
+        }
+    }
+
     /**
      * Validate an ALTER candidate without publishing it to this catalog. A true return value
      * declares that the connector performed complete detached validation; false retains the
@@ -469,10 +540,15 @@ public abstract class ExternalCatalog
     /**
      * eg:
      * (
-     * ""access_controller.class" = "org.apache.doris.mysql.privilege.RangerHiveAccessControllerFactory",
+     * "access_controller.class" = "ranger-hive",
      * "access_controller.properties.prop1" = "xxx",
      * "access_controller.properties.prop2" = "yyy",
      * )
+     * <p>
+     * The name the source is published under, not the class name of its factory: a class name ties the
+     * catalog to where the source happens to live today, which is exactly what broke when the Ranger
+     * sources moved out of fe-core. Factory class names are still accepted, see
+     * {@code AccessControllerManager#getPluginIdentifierForAccessController}.
      * <p>
      * isDryRun: if true, it will try to create the custom access controller, but will not add it to the access manager.
      */
@@ -534,18 +610,9 @@ public abstract class ExternalCatalog
         Map<String, Boolean> excludeDatabaseMap = getExcludeDatabaseMap();
         List<Pair<String, String>> remoteToLocalPairs = Lists.newArrayList();
 
-        allDatabases = allDatabases.stream().filter(dbName -> {
-            if (!dbName.equals(InfoSchemaDb.DATABASE_NAME) && !dbName.equals(MysqlDb.DATABASE_NAME)) {
-                // Exclude database map take effect with higher priority over include database map
-                if (!excludeDatabaseMap.isEmpty() && excludeDatabaseMap.containsKey(dbName)) {
-                    return false;
-                }
-                if (!includeDatabaseMap.isEmpty() && !includeDatabaseMap.containsKey(dbName)) {
-                    return false;
-                }
-            }
-            return true;
-        }).collect(Collectors.toList());
+        allDatabases = allDatabases.stream()
+                .filter(dbName -> isDatabaseListed(dbName, includeDatabaseMap, excludeDatabaseMap))
+                .collect(Collectors.toList());
 
         for (String remoteDbName : allDatabases) {
             remoteToLocalPairs.add(Pair.of(
@@ -583,44 +650,41 @@ public abstract class ExternalCatalog
     }
 
     /**
-     * Resets the Catalog state to uninitialized, releases resources held by {@code initLocalObjectsImpl()}
-     * <p>
-     * This method is typically invoked during operations such as {@code CREATE CATALOG}
-     * and {@code MODIFY CATALOG}. It marks the object as uninitialized, clears cached
-     * configurations, and ensures that resources allocated during {@link #initLocalObjectsImpl()}
-     * are properly released via {@link #onClose()}
-     * </p>
-     * <p>
-     * The {@code onClose()} method is responsible for cleaning up resources that were initialized
-     * in {@code initLocalObjectsImpl()}, preventing potential resource leaks.
-     * </p>
+     * Resets local state, retires metadata caches and detaches the current runtime under the catalog monitor.
+     * Physical resource/controller close is registered with the background reclaimer. The next access builds
+     * the replacement from current properties; background work never reads the catalog's live resource fields.
      *
-     * @param invalidCache if {@code true}, the catalog cache will be invalidated
-     *                     and reloaded during the refresh process.
+     * @param invalidCache whether the refresh also invalidates connector caches
      */
     public void resetToUninitialized(boolean invalidCache) {
         resetToUninitialized(invalidCache, false);
     }
 
-    private Runnable resetToUninitialized(boolean invalidCache, boolean deferAccessControllerCleanup) {
-        Runnable accessControllerCleanup;
+    private Runnable resetToUninitialized(boolean invalidCache, boolean deferResourceCleanup) {
+        return resetToUninitialized(invalidCache, deferResourceCleanup, () -> { });
+    }
+
+    private Runnable resetToUninitialized(boolean invalidCache, boolean deferResourceCleanup,
+            Runnable updateProperties) {
+        Runnable resourceCleanup;
         synchronized (this) {
             this.objectCreated = false;
             this.initialized = false;
-            accessControllerCleanup = detachAccessController();
-            closeResourcesQuietly("resetting catalog");
+            this.closed = false;
+            resourceCleanup = detachRuntimeAndRetireCaches(updateProperties);
         }
         try {
             onRefreshCache(invalidCache);
         } catch (RuntimeException | Error e) {
-            accessControllerCleanup.run();
+            reclaimResources(resourceCleanup);
             throw e;
         }
-        if (!deferAccessControllerCleanup) {
-            accessControllerCleanup.run();
+        Runnable scheduleCleanup = () -> reclaimResources(resourceCleanup);
+        if (!deferResourceCleanup) {
+            scheduleCleanup.run();
             return () -> { };
         }
-        return accessControllerCleanup;
+        return scheduleCleanup;
     }
 
     /**
@@ -713,7 +777,12 @@ public abstract class ExternalCatalog
             try {
                 return getDbNames();
             } catch (Exception e) {
-                LOG.warn("failed to get db names in catalog {}", getName(), e);
+                String diagnosticTrace = initErrorStackTrace(e);
+                if (diagnosticTrace != null) {
+                    LOG.warn("failed to get db names in catalog {}: {}", getName(), diagnosticTrace);
+                } else {
+                    LOG.warn("failed to get db names in catalog {}", getName(), e);
+                }
                 return Lists.newArrayList();
             }
         } else {
@@ -733,12 +802,8 @@ public abstract class ExternalCatalog
         if (StringUtils.isEmpty(dbName)) {
             return null;
         }
-        try {
-            makeSureInitialized();
-        } catch (Exception e) {
-            LOG.warn("failed to get db {} in catalog {}", dbName, name, e);
-            return null;
-        }
+        // Initialization errors do not establish that the requested database is absent.
+        makeSureInitialized();
 
         SessionContext sessionContext = SessionContext.current();
         if (shouldBypassDbNameCache(sessionContext)) {
@@ -818,7 +883,12 @@ public abstract class ExternalCatalog
         try {
             makeSureInitialized();
         } catch (Exception e) {
-            LOG.warn("failed to get db {} in catalog {}", dbId, name, e);
+            String diagnosticTrace = initErrorStackTrace(e);
+            if (diagnosticTrace != null) {
+                LOG.warn("failed to get db {} in catalog {}: {}", dbId, name, diagnosticTrace);
+            } else {
+                LOG.warn("failed to get db {} in catalog {}", dbId, name, e);
+            }
             return null;
         }
 
@@ -847,16 +917,14 @@ public abstract class ExternalCatalog
 
     @Override
     public void modifyCatalogProps(Map<String, String> props) {
-        catalogProperty.modifyCatalogProps(props);
         notifyPropertiesUpdated(props);
     }
 
     /**
-     * Apply property changes while atomically detaching the old access controller, but return its potentially
-     * blocking close operation to CatalogMgr so it can run after releasing the global catalog write lock.
+     * Apply properties and detach the old runtime under the catalog monitor. The returned action registers
+     * background resource/controller cleanup after CatalogMgr releases its write lock.
      */
-    public Runnable modifyCatalogPropsWithDeferredAccessControllerCleanup(Map<String, String> props) {
-        catalogProperty.modifyCatalogProps(props);
+    public Runnable modifyCatalogPropsWithDeferredResourceCleanup(Map<String, String> props) {
         return resetAfterPropertyUpdate(props, true);
     }
 
@@ -864,30 +932,15 @@ public abstract class ExternalCatalog
         catalogProperty.modifyCatalogProps(props);
     }
 
-    private void invalidateCachesAfterPropertyUpdate(Map<String, String> updatedProps) {
-        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
-        if (updatedProps.get(SCHEMA_CACHE_TTL_SECOND) != null) {
-            cacheMgr.removeCatalog(id);
-        } else {
-            cacheMgr.invalidateCatalog(id);
-        }
+    private Runnable resetAfterPropertyUpdate(Map<String, String> updatedProps,
+            boolean deferResourceCleanup) {
+        return resetToUninitialized(false, deferResourceCleanup,
+                () -> catalogProperty.modifyCatalogProps(updatedProps));
     }
 
-    private Runnable resetAfterPropertyUpdate(Map<String, String> updatedProps,
-            boolean deferAccessControllerCleanup) {
-        Runnable accessControllerCleanup = () -> { };
-        // Property and connector state may already have changed when reset fails, so cache invalidation is mandatory.
-        try {
-            accessControllerCleanup = resetToUninitialized(false, deferAccessControllerCleanup);
-        } finally {
-            try {
-                invalidateCachesAfterPropertyUpdate(updatedProps);
-            } catch (RuntimeException | Error e) {
-                accessControllerCleanup.run();
-                throw e;
-            }
-        }
-        return accessControllerCleanup;
+    private void retireMetadataCaches() {
+        // Remove this Env's FE runtime containers, rather than closing owners found by global catalog ID.
+        Env.getCurrentEnv().getExtMetaCacheMgr().removeCatalog(id, name);
     }
 
     public void rollBackCatalogProps(Map<String, String> props) {
@@ -904,37 +957,94 @@ public abstract class ExternalCatalog
 
     @Override
     public final void onClose() {
-        Runnable accessControllerCleanup = detachAccessController();
-        try {
-            closeResourcesQuietly("registered catalog");
-        } finally {
-            accessControllerCleanup.run();
+        Runnable cleanup;
+        synchronized (this) {
+            closed = true;
+            objectCreated = false;
+            initialized = false;
+            cleanup = detachRuntimeAndRetireCaches(() -> { });
         }
+        reclaimResources(cleanup);
+    }
+
+    // Caller holds this catalog's monitor. Child FileIO cleanup must precede connector/context close.
+    private Runnable detachRuntimeAndRetireCaches(Runnable updateProperties) {
+        Runnable accessControllerCleanup = detachAccessController();
+        Runnable retireConnectorCaches = captureConnectorCacheRetirement();
+        Runnable detachedResources = detachResources();
+        List<Runnable> cleanupStages = new ArrayList<>();
+        Runnable cleanup = () -> {
+            Throwable failure = null;
+            List<Runnable> stages = new ArrayList<>(cleanupStages);
+            stages.add(detachedResources);
+            stages.add(accessControllerCleanup);
+            for (Runnable stage : stages) {
+                try {
+                    stage.run();
+                } catch (Throwable e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else if (failure != e) {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+            if (failure != null) {
+                throw new IllegalStateException("Failed to reclaim detached catalog resources", failure);
+            }
+        };
+        try {
+            MetaCacheCleanup.runWithResourceReclaimer((description, child) -> cleanupStages.add(child), () -> {
+                // New connector construction must not see old catalog/group cache limits.
+                retireConnectorCaches.run();
+                retireMetadataCaches();
+                updateProperties.run();
+            });
+        } catch (RuntimeException | Error e) {
+            reclaimResources(cleanup);
+            throw e;
+        }
+        return cleanup;
     }
 
     @Override
     public final void onCreateFailure() {
-        closeResourcesQuietly("unregistered catalog");
-    }
-
-    private void closeResourcesQuietly(String lifecycleStage) {
+        // The unpublished instance cannot be reused by a query. Preserve synchronous creation-failure cleanup.
         try {
             closeResources();
         } catch (Throwable t) {
-            LOG.warn("Failed to close resources for {} {}", lifecycleStage, name, t);
+            LOG.warn("Failed to close resources for unregistered catalog {}", name, t);
         }
     }
 
+    private void reclaimResources(Runnable cleanup) {
+        ExternalResourceReclaimer.getInstance().submit("catalog " + id + " (" + name + ")", cleanup);
+    }
+
+    /** Capture before detaching fields; the default catalog has no connector-owned caches. */
+    protected Runnable captureConnectorCacheRetirement() {
+        return () -> { };
+    }
+
+    /** Detach under this catalog's monitor; the returned action must only touch the captured old instances. */
+    protected Runnable detachResources() {
+        ThreadPoolExecutor oldThreadPool = threadPoolWithPreAuth;
+        threadPoolWithPreAuth = null;
+        executionAuthenticator = null;
+        transactionManager = null;
+        return () -> {
+            if (oldThreadPool != null) {
+                ThreadPoolManager.shutdownExecutorService(oldThreadPool);
+            }
+        };
+    }
+
     protected void closeResources() {
-        if (threadPoolWithPreAuth != null) {
-            ThreadPoolManager.shutdownExecutorService(threadPoolWithPreAuth);
+        Runnable cleanup;
+        synchronized (this) {
+            cleanup = detachResources();
         }
-        if (null != executionAuthenticator) {
-            executionAuthenticator = null;
-        }
-        if (null != transactionManager) {
-            transactionManager = null;
-        }
+        cleanup.run();
     }
 
     private Runnable detachAccessController() {
@@ -1034,30 +1144,14 @@ public abstract class ExternalCatalog
         // When running ut, disable this check to make ut pass.
         // Because in ut, the database is not created in remote system.
         if (checkExists && (!FeConstants.runningUnitTest || this instanceof TestExternalCatalog)) {
-            try {
-                final String lookupLocalDbName = localDbName;
-                // Reuse the shared names lookup helper so existence checks follow the same miss-refresh policy.
-                Boolean exists = resolveDatabaseNameFromSnapshot(lookupLocalDbName, false,
-                        namesValue -> namesValue.containsLocalName(lookupLocalDbName) ? Boolean.TRUE : null);
-                if (!Boolean.TRUE.equals(exists)) {
-                    LOG.warn("Database {} does not exist in the remote system. Skipping initialization.",
-                            localDbName);
-                    return null;
-                }
-            } catch (RuntimeException e) {
-                // Handle "Found conflicting" exception explicitly
-                if (e.getMessage().contains(FOUND_CONFLICTING)) {
-                    LOG.error(e.getMessage());
-                    throw e; // Rethrow to let the caller handle this critical issue
-                } else {
-                    // Any errors other than name conflicts, we default to not finding the database
-                    LOG.warn("Failed to check db {} exist in remote system, ignore it.", localDbName, e);
-                    return null;
-                }
-            } catch (Exception e) {
-                // If connection failed, it will throw exception.
-                // ignore it and treat it as not exist.
-                LOG.warn("Failed to check db {} exist in remote system, ignore it.", localDbName, e);
+            // Authentication and connection failures must propagate; only a successful lookup can prove absence.
+            final String lookupLocalDbName = localDbName;
+            // Reuse the shared names lookup helper so existence checks follow the same miss-refresh policy.
+            Boolean exists = resolveDatabaseNameFromSnapshot(lookupLocalDbName, false,
+                    namesValue -> namesValue.containsLocalName(lookupLocalDbName) ? Boolean.TRUE : null);
+            if (!Boolean.TRUE.equals(exists)) {
+                LOG.warn("Database {} does not exist in the remote system. Skipping initialization.",
+                        localDbName);
                 return null;
             }
         }
@@ -1151,11 +1245,45 @@ public abstract class ExternalCatalog
         this.dbIdNameIndex = new IdNameIndex("external database");
     }
 
+    /** Fence cleanup observations across refreshes, including objects admitted by normal cache eviction. */
+    public void beginTableLookupRefresh() {
+        synchronized (this) {
+            activeTableLookupRefreshes++;
+            tableLookupRefreshGeneration++;
+        }
+    }
+
+    public void endTableLookupRefresh() {
+        synchronized (this) {
+            activeTableLookupRefreshes--;
+            tableLookupRefreshGeneration++;
+        }
+    }
+
+    OptionalLong observeTableLookupRefreshGeneration() {
+        synchronized (this) {
+            return activeTableLookupRefreshes == 0
+                    ? OptionalLong.of(tableLookupRefreshGeneration) : OptionalLong.empty();
+        }
+    }
+
+    long getTableLookupRefreshGeneration() {
+        return tableLookupRefreshGeneration;
+    }
+
+    /** Cache-only identity fence for a read through a retained database instance. */
+    public Optional<FeMetaCacheEntry.Observation> observeDatabase(ExternalDatabase<?> database) {
+        if (!initialized || databases == null) {
+            return Optional.empty();
+        }
+        return databases.observe(database.getFullName(), database);
+    }
+
     public void addDatabaseForTest(ExternalDatabase<? extends ExternalTable> db) {
         buildMetaCache();
         // Test helpers only seed object/id state and keep names cache cold unless the test fills it explicitly.
         dbIdNameIndex.checkCanPut(db.getId(), db.getFullName());
-        databases.computeAndRun(
+        databases.computeAfterValidation(
                 db.getFullName(),
                 (ignored, current) -> db,
                 () -> dbIdNameIndex.put(db.getId(), db.getFullName()));
@@ -1285,6 +1413,27 @@ public abstract class ExternalCatalog
 
     public void registerDatabaseFromEvent(String remoteDbName, String localDbName) {
         throw new NotImplementedException("registerDatabaseFromEvent not implemented");
+    }
+
+    /**
+     * Whether the database list of this catalog keeps the remote database: information_schema and mysql always, the
+     * others as include_database_list and exclude_database_list allow. A database that an event announces is added
+     * only when it is.
+     */
+    protected boolean isDatabaseListed(String remoteDbName) {
+        return isDatabaseListed(remoteDbName, getIncludeDatabaseMap(), getExcludeDatabaseMap());
+    }
+
+    private static boolean isDatabaseListed(String remoteDbName, Map<String, Boolean> includeDatabaseMap,
+            Map<String, Boolean> excludeDatabaseMap) {
+        if (remoteDbName.equals(InfoSchemaDb.DATABASE_NAME) || remoteDbName.equals(MysqlDb.DATABASE_NAME)) {
+            return true;
+        }
+        // Exclude database map take effect with higher priority over include database map
+        if (!excludeDatabaseMap.isEmpty() && excludeDatabaseMap.containsKey(remoteDbName)) {
+            return false;
+        }
+        return includeDatabaseMap.isEmpty() || includeDatabaseMap.containsKey(remoteDbName);
     }
 
     protected Map<String, Boolean> getIncludeDatabaseMap() {
@@ -1501,25 +1650,35 @@ public abstract class ExternalCatalog
         buildMetaCache();
         long dbId = db.getId();
         // Reject a pre-existing identity conflict before names/object caches can publish partial new state.
-        // The final put remains inside computeAndRun to keep the ID side effect ordered with object invalidation.
         dbIdNameIndex.checkCanPut(dbId, localDbName);
         // Runtime incremental events only maintain names and object entries that are already hot. The ID map is a
         // lightweight lookup index and must always track registered objects so normal by-ID lookup can load on demand.
         // By default, incremental updates keep cold names/object cache entries cold.
         // forceUpdateCacheState is only for paths that intentionally populate those cold entries.
-        if (forceUpdateCacheState) {
-            databaseNames.compute("", (ignored, current) ->
-                    (current == null ? NameCacheValue.empty() : current).withName(remoteDbName, localDbName));
-        } else {
-            // Keep a cold names entry cold, but still advance its generation so an in-flight pre-event load cannot
-            // publish a stale snapshot after this incremental update.
-            databaseNames.compute("", (ignored, current) ->
-                    current == null ? null : current.withName(remoteDbName, localDbName));
-        }
-        databases.computeAndRun(
-                localDbName,
-                (ignored, current) -> (forceUpdateCacheState || current != null) ? db : null,
-                () -> dbIdNameIndex.put(dbId, localDbName));
+        AtomicBoolean objectEntryUpdated = new AtomicBoolean();
+        databaseNames.computeAfterValidation(
+                "",
+                (ignored, current) -> {
+                    if (forceUpdateCacheState) {
+                        return (current == null ? NameCacheValue.empty() : current)
+                                .withName(remoteDbName, localDbName);
+                    }
+                    // Keep a cold names entry cold, but still advance its generation so an in-flight pre-event load
+                    // can not publish a stale snapshot after this incremental update.
+                    return current == null ? null : current.withName(remoteDbName, localDbName);
+                },
+                () -> {
+                    // The outer names CAS may retry after this object step succeeds. Do not replay the object
+                    // ownership change: a later lookup may already have published and returned a newer object.
+                    if (objectEntryUpdated.get()) {
+                        return;
+                    }
+                    databases.computeWithCommitAction(
+                            localDbName,
+                            (ignored, current) -> (forceUpdateCacheState || current != null) ? db : null,
+                            () -> dbIdNameIndex.put(dbId, localDbName));
+                    objectEntryUpdated.set(true);
+                });
     }
 
     protected void invalidateDatabaseCache(String localDbName) {
@@ -1776,5 +1935,12 @@ public abstract class ExternalCatalog
         makeSureInitialized();
         Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
         throw new DdlException("Reorder columns operation is not supported for catalog: " + getName());
+    }
+
+    @Override
+    public void updateTableProperties(TableIf dorisTable, Map<String, String> properties) throws UserException {
+        makeSureInitialized();
+        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
+        throw new DdlException("Update table properties operation is not supported for catalog: " + getName());
     }
 }

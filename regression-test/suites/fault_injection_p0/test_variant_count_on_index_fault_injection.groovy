@@ -16,6 +16,7 @@
 // under the License.
 
 suite("test_variant_count_on_index_fault_injection", "p0, nonConcurrent") {
+    def variantV2Function = "parse_to_variant"
     def tbl = "test_variant_count_on_index_tbl"
 
     def toInt = { v -> Integer.parseInt(v.toString()) }
@@ -29,13 +30,14 @@ suite("test_variant_count_on_index_fault_injection", "p0, nonConcurrent") {
     sql "set experimental_enable_nereids_planner = true"
     sql "set enable_fallback_to_original_planner = false"
     sql "set inverted_index_skip_threshold = 0"
-    sql "set default_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_doc_mode = false"
+    sql "set debug_variant_doc_materialization_min_rows = 0"
 
     sql """
         CREATE TABLE ${tbl} (
             k INT,
-            v  VARIANT<'c':bigint, PROPERTIES("variant_max_subcolumns_count"="0")> NOT NULL,
-            v2 VARIANT<PROPERTIES("variant_max_subcolumns_count"="0")> NOT NULL,
+            v  VARIANT<'c':bigint, PROPERTIES("variant_max_subcolumns_count" = "2048")> NOT NULL,
+            v2 VARIANT<PROPERTIES("variant_max_subcolumns_count" = "2048")> NOT NULL,
             INDEX idx_v(v) USING INVERTED PROPERTIES("parser" = "english") COMMENT '',
             INDEX idx_v2(v2) USING INVERTED PROPERTIES("parser" = "english") COMMENT '',
             INDEX idx_v_c(v) USING INVERTED PROPERTIES("field_pattern" = "c")
@@ -50,11 +52,11 @@ suite("test_variant_count_on_index_fault_injection", "p0, nonConcurrent") {
 
     sql """
         INSERT INTO ${tbl} VALUES
-            (1, '{"a":"hello","b":"world","c":1}', '{"b":"foo"}'),
-            (2, '{"a":"hello","b":"world","c":2}', '{"b":"world"}'),
-            (3, '{"a":"hello","b":"xxx","c":1}',   '{"c":1}'),
-            (4, '{"a":"xxx","b":"world","c":3}',  '{"b":"bar"}'),
-            (5, '{"a":"hello hello","b":"world world","c":1}', '{"b":"baz"}');
+            (1, ${variantV2Function}('{"a":"hello","b":"world","c":1}'), ${variantV2Function}('{"b":"foo"}')),
+            (2, ${variantV2Function}('{"a":"hello","b":"world","c":2}'), ${variantV2Function}('{"b":"world"}')),
+            (3, ${variantV2Function}('{"a":"hello","b":"xxx","c":1}'),   ${variantV2Function}('{"c":1}')),
+            (4, ${variantV2Function}('{"a":"xxx","b":"world","c":3}'),  ${variantV2Function}('{"b":"bar"}')),
+            (5, ${variantV2Function}('{"a":"hello hello","b":"world world","c":1}'), ${variantV2Function}('{"b":"baz"}'));
     """
 
     sql "sync"

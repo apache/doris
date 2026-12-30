@@ -37,11 +37,11 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.AuditSqlRedactor.RedactedCommand;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
-import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -119,6 +119,10 @@ public class TableQueryPlanAction extends RestBaseController {
 
         try {
             String postContent = HttpUtils.getBody(request);
+            if ("true".equals(request.getParameter("forward")) && checkForwardToMaster(request)) {
+                // Use POST internally so forwarding a GET request preserves the SQL body.
+                return forwardToMaster(request, postContent, "POST");
+            }
             // may be these common validate logic should be moved to one base class
             if (Strings.isNullOrEmpty(postContent)) {
                 return ResponseEntityBuilder.badRequest("POST body must contains [sql] root object");
@@ -373,6 +377,8 @@ public class TableQueryPlanAction extends RestBaseController {
                 .setReturnRows(ctx.getReturnRows())
                 .setSpillWriteBytesToLocalStorage(0)
                 .setSpillReadBytesFromLocalStorage(0)
+                .setSpillWriteBytesToRemoteStorage(0)
+                .setSpillReadBytesFromRemoteStorage(0)
                 .setScanBytesFromLocalStorage(0)
                 .setScanBytesFromRemoteStorage(0)
                 .setFuzzyVariables("")
@@ -398,31 +404,31 @@ public class TableQueryPlanAction extends RestBaseController {
 
         boolean isSyntaxErr = ctx.getState().getStateType() == QueryState.MysqlStateType.ERR
                 && ctx.getState().getErrType() == QueryState.ErrType.SYNTAX_PARSE_ERR;
-        String encryptSql = isSyntaxErr ? "Syntax Error" : origStmt;
-        if (isSyntaxErr) {
-            auditEventBuilder.setErrorMessage("Syntax Error");
-        }
         // We put origin query stmt at the end of audit log, for parsing the log more convenient.
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-        if ((logicalPlan instanceof NeedAuditEncryption)) {
-            encryptSql = ((NeedAuditEncryption) logicalPlan).geneEncryptionSQL(origStmt);
-        }
+        RedactedCommand redacted = isSyntaxErr ? new RedactedCommand("Syntax Error", false)
+                : AuditLogHelper.redactParsedSql(origStmt, (LogicalPlanAdapter) parsedStmt);
 
         int maxLen = GlobalVariable.auditPluginMaxSqlLength;
-        encryptSql = AuditLogHelper.truncateByBytes(encryptSql, maxLen,
-                " ... /* truncated. audit_plugin_max_sql_length=" + maxLen + " */");
-        auditEventBuilder.setStmt(encryptSql);
+        auditEventBuilder.setStmt(AuditLogHelper.truncateByBytes(redacted.sql(), maxLen,
+                " ... /* truncated. audit_plugin_max_sql_length=" + maxLen + " */"));
 
+        boolean failed = ctx.getState().getStateType() == QueryState.MysqlStateType.ERR;
         if (!Env.getCurrentEnv().isMaster()) {
             StmtExecutor executor = ctx.getExecutor();
             if (executor != null && executor.isForwardToMaster()) {
                 auditEventBuilder.setState(executor.getProxyStatus());
                 int proxyStatusCode = executor.getProxyStatusCode();
                 if (proxyStatusCode != 0) {
+                    failed = true;
                     auditEventBuilder.setErrorCode(proxyStatusCode);
                     auditEventBuilder.setErrorMessage(executor.getProxyErrMsg());
                 }
             }
+        }
+        if (isSyntaxErr) {
+            auditEventBuilder.setErrorMessage("Syntax Error");
+        } else if (failed && redacted.hasCredentials()) {
+            auditEventBuilder.setErrorMessage("Statement failed (credential details redacted)");
         }
         AuditEvent event = auditEventBuilder.build();
         Env.getCurrentEnv().getWorkloadRuntimeStatusMgr().submitFinishQueryToAudit(event);

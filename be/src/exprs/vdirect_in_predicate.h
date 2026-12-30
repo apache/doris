@@ -69,9 +69,7 @@ public:
     Status open(RuntimeState* state, VExprContext* context,
                 FunctionContext::FunctionStateScope scope) override {
         DCHECK(_prepare_finished);
-        RETURN_IF_ERROR(VExpr::open(state, context, scope));
-        _open_finished = true;
-        return Status::OK();
+        return VExpr::open(state, context, scope);
     }
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
@@ -258,6 +256,7 @@ private:
             RETURN_RAW_FIXED_SIZE(TYPE_DATETIME);
             RETURN_RAW_FIXED_SIZE(TYPE_DATEV2);
             RETURN_RAW_FIXED_SIZE(TYPE_DATETIMEV2);
+            RETURN_RAW_FIXED_SIZE(TYPE_TIMESTAMP_NS);
             RETURN_RAW_FIXED_SIZE(TYPE_TIMESTAMPTZ);
             RETURN_RAW_FIXED_SIZE(TYPE_TIMEV2);
             RETURN_RAW_FIXED_SIZE(TYPE_DECIMAL32);
@@ -267,6 +266,7 @@ private:
             RETURN_RAW_FIXED_SIZE(TYPE_DECIMAL256);
             RETURN_RAW_FIXED_SIZE(TYPE_IPV4);
             RETURN_RAW_FIXED_SIZE(TYPE_IPV6);
+            RETURN_RAW_FIXED_SIZE(TYPE_UUID);
 #undef RETURN_RAW_FIXED_SIZE
         default:
             return 0;

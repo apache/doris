@@ -55,6 +55,7 @@
 #include "service/http/action/health_action.h"
 #include "service/http/action/http_stream.h"
 #include "service/http/action/jeprofile_actions.h"
+#include "service/http/action/jni_plugin_status_action.h"
 #include "service/http/action/load_channel_action.h"
 #include "service/http/action/load_stream_action.h"
 #include "service/http/action/meta_action.h"
@@ -67,6 +68,7 @@
 #include "service/http/action/report_action.h"
 #include "service/http/action/reset_rpc_channel_action.h"
 #include "service/http/action/restore_tablet_action.h"
+#include "service/http/action/rotate_http_token_action.h"
 #include "service/http/action/show_hotspot_action.h"
 #include "service/http/action/show_nested_index_file_action.h"
 #include "service/http/action/shrink_mem_action.h"
@@ -244,6 +246,12 @@ Status HttpService::start() {
     _ev_http_server->register_handler(HttpMethod::GET, "/api/dictionary_status",
                                       dict_status_action);
 
+    // register Java plugin status action
+    JniPluginStatusAction* jni_plugin_status_action = _pool.add(
+            new JniPluginStatusAction(_env, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN));
+    _ev_http_server->register_handler(HttpMethod::GET, "/api/jni_plugin_status",
+                                      jni_plugin_status_action);
+
     // register metrics
     {
         auto* action =
@@ -263,6 +271,10 @@ Status HttpService::start() {
     ConfigAction* show_config_action =
             _pool.add(new ConfigAction(ConfigActionType::SHOW_CONFIG, _env));
     _ev_http_server->register_handler(HttpMethod::GET, "/api/show_config", show_config_action);
+
+    RotateHttpTokenAction* rotate_http_token_action = _pool.add(new RotateHttpTokenAction());
+    _ev_http_server->register_handler(HttpMethod::POST, "/api/rotate_http_token",
+                                      rotate_http_token_action);
 
     // 3 check action
     CheckRPCChannelAction* check_rpc_channel_action = _pool.add(

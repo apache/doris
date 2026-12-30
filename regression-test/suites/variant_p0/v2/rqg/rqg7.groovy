@@ -18,8 +18,6 @@
 import org.apache.doris.regression.util.SqlUtils
 
 suite("rqg7", "p0,nonConcurrent") {
-    setFeConfigTemporary([enable_variant_v2: true]) {
-        assertTrue(getFeConfig("enable_variant_v2").toBoolean())
         StringBuilder sqlBuilder = new StringBuilder()
         sqlBuilder.append($/
 
@@ -31,7 +29,7 @@ set enable_decimal256 = true;
 DROP DATABASE IF EXISTS `runtime_filter_type_data_id_750002`;
 CREATE DATABASE `runtime_filter_type_data_id_750002`;
 USE `runtime_filter_type_data_id_750002`;
-set default_variant_enable_doc_mode = false;
+set debug_variant_enable_doc_mode = false;
 
 DROP TABLE IF EXISTS `table_100_undef_partitions2_keys3_properties4_distributed_by5`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
@@ -387,5 +385,5 @@ SELECT  CAST(table2 . var['col_ipv4_undef_signed'] AS ipv4) as v1,  CAST(table1 
         if (!exceptions.isEmpty()) {
             throw new IllegalStateException("exceptions : ${exceptions}")
         }
-    }
+
 }

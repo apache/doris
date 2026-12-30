@@ -21,6 +21,7 @@ suite("test_pythonudtf_io_patterns_module") {
     
     def pyPath = """${context.file.parent}/udtf_scripts/pyudtf.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python zip path: ${pyPath}".toString())
     
@@ -37,6 +38,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.one_to_one",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -75,6 +78,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.one_to_many",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -113,6 +118,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.one_to_zero",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -151,6 +158,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.one_to_variable",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -194,6 +203,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.aggregate_pattern",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -234,6 +245,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.explosive",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -273,6 +286,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.conditional",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -311,6 +326,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.all_or_nothing",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -353,6 +370,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.empty_input",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """
@@ -388,6 +407,8 @@ suite("test_pythonudtf_io_patterns_module") {
             "file" = "file://${pyPath}",
             "symbol" = "pyudtf_module.io_patterns_udtf.batch_process",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "runtime_version" = "${runtime_version}"
         );
         """

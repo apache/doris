@@ -21,6 +21,7 @@ suite("test_pythonudaf_window_advanced_module") {
     
     def pyPath = """${context.file.parent}/udaf_scripts/pyudaf.zip"""
     scp_udf_file_to_all_be(pyPath)
+    scp_udf_file_to_all_fe(pyPath)
     def runtime_version = getPythonUdfRuntimeVersion()
     log.info("Python zip path: ${pyPath}".toString())
     
@@ -72,6 +73,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.MovingAvgUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -88,6 +91,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.WindowStdDevUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -104,6 +109,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.LastValueUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -120,6 +127,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.WindowMinUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -133,6 +142,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.WindowMaxUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -332,6 +343,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.Percentile50UDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );
@@ -384,6 +397,8 @@ suite("test_pythonudaf_window_advanced_module") {
             "file" = "file://${pyPath}",
             "symbol" = "window_udaf.MovingAvgUDAF",
             "type" = "PYTHON_UDF",
+            "auto_suspend" = "0",
+            "pool_size" = "1",
             "always_nullable" = "true",
             "runtime_version" = "${runtime_version}"
         );

@@ -31,11 +31,13 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.MetaCacheCleanup;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
 import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
-import org.apache.doris.datasource.metacache.CacheSpec;
+import org.apache.doris.datasource.metacache.FeMetaCacheEntry;
 import org.apache.doris.datasource.metacache.IdNameIndex;
-import org.apache.doris.datasource.metacache.MetaCacheEntry;
 import org.apache.doris.datasource.metacache.NameCacheValue;
 import org.apache.doris.datasource.test.TestExternalDatabase;
 import org.apache.doris.persist.gson.GsonPostProcessable;
@@ -57,8 +59,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -87,10 +91,9 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     protected long lastUpdateTime;
     protected ExternalCatalog extCatalog;
 
-    private MetaCacheEntry<String, NameCacheValue> tableNames;
-    private MetaCacheEntry<String, T> tables;
+    private FeMetaCacheEntry<String, NameCacheValue> tableNames;
+    private FeMetaCacheEntry<String, T> tables;
     private transient IdNameIndex tableIdNameIndex = new IdNameIndex("external table");
-
     private volatile boolean isInitializing = false;
 
     /**
@@ -169,13 +172,13 @@ public abstract class ExternalDatabase<T extends ExternalTable>
                 Config.external_cache_expire_time_seconds_after_access,
                 1);
         // Build one immutable names snapshot so list and lower-case index share the same cache version.
-        tableNames = new MetaCacheEntry<>(
+        tableNames = new FeMetaCacheEntry<>(
                 name + ".table_names",
                 ignored -> NameCacheValue.of(listTableNames()),
                 namesSpec,
                 Env.getCurrentEnv().getExtMetaCacheMgr().commonRefreshExecutor(),
                 true,
-                MetaCacheEntry.singleKeyStripeCount());
+                FeMetaCacheEntry.singleKeyStripeCount());
 
         CacheSpec objectSpec = CacheSpec.of(
                 true,
@@ -183,7 +186,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
                 Math.max(Config.max_meta_object_cache_num, 1));
         // Keep table object entries on the normal manual-miss/refresh path because they do not need
         // the database-level reset callback used by catalog object caches.
-        tables = new MetaCacheEntry<>(
+        tables = new FeMetaCacheEntry<>(
                 name + ".tables",
                 localTableName -> buildTableForInit(
                         null,
@@ -195,7 +198,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
                 objectSpec,
                 Env.getCurrentEnv().getExtMetaCacheMgr().commonRefreshExecutor(),
                 false,
-                MetaCacheEntry.defaultObjectStripeCount());
+                FeMetaCacheEntry.defaultObjectStripeCount());
     }
 
     private List<Pair<String, String>> listTableNames() {
@@ -283,6 +286,9 @@ public abstract class ExternalDatabase<T extends ExternalTable>
                             localTableName, this.name);
                     return null;
                 }
+            } catch (DorisConnectorException e) {
+                // Authentication and transport errors must not be reported as a missing table.
+                throw e;
             } catch (RuntimeException e) {
                 // Handle "Found conflicting" exception explicitly
                 if (e.getMessage().contains(ExternalCatalog.FOUND_CONFLICTING)) {
@@ -317,8 +323,10 @@ public abstract class ExternalDatabase<T extends ExternalTable>
             }
         }
 
-        // Step 4: Build and return the table instance using the resolved names and other parameters
-        return buildTableInternal(remoteTableName, localTableName, tblId, catalog, db);
+        // A successful object reload is a metadata refresh even if the caller never requests its schema.
+        T table = buildTableInternal(remoteTableName, localTableName, tblId, catalog, db);
+        table.setUpdateTime(System.currentTimeMillis());
+        return table;
     }
 
     protected abstract T buildTableInternal(String remoteTableName, String localTableName, long tblId,
@@ -344,6 +352,78 @@ public abstract class ExternalDatabase<T extends ExternalTable>
             return Optional.empty();
         }
         return Optional.ofNullable(tables.getIfPresent(tableName));
+    }
+
+    /**
+     * Captures only a shared base table with a matching retained names snapshot. Guard order is catalog DB,
+     * table names, then table object, matching incremental name/object publication. No remote load is performed.
+     */
+    public Optional<Runnable> observeTableLookup(ExternalTable table, Runnable invalidateMetadata) {
+        if (!initialized || extCatalog.shouldBypassSchemaCache(SessionContext.current())) {
+            return Optional.empty();
+        }
+        NameCacheValue names = getTableNamesValue(false);
+        if (names == null) {
+            return Optional.empty();
+        }
+        String currentRemote = names.remoteNameOfLocalName(table.getName());
+        if (currentRemote != null && !table.getRemoteName().equals(currentRemote)) {
+            return Optional.empty();
+        }
+        if (currentRemote == null && (isStoredTableNamesLowerCase() || isTableNamesCaseInsensitive())) {
+            String foldedName = table.getName().toLowerCase(Locale.ROOT);
+            // A refreshed list can omit an old hot object. Permit its cleanup unless a current alias
+            // owns the same logical name; the names/object observations below fence later publication.
+            if (names.localNames().stream().anyMatch(
+                            local -> local.toLowerCase(Locale.ROOT).equals(foldedName))) {
+                return Optional.empty();
+            }
+        }
+        long lookupGeneration;
+        OptionalLong metadataGeneration;
+        synchronized (extCatalog) {
+            OptionalLong catalogGeneration = extCatalog.observeTableLookupRefreshGeneration();
+            if (!catalogGeneration.isPresent()) {
+                return Optional.empty();
+            }
+            lookupGeneration = catalogGeneration.getAsLong();
+            metadataGeneration = table.observeMetadataRefreshGeneration();
+        }
+        if (!metadataGeneration.isPresent()) {
+            return Optional.empty();
+        }
+        long metadataRefreshGeneration = metadataGeneration.getAsLong();
+        return extCatalog.observeDatabase(this).flatMap(database ->
+                tableNames.observe("", names).flatMap(membership ->
+                        tables.observe(table.getName(), table).map(object -> () -> MetaCacheCleanup.runDeferred(() -> {
+                            // Catalog reset/connector replacement holds this monitor too. Only local invalidation
+                            // runs here; remote reads happened before entering this guarded commit.
+                            synchronized (extCatalog) {
+                                if (!initialized || !extCatalog.isInitialized()
+                                        || extCatalog.getTableLookupRefreshGeneration() != lookupGeneration
+                                        || table.getMetadataRefreshGeneration() != metadataRefreshGeneration
+                                        || Env.getCurrentEnv().getCatalogMgr().getCatalog(extCatalog.getId())
+                                                != extCatalog) {
+                                    return;
+                                }
+                                database.runIfCurrent(() -> membership.invalidateIfCurrent(
+                                        () -> object.runIfCurrent(() -> {
+                                            invalidateMetadata.run();
+                                            return true;
+                                        }),
+                                        () -> {
+                                            // Retire names before fencing object loads: a numeric reader may have
+                                            // captured its name already and begun loading through the old snapshot.
+                                            if (isStoredTableNamesLowerCase() || isTableNamesCaseInsensitive()) {
+                                                tables.invalidateAllAndRun(() ->
+                                                        tableIdNameIndex.removeNamesMatching(table.getName(), true));
+                                            } else {
+                                                tables.invalidateKeyAndRun(table.getName(),
+                                                        () -> tableIdNameIndex.removeName(table.getName()));
+                                            }
+                                        }));
+                            }
+                        }))));
     }
 
     /**
@@ -543,6 +623,10 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         }
         long expectedTableId = Util.genIdByName(extCatalog.getName(), name, finalName);
         tableIdNameIndex.checkCanPut(expectedTableId, finalName);
+        return getTableAndPublishId(finalName);
+    }
+
+    private T getTableAndPublishId(String finalName) {
         return tables.getAndRunIfCurrent(
                 finalName,
                 (localTableName, table) -> !localTableName.equals(tableIdNameIndex.getName(table.getId())),
@@ -696,25 +780,35 @@ public abstract class ExternalDatabase<T extends ExternalTable>
             boolean forceUpdateCacheState) {
         buildMetaCache();
         // Reject a pre-existing identity conflict before names/object caches can publish partial new state.
-        // The final put remains inside computeAndRun to keep the ID side effect ordered with object invalidation.
         tableIdNameIndex.checkCanPut(table.getId(), localTableName);
         // Runtime incremental events only maintain names and object entries that are already hot. The ID map is a
         // lightweight lookup index and must always track registered objects so normal by-ID lookup can load on demand.
         // By default, incremental updates keep cold names/object cache entries cold.
         // forceUpdateCacheState is only for paths that intentionally populate those cold entries.
-        if (forceUpdateCacheState) {
-            tableNames.compute("", (ignored, current) ->
-                    (current == null ? NameCacheValue.empty() : current).withName(remoteTableName, localTableName));
-        } else {
-            // Keep a cold names entry cold, but still advance its generation so an in-flight pre-event load cannot
-            // publish a stale snapshot after this incremental update.
-            tableNames.compute("", (ignored, current) ->
-                    current == null ? null : current.withName(remoteTableName, localTableName));
-        }
-        tables.computeAndRun(
-                localTableName,
-                (ignored, current) -> (forceUpdateCacheState || current != null) ? table : null,
-                () -> tableIdNameIndex.put(table.getId(), localTableName));
+        AtomicBoolean objectEntryUpdated = new AtomicBoolean();
+        tableNames.computeAfterValidation(
+                "",
+                (ignored, current) -> {
+                    if (forceUpdateCacheState) {
+                        return (current == null ? NameCacheValue.empty() : current)
+                                .withName(remoteTableName, localTableName);
+                    }
+                    // Keep a cold names entry cold, but still advance its generation so an in-flight pre-event load
+                    // can not publish a stale snapshot after this incremental update.
+                    return current == null ? null : current.withName(remoteTableName, localTableName);
+                },
+                () -> {
+                    // The outer names CAS may retry after this object step succeeds. Do not replay the object
+                    // ownership change: a later lookup may already have published a newer object.
+                    if (objectEntryUpdated.get()) {
+                        return;
+                    }
+                    tables.computeWithCommitAction(
+                            localTableName,
+                            (ignored, current) -> (forceUpdateCacheState || current != null) ? table : null,
+                            () -> tableIdNameIndex.put(table.getId(), localTableName));
+                    objectEntryUpdated.set(true);
+                });
     }
 
     protected void invalidateTableCache(String localTableName) {
@@ -732,14 +826,35 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         }
     }
 
+    /** Refreshes table membership and lookup identity without loading remote metadata. */
+    public void invalidateTableLookup(String tableName) {
+        if (!isInitialized()) {
+            return;
+        }
+        // Folding or comparing local names without case can hide another retained remote spelling.
+        // Fence every object/ID load in this database when refreshing that lookup identity.
+        if (isStoredTableNamesLowerCase() || isTableNamesCaseInsensitive()) {
+            tableNames.invalidateAll();
+            tables.invalidateAllAndRun(() -> tableIdNameIndex.removeNamesMatching(tableName, true));
+            return;
+        }
+        String localTableName = resolveTableNameForInvalidation(tableName);
+        try {
+            invalidateTableCache(localTableName);
+        } finally {
+            resetMetaCacheNames();
+        }
+    }
+
     private void invalidateAllTableCache() {
         if (tableNames != null) {
             tableNames.invalidateAll();
         }
         if (tables != null) {
-            tables.invalidateAll();
+            tables.invalidateAllAndRun(tableIdNameIndex::clear);
+        } else {
+            tableIdNameIndex.clear();
         }
-        tableIdNameIndex.clear();
     }
 
     @Override
@@ -749,7 +864,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         if (tableName == null) {
             return null;
         }
-        return tables.get(tableName);
+        return getTableAndPublishId(tableName);
     }
 
     public long getLastUpdateTime() {
@@ -894,7 +1009,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         buildMetaCache();
         // Test helpers only seed object/id state and keep names cache cold unless the test fills it explicitly.
         tableIdNameIndex.checkCanPut(tbl.getId(), tbl.getName());
-        tables.computeAndRun(
+        tables.computeAfterValidation(
                 tbl.getName(),
                 (ignored, current) -> tbl,
                 () -> tableIdNameIndex.put(tbl.getId(), tbl.getName()));

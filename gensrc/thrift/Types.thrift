@@ -102,7 +102,12 @@ enum TPrimitiveType {
   UINT64 = 41,  // only used in BE to represent offsets
   FIXED_LENGTH_OBJECT = 42 // only used in BE to represent fixed-length object
   VARBINARY = 43, // represent varbinary type
-  TIMESTAMPTZ = 44 //  timestamp with time zone
+  TIMESTAMPTZ = 44, // timestamp with time zone
+  TIMESTAMP_NS = 45, // signed nanoseconds since the Unix epoch
+  UUID = 46,
+  FILE = 47,
+  GEOMETRY = 48,
+  GEOGRAPHY = 49
 }
 
 enum TTypeNodeType {
@@ -111,6 +116,8 @@ enum TTypeNodeType {
     MAP = 2,
     STRUCT = 3,
     VARIANT = 4,
+    FILE = 5,
+    AGG_STATE = 6,
 }
 
 enum TStorageBackendType {
@@ -149,6 +156,10 @@ struct TScalarType {
     6: optional bool variant_enable_doc_mode = false;
     // Execution-only ColumnVariantV2 marker. Table metadata never sets this field.
     7: optional bool variant_is_v2 = false;
+    // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+    8: optional string spatial_crs;
+    // Only set for Iceberg GEOGRAPHY type.
+    9: optional string spatial_algorithm;
 }
 
 // Represents a field in a STRUCT type.
@@ -165,7 +176,7 @@ struct TTypeNode {
     // only set for scalar types
     2: optional TScalarType scalar_type
 
-    // only used for structs; has struct_fields.size() corresponding child types
+    // used for STRUCT and FILE; has struct_fields.size() corresponding child types
     3: optional list<TStructField> struct_fields
 
     // old version used for array
@@ -173,6 +184,7 @@ struct TTypeNode {
 
     // update for map/struct type
     5: optional list<bool> contains_nulls
+    6: optional TAggStateSignature &agg_state
 }
 
 // A flattened representation of a tree of column types obtained by depth-first
@@ -191,6 +203,14 @@ struct TTypeDesc {
     5: optional bool result_is_nullable
     6: optional string function_name
     7: optional i32 be_exec_version
+}
+
+struct TAggStateSignature {
+    1: optional string function_name
+    2: optional list<TTypeDesc> sub_types
+    3: optional bool result_is_nullable
+    4: optional i32 be_exec_version
+    5: optional TTypeDesc result_type
 }
 
 enum TAggregationType {
@@ -280,6 +300,14 @@ enum TRuntimeFilterMode {
   GLOBAL = 3
 }
 
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
+}
+
 struct TColumnType {
   1: required TPrimitiveType type
   // Only set if type == CHAR_ARRAY
@@ -289,6 +317,10 @@ struct TColumnType {
   5: optional i32 scale
   6: optional i32 variant_max_subcolumns_count = 0;
   7: optional bool variant_enable_doc_mode = false;
+  // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+  8: optional string spatial_crs;
+  // Only set for Iceberg GEOGRAPHY type.
+  9: optional string spatial_algorithm;
 }
 
 // A TNetworkAddress is the standard host, port representation of a
@@ -418,6 +450,12 @@ struct TFunction {
   17: optional TDictFunction dict_function
   18: optional string runtime_version
   19: optional string function_code
+  20: optional i32 pool_size = 3
+  21: optional i64 auto_suspend = 14400 // idle timeout in seconds; -1 disables suspension
+
+  // New FE sends true for Python functions; absent fields preserve the legacy DATETIME mapping.
+  // Keep this field id reserved after removing the compatibility option.
+  2000: optional bool enable_python_udf_arrow_time_v2 = false
 }
 
 enum TJdbcOperation {
@@ -525,107 +563,6 @@ struct TJavaUdfExecutorCtorParams {
   15: optional i64 output_array_string_offsets_ptr
 }
 
-// Contains all interesting statistics from a single 'memory pool' in the JVM.
-// All numeric values are measured in bytes.
-struct TJvmMemoryPool {
-  // Memory committed by the operating system to this pool (i.e. not just virtual address
-  // space)
-  1: required i64 committed
-
-  // The initial amount of memory committed to this pool
-  2: required i64 init
-
-  // The maximum amount of memory this pool will use.
-  3: required i64 max
-
-  // The amount of memory currently in use by this pool (will be <= committed).
-  4: required i64 used
-
-  // Maximum committed memory over time
-  5: required i64 peak_committed
-
-  // Should be always == init
-  6: required i64 peak_init
-
-  // Peak maximum memory over time (usually will not change)
-  7: required i64 peak_max
-
-  // Peak consumed memory over time
-  8: required i64 peak_used
-
-  // Name of this pool, defined by the JVM
-  9: required string name
-}
-
-// Response from JniUtil::GetJvmMemoryMetrics()
-struct TGetJvmMemoryMetricsResponse {
-  // One entry for every pool tracked by the Jvm, plus a synthetic aggregate pool called
-  // 'total'
-  1: required list<TJvmMemoryPool> memory_pools
-
-  // Metrics from JvmPauseMonitor, measuring how much time is spend
-  // pausing, presumably because of Garbage Collection. These
-  // names are consistent with Hadoop's metric names.
-  2: required i64 gc_num_warn_threshold_exceeded
-  3: required i64 gc_num_info_threshold_exceeded
-  4: required i64 gc_total_extra_sleep_time_millis
-
-  // Metrics for JVM Garbage Collection, from the management beans;
-  // these are cumulative across all types of GCs.
-  5: required i64 gc_count
-  6: required i64 gc_time_millis
-}
-
-// Contains information about a JVM thread
-struct TJvmThreadInfo {
-  // Summary of a JVM thread. Includes stacktraces, locked monitors
-  // and synchronizers.
-  1: required string summary
-
-  // The total CPU time for this thread in nanoseconds
-  2: required i64 cpu_time_in_ns
-
-  // The CPU time that this thread has executed in user mode in nanoseconds
-  3: required i64 user_time_in_ns
-
-  // The number of times this thread blocked to enter or reenter a monitor
-  4: required i64 blocked_count
-
-  // Approximate accumulated elapsed time (in milliseconds) that this thread has blocked
-  // to enter or reenter a monitor
-  5: required i64 blocked_time_in_ms
-
-  // True if this thread is executing native code via the Java Native Interface (JNI)
-  6: required bool is_in_native
-}
-
-// Request to get information about JVM threads
-struct TGetJvmThreadsInfoRequest {
-  // If set, return complete info about JVM threads. Otherwise, return only
-  // the total number of live JVM threads.
-  1: required bool get_complete_info
-}
-
-struct TGetJvmThreadsInfoResponse {
-  // The current number of live threads including both daemon and non-daemon threads
-  1: required i32 total_thread_count
-
-  // The current number of live daemon threads
-  2: required i32 daemon_thread_count
-
-  // The peak live thread count since the Java virtual machine started
-  3: required i32 peak_thread_count
-
-  // Information about JVM threads. It is not included when
-  // TGetJvmThreadsInfoRequest.get_complete_info is false.
-  4: optional list<TJvmThreadInfo> threads
-}
-
-struct TGetJMXJsonResponse {
-  // JMX of the JVM serialized to a json string.
-  1: required string jmx_json
-}
-
 enum TLoadJobState {
     PENDING = 0,
     ETL = 1,
@@ -655,7 +592,7 @@ enum TTableType {
     JDBC_TABLE = 10,
     TEST_EXTERNAL_TABLE = 11,
     MAX_COMPUTE_TABLE = 12,
-    LAKESOUL_TABLE = 13,
+    LAKESOUL_TABLE = 13, // Deprecated: reading this format is no longer supported.
     TRINO_CONNECTOR_TABLE = 14,
     DICTIONARY_TABLE = 15,
     REMOTE_DORIS_TABLE = 16
@@ -767,6 +704,12 @@ enum TMetadataType {
   PAIMON = 12,
   PARQUET = 13,
   STREAMS = 14,
+  // Also assigned on branch-4.1 for Lance physical index entries inspection.
+  // Keep the value aligned across maintained branches. Do not renumber.
+  LANCE_INDEX_ENTRIES = 15,
+  INDEX_DISK_USAGE = 16,
+  // A metadata table function a connector plugin declares; see TConnectorTableFunctionParams.
+  CONNECTOR_TABLE_FUNCTION = 17,
 }
 
 // deprecated
@@ -784,6 +727,8 @@ struct TUserIdentity {
     1: optional string username
     2: optional string host
     3: optional bool is_domain
+    // Session roles supplied by authentication / role mapping, in addition to persistent grants.
+    4: optional set<string> authenticated_roles
 }
 
 struct TColumnGroup {

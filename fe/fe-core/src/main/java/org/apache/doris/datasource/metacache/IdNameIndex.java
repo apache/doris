@@ -22,6 +22,8 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentMap;
 
@@ -51,7 +53,7 @@ public final class IdNameIndex {
      *
      * <p>Callers use this before mutating names/object caches so a pre-existing identity conflict fails without
      * leaving those caches partially updated. The final {@link #put(long, String)} must still run inside the
-     * MetaCacheEntry publication action to keep the ID side effect ordered with object invalidation.
+     * FeMetaCacheEntry publication action to keep the ID side effect ordered with object invalidation.
      */
     public void checkCanPut(long id, String name) {
         Objects.requireNonNull(name, "name can not be null");
@@ -59,7 +61,7 @@ public final class IdNameIndex {
         String existingName = idToName.get(id);
 
         // Keep the common exact-match and cold-index paths lock-free. A later put remains the authoritative
-        // validation inside the caller's MetaCacheEntry publication window.
+        // validation inside the caller's FeMetaCacheEntry publication window.
         if ((existingId == null && existingName == null)
                 || (Long.valueOf(id).equals(existingId) && name.equals(existingName))) {
             return;
@@ -130,6 +132,20 @@ public final class IdNameIndex {
                 .filter(name -> name.equalsIgnoreCase(requestedName))
                 .findFirst()
                 .orElse(null);
+    }
+
+    /** Retire target aliases while retaining unrelated names for cold numeric lookup. */
+    public synchronized void removeNamesMatching(String name, boolean ignoreCase) {
+        if (!ignoreCase) {
+            removeName(name);
+            return;
+        }
+        String foldedName = name.toLowerCase(Locale.ROOT);
+        for (String candidate : new ArrayList<>(nameToId.keySet())) {
+            if (candidate.toLowerCase(Locale.ROOT).equals(foldedName)) {
+                removeName(candidate);
+            }
+        }
     }
 
     public synchronized void clear() {

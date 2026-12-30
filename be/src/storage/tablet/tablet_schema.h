@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/AgentService_types.h>
-#include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_common.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
@@ -43,7 +41,7 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "runtime/descriptors.h"
 #include "runtime/memory/lru_cache_policy.h"
-#include "storage/index/inverted/inverted_index_parser.h"
+#include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/metadata_adder.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
@@ -79,6 +77,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -128,11 +128,17 @@ public:
     }
     bool has_default_value() const { return _has_default_value; }
     std::string default_value() const { return _default_value; }
+    bool has_default_value_expr() const { return _has_default_value_expr; }
+    const std::string& default_value_expr() const { return _default_value_expr; }
     int32_t length() const { return _length; }
     void set_length(int32_t length) { _length = length; }
     void set_default_value(const std::string& default_value) {
         _default_value = default_value;
         _has_default_value = true;
+    }
+    void set_default_value_expr(const std::string& default_value_expr) {
+        _default_value_expr = default_value_expr;
+        _has_default_value_expr = true;
     }
     int32_t index_length() const { return _index_length; }
     void set_index_length(int32_t index_length) { _index_length = index_length; }
@@ -176,11 +182,11 @@ public:
     static std::string get_string_by_aggregation_type(FieldAggregationMethod aggregation_type);
     static FieldType get_field_type_by_string(const std::string& str);
     static FieldAggregationMethod get_aggregation_type_by_string(const std::string& str);
-    static uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length);
     bool is_row_store_column() const;
     std::string get_aggregation_name() const { return _aggregation_name; }
     bool get_result_is_nullable() const { return _result_is_nullable; }
     int get_be_exec_version() const { return _be_exec_version; }
+    const DataTypePtr& get_agg_state_result_type() const { return _agg_state_result_type; }
     bool has_path_info() const { return _column_path != nullptr && !_column_path->empty(); }
     const PathInDataPtr& path_info_ptr() const { return _column_path; }
     // If it is an extracted column from variant column
@@ -197,6 +203,8 @@ public:
     void set_parent_unique_id(int32_t col_unique_id) { _parent_col_unique_id = col_unique_id; }
     void set_is_bf_column(bool is_bf_column) { _is_bf_column = is_bf_column; }
     std::shared_ptr<const IDataType> get_vec_type() const;
+    // Returns schema metadata suitable for diagnostics. The default value itself is omitted.
+    std::string debug_string() const;
 
     Status check_valid() const {
         if (type() != FieldType::OLAP_FIELD_TYPE_ARRAY &&
@@ -226,9 +234,6 @@ public:
     void set_variant_max_subcolumns_count(int32_t variant_max_subcolumns_count) {
         _variant.max_subcolumns_count = variant_max_subcolumns_count;
     }
-
-    bool variant_is_v2() const { return _variant_is_v2; }
-    void set_variant_is_v2(bool is_v2) { _variant_is_v2 = is_v2; }
 
     PatternTypePB pattern_type() const { return _pattern_type; }
 
@@ -279,6 +284,10 @@ public:
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
 
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
+
     bool is_decimal() const { return _is_decimal; }
 
 private:
@@ -289,9 +298,9 @@ private:
     // to string by 'EnumToString(TPrimitiveType, tcolumn.column_type.type, data_type);' (reference: TabletMeta::init_column_from_tcolumn)
     // to FieldType by 'TabletColumn::get_field_type_by_string' (reference: TabletColumn::init_from_pb).
     // And the _type in columnPB is string and it changed from FieldType by 'get_string_by_field_type' (reference: TabletColumn::to_schema_pb).
-    FieldType _type;
+    FieldType _type = FieldType::OLAP_FIELD_TYPE_NONE;
     bool _is_key = false;
-    FieldAggregationMethod _aggregation;
+    FieldAggregationMethod _aggregation = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
     std::string _aggregation_name;
     bool _is_nullable = false;
     bool _is_auto_increment = false;
@@ -299,6 +308,8 @@ private:
 
     bool _has_default_value = false;
     std::string _default_value;
+    bool _has_default_value_expr = false;
+    std::string _default_value_expr;
 
     bool _is_decimal = false;
     int32_t _precision = -1;
@@ -316,6 +327,7 @@ private:
 
     bool _result_is_nullable = false;
     int _be_exec_version = -1;
+    DataTypePtr _agg_state_result_type;
 
     // The extracted sub-columns from "variant" contain the following information:
     int32_t _parent_col_unique_id = -1; // "variant" -> col_unique_id
@@ -323,10 +335,6 @@ private:
     PatternTypePB _pattern_type = PatternTypePB::MATCH_NAME_GLOB;
 
     VariantParams _variant;
-    // TODO: Remove this transient read-schema marker after legacy ColumnVariant destinations are
-    // deleted and Variant readers always produce ColumnVariantV2. It only selects the in-memory
-    // compute destination and must never be serialized into tablet or segment metadata.
-    bool _variant_is_v2 = false;
 };
 
 bool operator==(const TabletColumn& a, const TabletColumn& b);
@@ -364,9 +372,12 @@ public:
 
     const std::string& get_index_suffix() const { return _escaped_index_suffix_path; }
 
-    void set_escaped_escaped_index_suffix_path(const std::string& name);
+    void set_escaped_escaped_index_suffix_path(const std::string& name,
+                                               bool escape_percent = false);
 
     bool is_inverted_index() const { return _index_type == IndexType::INVERTED; }
+
+    bool is_variant_values_index() const;
 
     bool is_ann_index() const { return _index_type == IndexType::ANN; }
 
@@ -431,6 +442,8 @@ public:
     }
     void to_schema_pb(TabletSchemaPB* tablet_meta_pb) const;
     void append_column(TabletColumn column, ColumnType col_type = ColumnType::NORMAL);
+
+    bool variant_escape_dots_in_keys() const { return _variant_escape_dots_in_keys; }
     void append_index(TabletIndex&& index);
     void remove_index(int64_t index_id);
     void clear_index();
@@ -520,12 +533,18 @@ public:
     int32_t version_col_idx() const { return _version_col_idx; }
     bool has_skip_bitmap_col() const { return _skip_bitmap_col_idx != -1; }
     int32_t skip_bitmap_col_idx() const { return _skip_bitmap_col_idx; }
-    bool is_tso_enabled() const { return _commit_tso_col_idx != -1 || _binlog_tso_col_idx != -1; }
+    bool is_tso_enabled() const {
+        return _commit_tso_col_idx != -1 || _changelog_tso_col_idx != -1;
+    }
     int32_t commit_tso_col_idx() const { return _commit_tso_col_idx; }
     int32_t row_lsn_col_idx() const { return _row_lsn_col_idx; }
-    int32_t binlog_tso_col_idx() const { return _binlog_tso_col_idx; }
-    int32_t binlog_lsn_col_idx() const { return _binlog_lsn_col_idx; }
-    int32_t binlog_op_col_idx() const { return _binlog_op_col_idx; }
+    bool has_ttl_col() const { return _ttl_col_idx != -1; }
+    int32_t ttl_col_idx() const { return _ttl_col_idx; }
+    int64_t row_ttl_duration_us() const { return _row_ttl_duration_us; }
+    int32_t row_ttl_time_zone_offset_seconds() const { return _row_ttl_time_zone_offset_seconds; }
+    int32_t changelog_tso_col_idx() const { return _changelog_tso_col_idx; }
+    int32_t changelog_lsn_col_idx() const { return _changelog_lsn_col_idx; }
+    int32_t changelog_op_col_idx() const { return _changelog_op_col_idx; }
     segment_v2::CompressionTypePB compression_type() const { return _compression_type; }
     void set_row_store_page_size(long page_size) { _row_store_page_size = page_size; }
     long row_store_page_size() const { return _row_store_page_size; }
@@ -627,8 +646,6 @@ public:
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(const TabletColumn& column) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }
@@ -722,33 +739,6 @@ public:
         TabletIndexes indexes;
     };
 
-    // all path in path_set_info are relative to the parent column
-    struct PathsSetInfo {
-        std::unordered_map<std::string, SubColumnInfo> typed_path_set;    // typed columns
-        std::unordered_map<std::string, TabletIndexes> subcolumn_indexes; // subcolumns indexes
-        PathSet sub_path_set;                                             // extracted columns
-        PathSet sparse_path_set;                                          // sparse columns
-
-        // "Materialized regular path" means compaction chose to store this path as a dedicated
-        // column in the schema, either typed or extracted, instead of re-emitting it dynamically.
-        bool contains_materialized_regular_path(const std::string& path) const {
-            return typed_path_set.contains(path) || sub_path_set.contains(path);
-        }
-    };
-
-    void set_path_set_info(std::unordered_map<int32_t, PathsSetInfo>&& path_set_info_map) {
-        _path_set_info_map = std::move(path_set_info_map);
-    }
-
-    const PathsSetInfo& path_set_info(int32_t unique_id) const {
-        return _path_set_info_map.at(unique_id);
-    }
-
-    const PathsSetInfo* try_path_set_info(int32_t unique_id) const {
-        auto it = _path_set_info_map.find(unique_id);
-        return it == _path_set_info_map.end() ? nullptr : &it->second;
-    }
-
     bool need_record_variant_extended_schema() const { return variant_max_subcolumns_count() == 0; }
 
     int32_t variant_max_subcolumns_count() const {
@@ -825,9 +815,12 @@ private:
     int32_t _skip_bitmap_col_idx = -1;
     int32_t _commit_tso_col_idx = -1;
     int32_t _row_lsn_col_idx = -1;
-    int32_t _binlog_tso_col_idx = -1;
-    int32_t _binlog_lsn_col_idx = -1;
-    int32_t _binlog_op_col_idx = -1;
+    int32_t _ttl_col_idx = -1;
+    int64_t _row_ttl_duration_us = -1;
+    int32_t _row_ttl_time_zone_offset_seconds {0};
+    int32_t _changelog_tso_col_idx = -1;
+    int32_t _changelog_lsn_col_idx = -1;
+    int32_t _changelog_op_col_idx = -1;
     int32_t _schema_version = -1;
     int64_t _table_id = -1;
     int64_t _db_id = -1;
@@ -839,12 +832,10 @@ private:
     // Contains column ids of which columns should be encoded into row store.
     // ATTN: For compability reason empty cids means all columns of tablet schema are encoded to row column
     std::vector<int32_t> _row_store_column_unique_ids;
+    bool _variant_escape_dots_in_keys = false;
     bool _deprecated_enable_variant_flatten_nested = false;
 
     std::map<size_t, int32_t> _vir_col_idx_to_unique_id;
-
-    // value: extracted path set and sparse path set
-    std::unordered_map<int32_t, PathsSetInfo> _path_set_info_map;
 
     // key: field_pattern
     // value: indexes

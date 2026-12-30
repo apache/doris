@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.foundation.format.ParquetTimestampUtils;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TFileFormatType;
@@ -294,6 +295,9 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
 
         // Hadoop config (BE-canonical static creds; hive has no vended overlay).
         tSink.setHadoopConfig(buildHadoopConfig());
+        // Empty explicitly selects wall-clock INT96; absence identifies an old FE using the session zone.
+        tSink.setHiveParquetTimeZone(ParquetTimestampUtils.parseHiveTimeZone(
+                properties.getRaw().getOrDefault(ParquetTimestampUtils.HIVE_TIME_ZONE, "")));
 
         // New coordinators publish Azure's exact staged block IDs after BE writers finish.
         tSink.setSupportsDeferredAzureMultipart(true);
@@ -328,7 +332,7 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
         }
         List<String> partitionNames = hmsClient.listPartitionNames(
                 table.getDbName(), table.getTableName(), -1);
-        List<HmsPartitionInfo> hmsPartitions = hmsClient.getPartitions(
+        List<HmsPartitionInfo> hmsPartitions = hmsClient.getExistingPartitions(
                 table.getDbName(), table.getTableName(), partitionNames);
         for (HmsPartitionInfo partition : hmsPartitions) {
             THivePartition hivePartition = new THivePartition();
@@ -365,7 +369,7 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
             case FORMAT_TEXT:
                 compressType = params.get("text.compression");
                 if (Strings.isNullOrEmpty(compressType)) {
-                    compressType = resolveTextCompressionDefault(session);
+                    compressType = HiveConnectorMetadata.resolveTextCompressionDefault(session);
                 }
                 break;
             default:
@@ -373,17 +377,6 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
                 break;
         }
         tSink.setCompressionType(HiveSinkHelper.getTFileCompressType(compressType));
-    }
-
-    // Re-impl of legacy SessionVariable.hiveTextCompression() (the "uncompressed" alias maps to "plain"); the
-    // value rides on the session properties threaded from the engine.
-    private static String resolveTextCompressionDefault(ConnectorSession session) {
-        String textCompression = session.getSessionProperties()
-                .get(HiveConnectorMetadata.SESSION_HIVE_TEXT_COMPRESSION);
-        if (HiveConnectorMetadata.TEXT_COMPRESSION_UNCOMPRESSED.equals(textCompression)) {
-            return HiveConnectorMetadata.TEXT_COMPRESSION_PLAIN;
-        }
-        return textCompression;
     }
 
     // Mirror iceberg buildHadoopConfig: BE-canonical static catalog creds (AWS_* for object stores, dfs/hadoop

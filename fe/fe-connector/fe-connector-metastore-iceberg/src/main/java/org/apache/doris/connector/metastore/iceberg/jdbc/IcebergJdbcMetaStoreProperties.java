@@ -20,6 +20,7 @@ package org.apache.doris.connector.metastore.iceberg.jdbc;
 import org.apache.doris.connector.metastore.spi.AbstractMetaStoreProperties;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
+import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -34,7 +35,9 @@ import java.util.Map;
  */
 public final class IcebergJdbcMetaStoreProperties extends AbstractMetaStoreProperties {
 
-    @ConnectorProperty(names = {"uri", "iceberg.jdbc.uri"}, required = false,
+    // URI values may contain credentials; the shared alias still needs value-aware catalog rendering.
+    @ConnectorProperty(names = {"uri", "iceberg.jdbc.uri"}, required = false, sensitive = true,
+            sensitiveInDiagnosticsOnly = true,
             description = "JDBC connection URI for the Iceberg JDBC catalog.")
     private String uri = "";
 
@@ -141,5 +144,10 @@ public final class IcebergJdbcMetaStoreProperties extends AbstractMetaStorePrope
             throw new IllegalArgumentException("Property iceberg.jdbc.catalog_name is required.");
         }
         requireWarehouse();
+        // Mandatory, non-configurable security rule for the jar this flavor loads into the FE JVM,
+        // shared with the jdbc / paimon-jdbc catalogs. validate() is reached only from the CREATE /
+        // ALTER statement paths (checkCreateTimeOnlyRules -> bindForType), never from a catalog
+        // rebuild, which is what keeps pre-rule catalogs loadable after an FE restart.
+        JdbcDriverUrlSecurity.check(driverUrl);
     }
 }

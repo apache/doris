@@ -21,7 +21,9 @@
 #include "core/data_type/data_type_array.h"
 
 #include <ctype.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
+#include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 #include <string.h>
 
@@ -193,5 +195,20 @@ FieldWithDataType DataTypeArray::get_field_with_data_type(const IColumn& column,
             .scale = scale,
     };
 }
+
+void DataTypeArray::to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const {
+    node->set_type(TTypeNodeType::ARRAY);
+    node->set_contains_null(nested->is_nullable());
+    get_nested_type()->to_protobuf(ptype);
+}
+
+#ifdef BE_TEST
+void DataTypeArray::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    node.type = TTypeNodeType::ARRAY;
+    node.__isset.contains_nulls = true;
+    node.contains_nulls.push_back(nested->is_nullable());
+    get_nested_type()->to_thrift(thrift_type);
+}
+#endif
 
 } // namespace doris

@@ -17,7 +17,9 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
+import org.apache.doris.connector.metastore.DlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.paimon.jdbc.PaimonJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.AbstractHmsMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.JdbcDriverSupport;
@@ -29,15 +31,19 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.kerberos.AuthType;
 import org.apache.doris.kerberos.AuthenticationConfig;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 import org.apache.doris.kerberos.KerberosAuthSpec;
 import org.apache.doris.kerberos.KerberosAuthenticationConfig;
+import org.apache.doris.thrift.TStorageBackendType;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
@@ -45,7 +51,6 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -56,7 +61,6 @@ import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.hive.HiveCatalogOptions;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.privilege.PrivilegedCatalog;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -132,16 +136,17 @@ public class PaimonConnector implements Connector {
     private volatile boolean pluginAuthComputed;
 
     // FIX-4: per-catalog (long-lived) cache of each table's latest snapshot id, sized by
-    // meta.cache.paimon.table.ttl-second (<=0 disables -> always live, the no-cache catalog). getMetadata()
+    // meta.cache.paimon.table.ttl-second (0 disables -> always live, the no-cache catalog). getMetadata()
     // returns a fresh metadata per query, so this lives on the connector and is injected into the metadata so
     // beginQuerySnapshot pins a stable id across queries. Cleared wholesale on REFRESH CATALOG (connector rebuilt).
     private final PaimonLatestSnapshotCache latestSnapshotCache;
+    private final CatalogMetaCache metaCache;
 
     // FIX-B-MC2: connector-level (per-catalog, long-lived) second-level memo for the time-travel
     // schema-at-snapshot read. getMetadata() returns a FRESH metadata per query, so this must live on the
     // connector (not the metadata) to give the cross-query hit the legacy PaimonExternalMetaCache provided.
     // Cleared wholesale on REFRESH CATALOG (the connector is rebuilt). See PaimonSchemaAtMemo.
-    private final PaimonSchemaAtMemo schemaAtMemo = new PaimonSchemaAtMemo(PaimonSchemaAtMemo.DEFAULT_MAX_SIZE);
+    private final PaimonSchemaAtMemo schemaAtMemo;
 
     // PERF-06: cross-query DERIVED partition-view cache ("cache A", the generic ConnectorMetadataCache from
     // fe-connector-cache), layered ABOVE the raw remote catalog.listPartitions call (PaimonCatalogOps#listPartitions):
@@ -174,11 +179,18 @@ public class PaimonConnector implements Connector {
         // this a DDL/read against secured HDFS negotiates SIMPLE auth. See TcclPinningConnectorContext.
         this.context = new TcclPinningConnectorContext(context, getClass().getClassLoader(),
                 this::pluginAuthenticator);
+        this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "paimon", properties);
+        this.schemaAtMemo = new PaimonSchemaAtMemo(metaCache, PaimonSchemaAtMemo.DEFAULT_MAX_SIZE);
         this.latestSnapshotCache =
-                new PaimonLatestSnapshotCache(resolveTableCacheTtlSecond(properties), DEFAULT_TABLE_CACHE_CAPACITY);
+                new PaimonLatestSnapshotCache(
+                        metaCache, resolveTableCacheTtlSecond(properties), DEFAULT_TABLE_CACHE_CAPACITY,
+                        this::loadLatestPin);
         // Reads its own meta.cache.paimon.partition_view.(enable|ttl-second|capacity) from the catalog
         // properties via the framework's CacheSpec (default ON / 24h / 1000).
-        this.partitionViewCache = new ConnectorMetadataCache<>("paimon", "partition_view", properties);
+        this.partitionViewCache = new ConnectorMetadataCache<>(
+                metaCache, "paimon.partition-view", "paimon", "partition_view", properties,
+                key -> org.apache.doris.connector.cache.ScopePath.table(key.getDb(), key.getTable()),
+                PaimonPartitionViewSizeEstimator::estimateEntry);
     }
 
     /**
@@ -206,9 +218,11 @@ public class PaimonConnector implements Connector {
      */
     static HadoopAuthenticator buildPluginAuthenticator(Map<String, String> properties,
             Map<String, String> storageHadoopConfig) {
-        if ("kerberos".equalsIgnoreCase(properties.get(HADOOP_SECURITY_AUTHENTICATION))) {
-            return HadoopAuthenticator.getHadoopAuthenticator(
-                    PaimonCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig));
+        // Storage bindings normalize hdfs.authentication.* and XML settings into Hadoop keys.
+        // Gating on the raw legacy key would leave FileIO using the plugin's unauthenticated UGI.
+        Configuration conf = PaimonCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
+        if ("kerberos".equalsIgnoreCase(conf.get(HADOOP_SECURITY_AUTHENTICATION))) {
+            return HadoopAuthenticator.getHadoopAuthenticator(conf);
         }
         return null;
     }
@@ -246,9 +260,10 @@ public class PaimonConnector implements Connector {
     }
 
     /**
-     * Parses {@code meta.cache.paimon.table.ttl-second} (legacy default 24h; {@code <= 0} disables caching ->
-     * the no-cache catalog reads live). An unparseable value falls back to the default rather than failing
-     * catalog creation (validation of the knob is best-effort; the legacy CacheSpec check was dropped at cutover).
+     * Parses {@code meta.cache.paimon.table.ttl-second} (legacy default 24h; {@code 0} disables caching -> the
+     * no-cache catalog reads live; {@code -1} keeps entries without expiry or background refresh). An unparseable
+     * value falls back to the default rather than failing catalog creation (validation of the knob is best-effort;
+     * the legacy CacheSpec check was dropped at cutover).
      */
     private static long resolveTableCacheTtlSecond(Map<String, String> properties) {
         String raw = properties.get(TABLE_CACHE_TTL_SECOND);
@@ -261,6 +276,23 @@ public class PaimonConnector implements Connector {
             LOG.warn("Invalid {}={}, falling back to default {}s",
                     TABLE_CACHE_TTL_SECOND, raw, DEFAULT_TABLE_CACHE_TTL_SECOND);
             return DEFAULT_TABLE_CACHE_TTL_SECOND;
+        }
+    }
+
+    /**
+     * The background refresh of {@link #latestSnapshotCache}: the same read as a query's miss
+     * ({@code PaimonConnectorMetadata#readLatestPin}), from the identifier alone, under the connector's
+     * authenticated, plugin-pinned context.
+     */
+    private PaimonLatestSnapshotCache.LatestPin loadLatestPin(Identifier identifier) {
+        try {
+            return context.executeAuthenticated(() -> {
+                PaimonCatalogOps ops = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(
+                        ensureCatalog(), tableOptions);
+                return PaimonConnectorMetadata.readLatestPin(ops, ops.getTable(identifier));
+            });
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to refresh the latest snapshot of Paimon table: " + identifier, e);
         }
     }
 
@@ -293,14 +325,12 @@ public class PaimonConnector implements Connector {
         // DROP/CREATE of this name): drop the cached latest snapshot id so the next read goes live. Keyed by
         // the REMOTE db/table names, matching the key beginQuerySnapshot stores (PaimonTableHandle carries
         // remote names).
-        latestSnapshotCache.invalidate(Identifier.create(dbName, tableName));
         // Also drop the time-travel schema memo for this table: unlike the snapshot cache it is keyed by
         // (db,table,sysTable,branch,schemaId) and would otherwise serve a stale schema-at-snapshot after a
         // drop+recreate that reuses a schemaId (the memo's narrow write-once-per-schemaId assumption breaks).
-        schemaAtMemo.invalidate(dbName, tableName);
         // PERF-06: also drop this table's cached derived partition-view entries (every snapshotId cached for
         // it), so the next listPartitions re-enumerates live.
-        partitionViewCache.invalidateTable(dbName, tableName);
+        metaCache.invalidateTable(dbName, tableName);
     }
 
     /**
@@ -315,16 +345,12 @@ public class PaimonConnector implements Connector {
      */
     @Override
     public void invalidateDb(String dbName) {
-        latestSnapshotCache.invalidateDb(dbName);
-        schemaAtMemo.invalidateDb(dbName);
-        partitionViewCache.invalidateDb(dbName);
+        metaCache.invalidateDatabase(dbName);
     }
 
     @Override
     public void invalidateAll() {
-        latestSnapshotCache.invalidateAll();
-        schemaAtMemo.invalidateAll();
-        partitionViewCache.invalidateAll();
+        metaCache.invalidateCatalog();
     }
 
     @Override
@@ -352,11 +378,18 @@ public class PaimonConnector implements Connector {
                 context, schemaAtMemo);
     }
 
+    @Override
+    public ConnectorWritePlanProvider getWritePlanProvider() {
+        return new PaimonWritePlanProvider(catalogProps,
+                new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(ensureCatalog(), tableOptions),
+                context);
+    }
+
     /**
      * Declares the E5 read-path capabilities paimon supports: MVCC snapshot pinning. The B5 fe-core
      * MvccTable wiring keys off this to call {@link PaimonConnectorMetadata#beginQuerySnapshot} /
      * {@code resolveTimeTravel}.
-     * No write capability is declared: paimon write is not migrated.
+     * Write support is declared by {@link #getWritePlanProvider()}.
      */
     @Override
     public Set<ConnectorCapability> getCapabilities() {
@@ -386,7 +419,13 @@ public class PaimonConnector implements Connector {
                 // connector-wide: it holds for every paimon DATA table. The narrower question of which
                 // SYSTEM table can honor the clause is answered per table by
                 // PaimonScanPlanProvider.supportsSystemTableOptions.
-                ConnectorCapability.SUPPORTS_SCAN_PARAM_OPTIONS);
+                ConnectorCapability.SUPPORTS_SCAN_PARAM_OPTIONS,
+                // SUPPORTS_NESTED_COLUMN_PRUNE: the paimon JNI scanner mirrors a pruned nested type onto
+                // paimon's own types and pushes it down (ReadBuilder.withReadType), and the native
+                // parquet/orc split path resolves the access paths by name. NOT
+                // SUPPORTS_FIELD_ID_ACCESS_PATH: paimon carries no field id on the Doris column tree, so
+                // rewriting the paths to ids would make every segment "-1".
+                ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE);
     }
 
     /** Test-only: the derived listPartitions view cache (PERF-06). Never null (paimon has no session=user gate). */
@@ -406,7 +445,7 @@ public class PaimonConnector implements Connector {
     }
 
     private Catalog createCatalog() {
-        Options options = PaimonCatalogFactory.buildCatalogOptions(catalogProps);
+        Options options = buildCatalogOptions();
         String flavor = catalogProps.getFlavor();
         // Canonical storage config from the FE-bound fe-filesystem StorageProperties (P1-T03), replacing
         // the legacy buildObjectStorageHadoopConfig path: object stores contribute their fs.s3a.*/fs.oss.*
@@ -467,9 +506,34 @@ public class PaimonConnector implements Connector {
                         hmsAuth, storageHadoopConfig,
                         "Failed to create Paimon catalog with HMS metastore");
             }
+            case PaimonCatalogProperties.DLF: {
+                // Legacy DLF catalogs often expose OSS only through dlf.* aliases and an oss:// warehouse.
+                // Check the resolved storage bindings here so those catalogs remain valid while non-OSS
+                // backends cannot be passed to Paimon's DLF Hive catalog.
+                if (!hasDlfCompatibleStorage(storage().getStorageProperties())) {
+                    throw new IllegalStateException("Paimon DLF metastore requires OSS storage properties.");
+                }
+                DlfMetaStoreProperties dlf = (DlfMetaStoreProperties)
+                        MetaStoreProviders.bind(catalogProps.getRaw(), storageHadoopConfig);
+                Map<String, String> dlfConf = new HashMap<>(dlf.toDlfCatalogConf());
+                dlfConf.put(PaimonCatalogFactory.DLF_CLIENT_POOL_IDENTITY,
+                        PaimonCatalogFactory.dlfClientPoolIdentity(dlfConf));
+                HiveConf hc = PaimonCatalogFactory.assembleHiveConf(null, dlfConf);
+                return createCatalogFromContext(CatalogContext.create(options, hc), flavor,
+                        "Failed to create Paimon catalog with DLF metastore");
+            }
             default:
                 throw new IllegalArgumentException("Unknown paimon.catalog.type value: " + flavor);
         }
+    }
+
+    static boolean hasDlfCompatibleStorage(List<StorageProperties> storageProperties) {
+        return storageProperties.stream().anyMatch(storage -> "OSS".equals(storage.providerName())
+                || "OSS_HDFS".equals(storage.providerName()));
+    }
+
+    Options buildCatalogOptions() {
+        return PaimonCatalogFactory.buildCatalogOptions(catalogProps);
     }
 
     /**
@@ -516,11 +580,17 @@ public class PaimonConnector implements Connector {
                 Catalog catalog = PaimonCatalogProperties.HMS.equals(flavor)
                         ? createHmsCatalog(catalogContext, hmsAuth, catalogProps.getRaw(),
                                 storageHadoopConfig)
-                        : CatalogFactory.createCatalog(catalogContext);
-                return catalog;
+                        : CatalogFactory.createUnwrappedCatalog(catalogContext, getClass().getClassLoader());
+                // SDK 2.1 removed warehouse ACL enforcement. Check before a cache wrapper takes
+                // ownership, while FileIO probes and rejected-catalog cleanup remain authenticated.
+                PaimonCatalogCompatibility.requireSupportedPrivileges(catalog);
+                return PaimonMetaCacheCatalog.tryToCreate(catalog, metaCache,
+                        DEFAULT_TABLE_CACHE_CAPACITY, resolveTableCacheTtlSecond(catalogProps.getRaw()),
+                        catalogContext.options(), PaimonCatalogFactory.isCatalogCacheEnabled(catalogProps),
+                        metaCache.hasEnclosingWeightLimit());
             });
         } catch (Exception e) {
-            throw new RuntimeException(failureMessage + " (flavor=" + flavor + "): " + e.getMessage(), e);
+            throw PaimonExceptionUtils.catalogCreationFailure(failureMessage + " (flavor=" + flavor + ")", e);
         } finally {
             Thread.currentThread().setContextClassLoader(previous);
         }
@@ -544,13 +614,14 @@ public class PaimonConnector implements Connector {
             fileIO.checkOrMkdirs(warehousePath);
             String clientClass = options.get(HiveCatalogOptions.METASTORE_CLIENT_CLASS);
             Catalog catalog = hmsAuth == null
-                    ? new HiveCatalog(fileIO, hiveConf, clientClass, options, warehousePath.toUri().toString())
+                    ? new HiveCatalog(fileIO, hiveConf, clientClass, catalogContext,
+                            warehousePath.toUri().toString())
                     : hmsAuth.doAs(() -> new HiveCatalog(
-                            fileIO, hiveConf, clientClass, options, warehousePath.toUri().toString()));
+                            fileIO, hiveConf, clientClass, catalogContext,
+                            warehousePath.toUri().toString()));
             catalog = PaimonHmsClientPool.install(catalog, hmsAuth);
             catalog = PaimonHmsCatalog.install(catalog, properties, storageHadoopConfig);
-            catalog = CachingCatalog.tryToCreate(catalog, options);
-            return PrivilegedCatalog.tryToCreate(catalog, options);
+            return catalog;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -629,7 +700,7 @@ public class PaimonConnector implements Connector {
     /**
      * Resolves a driver_url to a full, scheme-bearing URL string for FE driver registration,
      * delegating to the shared {@link JdbcDriverSupport#resolveDriverUrl} so the FE registration
-     * path and the BE-bound scan options ({@code PaimonScanPlanProvider.getBackendPaimonOptions})
+     * path and the BE-bound scan options ({@code PaimonScanProperties.getBackendPaimonOptions})
      * resolve a given driver_url identically.
      *
      * <p>FE security validation (format / {@code jdbc_driver_url_white_list} /
@@ -732,6 +803,7 @@ public class PaimonConnector implements Connector {
 
     @Override
     public void close() throws IOException {
+        metaCache.close();
         Catalog cat = catalog;
         if (cat != null) {
             try {
@@ -740,6 +812,56 @@ public class PaimonConnector implements Connector {
                 LOG.warn("Failed to close Paimon catalog", e);
             }
         }
+    }
+
+    @Override
+    public ConnectorTestResult testConnection(ConnectorSession session) {
+        if (!PaimonCatalogProperties.DLF.equals(catalogProps.getFlavor())) {
+            return ConnectorTestResult.success();
+        }
+        try {
+            // Listing databases forces lazy DLF catalog creation and an authenticated metastore round-trip.
+            getMetadata(session).listDatabaseNames(session);
+        } catch (Exception e) {
+            LOG.warn("Paimon DLF connectivity test failed for catalog '{}'", context.getCatalogName(), e);
+            return ConnectorTestResult.failure(
+                    "Paimon DLF connectivity test failed: " + rootCauseMessage(e));
+        }
+
+        String warehouse = catalogProps.getRaw().get("warehouse");
+        try {
+            context.executeAuthenticated(() -> {
+                org.apache.doris.filesystem.FileSystem fileSystem = storage().getFileSystem(session);
+                if (fileSystem != null) {
+                    // A missing path is acceptable; endpoint and credential failures surface as exceptions.
+                    fileSystem.exists(Location.of(warehouse));
+                }
+                return null;
+            });
+            Map<String, String> backendProperties = new HashMap<>(storage().getBackendStorageProperties());
+            if (!backendProperties.isEmpty()) {
+                String normalizedWarehouse = storage().normalizeStorageUri(warehouse);
+                backendProperties.put("test_location", normalizedWarehouse);
+                boolean ossHdfs = storage().getStorageProperties().stream()
+                        .anyMatch(properties -> "OSS_HDFS".equals(properties.providerName()));
+                int backendType = ossHdfs
+                        ? TStorageBackendType.HDFS.getValue() : TStorageBackendType.S3.getValue();
+                storage().testBackendStorageConnectivity(backendType, backendProperties);
+            }
+        } catch (Exception e) {
+            LOG.warn("Paimon DLF storage connectivity test failed for catalog '{}'", context.getCatalogName(), e);
+            return ConnectorTestResult.failure(
+                    "Paimon DLF storage connectivity test failed: " + rootCauseMessage(e));
+        }
+        return ConnectorTestResult.success();
+    }
+
+    private static String rootCauseMessage(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return StringUtils.defaultIfBlank(root.getMessage(), root.getClass().getSimpleName());
     }
 
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */

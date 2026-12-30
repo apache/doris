@@ -23,7 +23,10 @@ import org.apache.doris.catalog.AIResource;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.Config;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.scan.BlobReadResourcePlanner;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
+import org.apache.doris.datasource.split.FileScanRangeCompactor;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
@@ -54,6 +57,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.thrift.PaloInternalServiceVersion;
 import org.apache.doris.thrift.TAIResource;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExpr;
@@ -109,6 +113,7 @@ public class ThriftPlansBuilder {
         List<PipelineDistributedPlan> distributedPlans = coordinatorContext.distributedPlans;
         Set<Integer> fragmentToNotifyClose = setParamsForRecursiveCteNode(distributedPlans,
                 coordinatorContext.runtimeFilters);
+        boolean omitRfMergeParams = canOmitRfMergeParams(distributedPlans, coordinatorContext.runtimeFilters);
 
         // Determine whether this query is assigned to a single backend and propagate it to
         // TQueryOptions so that BE can apply more appropriate optimization strategies (e.g.
@@ -128,12 +133,15 @@ public class ThriftPlansBuilder {
                 = topNFilterToThrift(coordinatorContext.topnFilters);
 
         Multiset<DistributedPlanWorker> workerProcessInstanceNum = computeInstanceNumPerWorker(distributedPlans);
+        disableLocalExchangeForRemoteWorkers(coordinatorContext.queryOptions, workerProcessInstanceNum.elementSet());
         Map<DistributedPlanWorker, TPipelineFragmentParamsList> fragmentsGroupByWorker = Maps.newLinkedHashMap();
         int currentInstanceIndex = 0;
-        Map<Integer, TFileScanRangeParams> sharedFileScanRangeParams = Maps.newLinkedHashMap();
+        // Freeze resource IDs before serializing any scan or consumer fragment.
+        Map<Integer, TBlobReadResource> blobReadResources = BlobReadResourcePlanner.plan(
+                distributedPlans.stream().flatMap(plan -> plan.getFragmentJob().getScanNodes().stream())
+                        .collect(Collectors.toList()));
+        Map<Integer, TFileScanRangeParams> sharedFileScanRangeParams = computeFileScanRangeParams(distributedPlans);
         for (PipelineDistributedPlan currentFragmentPlan : distributedPlans) {
-            sharedFileScanRangeParams.putAll(computeFileScanRangeParams(currentFragmentPlan));
-
             Map<Integer, Integer> exchangeSenderNum = computeExchangeSenderNum(currentFragmentPlan);
             ListMultimap<DistributedPlanWorker, AssignedJob> instancesPerWorker
                     = groupInstancePerWorker(currentFragmentPlan);
@@ -156,7 +164,7 @@ public class ThriftPlansBuilder {
             for (Entry<DistributedPlanWorker, TPipelineFragmentParams> kv : workerToCurrentFragment.entrySet()) {
                 TPipelineFragmentParamsList fragments = fragmentsGroupByWorker.computeIfAbsent(
                         kv.getKey(), w -> beToThrift(kv.getKey(), runtimeFiltersThriftBuilder,
-                                topNFilterThriftSupplier));
+                                topNFilterThriftSupplier, omitRfMergeParams));
                 fragments.addToParamsList(kv.getValue());
             }
         }
@@ -181,6 +189,9 @@ public class ThriftPlansBuilder {
                     fragmentParams.unsetQueryGlobals();
                     fragmentParams.unsetResourceInfo();
                     fragmentParams.setIsSimplifiedParam(true);
+                } else if (!blobReadResources.isEmpty()) {
+                    // The first fragment installs query resources even on consumer-only BEs.
+                    fragmentParams.setBlobReadResources(blobReadResources);
                 }
                 isFirstFragmentInCurrentBackend = false;
             }
@@ -332,6 +343,14 @@ public class ThriftPlansBuilder {
         return copiedOutputSink.getOlapTableSink();
     }
 
+    static void disableLocalExchangeForRemoteWorkers(TQueryOptions options, Collection<DistributedPlanWorker> workers) {
+        // A remote Doris catalog can point to the same BE as the internal catalog. Separate prepare
+        // RPCs for the two workers cannot guarantee that the receiver is ready before the sender.
+        if (workers.stream().anyMatch(worker -> worker.getCatalogId() != InternalCatalog.INTERNAL_CATALOG_ID)) {
+            options.setEnableLocalExchange(false);
+        }
+    }
+
     private static Multiset<DistributedPlanWorker> computeInstanceNumPerWorker(
             List<PipelineDistributedPlan> distributedPlans) {
         Multiset<DistributedPlanWorker> workerCounter = LinkedHashMultiset.create();
@@ -405,17 +424,47 @@ public class ThriftPlansBuilder {
         return destination;
     }
 
+    static boolean canOmitRfMergeParams(
+            List<PipelineDistributedPlan> distributedPlans, List<RuntimeFilter> runtimeFilters) {
+        // Local RFs are registered from plan nodes, not the global merge metadata. Omitting this
+        // metadata avoids retaining a QueryContext solely for local RFs that never send merge RPCs.
+        if (distributedPlans.isEmpty() || runtimeFilters.stream().anyMatch(RuntimeFilter::hasRemoteTargets)) {
+            return false;
+        }
+        Map<String, DistributedPlanWorker> endpointOwners = Maps.newHashMap();
+        for (PipelineDistributedPlan plan : distributedPlans) {
+            for (AssignedJob job : plan.getInstanceJobs()) {
+                DistributedPlanWorker worker = job.getAssignedWorker();
+                DistributedPlanWorker owner = endpointOwners.putIfAbsent(worker.brpcAddress(), worker);
+                // Different catalog workers can share a BE but receive separate query-wide start RPCs.
+                // The first start may finish the query before the second start reaches that BE.
+                if (owner != null && !owner.equals(worker)) {
+                    return false;
+                }
+            }
+            PlanNode root = plan.getFragmentJob().getFragment().getPlanRoot();
+            // Even an empty recursive reset RPC looks up the merge BE's QueryContext. Preserve
+            // the original metadata and its ownership for recursive queries on any BE.
+            if (root == null || !root.collectInCurrentFragment(
+                    node -> node instanceof RecursiveCteNode || node instanceof RecursiveCteScanNode).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static TPipelineFragmentParamsList beToThrift(
             DistributedPlanWorker worker,
             RuntimeFiltersThriftBuilder runtimeFiltersThriftBuilder,
-            Supplier<List<TTopnFilterDesc>> topNFilterThriftSupplier) {
+            Supplier<List<TTopnFilterDesc>> topNFilterThriftSupplier,
+            boolean omitRfMergeParams) {
         TPipelineFragmentParamsList beParam = new TPipelineFragmentParamsList();
         TRuntimeFilterInfo runtimeFilterInfo = new TRuntimeFilterInfo();
         runtimeFilterInfo.setTopnFilterDescs(topNFilterThriftSupplier.get());
 
         TRuntimeFilterParams runtimeFilterParams = new TRuntimeFilterParams();
         runtimeFilterParams.setRuntimeFilterMergeAddr(runtimeFiltersThriftBuilder.mergeAddress);
-        if (worker.host().equals(runtimeFiltersThriftBuilder.mergeAddress.getHostname())
+        if (!omitRfMergeParams && worker.host().equals(runtimeFiltersThriftBuilder.mergeAddress.getHostname())
                 && worker.brpcPort() == runtimeFiltersThriftBuilder.mergeAddress.getPort()) {
             // only set following information for merge BE node
             runtimeFiltersThriftBuilder.populateRuntimeFilterParams(runtimeFilterParams);
@@ -537,17 +586,20 @@ public class ThriftPlansBuilder {
     }
 
     private static Map<Integer, TFileScanRangeParams> computeFileScanRangeParams(
-            PipelineDistributedPlan distributedPlan) {
-        // scan node id -> TFileScanRangeParams
-        Map<Integer, TFileScanRangeParams> fileScanRangeParamsMap = Maps.newLinkedHashMap();
-        for (ScanNode scanNode : distributedPlan.getFragmentJob().getScanNodes()) {
-            if (scanNode instanceof FileQueryScanNode) {
-                TFileScanRangeParams fileScanRangeParams = ((FileQueryScanNode) scanNode).getFileScanRangeParams();
-                fileScanRangeParamsMap.put(scanNode.getId().asInt(), fileScanRangeParams);
+            List<PipelineDistributedPlan> distributedPlans) {
+        Map<Integer, FileQueryScanNode> fileScans = new TreeMap<>();
+        for (PipelineDistributedPlan plan : distributedPlans) {
+            for (ScanNode scan : plan.getFragmentJob().getScanNodes()) {
+                if (scan instanceof FileQueryScanNode) {
+                    fileScans.put(scan.getId().asInt(), (FileQueryScanNode) scan);
+                }
             }
         }
-
-        return fileScanRangeParamsMap;
+        Map<Integer, TFileScanRangeParams> result = Maps.newLinkedHashMap();
+        for (Entry<Integer, FileQueryScanNode> entry : fileScans.entrySet()) {
+            result.put(entry.getKey(), entry.getValue().getFileScanRangeParams());
+        }
+        return result;
     }
 
     private static TPipelineInstanceParams instanceToThrift(
@@ -578,7 +630,9 @@ public class ThriftPlansBuilder {
             scanParams = computeDefaultScanSourceParam((DefaultScanSource) scanSource);
         }
         // perNodeScanRanges is required
-        instanceParams.setPerNodeScanRanges(scanParams.perNodeScanRanges);
+        instanceParams.setPerNodeScanRanges(FileScanRangeCompactor.compactInstanceScanRanges(
+                scanParams.perNodeScanRanges, currentFragmentParam.getFileScanParams(),
+                currentFragmentParam.getQueryOptions()));
     }
 
     // local shuffle has two functions:
@@ -822,6 +876,7 @@ public class ThriftPlansBuilder {
                 List<TRecCTETarget> targets = new ArrayList<>();
                 // reset infos for all instances of child fragments (used to reset state)
                 List<TRecCTEResetInfo> fragmentsToReset = new ArrayList<>();
+                Set<String> resetFragmentKeys = new HashSet<>();
                 // The recursive side is under the right child; collect all fragments
                 List<PlanFragment> childFragments = new ArrayList<>();
                 recursiveCteNode.getChild(1).getChild(0).getFragment().collectAll(PlanFragment.class::isInstance,
@@ -845,6 +900,11 @@ public class ThriftPlansBuilder {
                                 String.format("can't find TNetworkAddress for fragment %d", childFragmentId));
                     }
                     for (TNetworkAddress address : tNetworkAddresses) {
+                        String resetFragmentKey = childFragmentId.asInt() + "@"
+                                + address.getHostname() + ":" + address.getPort();
+                        if (!resetFragmentKeys.add(resetFragmentKey)) {
+                            continue;
+                        }
                         TRecCTEResetInfo tRecCTEResetInfo = new TRecCTEResetInfo();
                         tRecCTEResetInfo.setFragmentId(childFragmentId.asInt());
                         tRecCTEResetInfo.setAddr(address);

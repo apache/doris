@@ -39,6 +39,7 @@
 #include "exec/sort/sorter.h"
 #include "testutil/column_helper.h"
 #include "testutil/datetime_ut_util.h"
+#include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
 

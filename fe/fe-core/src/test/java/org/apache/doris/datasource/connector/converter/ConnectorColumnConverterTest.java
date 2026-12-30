@@ -26,7 +26,6 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.Config;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorType;
 
@@ -35,8 +34,73 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
 
 class ConnectorColumnConverterTest {
+
+    @Test
+    void fileUsesCanonicalCatalogType() {
+        Type file = ConnectorColumnConverter.convertType(ConnectorType.of("FILE"));
+        Assertions.assertEquals(Type.FILE, file);
+        Assertions.assertEquals("FILE", ConnectorColumnConverter.toConnectorType(file).getTypeName());
+    }
+
+    @Test
+    void testFileIdentitySurvivesNestedConnectorRoundtrip() {
+        ConnectorType file = ConnectorType.of("FILE");
+        for (ConnectorType type : Arrays.asList(file, ConnectorType.arrayOf(file),
+                ConnectorType.mapOf(ConnectorType.of("STRING"), file),
+                ConnectorType.structOf(Collections.singletonList("payload"), Collections.singletonList(file)))) {
+            Type converted = ConnectorColumnConverter.convertType(type);
+            Assertions.assertTrue(converted.typeContainsFile());
+            Assertions.assertEquals(type, ConnectorColumnConverter.toConnectorType(converted));
+        }
+    }
+
+    @Test
+    void testUnknownKeepsDisplayIdentityAndUsesNullExecutionType() {
+        Type unknown = ConnectorColumnConverter.convertType(ConnectorType.of("UNKNOWN"));
+        Assertions.assertInstanceOf(ConnectorUnknownType.class, unknown);
+        Assertions.assertTrue(unknown.isNull());
+        Assertions.assertTrue(unknown.isSupported());
+        Assertions.assertEquals("unknown", unknown.toSql());
+        Assertions.assertEquals("unknown", unknown.toString());
+        Assertions.assertEquals(org.apache.doris.nereids.types.NullType.INSTANCE,
+                org.apache.doris.nereids.types.DataType.fromCatalogType(unknown));
+        Assertions.assertEquals(org.apache.doris.thrift.TPrimitiveType.NULL_TYPE,
+                unknown.toThrift().getTypes().get(0).getScalarType().getType());
+        Assertions.assertEquals("UNKNOWN", ConnectorColumnConverter.toConnectorType(unknown).getTypeName());
+        String json = org.apache.doris.persist.gson.GsonUtils.GSON.toJson(unknown, Type.class);
+        Type restored = org.apache.doris.persist.gson.GsonUtils.GSON.fromJson(json, Type.class);
+        Assertions.assertInstanceOf(ConnectorUnknownType.class, restored);
+        Assertions.assertEquals("unknown", restored.toSql());
+        // Unknown result cells use the same client metadata contract as an ordinary SQL NULL.
+        Assertions.assertEquals(Type.NULL.getPrimitiveType().toMysqlType(),
+                unknown.getPrimitiveType().toMysqlType());
+    }
+
+    @Test
+    void testNestedUnknownRoundtripAndConcreteRebindDoNotMutateOldColumns() {
+        ConnectorType unknown = ConnectorType.of("UNKNOWN");
+        List<ConnectorType> types = Arrays.asList(unknown, ConnectorType.arrayOf(unknown, true),
+                ConnectorType.mapOf(ConnectorType.of("STRING"), unknown, true),
+                ConnectorType.structOf(Collections.singletonList("u"), Collections.singletonList(unknown),
+                        Collections.singletonList(true), Collections.singletonList("null only")));
+        for (ConnectorType type : types) {
+            Type converted = ConnectorColumnConverter.convertType(type);
+            Assertions.assertEquals(type, ConnectorColumnConverter.toConnectorType(converted));
+            Assertions.assertTrue(converted.toSql().contains("unknown"));
+        }
+        Column oldColumn = ConnectorColumnConverter.convertColumn(
+                new ConnectorColumn("u", unknown, "", true, null).withUniqueId(7));
+        Column newColumn = ConnectorColumnConverter.convertColumn(
+                new ConnectorColumn("u", ConnectorType.of("BIGINT"), "", true, null).withUniqueId(7));
+        Assertions.assertEquals(oldColumn.getUniqueId(), newColumn.getUniqueId());
+        Assertions.assertEquals(Type.BIGINT, newColumn.getType());
+        Assertions.assertEquals("unknown", oldColumn.getType().toSql());
+    }
 
     @Test
     void connectorWriteDefaultSqlSurvivesColumnRoundtrip() {
@@ -62,6 +126,14 @@ class ConnectorColumnConverterTest {
         Assertions.assertEquals(-1, ct.getScale());
         Type back = ConnectorColumnConverter.convertType(ct);
         Assertions.assertEquals(ScalarType.INT, back);
+    }
+
+    @Test
+    void testUuidTypeRoundtrip() {
+        ConnectorType connectorType = ConnectorColumnConverter.toConnectorType(Type.UUID);
+
+        Assertions.assertEquals("UUID", connectorType.getTypeName());
+        Assertions.assertEquals(Type.UUID, ConnectorColumnConverter.convertType(connectorType));
     }
 
     @Test
@@ -118,6 +190,48 @@ class ConnectorColumnConverterTest {
     }
 
     @Test
+    void mixedCaseStructFieldKeepsSchemaSpellingAndNormalizedRuntimeName() {
+        ConnectorType connectorType = ConnectorType.structOf(
+                Arrays.asList("CaseSensitive"), Arrays.asList(ConnectorType.of("INT")));
+
+        StructType converted = (StructType) ConnectorColumnConverter.convertType(connectorType);
+        StructField field = converted.getFields().get(0);
+
+        Assertions.assertEquals("casesensitive", field.getName());
+        Assertions.assertEquals("CaseSensitive", field.getOriginalName());
+        Assertions.assertEquals("struct<CaseSensitive:int>", converted.toSql());
+        Assertions.assertEquals("casesensitive",
+                converted.toThrift().getTypes().get(0).getStructFields().get(0).getName());
+    }
+
+    @Test
+    void structRuntimeNamesUseRootLocale() {
+        Locale originalLocale = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            ConnectorType connectorType = ConnectorType.structOf(
+                    Arrays.asList("I", "ı"),
+                    Arrays.asList(ConnectorType.of("INT"), ConnectorType.of("STRING")));
+
+            StructType catalogType = (StructType) ConnectorColumnConverter.convertType(connectorType);
+            Assertions.assertEquals("i", catalogType.getFields().get(0).getName());
+            Assertions.assertEquals("ı", catalogType.getFields().get(1).getName());
+            Assertions.assertSame(catalogType.getFields().get(0), catalogType.getField("i"));
+            Assertions.assertSame(catalogType.getFields().get(1), catalogType.getField("ı"));
+
+            org.apache.doris.nereids.types.StructType nereidsType =
+                    (org.apache.doris.nereids.types.StructType)
+                            org.apache.doris.nereids.types.DataType.fromCatalogType(catalogType);
+            Assertions.assertEquals("i", nereidsType.getFields().get(0).getName());
+            Assertions.assertEquals("ı", nereidsType.getFields().get(1).getName());
+            Assertions.assertSame(nereidsType.getFields().get(0), nereidsType.getField("i"));
+            Assertions.assertSame(nereidsType.getFields().get(1), nereidsType.getField("ı"));
+        } finally {
+            Locale.setDefault(originalLocale);
+        }
+    }
+
+    @Test
     void testNestedComplexType() {
         // ARRAY<MAP<STRING, INT>>
         MapType innerMap = new MapType(ScalarType.createStringType(), ScalarType.INT);
@@ -147,30 +261,24 @@ class ConnectorColumnConverterTest {
 
     @Test
     void testComputeVariantCarrierConversion() {
-        boolean originalEnableVariantV2 = Config.enable_variant_v2;
-        try {
-            Config.enable_variant_v2 = false;
-            Type type = ConnectorColumnConverter.convertType(ConnectorType.of("VARIANT_COMPUTE_V2"));
-            Assertions.assertInstanceOf(ConnectorComputeVariantType.class, type);
-            Assertions.assertTrue(type.toThrift().types.get(0).scalar_type.variant_is_v2,
-                    "external compute carriers must remain V2 independently of storage defaults");
+        Type type = ConnectorColumnConverter.convertType(ConnectorType.of("VARIANT_COMPUTE_V2"));
+        Assertions.assertInstanceOf(ConnectorComputeVariantType.class, type);
+        Assertions.assertTrue(type.toThrift().types.get(0).scalar_type.variant_is_v2,
+                "external compute carriers must remain V2");
 
-            Type nested = ArrayType.create(type, true);
-            ConnectorType connectorType = ConnectorColumnConverter.toConnectorType(nested);
-            Assertions.assertEquals("VARIANT_COMPUTE_V2",
-                    connectorType.getChildren().get(0).getTypeName(),
-                    "nested execution carriers must not become persisted VARIANT schemas on the write path");
-            Type roundTripped = ConnectorColumnConverter.convertType(connectorType);
-            Assertions.assertInstanceOf(ConnectorComputeVariantType.class,
-                    ((ArrayType) roundTripped).getItemType());
-        } finally {
-            Config.enable_variant_v2 = originalEnableVariantV2;
-        }
+        Type nested = ArrayType.create(type, true);
+        ConnectorType connectorType = ConnectorColumnConverter.toConnectorType(nested);
+        Assertions.assertEquals("VARIANT_COMPUTE_V2",
+                connectorType.getChildren().get(0).getTypeName(),
+                "nested execution carriers must not become persisted VARIANT schemas on the write path");
+        Type roundTripped = ConnectorColumnConverter.convertType(connectorType);
+        Assertions.assertInstanceOf(ConnectorComputeVariantType.class,
+                ((ArrayType) roundTripped).getItemType());
     }
 
     @Test
     void testUnknownTypeDefaultsToUnsupported() {
-        ConnectorType ct = ConnectorType.of("GEOMETRY", -1, -1);
+        ConnectorType ct = ConnectorType.of("UNKNOWN_TYPE", -1, -1);
         Type back = ConnectorColumnConverter.convertType(ct);
         Assertions.assertTrue(back.isUnsupported());
     }
@@ -184,6 +292,23 @@ class ConnectorColumnConverterTest {
         Assertions.assertTrue(ct.getTypeName().startsWith("DECIMAL"));
         Assertions.assertEquals(18, ct.getPrecision());
         Assertions.assertEquals(6, ct.getScale());
+    }
+
+    @Test
+    void timeScaleRidesInThePrecisionSlot() {
+        // Connectors put the TIMEV2 scale where they put the DATETIMEV2 one: hudi maps Avro time-millis
+        // and time-micros to ("TIMEV2", 3|6, 0), and lance maps Arrow time32(ms) / time64(us|ns) the same
+        // way. Dropping it shows time(3) as time and reads the column at second precision.
+        Assertions.assertEquals(ScalarType.createTimeV2Type(0),
+                ConnectorColumnConverter.convertType(ConnectorType.of("TIMEV2", 0, 0)));
+        Assertions.assertEquals(ScalarType.createTimeV2Type(3),
+                ConnectorColumnConverter.convertType(ConnectorType.of("TIMEV2", 3, 0)));
+        Assertions.assertEquals(ScalarType.createTimeV2Type(6),
+                ConnectorColumnConverter.convertType(ConnectorType.of("TIMEV2", 6, 0)));
+        Assertions.assertEquals("time(3)",
+                ConnectorColumnConverter.convertType(ConnectorType.of("TIMEV2", 3, 0)).toSql());
+        // No precision given: the scale-0 TIMEV2 it has always been.
+        Assertions.assertEquals(ScalarType.TIMEV2, ConnectorColumnConverter.convertType(ConnectorType.of("TIMEV2")));
     }
 
     @Test
@@ -415,6 +540,15 @@ class ConnectorColumnConverterTest {
         MapType notNullValue = new MapType(ScalarType.createStringType(), ScalarType.INT, true, false);
         ConnectorType ct = ConnectorColumnConverter.toConnectorType(notNullValue);
         Assertions.assertFalse(ct.isChildNullable(1));
+    }
+
+    @Test
+    void convertArrayTypeCarriesElementNullability() {
+        ConnectorType required = ConnectorType.arrayOf(ConnectorType.of("GEOMETRY"), false);
+        Column converted = ConnectorColumnConverter.convertColumn(
+                new ConnectorColumn("payload", required, null, true, null));
+        Assertions.assertFalse(converted.getChildren().get(0).isAllowNull(),
+                "required Iceberg LIST elements must remain non-null in Doris type conversion");
     }
 
     @Test

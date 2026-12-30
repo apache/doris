@@ -17,11 +17,14 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.thrift.TTypeDesc;
 import org.apache.doris.thrift.TTypeNode;
 
 import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
+
+import java.util.Objects;
 
 public class VariantField {
 
@@ -74,7 +77,8 @@ public class VariantField {
         sb.append("'").append(pattern).append("'");
         sb.append(":").append(type.toSql(depth + 1));
         if (!comment.isEmpty()) {
-            sb.append(" COMMENT '").append(comment).append("'");
+            // Quote the comment so SHOW CREATE TABLE output can be replayed when it holds quotes or backslashes.
+            sb.append(" COMMENT ").append(SqlUtils.quoteStringLiteral(comment, false));
         }
         return sb.toString();
     }
@@ -114,6 +118,11 @@ public class VariantField {
         }
         VariantField otherFiled = (VariantField) other;
         return otherFiled.pattern.equals(pattern) && otherFiled.type.equals(type);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(pattern, type);
     }
 
     @Override

@@ -40,12 +40,12 @@
 namespace doris {
 namespace {
 
-struct ExecutionResult {
+struct VariantTypeResult {
     Status status;
     ColumnPtr output;
 };
 
-ExecutionResult execute_variant_type(ColumnPtr input, const DataTypePtr& input_type) {
+VariantTypeResult execute_variant_type(ColumnPtr input, const DataTypePtr& input_type) {
     const DataTypePtr result_type = make_nullable(std::make_shared<DataTypeString>());
     Block block {{std::move(input), input_type, "source"},
                  {result_type->create_column(), result_type, "result"}};
@@ -69,7 +69,7 @@ ColumnVariantV2::MutablePtr encoded_json(std::initializer_list<std::string_view>
     return result;
 }
 
-void expect_values(const ExecutionResult& result,
+void expect_values(const VariantTypeResult& result,
                    std::initializer_list<std::optional<std::string_view>> expected) {
     ASSERT_TRUE(result.status.ok()) << result.status;
     const auto& nullable = assert_cast<const ColumnNullable&>(*result.output);
@@ -91,7 +91,7 @@ TEST(FunctionVariantTypeTest, VariantV2EncodedReturnsScalarTypeWords) {
     const auto variant_type = std::make_shared<DataTypeVariantV2>();
     auto source = encoded_json({"null", "true", "1", "1.5", R"("x")", "{}", "[]"});
 
-    const ExecutionResult result = execute_variant_type(std::move(source), variant_type);
+    const VariantTypeResult result = execute_variant_type(std::move(source), variant_type);
 
     expect_values(result, {"null", "bool", "tinyint", "double", "string", "object", "array"});
 }
@@ -107,7 +107,7 @@ TEST(FunctionVariantTypeTest, VariantV2TypedValuesRetainNullAsVariantValue) {
             ColumnNullable::create(std::move(integers), std::move(inner_nulls)),
             std::make_shared<DataTypeInt32>());
 
-    const ExecutionResult result = execute_variant_type(std::move(source), variant_type);
+    const VariantTypeResult result = execute_variant_type(std::move(source), variant_type);
 
     expect_values(result, {"tinyint", "int"});
 }
@@ -119,21 +119,21 @@ TEST(FunctionVariantTypeTest, VariantV2OuterNullRemainsSqlNull) {
     outer_nulls->insert_value(1);
     outer_nulls->insert_value(0);
 
-    const ExecutionResult result =
+    const VariantTypeResult result =
             execute_variant_type(ColumnNullable::create(std::move(source), std::move(outer_nulls)),
                                  make_nullable(variant_type));
 
     expect_values(result, {std::nullopt, "bool"});
 }
 
-TEST(FunctionVariantTypeTest, LegacyOuterNullRemainsSqlNull) {
+TEST(FunctionVariantTypeTest, PublicVariantAliasOuterNullRemainsSqlNull) {
     const auto variant_type = std::make_shared<DataTypeVariant>();
     MutableColumnPtr source = variant_type->create_column();
     source->insert_default();
     auto outer_nulls = ColumnUInt8::create();
     outer_nulls->insert_value(1);
 
-    const ExecutionResult result =
+    const VariantTypeResult result =
             execute_variant_type(ColumnNullable::create(std::move(source), std::move(outer_nulls)),
                                  make_nullable(variant_type));
 
@@ -143,17 +143,14 @@ TEST(FunctionVariantTypeTest, LegacyOuterNullRemainsSqlNull) {
     EXPECT_TRUE(output.is_null_at(0));
 }
 
-TEST(FunctionVariantTypeTest, LegacyInternalNullIsSqlNull) {
+TEST(FunctionVariantTypeTest, PublicVariantAliasDefaultIsObject) {
     const auto variant_type = std::make_shared<DataTypeVariant>();
     MutableColumnPtr source = variant_type->create_column();
     source->insert_default();
 
-    const ExecutionResult result = execute_variant_type(std::move(source), variant_type);
+    const VariantTypeResult result = execute_variant_type(std::move(source), variant_type);
 
-    ASSERT_TRUE(result.status.ok()) << result.status;
-    const auto& output = assert_cast<const ColumnNullable&>(*result.output);
-    ASSERT_EQ(output.size(), 1);
-    EXPECT_TRUE(output.is_null_at(0));
+    expect_values(result, {"object"});
 }
 
 } // namespace doris

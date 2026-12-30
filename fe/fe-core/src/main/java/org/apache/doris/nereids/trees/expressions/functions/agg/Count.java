@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
@@ -28,9 +27,7 @@ import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
-import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
@@ -40,7 +37,8 @@ import java.util.List;
 
 /** count agg function. */
 public class Count extends NotNullableAggregateFunction
-        implements ExplicitlyCastableSignature, SupportWindowAnalytic, RollUpTrait, SupportMultiDistinct {
+        implements ExplicitlyCastableSignature, SupportWindowAnalytic, RollUpTrait, SupportMultiDistinct,
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             // count(*)
@@ -89,6 +87,11 @@ public class Count extends NotNullableAggregateFunction
         if (arity() > 1 && !distinct) {
             throw new AnalysisException("COUNT must have DISTINCT for multiple arguments: " + this.toSql());
         }
+        if (distinct) {
+            for (Expression argument : getArguments()) {
+                checkSpatialDistinctArgument(argument);
+            }
+        }
     }
 
     @Override
@@ -96,31 +99,30 @@ public class Count extends NotNullableAggregateFunction
         // after rewrite, count(distinct bitmap_column) should be rewritten to bitmap_union_count(bitmap_column)
         for (Expression argument : getArguments()) {
             if (distinct) {
-                checkLegacyVariantArgument(argument, this);
                 checkDistinctArgument(argument, this);
             }
         }
     }
 
-    static void checkLegacyVariantArgument(Expression argument, Expression function) {
-        // ConnectorComputeVariantType is an engine-only carrier and never uses the legacy Variant path.
-        if (!Config.enable_variant_v2 && argument.getDataType() instanceof VariantType
-                && !(argument.getDataType() instanceof ConnectorComputeVariantType)) {
-            throwDistinctArgumentException(function);
-        }
-    }
-
     static void checkDistinctArgument(Expression argument, Expression function) {
+        checkSpatialDistinctArgument(argument);
         DataType argumentType = argument.getDataType();
         if (isUnsupportedDistinctArgument(argumentType)) {
             throwDistinctArgumentException(function);
         }
     }
 
+    private static void checkSpatialDistinctArgument(Expression argument) {
+        if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("COUNT DISTINCT does not support spatial arguments");
+        }
+    }
+
     private static boolean isUnsupportedDistinctArgument(DataType argumentType) {
         return argumentType.isComplexType()
                 || argumentType.isObjectType()
-                || argumentType.isJsonType();
+                || argumentType.isJsonType()
+                || !argumentType.allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY);
     }
 
     private static void throwDistinctArgumentException(Expression function) {
@@ -199,7 +201,8 @@ public class Count extends NotNullableAggregateFunction
         if (this.isDistinct()) {
             return new BitmapUnionCount(param);
         } else {
-            return new Sum(param);
+            // sum0, not sum: count returns 0 on empty input while sum returns NULL
+            return new Sum0(param);
         }
     }
 
@@ -215,7 +218,10 @@ public class Count extends NotNullableAggregateFunction
 
     @Override
     public AggregateFunction convertToMultiDistinct() {
-        return new MultiDistinctCount(getArgument(0),
+        MultiDistinctCount function = new MultiDistinctCount(getArgument(0),
                 getArguments().subList(1, arity()).toArray(new Expression[0]));
+        // Physical aggregate strategies can create this function after the analysis checks.
+        function.checkLegalityBeforeTypeCoercion();
+        return function;
     }
 }

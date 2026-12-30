@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
@@ -35,8 +36,8 @@ import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TTabletType;
 
 import com.google.common.collect.Lists;
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -64,15 +65,16 @@ public class CloudInternalCatalogBloomFilterMaterializationTest {
                         org.apache.doris.catalog.info.IndexType.BLOOMFILTER,
                         Map.of("bloom_filter_fpp", "0.02"), "")),
                 Lists.newArrayList(keyColumn, valueColumn), new DataSortInfo(TSortType.LEXICAL, 1),
-                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, false, false, 1, null, "",
-                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, null,
+                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, new RowTtlConfig(-1, 0), 0,
+                false, false, 1, null, "",
+                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, false, null,
                 65536L, EncryptionAlgorithmPB.PLAINTEXT, 262144L, false, Collections.emptyMap(), 5,
                 OlapFile.TabletRolePB.TABLET_ROLE_DATA).build();
 
-        Assert.assertFalse(tabletMeta.getSchema().hasBfFpp());
-        Assert.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
-        Assert.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
-        Assert.assertEquals("0.02", tabletMeta.getSchema().getIndex(0).getPropertiesMap().get("bloom_filter_fpp"));
+        Assertions.assertFalse(tabletMeta.getSchema().hasBfFpp());
+        Assertions.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
+        Assertions.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
+        Assertions.assertEquals("0.02", tabletMeta.getSchema().getIndex(0).getPropertiesMap().get("bloom_filter_fpp"));
     }
 
     @Test
@@ -90,13 +92,14 @@ public class CloudInternalCatalogBloomFilterMaterializationTest {
                 Lists.newArrayList(new Index(1L, "bf_k1", Lists.newArrayList("k1"),
                         org.apache.doris.catalog.info.IndexType.BLOOMFILTER, null, "")),
                 Lists.newArrayList(keyColumn), new DataSortInfo(TSortType.LEXICAL, 1),
-                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, false, false, 1, null, "",
-                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, null,
+                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, new RowTtlConfig(-1, 0), 0,
+                false, false, 1, null, "",
+                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, false, null,
                 65536L, EncryptionAlgorithmPB.PLAINTEXT, 262144L, false, Collections.emptyMap(), 5,
                 OlapFile.TabletRolePB.TABLET_ROLE_DATA).build();
 
-        Assert.assertFalse(tabletMeta.getSchema().hasBfFpp());
-        Assert.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
+        Assertions.assertFalse(tabletMeta.getSchema().hasBfFpp());
+        Assertions.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
     }
 
     @Test
@@ -110,13 +113,14 @@ public class CloudInternalCatalogBloomFilterMaterializationTest {
         OlapFile.TabletMetaCloudPB tabletMeta = catalog.createTabletMetaBuilder(1L, 1L, 1L, tablet,
                 TTabletType.TABLET_TYPE_DISK, 1, KeysType.DUP_KEYS, (short) 1, null, 0, Lists.newArrayList(),
                 Lists.newArrayList(keyColumn), new DataSortInfo(TSortType.LEXICAL, 1),
-                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, false, false, 1, null, "",
-                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, null,
+                TCompressionType.LZ4F, TStorageFormat.V2, "", false, false, "tbl", 0L, new RowTtlConfig(-1, 0), 0,
+                false, false, 1, null, "",
+                0L, 0L, 0L, 0L, 0L, false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, false, null,
                 65536L, EncryptionAlgorithmPB.PLAINTEXT, 262144L, false, Collections.emptyMap(), 5,
                 OlapFile.TabletRolePB.TABLET_ROLE_DATA).build();
 
-        Assert.assertFalse(tabletMeta.getSchema().hasBfFpp());
-        Assert.assertFalse(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
+        Assertions.assertFalse(tabletMeta.getSchema().hasBfFpp());
+        Assertions.assertFalse(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
     }
 
     @Test
@@ -135,15 +139,16 @@ public class CloudInternalCatalogBloomFilterMaterializationTest {
                 TTabletType.TABLET_TYPE_DISK, 1, KeysType.DUP_KEYS, (short) 1, bfColumns, 0.02,
                 Lists.newArrayList(), Lists.newArrayList(keyColumn, valueColumn),
                 new DataSortInfo(TSortType.LEXICAL, 1), TCompressionType.LZ4F, TStorageFormat.V2,
-                "", false, false, "tbl", 0L, false, false, 1, null, "", 0L, 0L, 0L, 0L, 0L,
-                false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, null, 65536L,
+                "", false, false, "tbl", 0L, new RowTtlConfig(-1, 0), 0, false, false, 1, null, "",
+                0L, 0L, 0L, 0L, 0L,
+                false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, false, null, 65536L,
                 EncryptionAlgorithmPB.PLAINTEXT, 262144L, false, Collections.emptyMap(), 5,
                 OlapFile.TabletRolePB.TABLET_ROLE_DATA).build();
 
-        Assert.assertTrue(tabletMeta.getSchema().hasBfFpp());
-        Assert.assertEquals(0.02, tabletMeta.getSchema().getBfFpp(), 0);
-        Assert.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
-        Assert.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
+        Assertions.assertTrue(tabletMeta.getSchema().hasBfFpp());
+        Assertions.assertEquals(0.02, tabletMeta.getSchema().getBfFpp(), 0);
+        Assertions.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
+        Assertions.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
     }
 
     @Test
@@ -165,15 +170,16 @@ public class CloudInternalCatalogBloomFilterMaterializationTest {
                         Map.of("bloom_filter_fpp", "0.03"), "")),
                 Lists.newArrayList(shadowKeyColumn, valueColumn),
                 new DataSortInfo(TSortType.LEXICAL, 1), TCompressionType.LZ4F, TStorageFormat.V2,
-                "", false, true, "tbl", 0L, false, false, 1, null, "", 0L, 0L, 0L, 0L, 0L,
-                false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, null, 65536L,
+                "", false, true, "tbl", 0L, new RowTtlConfig(-1, 0), 0, false, false, 1, null, "",
+                0L, 0L, 0L, 0L, 0L,
+                false, null, TInvertedIndexFileStorageFormat.V2, 16384L, false, false, null, 65536L,
                 EncryptionAlgorithmPB.PLAINTEXT, 262144L, false, Collections.emptyMap(), 5,
                 OlapFile.TabletRolePB.TABLET_ROLE_DATA).build();
 
-        Assert.assertFalse(tabletMeta.getSchema().hasBfFpp());
-        Assert.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
-        Assert.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
-        Assert.assertEquals("k1", tabletMeta.getSchema().getColumn(0).getName());
-        Assert.assertEquals("0.03", tabletMeta.getSchema().getIndex(0).getPropertiesMap().get("bloom_filter_fpp"));
+        Assertions.assertFalse(tabletMeta.getSchema().hasBfFpp());
+        Assertions.assertTrue(tabletMeta.getSchema().getColumn(0).getIsBfColumn());
+        Assertions.assertFalse(tabletMeta.getSchema().getColumn(1).getIsBfColumn());
+        Assertions.assertEquals("k1", tabletMeta.getSchema().getColumn(0).getName());
+        Assertions.assertEquals("0.03", tabletMeta.getSchema().getIndex(0).getPropertiesMap().get("bloom_filter_fpp"));
     }
 }

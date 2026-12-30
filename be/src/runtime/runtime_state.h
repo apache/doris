@@ -22,7 +22,6 @@
 
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/Types_types.h>
-#include <gen_cpp/segment_v2.pb.h>
 #include <stdint.h>
 
 #include <atomic>
@@ -38,6 +37,7 @@
 #include "agent/be_exec_version_manager.h"
 #include "cctz/time_zone.h"
 #include "common/be_mock_util.h"
+#include "common/check.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/config.h"
 #include "common/factory_creator.h"
@@ -50,8 +50,12 @@
 #include "util/timezone_utils.h"
 
 namespace doris {
+namespace segment_v2 {
+enum CompressionTypePB : int;
+}
 namespace io {
-class S3FileSystem;
+class ObjStorageFileSystem;
+struct IOContext;
 } // namespace io
 class RuntimeFilter;
 
@@ -78,13 +82,31 @@ class TaskExecutionContext;
 
 // Keep RuntimeState self-contained without importing the full frontend Thrift service header.
 class TReportExecStatusParams;
+class RuntimeState;
+
+// Owns a share of the external-file report budget until the prepared commit messages are
+// published. Destruction releases an unpublished reservation automatically.
+class ExternalFileReportReservation {
+public:
+    ExternalFileReportReservation() = default;
+    ~ExternalFileReportReservation();
+
+    ExternalFileReportReservation(const ExternalFileReportReservation&) = delete;
+    ExternalFileReportReservation& operator=(const ExternalFileReportReservation&) = delete;
+
+private:
+    friend class RuntimeState;
+
+    RuntimeState* _state = nullptr;
+    size_t _reserved_bytes = 0;
+};
 
 class ExternalFileReportState {
     friend class RuntimeState;
 
 private:
     std::mutex mutex;
-    size_t iceberg_serialized_bytes = 0;
+    size_t serialized_commit_bytes = 0;
     bool ownership_may_have_transferred = false;
     std::vector<std::function<void()>> rejected_report_cleanups;
 };
@@ -227,10 +249,12 @@ public:
     const cctz::time_zone& timezone_obj() const { return _timezone_obj; }
     void set_timezone(const std::string& timezone) {
         _timezone = timezone;
-        TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj);
+        DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj));
     }
     const std::string& lc_time_names() const { return _lc_time_names; }
+    void set_lc_time_names(const std::string& lc_time_names) { _lc_time_names = lc_time_names; }
     const TUniqueId& query_id() const { return _query_id; }
+    void init_file_read_io_context(io::IOContext* io_ctx) const;
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }
     // should only be called in pipeline engine
     int32_t fragment_id() const { return _fragment_id; }
@@ -455,18 +479,7 @@ public:
                _query_options.enable_fuzzy_blockable_task;
     }
 
-    segment_v2::CompressionTypePB fragement_transmission_compression_type() const {
-        if (_query_options.__isset.fragment_transmission_compression_codec) {
-            if (_query_options.fragment_transmission_compression_codec == "lz4") {
-                return segment_v2::CompressionTypePB::LZ4;
-            } else if (_query_options.fragment_transmission_compression_codec == "snappy") {
-                return segment_v2::CompressionTypePB::SNAPPY;
-            } else {
-                return segment_v2::CompressionTypePB::NO_COMPRESSION;
-            }
-        }
-        return segment_v2::CompressionTypePB::NO_COMPRESSION;
-    }
+    segment_v2::CompressionTypePB fragement_transmission_compression_type() const;
 
     bool skip_storage_engine_merge() const {
         return _query_options.__isset.skip_storage_engine_merge &&
@@ -546,6 +559,20 @@ public:
     }
 
     Status add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_data);
+
+    // Reserve report space before closing the Paimon writer, then either publish the prepared
+    // messages after a clean close or let the reservation release itself while aborting the writer.
+    Status reserve_paimon_commit_messages(const std::vector<TPaimonCommitMessage>& commit_messages,
+                                          ExternalFileReportReservation* reservation);
+
+    void publish_reserved_paimon_commit_messages(std::vector<TPaimonCommitMessage> commit_messages,
+                                                 ExternalFileReportReservation* reservation);
+
+    void append_paimon_commit_messages(std::vector<TPaimonCommitMessage>* output) const {
+        std::lock_guard<std::mutex> lock(_paimon_commit_messages_mutex);
+        output->insert(output->end(), _paimon_commit_messages.begin(),
+                       _paimon_commit_messages.end());
+    }
 
     size_t coordinator_thrift_message_limit() const;
 
@@ -645,11 +672,6 @@ public:
 
     bool enable_parallel_scan() const {
         return _query_options.__isset.enable_parallel_scan && _query_options.enable_parallel_scan;
-    }
-
-    bool enable_aggregate_function_null_v2() const {
-        return _query_options.__isset.enable_aggregate_function_null_v2 &&
-               _query_options.enable_aggregate_function_null_v2;
     }
 
     bool enable_prune_nested_column() const {
@@ -818,6 +840,17 @@ public:
         return kDefault;
     }
 
+    int64_t spill_analytic_sink_mem_limit_bytes() const {
+        constexpr int64_t kMin = 1LL * 1024 * 1024;
+        constexpr int64_t kMax = 4LL * 1024 * 1024 * 1024;
+        constexpr int64_t kDefault = 64LL * 1024 * 1024;
+        if (_query_options.__isset.spill_analytic_sink_mem_limit_bytes) {
+            int64_t v = _query_options.spill_analytic_sink_mem_limit_bytes;
+            return std::min(std::max(v, kMin), kMax);
+        }
+        return kDefault;
+    }
+
     int64_t spill_sort_merge_mem_limit_bytes() const {
         constexpr int64_t kMin = 1LL * 1024 * 1024;
         constexpr int64_t kMax = 4LL * 1024 * 1024 * 1024;
@@ -885,14 +918,12 @@ public:
         params.hnsw_check_relative_distance = _query_options.hnsw_check_relative_distance;
         params.hnsw_bounded_queue = _query_options.hnsw_bounded_queue;
         params.ivf_nprobe = _query_options.ivf_nprobe;
-        params.ann_index_candidate_rows_threshold =
-                _query_options.__isset.ann_index_candidate_rows_threshold
-                        ? _query_options.ann_index_candidate_rows_threshold
-                        : 0;
-        params.ann_index_candidate_rows_percent_threshold =
-                _query_options.__isset.ann_index_candidate_rows_percent_threshold
-                        ? _query_options.ann_index_candidate_rows_percent_threshold
-                        : 0.3;
+        params.ivf_nprobe_ratio =
+                _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
+        if (_query_options.__isset.ann_index_max_distance_computations) {
+            params.ann_index_max_distance_computations =
+                    _query_options.ann_index_max_distance_computations;
+        }
         return params;
     }
 
@@ -906,6 +937,10 @@ public:
     void merge_register_runtime_filter(const std::set<int>& runtime_filter_ids);
 
 private:
+    friend class ExternalFileReportReservation;
+
+    void release_external_file_report_reservation(size_t reserved_bytes);
+
     Status create_error_log_file();
 
     static const int DEFAULT_BATCH_SIZE = 4062;
@@ -941,25 +976,25 @@ private:
     std::vector<std::string> _error_log;
 
     // _error_log[_unreported_error_idx+] has been not reported to the coordinator.
-    int _unreported_error_idx;
+    int _unreported_error_idx = 0;
 
     //Query-global timestamp_ms
-    int64_t _timestamp_ms;
-    int32_t _nano_seconds;
+    int64_t _timestamp_ms = 0;
+    int32_t _nano_seconds = 0;
     std::string _timezone;
     cctz::time_zone _timezone_obj;
     std::string _lc_time_names;
 
     TUniqueId _query_id;
     // fragment id for each TPipelineFragmentParams
-    int32_t _fragment_id;
+    int32_t _fragment_id = -1;
     TUniqueId _fragment_instance_id;
     TQueryOptions _query_options;
     ExecEnv* _exec_env = nullptr;
 
     AtomicStatus _exec_status;
 
-    int _per_fragment_instance_idx;
+    int _per_fragment_instance_idx = 0;
     int _num_per_fragment_instances = 0;
     int _load_stream_per_node = 0;
     int _total_load_streams = 0;
@@ -969,24 +1004,24 @@ private:
     int64_t _backend_id = -1;
 
     // used as send id
-    int _be_number;
+    int _be_number = 0;
 
     // put here to collect files??
     std::vector<std::string> _output_files;
-    std::atomic<int64_t> _num_rows_load_total;      // total rows read from source
-    std::atomic<int64_t> _num_rows_load_filtered;   // unqualified rows
-    std::atomic<int64_t> _num_rows_load_unselected; // rows filtered by predicates
-    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update;
-    std::atomic<int64_t> _num_print_error_rows;
+    std::atomic<int64_t> _num_rows_load_total {0};      // total rows read from source
+    std::atomic<int64_t> _num_rows_load_filtered {0};   // unqualified rows
+    std::atomic<int64_t> _num_rows_load_unselected {0}; // rows filtered by predicates
+    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update {0};
+    std::atomic<int64_t> _num_print_error_rows {0};
 
-    std::atomic<int64_t> _num_bytes_load_total; // total bytes read from source
-    std::atomic<int64_t> _num_finished_scan_range;
+    std::atomic<int64_t> _num_bytes_load_total {0}; // total bytes read from source
+    std::atomic<int64_t> _num_finished_scan_range {0};
 
     std::vector<std::string> _export_output_files;
     std::string _import_label;
     std::string _db_name;
     std::string _load_dir;
-    int64_t _load_job_id;
+    int64_t _load_job_id = -1;
     int64_t _wal_id = -1;
     size_t _content_length = 0;
 
@@ -1012,6 +1047,9 @@ private:
     mutable std::mutex _mc_commit_datas_mutex;
     std::vector<TMCCommitData> _mc_commit_datas;
 
+    mutable std::mutex _paimon_commit_messages_mutex;
+    std::vector<TPaimonCommitMessage> _paimon_commit_messages;
+
     std::vector<std::unique_ptr<doris::PipelineXLocalStateBase>> _op_id_to_local_state;
 
     std::unique_ptr<doris::PipelineXSinkLocalStateBase> _sink_local_state;
@@ -1026,7 +1064,7 @@ private:
     std::vector<std::shared_ptr<RuntimeProfile>> _pipeline_id_to_profile;
 
     // save error log to s3
-    std::shared_ptr<io::S3FileSystem> _s3_error_fs;
+    std::shared_ptr<io::ObjStorageFileSystem> _error_log_fs;
     // error file path on s3, ${bucket}/${prefix}/error_log/${label}_${fragment_instance_id}
     std::string _s3_error_log_file_path;
     // Protects the load error log stream, paths, and first error message.
