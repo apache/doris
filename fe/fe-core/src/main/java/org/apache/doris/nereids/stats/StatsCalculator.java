@@ -337,27 +337,37 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
     }
 
     private boolean isStatsReliable(Plan plan) {
+        int arity = groupExpression.arity();
+        if (arity == 0) {
+            return true;
+        }
+
+        // LogicalUnion.getExpressions() only exposes inline constants. Check each regular input directly.
+        if (plan instanceof SetOperation) {
+            SetOperation setOp = (SetOperation) plan;
+            for (int i = 0; i < arity; i++) {
+                Statistics stats = groupExpression.childStatistics(i);
+                for (SlotReference slot : setOp.getRegularChildOutput(i)) {
+                    ColumnStatistic column = stats.findColumnStatistics(slot);
+                    if (column != null && column.isUnKnown) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         // Only equality keys drive the unknown-statistics fallback for join reordering and costing.
         List<? extends Expression> expressions = plan instanceof Join
                 ? ((Join) plan).getEqualPredicates() : plan.getExpressions();
-        int arity = groupExpression.arity();
-        if (arity == 0 || expressions.isEmpty()) {
+        if (expressions.isEmpty()) {
             return true;
         }
 
         // Output slots may be renamed by projections or dropped by semi and anti joins.
-        Statistics inputStats;
+        Preconditions.checkState(arity <= 2, "Unexpected arity %s for %s", arity, plan.getType());
+        Statistics inputStats = groupExpression.childStatistics(0);
         Statistics otherInputStats = arity == 2 ? groupExpression.childStatistics(1) : null;
-        if (arity <= 2) {
-            inputStats = groupExpression.childStatistics(0);
-        } else {
-            // Index the inputs once for variadic set operations instead of scanning every child per slot.
-            StatisticsBuilder inputs = new StatisticsBuilder();
-            for (Group child : groupExpression.children()) {
-                inputs.putColumnStatistics(child.getStatistics().columnStatistics());
-            }
-            inputStats = inputs.build();
-        }
         for (Expression expression : expressions) {
             if (inputStats.isInputSlotsUnknown(expression.getInputSlots(), otherInputStats)) {
                 return false;

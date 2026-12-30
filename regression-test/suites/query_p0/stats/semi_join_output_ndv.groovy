@@ -50,9 +50,9 @@ suite("semi_join_output_ndv") {
         """
         check { plan ->
             plan.split(/(?m)^Group\[/).any { group ->
-                def keys = group.readLines().findAll { it.trim().startsWith("k#") && it.contains(" -> ndv=") }
+                def keys = group.readLines().findAll { it.trim().startsWith("k#") && it.contains(" -> ") }
                 group.contains("LogicalJoin[") && group.contains("isMarkJoin=true") &&
-                        keys.size() == 1 && (keys[0] =~ /ndv=20(\.0+)?,/)
+                        keys.size() == 1 && (keys[0] =~ / -> ndv=20(\.0+)?,/)
             }
         }
     }

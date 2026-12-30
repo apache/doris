@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -798,6 +799,24 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testSemiJoinFallbackAppliesResidualSelectivity() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        Statistics left = new Statistics(10, ImmutableMap.of(a,
+                new ColumnStatisticBuilder(10).setNdv(5).setMinValue(10).setMaxValue(14).build()));
+        Statistics right = new Statistics(10, ImmutableMap.of(b,
+                new ColumnStatisticBuilder(10).setNdv(5).setMinValue(0).setMaxValue(4).build()));
+        LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(), ImmutableList.of(new LessThan(a, b)),
+                new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
+
+        Statistics output = JoinEstimation.estimate(left, right, join);
+        // No pair can satisfy a < b. The inner join estimate has a one-row floor.
+        Assertions.assertEquals(1, output.getRowCount());
+        Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
+    }
+
+    @Test
     public void testProjectReliabilityUsesInputSlot() {
         SlotReference input = new SlotReference("a", IntegerType.INSTANCE);
         Group child = newFakeGroup();
@@ -814,6 +833,12 @@ public class StatsCalculatorTest {
 
     @Test
     public void testExceptReliabilityUsesAllInputs() {
+        ColumnStatistic known = new ColumnStatisticBuilder(100).setNdv(10).build();
+        checkExceptReliability(known, ColumnStatistic.UNKNOWN);
+        checkExceptReliability(ColumnStatistic.UNKNOWN, known);
+    }
+
+    private void checkExceptReliability(ColumnStatistic firstColumn, ColumnStatistic lastColumn) {
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
         SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
         SlotReference c = new SlotReference("c", IntegerType.INSTANCE);
@@ -821,9 +846,10 @@ public class StatsCalculatorTest {
         Group first = newFakeGroup();
         Group second = newFakeGroup();
         Group third = newFakeGroup();
-        first.setStatistics(new Statistics(100, ImmutableMap.of(a, known)));
+        Statistics lastStats = Mockito.spy(new Statistics(100, ImmutableMap.of(c, lastColumn)));
+        first.setStatistics(new Statistics(100, ImmutableMap.of(a, firstColumn)));
         second.setStatistics(new Statistics(100, ImmutableMap.of(b, known)));
-        third.setStatistics(new Statistics(100, ImmutableMap.of(c, ColumnStatistic.UNKNOWN)));
+        third.setStatistics(lastStats);
         LogicalExcept except = new LogicalExcept(Qualifier.DISTINCT, ImmutableList.of(a),
                 ImmutableList.of(ImmutableList.of(a), ImmutableList.of(b), ImmutableList.of(c)),
                 ImmutableList.of(new GroupPlan(first), new GroupPlan(second), new GroupPlan(third)));
@@ -832,6 +858,41 @@ public class StatsCalculatorTest {
         StatsCalculator.estimate(expression, null);
 
         Assertions.assertFalse(owner.isStatsReliable());
+        if (firstColumn.isUnKnown) {
+            Mockito.verifyNoInteractions(lastStats);
+        }
+    }
+
+    @Test
+    public void testUnionReliabilityUsesRegularInputs() {
+        ColumnStatistic known = new ColumnStatisticBuilder(100).setNdv(10).build();
+        List<List<NamedExpression>> constants = ImmutableList.of(
+                ImmutableList.of(new Alias(new IntegerLiteral(1), "k")));
+        Assertions.assertAll(
+                () -> checkUnionReliability(known, ImmutableList.of(), true),
+                () -> checkUnionReliability(ColumnStatistic.UNKNOWN, ImmutableList.of(), false),
+                () -> checkUnionReliability(known, constants, true),
+                () -> checkUnionReliability(ColumnStatistic.UNKNOWN, constants, false));
+    }
+
+    private void checkUnionReliability(ColumnStatistic rightStats, List<List<NamedExpression>> constants,
+            boolean expectedReliable) {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        Group left = newFakeGroup();
+        Group right = newFakeGroup();
+        left.setStatistics(new Statistics(100, ImmutableMap.of(a,
+                new ColumnStatisticBuilder(100).setNdv(10).build())));
+        right.setStatistics(new Statistics(100, ImmutableMap.of(b, rightStats)));
+        LogicalUnion union = new LogicalUnion(Qualifier.ALL, ImmutableList.of(a),
+                ImmutableList.of(ImmutableList.of(a), ImmutableList.of(b)), constants, false,
+                ImmutableList.of(new GroupPlan(left), new GroupPlan(right)));
+        GroupExpression expression = new GroupExpression(union, ImmutableList.of(left, right));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertEquals(200 + constants.size(), owner.getStatistics().getRowCount());
+        Assertions.assertEquals(expectedReliable, owner.isStatsReliable());
     }
 
     @Test
@@ -895,6 +956,27 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testJoinReliabilityChecksEachEquality() {
+        SlotReference leftA = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference leftB = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference rightA = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference rightB = new SlotReference("b", IntegerType.INSTANCE);
+        ColumnStatistic known = new ColumnStatisticBuilder(100).setNdv(10).build();
+        Group left = newFakeGroup();
+        Group right = newFakeGroup();
+        left.setStatistics(new Statistics(100, ImmutableMap.of(leftA, known, leftB, ColumnStatistic.UNKNOWN)));
+        right.setStatistics(new Statistics(100, ImmutableMap.of(rightA, known, rightB, ColumnStatistic.UNKNOWN)));
+        LogicalJoin<GroupPlan, GroupPlan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(new EqualTo(leftA, rightA), new EqualTo(leftB, rightB)),
+                new GroupPlan(left), new GroupPlan(right), JoinReorderContext.EMPTY);
+        GroupExpression expression = new GroupExpression(join, ImmutableList.of(left, right));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertFalse(owner.isStatsReliable());
+    }
+
+    @Test
     public void testSemiOrAntiJoinReliabilityUsesBothInputs() {
         ColumnStatistic known = new ColumnStatisticBuilder(10_000).setNdv(100).build();
         for (JoinType type : ImmutableList.of(JoinType.LEFT_SEMI_JOIN, JoinType.RIGHT_SEMI_JOIN,
@@ -949,16 +1031,21 @@ public class StatsCalculatorTest {
     public void testSemiJoinDoesNotBoundKeyThroughLossyCast() {
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
         SlotReference b = new SlotReference("b", TinyIntType.INSTANCE);
-        Statistics left = new Statistics(10_000, ImmutableMap.of(a,
-                new ColumnStatisticBuilder(10_000).setNdv(1_000).build()));
-        Statistics right = new Statistics(10_000, ImmutableMap.of(b,
-                new ColumnStatisticBuilder(10_000).setNdv(10).build()));
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE);
+        SlotReference d = new SlotReference("d", IntegerType.INSTANCE);
+        ColumnStatistic wide = new ColumnStatisticBuilder(10_000).setNdv(1_000).build();
+        Statistics left = new Statistics(10_000, ImmutableMap.of(a, wide, c, wide));
+        Statistics right = new Statistics(10_000, ImmutableMap.of(
+                b, new ColumnStatisticBuilder(10_000).setNdv(10).build(),
+                d, new ColumnStatisticBuilder(10_000).setNdv(100).build()));
+        // The bare equality keeps the estimate on the direct semi join path.
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
-                ImmutableList.of(new EqualTo(new Cast(a, TinyIntType.INSTANCE), b)),
+                ImmutableList.of(new EqualTo(new Cast(a, TinyIntType.INSTANCE), b), new EqualTo(c, d)),
                 new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
         Statistics output = JoinEstimation.estimate(left, right, join);
-        Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
+        Assertions.assertEquals(ImmutableSet.of(a, c), output.columnStatistics().keySet());
         Assertions.assertEquals(1_000, output.findColumnStatistics(a).ndv);
+        Assertions.assertEquals(100, output.findColumnStatistics(c).ndv);
     }
 
     @Test
