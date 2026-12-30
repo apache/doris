@@ -1762,7 +1762,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
                                 dbName, tableName, e.getMessage());
                         continue;
                     }
-                    dropTableChecked(dbName, tableName, tableInfo.getParameters());
+                    dropTableChecked(dbName, tableName, tableInfo.getParameters(), false);
                 }
             }
             hmsClient.dropDatabase(dbName);
@@ -1981,8 +1981,11 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             // The handle was just built by the bridge's getTableHandle (which loaded the table), so its
             // parameters carry the transactional flag; reuse them instead of re-fetching, matching legacy's
             // AcidUtils.isTransactionalTable(client.getTable(...)) check.
-            dropTableChecked(hiveHandle.getDbName(), hiveHandle.getTableName(),
-                    hiveHandle.getTableParameters());
+            String db = hiveHandle.getDbName();
+            String table = hiveHandle.getTableName();
+            boolean rejected = Boolean.TRUE.equals(ConnectorStatementScopes.getIfPresent(session,
+                    HiveConnectorTransaction.FAILED_ADD_PREFLIGHT, db, table));
+            dropTableChecked(db, table, hiveHandle.getTableParameters(), rejected);
         } catch (HmsClientException e) {
             throw new DorisConnectorException("Failed to drop Hive table "
                     + hiveHandle.getDbName() + "." + hiveHandle.getTableName() + ": " + e.getMessage(), e);
@@ -2352,11 +2355,16 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
      * {@code HiveMetadataOps.dropTableImpl}. Shared by the direct DROP TABLE and the force DROP DATABASE
      * cascade.
      */
-    private void dropTableChecked(String dbName, String tableName, Map<String, String> tableParameters) {
+    private void dropTableChecked(String dbName, String tableName, Map<String, String> tableParameters,
+            boolean metadataOnly) {
         if (isTransactionalTable(tableParameters)) {
             throw new DorisConnectorException("Not support drop hive transactional table.");
         }
-        hmsClient.dropTable(dbName, tableName);
+        if (metadataOnly) {
+            hmsClient.dropTableMetadata(dbName, tableName);
+        } else {
+            hmsClient.dropTable(dbName, tableName);
+        }
     }
 
     /**

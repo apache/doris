@@ -61,6 +61,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class ThriftHmsClientWriteAcidTest {
 
+    @Test
+    public void failedCtasDropForbidsMetastoreDataDeletion() throws IOException {
+        RecordingClient fake = new RecordingClient();
+        try (ThriftHmsClient client = newClient(fake)) {
+            client.dropTableMetadata("db", "t");
+            Assertions.assertArrayEquals(new Object[] {"db", "t", false, false}, argsOf(fake, "dropTable"));
+        }
+    }
+
     // ---- dropPartition / partitionExists --------------------------------------------------------
 
     @Test

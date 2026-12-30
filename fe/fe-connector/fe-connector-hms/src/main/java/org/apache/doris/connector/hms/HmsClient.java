@@ -335,6 +335,11 @@ public interface HmsClient extends Closeable {
         throw new UnsupportedOperationException("dropTable is not supported by this client");
     }
 
+    /** Drop only the HMS entry, without transferring ownership of the table directory to HMS. */
+    default void dropTableMetadata(String dbName, String tableName) {
+        throw new UnsupportedOperationException("metadata-only dropTable is not supported by this client");
+    }
+
     /**
      * Truncate a table, or the given partitions of it.
      *
