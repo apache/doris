@@ -123,16 +123,22 @@ InvertedIndexQueryCache::CacheKey::CacheKey(std::string_view index_path,
                                             std::string_view column_name,
                                             InvertedIndexQueryType query_type,
                                             const InvertedIndexRawQuerySemantic& value)
-        : _encoded(encode_cache_key_prefix(index_path, column_name, query_type,
-                                           sizeof(value.cache_semantics_version) +
-                                                   sizeof(uint64_t) + value.raw_query_bytes.size() +
-                                                   sizeof(value.query_type) +
-                                                   sizeof(value.max_expansions))) {
+        : _encoded(encode_cache_key_prefix(
+                  index_path, column_name, query_type,
+                  sizeof(value.cache_semantics_version) + sizeof(uint64_t) +
+                          value.raw_query_bytes.size() + sizeof(value.query_type) +
+                          sizeof(value.max_expansions) +
+                          (value.analyzer_binding.empty()
+                                   ? 0
+                                   : sizeof(uint64_t) + value.analyzer_binding.size()))) {
     if (!_encoded.empty()) {
         put_fixed32_le(&_encoded, value.cache_semantics_version);
         append_length_prefixed(value.raw_query_bytes, &_encoded);
         put_fixed32_le(&_encoded, static_cast<uint32_t>(value.query_type));
         put_fixed32_le(&_encoded, static_cast<uint32_t>(value.max_expansions));
+        if (!value.analyzer_binding.empty()) {
+            append_length_prefixed(value.analyzer_binding, &_encoded);
+        }
     }
 }
 

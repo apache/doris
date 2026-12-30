@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -67,7 +68,7 @@ struct LogicalScoringPrefix {
 };
 
 struct CollectInfo {
-    // The field as indexed; the key of a CollectInfoMap may also name the index.
+    // The field as indexed; the key of a CollectInfoMap also names the index.
     std::wstring lucene_field;
     std::vector<std::string> unique_terms;
     std::unordered_map<std::string, uint32_t> unique_term_slots;
@@ -98,7 +99,8 @@ Result<const TabletIndex*> select_index_meta(const std::vector<const TabletIndex
                                              FieldType field_type,
                                              segment_v2::InvertedIndexQueryType query_type,
                                              std::string_view analyzer_key,
-                                             std::string_view legacy_analyzer_key = {});
+                                             std::string_view legacy_analyzer_key = {},
+                                             std::optional<int64_t> index_id = std::nullopt);
 Status validate_same_physical_index(const CollectInfo& collect_info,
                                     const TabletIndex& selected_index);
 FieldType scoring_leaf_type(const TabletColumn& column);

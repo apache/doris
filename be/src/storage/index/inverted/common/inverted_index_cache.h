@@ -196,6 +196,9 @@ struct InvertedIndexRawQuerySemantic {
     InvertedIndexQueryType query_type;
     int32_t max_expansions = 0;
     uint32_t cache_semantics_version = INVERTED_INDEX_QUERY_CACHE_SEMANTICS_VERSION;
+    // Empty for existing queries, whose analysis is fixed by the physical index. The initializer lets
+    // them leave the field out of a designated initializer.
+    std::string_view analyzer_binding = {}; // NOLINT(readability-redundant-member-init)
 };
 
 // The lowered-leaf layout has its own version word, so its keys never encode like a raw

@@ -324,6 +324,14 @@ TEST(InvertedIndexRawQuerySemanticTest, EncodesOnlyRawSemanticDimensionsWithoutD
     changed = base;
     changed.cache_semantics_version = 4;
     EXPECT_NE(encode(changed), encoded);
+    changed = base;
+    const std::string first("policy\0v1", 9);
+    changed.analyzer_binding = first;
+    const auto first_key = encode(changed);
+    EXPECT_NE(first_key, encoded);
+    const std::string second("policy\0v2", 9);
+    changed.analyzer_binding = second;
+    EXPECT_NE(first_key, encode(changed));
 }
 
 TEST(InvertedIndexRawQuerySemanticTest, PreservesEncodedBytesAfterInputsExpire) {

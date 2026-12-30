@@ -156,6 +156,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    @SerializedName("supportsSearchAnalyzer")
+    private volatile boolean supportsSearchAnalyzer;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
@@ -283,6 +285,10 @@ public class Backend implements Writable {
         }
         long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
         return age <= 3_000L * Config.heartbeat_interval_second;
+    }
+
+    public boolean isSearchAnalyzerSupported() {
+        return supportsSearchAnalyzer;
     }
 
     public boolean isLanceApproxModeSupported() {
@@ -949,6 +955,11 @@ public class Backend implements Writable {
                 isChanged = true;
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
             }
+            // A BE downgraded since the last heartbeat rejects the new expression types itself.
+            if (supportsSearchAnalyzer != hbResponse.isSearchAnalyzerSupported()) {
+                isChanged = true;
+                supportsSearchAnalyzer = hbResponse.isSearchAnalyzerSupported();
+            }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;
                 this.version = hbResponse.getVersion();
@@ -1065,6 +1076,7 @@ public class Backend implements Writable {
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
             snapshot.setNativeFileEncryptionSupported(false);
             snapshot.setLanceApproxModeSupported(false);
+            snapshot.setSearchAnalyzerSupported(supportsSearchAnalyzer);
             return snapshot;
         }
         return response;

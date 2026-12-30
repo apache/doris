@@ -86,9 +86,9 @@ using collection_statistics_detail::sum_non_null_norm_lengths;
 using collection_statistics_detail::resolve_snii_scoring_segment;
 using collection_statistics_detail::SniiScoringSegmentStats;
 
-// Where a MATCH on the field of column 1 keeps the statistics of index 1 and of index 2.
-const std::wstring kMatchField = segment_v2::match_statistics_field(L"1", 1);
-const std::wstring kMatchField2 = segment_v2::match_statistics_field(L"1", 2);
+// Where the statistics of index 1 and of index 2 on the field of column 1 are kept.
+const std::wstring kMatchField = segment_v2::index_statistics_field(L"1", 1);
+const std::wstring kMatchField2 = segment_v2::index_statistics_field(L"1", 2);
 
 namespace collection_statistics {
 
@@ -900,8 +900,8 @@ TEST_F(CollectionStatisticsTest, LegacyReservedTermUsesRawV3Namespace) {
                                   create_reserved_exact_search_contexts(), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 1, 2);
-    expect_collected_term(L"1",
+    expect_collected_stats(kMatchField, 1, 2);
+    expect_collected_term(kMatchField,
                           segment_v2::inverted_index::StringHelper::to_wstring(
                                   std::string(snii::format::kPhraseBigramTermMarker) + "user"),
                           0);
@@ -966,10 +966,10 @@ TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics)
                         .ok());
     // Neither segment contains both indexes. Both existing fields must contribute exactly once,
     // regardless of which missing index the unordered field iteration encounters first.
-    expect_collected_stats(L"1", 2, 2);
-    expect_collected_stats(L"2", 2, 2);
-    expect_collected_term(L"1", L"alpha", 1);
-    expect_collected_term(L"2", L"alpha", 1);
+    expect_collected_stats(kMatchField, 2, 2);
+    expect_collected_stats(segment_v2::index_statistics_field(L"2", 2), 2, 2);
+    expect_collected_term(kMatchField, L"alpha", 1);
+    expect_collected_term(segment_v2::index_statistics_field(L"2", 2), L"alpha", 1);
 }
 
 // A replica whose segment still holds a row that a later load overwrote must collect the same
@@ -1604,9 +1604,9 @@ TEST_F(CollectionStatisticsTest, LegacyV3KeywordIndexWithoutNormsCollectsScoring
                                 create_search_contexts(clause_type, "alpha beta"), nullptr);
 
         ASSERT_TRUE(status.ok()) << status;
-        expect_collected_stats(L"1", 2, 2);
-        expect_collected_term(L"1", L"alpha beta", 2);
-        EXPECT_FLOAT_EQ(stats_->get_or_calculate_avg_dl(L"1"), 1.0F);
+        expect_collected_stats(kMatchField, 2, 2);
+        expect_collected_term(kMatchField, L"alpha beta", 2);
+        EXPECT_FLOAT_EQ(stats_->get_or_calculate_avg_dl(kMatchField), 1.0F);
     }
 }
 
@@ -2274,7 +2274,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndex) {
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
                                                                  ".v.host"),
             2001));
@@ -2346,7 +2346,7 @@ TEST_F(CollectionStatisticsTest, MatchScoringUsesTextSemanticsForVariantParentIn
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(collect_infos.size(), 1U);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
                                                                  ".v.key"),
             2004));
@@ -2434,7 +2434,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternIndex) 
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
                                                                  ".meta.host"),
             2002));
@@ -2513,7 +2513,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternGlobInd
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
                                                                  ".meta.user.name"),
             2003));
@@ -2709,7 +2709,7 @@ TEST_F(CollectionStatisticsTest, CollectDirectIndexHitFromSchema) {
             collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2100));
     ASSERT_NE(it, collect_infos.end());
     EXPECT_NE(it->second.index_meta, nullptr);
@@ -3076,7 +3076,7 @@ TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameField
                                     build_match("alpha alpha beta"), &collect_infos);
     ASSERT_TRUE(second.ok()) << second.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::match_statistics_field(
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
             segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2400));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_EQ(it->second.unique_terms, std::vector<std::string>({"alpha", "beta"}));
@@ -3430,6 +3430,7 @@ TEST_F(CollectionStatisticsTest, SearchExactUsesKeywordIndexWithAnalyzedBindingH
     binding.index_properties["parser"] = "english";
     binding.index_properties["support_phrase"] = "true";
     binding.__isset.index_properties = true;
+    binding.__set_index_id(20);
     CollectInfoMap collect_infos;
 
     auto status = stats_->extract_collect_info(
@@ -3588,8 +3589,10 @@ TEST_F(CollectionStatisticsTest, SearchScoringUsesTextSemanticsForVariantParentI
 
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(collect_infos.size(), 1U);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".v.dynamic"));
+    auto it = collect_infos.find(segment_v2::index_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".v.dynamic"),
+            3025));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -3647,8 +3650,10 @@ TEST_F(CollectionStatisticsTest, SearchVariantFieldPatternKeepsSelectedMetadataA
 
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto iter = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".meta.user.name"));
+    auto iter = collect_infos.find(segment_v2::index_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".meta.user.name"),
+            3030));
     ASSERT_NE(iter, collect_infos.end());
     ASSERT_NE(iter->second.index_meta, nullptr);
     ASSERT_NE(iter->second.owned_index_meta, nullptr);
@@ -3748,8 +3753,62 @@ TEST_F(CollectionStatisticsTest, OneColumnKeepsTheStatisticsOfEachSelectedIndex)
         EXPECT_EQ(collect_info.lucene_field, L"1");
         ASSERT_NE(collect_info.index_meta, nullptr);
         EXPECT_EQ(field,
-                  segment_v2::match_statistics_field(L"1", collect_info.index_meta->index_id()));
+                  segment_v2::index_statistics_field(L"1", collect_info.index_meta->index_id()));
     }
+}
+
+// Two SEARCH conjuncts may score one field through different indexes, each with its own statistics.
+TEST_F(CollectionStatisticsTest, SearchKeepsTheStatisticsOfEachSelectedIndex) {
+    auto tablet_schema = create_tablet_schema_with_two_fulltext_indexes();
+    VExprContextSPtrs contexts;
+    for (const auto& [index_id, parser] : {std::pair<int64_t, std::string> {10, "standard"},
+                                           std::pair<int64_t, std::string> {20, "english"}}) {
+        TSearchClause clause;
+        clause.clause_type = "TERM";
+        clause.__set_field_name("content");
+        clause.__set_value("alpha");
+        TSearchFieldBinding binding;
+        binding.field_name = "content";
+        binding.slot_index = 0;
+        binding.__set_index_properties({{"parser", parser}, {"support_phrase", "true"}});
+        binding.__set_index_id(index_id);
+        contexts.push_back(create_search_contexts(std::move(clause), {std::move(binding)})[0]);
+    }
+    CollectInfoMap collect_infos;
+
+    auto status = stats_->extract_collect_info(runtime_state_.get(), contexts, tablet_schema,
+                                               &collect_infos);
+
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(collect_infos.size(), 2U);
+    for (const int64_t index_id : {10, 20}) {
+        const auto it = collect_infos.find(segment_v2::index_statistics_field(L"1", index_id));
+        ASSERT_NE(it, collect_infos.end());
+        EXPECT_EQ(it->second.lucene_field, L"1");
+        EXPECT_EQ(it->second.index_meta->index_id(), index_id);
+    }
+}
+
+// An index with the same analyzer name but another ID is not the one the planner bound.
+TEST_F(CollectionStatisticsTest, BoundIndexIdDecidesTheScoringIndex) {
+    TabletIndex dropped;
+    dropped._index_id = 10;
+    dropped._index_type = IndexType::INVERTED;
+    dropped._properties["analyzer"] = "same_name";
+    TabletIndex added = dropped;
+    added._index_id = 20;
+    const std::string key = build_analyzer_key_from_properties(dropped.properties());
+    const auto select = [&](std::vector<const TabletIndex*> metas, std::optional<int64_t> id) {
+        return scoring_collection_detail::select_index_meta(
+                metas, FieldType::OLAP_FIELD_TYPE_STRING, InvertedIndexQueryType::MATCH_ANY_QUERY,
+                key, {}, id);
+    };
+
+    EXPECT_EQ(select({&dropped, &added}, std::nullopt).value(), &dropped);
+    EXPECT_EQ(select({&dropped, &added}, 20).value(), &added);
+    const auto missing = select({&dropped}, 20);
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_TRUE(missing.error().is<ErrorCode::INVERTED_INDEX_BYPASS>()) << missing.error();
 }
 
 // Test-only subclass that exposes the protected helpers of PredicateCollector.
@@ -3795,20 +3854,19 @@ TEST_F(CollectionStatisticsTest, BuildFieldNameWithoutSuffix) {
     EXPECT_EQ(collector.build_field_name(42, ""), "42");
 }
 
-// SEARCH keys its statistics by the field itself, and '@' is legal in a VARIANT key, so the key of
-// a MATCH must not be a string that a field name can spell.
-TEST_F(CollectionStatisticsTest, MatchStatisticsFieldIsNeverAFieldName) {
+// '@' is legal in a VARIANT key, so the name must still tell every field and index apart.
+TEST_F(CollectionStatisticsTest, IndexStatisticsFieldNamesTheFieldAndTheIndex) {
     TestablePredicateCollector collector;
     const auto field = [&](const std::string& suffix) {
         return segment_v2::inverted_index::StringHelper::to_wstring(
                 collector.build_field_name(9016, suffix));
     };
-    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004), field("v.key@2004"));
-    EXPECT_NE(segment_v2::match_statistics_field(field(""), 2004), field("@2004"));
-    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
-              segment_v2::match_statistics_field(field("v.key"), 2005));
-    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
-              segment_v2::match_statistics_field(field("v.ke"), 2004));
+    EXPECT_NE(segment_v2::index_statistics_field(field("v.key"), 2004),
+              segment_v2::index_statistics_field(field("v.key@2004"), 2004));
+    EXPECT_NE(segment_v2::index_statistics_field(field("v.key"), 2004),
+              segment_v2::index_statistics_field(field("v.key"), 2005));
+    EXPECT_NE(segment_v2::index_statistics_field(field("v.key"), 2004),
+              segment_v2::index_statistics_field(field("v.ke"), 2004));
 }
 
 // A MATCH on v['key'] and a SEARCH on the VARIANT key "key@2004" read different fields through one
@@ -3884,11 +3942,11 @@ TEST_F(CollectionStatisticsTest, MatchAndSearchOnLookalikeVariantKeysKeepSeparat
             std::to_string(kVariantUid) + ".v.key");
     const std::wstring search_field = segment_v2::inverted_index::StringHelper::to_wstring(
             std::to_string(kVariantUid) + ".v.key@2004");
-    auto match_it = collect_infos.find(segment_v2::match_statistics_field(match_field, 2004));
+    auto match_it = collect_infos.find(segment_v2::index_statistics_field(match_field, 2004));
     ASSERT_NE(match_it, collect_infos.end());
     EXPECT_EQ(match_it->second.lucene_field, match_field);
     EXPECT_EQ(match_it->second.unique_terms, std::vector<std::string>({"apple"}));
-    auto search_it = collect_infos.find(search_field);
+    auto search_it = collect_infos.find(segment_v2::index_statistics_field(search_field, 2004));
     ASSERT_NE(search_it, collect_infos.end());
     EXPECT_EQ(search_it->second.lucene_field, search_field);
     EXPECT_EQ(search_it->second.unique_terms, std::vector<std::string>({"pear"}));

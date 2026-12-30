@@ -34,6 +34,8 @@
 
 namespace doris {
 
+class TSearchAnalyzer;
+
 using Policys = std::unordered_map<int64_t, TIndexPolicy>;
 using TextAnalyzerPtr = segment_v2::inverted_index::TextAnalyzerPtr;
 using AnalyzerProviderPtr = segment_v2::inverted_index::AnalyzerProviderPtr;
@@ -55,6 +57,7 @@ public:
                                                       std::string* resolved_name = nullptr,
                                                       std::string* legacy_name = nullptr,
                                                       int64_t* resolved_policy_id = nullptr);
+    AnalyzerProviderPtr get_search_analyzer_provider(const TSearchAnalyzer& binding);
     // The per-character part of a named analyzer or normalizer, which prefix and wildcard terms
     // go through instead of analysis: its char filters and the token filters that neither split
     // nor drop tokens. nullptr for an analyzer that has neither.

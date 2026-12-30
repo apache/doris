@@ -36,6 +36,7 @@ import org.apache.doris.analysis.LambdaFunctionCallExpr;
 import org.apache.doris.analysis.LambdaFunctionExpr;
 import org.apache.doris.analysis.MatchPredicate;
 import org.apache.doris.analysis.OrderByElement;
+import org.apache.doris.analysis.SearchDslParser.QsPlan;
 import org.apache.doris.analysis.SearchPredicate;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
@@ -119,6 +120,7 @@ import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisit
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.thrift.TDictFunction;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -241,6 +243,27 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return visitScalarFunction(elementAt, context);
     }
 
+    private Index bindTextIndex(SlotReference slot, String analyzer, String option) {
+        Column column = slot.getOriginalColumn().orElse(null);
+        OlapTable table = getOlapTableDirectly(slot);
+        if (column == null || table == null || slot.hasSubColPath() || !column.getDataType().isCharFamily()) {
+            throw new AnalysisException("Analyzer options require an indexed CHAR, VARCHAR or STRING column: "
+                    + slot.getName());
+        }
+        List<Index> candidates = table.getMatchingTextIndexes(column, analyzer);
+        if (candidates.isEmpty()) {
+            throw new AnalysisException("No tokenized inverted index on column '" + column.getName() + "'"
+                    + (analyzer == null ? "" : " for " + option + " '" + analyzer
+                            + "'. Specify the analyzer name, not the index name"));
+        }
+        // Without a named analyzer, use the first tokenized index of the table.
+        if (candidates.size() > 1 && analyzer != null) {
+            throw new AnalysisException("Multiple tokenized inverted indexes on column '" + column.getName()
+                    + "'. Specify a unique analyzer for this field using " + option);
+        }
+        return candidates.get(0);
+    }
+
     @Override
     public Expr visitMatch(Match match, PlanTranslatorContext context) {
         // Get the first slot from match's left expr
@@ -264,7 +287,11 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         }
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable olapTbl = getOlapTableDirectly(slot);
-        if (Match.isVariantRootSlot(match.left())) {
+        TSearchAnalyzer searchAnalyzer = null;
+        if (match.getOptions() != null) {
+            invertedIndex = bindTextIndex(slot, analyzer, "index_analyzer");
+            searchAnalyzer = context.getStatementContext().bindSearchAnalyzer(match.getOptions().getSearchAnalyzer());
+        } else if (Match.isVariantRootSlot(match.left())) {
             invertedIndex = column != null && olapTbl != null
                     ? olapTbl.getVariantValuesIndex(column, analyzer) : null;
             if (invertedIndex == null) {
@@ -283,10 +310,10 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         }
 
         MatchPredicate.Operator op = match.op();
-        MatchPredicate matchPredicate = new MatchPredicate(op, match.left().accept(this, context),
+        return new MatchPredicate(op, match.left().accept(this, context),
                 match.right().accept(this, context), match.getDataType().toCatalogDataType(),
-                NullableMode.DEPEND_ON_ARGUMENT, invertedIndex, match.nullable(), analyzer);
-        return matchPredicate;
+                NullableMode.DEPEND_ON_ARGUMENT, invertedIndex, match.nullable(), analyzer,
+                match.getOptions(), searchAnalyzer);
     }
 
     @Override
@@ -759,11 +786,24 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
             PlanTranslatorContext context) {
         List<Expr> slotChildren = new ArrayList<>();
         List<Index> fieldIndexes = new ArrayList<>();
+        QsPlan plan = searchExpression.getQsPlan();
 
         // Convert slot reference children from Nereids to Analysis
         for (Expression slotExpr : searchExpression.getSlotChildren()) {
             Expr translatedSlot = slotExpr.accept(this, context);
             slotChildren.add(translatedSlot);
+            if (plan.hasAnalyzerOptions()) {
+                String field = plan.getFieldBindings().get(fieldIndexes.size()).getFieldName();
+                if (!(slotExpr instanceof SlotReference) || ((SlotReference) slotExpr).hasSubColPath()
+                        || slotExpr.getDataType().isVariantType() || slotExpr.getDataType().isArrayType()) {
+                    throw new AnalysisException("SEARCH analyzer options do not support ARRAY or VARIANT: " + field);
+                }
+                if (plan.requiresAnalyzerBinding(field)) {
+                    fieldIndexes.add(bindTextIndex((SlotReference) slotExpr, plan.getIndexAnalyzer(field),
+                            "index_analyzers"));
+                    continue;
+                }
+            }
 
             // Look up the inverted index for each field (needed for variant subcolumn analyzer)
             Index invertedIndex = null;
@@ -784,10 +824,10 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         }
 
         // Create SearchPredicate with proper slot children for BE "action on slot" detection
-        SearchPredicate searchPredicate = new SearchPredicate(searchExpression.getDslString(),
-                searchExpression.getQsPlan(), slotChildren, fieldIndexes,
-                searchExpression.nullable());
-        return searchPredicate;
+        TSearchAnalyzer searchAnalyzer = plan.hasAnalyzerOptions()
+                ? context.getStatementContext().bindSearchAnalyzer(plan.getSearchAnalyzer()) : null;
+        return new SearchPredicate(searchExpression.getDslString(), plan, slotChildren, fieldIndexes,
+                searchExpression.nullable(), searchExpression.getOptionsJson().orElse(null), searchAnalyzer);
     }
 
     @Override

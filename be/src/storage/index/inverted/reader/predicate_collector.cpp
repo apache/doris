@@ -84,7 +84,7 @@ Result<std::vector<TermInfo>> analyze_plain_query(const std::string& value,
     DORIS_CHECK(analyzer_ctx.analyzer_provider != nullptr);
     try {
         return inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                value, *analyzer_ctx.analyzer_provider->get_analyzer());
+                value, *analyzer_ctx.get_query_analyzer());
     } catch (const Exception& error) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
                 "Analyze scoring query failed: {}", error.what()));
@@ -149,7 +149,16 @@ Result<const TabletIndex*> select_index_meta(const std::vector<const TabletIndex
                                              FieldType field_type,
                                              InvertedIndexQueryType query_type,
                                              std::string_view analyzer_key,
-                                             std::string_view legacy_analyzer_key) {
+                                             std::string_view legacy_analyzer_key,
+                                             std::optional<int64_t> index_id) {
+    if (index_id.has_value()) {
+        const auto bound = std::ranges::find(index_metas, *index_id, &TabletIndex::index_id);
+        if (bound == index_metas.end()) {
+            return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>(
+                    "Inverted index {} is not in the tablet schema", *index_id));
+        }
+        return *bound;
+    }
     std::vector<InvertedIndexSelectionCandidate> candidates;
     candidates.reserve(index_metas.size());
     InvertedIndexSelectionKeyIndex key_index;
@@ -381,9 +390,9 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
     DORIS_CHECK(analyzer_ctx != nullptr);
     const auto query_type = match_query_type(expr->op());
     DORIS_CHECK(query_type != InvertedIndexQueryType::UNKNOWN_QUERY);
-    const auto* index_meta = DORIS_TRY(
-            select_index_meta(candidates.index_metas, candidates.field_type, query_type,
-                              analyzer_ctx->analyzer_key, analyzer_ctx->legacy_analyzer_key));
+    const auto* index_meta = DORIS_TRY(select_index_meta(
+            candidates.index_metas, candidates.field_type, query_type, analyzer_ctx->analyzer_key,
+            analyzer_ctx->legacy_analyzer_key, analyzer_ctx->index_id));
     // Only a text index is read with a score. CAST(n AS STRING) MATCH '1' on an INT column runs as
     // a scalar filter, and the index selected for n is a BKD index that holds no terms: opening it
     // as a text index to count them would fail the query.
@@ -415,7 +424,7 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
             build_field_name(index_meta->col_unique_ids()[0], candidates.index_suffix_path);
     std::wstring lucene_field = inverted_index::StringHelper::to_wstring(field_name);
     std::wstring ws_field_name =
-            segment_v2::match_statistics_field(lucene_field, index_meta->index_id());
+            segment_v2::index_statistics_field(lucene_field, index_meta->index_id());
 
     auto iter = collect_infos->find(ws_field_name);
     if (iter == collect_infos->end()) {

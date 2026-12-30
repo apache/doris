@@ -483,13 +483,12 @@ Status FunctionMatchBase::evaluate_inverted_index(
     if (function_name == MATCH_PHRASE_FUNCTION || function_name == MATCH_PHRASE_PREFIX_FUNCTION ||
         function_name == MATCH_PHRASE_EDGE_FUNCTION) {
         // Judge phrase support on the index the query will run on: read_from_index selects it
-        // from the same column type, query type and analyzer key. The first FULLTEXT reader need
+        // from the same column type, query type and analyzer context. The first FULLTEXT reader need
         // not be that index -- a docs-only one (a gram index is docs-only by default) can be
         // declared ahead of the positional index USING ANALYZER names.
         if (auto* inverted_iter = dynamic_cast<segment_v2::InvertedIndexIterator*>(iter)) {
-            auto reader = inverted_iter->select_best_reader(
-                    data_type_with_name.second, get_query_type_from_fn_name(),
-                    analyzer_ctx != nullptr ? analyzer_ctx->analyzer_key : std::string());
+            auto reader = inverted_iter->select_reader(data_type_with_name.second,
+                                                       get_query_type_from_fn_name(), analyzer_ctx);
             if (reader.has_value() &&
                 segment_v2::IndexReaderHelper::is_fulltext_index(reader.value()) &&
                 !segment_v2::IndexReaderHelper::is_support_phrase(reader.value())) {
@@ -644,8 +643,8 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
         return query_tokens;
     }
 
-    // Safety check: if analyzer is nullptr but tokenization is expected, fall back to no tokenization
-    if (analyzer_ctx->analyzer == nullptr) {
+    const auto analyzer = analyzer_ctx->get_query_analyzer();
+    if (analyzer == nullptr) {
         VLOG_DEBUG << "Analyzer is nullptr, falling back to no tokenization";
         // For fallback case, also allow empty strings to be matched
         query_tokens.emplace_back(match_query_str);
@@ -653,7 +652,7 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
     }
 
     return doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-            match_query_str, *analyzer_ctx->analyzer);
+            match_query_str, *analyzer);
 }
 
 inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(

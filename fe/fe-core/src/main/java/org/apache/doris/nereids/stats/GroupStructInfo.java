@@ -3265,15 +3265,20 @@ public class GroupStructInfo {
         if (expression instanceof Match) {
             // `MATCH 'foo-bar' USING ANALYZER a1` and the same predicate with a2 have equal children
             // but select a different analyzer index, so they tokenize the string differently
-            return ((Match) expression).getAnalyzer()
+            Match match = (Match) expression;
+            if (match.getOptions() != null) {
+                return className + '<' + encodeSlotComponent(match.getOptions().toJson()) + '>';
+            }
+            return match.getAnalyzer()
                     .map(analyzer -> className + '<' + encodeSlotComponent(analyzer) + '>')
                     .orElse(className);
         }
         if (expression instanceof SearchExpression) {
             // the slot children tell which column is searched, while the terms, operators and options
             // of the search live in the dsl string the expression keeps for execution
-            return className + '<'
-                    + encodeSlotComponent(((SearchExpression) expression).getDslString()) + '>';
+            SearchExpression search = (SearchExpression) expression;
+            return className + '<' + encodeSlotComponent(search.getDslString())
+                    + search.getOptionsJson().map(options -> "," + encodeSlotComponent(options)).orElse("") + '>';
         }
         if (expression instanceof Udf) {
             Udf udf = (Udf) expression;

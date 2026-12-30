@@ -128,6 +128,7 @@ import org.apache.doris.qe.cache.Cache;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
 import org.apache.doris.qe.protocol.ResultSender;
+import org.apache.doris.qe.runtime.SearchAnalyzerSupport;
 import org.apache.doris.resource.computegroup.ComputeGroupMgr;
 import org.apache.doris.resource.workloadgroup.WorkloadGroup;
 import org.apache.doris.rpc.BackendServiceProxy;
@@ -1916,6 +1917,9 @@ public class StmtExecutor {
             // even if ALTER RESOURCE runs after planning.
             ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
             if (fileSink != null) {
+                if (fileSink.getOutFileClause().shouldDeleteExistingFiles()) {
+                    SearchAnalyzerSupport.checkBeforeDelete((NereidsPlanner) planner);
+                }
                 prepareOutfile(fileSink);
             }
             coordBase.exec();

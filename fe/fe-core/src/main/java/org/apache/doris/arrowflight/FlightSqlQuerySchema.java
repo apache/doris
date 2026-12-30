@@ -467,7 +467,9 @@ final class FlightSqlQuerySchema {
             // Keep native constraints in marker order. Fresh parses allocate fresh placeholder IDs.
             PlaceholderId id = placeholder.getPlaceholderId();
             Slot slot = statement.getIdToComparisonSlot().get(id);
-            DataType type = casts.getOrDefault(id, slot == null ? NullType.INSTANCE : slot.getDataType());
+            DataType inferred = slot == null ? statement.getPlaceholderTypes().getOrDefault(id, NullType.INSTANCE)
+                    : slot.getDataType();
+            DataType type = casts.getOrDefault(id, inferred);
             fields.add(parameterField(String.valueOf(fields.size()), type, timezone));
             types.add(type);
         }

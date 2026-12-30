@@ -17,6 +17,7 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 
@@ -291,6 +292,11 @@ public class ExprToSqlVisitor extends ExprVisitor<String, ToSqlParams> {
 
     @Override
     public String visitMatchPredicate(MatchPredicate expr, ToSqlParams context) {
+        if (expr.getOptions() != null) {
+            return expr.getOp() + "(" + expr.getChild(0).accept(this, context) + ", "
+                    + expr.getChild(1).accept(this, context) + ", "
+                    + SqlLiteralUtils.quoteStringLiteral(expr.getOptions().toJson()) + ")";
+        }
         return expr.getChild(0).accept(this, context)
                 + " " + expr.getOp().toString()
                 + " " + expr.getChild(1).accept(this, context)
@@ -306,11 +312,17 @@ public class ExprToSqlVisitor extends ExprVisitor<String, ToSqlParams> {
 
     @Override
     public String visitSearchPredicate(SearchPredicate expr, ToSqlParams context) {
-        if (!isExplainVerboseContext()) {
-            return "search('" + expr.getDslString() + "')";
+        StringBuilder sb = new StringBuilder("search(");
+        if (expr.getQsPlan().hasAnalyzerOptions() && expr.getOptionsJson() != null) {
+            sb.append(SqlLiteralUtils.quoteStringLiteral(expr.getDslString()))
+                    .append(", ").append(SqlLiteralUtils.quoteStringLiteral(expr.getOptionsJson()));
+        } else {
+            sb.append("'").append(expr.getDslString()).append("'");
         }
-
-        StringBuilder sb = new StringBuilder("search('" + expr.getDslString() + "')");
+        sb.append(')');
+        if (!isExplainVerboseContext()) {
+            return sb.toString();
+        }
 
         List<String> astLines = ExprToThriftVisitor.buildDslAstExplainLines(expr);
         if (!astLines.isEmpty()) {

@@ -851,7 +851,7 @@ public class MTMVPlanUtil {
         DistributionDescriptor distribution = new DistributionDescriptor(defaultDistributionInfo.getType().equals(
                 DistributionInfoType.HASH), defaultDistributionInfo.getAutoBucket(),
                 defaultDistributionInfo.getBucketNum(), Lists.newArrayList(mtmv.getDistributionColumnNames()));
-        return analyzeQuery(ctx, mvProperties, mtmvPartitionDefinition, distribution, null,
+        return analyzeQueryInternal(ctx, mvProperties, mtmvPartitionDefinition, distribution, null,
                 Maps.newHashMap(mtmv.getTableProperty().getProperties()), keys, logicalPlan, ivmRewriteContext);
     }
 
@@ -859,8 +859,11 @@ public class MTMVPlanUtil {
             MTMVPartitionDefinition mvPartitionDefinition, DistributionDescriptor distribution,
             List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties, List<String> keys,
             LogicalPlan logicalQuery, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
-        return analyzeQueryInternal(ctx, mvProperties, mvPartitionDefinition, distribution,
+        MTMVAnalyzeQueryInfo queryInfo = analyzeQueryInternal(ctx, mvProperties, mvPartitionDefinition, distribution,
                 simpleColumnDefinitions, properties, keys, logicalQuery, ivmRewriteContext);
+        // A new view may not have analyzer options even in a choice that is not selected today.
+        MaterializedViewUtils.checkAnalyzerOptions(ctx.getStatementContext());
+        return queryInfo;
     }
 
     private static MTMVAnalyzeQueryInfo analyzeQueryInternal(ConnectContext ctx, Map<String, String> mvProperties,
@@ -907,6 +910,7 @@ public class MTMVPlanUtil {
             // Row TTL injects a time-dependent internal predicate. Report the unsupported table policy before
             // the generic nondeterministic-expression check so the policy cannot be bypassed by MV properties.
             MTMVUtil.checkNoRowTtlBaseTable(relation);
+            MaterializedViewUtils.checkSelectedAnalyzerOptions(statementContext);
             // can not contain Random function
             analyzeExpressions(analyzedPlan, mvProperties);
             // can not contain partition or tablets

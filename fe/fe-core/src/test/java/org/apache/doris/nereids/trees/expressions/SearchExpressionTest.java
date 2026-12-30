@@ -57,7 +57,8 @@ public class SearchExpressionTest {
         Assertions.assertEquals("hello world", ((StringLikeLiteral) parsed.child(0)).getStringValue());
         Assertions.assertEquals(options, ((StringLikeLiteral) parsed.child(1)).getStringValue());
         Assertions.assertEquals(searchExpr, searchExpr.withChildren(searchExpr.children()));
-        Assertions.assertNotEquals(searchExpr, new SearchExpression("hello world", searchExpr.getQsPlan(),
+        // The plan already holds the parsed options, so their text does not make another predicate.
+        Assertions.assertEquals(searchExpr, new SearchExpression("hello world", searchExpr.getQsPlan(),
                 searchExpr.children()));
     }
 

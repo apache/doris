@@ -17,6 +17,7 @@
 
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 
+#include <gen_cpp/Exprs_types.h>
 #include <glog/logging.h>
 
 #include "runtime/exec_env.h"
@@ -307,6 +308,30 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
     return std::make_shared<IndexCharFilterProvider>(config->char_filter_map, std::move(provider));
 }
 
+AnalyzerProviderPtr InvertedIndexAnalyzer::create_search_analyzer(const TSearchAnalyzer& binding) {
+    if (binding.__isset.policy_id) {
+        auto* mgr = ExecEnv::GetInstance()->index_policy_mgr();
+        if (mgr == nullptr) {
+            throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                            "Index policy manager is not initialized");
+        }
+        return mgr->get_search_analyzer_provider(binding);
+    }
+    if (!is_builtin_analyzer(binding.name) || binding.name == INVERTED_INDEX_PARSER_NONE) {
+        throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                        "Invalid built-in search analyzer '{}'", binding.name);
+    }
+    // Start from the defaults of an index declared with "analyzer" = name. For example, an edge
+    // n-gram index's char filter must never be applied to a standard query.
+    const std::map<std::string, std::string> properties {
+            {INVERTED_INDEX_ANALYZER_NAME_KEY, binding.name}};
+    InvertedIndexAnalyzerConfig config;
+    config.analyzer_name = binding.name;
+    config.parser_mode = get_parser_mode_string_from_properties(properties);
+    config.lower_case = get_parser_lowercase_from_properties<true>(properties);
+    return create_analyzer_provider(&config);
+}
+
 void InvertedIndexAnalyzer::get_analyse_result(std::string_view text, TextTokenStream& stream,
                                                TokenBatch& batch, std::vector<TermInfo>* out) {
     out->clear();
@@ -362,7 +387,7 @@ Status InvertedIndexAnalyzer::analyze(std::string_view value, const InvertedInde
         } else if (!ctx->requires_analysis()) {
             // Every string, the empty one included, is a term of an untokenized index.
             *out = {TermInfo {.term = std::string(value)}};
-        } else if (const auto analyzer = ctx->get_analyzer(); analyzer != nullptr) {
+        } else if (const auto analyzer = ctx->get_query_analyzer(); analyzer != nullptr) {
             *out = get_analyse_result(value, *analyzer);
         } else {
             *out = get_analyse_result(value, properties);

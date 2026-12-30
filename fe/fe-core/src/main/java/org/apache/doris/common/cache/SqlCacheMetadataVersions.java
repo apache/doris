@@ -901,6 +901,11 @@ public final class SqlCacheMetadataVersions {
             watched.putIfAbsent(version, version.get());
         }
 
+        /** Record the first observed revision, before consulting the corresponding metadata. */
+        public void capture(AtomicLong version) {
+            dependencies.putIfAbsent(version, version.get());
+        }
+
         private void promote(AtomicLong version) {
             // Preserve the baseline observed before table resolution/locking if watched, so any
             // concurrent invalidation between collection and late addTable (e.g. MTMV) is caught.

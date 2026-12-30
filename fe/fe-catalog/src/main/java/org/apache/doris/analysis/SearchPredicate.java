@@ -20,9 +20,11 @@ package org.apache.doris.analysis;
 import org.apache.doris.analysis.SearchDslParser.QsPlan;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Translation layer predicate that generates TExprNodeType::SEARCH_EXPR
@@ -32,6 +34,8 @@ public class SearchPredicate extends Predicate {
     private final String dslString;
     private final QsPlan qsPlan;
     private final List<Index> fieldIndexes;
+    private final String optionsJson;
+    private final TSearchAnalyzer searchAnalyzer;
 
     public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children, boolean nullable) {
         this(dslString, qsPlan, children, Collections.emptyList(), nullable);
@@ -39,7 +43,14 @@ public class SearchPredicate extends Predicate {
 
     public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children,
             List<Index> fieldIndexes, boolean nullable) {
+        this(dslString, qsPlan, children, fieldIndexes, nullable, null, null);
+    }
+
+    public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children,
+            List<Index> fieldIndexes, boolean nullable, String optionsJson, TSearchAnalyzer searchAnalyzer) {
         super();
+        this.optionsJson = optionsJson;
+        this.searchAnalyzer = searchAnalyzer;
         this.dslString = dslString;
         this.qsPlan = qsPlan;
         this.fieldIndexes = fieldIndexes != null ? fieldIndexes : Collections.emptyList();
@@ -57,6 +68,8 @@ public class SearchPredicate extends Predicate {
         this.dslString = other.dslString;
         this.qsPlan = other.qsPlan;
         this.fieldIndexes = other.fieldIndexes;
+        this.optionsJson = other.optionsJson;
+        this.searchAnalyzer = other.searchAnalyzer;
     }
 
     @Override
@@ -81,12 +94,22 @@ public class SearchPredicate extends Predicate {
             return false;
         }
         SearchPredicate that = (SearchPredicate) obj;
-        return dslString.equals(that.dslString);
+        return dslString.equals(that.dslString) && Objects.equals(qsPlan, that.qsPlan)
+                && Objects.equals(searchAnalyzer, that.searchAnalyzer)
+                && Objects.equals(fieldIndexes, that.fieldIndexes);
     }
 
     @Override
     public int hashCode() {
-        return java.util.Objects.hash(super.hashCode(), dslString);
+        return Objects.hash(super.hashCode(), dslString, qsPlan, searchAnalyzer, fieldIndexes);
+    }
+
+    public TSearchAnalyzer getSearchAnalyzer() {
+        return searchAnalyzer;
+    }
+
+    public String getOptionsJson() {
+        return optionsJson;
     }
 
     public String getDslString() {

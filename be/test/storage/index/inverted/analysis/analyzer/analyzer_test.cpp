@@ -524,6 +524,25 @@ TEST_F(AnalyzerTest, TestNormalizeMatchesTheTermsOfBuiltinParsers) {
     }
 }
 
+// A builtin search_analyzer must cut the terms that an index on the same analyzer stores.
+TEST_F(AnalyzerTest, TestBuiltinSearchAnalyzerLowercasesLikeTheIndex) {
+    // Unit tests run from the source root.
+    test::set_config(config::inverted_index_dict_path,
+                     "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+
+    for (const auto& name : {INVERTED_INDEX_PARSER_STANDARD, INVERTED_INDEX_PARSER_UNICODE,
+                             INVERTED_INDEX_PARSER_ENGLISH, INVERTED_INDEX_PARSER_CHINESE,
+                             INVERTED_INDEX_PARSER_BASIC}) {
+        TSearchAnalyzer binding;
+        binding.__set_name(name);
+        const auto provider = InvertedIndexAnalyzer::create_search_analyzer(binding);
+        const auto terms =
+                InvertedIndexAnalyzer::get_analyse_result("APP", *provider->get_analyzer());
+        ASSERT_EQ(terms.size(), 1) << name;
+        EXPECT_EQ(terms[0].get_single_term(), "app") << name;
+    }
+}
+
 // A custom analyzer reads the text through the index's character filter too, before its own
 // per-character part, and so does one without a per-character part: normalize returns the term the
 // analyzer writes.

@@ -269,6 +269,9 @@ VSearchExpr::VSearchExpr(const TExprNode& node) : VExpr(node) {
     if (node.__isset.search_param) {
         _search_param = node.search_param;
         _original_dsl = _search_param.original_dsl;
+        if (_search_param.__isset.search_analyzer) {
+            _search_analyzer = FunctionSearch::bind_search_analyzer(_search_param.search_analyzer);
+        }
         ThriftSerializer serializer(false, 1024);
         Status st = serializer.serialize(&_search_param, &_search_param_key);
         if (!st.ok()) {
@@ -335,11 +338,12 @@ Status VSearchExpr::evaluate_inverted_index(VExprContext* context, uint32_t segm
 
     auto index_query_context = index_context->get_index_query_context();
 
-    auto function = std::make_shared<FunctionSearch>();
+    FunctionSearch function;
     auto result_bitmap = InvertedIndexResultBitmap();
-    auto status = function->evaluate_inverted_index_with_search_param(
+    auto status = function.evaluate_inverted_index_with_search_param(
             _search_param, bundle.field_types, bundle.iterators, segment_num_rows, result_bitmap,
-            _enable_cache, index_context.get(), bundle.nested_column, index_query_context);
+            _enable_cache, index_context.get(), bundle.nested_column, index_query_context,
+            _search_analyzer.get());
 
     if (!status.ok()) {
         LOG(WARNING) << "VSearchExpr: Function evaluation failed: " << status.to_string();

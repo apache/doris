@@ -44,6 +44,7 @@ import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeProcessorImpl.QueryInfo;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.runtime.SearchAnalyzerSupport;
 import org.apache.doris.task.LoadEtlTask;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
@@ -108,6 +109,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
                     sinkProps.getOrDefault("delete_existing_files", "false"));
 
             if (deleteExisting && !"local".equals(sinkTvfName)) {
+                SearchAnalyzerSupport.checkBeforeDelete(planner);
                 deleteExistingFilesInFE(sinkTvfName, sinkProps);
             }
         }
