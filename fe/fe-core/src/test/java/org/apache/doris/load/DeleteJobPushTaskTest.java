@@ -27,6 +27,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.task.PushTask;
 import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TPushReq;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
@@ -50,8 +51,36 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
         createTable("CREATE TABLE test.t_bf (k1 INT, v1 VARCHAR(20), v2 VARCHAR(20)) "
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'bloom_filter_columns' = 'v1')");
+        Map<Long, TPushReq> requests = dispatch("t_bf");
+        Assertions.assertEquals(1, requests.size());
+        Map<String, Boolean> bloomFilterColumns = requests.values().iterator().next().getColumnsDesc().stream()
+                .collect(Collectors.toMap(TColumn::getColumnName, TColumn::isIsBloomFilterColumn));
+        Assertions.assertTrue(bloomFilterColumns.get("v1"));
+        Assertions.assertFalse(bloomFilterColumns.get("v2"));
+    }
+
+    @Test
+    public void testRollupUsesLoadSchemaVersion() throws Exception {
+        createTable("CREATE TABLE test.t_rollup (k1 INT, k2 INT, v INT) "
+                + "DUPLICATE KEY(k1, k2) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "ROLLUP (r1 (k2, k1)) PROPERTIES ('replication_num' = '1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("t_rollup");
+        // A rollup created after base schema changes starts its own version counter at zero.
+        table.getBaseIndexMeta().setSchemaVersion(4);
+        long rollupId = table.getIndexIdByName("r1");
+        Assertions.assertEquals(0, table.getIndexMetaByIndexId(rollupId).getSchemaVersion());
+
+        Map<Long, TPushReq> requests = dispatch("t_rollup");
+        Assertions.assertEquals(4, requests.get(table.getBaseIndexId()).getSchemaVersion());
+        TPushReq rollup = requests.get(rollupId);
+        Assertions.assertEquals(4, rollup.getSchemaVersion());
+        Assertions.assertEquals("k2", rollup.getColumnsDesc().get(0).getColumnName());
+    }
+
+    private Map<Long, TPushReq> dispatch(String tableName) throws Exception {
         Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
-        OlapTable table = (OlapTable) database.getTableOrMetaException("t_bf");
+        OlapTable table = (OlapTable) database.getTableOrMetaException(tableName);
         Predicate condition = new BinaryPredicate(BinaryPredicate.Operator.EQ,
                 new SlotRef(null, "k1"), new IntLiteral(1));
         DeleteJob job = DeleteJob.newBuilder().buildWithNereids(new DeleteJob.BuildParams(database, table,
@@ -60,11 +89,7 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
         try {
             job.dispatch();
             Set<PushTask> tasks = Deencapsulation.getField(job, "pushTasks");
-            Assertions.assertEquals(1, tasks.size());
-            Map<String, Boolean> bloomFilterColumns = tasks.iterator().next().toThrift().getColumnsDesc().stream()
-                    .collect(Collectors.toMap(TColumn::getColumnName, TColumn::isIsBloomFilterColumn));
-            Assertions.assertTrue(bloomFilterColumns.get("v1"));
-            Assertions.assertFalse(bloomFilterColumns.get("v2"));
+            return tasks.stream().collect(Collectors.toMap(PushTask::getIndexId, PushTask::toThrift));
         } finally {
             job.cleanUp();
         }

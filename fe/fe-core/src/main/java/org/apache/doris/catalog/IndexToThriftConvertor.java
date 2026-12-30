@@ -32,7 +32,12 @@ public class IndexToThriftConvertor {
         if (index.getProperties() != null) {
             tIndex.setProperties(index.getProperties());
         }
-        tIndex.setColumnUniqueIds(index.getColumnUniqueIds(schema));
+        // getColumnUniqueIds skips columns absent from a rollup. The BE can use IDs by
+        // position only when every name has an entry. Otherwise it resolves names alone.
+        List<Integer> columnUniqueIds = index.getColumnUniqueIds(schema);
+        if (columnUniqueIds.size() == tIndex.getColumnsSize()) {
+            tIndex.setColumnUniqueIds(columnUniqueIds);
+        }
         return tIndex;
     }
 }

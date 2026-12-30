@@ -58,9 +58,13 @@ suite("test_delete_after_light_schema_change") {
     def backendHttpPorts = [:]
     getBackendIpHttpPort(backendIps, backendHttpPorts)
 
-    // Index IDs in the index files of the table's only tablet.
-    def indexIdsInFiles = { String table ->
-        def tablet = sql_return_maparray("SHOW TABLETS FROM ${table}")[0]
+    // Each index has one tablet. Select the requested rollup explicitly.
+    def indexIdsInFiles = { String table, String rollup = null ->
+        def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
+        def tablet = rollup == null ? tablets[0] : tablets.find {
+            sql_return_maparray("SHOW TABLET ${it.TabletId}")[0].IndexName == rollup
+        }
+        assertNotNull(tablet)
         def (code, out, err) = be_show_nested_index_file(
                 backendIps[tablet.BackendId], backendHttpPorts[tablet.BackendId], tablet.TabletId)
         logger.info("index files of ${table}: code=${code}, out=${out}, err=${err}")
@@ -136,4 +140,33 @@ suite("test_delete_after_light_schema_change") {
         SELECT /*+ SET_VAR(enable_match_without_inverted_index = false) */ k, v
         FROM test_delete_after_drop_index WHERE v MATCH 'apple'
     """
+
+    // A rollup created after ADD COLUMN starts at schema version 0. A load uses the base
+    // version, so stamping DELETE with the rollup version would tie the load after DROP.
+    sql "DROP TABLE IF EXISTS test_delete_rollup_version"
+    sql """
+        CREATE TABLE test_delete_rollup_version (k INT, x INT, v VARCHAR(50))
+        DUPLICATE KEY(k, x) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
+                    "inverted_index_storage_format" = "V3")
+    """
+    sql "ALTER TABLE test_delete_rollup_version ADD COLUMN extra INT"
+    wait_for_last_col_change_finish("test_delete_rollup_version", timeout)
+    sql "ALTER TABLE test_delete_rollup_version ADD ROLLUP r1 (x, k, v)"
+    waitForSchemaChangeDone {
+        sql """SHOW ALTER TABLE ROLLUP WHERE TableName = 'test_delete_rollup_version'
+               ORDER BY CreateTime DESC LIMIT 1"""
+        time 60
+    }
+    sql "ALTER TABLE test_delete_rollup_version ADD INDEX idx_v (v) USING INVERTED"
+    wait_for_last_col_change_finish("test_delete_rollup_version", timeout)
+    sql "INSERT INTO test_delete_rollup_version (k, x, v) VALUES (1, 1, 'apple'), (2, 2, 'banana')"
+    sql "INSERT INTO test_delete_rollup_version (k, x, v) VALUES (3, 3, 'cherry'), (4, 4, 'date')"
+    assertEquals(1, indexIdsInFiles("test_delete_rollup_version", "r1").size())
+
+    sql "DROP INDEX idx_v ON test_delete_rollup_version"
+    wait_for_last_build_index_finish("test_delete_rollup_version", timeout)
+    sql "DELETE FROM test_delete_rollup_version WHERE k = 1"
+    trigger_and_wait_compaction("test_delete_rollup_version", "full")
+    assertEquals(0, indexIdsInFiles("test_delete_rollup_version", "r1").size())
 }

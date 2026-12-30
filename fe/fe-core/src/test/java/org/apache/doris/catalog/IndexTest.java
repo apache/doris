@@ -19,6 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.thrift.TOlapTableIndex;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,23 @@ import java.util.List;
 import java.util.Map;
 
 public class IndexTest {
+
+    @Test
+    public void testThriftIndexColumnIdsArePositional() {
+        Column a = new Column("a", ArrayType.create(Type.FLOAT, false));
+        a.setUniqueId(17);
+        Column b = new Column("b", ArrayType.create(Type.FLOAT, false));
+        b.setUniqueId(23);
+        Index index = new Index(1, "ann", List.of("b", "a"), IndexType.ANN, Map.of(), "");
+
+        Assertions.assertEquals(List.of(23, 17),
+                IndexToThriftConvertor.toThrift(index, List.of(a, b)).getColumnUniqueIds());
+        for (Column column : List.of(a, b)) {
+            TOlapTableIndex descriptor = IndexToThriftConvertor.toThrift(index, List.of(column));
+            Assertions.assertEquals(List.of("b", "a"), descriptor.getColumns());
+            Assertions.assertFalse(descriptor.isSetColumnUniqueIds());
+        }
+    }
 
     @Test
     public void testInvertedIndexPhraseDefaultsFollowTokenization() {

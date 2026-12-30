@@ -314,12 +314,14 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         // task sent to be
         AgentBatchTask batchTask = new AgentBatchTask();
         String vaultId = targetTbl.getStorageVaultId();
+        // Loads use the base schema version for every index. A newer rollup starts at zero,
+        // so its own version can make compaction prefer an older load over this DELETE.
+        int schemaVersion = targetTbl.getBaseSchemaVersion();
         for (Partition partition : partitions) {
             for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL,
                     true)) {
                 long indexId = index.getId();
                 MaterializedIndexMeta indexMeta = targetTbl.getIndexMetaByIndexId(indexId);
-                int schemaVersion = indexMeta.getSchemaVersion();
                 int schemaHash = indexMeta.getSchemaHash();
                 List<TColumn> columnsDesc = Lists.newArrayList();
                 Map<String, TColumn> colNameToColDesc = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
