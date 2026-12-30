@@ -25,10 +25,10 @@ namespace doris {
 class CloudStorageEngine;
 class ExecEnv;
 
-class ShowHotspotAction final : public HttpHandlerWithAuth {
+class ShowHotspotAction final : public OpsHttpHandler {
 public:
     ShowHotspotAction(CloudStorageEngine& eng, ExecEnv* exec_env)
-            : HttpHandlerWithAuth(exec_env), _storage_engine(eng) {}
+            : OpsHttpHandler(exec_env), _storage_engine(eng) {}
 
     ~ShowHotspotAction() override = default;
 

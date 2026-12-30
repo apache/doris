@@ -148,7 +148,7 @@ class HttpCliAction implements SuiteAction {
         try {
             def protocol = this.enableTls ? "https" : "http"
             uri = "${protocol}://${endpoint}${uri}"
-            log.info("url : $uri")
+            log.info("url : ${Http.redactOpsToken(uri)}")
             log.info("body: $body")
             log.info("op: $op")
 
@@ -182,7 +182,7 @@ class HttpCliAction implements SuiteAction {
                 Assert.assertEquals(this.result, result)
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("HttpCliAction failed, uri:${uri}", t)
+            throw new IllegalStateException("HttpCliAction failed, uri:${Http.redactOpsToken(uri)}", t)
         }
     }
 

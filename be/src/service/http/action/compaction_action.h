@@ -46,12 +46,19 @@ const std::string PARAM_COMPACTION_FORCE = "force";
 
 /// This action is used for viewing the compaction status.
 /// See compaction-action.md for details.
-class CompactionAction : public HttpHandlerWithAuth {
+class CompactionAction : public OpsHttpHandler {
 public:
     CompactionAction(CompactionActionType ctype, ExecEnv* exec_env, StorageEngine& engine,
                      TPrivilegeHier::type hier, TPrivilegeType::type ptype);
 
     ~CompactionAction() override = default;
+
+    int on_header(HttpRequest* req) override {
+        // SHOW TABLETS exposes the show URL to database users.
+        return _compaction_type == CompactionActionType::SHOW_INFO
+                       ? HttpHandlerWithAuth::on_header(req)
+                       : OpsHttpHandler::on_header(req);
+    }
 
     void handle(HttpRequest* req) override;
 

@@ -73,8 +73,8 @@ public class BootstrapFinishAction extends RestBaseController {
         // would mean calling getClusterId()/getToken() before the cluster is established, where
         // they are not yet meaningful, and would turn "not ready" into "invalid cluster id" for a
         // legitimately joining FE. Keep the check where the values it compares against exist.
-        boolean presentsToken = !Strings.isNullOrEmpty(clusterIdStr) && !Strings.isNullOrEmpty(token);
-        if (Config.enable_all_http_auth && !presentsToken) {
+        boolean hasClusterCredentials = !Strings.isNullOrEmpty(clusterIdStr) && !Strings.isNullOrEmpty(token);
+        if (Config.enable_all_http_auth && !hasClusterCredentials) {
             ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
             checkAdminAuth(authInfo.userIdentity);
         }
@@ -84,7 +84,7 @@ public class BootstrapFinishAction extends RestBaseController {
         // to json response
         BootstrapResult result = new BootstrapResult();
         if (isReady) {
-            if (presentsToken) {
+            if (hasClusterCredentials) {
                 // cluster id or token is provided, return more info
                 int clusterId = 0;
                 try {
@@ -98,7 +98,7 @@ public class BootstrapFinishAction extends RestBaseController {
                 }
 
                 if (!token.equals(Env.getCurrentEnv().getToken())) {
-                    return ResponseEntityBuilder.okWithCommonError("invalid token: " + token);
+                    return ResponseEntityBuilder.okWithCommonError("invalid token");
                 }
 
                 // cluster id and token are valid, return replayed journal id

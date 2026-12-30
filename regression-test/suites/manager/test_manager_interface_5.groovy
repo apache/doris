@@ -56,11 +56,13 @@ suite('test_manager_interface_5',"p0") {
 
             result = sql_return_maparray """  select * from information_schema.processlist  """
             def queryid2 = ""
+            def queryFeHost = ""
             def x2 = 0
             logger.info("result = ${result}")
             for( int i =0 ;i < result.size();i++ ){
                 if (result[i]["Info"].contains("598318881")) {
                     queryid2 = result[i]["QueryId"]
+                    queryFeHost = result[i]["FE"]
                     assertTrue(result[i]["TraceId"].equals("test_manager_interface_5_trace_id"))
                     x2 = 1
                     break;
@@ -72,7 +74,8 @@ suite('test_manager_interface_5',"p0") {
             // 1. test get query id by trace id
             def fes = sql_return_maparray "show frontends"
             logger.info("frontends: ${fes}")
-            def fe = fes[0]
+            def fe = fes.find { it.Host == queryFeHost }
+            assertNotNull(fe)
             def url = "http://${fe.Host}:${fe.HttpPort}/rest/v2/manager/query/trace_id/test_manager_interface_5_trace_id?is_all_node=true"
             def (code, out, err) = curl("GET", url, null, 10, context.config.jdbcUser, context.config.jdbcPassword)
             logger.info("${out}")
@@ -89,10 +92,11 @@ suite('test_manager_interface_5',"p0") {
             assertTrue(stats.containsKey("cpuMs"));
 
             // 3. test cancel query by query id
-            url = "http://${fe.Host}:${fe.HttpPort}/rest/v2/manager/query/kill/${queryid2}?is_all_node=true"
+            url = "http://${fe.Host}:${fe.HttpPort}/rest/v2/manager/query/kill/${queryid2}?is_all_node=false"
             (code, out, err) = opsPost(url, null, 10, 10, context.config.jdbcUser, context.config.jdbcPassword)
             logger.info("${out}")
             assertTrue(code == 0)
+            assertEquals(0, parseJson(out).code)
         })
         futures.each { it.get() }
     }

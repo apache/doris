@@ -25,30 +25,30 @@ namespace doris {
 class HttpRequest;
 class ExecEnv;
 
-class SetJeHeapProfileActiveActions final : public HttpHandlerWithAuth {
+class SetJeHeapProfileActiveActions final : public OpsHttpHandler {
 public:
-    SetJeHeapProfileActiveActions(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    SetJeHeapProfileActiveActions(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~SetJeHeapProfileActiveActions() override = default;
     void handle(HttpRequest* req) override;
 };
 
-class SetJeHeapProfileResetActions final : public HttpHandlerWithAuth {
+class SetJeHeapProfileResetActions final : public OpsHttpHandler {
 public:
-    SetJeHeapProfileResetActions(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    SetJeHeapProfileResetActions(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~SetJeHeapProfileResetActions() override = default;
     void handle(HttpRequest* req) override;
 };
 
-class DumpJeHeapProfileToDotActions final : public HttpHandlerWithAuth {
+class DumpJeHeapProfileToDotActions final : public OpsHttpHandler {
 public:
-    DumpJeHeapProfileToDotActions(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    DumpJeHeapProfileToDotActions(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~DumpJeHeapProfileToDotActions() override = default;
     void handle(HttpRequest* req) override;
 };
 
-class DumpJeHeapProfileActions final : public HttpHandlerWithAuth {
+class DumpJeHeapProfileActions final : public OpsHttpHandler {
 public:
-    DumpJeHeapProfileActions(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    DumpJeHeapProfileActions(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~DumpJeHeapProfileActions() override = default;
     void handle(HttpRequest* req) override;
 };

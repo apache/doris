@@ -22,9 +22,9 @@
 
 namespace doris {
 class ExecEnv;
-class ShrinkMemAction : public HttpHandlerWithAuth {
+class ShrinkMemAction : public OpsHttpHandler {
 public:
-    explicit ShrinkMemAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    explicit ShrinkMemAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     virtual ~ShrinkMemAction() {}
 

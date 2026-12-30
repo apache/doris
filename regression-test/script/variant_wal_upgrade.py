@@ -31,6 +31,7 @@ DB = "variant_wal_upgrade"
 TABLE = "values_after_upgrade"
 LOAD_ERROR = "LoadBlockQueue._finish_group_commit_load.load_error"
 REPLAY_STOP = "WalTable.replay_wals.stop"
+OPS_HTTP_TOKEN = "ops-test"
 BE_STATE = ("storage", "wal")
 HTTP = request.build_opener(request.ProxyHandler({}))
 OLD_ROWS = """(1, '{"hot":1,"deep":{"old":"c1"},"arr":[1,null,2]}', 1001),
@@ -272,6 +273,8 @@ def prepare_upgrade(args, expected):
         assert snapshot_files(root, (root / path for path in expected[key])) == expected[key], key
     cluster = Cluster(args, root)
     cluster.configure_paths()
+    if args.action == "green":
+        set_config(cluster.be_conf, {"http_token": OPS_HTTP_TOKEN})
     if args.enable_variant_v2:
         set_config(cluster.fe_conf, {"enable_variant_v2": "true"})
     return cluster
@@ -293,7 +296,7 @@ def compact(cluster, tablet):
     before = versions()
     assert len(before) >= 3, f"No independent old, replayed and new rowsets: {before}"
     status = json.loads(cluster.be_http(
-        f"/api/compaction/run?tablet_id={tablet}&compact_type=full", "POST"))
+        f"/api/compaction/run?tablet_id={tablet}&compact_type=full&token={OPS_HTTP_TOKEN}", "POST"))
     assert status["status"].lower() == "success", status
     expected = [(min(start for start, _ in before), max(end for _, end in before))]
 

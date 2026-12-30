@@ -30,7 +30,7 @@ class BaseStorageEngine;
 class ExecEnv;
 
 // This action is used to show nested inverted index file in tablet
-class ShowNestedIndexFileAction : public HttpHandlerWithAuth {
+class ShowNestedIndexFileAction : public OpsHttpHandler {
 public:
     ShowNestedIndexFileAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                               TPrivilegeType::type ptype);

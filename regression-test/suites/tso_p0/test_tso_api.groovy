@@ -21,7 +21,7 @@ suite("test_tso_api", "nonConcurrent") {
     def currentTime = System.currentTimeMillis()
 
     // Test TSO API endpoint
-    def url = String.format("http://%s/api/tso", context.config.feHttpAddress)
+    def url = "http://${getMasterIp()}:${getMasterPort()}/api/tso"
 
     // Test 1: Basic TSO API access
     def result = Http.opsGet(url, true, true)

@@ -52,7 +52,7 @@ namespace doris {
 
 RestoreTabletAction::RestoreTabletAction(ExecEnv* exec_env, StorageEngine& engine,
                                          TPrivilegeHier::type hier, TPrivilegeType::type type)
-        : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {}
+        : OpsHttpHandler(exec_env, hier, type), _engine(engine) {}
 
 void RestoreTabletAction::handle(HttpRequest* req) {
     LOG(INFO) << "accept one request " << req->debug_string();

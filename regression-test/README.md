@@ -125,9 +125,10 @@ such as `be_show_tablet_status`, `show_be_config` and `update_be_config`. For ot
 `opsGet(url)` or `opsPost(url, body)` instead of launching curl. Both return `[exitCode, stdout, stderr]`.
 Use `Http.opsGet(url, true)` for parsed JSON, or `opsUri` instead of `uri` inside `httpTest`.
 
-Operations clients share `Http.opsRequest`. As with `curl` and `uri`, `opsGet`, `opsPost` and `opsUri`
-omit Basic authentication unless credentials are supplied. `Http.opsGet` uses the same defaults as
-`Http.GET`. Keep ordinary HTTP helpers for data APIs, Meta Service, external URLs and authentication tests.
+Operations clients share `Http.opsRequest`. Set `opsHttpToken` in the regression config to match
+`http_token` on the test FEs and BEs (the CI and Docker fixture is `ops-test`). With a token, helpers
+omit Basic credentials. An empty `opsHttpToken` keeps the previous request credentials for legacy clusters.
+Use ordinary HTTP helpers for data APIs, Meta Service, external URLs and explicit authentication checks.
 
 ## Compatibility case
 

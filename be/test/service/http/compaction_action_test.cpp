@@ -22,10 +22,12 @@
 
 #include <string>
 
+#include "common/config.h"
 #include "service/http/http_request.h"
 #include "storage/olap_define.h"
 #include "storage/options.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -68,6 +70,21 @@ protected:
     evhttp_request* _evhttp_req = nullptr;
     std::unique_ptr<StorageEngine> _storage_engine;
 };
+
+TEST_F(CompactionActionTest, OnlyShowUsesLegacyHttpAuth) {
+    test::set_config(config::enable_all_http_auth, false);
+    test::set_config(config::enable_ops_http_basic_auth, false);
+    HttpRequest show_req(_evhttp_req);
+    EXPECT_EQ(0, _make_show_action().on_header(&show_req));
+
+    auto run = _make_run_action();
+    auto status = _make_status_action();
+    for (auto* action : {&run, &status}) {
+        // On rejection send_reply takes ownership of the request.
+        HttpRequest req(evhttp_request_new(nullptr, nullptr));
+        EXPECT_EQ(-1, action->on_header(&req));
+    }
+}
 
 // ==================== _handle_run_compaction tests ====================
 

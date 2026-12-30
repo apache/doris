@@ -49,12 +49,19 @@ const std::string PARAM_COMPACTION_FULL = "full";
 
 /// This action is used for viewing the compaction status.
 /// See compaction-action.md for details.
-class CloudCompactionAction : public HttpHandlerWithAuth {
+class CloudCompactionAction : public OpsHttpHandler {
 public:
     CloudCompactionAction(CompactionActionType ctype, ExecEnv* exec_env, CloudStorageEngine& engine,
                           TPrivilegeHier::type hier, TPrivilegeType::type ptype);
 
     ~CloudCompactionAction() override = default;
+
+    int on_header(HttpRequest* req) override {
+        // SHOW TABLETS exposes the show URL to database users.
+        return _compaction_type == CompactionActionType::SHOW_INFO
+                       ? HttpHandlerWithAuth::on_header(req)
+                       : OpsHttpHandler::on_header(req);
+    }
 
     void handle(HttpRequest* req) override;
 

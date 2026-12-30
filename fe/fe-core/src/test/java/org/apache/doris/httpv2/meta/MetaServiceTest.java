@@ -48,6 +48,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 public class MetaServiceTest {
+    private boolean oldOpsBasicAuth;
+
+    @BeforeEach
+    void enableLegacyOpsAuth() {
+        oldOpsBasicAuth = Config.enable_ops_http_basic_auth;
+        Config.enable_ops_http_basic_auth = true;
+    }
+
+    @AfterEach
+    void restoreLegacyOpsAuth() {
+        Config.enable_ops_http_basic_auth = oldOpsBasicAuth;
+    }
+
     // Value configured via Config.fe_meta_auth_token -- the cluster meta auth token.
     private static final String META_TOKEN = "meta-auth-token";
     // Token persisted in the local Storage, returned by the /check endpoint. Intentionally

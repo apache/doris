@@ -23,7 +23,7 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class CheckRPCChannelAction : public HttpHandlerWithAuth {
+class CheckRPCChannelAction : public OpsHttpHandler {
 public:
     explicit CheckRPCChannelAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                    TPrivilegeType::type type);

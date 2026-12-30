@@ -47,6 +47,7 @@
 #include "service/http/ev_http_server.h"
 #include "service/http/http_client.h"
 #include "service/http/http_method.h"
+#include "service/http/http_token_manager.h"
 #include "testutil/test_config.h"
 #include "util/dynamic_util.h"
 
@@ -162,7 +163,10 @@ std::string s_hostname;
 
 Status do_get(const std::string& path, long* http_status, std::string* body) {
     HttpClient client;
-    RETURN_IF_ERROR(client.init(s_hostname + path, /*set_fail_on_error=*/false));
+    RETURN_IF_ERROR(client.init(s_hostname + path +
+                                        (path.find('?') == std::string::npos ? "?" : "&") +
+                                        "token=stack-test",
+                                /*set_fail_on_error=*/false));
     client.set_method(GET);
     client.set_timeout_ms(5000);
     RETURN_IF_ERROR(client.execute(body));
@@ -222,6 +226,7 @@ bool wait_until_syscall(pid_t tid, long expected_syscall) {
 class BeThreadStackActionTest : public testing::Test {
 protected:
     static void SetUpTestSuite() {
+        HttpTokenManager::instance().reset_for_test("stack-test");
         s_server = new EvHttpServer(0);
         s_action = new BeThreadStackAction(nullptr);
         s_server->register_handler(GET, "/api/stack_trace", s_action);
@@ -233,6 +238,7 @@ protected:
 
     static void TearDownTestSuite() {
         delete s_server;
+        HttpTokenManager::instance().reset_for_test(config::http_token);
         s_server = nullptr;
         delete s_action;
         s_action = nullptr;

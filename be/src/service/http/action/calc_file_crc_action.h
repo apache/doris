@@ -33,7 +33,7 @@ const std::string PARAM_START_VERSION = "start_version";
 const std::string PARAM_END_VERSION = "end_version";
 
 // This action is used to calculate the crc value of the files in the tablet.
-class CalcFileCrcAction : public HttpHandlerWithAuth {
+class CalcFileCrcAction : public OpsHttpHandler {
 public:
     CalcFileCrcAction(ExecEnv* exec_env, BaseStorageEngine& engine, TPrivilegeHier::type hier,
                       TPrivilegeType::type ptype);

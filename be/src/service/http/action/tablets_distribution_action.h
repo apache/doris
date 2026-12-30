@@ -31,7 +31,7 @@ class ExecEnv;
 class StorageEngine;
 
 // Get BE tablets distribution info from http API.
-class TabletsDistributionAction : public HttpHandlerWithAuth {
+class TabletsDistributionAction : public OpsHttpHandler {
 public:
     TabletsDistributionAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                               TPrivilegeType::type type);

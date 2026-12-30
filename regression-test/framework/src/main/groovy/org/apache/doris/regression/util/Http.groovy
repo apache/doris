@@ -46,6 +46,7 @@ class Http {
 
     final static Logger logger = LoggerFactory.getLogger(this.class)
 
+    static String opsHttpToken = ''
     static Boolean enableTls = false
     static String tlsVerifyMode = "strict"
     static String trustStorePath = null
@@ -134,8 +135,32 @@ class Http {
         }
     }
 
+    // Shared endpoints keep their original credentials even when the suite uses an operations token.
+    private static final List<String> SHARED_HTTP_PATHS = [
+            '/api/compaction/show', '/pprof/symbol', '/api/show_config', '/api/_set_config',
+            '/api/profile/text', '/api/fe_version_info', '/api/show_proc', '/rest/v2/api/cluster_overview',
+            '/rest/v2/manager/node/set_config/fe', '/rest/v2/manager/node/set_config/be',
+            '/rest/v2/manager/cluster/cluster_info/conn_info',
+            '/rest/v2/manager/cluster/compute_group_info/conn_info',
+            '/rest/v2/manager/compute_group/cluster_info/conn_info',
+            '/rest/v2/manager/compute_group/compute_group_info/conn_info'
+    ]
+
     static OpsRequest opsRequest(String url, String user = '', String password = '') {
-        return new OpsRequest(url, user ?: '', password ?: '')
+        String path = url.split('[?#]', 2)[0].replaceAll(/\/+$/, '')
+        if (!opsHttpToken || path.contains('/api/meta/') || SHARED_HTTP_PATHS.any { path.endsWith(it) }) {
+            return new OpsRequest(url, user ?: '', password ?: '')
+        }
+        // Preserve the caller's encoded query and never combine a token with Basic credentials.
+        if (!(url =~ /[?&]token=/)) {
+            String separator = url.contains('?') ? '&' : '?'
+            url += separator + 'token=' + URLEncoder.encode(opsHttpToken, 'UTF-8')
+        }
+        return new OpsRequest(url, '', '')
+    }
+
+    static String redactOpsToken(String url) {
+        return url.replaceAll(/([?&]token=)[^&#]*/, '$1******')
     }
 
     static URLConnection openConnection(String url) {
@@ -162,7 +187,7 @@ class Http {
 
     private static Object readGet(URLConnection conn, boolean isJson, boolean printText) {
         conn.setRequestMethod('GET')
-        def url = conn.getURL()
+        def url = redactOpsToken(conn.getURL().toString())
         def code = conn.responseCode
         def text = conn.inputStream.withCloseable { it.getText('UTF-8') }
         if (printText) {

@@ -21,16 +21,15 @@ package doris
 
 import (
     "context"
-    "encoding/base64"
-    "encoding/json"
+    "database/sql"
     "flag"
     "fmt"
-    "io/ioutil"
-    "net/http"
+    "net"
     "strings"
     "testing"
     "time"
 
+    "github.com/go-sql-driver/mysql"
     "gotest.tools/assert"
 
     "github.com/elastic/beats/v7/libbeat/beat"
@@ -42,6 +41,7 @@ import (
 )
 
 var fenodes = flag.String("fenodes", "http://localhost:8030", "fe node address")
+var queryPort = flag.String("query-port", "9030", "MySQL query port of the first FE")
 var user = flag.String("user", "root", "doris user")
 var password = flag.String("password", "", "doris password")
 var database = flag.String("database", "test", "doris database")
@@ -53,7 +53,6 @@ func TestDorisPublish(t *testing.T) {
         "password": *password,
         "database": *database,
     }
-    fmt.Println(dorisConfig)
     testDorisPublishMessage(t, dorisConfig)
 }
 
@@ -238,51 +237,27 @@ func testDorisPublishMessage(t *testing.T, cfg map[string]interface{}) {
     }
 }
 
-type httpResponse struct {
-    data map[string]int64 `json:"data"`
-}
+// Verify the load as the database user, without requiring the FE operations token.
+func testReadFromDoris(t *testing.T, config *common.Config) int {
+    t.Helper()
+    cfg := defaultConfig()
+    assert.NilError(t, config.Unpack(&cfg))
+    fe, err := parseURL(cfg.Hosts[0])
+    assert.NilError(t, err)
 
-func testReadFromDoris(t *testing.T, config *common.Config) int64 {
-    fenode, feErr := config.String("fenodes", 0)
-    if feErr != nil {
-        t.Fatal(feErr)
-    }
-    user, userErr := config.String("user", -1)
-    if userErr != nil {
-        t.Fatal(userErr)
-    }
-    password, pwErr := config.String("password", -1)
-    if pwErr != nil {
-        t.Fatal(pwErr)
-    }
-    database, dbErr := config.String("database", -1)
-    if dbErr != nil {
-        t.Fatal(dbErr)
-    }
-    table, tableErr := config.String("table", -1)
-    if tableErr != nil {
-        t.Fatal(tableErr)
-    }
+    conn := mysql.NewConfig()
+    conn.Net = "tcp"
+    conn.Addr = net.JoinHostPort(fe.Hostname(), *queryPort)
+    conn.User, conn.Passwd, conn.DBName = cfg.User, cfg.Password, cfg.Database
+    connector, err := mysql.NewConnector(conn)
+    assert.NilError(t, err)
+    db := sql.OpenDB(connector)
+    defer db.Close()
 
-    getTableCountURL := fmt.Sprintf("%s/api/rowcount?db=%s&table=%s", fenode, database, table)
-    request, requestErr := http.NewRequest(http.MethodGet, getTableCountURL, strings.NewReader(""))
-    request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+password)))
-    if requestErr != nil {
-        t.Fatal(requestErr)
-    }
-    resp, responseErr := http.DefaultClient.Do(request)
-    if responseErr != nil || resp.StatusCode >= 300 || resp.StatusCode < 200 {
-        t.Fatal(responseErr)
-    }
-
-    defer resp.Body.Close()
-    body, readErr := ioutil.ReadAll(resp.Body)
-    if readErr != nil {
-        t.Fatal(readErr)
-    }
-    var response httpResponse
-    if jsonErr := json.Unmarshal(body, &response); jsonErr != nil {
-        t.Fatal(jsonErr)
-    }
-    return response.data[table]
+    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+    var count int
+    query := "SELECT COUNT(*) FROM `" + strings.ReplaceAll(cfg.Table, "`", "``") + "`"
+    assert.NilError(t, db.QueryRowContext(ctx, query).Scan(&count))
+    return count
 }

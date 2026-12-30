@@ -24,7 +24,7 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class CompactionProfileAction : public HttpHandlerWithAuth {
+class CompactionProfileAction : public OpsHttpHandler {
 public:
     CompactionProfileAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                             TPrivilegeType::type ptype);

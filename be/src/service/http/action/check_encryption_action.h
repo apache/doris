@@ -30,7 +30,7 @@ namespace doris {
 // error if any file could not be checked.
 Result<bool> is_tablet_encrypted(const BaseTabletSPtr& tablet);
 
-class CheckEncryptionAction : public HttpHandlerWithAuth {
+class CheckEncryptionAction : public OpsHttpHandler {
 public:
     explicit CheckEncryptionAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                    TPrivilegeType::type type);

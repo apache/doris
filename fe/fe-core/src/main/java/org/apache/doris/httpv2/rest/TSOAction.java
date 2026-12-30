@@ -69,10 +69,10 @@ public class TSOAction extends RestBaseController {
      */
     @RequestMapping(path = "/api/tso", method = RequestMethod.GET)
     public Object getTSO(HttpServletRequest request, HttpServletResponse response) {
-        try {
-            //check user auth
+        if (!checkOpsToken(request)) {
             executeCheckPassword(request, response);
-
+        }
+        try {
             if (!Boolean.parseBoolean(request.getParameter("local")) && checkForwardToMaster(request)) {
                 return forwardToMaster(request);
             }

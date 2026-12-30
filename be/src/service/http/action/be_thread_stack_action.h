@@ -24,9 +24,9 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class BeThreadStackAction : public HttpHandlerWithAuth {
+class BeThreadStackAction : public OpsHttpHandler {
 public:
-    BeThreadStackAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    BeThreadStackAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~BeThreadStackAction() override = default;
 
     // GET /api/stack_trace[?thread_id=<tid>[,<tid>...]][&tid=<tid>][&timeout_ms=<ms>]

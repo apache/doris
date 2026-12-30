@@ -37,6 +37,7 @@ class HttpAuthenticationTest {
         def serverThreads = Executors.newCachedThreadPool()
         def callers = Executors.newFixedThreadPool(6)
         boolean originalTls = Http.enableTls
+        String originalToken = Http.opsHttpToken
         server.executor = serverThreads
         server.createContext('/') { exchange ->
             def response = [authorization: exchange.requestHeaders.getFirst('Authorization'),
@@ -51,6 +52,7 @@ class HttpAuthenticationTest {
         }
         try {
             Http.enableTls = false
+            Http.opsHttpToken = ''
             server.start()
             String url = "http://127.0.0.1:${server.address.port}/"
             def passwords = ['', null, 'test-password', '密碼 \\" :#; $()`\\\\\n']
@@ -79,7 +81,35 @@ class HttpAuthenticationTest {
             assertNull(anonymous.authorization)
             assertNull(anonymous.query)
             assertNull(Http.GET(url + 'api/show_config', true, false).query)
+
+            Http.opsHttpToken = 'a+b&c='
+            for (String path : ['api/meta/header/42', 'api/compaction/show?tablet_id=42', 'pprof/symbol',
+                    'api/show_config?conf_item=threads', 'api/_set_config?k=v',
+                    'api/profile/text?query_id=42', 'api/profile/text/?query_id=42',
+                    'api/fe_version_info', 'api/show_proc?path=/backends', 'rest/v2/api/cluster_overview',
+                    'rest/v2/manager/node/set_config/fe', 'rest/v2/manager/node/set_config/be',
+                    'rest/v2/manager/cluster/cluster_info/conn_info',
+                    'rest/v2/manager/cluster/compute_group_info/conn_info',
+                    'rest/v2/manager/compute_group/cluster_info/conn_info',
+                    'rest/v2/manager/compute_group/compute_group_info/conn_info/']) {
+                def shared = Http.opsRequest(url + path, 'reader', 'pass')
+                assertEquals(url + path, shared.url)
+                assertEquals('reader', shared.user)
+                assertEquals('pass', shared.password)
+            }
+            assertTrue(Http.opsRequest('/rest/v2/manager/node/add/be').url.contains('?token='))
+            assertTrue(Http.opsRequest('/api/compaction/run?tablet_id=42').url.contains('&token='))
+            assertTrue(Http.opsRequest('/api/compaction/run_status').url.contains('?token='))
+            assertTrue(Http.opsRequest('/api/update_config?k=v').url.contains('&token='))
+            def ops = Http.opsGet(url + 'api/profile?query_id=a%2Bb', true, false, 'reader', 'pass')
+            assertEquals('query_id=a%2Bb&token=a%2Bb%26c%3D', ops.query)
+            assertNull(ops.authorization)
+            assertEquals('/dump?token=a%2Bb%26c%3D', Http.opsRequest('/dump').url)
+            assertEquals('/dump?token=explicit', Http.opsRequest('/dump?token=explicit').url)
+            assertEquals('/dump?token=******', Http.redactOpsToken(Http.opsRequest('/dump').url))
+            assertNull(Http.GET(url + 'api/show_config', true, false).query)
         } finally {
+            Http.opsHttpToken = originalToken
             Http.enableTls = originalTls
             server.stop(0)
             callers.shutdownNow()
