@@ -240,14 +240,18 @@ public:
         if (have_unprocessed()) {
             compress();
         }
-        // This path merges digest partials, not individual raw samples. Rebuild
-        // once per partial so capacities follow the compressed sizes rather than
-        // the high-C source or prior geometric growth.
-        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        DorisVector<Centroid>(_processed).swap(_processed);
+        // Release spare capacity after merging a partial. An all-NaN partial adds
+        // no centroids, so copying an already compact vector can needlessly hit
+        // the memory limit before the old buffer is released.
+        if (_processed.capacity() > _processed.size()) {
+            // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
+            DorisVector<Centroid>(_processed).swap(_processed);
+        }
         DorisVector<Centroid>().swap(_unprocessed);
-        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        DorisVector<Weight>(_cumulative).swap(_cumulative);
+        if (_cumulative.capacity() > _cumulative.size()) {
+            // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
+            DorisVector<Weight>(_cumulative).swap(_cumulative);
+        }
     }
 
     const DorisVector<Centroid>& processed() const { return _processed; }

@@ -369,6 +369,41 @@ TEST_F(TDigestTest, TracksAllBuffersThroughGrowthCopyAndRelease) {
     EXPECT_EQ(0, consumer->consumption());
 }
 
+DORIS_TEST_CONFIG(TDigestTest, BoundedMergeReusesCompactBuffersAtMemoryLimit) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(TDigestTest, BoundedMergeReusesCompactBuffersAtMemoryLimit) {
+    ScopedInitThreadContext context;
+    auto limiter =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bounded merge");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(limiter);
+    TDigest digest(32, 32);
+    digest._processed.reserve(64);
+    digest._cumulative.reserve(64);
+    for (int i = 0; i < 16; ++i) {
+        digest.add(i);
+    }
+    // An all-NaN partial contributes no centroids. The first merge still has to
+    // process the pending samples and release the spare capacity.
+    TDigest empty(32, 32);
+    empty.add(NAN);
+    digest.merge_bounded(&empty);
+    ASSERT_EQ(digest._processed.size(), digest._processed.capacity());
+    ASSERT_EQ(digest._cumulative.size(), digest._cumulative.capacity());
+    ASSERT_EQ(0, digest._unprocessed.capacity());
+    ASSERT_GT(limiter->consumption(), 0);
+
+    // Repeating the merge needs no space for a second copy of either vector.
+    limiter->set_limit(limiter->consumption());
+    Status st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(digest.merge_bounded(&empty), st);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(16, digest.total_weight());
+    EXPECT_EQ(0, digest.quantile(0));
+    EXPECT_EQ(15, digest.quantile(1));
+}
+
 TEST_F(TDigestTest, RetryPreservesOrderOfEqualMeansAfterMergingRuns) {
     ScopedInitThreadContext context;
     auto limiter =
