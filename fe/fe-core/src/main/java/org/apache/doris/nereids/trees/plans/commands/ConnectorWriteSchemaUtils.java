@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -44,12 +45,23 @@ public final class ConnectorWriteSchemaUtils {
     private ConnectorWriteSchemaUtils() {
     }
 
+    private static boolean isGenerated(StatementContext statement, long tableId, String name) {
+        return statement.getConnectorWriteRules(tableId)
+                .map(rules -> rules.getGeneratedColumns().keySet().stream().anyMatch(name::equalsIgnoreCase))
+                .orElse(false);
+    }
+
+    /** A generated column's NULL placeholder is for row construction, never a value for DEFAULT(column). */
+    public static void checkDefaultReference(StatementContext statement, long tableId, Column column) {
+        if (isGenerated(statement, tableId, column.getName())) {
+            throw new AnalysisException("DEFAULT cannot be used on generated column '" + column.getName() + "'");
+        }
+    }
+
     // MERGE can have different explicit column sets in each branch. Recompute generated columns from
     // the chosen post-image and reject direct assignments before those branches are combined.
     static void rejectGeneratedAssignment(ConnectContext context, ExternalTable table, String name) {
-        if (context.getStatementContext().getConnectorWriteRules(table.getId())
-                .map(rules -> rules.getGeneratedColumns().keySet().stream().anyMatch(name::equalsIgnoreCase))
-                .orElse(false)) {
+        if (isGenerated(context.getStatementContext(), table.getId(), name)) {
             throw new AnalysisException("Cannot assign generated column " + name + " in UPDATE or MERGE");
         }
     }
@@ -108,6 +120,9 @@ public final class ConnectorWriteSchemaUtils {
             if (column == null) {
                 throw new AnalysisException("Cannot find column information for DEFAULT("
                         + reference.toSql() + ")");
+            }
+            if (targetTable instanceof PluginDrivenExternalTable) {
+                checkDefaultReference(context.getStatementContext(), targetTable.getId(), column);
             }
             // The parsed default takes the literal's own type (-1 is a TINYINT); the expression around DEFAULT(column)
             // must bind against the column's type, as the bound DEFAULT rewrite does.

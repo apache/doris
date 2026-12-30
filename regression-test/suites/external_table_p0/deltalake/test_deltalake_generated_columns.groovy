@@ -91,6 +91,31 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
                 from ${predicateTable} order by id"""),
                 sql("select id, x, cast(flag as int) from generated_predicate order by id"))
 
+        sql "drop table if exists generated_quoted_predicate"
+        sql """create table generated_quoted_predicate (id int, s string, active boolean,
+                flag boolean generated always as (s = 'O''Brien' || (active && s = 'a||b')))"""
+        sql """insert into generated_quoted_predicate (id, s, active)
+                values (1, 'O''Brien', false), (2, 'OBrien', false), (3, 'a||b', true)"""
+        String quoted = "delta.`${support.warehouse}/m7_generated/generated_quoted_predicate`"
+        reference("alter table ${quoted} add columns (extra int)")
+        reference("""insert into ${quoted} (id, s, active)
+                    values (4, 'O\\'Brien', false), (5, 'OBrien', false), (6, 'a||b', true)""")
+        sql "refresh table generated_quoted_predicate"
+        assertSparkDorisResultEquals(reference("""select id, cast(s = 'O\\'Brien' or (active and s = 'a||b') as int)
+                from ${quoted} order by id"""),
+                sql("select id, cast(flag as int) from generated_quoted_predicate order by id"))
+
+        sql "drop table if exists generated_concat"
+        String concatTable = "delta.`${support.warehouse}/m7_generated/generated_concat`"
+        reference("""create table ${concatTable} (a string, b string,
+                    flag boolean generated always as ((a || b) = 'xy')) using delta""")
+        sql "refresh catalog delta_generated"
+        test {
+            sql "insert into generated_concat (a, b) values ('x', 'y')"
+            exception "Unsupported connector write expression"
+        }
+        assertEquals(0L, sql('select max(version) from `generated_concat$history`')[0][0] as long)
+
         sql "drop table if exists generated_names"
         sql """create table generated_names (`group` int, `a.b` int, label varchar(10),
                 combined int generated always as (`group` + `a.b`),
@@ -136,6 +161,20 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
             exception "Cannot mix DEFAULT"
         }
         def before = sql('select max(version) from `derived_values$history`')
+        // Bare DEFAULT requests generation. DEFAULT(doubled) must never expose the internal NULL slot.
+        test {
+            sql "insert into derived_values (id, x) values (8, default(doubled))"
+            exception "DEFAULT cannot be used on generated column"
+        }
+        test {
+            sql "update derived_values set x = 123 where default(doubled) is null"
+            exception "DEFAULT cannot be used on generated column"
+        }
+        test {
+            sql """merge into derived_values t using (select 1 as id) s on t.id = s.id
+                   when matched and default(t.doubled) is null then update set x = 123"""
+            exception "DEFAULT cannot be used on generated column"
+        }
         test {
             sql "insert into derived_values values (5, 6, 12), (6, 6, null)"
             exception "Generated column mismatch"

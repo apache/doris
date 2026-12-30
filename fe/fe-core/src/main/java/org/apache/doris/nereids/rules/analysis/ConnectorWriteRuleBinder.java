@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
@@ -51,7 +52,6 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -61,7 +61,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.SqlModeHelper;
+
+import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.TokenSource;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -197,10 +201,11 @@ public final class ConnectorWriteRuleBinder {
         return expr.getDataType();
     }
 
-    /** Keep compound SQL intact and preserve the type and value of literal generation expressions. */
+    /** Persist the validated expression in the SQL subset shared by the writers. */
     public static String generationSql(String sql, Expression expression, Set<String> ordinaryColumns) {
         validate(expression);
-        if (!parseStoredExpression(sql).equals(expression)) {
+        String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> portableGenerationSql(sql, true));
+        if (!parseStoredExpression(stored).equals(expression)) {
             throw new AnalysisException("Generated expression changes meaning under the connector SQL mode");
         }
         expression.foreach(node -> {
@@ -214,11 +219,35 @@ public final class ConnectorWriteRuleBinder {
             return "CAST(" + decimal.getStringValue() + " AS DECIMAL("
                     + type.getPrecision() + "," + type.getScale() + "))";
         }
-        if (expression instanceof StringLikeLiteral text) {
-            // Spark treats adjacent quoted literals as concatenation, so use a backslash for apostrophes.
-            return "'" + text.getStringValue().replace("\\", "\\\\").replace("'", "\\'") + "'";
+        return stored;
+    }
+
+    // Rewrite only actual tokens, including literals inside predicates. Spark concatenates adjacent
+    // quoted strings and interprets || as concatenation. Never reinterpret those forms in a remote log.
+    private static String portableGenerationSql(String sql, boolean fromDdl) {
+        if (!fromDdl && !sql.contains("||") && !sql.contains("&&") && !sql.contains("''") && !sql.contains("\"\"")) {
+            return sql;
         }
-        return sql;
+        TokenSource tokens = NereidsParser.scan(sql);
+        StringBuilder result = new StringBuilder(sql.length());
+        for (Token token = tokens.nextToken(); token.getType() != Token.EOF; token = tokens.nextToken()) {
+            String text = token.getText();
+            int type = token.getType();
+            if (type == DorisLexer.STRING_LITERAL && fromDdl) {
+                String value = SqlLiteralUtils.parseStringLiteral(text);
+                text = "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'";
+            } else if (type == DorisLexer.DOUBLEPIPES || type == DorisLexer.LOGICALAND) {
+                if (!fromDdl) {
+                    throw new AnalysisException("Unsupported connector write expression: " + text);
+                }
+                text = type == DorisLexer.DOUBLEPIPES ? " OR " : " AND ";
+            } else if (type == DorisLexer.STRING_LITERAL
+                    && text.substring(1, text.length() - 1).contains(text.charAt(0) == '\'' ? "''" : "\"\"")) {
+                throw new AnalysisException("Unsupported connector write expression: adjacent string literals");
+            }
+            result.append(text);
+        }
+        return result.toString();
     }
 
     private static Expression parseStoredExpression(String sql) {
@@ -229,7 +258,7 @@ public final class ConnectorWriteRuleBinder {
     }
 
     private static Expression resolve(String sql, Map<String, Slot> slots) {
-        Expression parsed = parseStoredExpression(sql);
+        Expression parsed = parseStoredExpression(portableGenerationSql(sql, false));
         validate(parsed);
         return parsed.rewriteDownShortCircuit(node -> {
             if (!(node instanceof UnboundSlot ref)) {

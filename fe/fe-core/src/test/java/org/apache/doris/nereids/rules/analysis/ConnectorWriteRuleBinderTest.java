@@ -114,6 +114,28 @@ class ConnectorWriteRuleBinderTest {
     }
 
     @Test
+    void canonicalizesOnlySqlTokensInCompoundExpressions() {
+        NereidsParser parser = new NereidsParser();
+        String sql = "`a||b` = 'O''Brien'||(active&&`a||b` = 'a&&b')";
+        String stored = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () ->
+                ConnectorWriteRuleBinder.generationSql(sql, parser.parseExpression(sql), Set.of("a||b", "active")));
+        Assertions.assertEquals("`a||b` = 'O\\'Brien' OR (active AND `a||b` = 'a&&b')", stored);
+    }
+
+    @Test
+    void rejectsAmbiguousRemoteOperatorsAndAdjacentStrings() {
+        var input = input(false);
+        for (String sql : List.of("operation || operation", "operation = 'O''Brien'")) {
+            var rules = new ConnectorWriteRules(Map.of("derived", sql), Map.of());
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> ConnectorWriteRuleBinder.apply(rules, MemoTestUtils.createCascadesContext(input), input,
+                            COLUMNS, Set.of("operation"), false));
+            Assertions.assertTrue(error.getMessage().contains("Unsupported connector write expression"));
+            Assertions.assertFalse(rules.isBound());
+        }
+    }
+
+    @Test
     void bindsGenerationToTheStoredPartitionValue() {
         var input = new LogicalEmptyRelation(new RelationId(1), List.of(
                 new SlotReference("region", StringType.INSTANCE), new SlotReference("missing", BooleanType.INSTANCE)));

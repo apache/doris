@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.expression.rules;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.connector.spi.write.ConnectorWriteRules;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -41,6 +42,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.Map;
+
 public class RewriteDefaultExpressionTest extends ExpressionRewriteTestHelper {
 
     private static final long TABLE_ID = 17L;
@@ -62,6 +65,17 @@ public class RewriteDefaultExpressionTest extends ExpressionRewriteTestHelper {
 
         Assertions.assertEquals(
                 TypeCoercionUtils.castIfNotSameType(PARSER.parseExpression("9"), IntegerType.INSTANCE), rewritten);
+    }
+
+    @Test
+    public void generatedPlaceholderCannotBecomeAPredicateDefault() {
+        SlotReference score = scoreSlot(true);
+        pinWriterColumn("NULL");
+        cascadesContext.getStatementContext().setConnectorWriteRules(TABLE_ID,
+                new ConnectorWriteRules(Map.of("SCORE", "x * 2"), Map.of()));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> executor.rewrite(new Default(score), context));
+        Assertions.assertTrue(error.getMessage().contains("DEFAULT cannot be used on generated column"));
     }
 
     @Test
