@@ -26,6 +26,7 @@ import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSClient;
+import com.aliyun.oss.OSSException;
 import com.aliyun.oss.common.auth.Credentials;
 import com.aliyun.oss.common.auth.CredentialsProvider;
 import com.aliyun.oss.model.CopyObjectRequest;
@@ -559,6 +560,25 @@ class OssObjStorageTest {
         byte[] content = "x".getBytes(StandardCharsets.UTF_8);
         Assertions.assertThrows(IOException.class, () -> storage.putObject("oss://my-bucket/k.txt",
                 RequestBody.of(new ByteArrayInputStream(content), content.length)));
+    }
+
+    @Test
+    void globListingReturnsEmptyWithoutListWhenHeadReturnsNotFound() throws Exception {
+        OSS client = Mockito.mock(OSS.class);
+        ObjectMetadata metadata = new ObjectMetadata();
+        metadata.setContentLength(10L);
+        Mockito.when(client.getObjectMetadata("my-bucket", "file.csv")).thenReturn(metadata);
+        OSSException headNotFound = Mockito.mock(OSSException.class);
+        Mockito.when(headNotFound.getErrorCode()).thenReturn("NoSuchKey");
+        Mockito.when(client.getObjectMetadata("my-bucket", "missing.csv")).thenThrow(headNotFound);
+
+        try (OssFileSystem fs = new OssFileSystem(new TestableOssObjStorage(buildBasicProps(), client))) {
+            Assertions.assertEquals(1, fs.globListWithLimit(Location.of("oss://my-bucket/file.csv"),
+                    null, 0, 0).getFiles().size());
+            Assertions.assertTrue(fs.globListWithLimit(
+                    Location.of("oss://my-bucket/missing.csv"), null, 0, 0).getFiles().isEmpty());
+        }
+        Mockito.verify(client, Mockito.never()).listObjects(Mockito.any(ListObjectsRequest.class));
     }
 
     @Test

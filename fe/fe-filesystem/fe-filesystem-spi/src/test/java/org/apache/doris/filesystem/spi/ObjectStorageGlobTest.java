@@ -27,6 +27,81 @@ import java.util.regex.Pattern;
 class ObjectStorageGlobTest {
 
     @Test
+    void expandGlobKeys_expandsAlternativesAndRangesWithinCallerLimit() {
+        Assertions.assertEquals(List.of("dir/1.csv", "dir/10.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{1,10}.csv", 2));
+        Assertions.assertEquals(List.of("dir/01.csv", "dir/02.csv", "dir/03.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{01..03}.csv", 3));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/{01..03}.csv", 2));
+
+        List<String> keys = ObjectStorageGlob.expandGlobKeys("dir/{1..300}.csv", 300);
+        Assertions.assertEquals(300, keys.size());
+        Assertions.assertEquals("dir/1.csv", keys.get(0));
+        Assertions.assertEquals("dir/300.csv", keys.get(299));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/{1..300}.csv", 299));
+        Assertions.assertEquals(6, ObjectStorageGlob.expandGlobKeys("{1..2}/{1..3}.csv", 6).size());
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("{1..2}/{1..3}.csv", 5));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/file.csv", 0));
+    }
+
+    @Test
+    void expandGlobKeys_handlesLiteralArmsAndRejectsUnsafeCharacterClasses() {
+        Assertions.assertEquals(List.of("dir/snapshot-2024..2025.csv", "dir/current.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{snapshot-2024..2025,current}.csv", 10));
+        Assertions.assertEquals(List.of("dir/-1..1.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{-1..1}.csv", 10));
+
+        String surrogateRange = "dir/file[" + Character.toString(0xD7FF)
+                + "-" + Character.toString(0xE000) + "].csv";
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys(surrogateRange, 2100));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/file[ab&&bc].csv", 100));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/{data,data[&&-+]}", 100));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/file[abc].csv", 2));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/file[!a].csv", 10));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/file[^a].csv", 10));
+    }
+
+    @Test
+    void expandGlobKeys_handlesMixedNegativeReversedAndNestedRanges() {
+        Assertions.assertEquals(List.of("dir/-1.csv", "dir/0.csv", "dir/1.csv", "dir/x.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{-1..1,x}.csv", 10));
+        Assertions.assertEquals(List.of("dir/3.csv", "dir/2.csv", "dir/1.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{3..1}.csv", 10));
+        Assertions.assertEquals(List.of("dir/a1.csv", "dir/a2.csv", "dir/b.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/{a{1..2},b}.csv", 10));
+        Assertions.assertEquals(List.of("dir/filea.csv", "dir/fileb.csv", "dir/filec.csv"),
+                ObjectStorageGlob.expandGlobKeys("dir/file[a-c].csv", 10));
+    }
+
+    @Test
+    void expandedGlobListPrefixes_preservesCharacterClassIntersectionInsideBraces() {
+        Assertions.assertEquals(
+                List.of("data/bar&file.csv", "data/bar.file.csv", "data/bar/file.csv", "data/foofile.csv"),
+                ObjectStorageGlob.expandedGlobListPrefixes(
+                        "data/{foo,bar[./&&./]}file.csv", Comparator.naturalOrder()));
+        Assertions.assertEquals(List.of("dir/a/", "dir/b&/", "dir/bx/", "dir/by/"),
+                ObjectStorageGlob.expandedGlobListPrefixes("dir/{a,b[x&&y]}/*.csv"));
+        Assertions.assertNull(ObjectStorageGlob.expandGlobKeys("dir/{a,b[x&&y]}.csv", 100));
+    }
+
+    @Test
+    void expandedGlobListPrefixes_fallsBackToLongestPrefixOnLiteralCharacterClassOverflow() {
+        String overflowClass = "[" + Character.toString(0x0100) + "-" + Character.toString(0x01FF) + "x]";
+        Assertions.assertEquals(List.of(""),
+                ObjectStorageGlob.expandedGlobListPrefixes("{/a,a}" + overflowClass + ".csv"));
+        Assertions.assertEquals(List.of("dir/"),
+                ObjectStorageGlob.expandedGlobListPrefixes(
+                        ObjectStorageGlob.expandNumericRanges("dir/{001..256}/" + overflowClass + ".csv")));
+        Assertions.assertEquals(List.of("dir/"),
+                ObjectStorageGlob.expandedGlobListPrefixes("dir/{readme,sub}/" + overflowClass + ".csv"));
+        Assertions.assertEquals(List.of("dir/"),
+                ObjectStorageGlob.expandedGlobListPrefixes("dir/{readme,snapshot-2024..2025}/file.csv"));
+        Assertions.assertEquals(List.of("dir/"),
+                ObjectStorageGlob.expandedGlobListPrefixes(
+                        ObjectStorageGlob.expandNumericRanges("dir/{001..256}/{a,b}.csv")));
+    }
+
+    @Test
     void expandNumericRanges_preservesZeroPadding() {
         Assertions.assertEquals("date=2025-{01,02,03}-01/",
                 ObjectStorageGlob.expandNumericRanges("date=2025-{01..03}-01/"));

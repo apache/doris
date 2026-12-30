@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Tests for {@link S3CompatibleFileSystem}'s paginating list iterator.
@@ -40,6 +41,37 @@ import java.util.regex.Pattern;
  * paging past such fully-filtered pages instead of reporting end-of-listing.
  */
 class S3CompatibleFileSystemTest {
+
+    @Test
+    void resolveDeterministicHeadKeys_distinguishesFinalKeysFromListFallback() {
+        Assertions.assertEquals(List.of("dir/file.csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file.csv", 100));
+        Assertions.assertEquals(List.of("dir/.hidden.csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/.hidden.csv", 100));
+        for (String unsafe : List.of("{/,a}foo.csv", ".", "..", "./part.csv", "dir/.", "dir/..",
+                "dir/./part.csv", "dir/../part.csv", "dir//part.csv",
+                "dir/{./part,snapshot-2024..2025}.csv", "dir/{,a}/part.csv")) {
+            Assertions.assertEquals(List.of(),
+                    S3CompatibleFileSystem.resolveDeterministicHeadKeys(unsafe, 100), unsafe);
+        }
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file.csv", 0));
+    }
+
+    @Test
+    void resolveDeterministicHeadKeys_sortsDeduplicatesAndPropagatesSyntaxErrors() {
+        String fullwidth = Character.toString(0xFF21);
+        String emoji = Character.toString(0x1F600);
+        Assertions.assertEquals(List.of("dir/" + fullwidth + ".csv", "dir/" + emoji + ".csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys(
+                        "dir/{" + emoji + "," + fullwidth + "," + fullwidth + "}.csv", 10));
+        Assertions.assertEquals(List.of("dir/a.csv", "dir/b.csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/{b,a,a}.csv", 10));
+        Assertions.assertThrows(PatternSyntaxException.class,
+                () -> S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file}.csv", 10));
+        Assertions.assertThrows(PatternSyntaxException.class,
+                () -> S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file[d-a].csv", 10));
+    }
 
     @Test
     void numericRangesPreservePaddedMinimumLong() {

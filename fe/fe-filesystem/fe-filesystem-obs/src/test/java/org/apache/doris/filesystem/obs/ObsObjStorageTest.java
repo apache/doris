@@ -17,6 +17,8 @@
 
 package org.apache.doris.filesystem.obs;
 
+import org.apache.doris.filesystem.GlobListing;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -33,12 +35,14 @@ import com.obs.services.model.ObsObject;
 import com.obs.services.model.PutObjectRequest;
 import com.obs.services.model.TemporarySignatureRequest;
 import com.obs.services.model.TemporarySignatureResponse;
+import com.obs.services.model.fs.ObsFSAttribute;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -211,6 +215,55 @@ class ObsObjStorageTest {
         Assertions.assertEquals("etag-head", result.getEtag());
         Assertions.assertEquals(34L, result.getSize());
         Assertions.assertEquals(22334455L, result.getModificationTime());
+    }
+
+    @Test
+    void headObject_rejectsBarePosixDirectoryKeyAndAllowsFileAndMarker() throws Exception {
+        ObsClient mockObs = Mockito.mock(ObsClient.class);
+        ObsFSAttribute dirAttr = new ObsFSAttribute();
+        dirAttr.setMode(0040755);
+        dirAttr.setContentLength(0L);
+        ObsFSAttribute fileAttr = new ObsFSAttribute();
+        fileAttr.setMode(0100644);
+        fileAttr.setContentLength(15L);
+        fileAttr.setEtag("etag-file");
+        Mockito.when(mockObs.getObjectMetadata("my-obs-bucket", "dir/sub")).thenReturn(dirAttr);
+        Mockito.when(mockObs.getObjectMetadata("my-obs-bucket", "dir/sub/")).thenReturn(dirAttr);
+        Mockito.when(mockObs.getObjectMetadata("my-obs-bucket", "dir/ok.parquet")).thenReturn(fileAttr);
+
+        ObsObjStorage storage = new TestableObsObjStorage(buildBasicProps(), mockObs);
+
+        Assertions.assertThrows(FileNotFoundException.class,
+                () -> storage.headObject("obs://my-obs-bucket/dir/sub"));
+        Assertions.assertEquals("dir/sub/", storage.headObject("obs://my-obs-bucket/dir/sub/").getKey());
+        RemoteObject file = storage.headObject("obs://my-obs-bucket/dir/ok.parquet");
+        Assertions.assertEquals("dir/ok.parquet", file.getKey());
+        Assertions.assertEquals(15L, file.getSize());
+    }
+
+    @Test
+    void globListWithLimit_skipsBarePosixDirectoryOnHead() throws Exception {
+        ObsClient mockObs = Mockito.mock(ObsClient.class);
+        ObsFSAttribute dirAttr = new ObsFSAttribute();
+        dirAttr.setMode(0040755);
+        dirAttr.setContentLength(0L);
+        ObsFSAttribute fileAttr = new ObsFSAttribute();
+        fileAttr.setMode(0100644);
+        fileAttr.setContentLength(27L);
+        fileAttr.setEtag("etag-ok");
+        fileAttr.setLastModified(new Date(2000L));
+        Mockito.when(mockObs.getObjectMetadata("my-obs-bucket", "dir/sub")).thenReturn(dirAttr);
+        Mockito.when(mockObs.getObjectMetadata("my-obs-bucket", "dir/ok.parquet")).thenReturn(fileAttr);
+
+        try (ObsFileSystem fs = new ObsFileSystem(new TestableObsObjStorage(buildBasicProps(), mockObs))) {
+            GlobListing listing = fs.globListWithLimit(
+                    Location.of("obs://my-obs-bucket/dir/{sub,ok.parquet}"), null, 0L, 0L);
+            Assertions.assertEquals(1, listing.getFiles().size());
+            Assertions.assertEquals("obs://my-obs-bucket/dir/ok.parquet",
+                    listing.getFiles().get(0).location().uri());
+            Assertions.assertEquals(27L, listing.getFiles().get(0).length());
+        }
+        Mockito.verify(mockObs, Mockito.never()).listObjects(Mockito.any(ListObjectsRequest.class));
     }
 
     @Test

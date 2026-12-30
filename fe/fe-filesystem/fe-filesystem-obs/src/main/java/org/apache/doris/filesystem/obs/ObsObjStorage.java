@@ -56,6 +56,7 @@ import com.obs.services.model.PartEtag;
 import com.obs.services.model.PutObjectRequest;
 import com.obs.services.model.TemporarySignatureRequest;
 import com.obs.services.model.TemporarySignatureResponse;
+import com.obs.services.model.fs.ObsFSAttribute;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -85,6 +86,7 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
 
     private static final int SESSION_EXPIRE_SECONDS = 3600;
     private static final int DELETE_BATCH_SIZE = 1000;
+    private static final int POSIX_DIR_MODE_MASK = 0x4000;
 
     private final ObsFileSystemProperties properties;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -180,6 +182,12 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
         ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
         try {
             ObjectMetadata metadata = getClient().getObjectMetadata(uri.bucket(), uri.key());
+            // OBS Parallel File System (PFS) buckets return HTTP 200 as ObsFSAttribute with POSIX
+            // S_IFDIR (0x4000) on bare directory keys; treat them as absent objects so
+            // deterministic HEAD listing does not emit directories as regular files.
+            if (isPosixDirectory(metadata) && !uri.key().endsWith("/")) {
+                throw new FileNotFoundException("Object is a directory: " + remotePath);
+            }
             return new RemoteObject(uri.key(), uri.key(), metadata.getEtag(), contentLength(metadata),
                     lastModifiedMs(metadata.getLastModified()));
         } catch (ObsException e) {
@@ -450,6 +458,14 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
             throw new IOException(description + " is required; set " + key + " in properties");
         }
         return value;
+    }
+
+    private static boolean isPosixDirectory(ObjectMetadata metadata) {
+        if (!(metadata instanceof ObsFSAttribute)) {
+            return false;
+        }
+        int mode = ((ObsFSAttribute) metadata).getMode();
+        return mode >= 0 && (mode & POSIX_DIR_MODE_MASK) != 0;
     }
 
     private static boolean isNotFound(ObsException e) {
