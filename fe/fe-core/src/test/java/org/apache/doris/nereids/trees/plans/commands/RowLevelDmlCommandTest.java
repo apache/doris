@@ -213,6 +213,8 @@ public class RowLevelDmlCommandTest {
         } else {
             SlotReference sourceId = id.withExprId(StatementScopeIdGenerator.newExprId());
             LogicalCatalogRelation source = Mockito.mock(LogicalCatalogRelation.class);
+            TableIf sourceTable = Mockito.mock(TableIf.class);
+            Mockito.when(source.getTable()).thenReturn(sourceTable);
             Mockito.when(source.getAllChildrenTypes()).thenReturn(new BitSet());
             Mockito.when(source.getOutput()).thenReturn(ImmutableList.of(sourceId));
             LogicalPlan matching = new LogicalJoin<>(JoinType.INNER_JOIN,

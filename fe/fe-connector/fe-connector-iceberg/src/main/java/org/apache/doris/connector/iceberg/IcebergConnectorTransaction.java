@@ -92,6 +92,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Iceberg connector transaction (ports the legacy
@@ -117,8 +118,8 @@ import java.util.Set;
  * <p><b>Conflict detection (P6.3-T05).</b> The DELETE, UPDATE and MERGE {@link RowDelta} commit is guarded by the
  * optimistic conflict-detection validation suite (validateFromSnapshot from the begin-time
  * {@link #baseSnapshotId} / conflictDetectionFilter / serializable validateNoConflictingDataFiles /
- * validateDeletedFiles / validateNoConflictingDeleteFiles / validateDataFilesExist) and, on a V3 table, the
- * deletion-vector "rewrite previous delete files" {@code removeDeletes}. The conflict-detection filter is the
+ * validateDeletedFiles / validateDataFilesExist / validateNoConflictingDeleteFiles except for V2 DELETE)
+ * and, on V3 tables, deletion-vector replacement via {@code removeDeletes}. The conflict filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
  * at commit). When no target predicate can be converted, conflict detection uses the full-table scope.</p>
  *
@@ -447,6 +448,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private final Long requiredSnapshotId;
         // Sticky across SDK retries: after forwarding any metadata commit, its publication may be unknown.
         private boolean commitAttempted;
+        private Consumer<TableMetadata> refreshConflictFilter;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
@@ -476,7 +478,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             IcebergEncryptionRead.checkWrite(refreshed);
             checkFormat(refreshed);
             checkRequiredSnapshot(refreshed);
+            if (refreshConflictFilter != null) {
+                refreshConflictFilter.accept(refreshed);
+            }
             return refreshed;
+        }
+
+        private Table tableAt(TableMetadata metadata) {
+            return new BaseTable(new StaticTableOperations(metadata, delegate.io(), delegate.locationProvider()),
+                    tableName);
         }
 
         @Override
@@ -500,10 +510,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         TableMetadataParser.read(delegate.io(), metadataFileLocation);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
-                Table currentTable = new BaseTable(
-                        new StaticTableOperations(
-                                currentMetadata, delegate.io(), delegate.locationProvider()),
-                        tableName);
+                Table currentTable = tableAt(currentMetadata);
                 if (writeSchemaContext != null) {
                     writeSchemaContext.validateCurrentSchema(
                             currentTable, requireCurrentPartitionSpec);
@@ -1302,19 +1309,37 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     /**
      * Applies the optimistic conflict-detection validation suite onto the {@link RowDelta} before it commits,
      * using the base snapshot and target write constraint. Serializable isolation additionally validates
-     * newly added data files; both isolation levels validate delete files and referenced data files.
+     * newly added data files. Both isolation levels protect the files referenced by the write.
      */
     private void applyRowDeltaValidations(RowDelta rowDelta, Table icebergTable,
             List<String> referencedDataFiles) {
         applyBaseSnapshotValidation(rowDelta);
         // The target predicate bounds the read scope; output partitions do not. Without a convertible
         // predicate, keep RowDelta's full-table default so validation remains conservative.
-        buildWriteConstraintExpression(icebergTable).ifPresent(rowDelta::conflictDetectionFilter);
+        if (transaction instanceof BaseTransaction txn
+                && txn.underlyingOps() instanceof ValidatingTableOperations ops) {
+            buildWriteConstraintExpression(icebergTable).ifPresent(filter -> {
+                rowDelta.conflictDetectionFilter(filter);
+                Set<Integer> specIds = icebergTable.specs().keySet();
+                // BaseTransaction replays this same RowDelta after refresh. A newly introduced truncate
+                // transform can invalidate an integral predicate, even if the spec has since been retired.
+                ops.refreshConflictFilter = metadata -> {
+                    if (!specIds.equals(metadata.specsById().keySet())) {
+                        rowDelta.conflictDetectionFilter(buildWriteConstraintExpression(ops.tableAt(metadata))
+                                .orElse(Expressions.alwaysTrue()));
+                    }
+                };
+            });
+        }
         if (rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE) {
             rowDelta.validateNoConflictingDataFiles();
         }
         rowDelta.validateDeletedFiles();
-        rowDelta.validateNoConflictingDeleteFiles();
+        // V2 position deletes are additive. UPDATE and MERGE can resurrect a concurrently deleted
+        // row, and a V3 DELETE replaces existing deletion vectors, so those must validate new deletes.
+        if (writeOperation != WriteOperation.DELETE || shouldRewritePreviousDeleteFiles()) {
+            rowDelta.validateNoConflictingDeleteFiles();
+        }
         if (!referencedDataFiles.isEmpty()) {
             rowDelta.validateDataFilesExist(referencedDataFiles);
         }

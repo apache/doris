@@ -29,9 +29,14 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -42,6 +47,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Conflict-mode (O5-2 write-time conflict detection) tests for {@link IcebergPredicateConverter}, the
@@ -112,7 +118,7 @@ public class IcebergPredicateConverterConflictModeTest {
     @ParameterizedTest
     @CsvSource({"c_int,GT", "c_int,GE", "c_int,LT", "c_int,LE",
             "c_long,GT", "c_long,GE", "c_long,LT", "c_long,LE"})
-    public void integralOrderingIsConservativeOnlyForConflicts(String column, ConnectorComparison.Operator op) {
+    public void integralOrderingWithoutSpecHistoryIsConservativeOnlyForConflicts(String column, ConnectorComparison.Operator op) {
         ConnectorComparison predicate = cmp(op, column, intLit(0));
         dropped(conflict(), predicate);
         Assertions.assertFalse(scan().convert(predicate).isEmpty());
@@ -122,11 +128,28 @@ public class IcebergPredicateConverterConflictModeTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"c_int", "c_long"})
-    public void integralBetweenIsConservativeOnlyForConflicts(String column) {
+    public void integralBetweenWithoutSpecHistoryIsConservativeOnlyForConflicts(String column) {
         ConnectorBetween predicate = new ConnectorBetween(col(column), intLit(-9), intLit(9));
         dropped(conflict(), predicate);
         Assertions.assertFalse(new IcebergPredicateConverter(SCHEMA, ZoneOffset.UTC,
                 IcebergPredicateConverter.Mode.REWRITE).convert(predicate).isEmpty());
+    }
+
+    @Test
+    public void truncateOnlyWidensAffectedConflictPredicates() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of());
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("c_long", 10).build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t"), SCHEMA, spec);
+        IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                table, table.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.CONFLICT);
+        dropped(converter, new ConnectorBetween(col("c_long"), intLit(-9), intLit(9)));
+        dropped(converter, cmp(ConnectorComparison.Operator.LT, "c_long", intLit(0)));
+        pushed(converter, cmp(ConnectorComparison.Operator.EQ, "c_long", intLit(-1)));
+        pushed(converter, new ConnectorIn(col("c_long"), Arrays.asList(intLit(-1), intLit(2)), false));
+        pushed(converter, new ConnectorBetween(col("c_int"), intLit(-9), intLit(9)));
+        pushed(converter, cmp(ConnectorComparison.Operator.LT, "c_int", intLit(0)));
     }
 
     @Test

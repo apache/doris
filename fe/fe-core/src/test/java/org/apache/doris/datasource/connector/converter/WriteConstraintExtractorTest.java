@@ -31,6 +31,7 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -46,6 +47,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -395,14 +397,49 @@ public class WriteConstraintExtractorTest {
         Assertions.assertEquals(1L, ((ConnectorLiteral) comparison.getRight()).getValue());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void mergeUsesTargetOnConjunctOnly(boolean hasInsert) {
+        TableIf other = Mockito.mock(TableIf.class);
+        Mockito.when(other.getId()).thenReturn(2L);
+        SlotReference target = slot(targetTable, "id", ScalarType.INT);
+        SlotReference source = slot(other, "id", ScalarType.INT);
+        Expression on = new And(new EqualTo(target, source), new EqualTo(target, new IntegerLiteral(7)));
+        Plan join = new LogicalJoin<>(hasInsert ? JoinType.RIGHT_OUTER_JOIN : JoinType.INNER_JOIN,
+                ImmutableList.of(), ImmutableList.of(on),
+                new TargetScan(targetTable, ImmutableList.of(target)),
+                filterOver(ImmutableSet.of(new GreaterThan(source, new IntegerLiteral(3))), source), null);
+        Plan action = new LogicalFilter<>(ImmutableSet.of(new GreaterThan(target, new IntegerLiteral(5))), join);
+        Plan project = new LogicalProject<>(ImmutableList.of(target), action);
+        ConnectorComparison predicate = (ConnectorComparison) WriteConstraintExtractor.extract(
+                project, TARGET_ID, NO_EXCLUSION).orElseThrow(AssertionError::new).getExpression();
+        Assertions.assertEquals(7L, ((ConnectorLiteral) predicate.getRight()).getValue());
+        Assertions.assertFalse(WriteConstraintExtractor.extractCompletePredicate(
+                project, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void mergeCannotNarrowAnotherReadOfTheTargetOrPreservedSide() {
+        SlotReference target = slot(targetTable, "id", ScalarType.INT);
+        SlotReference source = slot(targetTable, "id", ScalarType.INT);
+        Expression restriction = new EqualTo(target, new IntegerLiteral(7));
+        TargetScan left = new TargetScan(targetTable, ImmutableList.of(target));
+        Plan selfJoin = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN, ImmutableList.of(),
+                ImmutableList.of(restriction), left, new TargetScan(targetTable, ImmutableList.of(source)), null);
+        Assertions.assertFalse(WriteConstraintExtractor.extract(selfJoin, TARGET_ID, NO_EXCLUSION).isPresent());
+        Plan preserved = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN, ImmutableList.of(),
+                ImmutableList.of(restriction), left, new LogicalEmptyRelation(
+                        new RelationId(1), ImmutableList.of(source)), null);
+        Assertions.assertFalse(WriteConstraintExtractor.extract(preserved, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
     @Test
     public void selfJoinSourceFilterCannotRestrictTargetConflicts() {
         SlotReference target = slot(targetTable, "id", ScalarType.INT);
         SlotReference source = slot(targetTable, "id", ScalarType.INT);
         Plan sourceFilter = filterOver(ImmutableSet.of(new EqualTo(source, new IntegerLiteral(1))), source);
-        LogicalJoin<?, ?> join = Mockito.mock(LogicalJoin.class);
-        Mockito.when(join.children()).thenReturn(ImmutableList.of(
-                new TargetScan(targetTable, ImmutableList.of(target)), sourceFilter));
+        Plan join = new LogicalJoin<>(JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(target, source)),
+                new TargetScan(targetTable, ImmutableList.of(target)), sourceFilter, null);
         Assertions.assertFalse(WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION).isPresent());
     }
 

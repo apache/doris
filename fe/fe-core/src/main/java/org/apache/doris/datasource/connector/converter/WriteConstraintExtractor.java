@@ -31,15 +31,19 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.TimeStampTzType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,7 +73,7 @@ public final class WriteConstraintExtractor {
     }
 
     /**
-     * Extracts a target-only write constraint from a single-target scan/filter/project plan.
+     * Extracts physical target filters and target-only conjuncts of the MERGE match condition.
      * Complex plans retain the full-table conflict scope until target occurrence and join semantics can be proven.
      *
      * @param analyzedPlan the analyzed DELETE/UPDATE/MERGE plan (may be {@code null})
@@ -83,18 +87,18 @@ public final class WriteConstraintExtractor {
         if (analyzedPlan == null) {
             return Optional.empty();
         }
-        Optional<LogicalCatalogRelation> scan = findSingleTargetScan(analyzedPlan, targetTableId);
+        List<Expression> candidates = new ArrayList<>();
+        Optional<LogicalCatalogRelation> scan = collectTargetConditions(analyzedPlan, targetTableId, candidates);
         if (!scan.isPresent()) {
             return Optional.empty();
         }
-        List<Expression> targetConjuncts = new ArrayList<>();
-        collectTargetConjuncts(analyzedPlan, targetTableId, scan.get().getOutputExprIdSet(),
-                exclusion, targetConjuncts);
-        if (targetConjuncts.isEmpty()) {
-            return Optional.empty();
-        }
+        Set<ExprId> targetSlots = scan.get().getOutputExprIdSet();
         List<ConnectorExpression> converted = new ArrayList<>();
-        for (Expression conjunct : targetConjuncts) {
+        for (Expression conjunct : candidates) {
+            if (!isExactPhysicalTargetPredicate(conjunct, targetTableId, exclusion)
+                    || !conjunct.getInputSlots().stream().allMatch(slot -> targetSlots.contains(slot.getExprId()))) {
+                continue;
+            }
             ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(
                     conjunct.rewriteUp(WriteConstraintExtractor::normalizeTimestampLiteralCast));
             if (neutral != null) {
@@ -123,37 +127,37 @@ public final class WriteConstraintExtractor {
     }
 
     /**
-     * Prove a single target occurrence before using any filters. Joins (including self-joins), CTEs and
-     * other reshaping operators conservatively keep the full-table scope. A physical table id alone cannot
-     * distinguish a source alias from the target, and a MERGE action filter is not its matching predicate.
+     * MergeUtils.buildMergeJoin places the target on the left. Only matched target rows can contribute
+     * on that side of an inner or right outer join. A second target read can affect the source even
+     * outside the match condition, so self-joins and unresolved CTE sources retain full validation.
      */
-    private static Optional<LogicalCatalogRelation> findSingleTargetScan(Plan plan, long targetTableId) {
-        if (plan instanceof LogicalCatalogRelation) {
-            LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
-            return scan.getTable().getId() == targetTableId ? Optional.of(scan) : Optional.empty();
-        }
-        if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
-                && !(plan instanceof LogicalCheckPolicy) && !(plan instanceof LogicalSubQueryAlias)
-                && !(plan instanceof LogicalFilter)) {
-            return Optional.empty();
-        }
-        return findSingleTargetScan(plan.child(0), targetTableId);
-    }
-
-    private static void collectTargetConjuncts(Plan plan, long targetTableId, Set<ExprId> targetSlots,
-            Predicate<SlotReference> exclusion, List<Expression> output) {
-        if (plan instanceof LogicalFilter) {
-            LogicalFilter<?> filter = (LogicalFilter<?>) plan;
-            for (Expression conjunct : filter.getConjuncts()) {
-                if (isExactPhysicalTargetPredicate(conjunct, targetTableId, exclusion)
-                        && conjunct.getInputSlots().stream().allMatch(slot -> targetSlots.contains(slot.getExprId()))) {
-                    output.add(conjunct);
+    private static Optional<LogicalCatalogRelation> collectTargetConditions(Plan plan, long targetTableId,
+            List<Expression> candidates) {
+        boolean seenJoin = false;
+        while (!(plan instanceof LogicalCatalogRelation)) {
+            if (plan instanceof LogicalJoin) {
+                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+                JoinType type = join.getJoinType();
+                if (seenJoin || join.isMarkJoin() || (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN)
+                        || join.right().anyMatch(node -> node instanceof LogicalCTEConsumer
+                                || (node instanceof LogicalCatalogRelation
+                                && ((LogicalCatalogRelation) node).getTable().getId() == targetTableId))) {
+                    return Optional.empty();
                 }
+                seenJoin = true;
+                // A filter above the join selects actions after matching. It cannot restrict the read.
+                candidates.clear();
+                join.getOnClauseCondition().ifPresent(on -> candidates.addAll(ExpressionUtils.extractConjunction(on)));
+            } else if (plan instanceof LogicalFilter) {
+                candidates.addAll(((LogicalFilter<?>) plan).getConjuncts());
+            } else if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
+                    && !(plan instanceof LogicalCheckPolicy) && !(plan instanceof LogicalSubQueryAlias)) {
+                return Optional.empty();
             }
+            plan = plan.child(0);
         }
-        for (Plan child : plan.children()) {
-            collectTargetConjuncts(child, targetTableId, targetSlots, exclusion, output);
-        }
+        LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
+        return scan.getTable().getId() == targetTableId ? Optional.of(scan) : Optional.empty();
     }
 
     /**

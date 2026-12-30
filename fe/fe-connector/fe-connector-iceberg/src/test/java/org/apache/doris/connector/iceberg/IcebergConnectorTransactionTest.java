@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorBetween;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
@@ -34,6 +35,7 @@ import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergColumnStats;
 import org.apache.doris.thrift.TIcebergCommitData;
 
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -2079,6 +2081,9 @@ public class IcebergConnectorTransactionTest {
             "MERGE,serializable,us,region,true,false,true",
             "MERGE,serializable,none,id,true,false,false",
             "MERGE,serializable,eu,id,false,false,true",
+            "MERGE,serializable,eu,region,false,false,false",
+            "MERGE,serializable,us,region,false,false,true",
+            "MERGE,snapshot,us,region,false,false,false",
             "UPDATE,default,eu,id,true,false,true",
             "UPDATE,serializable,eu,id,true,false,true",
             "UPDATE,serializable,eu,all,true,false,true",
@@ -2109,9 +2114,9 @@ public class IcebergConnectorTransactionTest {
             "UPDATE,serializable,eu,region,true,true,false",
             "UPDATE,snapshot,eu,id,true,true,true",
             "UPDATE,snapshot,eu,region,true,true,false",
-            "DELETE,serializable,eu,id,true,true,true",
+            "DELETE,serializable,eu,id,true,true,false",
             "DELETE,serializable,eu,region,true,true,false",
-            "DELETE,snapshot,eu,id,true,true,true",
+            "DELETE,snapshot,eu,id,true,true,false",
             "DELETE,snapshot,eu,region,true,true,false"
     })
     public void rowLevelWritesValidateTargetScope(WriteOperation operation, String isolation,
@@ -2218,6 +2223,114 @@ public class IcebergConnectorTransactionTest {
             }
             Assertions.assertEquals(expectedFiles, actualFiles);
             Assertions.assertTrue(table.io().newInputFile(seed).exists(), "cleanup must preserve existing data");
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"serializable", "snapshot"})
+    public void deleteCannotReplaceConcurrentDeletionVector(String isolation) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "dv");
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "3", "write.delete.isolation-level", isolation));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "data.parquet";
+        table.newAppend().appendFile(dataFile(spec, data, 10L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "dv", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.puffin", 1L, data);
+            delete.setFileContent(TFileContent.DELETION_VECTOR);
+            delete.setContentOffset(0L);
+            delete.setContentSizeInBytes(64L);
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newRowDelta()
+                    .addDeletes(deletionVector(spec, location + "theirs.puffin", data, 0L, 64L)).commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void promotedTruncateRejectsOldWriterAfterRead(boolean useIn) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        PartitionSpec original = PartitionSpec.builderFor(schema).truncate("id", 10).build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "promoted");
+        Table table = catalog.createTable(id, schema, original, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        // Stage an INT manifest before promotion. At MIN_VALUE truncate[10] wraps to 2147483646,
+        // while the same literal projected through the LONG spec maps to -2147483650.
+        AppendFiles pending = catalog.loadTable(id).newFastAppend().appendFile(
+                integralDataFile(original, Types.IntegerType.get(), Integer.MIN_VALUE, location + "old.parquet"));
+        pending.apply();
+        table.updateSchema().updateColumn("id", Types.LongType.get()).commit();
+        DataFile seed = integralDataFile(table.spec(), Types.LongType.get(),
+                useIn ? 1 : Integer.MIN_VALUE, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "promoted", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            ConnectorType type = ConnectorType.of("BIGINT");
+            ConnectorColumnRef column = new ConnectorColumnRef("id", type);
+            ConnectorLiteral min = new ConnectorLiteral(type, (long) Integer.MIN_VALUE);
+            txn.applyWriteConstraint(new ConnectorPredicate(useIn
+                    ? new ConnectorIn(column, Arrays.asList(min, new ConnectorLiteral(type, 1L)), false)
+                    : new ConnectorComparison(ConnectorComparison.Operator.EQ, column, min)));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(table.spec().specId());
+            delete.setPartitionValues(Collections.singletonList(seed.partition().get(0, Object.class).toString()));
+            txn.addCommitData(commitBytes(delete));
+            pending.commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(ex.getMessage().contains("Found conflicting files"), ex.getMessage());
+            Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"INT,5,false", "BIGINT,5,false", "INT,-5,true", "BIGINT,-5,true"})
+    public void orderedPredicateKeepsDisjointIdentityPartitions(String typeName, long other, boolean conflict) {
+        Type type = "INT".equals(typeName) ? Types.IntegerType.get() : Types.LongType.get();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", type));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("id").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "ranges");
+        Table table = catalog.createTable(id, schema, spec, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        DataFile seed = integralDataFile(spec, type, -1, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "ranges", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.LT,
+                    new ConnectorColumnRef("id", ConnectorType.of(typeName)), ConnectorLiteral.ofInt(0))));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("-1"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newFastAppend().appendFile(
+                    integralDataFile(spec, type, other, location + "concurrent.parquet")).commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            if (conflict) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found conflicting files"), ex.getMessage());
+                Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+            } else {
+                txn.commit();
+                Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).parentId());
+            }
         } finally {
             txn.close();
         }
