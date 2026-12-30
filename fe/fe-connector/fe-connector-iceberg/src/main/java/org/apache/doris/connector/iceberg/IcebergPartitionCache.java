@@ -86,7 +86,15 @@ final class IcebergPartitionCache {
     private record RefsResponse(long id, boolean hasCurrent) {
     }
 
-    static void recordRefsResponse(TableMetadata source, TableMetadata read) {
+    static void recordRestResponse(TableMetadata source, TableMetadata read, boolean refsOnly) {
+        if (!refsOnly) {
+            if (source != read) {
+                // Encrypted ALL copies defer cloning snapshots. Take the definition from the
+                // already materialized parent once, including across HTTP 304 responses.
+                DEFINITIONS.put(read, DEFINITIONS.get(source, IcebergPartitionCache::partitionDefinition));
+            }
+            return;
+        }
         RefsResponse response = REFS.get(source,
                 metadata -> new RefsResponse(NEXT_REFS_ID.incrementAndGet(), metadata.currentSnapshot() != null));
         if (source != read) {

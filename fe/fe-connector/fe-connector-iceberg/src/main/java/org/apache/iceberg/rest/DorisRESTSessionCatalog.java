@@ -38,7 +38,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -49,7 +48,13 @@ import java.util.function.Supplier;
 public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
     private final Function<RESTSessionCatalog, FileIO> catalogFileIO;
     private final IcebergVendedCredentials vendedCredentials;
-    private final BiConsumer<TableMetadata, TableMetadata> recordRefsResponse;
+    private final ResponseObserver responseObserver;
+
+    /** Associates a table's private snapshot view with the REST response that supplied it. */
+    @FunctionalInterface
+    public interface ResponseObserver {
+        void loaded(TableMetadata source, TableMetadata read, boolean refsOnly);
+    }
 
     // newTableOps has the table client but no session ID or identifier. Capture the exact SDK
     // cache entry selected by this synchronous load, including the base table of a metadata scan.
@@ -57,11 +62,11 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
 
     public DorisRESTSessionCatalog(Function<Map<String, String>, RESTClient> clientBuilder,
             Function<RESTSessionCatalog, FileIO> catalogFileIO, IcebergVendedCredentials vendedCredentials,
-            BiConsumer<TableMetadata, TableMetadata> recordRefsResponse) {
+            ResponseObserver responseObserver) {
         super(clientBuilder, null);
         this.catalogFileIO = catalogFileIO;
         this.vendedCredentials = vendedCredentials;
-        this.recordRefsResponse = recordRefsResponse;
+        this.responseObserver = responseObserver;
     }
 
     @Override
@@ -140,12 +145,9 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
         // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
         TableMetadata privateMetadata = encrypted && metadata.formatVersion() == 3
                 ? DorisReadTableMetadata.copy(metadata) : metadata;
-        if (RESTCatalogProperties.SnapshotMode.REFS.name().equalsIgnoreCase(
-                properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE))) {
-            // On a 304 the private snapshots still resolve history on the original metadata.
-            // Share only its partition version across copies.
-            recordRefsResponse.accept(metadata, privateMetadata);
-        }
+        boolean refsOnly = RESTCatalogProperties.SnapshotMode.REFS.name().equalsIgnoreCase(
+                properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE));
+        responseObserver.loaded(metadata, privateMetadata, refsOnly);
         if (!encrypted) {
             return super.newTableOps(client, path, readHeaders, mutationHeaders, io, metadata,
                     endpoints, readQueryParams);

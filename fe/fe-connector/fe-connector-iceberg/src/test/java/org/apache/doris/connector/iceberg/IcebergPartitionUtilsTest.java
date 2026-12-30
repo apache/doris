@@ -1477,6 +1477,11 @@ public class IcebergPartitionUtilsTest {
                 "ts_month=2", new HashSet<>(Arrays.asList("ts_month=2", "ts_day=73")));
 
         Assertions.assertEquals(200L, IcebergPartitionUtils.latestSnapshotId("ts_month=2", mergeMap, all));
+
+        all.put("ts_month=2", rangeBuild("ts_month=2",
+                LocalDateTime.of(1970, 3, 1, 0, 0), LocalDateTime.of(1970, 4, 1, 0, 0), 20L, 100L));
+        Assertions.assertEquals(-1L, IcebergPartitionUtils.latestSnapshotId("ts_month=2", mergeMap, all),
+                "a tie between different origins must fall back to the pin");
     }
 
     @Test
@@ -2331,6 +2336,29 @@ public class IcebergPartitionUtilsTest {
         Assertions.assertEquals(1, parts.size());
         Assertions.assertEquals(Arrays.asList("1", "east"), parts.get(0).getOrderedPartitionValues(),
                 "distinct source columns keep one value each, in spec order");
+    }
+
+    @Test
+    public void expiredIdentityFileKeepsItsValueWhileTheOriginalBucketSpecIsLive() {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        Table table = tableWith(schema, PartitionSpec.builderFor(schema).bucket("id", 8).build());
+        appendFile(table, "bucket.parquet", "id_bucket=1");
+        table.updateSpec().removeField("id_bucket").addField("id").commit();
+        appendFile(table, "five.parquet", "id=5");
+        long origin = table.currentSnapshot().snapshotId();
+        appendFile(table, "six.parquet", "id=6");
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        List<String> expected = List.of("id=5", "id=6", "id_bucket=1");
+        Assertions.assertEquals(expected,
+                IcebergPartitionUtils.listPartitionNames(table, id, raw).stream().sorted().toList());
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+        Assertions.assertEquals(expected,
+                IcebergPartitionUtils.listPartitionNames(table, id, raw).stream().sorted().toList());
+        ConnectorPartitionInfo five = IcebergPartitionUtils.listPartitions(table, id, raw).stream()
+                .filter(part -> part.getPartitionName().equals("id=5")).findFirst().orElseThrow();
+        Assertions.assertEquals("5", five.getPartitionValues().get("id"));
+        Assertions.assertEquals(List.of("5"), five.getOrderedPartitionValues());
     }
 
     @Test

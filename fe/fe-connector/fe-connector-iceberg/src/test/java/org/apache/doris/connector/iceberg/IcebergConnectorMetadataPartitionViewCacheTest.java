@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
+import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -402,6 +403,39 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void multiFileDayCannotChooseByManifestArrivalAfterUnrelatedExpiry() throws IOException {
+        TwoSnap f = twoSnapshotTable();
+        Table table = f.table;
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/more.parquet", "ts_day=1970-04-11")).commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/last.parquet", "ts_day=1970-04-13")).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        var append = table.newFastAppend().stageOnly()
+                .appendFile(dayFile(table.spec(), "s3://b/staged.parquet", "ts_day=1970-04-14"));
+        long staged = append.apply().snapshotId();
+        append.commit();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        IcebergPartitionUtils.listPartitionNames(withTiedOrigins(table), id, raw);
+        table.expireSnapshots().expireSnapshotId(staged).cleanExpiredFiles(false).commit();
+        ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(
+                withTiedOrigins(table), pin, id, raw);
+        // Both possible SDK winners are older than the selected snapshot. Neither can prove freshness.
+        Assertions.assertEquals(pin, view.getPartitions().get(0).getFreshnessValue());
+        Assertions.assertEquals(f.s2, view.getPartitions().get(1).getFreshnessValue());
+        Assertions.assertEquals(List.of(2L, 1L, 1L), rowCounts(view));
+        Assertions.assertEquals(2, raw.loadCountForTest());
+    }
+
+    private static Table withTiedOrigins(Table table) throws IOException {
+        TableMetadata current = ((HasTableOperations) table).operations().current();
+        ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(current));
+        var snapshots = json.withArray("snapshots");
+        ((ObjectNode) snapshots.get(0)).put("timestamp-ms", snapshots.get(2).get("timestamp-ms").asLong());
+        TableMetadata tied = TableMetadataParser.fromJson(current.metadataFileLocation(), json.toString());
+        return new BaseTable(new StaticTableOperations(tied, table.io()), table.name());
+    }
+
+    @Test
     public void expiredNewerFileCannotRestoreTheOlderRefreshVersionOfTheSameDay() {
         TwoSnap f = twoSnapshotTable();
         Table table = f.table;
@@ -421,6 +455,49 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(f.s2, view.getPartitions().get(1).getFreshnessValue(),
                 "a single file with a known origin needs no additional refresh");
         Assertions.assertEquals(2, raw.loadCountForTest());
+    }
+
+    @Test
+    public void failedHistoryLookupPreservesTheSchemaOfAnAlreadyBorrowedTag() {
+        TwoSnap f = twoSnapshotTable();
+        Table table = f.table;
+        table.manageSnapshots().createTag("audit", f.s2).commit();
+        table.updateSchema().renameColumn("id", "renamed_id").commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/next.parquet", "ts_day=1970-04-13")).commit();
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/last.parquet", "ts_day=1970-04-14")).commit();
+        table.expireSnapshots().expireSnapshotId(published.currentSnapshot().snapshotId())
+                .cleanExpiredFiles(false).commit();
+        List<Snapshot> later = ((HasTableOperations) table).operations().current().snapshots();
+        TableMetadata refs = refsOnlyMetadata(published, () -> later);
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new BaseTable(new StaticTableOperations(refs, table.io()), table.name());
+        IcebergTableCache tables = new IcebergTableCache(3600, 10);
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), tables, new IcebergPartitionCache(3600, 10));
+        IcebergStatementScopeTest.ScopeSession show = new IcebergStatementScopeTest.ScopeSession(
+                1L, "show", new TestStatementScope());
+        IcebergStatementScopeTest.ScopeSession read = new IcebergStatementScopeTest.ScopeSession(
+                1L, "read", new TestStatementScope());
+        try {
+            ConnectorMvccSnapshot pin = md.resolveTimeTravel(read, handle(), ConnectorTimeTravelSpec.tag("audit"))
+                    .orElseThrow();
+            Assertions.assertEquals(f.s2, pin.getSnapshotId());
+            Assertions.assertThrows(RuntimeException.class, () -> md.listPartitionNames(show, handle()));
+            Assertions.assertNull(refs.currentSnapshot());
+            Assertions.assertNotNull(refs.snapshot(f.s2));
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals("id",
+                            md.getTableSchema(read, handle(), pin).getColumns().get(0).getName()),
+                    () -> Assertions.assertTrue(md.getColumnHandles(read, handle(), pin).containsKey("id")),
+                    () -> Assertions.assertFalse(md.getColumnHandles(read, handle(), pin).containsKey("renamed_id")),
+                    () -> Assertions.assertEquals(1, loadCount(ops)));
+        } finally {
+            show.getStatementScope().closeAll();
+            read.getStatementScope().closeAll();
+            tables.close();
+        }
     }
 
     @Test
@@ -576,7 +653,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         int opensAfterLoad = opens.get();
         Assertions.assertEquals(rowCounts(view), rowCounts(cached));
         // A conditional REST load can return a new table backed by the same response on HTTP 304.
-        IcebergPartitionCache.recordRefsResponse(refsOnly, refsOnly);
+        IcebergPartitionCache.recordRestResponse(refsOnly, refsOnly, true);
         ops.table = new BaseTable(new StaticTableOperations(refsOnly, io), f.table.name());
         IcebergStatementScopeTest.ScopeSession next = new IcebergStatementScopeTest.ScopeSession(
                 1L, "refs-next", new TestStatementScope());
@@ -627,7 +704,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 .setSnapshotsSupplier(history)
                 .discardChanges()
                 .build();
-        IcebergPartitionCache.recordRefsResponse(refs, refs);
+        IcebergPartitionCache.recordRestResponse(refs, refs, true);
         return refs;
     }
 

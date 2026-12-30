@@ -171,8 +171,9 @@ final class IcebergTableCache {
                     }
                     // Iceberg can replace the snapshot index before a lazy ALL load rejects a
                     // missing current version. Discard this owner and reload from the catalog.
-                    lease.close();
-                    entry.invalidateKey(identifier);
+                    try (lease) {
+                        invalidateIfCurrent(identifier, lease);
+                    }
                     if (loadedHere[0] != null) {
                         throw new IllegalStateException("REST response lost its current snapshot for " + identifier);
                     }
@@ -230,6 +231,11 @@ final class IcebergTableCache {
         try (TableLease lease = borrow(identifier, loader)) {
             return lease.table();
         }
+    }
+
+    void invalidateIfCurrent(TableIdentifier identifier, TableLease rejected) {
+        // Another borrower may already have retired the bad owner and published its replacement.
+        entry.observe(identifier, rejected.owner).ifPresent(observation -> observation.invalidateIfCurrent(() -> true));
     }
 
     /** Drops the cached entry for one table so the next read goes live (REFRESH TABLE). */

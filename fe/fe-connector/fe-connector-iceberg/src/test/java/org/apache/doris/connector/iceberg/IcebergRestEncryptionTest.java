@@ -259,15 +259,16 @@ class IcebergRestEncryptionTest {
         }
     }
 
-    @Test
-    void conditionalRefsLoadsShareCachedPartitionNamesAcrossPrivateSnapshots() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void conditionalLoadsShareCachedPartitionNamesAcrossPrivateSnapshots(boolean refsOnly) throws Exception {
         FixtureKms.denied.set(false);
         FixtureKms.wrongKey.set(false);
         try (MemoryEncryptedTable writer = new MemoryEncryptedTable()) {
             new BaseTable(writer, "fixture").updateSpec().addField("id").commit();
             writer.append();
             try (Fixture fixture = new Fixture(true, writer.current(), true,
-                    new RecordingConnectorContext(), true, true)) {
+                    new RecordingConnectorContext(), true, refsOnly)) {
                 IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
                 Table first = fixture.load();
                 // PARTITIONS builds a StaticDataTask with the metadata path and length only.
@@ -284,7 +285,9 @@ class IcebergRestEncryptionTest {
                 Assertions.assertNotSame(first.currentSnapshot(), second.currentSnapshot());
                 Assertions.assertEquals(List.of("id=3"), IcebergPartitionUtils.listPartitionNames(second, ID, raw));
                 Assertions.assertEquals(1, raw.loadCountForTest());
-                Assertions.assertEquals(0, fixture.allSnapshotRequests.get());
+                Assertions.assertFalse(IcebergCacheSizeEstimator.areSnapshotsLoaded(second),
+                        "a warm hit must leave the encrypted copy's snapshot history lazy");
+                Assertions.assertEquals(refsOnly ? 0 : 2, fixture.allSnapshotRequests.get());
             }
         }
     }

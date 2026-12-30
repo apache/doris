@@ -199,6 +199,22 @@ public class IcebergTableCacheTest {
     }
 
     @Test
+    public void lateRejectionCannotEvictTheNextTableOwner() {
+        IcebergTableCache cache = new IcebergTableCache(100, 1000);
+        try (IcebergTableCache.TableLease first = cache.borrow(id(), () -> table("original"));
+                IcebergTableCache.TableLease late = cache.borrow(id(), () -> table("unexpected"))) {
+            Assertions.assertSame(first.table(), late.table());
+            cache.invalidateIfCurrent(id(), first);
+            Table replacement = cache.getOrLoad(id(), () -> table("replacement"));
+            Assertions.assertEquals("replacement", replacement.name());
+            cache.invalidateIfCurrent(id(), late);
+            Assertions.assertSame(replacement, cache.getOrLoad(id(), () -> table("unexpected")));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     public void cachesWithinTtlAndServesTheSameTable() {
         AtomicInteger loads = new AtomicInteger();
         IcebergTableCache c = new IcebergTableCache(100, 1000);
@@ -479,7 +495,7 @@ public class IcebergTableCacheTest {
         AtomicInteger snapshotLoads = new AtomicInteger();
         Table table = tableWithLazySnapshots(snapshotLoads);
         TableMetadata original = ((BaseTable) table).operations().current();
-        IcebergPartitionCache.recordRefsResponse(original, original);
+        IcebergPartitionCache.recordRestResponse(original, original, true);
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             IcebergTableCache cache = new IcebergTableCache(
                     owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),
