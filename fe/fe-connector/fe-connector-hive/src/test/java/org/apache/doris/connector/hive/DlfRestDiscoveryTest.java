@@ -21,6 +21,7 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -32,14 +33,23 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 class DlfRestDiscoveryTest {
+    private static final String VPC_ROOT = "https://region-a-vpc.dlf.aliyuncs.com";
     private final Map<String, String> props = HiveDlfCatalogPropertiesTest.dlfProperties();
     private final ConnectorSession session = new ScopeSession(12L, "query", new TestStatementScope());
     private final AtomicInteger catalogLookups = new AtomicInteger();
@@ -74,6 +84,7 @@ class DlfRestDiscoveryTest {
                 return new TablePlugin();
             }
         };
+        props.put("dlf.rest.endpoint", VPC_ROOT);
         props.put("paimon.metastore", "jdbc");
         props.put("iceberg.rest.uri", "https://other.example.test");
         try (HiveConnector gateway = new HiveConnector(props, context)) {
@@ -88,7 +99,7 @@ class DlfRestDiscoveryTest {
             Map<String, String> paimon = options.get("paimon");
             Assertions.assertEquals("rest", paimon.get("paimon.catalog.type"));
             Assertions.assertEquals("lake", paimon.get("warehouse"));
-            Assertions.assertEquals(props.get("dlf.endpoint"), paimon.get("paimon.rest.uri"));
+            Assertions.assertEquals(VPC_ROOT, paimon.get("paimon.rest.uri"));
             Assertions.assertEquals("dlf", paimon.get("paimon.rest.token.provider"));
             Assertions.assertEquals("test-session-token", paimon.get("paimon.rest.dlf.security-token"));
             Assertions.assertFalse(paimon.containsKey("paimon.metastore"));
@@ -98,7 +109,7 @@ class DlfRestDiscoveryTest {
             Map<String, String> iceberg = options.get("iceberg");
             Assertions.assertEquals("rest", iceberg.get("iceberg.catalog.type"));
             Assertions.assertEquals("lake", iceberg.get("warehouse"));
-            Assertions.assertEquals(props.get("dlf.endpoint") + "/iceberg", iceberg.get("iceberg.rest.uri"));
+            Assertions.assertEquals(VPC_ROOT + "/iceberg", iceberg.get("iceberg.rest.uri"));
             Assertions.assertEquals("DlfNext", iceberg.get("iceberg.rest.signing-name"));
             Assertions.assertEquals("test-session-token", iceberg.get("iceberg.rest.session-token"));
             Assertions.assertEquals("true", iceberg.get("iceberg.rest.vended-credentials-enabled"));
@@ -153,8 +164,84 @@ class DlfRestDiscoveryTest {
     }
 
     @Test
+    void stalledCatalogLookupTimesOutForBothWaitersAndCanRetry() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        String path = "/dlf/v1/catalogs/lake";
+        server.createContext(path, exchange -> {
+            received.countDown();
+            try {
+                release.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try (DlfRestClient client = new DlfRestClient(DlfRestProperties.of(props), Duration.ofSeconds(1))) {
+            Future<?> first = callers.submit(client::listDatabases);
+            Assertions.assertTrue(received.await(5, TimeUnit.SECONDS));
+            Future<?> second = callers.submit(client::listDatabases);
+            // Both callers observe the same SDK timeout from the shared lookup.
+            Assertions.assertSame(catalogTimeout(first), catalogTimeout(second));
+            server.removeContext(path);
+            release.countDown();
+            Assertions.assertEquals(List.of("db", "archive"), client.listDatabases());
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+        }
+    }
+
+    private static SocketTimeoutException catalogTimeout(Future<?> caller) {
+        ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
+                () -> caller.get(8, TimeUnit.SECONDS));
+        Assertions.assertInstanceOf(DorisConnectorException.class, failure.getCause());
+        return Assertions.assertInstanceOf(SocketTimeoutException.class, failure.getCause().getCause());
+    }
+
+    @Test
+    void createAndDropNeverReachTheReader() throws IOException {
+        props.put("dlf.rest.endpoint", VPC_ROOT);
+        props.put("iceberg.rest.drop-with-purge-enabled", "false");
+        FakeConnectorContext context = new FakeConnectorContext() {
+            @Override
+            public Connector createSiblingConnector(String type, Map<String, String> properties) {
+                return new TablePlugin();
+            }
+        };
+        try (HiveConnector gateway = new HiveConnector(props, context)) {
+            ConnectorMetadata md = gateway.getMetadata(session);
+            ConnectorCreateTableRequest request = ConnectorCreateTableRequest.builder()
+                    .dbName("db").tableName("new_table").engineName("paimon").build();
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                    () -> md.createTable(session, request)).getMessage().contains("DLF REST"));
+            for (String table : List.of("history", "events")) {
+                ConnectorTableHandle handle = md.getTableHandle(session, "db", table).orElseThrow();
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> md.dropTable(session, handle));
+                Assertions.assertTrue(error.getMessage().contains("DLF REST"), error.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void onlyIcebergRequiresTheRegionalVpcReader() {
+        props.put("dlf.endpoint", "https://dlfnext.region-a.aliyuncs.com");
+        DlfRestProperties rest = DlfRestProperties.of(props);
+        Assertions.assertEquals(props.get("dlf.endpoint"),
+                rest.siblingProperties(HiveTableType.PAIMON).get("paimon.rest.uri"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> rest.siblingProperties(HiveTableType.ICEBERG));
+        props.put("dlf.rest.endpoint", "https://region-b-vpc.dlf.aliyuncs.com");
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> DlfRestProperties.of(props).siblingProperties(HiveTableType.ICEBERG));
+    }
+
+    @Test
     void canonicalCredentialsAndBareEndpointApplyToBothReaders() {
-        props.put("dlf.catalog.endpoint", "dlf.example.test");
+        props.put("dlf.catalog.endpoint", "region-a-vpc.dlf.aliyuncs.com");
         props.remove("dlf.endpoint");
         props.put("dlf.catalog.accessKeyId", props.remove("dlf.access_key"));
         props.put("dlf.catalog.accessKeySecret", props.remove("dlf.secret_key"));
@@ -162,8 +249,8 @@ class DlfRestDiscoveryTest {
         DlfRestProperties rest = HiveCatalogProperties.of(props).dlfRest();
         Map<String, String> iceberg = rest.siblingProperties(HiveTableType.ICEBERG);
         Map<String, String> paimon = rest.siblingProperties(HiveTableType.PAIMON);
-        Assertions.assertEquals("https://dlf.example.test/iceberg", iceberg.get("iceberg.rest.uri"));
-        Assertions.assertEquals("https://dlf.example.test", paimon.get("paimon.rest.uri"));
+        Assertions.assertEquals(VPC_ROOT + "/iceberg", iceberg.get("iceberg.rest.uri"));
+        Assertions.assertEquals(VPC_ROOT, paimon.get("paimon.rest.uri"));
         Assertions.assertEquals("test-access-key", paimon.get("paimon.rest.dlf.access-key-id"));
         Assertions.assertEquals("test-secret-key", iceberg.get("iceberg.rest.secret-access-key"));
         Assertions.assertFalse(iceberg.containsKey("iceberg.rest.session-token"));
@@ -172,14 +259,14 @@ class DlfRestDiscoveryTest {
 
     @Test
     void separateVpcRootOnlyAppliesToReaders() {
-        props.put("dlf.rest.endpoint", "https://rest.example.test/");
+        props.put("dlf.rest.endpoint", VPC_ROOT + "/");
         DlfRestProperties rest = HiveCatalogProperties.of(props).dlfRest();
         Assertions.assertEquals(props.get("dlf.endpoint"), rest.endpoint().toString());
-        Assertions.assertEquals("https://rest.example.test",
+        Assertions.assertEquals(VPC_ROOT,
                 rest.siblingProperties(HiveTableType.PAIMON).get("paimon.rest.uri"));
-        Assertions.assertEquals("https://rest.example.test/iceberg",
+        Assertions.assertEquals(VPC_ROOT + "/iceberg",
                 rest.siblingProperties(HiveTableType.ICEBERG).get("iceberg.rest.uri"));
-        props.put("dlf.rest.endpoint", "https://rest.example.test/iceberg");
+        props.put("dlf.rest.endpoint", VPC_ROOT + "/iceberg");
         Assertions.assertThrows(IllegalArgumentException.class, () -> HiveCatalogProperties.of(props));
     }
 
@@ -244,6 +331,11 @@ class DlfRestDiscoveryTest {
 
         @Override
         public void close() {
+        }
+
+        @Override
+        public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+            Assertions.fail("DLF REST must reject DROP TABLE before calling the reader");
         }
 
         @Override

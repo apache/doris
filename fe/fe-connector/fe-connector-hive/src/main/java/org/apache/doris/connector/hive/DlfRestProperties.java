@@ -18,6 +18,7 @@
 package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 
 import org.apache.commons.lang3.StringUtils;
@@ -31,7 +32,7 @@ final class DlfRestProperties extends AbstractDlfMetaStoreProperties {
     static final String REST_ENDPOINT = "dlf.rest.endpoint";
 
     private final URI endpoint;
-    private final String restRoot;
+    private final URI restRoot;
     private final Map<String, String> connection;
 
     private DlfRestProperties(Map<String, String> raw) {
@@ -42,7 +43,7 @@ final class DlfRestProperties extends AbstractDlfMetaStoreProperties {
         endpoint = serviceRoot("dlf.endpoint", connection.get("dlf.catalog.endpoint"));
         // The VPC REST endpoint differs from the DLFNext OpenAPI endpoint.
         URI rest = raw.containsKey(REST_ENDPOINT) ? serviceRoot(REST_ENDPOINT, raw.get(REST_ENDPOINT)) : endpoint;
-        restRoot = rest.getScheme() + "://" + rest.getAuthority();
+        restRoot = URI.create(rest.getScheme() + "://" + rest.getAuthority());
     }
 
     private static URI serviceRoot(String key, String address) {
@@ -105,7 +106,7 @@ final class DlfRestProperties extends AbstractDlfMetaStoreProperties {
         switch (format) {
             case PAIMON:
                 result.put("paimon.catalog.type", "rest");
-                result.put("paimon.rest.uri", restRoot);
+                result.put("paimon.rest.uri", restRoot.toString());
                 result.put("paimon.rest.token.provider", "dlf");
                 result.put("paimon.rest.dlf.region", region());
                 result.put("paimon.rest.dlf.access-key-id", accessKey());
@@ -118,6 +119,12 @@ final class DlfRestProperties extends AbstractDlfMetaStoreProperties {
                 }
                 break;
             case ICEBERG:
+                // Public DLFNext requires a different auth manager. Check only the Iceberg
+                // reader so discovery and Paimon can still use the public endpoint.
+                if (!(region() + "-vpc.dlf.aliyuncs.com").equalsIgnoreCase(restRoot.getHost())) {
+                    throw new DorisConnectorException("DLF REST Iceberg requires the regional VPC endpoint. "
+                            + "Set dlf.rest.endpoint to https://<region>-vpc.dlf.aliyuncs.com");
+                }
                 result.put("iceberg.catalog.type", "rest");
                 result.put("iceberg.rest.uri", restRoot + "/iceberg");
                 result.put("iceberg.rest.sigv4-enabled", "true");

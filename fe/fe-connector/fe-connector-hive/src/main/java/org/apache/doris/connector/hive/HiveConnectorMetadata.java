@@ -236,6 +236,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     private static final int STATS_PARTITION_SAMPLE_SIZE = 30;
 
     private final HmsClient hmsClient;
+    private final boolean dlfRest;
     // iceberg.view.dialect-mode=true: classify HMS objects by their markers and read Iceberg views through the
     // Iceberg sibling. Off keeps the original rule, under which any object carrying view text is a Hive view.
     private final boolean viewDialectMode;
@@ -285,6 +286,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             HiveFileListingCache fileListingCache,
             ConnectorMetadataCache<HivePartitionView> partitionViewCache) {
         this.hmsClient = hmsClient;
+        this.dlfRest = properties.dlfRest() != null;
         this.viewDialectMode = properties.viewDialectModeEnabled();
         this.context = context;
         this.siblingFactory = siblingFactory;
@@ -1776,6 +1778,11 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
      */
     @Override
     public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        // Failed CTAS rolls back with DROP TABLE. Reject creation before Paimon publishes
+        // a table that this DLF REST gateway cannot remove.
+        if (dlfRest) {
+            throw new DorisConnectorException("CREATE TABLE is not supported in DLF REST catalogs");
+        }
         if (HiveTableType.PAIMON.connectorType().equalsIgnoreCase(request.getEngineName())) {
             siblingFor(HiveTableType.PAIMON).execute(session, metadata -> metadata.createTable(session, request));
             return;
@@ -1967,6 +1974,10 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
      */
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+        // Discovery does not forward DDL options. Delegating could silently use Iceberg's purge default.
+        if (dlfRest) {
+            throw new DorisConnectorException("DROP TABLE is not supported in DLF REST catalogs");
+        }
         if (!(handle instanceof HiveTableHandle)) {
             ownerOf(handle).execute(session, metadata -> metadata.dropTable(session, handle));
             return;

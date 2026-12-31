@@ -59,6 +59,10 @@ final class DlfRestClient implements HmsClient {
     private CompletableFuture<String> catalogId;
 
     DlfRestClient(DlfRestProperties properties) {
+        this(properties, Duration.ofSeconds(30));
+    }
+
+    DlfRestClient(DlfRestProperties properties, Duration responseTimeout) {
         warehouse = properties.getWarehouse();
         Credential credential = Credential.builder().accessKeyId(properties.accessKey())
                 .accessKeySecret(properties.secretKey()).securityToken(properties.token()).build();
@@ -66,11 +70,14 @@ final class DlfRestClient implements HmsClient {
         HttpClient http = new ApacheAsyncHttpClientBuilder(HttpAsyncClientBuilder.create()
                 .setIOReactorConfig(IOReactorConfig.custom().setIoThreadCount(2).build()))
                 .configuration(Configuration.NONE).connectionTimeout(Duration.ofSeconds(10))
-                .responseTimeout(Duration.ofSeconds(30)).build();
+                .build();
         try {
             client = AsyncClient.builder().region(properties.region()).httpClient(http)
                     .credentialsProvider(StaticCredentialProvider.create(credential))
+                    // Each SDK request replaces the HTTP client defaults. A stalled GetCatalog
+                    // would otherwise leave every later caller waiting on the same future.
                     .overrideConfiguration(ClientOverrideConfiguration.create()
+                            .setResponseTimeout(responseTimeout)
                             .setProtocol(properties.endpoint().getScheme())
                             .setEndpointOverride(properties.endpoint().getAuthority()))
                     .build();

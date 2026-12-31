@@ -173,7 +173,7 @@ in the existing private `dlf_access_key` / `dlf_secret_key` settings, and set:
 | --- | --- |
 | `dlf_uid`, `dlf_region`, `dlf_catalog_id` | Legacy catalog owner, region and target catalog ID |
 | `dlf_vpc_endpoint`, `dlf_public_endpoint`, `s3Endpoint` | Regional Legacy DLF endpoints and OSS endpoint used by parameter-validation cases |
-| `dlfWarehouse` | Required nonblank Legacy OSS warehouse; no default service address |
+| `dlfWarehouse` | Legacy Paimon requires an OSS warehouse such as `oss://<bucket>/<path>` |
 | `paimonDlfRestCatalog` | Paimon catalog property string: type, REST URI, target warehouse, DLF token provider and credentials |
 | `icebergDlfRestCatalog` | Iceberg catalog property string: type, REST URI, target warehouse, SigV4 signing and credentials |
 
@@ -210,7 +210,9 @@ catalogs. Their existing data can stay in separate warehouses. Set
 `dlfRestDiscoveryCatalog` in the private regression config to a catalog
 property list containing `warehouse` (the mixed catalog name), `dlf.endpoint`
 (DLFNext OpenAPI), `dlf.region`, `dlf.access_key` and `dlf.secret_key`.
-For VPC access add `dlf.rest.endpoint` with the Paimon REST service root.
+For this mixed-format test, set `dlf.rest.endpoint` to the regional VPC
+root `https://<region>-vpc.dlf.aliyuncs.com` without a path. Iceberg needs
+this reader endpoint even when discovery uses public DLFNext.
 The suite supplies the catalog and metastore types. It skips when this
 property list is absent. Run it with the same P2 command above using
 `-d external_table_p2/paimon -s test_dlf_rest_discovery`.

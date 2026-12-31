@@ -103,8 +103,11 @@ Paimon tables without an additional catalog. To create one, specify
 `ENGINE=paimon`. Omitting the engine still creates a Hive table. The Paimon
 sibling uses the Hive catalog's metastore and storage settings. With
 `hive.metastore.type=dlf` and the default `DLF_ONLY` proxy mode, it uses the
-Paimon DLF backend. Configure `warehouse` and OSS or OSS-HDFS access on the
-Hive catalog. Ordinary HMS and hybrid proxy modes keep using HMS.
+Paimon DLF backend. Configure an `oss://<bucket>/<path>` warehouse and OSS
+or OSS-HDFS access on the Hive catalog. Doris checks this location when
+opening Paimon. The gateway ignores `paimon.dlf.*` and `paimon.warehouse`
+overrides in this mode so the reader uses the same catalog and warehouse.
+Ordinary HMS and hybrid proxy modes keep using HMS.
 
 **DLF REST discovery.** To query Paimon and Iceberg tables registered in the
 same DLF catalog, use the DLFNext OpenAPI endpoint and the remote catalog name.
@@ -114,19 +117,22 @@ CREATE CATALOG lake PROPERTIES (
     "type" = "hms",
     "hive.metastore.type" = "dlf-rest",
     "warehouse" = "<catalog-name>",
-    "dlf.endpoint" = "https://dlfnext.<region>.aliyuncs.com",
+    "dlf.endpoint" = "https://dlfnext-vpc.<region>.aliyuncs.com",
+    "dlf.rest.endpoint" = "https://<region>-vpc.dlf.aliyuncs.com",
     "dlf.region" = "<region>",
     "dlf.access_key" = "<access-key-id>",
     "dlf.secret_key" = "<access-key-secret>"
 );
 ```
 
-The readers default to `dlf.endpoint`. For VPC access, use
-`https://dlfnext-vpc.<region>.aliyuncs.com` for `dlf.endpoint` and set
-`dlf.rest.endpoint` to `https://<region>-vpc.dlf.aliyuncs.com`. Supply
-service roots without paths. Public access requires enabling OpenAPI on
-the remote catalog. For temporary credentials include `dlf.session_token`.
-Set `oss.endpoint`
+Use service roots without paths. Iceberg requires the regional VPC REST
+endpoint shown above. Doris checks it when opening Iceberg. The public
+Iceberg endpoint requires a different signing method. Discovery and
+Paimon can use the public DLFNext endpoint with OpenAPI enabled. When
+`dlf.rest.endpoint` is omitted, readers use `dlf.endpoint`.
+`CREATE TABLE` and `DROP TABLE` are unsupported in DLF REST catalogs.
+
+For temporary credentials include `dlf.session_token`. Set `oss.endpoint`
 when the Paimon reader needs a specific OSS endpoint. Enable the Jindo
 runtime for Iceberg's `DlfFileIO`. The identity needs access to the DLFNext
 catalog, database and table metadata as well as the corresponding REST
