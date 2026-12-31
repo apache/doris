@@ -36,6 +36,7 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.ExternalDatabase;
@@ -134,6 +135,11 @@ public class PluginDrivenExternalTableTest {
         ConnectorWritePlanProvider provider = Mockito.mock(ConnectorWritePlanProvider.class);
         Mockito.when(provider.supportedOperations()).thenReturn(ops);
         Mockito.when(provider.getRowChangeStyle()).thenReturn(style);
+        Mockito.when(provider.getRowLevelWriteConstraintExcludedColumns()).thenReturn(Set.of("_row_id"));
+        if (style == ConnectorRowChangeStyle.CHANGELOG) {
+            Mockito.when(provider.getChangelogMode()).thenReturn(Optional.of(
+                    new ConnectorChangelogMode("_op", (byte) 1, (byte) 2, (byte) 3)));
+        }
         Mockito.when(provider.supportsWriteBranch()).thenReturn(branch);
         Mockito.when(provider.requiresParallelWrite()).thenReturn(true);
         Mockito.when(provider.requiresPartitionHashWrite()).thenReturn(true);
@@ -142,6 +148,10 @@ public class PluginDrivenExternalTableTest {
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
         Mockito.when(connector.getWritePlanProvider(handle)).thenReturn(provider);
+        return tableForWriteConnector(connector);
+    }
+
+    private static PluginDrivenExternalTable tableForWriteConnector(Connector connector) {
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         ConnectorSession session = noneScopedSession();
@@ -159,6 +169,9 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals(ops, table.connectorSupportedWriteOperations(),
                 "the write ops must come from the connector's per-handle overload (resolved via the handle)");
         Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, table.getConnectorRowChangeStyle());
+        Assertions.assertEquals(Set.of("_row_id"), table.getConnectorRowLevelWriteConstraintExcludedColumns());
+        Assertions.assertFalse(table.requiresFullSchemaWriteOrder(),
+                "the connector-wide probe must not use the per-handle provider");
         Assertions.assertTrue(table.connectorSupportsWriteBranch(),
                 "the branch capability must come from the connector's per-handle overload");
         Assertions.assertTrue(table.materializeStaticPartitionValues(),
@@ -191,27 +204,70 @@ public class PluginDrivenExternalTableTest {
         // An unresolvable handle (dropped table / catalog) must degrade to "no writes" — empty op set + false —
         // rather than misrouting or NPE-ing, even though the connector WOULD report the capabilities for a handle.
         PluginDrivenExternalTable table = capabilityTable(false, EnumSet.of(WriteOperation.DELETE), true);
-        Assertions.assertTrue(table.connectorSupportedWriteOperations().isEmpty(),
-                "an unresolvable handle degrades write ops to the empty set");
-        Assertions.assertEquals(ConnectorRowChangeStyle.NONE, table.getConnectorRowChangeStyle());
-        Assertions.assertFalse(table.connectorSupportsWriteBranch(),
-                "an unresolvable handle degrades branch support to false");
-        Assertions.assertFalse(table.materializeStaticPartitionValues(),
-                "an unresolvable handle degrades materialize-static-partition to false");
+        assertNoWriteCapabilities(table);
     }
 
     @Test
     public void connectorWriteCapabilitiesDegradeWhenConnectorNull() {
-        // A catalog dropped mid-planning nulls its transient connector; the probes must degrade (empty / false)
-        // rather than NPE — this is the null-connector guard the row-id / DML gates rely on.
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getConnector()).thenReturn(null);
-        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
-        Deencapsulation.setField(table, "catalog", catalog);
-        Assertions.assertTrue(table.connectorSupportedWriteOperations().isEmpty(),
-                "a null connector degrades write ops to the empty set");
+        assertNoWriteCapabilities(new PluginDrivenExternalTable());
+        assertNoWriteCapabilities(tableForWriteConnector(null));
+    }
+
+    @Test
+    public void missingProviderDisablesProbesButCannotSupplyDmlLabel() {
+        PluginDrivenExternalTable table = writeTargetTable(Mockito.mock(ConnectorTableHandle.class));
+        assertNoWriteCapabilities(table);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> table.getConnectorRowLevelDmlLabelPrefix(WriteOperation.DELETE));
+        Assertions.assertTrue(error.getMessage().contains("Cannot resolve the connector write provider"));
+    }
+
+    private static void assertNoWriteCapabilities(PluginDrivenExternalTable table) {
+        Assertions.assertTrue(table.connectorSupportedWriteOperations().isEmpty());
         Assertions.assertEquals(ConnectorRowChangeStyle.NONE, table.getConnectorRowChangeStyle());
-        Assertions.assertFalse(table.connectorSupportsWriteBranch(), "a null connector degrades branch to false");
+        Assertions.assertTrue(table.getConnectorChangelogMode().isEmpty());
+        Assertions.assertTrue(table.getConnectorRowLevelWriteConstraintExcludedColumns().isEmpty());
+        Assertions.assertFalse(table.connectorSupportsWriteBranch());
+        Assertions.assertFalse(table.materializeStaticPartitionValues());
+    }
+
+    @Test
+    public void capabilityProbesFollowHandleChangesAndRestoreClassLoaderOnFailure() {
+        ConnectorTableHandle first = Mockito.mock(ConnectorTableHandle.class);
+        ConnectorTableHandle second = Mockito.mock(ConnectorTableHandle.class);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        Mockito.when(metadata.getTableHandle(Mockito.any(), Mockito.any(), Mockito.any()))
+                .thenReturn(Optional.of(first)).thenReturn(Optional.of(second));
+        Connector connector = Mockito.mock(Connector.class);
+        Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
+        ConnectorWritePlanProvider initial = Mockito.mock(ConnectorWritePlanProvider.class);
+        ConnectorWritePlanProvider replacement = Mockito.mock(ConnectorWritePlanProvider.class);
+        Mockito.when(connector.getWritePlanProvider(first)).thenReturn(initial);
+        Mockito.when(connector.getWritePlanProvider(second)).thenAnswer(invocation -> {
+            Assertions.assertSame(connector.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            return replacement;
+        });
+        Mockito.when(initial.supportsWriteBranch()).thenReturn(true);
+        DorisConnectorException failure = new DorisConnectorException("probe failed");
+        Mockito.when(replacement.supportsWriteBranch()).thenAnswer(invocation -> {
+            Assertions.assertSame(replacement.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            throw failure;
+        });
+        PluginDrivenExternalTable table = tableForWriteConnector(connector);
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        ClassLoader caller = new ClassLoader(null) { };
+        Thread.currentThread().setContextClassLoader(caller);
+        try {
+            Assertions.assertTrue(table.connectorSupportsWriteBranch());
+            Assertions.assertSame(caller, Thread.currentThread().getContextClassLoader());
+            Assertions.assertSame(failure, Assertions.assertThrows(DorisConnectorException.class,
+                    table::connectorSupportsWriteBranch));
+            Assertions.assertSame(caller, Thread.currentThread().getContextClassLoader());
+        } finally {
+            Thread.currentThread().setContextClassLoader(original);
+        }
     }
 
     @Test
@@ -221,6 +277,7 @@ public class PluginDrivenExternalTableTest {
                 ConnectorRowChangeStyle.CHANGELOG);
 
         Assertions.assertEquals(ConnectorRowChangeStyle.CHANGELOG, table.getConnectorRowChangeStyle());
+        Assertions.assertEquals("_op", table.getConnectorChangelogMode().orElseThrow().getOperationColumnName());
     }
 
     // ==================== §4.4 W4: per-handle transaction write-target handle resolution ====================
@@ -232,14 +289,7 @@ public class PluginDrivenExternalTableTest {
                 .thenReturn(Optional.ofNullable(resolved));
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getConnector()).thenReturn(connector);
-        ConnectorSession session = noneScopedSession();
-        Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        Mockito.when(catalog.buildCrossStatementSession()).thenReturn(session);
-        PluginDrivenExternalTable table = tableWithCachelessDatabase();
-        Deencapsulation.setField(table, "catalog", catalog);
-        return table;
+        return tableForWriteConnector(connector);
     }
 
     @Test
@@ -333,8 +383,6 @@ public class PluginDrivenExternalTableTest {
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
         Mockito.when(metadata.getTableHandle(Mockito.any(), Mockito.any(), Mockito.any()))
                 .thenReturn(handlePresent ? Optional.of(handle) : Optional.empty());
-        ConnectorSession session = Mockito.mock(ConnectorSession.class);
-        Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getWritePlanProvider()).thenReturn(writeProviderPresent ? provider : null);
         // Production now selects the write provider per-handle; a plain Mockito mock does not run the interface
@@ -342,13 +390,7 @@ public class PluginDrivenExternalTableTest {
         Mockito.when(connector.getWritePlanProvider(Mockito.any()))
                 .thenReturn(writeProviderPresent ? provider : null);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getConnector()).thenReturn(connector);
-        Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        Mockito.when(catalog.buildCrossStatementSession()).thenReturn(session);
-
-        PluginDrivenExternalTable table = tableWithCachelessDatabase();
-        Deencapsulation.setField(table, "catalog", catalog);
+        PluginDrivenExternalTable table = tableForWriteConnector(connector);
         SchemaCacheValue scv = Mockito.mock(SchemaCacheValue.class);
         Mockito.when(scv.getSchema()).thenReturn(BASE_SCHEMA);
         Mockito.doReturn(Optional.of(scv)).when(table).getSchemaCacheValue();
@@ -468,7 +510,6 @@ public class PluginDrivenExternalTableTest {
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
         Mockito.when(metadata.getTableHandle(Mockito.any(), Mockito.any(), Mockito.any()))
                 .thenReturn(Optional.of(handle));
-        ConnectorSession session = noneScopedSession();
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
         AtomicReference<ClassLoader> providerResolutionLoader = new AtomicReference<>();
@@ -476,11 +517,7 @@ public class PluginDrivenExternalTableTest {
             providerResolutionLoader.set(Thread.currentThread().getContextClassLoader());
             return provider;
         });
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getConnector()).thenReturn(connector);
-        Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        PluginDrivenExternalTable table = tableWithCachelessDatabase();
-        Deencapsulation.setField(table, "catalog", catalog);
+        PluginDrivenExternalTable table = tableForWriteConnector(connector);
         Mockito.doReturn(99L).when(table).getId();
         ConnectContext ctx = new ConnectContext();
         ctx.setStatementContext(new StatementContext());

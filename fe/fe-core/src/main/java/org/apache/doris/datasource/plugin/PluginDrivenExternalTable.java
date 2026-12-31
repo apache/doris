@@ -99,6 +99,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -278,21 +279,32 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return metadata.getSyntheticScanPredicates(session, handleOpt.get(), connectorSnapshot);
     }
 
-    private Optional<ConnectorTableHandle> resolveWriteCapabilityHandle(Connector connector) {
-        return withPluginContextClassLoader(connector, () -> {
-            ConnectorSession session = ((PluginDrivenExternalCatalog) catalog).buildConnectorSession();
-            return resolveConnectorTableHandle(session, PluginDrivenMetadata.get(session, connector));
-        });
-    }
-
     private ConnectorWritePlanProvider writePlanProvider(
             Connector connector, ConnectorTableHandle handle) {
         return withPluginContextClassLoader(connector, () -> connector.getWritePlanProvider(handle));
     }
 
+    /** A gateway can select a different write provider for each handle. Resolve it on every probe. */
     private Optional<ConnectorWritePlanProvider> resolveWritePlanProvider(Connector connector) {
-        return resolveWriteCapabilityHandle(connector)
-                .map(handle -> writePlanProvider(connector, handle));
+        return withPluginContextClassLoader(connector, () -> {
+            ConnectorSession session = ((PluginDrivenExternalCatalog) catalog).buildConnectorSession();
+            return resolveConnectorTableHandle(session, PluginDrivenMetadata.get(session, connector))
+                    .map(connector::getWritePlanProvider);
+        });
+    }
+
+    /** Optional probes can run after the catalog has detached its connector. */
+    private Optional<ConnectorWritePlanProvider> resolveWritePlanProvider() {
+        if (!(catalog instanceof PluginDrivenExternalCatalog pluginCatalog)) {
+            return Optional.empty();
+        }
+        Connector connector = pluginCatalog.getConnector();
+        return connector == null ? Optional.empty() : resolveWritePlanProvider(connector);
+    }
+
+    private <T> Optional<T> writeCapability(Function<ConnectorWritePlanProvider, T> probe) {
+        return resolveWritePlanProvider()
+                .map(provider -> withPluginContextClassLoader(provider, () -> probe.apply(provider)));
     }
 
     static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
@@ -311,42 +323,18 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * Degrades to the empty set (all writes rejected) on any miss, mirroring {@link #fetchSyntheticWriteColumns()}.
      */
     public Set<WriteOperation> connectorSupportedWriteOperations() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return EnumSet.noneOf(WriteOperation.class);
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return EnumSet.noneOf(WriteOperation.class);
-        }
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider, provider::supportedOperations))
+        return writeCapability(ConnectorWritePlanProvider::supportedOperations)
                 .orElseGet(() -> EnumSet.noneOf(WriteOperation.class));
     }
 
     /** Returns the row-change representation declared for this table's write provider. */
     public ConnectorRowChangeStyle getConnectorRowChangeStyle() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return ConnectorRowChangeStyle.NONE;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return ConnectorRowChangeStyle.NONE;
-        }
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider, provider::getRowChangeStyle))
-                .orElse(ConnectorRowChangeStyle.NONE);
+        return writeCapability(ConnectorWritePlanProvider::getRowChangeStyle).orElse(ConnectorRowChangeStyle.NONE);
     }
 
     /** Returns the operation-column encoding declared for this table's changelog writes. */
     public Optional<ConnectorChangelogMode> getConnectorChangelogMode() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return Optional.empty();
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return Optional.empty();
-        }
-        return resolveWritePlanProvider(connector)
+        return resolveWritePlanProvider()
                 .flatMap(provider -> withPluginContextClassLoader(provider, provider::getChangelogMode));
     }
 
@@ -391,16 +379,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
 
     /** Returns connector-declared synthetic columns excluded from row-level write constraints. */
     public Set<String> getConnectorRowLevelWriteConstraintExcludedColumns() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return Collections.emptySet();
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return Collections.emptySet();
-        }
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider,
-                        provider::getRowLevelWriteConstraintExcludedColumns))
+        return writeCapability(ConnectorWritePlanProvider::getRowLevelWriteConstraintExcludedColumns)
                 .orElseGet(Collections::emptySet);
     }
 
@@ -425,16 +404,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * write-to-branch, hive does not). Degrades to false on any miss.
      */
     public boolean connectorSupportsWriteBranch() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return false;
-        }
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider, provider::supportsWriteBranch))
-                .orElse(false);
+        return writeCapability(ConnectorWritePlanProvider::supportsWriteBranch).orElse(false);
     }
 
     /**
@@ -676,19 +646,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * defaults to false.
      */
     public boolean materializeStaticPartitionValues() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return false;
-        }
-        // Per-table: iceberg retains partition columns and hive derives the partition directory from the row
-        // (both materialize the PARTITION literal); maxcompute refills from the static spec instead.
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider,
-                        provider::requiresMaterializeStaticPartitionValues))
-                .orElse(false);
+        return writeCapability(ConnectorWritePlanProvider::requiresMaterializeStaticPartitionValues).orElse(false);
     }
 
     @Override
