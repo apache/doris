@@ -236,8 +236,10 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Map<String, List<TIcebergDeleteFileDesc>> rewritableDeletes =
                 IcebergStatementScope.rewritableDeleteSupply(session);
 
-        TDataSink dataSink = buildDataSink(writeContext.getWriteOperation(), table, tableHandle, handle,
-                rewritableDeletes, schemaContext);
+        // A rewrite binds columns against the driver read, but writes to the destination at transaction
+        // open. The SDK transaction table keeps that destination stable while the groups build their sinks.
+        Table sinkTable = writeOp == WriteOperation.REWRITE ? transaction.getTransaction().table() : table;
+        TDataSink dataSink = buildDataSink(writeOp, sinkTable, tableHandle, handle, rewritableDeletes, schemaContext);
         SortOrder fileSortOrder = SortOrder.unsorted();
         if (dataSink.getType() == TDataSinkType.ICEBERG_TABLE_SINK) {
             fileSortOrder = IcebergWriteSortOrder.fileSortOrder(schemaContext.getSchema(),
@@ -925,7 +927,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
 
         // Normalize the output path and build the writer configuration from the same session.
-        LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        String destination = handle.getWriteOperation() == WriteOperation.REWRITE
+                ? dataLocation(table) : schemaContext.getDataLocation();
+        LocationFields location = resolveLocationFields(table, destination);
         tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setFileType(location.fileType);
@@ -976,8 +980,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                     rewriteSchemaContext.getSchema());
             tSink.setSchemaJson(SchemaParser.toJson(rewriteSchema));
             // #65782: the collect flag must reflect the same (v3-appended) schema the sink advertises.
-            tSink.setCollectColumnStats(IcebergWriterHelper.shouldCollectColumnStats(table, rewriteSchema));
-            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(table, rewriteSchema));
+            tSink.setCollectColumnStats(
+                    IcebergWriterHelper.shouldCollectColumnStats(rewriteSchemaContext, rewriteSchema));
+            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(rewriteSchemaContext, rewriteSchema));
         }
         return tSink;
     }
@@ -1312,14 +1317,13 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     /** Port of legacy {@code IcebergUtils.getFileCompress}. */
-    static String getFileCompress(Table table) {
+    static String getFileCompress(Table table, FileFormat fileFormat) {
         Map<String, String> tableProps = table.properties();
         if (tableProps.containsKey(COMPRESSION_CODEC)) {
             return tableProps.get(COMPRESSION_CODEC);
         } else if (tableProps.containsKey(SPARK_SQL_COMPRESSION_CODEC)) {
             return tableProps.get(SPARK_SQL_COMPRESSION_CODEC);
         }
-        FileFormat fileFormat = IcebergWriterHelper.getFileFormat(table);
         if (fileFormat == FileFormat.PARQUET) {
             return tableProps.getOrDefault(
                     TableProperties.PARQUET_COMPRESSION, TableProperties.PARQUET_COMPRESSION_DEFAULT_SINCE_1_4_0);

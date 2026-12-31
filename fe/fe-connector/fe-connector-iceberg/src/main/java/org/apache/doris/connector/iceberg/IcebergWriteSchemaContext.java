@@ -103,13 +103,14 @@ final class IcebergWriteSchemaContext {
         IcebergSchemaUtils.validateNoUnknownForWrite(schema);
         int formatVersion = IcebergWriterHelper.getFormatVersion(table);
         TableIdentity identity = pinTableIdentity(table, formatVersion);
+        FileFormat fileFormat = IcebergWriterHelper.getFileFormat(table);
         return new IcebergWriteSchemaContext(
                 tableName, schema, formatVersion, branchName, identity.uuid,
                 identity.v1MetadataFileLocation, identity.v1MetadataTimestampMillis,
                 bindPartitionSpec(table.spec(), schema, tableName),
                 bindSortOrder(table.sortOrder(), schema, tableName),
-                IcebergWriterHelper.getFileFormat(table), MetricsConfig.forTable(table),
-                IcebergWritePlanProvider.getFileCompress(table),
+                fileFormat, MetricsConfig.forTable(table),
+                IcebergWritePlanProvider.getFileCompress(table, fileFormat),
                 IcebergWritePlanProvider.dataLocation(table),
                 ImmutableMap.copyOf(table.properties()),
                 enableMappingVarbinary, enableMappingTimestampTz);

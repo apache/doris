@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 
+import com.google.common.base.Suppliers;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -88,6 +89,7 @@ final class IcebergStatementScope {
         private final long catalogId;
         private final IcebergTableHandle handle;
         private final Object owner;
+        private Supplier<IcebergWriteSchemaContext> writer;
 
         private RewriteRead(ConnectorSession session, IcebergTableHandle handle, Object owner) {
             this.catalogId = session.getCatalogId();
@@ -97,6 +99,17 @@ final class IcebergStatementScope {
 
         Table table() {
             return readTable(owner);
+        }
+
+        // Worker statement scopes are independent, but all replacements use one writer and one manifest
+        // conversion. In particular, parallel scans of mixed-format manifests may return different files first.
+        private IcebergWriteSchemaContext sharedWriter(Supplier<IcebergWriteSchemaContext> loader) {
+            synchronized (this) {
+                if (writer == null) {
+                    writer = Suppliers.memoize(loader::get);
+                }
+            }
+            return writer.get();
         }
 
         private Object retain() {
@@ -462,8 +475,9 @@ final class IcebergStatementScope {
         String key = WRITE_SCHEMA_NAMESPACE + ":" + session.getCatalogId() + ":"
                 + session.getQueryId() + ":" + dbName + ":" + tableName + ":"
                 + branchName.orElse("");
-        IcebergWriteSchemaContext context =
-                session.getStatementScope().computeIfAbsent(key, loader);
+        RewriteRead read = workerRead(session, dbName, tableName);
+        IcebergWriteSchemaContext context = session.getStatementScope().computeIfAbsent(key,
+                read == null ? loader : () -> read.sharedWriter(loader));
         activeWriteSchemas(session).put(tableKey(dbName, tableName), context);
         return context;
     }

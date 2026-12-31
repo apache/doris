@@ -74,6 +74,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -85,6 +86,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.TableScan;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -94,6 +96,7 @@ import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
@@ -1312,6 +1315,90 @@ public class IcebergWritePlanProviderTest {
                 "a fv2 rewrite schema-json must equal the plain table schema (no v3 row-lineage append)");
         Assertions.assertEquals(table.spec().specId(), sink.getPartitionSpecId());
         Assertions.assertFalse(sink.isOverwrite());
+    }
+
+    @Test
+    public void rewriteSharesInferredFormatAndCompressionAcrossGroups() throws TException {
+        String location = "s3://bucket/wh/db1/t2/data";
+        Table table = unpartitionedTableWith("t2", ImmutableMap.of("write.data.path", location,
+                TableProperties.PARQUET_COMPRESSION, "snappy", TableProperties.ORC_COMPRESSION, "zlib"));
+        DataFile parquet = DataFiles.builder(table.spec()).withPath(location + "/old.parquet")
+                .withRecordCount(1).withFileSizeInBytes(128).build();
+        DataFile orc = DataFiles.builder(table.spec()).withPath(location + "/old.orc")
+                .withRecordCount(1).withFileSizeInBytes(128).build();
+        table.newFastAppend().appendFile(parquet).commit();
+        table.newFastAppend().appendFile(orc).commit();
+        // Model two possible first results when the manifest readers complete in different orders.
+        AtomicInteger scans = new AtomicInteger();
+        Table mixed = (Table) Proxy.newProxyInstance(Table.class.getClassLoader(),
+                new Class<?>[] {Table.class, HasTableOperations.class}, (proxy, method, args) -> {
+                    if ("newScan".equals(method.getName())) {
+                        List<FileScanTask> files = new ArrayList<>();
+                        try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+                            tasks.forEach(files::add);
+                        }
+                        files.sort(java.util.Comparator.comparing(task -> task.file().location()));
+                        if (scans.getAndIncrement() == 0) {
+                            Collections.reverse(files);
+                        }
+                        return Proxy.newProxyInstance(TableScan.class.getClassLoader(),
+                                new Class<?>[] {TableScan.class}, (scan, call, params) ->
+                                        "planFiles".equals(call.getName()) ? CloseableIterable.withNoopClose(files)
+                                                : call.invoke(table.newScan(), params));
+                    }
+                    return method.invoke(table, args);
+                });
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = mixed;
+        IcebergWritePlanProvider writer = providerFor(mixed, ctx);
+        try (IcebergConnectorTransaction tx = rewriteTransaction(ops, ctx)) {
+            List<TFileFormatType> formats = new ArrayList<>();
+            List<TFileCompressType> codecs = new ArrayList<>();
+            for (String name : Arrays.asList("one", "two")) {
+                WriteSession worker = new WriteSession(tx, name);
+                TIcebergTableSink sink = writer.planWrite(worker, new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.REWRITE)).getDataSink().getIcebergTableSink();
+                formats.add(sink.getFileFormat());
+                codecs.add(sink.getCompressionType());
+                TIcebergCommitData fragment = new TIcebergCommitData();
+                fragment.setFilePath(location + "/" + name + ".parquet");
+                fragment.setFileSize(128L);
+                fragment.setRowCount(1L);
+                fragment.setFileContent(TFileContent.DATA);
+                tx.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(fragment));
+                worker.getStatementScope().closeAll();
+            }
+            Assertions.assertEquals(Collections.nCopies(2, TFileFormatType.FORMAT_PARQUET), formats);
+            Assertions.assertEquals(Collections.nCopies(2, TFileCompressType.SNAPPYBLOCK), codecs);
+            Assertions.assertEquals(1, scans.get());
+            tx.registerRewriteSourceFiles(Set.of(parquet.location(), orc.location()));
+            tx.commit();
+        }
+        table.refresh();
+        List<DataFile> added = new ArrayList<>();
+        table.currentSnapshot().addedDataFiles(table.io()).forEach(added::add);
+        Assertions.assertEquals(2, added.size());
+        added.forEach(file -> Assertions.assertEquals(FileFormat.PARQUET, file.format()));
+    }
+
+    @Test
+    public void rewriteUsesOneWriteDestinationFromBegin() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergWritePlanProvider writer = providerFor(table, ctx);
+        try (IcebergConnectorTransaction tx = rewriteTransaction(ops, ctx)) {
+            for (String name : Arrays.asList("first", "second")) {
+                table.updateProperties().set("write.data.path", "s3://bucket/" + name).commit();
+                WriteSession worker = new WriteSession(tx, name);
+                TIcebergTableSink sink = writer.planWrite(worker, new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.REWRITE)).getDataSink().getIcebergTableSink();
+                Assertions.assertEquals("s3://bucket/first", sink.getOutputPath());
+                worker.getStatementScope().closeAll();
+            }
+        }
     }
 
     @Test
