@@ -38,6 +38,6 @@ suite("test_limit_0") {
     assertTrue(result[2][0]=='k3');
     assertTrue(result[2][1]=='BIGINT');
     assertTrue(result[3][0]=='k4');
-    assertTrue(result[3][1]=='CHAR');
+    assertTrue(result[3][1]=='VARCHAR');
 }
 

@@ -17,10 +17,32 @@
 
 package org.apache.doris.connector.jdbc.client;
 
+import org.apache.doris.connector.jdbc.JdbcDbType;
+import org.apache.doris.connector.spi.ConnectorType;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
+import java.sql.Types;
+import java.util.Collections;
+import java.util.Optional;
+
 public class JdbcMySQLConnectorClientTest {
+
+    @Test
+    void testDorisTextTypesMapToString() throws ReflectiveOperationException {
+        JdbcMySQLConnectorClient client = new JdbcMySQLConnectorClient("test", JdbcDbType.MYSQL,
+                "jdbc:mysql://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        Field isDoris = JdbcMySQLConnectorClient.class.getDeclaredField("isDoris");
+        isDoris.setAccessible(true);
+        isDoris.setBoolean(client, true);
+        for (String typeName : new String[] {"STRING", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"}) {
+            JdbcFieldInfo field = new JdbcFieldInfo("col", Optional.of(typeName), Types.LONGVARCHAR,
+                    Optional.of(715827881), Optional.of(0), Optional.empty());
+            Assertions.assertEquals(ConnectorType.of("STRING"), client.jdbcTypeToConnectorType(field));
+        }
+    }
 
     @Test
     void testIsDorisServerIdentity() {

@@ -85,4 +85,29 @@ public class MysqlResultSenderMetadataTest {
         Assertions.assertEquals(PrimitiveType.VARCHAR, charOverflowType.getPrimitiveType());
         Assertions.assertEquals(300, charOverflowType.getLength());
     }
+
+    @Test
+    public void testShowResultSetThriftRoundTripPreservesColumnLengths() {
+        ShowResultSetMetaData metaData = ShowResultSetMetaData.builder()
+                .addColumn(new Column("v32", ScalarType.createVarchar(32)))
+                .addColumn(new Column("c10", ScalarType.createChar(10)))
+                .addColumn(new Column("uv", ScalarType.createVarcharType(-1)))
+                .build();
+        ShowResultSet original = new ShowResultSet(metaData, ImmutableList.of(
+                ImmutableList.of("job_1", "ok", "unbounded")));
+        ShowResultSet forwarded = new ShowResultSet(original.tothrift());
+
+        for (int i = 0; i < 3; i++) {
+            Type origResolved = MysqlResultSender.resolveResultSetFieldType(
+                    original, i, original.getMetaData().getColumn(i).getType());
+            Type fwdResolved = MysqlResultSender.resolveResultSetFieldType(
+                    forwarded, i, forwarded.getMetaData().getColumn(i).getType());
+            Assertions.assertEquals(origResolved.getPrimitiveType(), fwdResolved.getPrimitiveType());
+            Assertions.assertEquals(origResolved.getLength(), fwdResolved.getLength());
+            if (origResolved instanceof ScalarType) {
+                Assertions.assertEquals(((ScalarType) origResolved).isUnboundedVarchar(),
+                        ((ScalarType) fwdResolved).isUnboundedVarchar());
+            }
+        }
+    }
 }

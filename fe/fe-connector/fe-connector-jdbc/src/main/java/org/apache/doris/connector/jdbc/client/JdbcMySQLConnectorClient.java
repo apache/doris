@@ -423,7 +423,10 @@ public class JdbcMySQLConnectorClient extends JdbcConnectorClient {
                 return ConnectorType.of("VARCHAR", len, -1);
             }
             case "STRING":
+            case "TINYTEXT":
             case "TEXT":
+            case "MEDIUMTEXT":
+            case "LONGTEXT":
             case "JSON":
                 return ConnectorType.of("STRING");
             case "HLL":

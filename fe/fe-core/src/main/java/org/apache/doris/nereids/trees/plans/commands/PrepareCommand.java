@@ -53,6 +53,10 @@ import java.util.List;
  */
 public class PrepareCommand extends Command {
     private static final Logger LOG = LogManager.getLogger(PrepareCommand.class);
+    // Cap synthetic Command VARCHAR widening at 65532 so bundled mariadb-java-client 3.0.9
+    // (which reports "VARCHAR" for displaySize <= 65532 and "TEXT" for 65533..65535) agrees
+    // with execute-time ShowResultSet metadata.
+    private static final int PREPARED_COMMAND_VARCHAR_LENGTH = 65532;
 
     private final List<Placeholder> placeholders = new ArrayList<>();
     private final LogicalPlan logicalPlan;
@@ -137,8 +141,9 @@ public class PrepareCommand extends Command {
             for (Column c : md.getColumns()) {
                 Type colType = c.getType();
                 if (colType.getPrimitiveType() == PrimitiveType.VARCHAR
-                        && colType.getLength() < ScalarType.MAX_VARCHAR_LENGTH) {
-                    colType = ScalarType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH);
+                        && !(colType instanceof ScalarType && ((ScalarType) colType).isUnboundedVarchar())
+                        && colType.getLength() < PREPARED_COMMAND_VARCHAR_LENGTH) {
+                    colType = ScalarType.createVarcharType(PREPARED_COMMAND_VARCHAR_LENGTH);
                 }
                 slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(colType)));
             }
