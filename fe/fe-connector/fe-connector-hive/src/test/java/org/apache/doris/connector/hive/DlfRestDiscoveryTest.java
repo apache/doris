@@ -20,6 +20,7 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -128,7 +129,13 @@ class DlfRestDiscoveryTest {
     void distinguishesMissingUnsupportedAndForbiddenTables() throws IOException {
         try (HiveConnector gateway = new HiveConnector(props, new FakeConnectorContext())) {
             ConnectorMetadata md = gateway.getMetadata(session);
+            Assertions.assertFalse(md.databaseExists(session, "missing"));
             Assertions.assertTrue(md.getTableHandle(session, "db", "missing").isEmpty());
+            ConnectorTableNotFoundException missing = Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                    () -> md.getTableComment(session, "db", "missing"));
+            Assertions.assertEquals("db", missing.getDatabaseName());
+            Assertions.assertEquals("missing", missing.getTableName());
+            Assertions.assertNotNull(missing.getCause());
             Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                     () -> md.getTableHandle(session, "db", "denied")).getMessage().contains("403"));
             Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
@@ -300,6 +307,9 @@ class DlfRestDiscoveryTest {
             body = next ? "{\"databases\":[\"archive\"]}" : "{\"databases\":[\"db\"],\"nextPageToken\":\"two\"}";
         } else if (path.equals("/dlf/v1/clg-test/databases/loop/tables")) {
             body = "{\"tables\":[],\"nextPageToken\":\"stuck\"}";
+        } else if (path.equals("/dlf/v1/clg-test/databases/missing")) {
+            status = 404;
+            body = "{\"Code\":\"NotFound\"}";
         } else if (path.equals("/dlf/v1/clg-test/databases/db")) {
             body = "{\"name\":\"db\"}";
         } else if (path.equals("/dlf/v1/clg-test/databases/db/tables")) {

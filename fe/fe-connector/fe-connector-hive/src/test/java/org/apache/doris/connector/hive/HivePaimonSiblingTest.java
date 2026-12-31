@@ -130,6 +130,8 @@ public class HivePaimonSiblingTest {
         props.put("Paimon.Metastore", "rest");
         props.put("paimon.dlf.catalog.id", "other-catalog");
         props.put("paimon.doris.dlf.client-pool.identity", "other-pool");
+        props.put("paimon. dlf.catalog.id", "other-catalog");
+        props.put("paimon. doris.dlf.client-pool.identity", "other-pool");
         props.put("Paimon.Dlf.catalog.endpoint", "other.example.test");
         props.put("paimon.warehouse", "file:///local");
         props.put("paimon.table-option.bucket", "4");
@@ -142,6 +144,8 @@ public class HivePaimonSiblingTest {
             Assertions.assertFalse(context.properties.containsKey("Paimon.Metastore"));
             Assertions.assertFalse(context.properties.containsKey("paimon.dlf.catalog.id"));
             Assertions.assertFalse(context.properties.containsKey("paimon.doris.dlf.client-pool.identity"));
+            Assertions.assertFalse(context.properties.containsKey("paimon. dlf.catalog.id"));
+            Assertions.assertFalse(context.properties.containsKey("paimon. doris.dlf.client-pool.identity"));
             Assertions.assertFalse(context.properties.containsKey("Paimon.Dlf.catalog.endpoint"));
             Assertions.assertFalse(context.properties.containsKey("paimon.warehouse"));
             Assertions.assertEquals("4", context.properties.get("paimon.table-option.bucket"));

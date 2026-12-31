@@ -22,6 +22,7 @@ import org.apache.doris.connector.hms.HmsClientException;
 import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import com.aliyun.auth.credentials.Credential;
@@ -51,6 +52,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** DLFNext supplies names and table formats. The format plugins own schemas, partitions and scans. */
 final class DlfRestClient implements HmsClient {
@@ -125,7 +127,8 @@ final class DlfRestClient implements HmsClient {
     @Override
     public HmsDatabaseInfo getDatabase(String dbName) {
         var db = await(client.getDatabase(GetDatabaseRequest.builder()
-                .catalogId(catalogId()).database(dbName).build()), "GetDatabase").getBody();
+                .catalogId(catalogId()).database(dbName).build()), "GetDatabase",
+                cause -> new HmsClientException("DLF GetDatabase returned 404", cause)).getBody();
         return new HmsDatabaseInfo(dbName, db.getLocation(), null, Map.of());
     }
 
@@ -170,7 +173,10 @@ final class DlfRestClient implements HmsClient {
     @Override
     public HmsTableInfo getTable(String dbName, String tableName) {
         var table = await(client.getTable(GetTableRequest.builder()
-                .catalogId(catalogId()).database(dbName).table(tableName).build()), "GetTable").getBody();
+                .catalogId(catalogId()).database(dbName).table(tableName).build()), "GetTable",
+                // Comment lookups need the typed cause to evict stale table names and IDs.
+                cause -> new HmsClientException("DLF GetTable returned 404",
+                        new ConnectorTableNotFoundException(dbName, tableName, cause))).getBody();
         // A PAIMON catalog may also contain ICEBERG tables. Only the table type selects a reader.
         String type = table.getType();
         if (!"PAIMON".equalsIgnoreCase(type) && !"ICEBERG".equalsIgnoreCase(type)) {
@@ -182,6 +188,11 @@ final class DlfRestClient implements HmsClient {
     }
 
     private static <T> T await(CompletableFuture<T> response, String operation) {
+        return await(response, operation, null);
+    }
+
+    private static <T> T await(CompletableFuture<T> response, String operation,
+            Function<Throwable, HmsClientException> notFound) {
         try {
             return response.get();
         } catch (InterruptedException e) {
@@ -195,9 +206,8 @@ final class DlfRestClient implements HmsClient {
                 status = ((ServerException) cause).getStatusCode();
             }
             // The Hive gateway treats HmsClientException as absence. Never hide a permission or transport error.
-            if (Integer.valueOf(404).equals(status)
-                    && ("GetTable".equals(operation) || "GetDatabase".equals(operation))) {
-                throw new HmsClientException("DLF " + operation + " returned 404", cause);
+            if (Integer.valueOf(404).equals(status) && notFound != null) {
+                throw notFound.apply(cause);
             }
             throw new DorisConnectorException("DLF " + operation + " failed"
                     + (status == null ? "" : " (HTTP " + status + ")"), cause);

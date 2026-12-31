@@ -42,15 +42,23 @@ final class PaimonSiblingProperties {
                 || "paimon.metastore".equalsIgnoreCase(key));
         if (dlfOnly) {
             validateWarehouse(properties.get("warehouse"));
-            // Paimon applies stripped options last. Keep the gateway's DLF identity (including
-            // its derived client pool key) and prevent redirecting the validated OSS warehouse.
-            result.keySet().removeIf(key -> key.toLowerCase(Locale.ROOT).startsWith("paimon.dlf.")
-                    || "paimon.doris.dlf.client-pool.identity".equalsIgnoreCase(key)
-                    || "paimon.warehouse".equalsIgnoreCase(key));
+            result.keySet().removeIf(PaimonSiblingProperties::isDlfOverride);
         }
         // DLF_ONLY has no Thrift endpoint. Hybrid modes keep using the gateway's HMS connection.
         result.put("paimon.catalog.type", dlfOnly ? "dlf" : "hms");
         return result;
+    }
+
+    private static boolean isDlfOverride(String key) {
+        String prefix = "paimon.";
+        if (!key.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            return false;
+        }
+        // Paimon strips the prefix before Hadoop trims keys. For example, "paimon. dlf.catalog.id"
+        // would replace the gateway's catalog ID when Paimon applies its options last.
+        String option = key.substring(prefix.length()).trim().toLowerCase(Locale.ROOT);
+        return option.startsWith("dlf.") || option.equals("doris.dlf.client-pool.identity")
+                || option.equals("warehouse");
     }
 
     private static void validateWarehouse(String warehouse) {
