@@ -21,19 +21,76 @@
 #include <memory>
 
 #include "common/exception.h"
+#include "core/column/column_array.h"
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_variant.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
+
+namespace function_element_at_struct_test_detail {
+
+class DummyVariadicVariantFn : public IFunction {
+public:
+    static constexpr auto name = "dummy_mixed_overload_fn";
+    static FunctionPtr create() { return std::make_shared<DummyVariadicVariantFn>(); }
+    String get_name() const override { return name; }
+    size_t get_number_of_arguments() const override { return 1; }
+    DataTypes get_variadic_argument_types_impl() const override {
+        return {std::make_shared<DataTypeVariant>()};
+    }
+    DataTypePtr get_return_type_impl(const DataTypes& /*arguments*/) const override {
+        return std::make_shared<DataTypeInt32>();
+    }
+    Status execute_impl(FunctionContext* /*context*/, Block& block,
+                        const ColumnNumbers& /*arguments*/, uint32_t result,
+                        size_t input_rows_count) const override {
+        block.replace_by_position(result, ColumnInt32::create(input_rows_count, 10));
+        return Status::OK();
+    }
+};
+
+class DummyArrayAggFallbackFn : public IFunction {
+public:
+    static constexpr auto name = "dummy_mixed_overload_fn";
+    static FunctionPtr create() { return std::make_shared<DummyArrayAggFallbackFn>(); }
+    String get_name() const override { return name; }
+    size_t get_number_of_arguments() const override { return 1; }
+    DataTypePtr get_return_type_impl(const DataTypes& /*arguments*/) const override {
+        return std::make_shared<DataTypeInt32>();
+    }
+    Status execute_impl(FunctionContext* /*context*/, Block& block,
+                        const ColumnNumbers& /*arguments*/, uint32_t result,
+                        size_t input_rows_count) const override {
+        block.replace_by_position(result, ColumnInt32::create(input_rows_count, 20));
+        return Status::OK();
+    }
+};
+
+ColumnPtr make_nullable_struct_column() {
+    auto key1_col = ColumnHelper::create_column<DataTypeString>({"a", "b", "c"});
+    auto key2_col = ColumnHelper::create_nullable_column<DataTypeInt32>({42, 0, 99}, {0, 1, 0});
+    auto struct_col = ColumnStruct::create(Columns {key1_col, key2_col});
+    auto outer_nulls = ColumnUInt8::create();
+    outer_nulls->get_data().push_back(0);
+    outer_nulls->get_data().push_back(0);
+    outer_nulls->get_data().push_back(1);
+    return ColumnNullable::create(std::move(struct_col), std::move(outer_nulls));
+}
+
+} // namespace function_element_at_struct_test_detail
 
 TEST(FunctionElementAtStructTest, test_return_type) {
     auto index_type = std::make_shared<DataTypeString>();
@@ -187,6 +244,119 @@ TEST(FunctionElementAtStructTest, large_integer_ordinal_keeps_high_bits) {
             "element_at", args, make_nullable(std::make_shared<DataTypeInt32>()));
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->get_return_type()->get_name(), "Nullable(INT)");
+}
+
+TEST(FunctionElementAtStructTest, struct_element_alias_by_name_lookup_and_execute) {
+    // Rolling-upgrade scenario: an older FE sends function_name = "struct_element" to a BE where
+    // "element_at" is also in function_variadic_set via FunctionVariantElement.
+    auto decimal_field_type = make_nullable(std::make_shared<DataTypeDecimal256>(37, 12));
+    auto pruned_struct_type = std::make_shared<DataTypeStruct>(DataTypes {decimal_field_type},
+                                                               Strings {"c_decimal_37_12"});
+    auto string_type = std::make_shared<DataTypeString>();
+    ColumnPtr decimal_field_name = ColumnConst::create(
+            ColumnHelper::create_column<DataTypeString>({"c_decimal_37_12"}), 1);
+    auto decimal_fn = SimpleFunctionFactory::instance().get_function(
+            "struct_element",
+            {{nullptr, pruned_struct_type, "col_struct4"},
+             {decimal_field_name, string_type, "field"}},
+            decimal_field_type);
+    ASSERT_NE(decimal_fn, nullptr);
+    EXPECT_TRUE(decimal_fn->get_return_type()->equals(*decimal_field_type));
+
+    auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto nullable_struct_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {string_type, nullable_int_type}, Strings {"key1", "key2"}));
+    ColumnPtr by_name_selector =
+            ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"key2"}), 3);
+    auto fn_by_name = SimpleFunctionFactory::instance().get_function(
+            "struct_element",
+            {{nullptr, nullable_struct_type, "s"}, {by_name_selector, string_type, "idx"}},
+            nullable_int_type);
+    ASSERT_NE(fn_by_name, nullptr);
+    Block name_block {{function_element_at_struct_test_detail::make_nullable_struct_column(),
+                       nullable_struct_type, "s"},
+                      {by_name_selector, string_type, "idx"},
+                      {nullptr, nullable_int_type, "res"}};
+    EXPECT_TRUE(fn_by_name->execute(nullptr, name_block, ColumnNumbers {0, 1}, 2, 3).ok());
+    const auto& name_res =
+            assert_cast<const ColumnNullable&>(*name_block.get_by_position(2).column);
+    EXPECT_FALSE(name_res.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(name_res.get_nested_column()).get_element(0), 42);
+    EXPECT_TRUE(name_res.is_null_at(1));
+    EXPECT_TRUE(name_res.is_null_at(2));
+}
+
+TEST(FunctionElementAtStructTest, struct_element_alias_by_ordinal_lookup_and_execute) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto nullable_int_type = make_nullable(int_type);
+    auto nullable_struct_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {std::make_shared<DataTypeString>(), nullable_int_type},
+            Strings {"key1", "key2"}));
+    ColumnPtr by_index_selector =
+            ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({2}), 3);
+    auto fn_by_index = SimpleFunctionFactory::instance().get_function(
+            "struct_element",
+            {{nullptr, nullable_struct_type, "s"}, {by_index_selector, int_type, "idx"}},
+            nullable_int_type);
+    ASSERT_NE(fn_by_index, nullptr);
+    Block idx_block {{function_element_at_struct_test_detail::make_nullable_struct_column(),
+                      nullable_struct_type, "s"},
+                     {by_index_selector, int_type, "idx"},
+                     {nullptr, nullable_int_type, "res"}};
+    EXPECT_TRUE(fn_by_index->execute(nullptr, idx_block, ColumnNumbers {0, 1}, 2, 3).ok());
+    const auto& idx_res = assert_cast<const ColumnNullable&>(*idx_block.get_by_position(2).column);
+    EXPECT_FALSE(idx_res.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(idx_res.get_nested_column()).get_element(0), 42);
+    EXPECT_TRUE(idx_res.is_null_at(1));
+    EXPECT_TRUE(idx_res.is_null_at(2));
+}
+
+TEST(FunctionElementAtStructTest, element_extract_alias_lookup_and_execute) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto nullable_int_type = make_nullable(int_type);
+    auto array_type = std::make_shared<DataTypeArray>(nullable_int_type);
+    auto nested_vals = ColumnHelper::create_nullable_column<DataTypeInt32>({10, 20}, {0, 0});
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->get_data().push_back(2);
+    auto array_col = ColumnArray::create(nested_vals, std::move(offsets));
+    ColumnPtr arr_selector =
+            ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({2}), 1);
+    auto arr_fn = SimpleFunctionFactory::instance().get_function(
+            "%element_extract%", {{nullptr, array_type, "arr"}, {arr_selector, int_type, "idx"}},
+            nullable_int_type);
+    ASSERT_NE(arr_fn, nullptr);
+    Block arr_block {{std::move(array_col), array_type, "arr"},
+                     {arr_selector, int_type, "idx"},
+                     {nullptr, nullable_int_type, "res"}};
+    EXPECT_TRUE(arr_fn->execute(nullptr, arr_block, ColumnNumbers {0, 1}, 2, 1).ok());
+    const auto& arr_res = assert_cast<const ColumnNullable&>(*arr_block.get_by_position(2).column);
+    EXPECT_FALSE(arr_res.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(arr_res.get_nested_column()).get_element(0), 20);
+}
+
+TEST(FunctionElementAtStructTest, array_agg_alias_falls_back_when_variadic_overload_exists) {
+    // Isolated factory instance: do not mutate SimpleFunctionFactory::instance().
+    SimpleFunctionFactory local_factory;
+    local_factory
+            .register_function<function_element_at_struct_test_detail::DummyVariadicVariantFn>();
+    local_factory.register_array_agg_function(
+            function_element_at_struct_test_detail::DummyArrayAggFallbackFn::name,
+            [](const DataTypePtr&) -> FunctionBuilderPtr {
+                return std::make_shared<DefaultFunctionBuilder>(
+                        function_element_at_struct_test_detail::DummyArrayAggFallbackFn::create());
+            });
+    local_factory.register_alias(
+            function_element_at_struct_test_detail::DummyArrayAggFallbackFn::name,
+            "dummy_mixed_overload_alias");
+
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto fn = local_factory.get_function("dummy_mixed_overload_alias", {{nullptr, int_type, "x"}},
+                                         int_type);
+    ASSERT_NE(fn, nullptr);
+    Block block {{ColumnHelper::create_column<DataTypeInt32>({1}), int_type, "x"},
+                 {nullptr, int_type, "res"}};
+    EXPECT_TRUE(fn->execute(nullptr, block, ColumnNumbers {0}, 1, 1).ok());
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(*block.get_by_position(1).column).get_element(0), 20);
 }
 
 } // namespace doris
