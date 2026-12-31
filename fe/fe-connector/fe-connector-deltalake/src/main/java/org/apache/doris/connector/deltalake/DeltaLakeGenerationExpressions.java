@@ -23,12 +23,16 @@ import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import io.delta.kernel.types.ByteType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
+import io.delta.kernel.types.DoubleType;
+import io.delta.kernel.types.FloatType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.ShortType;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -40,7 +44,7 @@ import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** The closed subset of generation SQL shared by Spark and the native writer. */
+/** The closed subset of generation and CHECK expressions shared by Spark and the native writer. */
 final class DeltaLakeGenerationExpressions {
     private static final Pattern TOKEN = Pattern.compile(
             "\\s+|--[^\\r\\n]*|/\\*(?s:.*?)\\*/|[\\p{L}_][\\p{L}\\p{N}_]*"
@@ -53,10 +57,14 @@ final class DeltaLakeGenerationExpressions {
 
     // A widened operand still has a signed 32-bit range. A BIGINT column does not.
     private enum Kind {
-        SMALL, INT, LITERAL, WIDENED, LONG, INT_RESULT, LONG_RESULT, DATE_PART, OTHER;
+        SMALL, INT, LITERAL, WIDENED, LONG, INT_RESULT, LONG_RESULT, DATE_PART, STRING, FRACTIONAL, OTHER;
 
         boolean arithmetic() {
             return this == INT_RESULT || this == LONG_RESULT;
+        }
+
+        boolean numeric() {
+            return fitsInt() || arithmetic() || this == LONG || this == DATE_PART || this == FRACTIONAL;
         }
 
         boolean fitsInt() {
@@ -64,8 +72,37 @@ final class DeltaLakeGenerationExpressions {
         }
     }
 
+    // Preserve the fixed-point range through parentheses and casts. When a common type needs
+    // more than 38 digits Spark can discard scale that Doris retains, changing CHECK results.
+    private record Operand(Kind kind, int integral, int scale) {
+        Operand(Kind kind) {
+            this(kind, switch (kind) {
+                case INT, INT_RESULT, DATE_PART -> 10;
+                case LONG, LONG_RESULT, WIDENED -> 20;
+                default -> 0;
+            }, 0);
+        }
+
+        void checkComparison(Operand right) {
+            if (kind == Kind.STRING && right.kind.numeric() || right.kind == Kind.STRING && kind.numeric()) {
+                throw unsupported("implicit comparison between STRING and numeric values");
+            }
+            if (Math.max(integral, right.integral) + Math.max(scale, right.scale) > 38) {
+                throw unsupported("comparison requires more than 38 decimal digits");
+            }
+        }
+    }
+
     private enum Mode {
-        CREATE, WRITE, REFERENCES
+        CREATE, WRITE, REFERENCES, CHECK_WRITE, CHECK_REFERENCES;
+
+        boolean referencesOnly() {
+            return this == REFERENCES || this == CHECK_REFERENCES;
+        }
+
+        boolean allowsGeneratedReferences() {
+            return this == CHECK_WRITE || this == CHECK_REFERENCES;
+        }
     }
 
     private final Mode mode;
@@ -90,9 +127,15 @@ final class DeltaLakeGenerationExpressions {
         return new DeltaLakeGenerationExpressions(schema, sql, Mode.WRITE).translate(target);
     }
 
-    static Set<ConnectorColumnPath> references(StructType schema, String sql) {
+    static String checkForWrite(StructType schema, String sql) {
+        var parser = new DeltaLakeGenerationExpressions(schema, sql, Mode.CHECK_WRITE);
+        parser.parse();
+        return parser.translated.toString().trim();
+    }
+
+    static Set<ConnectorColumnPath> references(StructType schema, String sql, boolean check) {
         // An old writer may have used arithmetic we cannot reproduce. Its references are still usable.
-        var parser = new DeltaLakeGenerationExpressions(schema, sql, Mode.REFERENCES);
+        var parser = new DeltaLakeGenerationExpressions(schema, sql, check ? Mode.CHECK_REFERENCES : Mode.REFERENCES);
         parser.parse();
         return parser.references;
     }
@@ -120,7 +163,7 @@ final class DeltaLakeGenerationExpressions {
     }
 
     private Kind parse() {
-        Kind result = expression();
+        Kind result = expression().kind();
         if (position != tokens.size()) {
             throw unsupported(peek());
         }
@@ -164,6 +207,11 @@ final class DeltaLakeGenerationExpressions {
             String token = matcher.group();
             i = matcher.end();
             if (token.startsWith("--") || token.startsWith("/*")) {
+                // Spark continues a line comment across backslash-LF. Treating the next line as
+                // executable could change the predicate and the set of referenced columns.
+                if (token.startsWith("--") && token.endsWith("\\") && i < sql.length() && sql.charAt(i) == '\n') {
+                    throw unsupported("continued line comment");
+                }
                 if (token.indexOf("/*", 2) >= 0) {
                     throw unsupported("nested comment");
                 }
@@ -218,58 +266,62 @@ final class DeltaLakeGenerationExpressions {
         }
     }
 
-    private Kind expression() {
-        Kind value = predicate();
+    private Operand expression() {
+        Operand value = predicate();
         while (take("and") || take("or")) {
             requireComparable(value);
             requireComparable(predicate());
-            value = Kind.OTHER;
+            value = new Operand(Kind.OTHER);
         }
         return value;
     }
 
-    private Kind predicate() {
+    private Operand predicate() {
         if (take("not")) {
             requireComparable(predicate());
-            return Kind.OTHER;
+            return new Operand(Kind.OTHER);
         }
-        Kind value = arithmetic();
+        Operand value = arithmetic();
         if (take("is")) {
             take("not");
             expect("null");
             requireComparable(value);
-            return Kind.OTHER;
+            return new Operand(Kind.OTHER);
         }
         if (COMPARISONS.contains(peek())) {
             next();
             requireComparable(value);
-            requireComparable(arithmetic());
-            return Kind.OTHER;
+            Operand right = arithmetic();
+            requireComparable(right);
+            if (!mode.referencesOnly()) {
+                value.checkComparison(right);
+            }
+            return new Operand(Kind.OTHER);
         }
         return value;
     }
 
-    private void requireComparable(Kind value) {
+    private void requireComparable(Operand value) {
         // Without a final INT assignment the engine would compare a promoted, possibly overflowing value.
-        if (mode != Mode.REFERENCES && value == Kind.INT_RESULT) {
+        if (!mode.referencesOnly() && value.kind() == Kind.INT_RESULT) {
             throw unsafeArithmetic();
         }
     }
 
-    private Kind arithmetic() {
-        Kind left = primary();
-        while (take("+") || take("-") || take("*") || mode == Mode.REFERENCES && take("||")) {
-            Kind right = primary();
-            if (mode == Mode.REFERENCES) {
+    private Operand arithmetic() {
+        Operand left = primary();
+        while (take("+") || take("-") || take("*") || mode.referencesOnly() && take("||")) {
+            Operand right = primary();
+            if (mode.referencesOnly()) {
                 continue;
             }
-            if (!left.fitsInt() || !right.fitsInt()) {
+            if (!left.kind().fitsInt() || !right.kind().fitsInt()) {
                 throw unsafeArithmetic();
             }
-            if (left == Kind.WIDENED || right == Kind.WIDENED) {
-                left = Kind.LONG_RESULT;
-            } else if (left == Kind.INT || right == Kind.INT) {
-                left = Kind.INT_RESULT;
+            if (left.kind() == Kind.WIDENED || right.kind() == Kind.WIDENED) {
+                left = new Operand(Kind.LONG_RESULT);
+            } else if (left.kind() == Kind.INT || right.kind() == Kind.INT) {
+                left = new Operand(Kind.INT_RESULT);
             } else {
                 throw unsafeArithmetic();
             }
@@ -277,16 +329,16 @@ final class DeltaLakeGenerationExpressions {
         return left;
     }
 
-    private Kind primary() {
+    private Operand primary() {
         if (take("(")) {
-            Kind value = expression();
+            Operand value = expression();
             expect(")");
             return value;
         }
         String token = next();
         if (token.equals("-") || token.equals("+")) {
             if (!DeltaLakeColumnDefaults.isNumericLiteral(peek())) {
-                if (mode == Mode.REFERENCES) {
+                if (mode.referencesOnly()) {
                     return primary();
                 }
                 throw unsupported("unary " + token);
@@ -295,98 +347,130 @@ final class DeltaLakeGenerationExpressions {
         }
         if (DeltaLakeColumnDefaults.isNumericLiteral(token)) {
             if (token.matches("[+-]?[0-9]+")) {
-                return new BigInteger(token).bitLength() <= 31 ? Kind.LITERAL : Kind.LONG;
+                BigInteger integer = new BigInteger(token);
+                return new Operand(integer.bitLength() <= 31 ? Kind.LITERAL : Kind.LONG,
+                        integer.abs().toString().length(), 0);
             }
-            if (mode != Mode.REFERENCES && (token.indexOf('e') >= 0 || token.indexOf('E') >= 0)) {
+            if (mode.referencesOnly()) {
+                return new Operand(Kind.FRACTIONAL);
+            }
+            if (token.indexOf('e') >= 0 || token.indexOf('E') >= 0) {
                 throw unsupported("ambiguous exponent literal");
             }
-            return Kind.OTHER;
+            BigDecimal number = new BigDecimal(token);
+            return new Operand(Kind.FRACTIONAL, number.precision() - number.scale(), number.scale());
         }
         String name = token.toLowerCase(Locale.ROOT);
-        if (Set.of("'", "null", "true", "false").contains(name)) {
-            return Kind.OTHER;
+        if (name.equals("'")) {
+            return new Operand(Kind.STRING);
+        }
+        if (Set.of("null", "true", "false").contains(name)) {
+            return new Operand(Kind.OTHER);
         }
         if (take("(")) {
             if (name.equals("cast")) {
                 return cast();
             }
-            if (!FUNCTIONS.contains(name) && mode != Mode.REFERENCES) {
+            if (!FUNCTIONS.contains(name) && !mode.referencesOnly()) {
                 throw unsupported(name);
             }
             if (!take(")")) {
                 requireComparable(expression());
-                while (mode == Mode.REFERENCES && take(",")) {
+                while (mode.referencesOnly() && take(",")) {
                     expression();
                 }
                 expect(")");
-            } else if (mode != Mode.REFERENCES) {
+            } else if (!mode.referencesOnly()) {
                 throw unsupported(name);
             }
-            return Kind.DATE_PART;
+            return new Operand(Kind.DATE_PART);
         }
         StructField field = columns.get(identifier(token));
-        if (field == null || field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+        // A CHECK sees the final row including generated values.
+        if (field == null || !mode.allowsGeneratedReferences()
+                && field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
             throw unsupported("unknown or generated column " + token);
         }
         List<String> parts = new ArrayList<>();
         parts.add(field.getName());
-        while (mode == Mode.REFERENCES && take(".")) {
+        while (mode.referencesOnly() && take(".")) {
             parts.add(identifier(next()));
         }
         references.add(ConnectorColumnPath.of(parts));
-        return kind(field.getDataType());
+        return operand(field.getDataType());
     }
 
     private static String identifier(String token) {
         return token.startsWith("`") ? token.substring(1, token.length() - 1).replace("``", "`") : token;
     }
 
-    private Kind cast() {
-        Kind value = expression();
+    private Operand cast() {
+        Operand value = expression();
         expect("as");
         String target = next().toLowerCase(Locale.ROOT);
+        int precision = 0;
+        int scale = 0;
         if (target.equals("decimal")) {
             expect("(");
-            next();
-            expect(",");
-            next();
+            try {
+                precision = Integer.parseInt(next());
+                expect(",");
+                scale = Integer.parseInt(next());
+            } catch (NumberFormatException e) {
+                throw unsupported("invalid decimal cast");
+            }
+            if (precision < 1 || precision > 38 || scale < 0 || scale > precision) {
+                throw unsupported("invalid decimal cast");
+            }
             expect(")");
         }
         expect(")");
-        if (mode == Mode.REFERENCES) {
+        if (mode.referencesOnly()) {
             return value;
         }
-        if (value.arithmetic()) {
-            if (value == Kind.INT_RESULT && target.equals("int")
-                    || value == Kind.LONG_RESULT && target.equals("bigint")) {
+        if (value.kind().arithmetic()) {
+            if (value.kind() == Kind.INT_RESULT && target.equals("int")
+                    || value.kind() == Kind.LONG_RESULT && target.equals("bigint")) {
                 return value;
             }
             throw unsafeArithmetic();
         }
-        if (target.equals("bigint") && value.fitsInt()) {
-            return Kind.WIDENED;
+        if (target.equals("bigint") && value.kind().fitsInt()) {
+            return new Operand(Kind.WIDENED);
         }
         if (INTEGERS.containsKey(target)) {
-            if (value == Kind.OTHER) {
+            if (!value.kind().numeric() || value.kind() == Kind.FRACTIONAL) {
                 throw unsupported("non-integral input to integer CAST");
             }
             // A narrowing cast may be the final conversion, never proof of a bounded arithmetic operand.
-            return Kind.LONG;
+            return new Operand(Kind.LONG, operand(INTEGERS.get(target)).integral(), 0);
         }
-        if (target.equals("date") || target.equals("decimal")) {
-            return Kind.OTHER;
+        if (target.equals("decimal")) {
+            return new Operand(Kind.FRACTIONAL, precision - scale, scale);
+        }
+        if (target.equals("date")) {
+            return new Operand(Kind.OTHER);
         }
         throw unsupported("CAST AS " + target);
     }
 
-    private static Kind kind(DataType type) {
+    private static Operand operand(DataType type) {
         if (type instanceof IntegerType) {
-            return Kind.INT;
+            return new Operand(Kind.INT);
         }
         if (type instanceof ShortType || type instanceof ByteType) {
-            return Kind.SMALL;
+            return new Operand(Kind.SMALL, type instanceof ByteType ? 3 : 5, 0);
         }
-        return type instanceof LongType ? Kind.LONG : Kind.OTHER;
+        if (type instanceof StringType) {
+            return new Operand(Kind.STRING);
+        }
+        if (type instanceof DecimalType decimal) {
+            return new Operand(Kind.FRACTIONAL, decimal.getPrecision() - decimal.getScale(), decimal.getScale());
+        }
+        if (type instanceof DoubleType || type instanceof FloatType) {
+            return new Operand(Kind.FRACTIONAL);
+        }
+        return new Operand(type instanceof LongType ? Kind.LONG : Kind.OTHER);
     }
 
     private static DorisConnectorException unsafeArithmetic() {

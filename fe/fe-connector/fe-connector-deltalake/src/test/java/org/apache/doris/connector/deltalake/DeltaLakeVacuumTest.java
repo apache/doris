@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.IntegerType;
@@ -29,10 +30,13 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -378,6 +382,51 @@ class DeltaLakeVacuumTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(liteAfterRepair.getRows().isEmpty());
         var liteIdempotent = vacuum(Map.of("mode", "LITE", "retain_hours", "168"));
         Assertions.assertEquals("0", liteIdempotent.getRows().get(0).get(1));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FULL,false", "FULL,true", "LITE,false", "LITE,true"})
+    void vacuumSkipsCurrentAndHistoricalManifestsAndSidecars(String mode, boolean parquet) throws Exception {
+        long old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(20);
+        setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.checkpointPolicy", "v2"), old);
+        Path logDir = table.resolve("_delta_log");
+        List<Path> retained = new ArrayList<>();
+        for (int v = 1; v <= 2; v++) {
+            String name = "live-" + v + ".parquet";
+            Path live = touch(name, "live", old);
+            log(v, Map.of("add", addEntry(name, Files.size(live), old)));
+            Files.setLastModifiedTime(version(v), FileTime.fromMillis(old + v));
+            DeltaLakeV2Checkpoint.write(runtime.engine, latest(), 1, parquet);
+            retained.add(v2Manifest(v));
+        }
+        retained.add(logDir.resolve("_last_checkpoint"));
+        try (var parts = Files.list(logDir.resolve("_sidecars"))) {
+            retained.addAll(parts.filter(p -> p.toString().endsWith(".parquet")).toList());
+        }
+        Assertions.assertTrue(retained.size() >= 5);
+        Path expired = touch("expired.parquet", "expired", old);
+        List<Object> removals = new ArrayList<>();
+        removals.add(Map.of("remove", removeEntry("expired.parquet", Files.size(expired), old)));
+        for (Path path : retained) {
+            Files.setLastModifiedTime(path, FileTime.fromMillis(old));
+            // LITE enumerates remove actions, whereas FULL enumerates the filesystem.
+            removals.add(Map.of("remove", removeEntry(table.relativize(path).toString(), Files.size(path), old)));
+        }
+        log(3, removals.toArray());
+        Files.setLastModifiedTime(version(3), FileTime.fromMillis(old + 3));
+        var candidates = vacuum(Map.of("mode", mode, "retain_hours", "168", "dry_run", "true")).getRows();
+        Assertions.assertEquals(1, candidates.size());
+        Assertions.assertTrue(candidates.get(0).get(0).endsWith("expired.parquet"));
+        vacuum(Map.of("mode", mode, "retain_hours", "168"));
+        Assertions.assertFalse(Files.exists(expired));
+        retained.forEach(path -> Assertions.assertTrue(Files.isRegularFile(path), path::toString));
+        for (int v = 1; v <= 2; v++) {
+            Snapshot historical = TableManager.loadSnapshot(location).atVersion(v).build(runtime.engine);
+            List<String> files = new ArrayList<>();
+            DeltaKernelCompat.visitFiles(runtime.engine, historical, file -> true, file -> files.add(file.getPath()));
+            Assertions.assertEquals(v, files.size());
+            files.forEach(path -> Assertions.assertTrue(Files.exists(table.resolve(path))));
+        }
     }
 
     @Test

@@ -65,6 +65,36 @@ class DeltaLakeGenerationExpressionsTest {
     }
 
     @Test
+    void rejectsImplicitStringNumberComparisonsInGeneratedExpressions() {
+        for (String sql : List.of("`a||b` > x", "y < '1'", "`a||b` <= `1E0`")) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> create(BooleanType.BOOLEAN, sql), sql);
+            Assertions.assertThrows(DorisConnectorException.class, () -> write(BooleanType.BOOLEAN, sql), sql);
+        }
+    }
+
+    @Test
+    void continuedSparkCommentCannotChangeAnEnforcedPredicate() {
+        String sql = "x > 0 -- note\\\nOR true\nAND y > 0";
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> DeltaLakeGenerationExpressions.checkForWrite(SCHEMA, sql));
+        Assertions.assertThrows(DorisConnectorException.class, () -> write(BooleanType.BOOLEAN, sql));
+    }
+
+    @Test
+    void comparisonsMustFitTheCommonDecimalPrecision() {
+        StructType schema = new StructType().add("x", new DecimalType(38, 6))
+                .add("y", new DecimalType(38, 0)).add("z", new DecimalType(32, 0));
+        for (String sql : List.of("x > (y)", "y = x", "y < 1.1", "x > CAST(1 AS DECIMAL(38, 0))")) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeGenerationExpressions.checkForWrite(schema, sql), sql);
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeGenerationExpressions.fromDdl(
+                    schema, new StructField("g", BooleanType.BOOLEAN, true), sql), sql);
+        }
+        Assertions.assertEquals("x > z", DeltaLakeGenerationExpressions.checkForWrite(schema, "x > z"));
+        Assertions.assertEquals("x > 0", DeltaLakeGenerationExpressions.checkForWrite(schema, "x > 0"));
+    }
+
+    @Test
     void restoresLiteralAndResultTypes() {
         Assertions.assertEquals("CAST(1 AS DECIMAL(1,0))", create(new DecimalType(1, 0), "1"));
         Assertions.assertEquals("CAST(-12.30 AS DECIMAL(4,2))", create(new DecimalType(4, 2), "-12.30"));

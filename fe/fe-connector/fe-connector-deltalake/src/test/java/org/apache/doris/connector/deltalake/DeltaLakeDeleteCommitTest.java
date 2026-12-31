@@ -159,6 +159,21 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(4, txn.getUpdateCnt());
     }
 
+    @Test
+    void unsupportedCheckDoesNotPreventDeletionVectorCommit() throws Exception {
+        fixture();
+        addRemoteCheck(2, "id >= 0 OR id IN (-1, -2)");
+        base = latest();
+        DeltaKernelCompat.validateRowChange(base, DeltaLakeCatalogType.FILESYSTEM, WriteOperation.DELETE);
+        try (var txn = transaction(base)) {
+            receive(txn);
+            txn.commit();
+        }
+        Assertions.assertEquals(3, latest().getVersion());
+        Assertions.assertEquals(2, actions(3, "remove").size());
+        Assertions.assertEquals(2, actions(3, "add").size());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void updatesTwoLogicalFilesAndRecoversAnAmbiguousCommitOnlyOnce(boolean loseResponse) throws Exception {

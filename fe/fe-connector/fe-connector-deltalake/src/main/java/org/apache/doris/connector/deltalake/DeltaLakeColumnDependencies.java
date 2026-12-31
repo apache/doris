@@ -20,40 +20,59 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 
+import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
 import java.util.List;
+import java.util.Map;
 
 /** Resolve logical paths on the snapshot being edited, including after an ALTER conflict. */
 final class DeltaLakeColumnDependencies {
     private DeltaLakeColumnDependencies() {
     }
 
-    static void checkChange(StructType schema, ConnectorColumnPath path) {
-        check(schema, path, false);
+    static void checkChange(Snapshot snapshot, ConnectorColumnPath path) {
+        check(snapshot.getSchema(), snapshot.getTableProperties(), path, false);
     }
 
-    static void checkParentShape(StructType schema, ConnectorColumnPath path) {
+    static void checkParentShape(Snapshot snapshot, ConnectorColumnPath path) {
         // Adding or moving a field changes a whole-struct value, but leaves individual siblings intact.
-        check(schema, path.getParentPath(), true);
+        check(snapshot.getSchema(), snapshot.getTableProperties(), path.getParentPath(), true);
     }
 
-    private static void check(StructType schema, ConnectorColumnPath path, boolean wholeStruct) {
+    static void check(StructType schema, Map<String, String> properties, ConnectorColumnPath path,
+            boolean wholeStruct) {
         for (StructField field : schema.fields()) {
-            if (!field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
-                continue;
-            }
-            if (field.getName().equalsIgnoreCase(path.getTopLevelName())) {
-                throw new DorisConnectorException("Cannot change generated Delta Lake column " + path);
-            }
-            String sql = field.getMetadata().getString(DeltaLakeWriteRules.GENERATION);
-            for (ConnectorColumnPath ref : DeltaLakeGenerationExpressions.references(schema, sql)) {
-                if ((!wholeStruct || ref.getParts().size() <= path.getParts().size())
-                        && overlaps(ref.getParts(), path.getParts())) {
-                    throw new DorisConnectorException("Cannot change Delta Lake column " + path
-                            + " referenced by generated column " + field.getName());
+            boolean owner = field.getName().equalsIgnoreCase(path.getTopLevelName());
+            if (field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+                if (owner) {
+                    throw new DorisConnectorException("Cannot change generated Delta Lake column " + path);
                 }
+                String sql = field.getMetadata().getString(DeltaLakeWriteRules.GENERATION);
+                checkReferences(schema, path, wholeStruct, sql, false, "generated column " + field.getName());
+            }
+            if (field.getMetadata().contains(DeltaLakeWriteRules.INVARIANT)) {
+                // Dropping the owner would discard the rule even if it only references other columns.
+                // Editing an unrelated child preserves the top-level field and its metadata.
+                if (owner && !wholeStruct && !path.isNested()) {
+                    throw new DorisConnectorException("Cannot change Delta Lake invariant column " + path);
+                }
+                checkReferences(schema, path, wholeStruct, DeltaLakeWriteRules.invariant(field),
+                        true, "invariant on " + field.getName());
+            }
+        }
+        DeltaLakeWriteRules.checks(properties).forEach((name, sql) ->
+                checkReferences(schema, path, wholeStruct, sql, true, name));
+    }
+
+    private static void checkReferences(StructType schema, ConnectorColumnPath path, boolean wholeStruct,
+            String sql, boolean check, String source) {
+        for (ConnectorColumnPath ref : DeltaLakeGenerationExpressions.references(schema, sql, check)) {
+            if ((!wholeStruct || ref.getParts().size() <= path.getParts().size())
+                    && overlaps(ref.getParts(), path.getParts())) {
+                throw new DorisConnectorException("Cannot change Delta Lake column " + path
+                        + " referenced by " + source);
             }
         }
     }

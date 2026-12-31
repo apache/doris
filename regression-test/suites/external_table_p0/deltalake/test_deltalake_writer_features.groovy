@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_deltalake_writer_features", "p0,external") {
+suite("test_deltalake_writer_features", "p0,external,deltalake,external_docker") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableDeltaLakeTest"))) {
         return
     }
@@ -34,6 +34,41 @@ suite("test_deltalake_writer_features", "p0,external") {
     sql "use delta_writer_features.m34a_writer_features"
 
     sql "set time_zone = 'UTC'"
+    def support = this.evaluate(new File(context.file.parentFile, "fixtures/delete_support.groovy")).newInstance(delegate)
+    support.withSpark("m34a_writer_features") { reference, actions ->
+        sql "drop table if exists spark_identity"
+        String path = "${warehouse}/m34a_writer_features/spark_identity"
+        String remote = "delta.`${path}`"
+        reference("""create table ${remote} (id bigint generated always as identity, payload int) using delta""")
+        reference("insert into ${remote} (payload) values (7)")
+        sql "refresh catalog delta_writer_features"
+        def expected = reference("select * from ${remote} order by id")
+        assertEquals(1, expected.size())
+        assertSparkDorisResultEquals(expected, sql("select * from spark_identity order by id"))
+        support.withInventory { inventory ->
+            def files = inventory(path)
+            def version = reference("describe history ${remote} limit 1")[0][0]
+            [
+                "insert into spark_identity (payload) values (8)",
+                "insert overwrite table spark_identity (payload) values (8)",
+                "update spark_identity set payload=8 where payload=7",
+                "delete from spark_identity where payload=7",
+                """merge into spark_identity t using (select 7 as p) s on t.payload=s.p
+                   when matched then update set payload=8""",
+                """merge into spark_identity t using (select 7 as p) s on t.payload=s.p
+                   when matched then delete"""
+            ].each { stmt ->
+                test {
+                    sql stmt
+                    exception "identityColumns"
+                }
+                assertEquals(version, reference("describe history ${remote} limit 1")[0][0])
+                assertEquals(files, inventory(path))
+            }
+        }
+        assertSparkDorisResultEquals(expected, sql("select * from spark_identity order by id"))
+    }
+
     sql "drop table if exists tracked"
     sql """create table tracked (id int, payload string, p string) partition by list(p) ()
            properties ('delta.enableRowTracking'='true', 'delta.enableInCommitTimestamps'='true',

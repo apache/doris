@@ -479,12 +479,28 @@ class DeltaLakeGlueWriteTest {
         }
     }
 
-    @Test
-    void deleteOnlyChangesTheDeltaLogAndNeverUpdatesTheGlueRegistration() throws Exception {
+    private void checkV2Pointer(long version, long adds) throws IOException {
+        Path log = warehouse.resolve("db/t/_delta_log");
+        var pointer = JSON.readTree(Files.readString(log.resolve("_last_checkpoint")));
+        Assertions.assertEquals(version, pointer.get("version").asLong());
+        Assertions.assertEquals(adds, pointer.get("numOfAddFiles").asLong());
+        Assertions.assertTrue(Files.isRegularFile(log.resolve(pointer.at("/v2Checkpoint/path").asText())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deleteOnlyChangesTheDeltaLogAndNeverUpdatesTheGlueRegistration(boolean v2) throws Exception {
         var session = new WriteSession(2);
         try (var connector = connect(); var metadata = connector.getMetadata(session)) {
-            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var request = DeltaLakeDdlTest.table("t");
+            if (v2) {
+                request.properties(Map.of("delta.checkpointPolicy", "v2", "delta.checkpointInterval", "1"));
+            }
+            metadata.createTable(null, request.build());
             Path original = write(connector, 1, false);
+            if (v2) {
+                checkV2Pointer(1, 1);
+            }
             var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
             metadata.validateRowLevelDmlMode(session, handle, WriteOperation.DELETE);
             String binding = connector.getWritePlanProvider().getWriteMetadataIdentity(session, handle);
@@ -493,6 +509,9 @@ class DeltaLakeGlueWriteTest {
             Assertions.assertEquals(1, rows);
             Assertions.assertTrue(Files.isRegularFile(original));
             String log = Files.readString(warehouse.resolve("db/t/_delta_log/00000000000000000002.json"));
+            if (v2) {
+                checkV2Pointer(2, 0);
+            }
             Assertions.assertTrue(log.contains("\"operation\":\"DELETE\""));
             Assertions.assertTrue(log.contains("\"remove\""));
             Assertions.assertTrue(requests("UpdateTable").isEmpty());

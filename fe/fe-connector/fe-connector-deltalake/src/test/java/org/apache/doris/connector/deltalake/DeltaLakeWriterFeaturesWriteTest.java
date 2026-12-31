@@ -237,7 +237,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void removesAnActiveSidecarFileWithItsStructuredStatsAndWritesAClassicCheckpoint() throws Exception {
+    void removesAnActiveSidecarFileWithItsStructuredStatsAndWritesAV2Checkpoint() throws Exception {
         create(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.checkpointPolicy", "v2",
                 "delta.checkpointInterval", "2"));
         var writer = txn(latest(), "c-d");
@@ -279,7 +279,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         JsonNode remove = actions(2, "remove").get(0);
         Assertions.assertEquals(add.get("path"), remove.get("path"));
         Assertions.assertEquals(JSON.valueToTree(stats), JSON.readTree(remove.path("stats").asText()));
-        Assertions.assertTrue(Files.isRegularFile(table.resolve("_delta_log/00000000000000000002.checkpoint.parquet")));
+        Assertions.assertTrue(Files.isRegularFile(v2Manifest(2)));
         Assertions.assertEquals(2, latest().getVersion());
     }
 
@@ -394,6 +394,8 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
             schema = DATA.add("auto", LongType.LONG, true, FieldMetadata.builder()
                     .putLong("delta.identity.start", 1).putLong("delta.identity.step", 1)
                     .putBoolean("delta.identity.allowExplicitInsert", false).build());
+        } else if ("checkpointProtection".equals(feature)) {
+            properties = Map.of("delta.requireCheckpointProtectionBeforeVersion", "-1");
         } else if ("allowColumnDefaults".equals(feature)) {
             schema = DATA.add("extra", LongType.LONG, true, FieldMetadata.builder()
                     .putString("CURRENT_DEFAULT", "unsupported_remote_function()").build());
@@ -425,10 +427,14 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(before, entries());
         var added = new ConnectorColumn("additional", ConnectorType.of("INT"), null, true, null);
         String id = DeltaKernelCompat.tableId(snapshot);
-        if ("generatedColumns".equals(feature)) {
+        if ("generatedColumns".equals(feature) || "checkConstraints".equals(feature)) {
             DeltaLakeAlterTable.addColumns(runtime.engine, location, id, List.of(added), null);
             Assertions.assertEquals(1, latest().getVersion());
-            Assertions.assertEquals(schema.get("derived"), latest().getSchema().get("derived"));
+            if ("generatedColumns".equals(feature)) {
+                Assertions.assertEquals(schema.get("derived"), latest().getSchema().get("derived"));
+            } else {
+                Assertions.assertEquals("id > 0", latest().getTableProperties().get("delta.constraints.positive_id"));
+            }
             Assertions.assertNotNull(latest().getSchema().get("additional"));
         } else {
             var failure = Assertions.assertThrows(DorisConnectorException.class,

@@ -21,6 +21,7 @@ import org.apache.doris.thrift.TDeltaLakeCommitData;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.commit.CommitFailedException;
@@ -126,6 +127,33 @@ abstract class DeltaLakeWriteTestBase {
     Snapshot withCommitter(Snapshot base, Committer committer) {
         return TableManager.loadSnapshot(location).atVersion(base.getVersion()).withCommitter(committer)
                 .build(runtime.engine);
+    }
+
+    // Simulate a remote writer adding a check to a table whose initial metadata is in v0.
+    void addRemoteCheck(long version, String sql) throws IOException {
+        ObjectNode protocol = (ObjectNode) actions(0, "protocol").get(0);
+        if (protocol.path("minWriterVersion").asInt() == 7) {
+            if (!latest().getProtocol().getWriterFeatures().contains("checkConstraints")) {
+                protocol.withArray("writerFeatures").add("checkConstraints");
+            }
+        } else if (protocol.path("minWriterVersion").asInt() < 3) {
+            protocol.put("minWriterVersion", 3);
+        }
+        ObjectNode metadata = (ObjectNode) actions(0, "metaData").get(0);
+        metadata.set("configuration", JSON.valueToTree(latest().getTableProperties()));
+        ((ObjectNode) metadata.get("configuration")).put("delta.constraints.valid", sql);
+        log(version, Map.of("protocol", protocol), Map.of("metaData", metadata));
+    }
+
+    Path v2Manifest(long version) throws IOException {
+        Path log = table.resolve("_delta_log");
+        JsonNode pointer = JSON.readTree(Files.readString(log.resolve("_last_checkpoint")));
+        String path = pointer.path("v2Checkpoint").path("path").asText();
+        if (pointer.get("version").asLong() != version || !path.startsWith(String.format("%020d.checkpoint.", version))
+                || !path.matches("[0-9]{20}[.]checkpoint[.][0-9a-f-]{36}[.](json|parquet)")) {
+            throw new IOException("Expected a UUID-named checkpoint for version " + version + ": " + pointer);
+        }
+        return log.resolve(path);
     }
 
     Path version(long number) {

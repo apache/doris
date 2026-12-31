@@ -170,14 +170,15 @@ final class DeltaLakeDdl {
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
+                    || DeltaKernelCompat.PROTECTION_BOUNDARY.equalsIgnoreCase(key)
                     || key.startsWith("delta.incommittimestampenablement")
                     || key.startsWith("delta.rowtracking.materialized") || key.startsWith("io.unitycatalog.")
                     || key.startsWith("__internal.")) {
                 throw new DorisConnectorException("Cannot set reserved Delta Lake table property: " + entry.getKey());
             }
-            if (key.startsWith("delta.constraints.")) {
-                throw new DorisConnectorException("Unsupported Delta Lake writer feature checkConstraints: "
-                        + entry.getKey());
+            if (DeltaLakeWriteRules.isCheckProperty(entry.getKey())) {
+                throw new DorisConnectorException("Cannot set Delta Lake CHECK constraints through table properties: "
+                        + entry.getKey() + ". Use a Delta writer that validates existing rows");
             }
             String property = entry.getKey();
             if (key.startsWith("delta.feature.")) {

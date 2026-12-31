@@ -265,6 +265,16 @@ class DeltaLakeDdlTest {
     }
 
     @Test
+    void rejectsChecksInCreatePropertiesRegardlessOfCase() {
+        for (String key : List.of("delta.constraints.p", "Delta.Constraints.Positive")) {
+            var request = table("t").properties(Map.of(key, "ID > 0")).build();
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeDdl.createSpec(request, false));
+            Assertions.assertTrue(error.getMessage().contains("CHECK constraints through table properties"));
+        }
+    }
+
+    @Test
     void rejectsNonDeltaPathsAndInvalidatesCachedTableOnDrop() throws Exception {
         try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
             metadata.createDatabase(null, "db", Map.of());

@@ -682,6 +682,146 @@ class DeltaLakeAlterTableTest {
         Assertions.assertEquals(upgraded.getMetadata().getConfiguration(), latest().getMetadata().getConfiguration());
     }
 
+    private void remoteCheck(Snapshot current, StructType schema, String key, String sql) throws IOException {
+        Map<String, String> properties = new java.util.HashMap<>(current.getTableProperties());
+        properties.put(key, sql);
+        var protocol = current.getProtocol();
+        var writers = new java.util.TreeSet<String>();
+        protocol.getImplicitlyAndExplicitlySupportedFeatures().forEach(f -> writers.add(f.featureName()));
+        writers.add("checkConstraints");
+        writers.add("invariants");
+        Map<String, Object> updated = new java.util.HashMap<>(Map.of("minReaderVersion",
+                protocol.getMinReaderVersion(), "minWriterVersion", 7, "writerFeatures", writers));
+        if (protocol.getMinReaderVersion() == 3) {
+            updated.put("readerFeatures", protocol.getReaderFeatures());
+        }
+        Path commit = DeltaLakeTestTables.commit(table, current.getVersion() + 1, DeltaKernelCompat.tableId(current),
+                schema, List.of(), updated, properties, null, null);
+        // The commit receipt can identify a competing metadata writer only by its transaction ID.
+        String info = new ObjectMapper().writeValueAsString(Map.of("commitInfo",
+                Map.of("txnId", java.util.UUID.randomUUID().toString(), "operation", "ADD CONSTRAINT")));
+        Files.writeString(commit, info + "\n" + Files.readString(commit));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void preservesAllRulesOnIndependentEditsAndProtectsTheirLogicalDependencies(String mode) throws Exception {
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(new ConnectorColumn("x", INT, "", true, "7"), column("g"), column("owner"),
+                        column("other"), column("checked")))
+                .properties(Map.of(MODE, mode)).generatedColumns(Map.of("g", "x + 1")).build());
+        var initial = latest();
+        String invariant = "{ \"expression\" : { \"expression\" : \"other > 0\" } }";
+        StructType schema = new StructType(initial.getSchema().fields().stream().map(field ->
+                List.of("g", "owner").contains(field.getName()) ? field.withNewMetadata(FieldMetadata.builder()
+                        .fromMetadata(field.getMetadata()).putString("delta.invariants", invariant).build()) : field)
+                .toList());
+        String key = "Delta.Constraints.MixedCase";
+        String sql = "G > 0 AND checked > 0";
+        remoteCheck(initial, schema, key, sql);
+        var handle = ddl.getTableHandle(null, "db", "table").orElseThrow();
+        ddl.addColumn(null, handle, column("spare"), null);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("owner"), "documented");
+        if ("none".equals(mode)) {
+            ddl.setTableProperties(null, handle, Map.of(MODE, "name"));
+        }
+        var mapped = latest();
+        ddl.setTableProperties(null, handle, Map.of("delta.enableTypeWidening", "true"));
+        ddl.modifyColumn(null, handle, new ConnectorColumn("spare", ConnectorType.of("BIGINT"), "", true, null), null);
+        var widened = latest();
+        ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "5"));
+        ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "5"));
+        var after = latest();
+        Assertions.assertEquals(widened.getSchema(), after.getSchema());
+        Assertions.assertFalse(after.getSchema().get("spare").getTypeChanges().isEmpty());
+        Assertions.assertTrue(initial.getProtocol().canUpgradeTo(after.getProtocol()));
+        Assertions.assertTrue(after.getProtocol().getWriterFeatures().containsAll(
+                List.of("checkConstraints", "invariants", "generatedColumns", "allowColumnDefaults", "typeWidening")));
+        Assertions.assertEquals("7", after.getSchema().get("x").getMetadata().getString("CURRENT_DEFAULT"));
+        Assertions.assertEquals("x + 1", after.getSchema().get("g").getMetadata()
+                .getString(DeltaLakeWriteRules.GENERATION));
+        for (String name : List.of("g", "owner")) {
+            var attrs = after.getSchema().get(name).getMetadata();
+            Assertions.assertEquals(invariant, attrs.getString("delta.invariants"));
+            Assertions.assertEquals(mapped.getSchema().get(name).getMetadata().getLong(ID), attrs.getLong(ID));
+            Assertions.assertEquals(mapped.getSchema().get(name).getMetadata().getString(PHYSICAL),
+                    attrs.getString(PHYSICAL));
+        }
+        for (String name : List.of("owner", "other", "checked", "g", "x")) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, name));
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.renameColumn(null, handle, name, "z"));
+            var wide = new ConnectorColumn(name, ConnectorType.of("BIGINT"), "", true, null);
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.modifyColumn(null, handle, wide, null));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () ->
+                ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "bad")));
+        Assertions.assertEquals(after.getVersion(), latest().getVersion());
+        ddl.renameColumn(null, handle, "spare", "unused");
+        ddl.dropColumn(null, handle, "unused");
+        Assertions.assertEquals(Map.of(key, sql), DeltaLakeWriteRules.checks(latest().getTableProperties()));
+    }
+
+    @Test
+    void editingUnrelatedStructChildrenKeepsTheTopLevelInvariant() throws Exception {
+        var parent = ConnectorType.structOf(Collections.singletonList("a"), List.of(INT));
+        ddl.createTable(null, ConnectorCreateTableRequest.builder().dbName("db").tableName("table")
+                .columns(List.of(column("x"), new ConnectorColumn("s", parent, "", true, null)))
+                .properties(Map.of(MODE, "name")).build());
+        var initial = latest();
+        var owner = initial.getSchema().get("s");
+        String json = "{\"expression\":{\"expression\":\"x > 0\"}}";
+        var schema = new StructType().add(initial.getSchema().get("x")).add(owner.withNewMetadata(
+                FieldMetadata.builder().fromMetadata(owner.getMetadata()).putString("delta.invariants", json).build()));
+        remoteCheck(initial, schema, "delta.constraints.valid", "x < 100");
+        var handle = ddl.getTableHandle(null, "db", "table").orElseThrow();
+        var path = ConnectorColumnPath.of(List.of("s", "b"));
+        ddl.addNestedColumn(null, handle, path, column("b"), null);
+        ddl.renameNestedColumn(null, handle, path, "c");
+        Assertions.assertEquals(json, latest().getSchema().get("s").getMetadata().getString("delta.invariants"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, "s"));
+        Assertions.assertEquals(3, latest().getVersion());
+    }
+
+    @Test
+    void untranslatableCheckBlocksDestructiveEditsButSurvivesMetadataOnlyChanges() throws Exception {
+        var handle = create(Map.of(MODE, "name"), false);
+        Snapshot initial = latest();
+        remoteCheck(initial, initial.getSchema(), "delta.constraints.valid", "Key IN (1, 2)");
+        ddl.addColumn(null, handle, column("spare"), null);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("Key"), "updated");
+        ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "5"));
+        var before = latest();
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, "spare"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.renameColumn(null, handle, "Part", "p"));
+        var failure = Assertions.assertThrows(DorisConnectorException.class, () ->
+                ddl.setTableProperties(null, handle, Map.of("DELTA.CONSTRAINTS.NEW", "Key > 0")));
+        Assertions.assertTrue(failure.getMessage().contains("CHECK constraints through table properties"));
+        Assertions.assertEquals(before.getVersion(), latest().getVersion());
+        Assertions.assertEquals("Key IN (1, 2)", latest().getTableProperties().get("delta.constraints.valid"));
+    }
+
+    @Test
+    void concurrentCheckAdditionIsSeenBeforeRetryingADrop() {
+        create(Map.of(MODE, "name"), false);
+        var target = DeltaKernelCompat.AlterTarget.filesystem(engine, table.toString(),
+                DeltaKernelCompat.tableId(latest()));
+        AtomicInteger attempts = new AtomicInteger();
+        var failure = Assertions.assertThrows(DorisConnectorException.class, () ->
+                DeltaKernelCompat.editExistingSchema(target, snapshot -> {
+                    int attempt = attempts.incrementAndGet();
+                    DeltaLakeColumnDependencies.checkChange(snapshot, ConnectorColumnPath.of("Part"));
+                    if (attempt == 1) {
+                        Assertions.assertDoesNotThrow(() ->
+                                remoteCheck(snapshot, snapshot.getSchema(), "delta.constraints.c", "Part > 0"));
+                    }
+                    return new StructType().add(snapshot.getSchema().get("Key"));
+                }));
+        Assertions.assertTrue(failure.getMessage().contains("delta.constraints.c"), failure::getMessage);
+        Assertions.assertEquals(2, attempts.get());
+        Assertions.assertEquals(1L, latest().getVersion());
+        Assertions.assertNotNull(latest().getSchema().get("Part"));
+    }
+
     @Test
     void generatedDependenciesAreCheckedOnEachAttempt() {
         var handle = generatedTable("name");
@@ -689,7 +829,7 @@ class DeltaLakeAlterTableTest {
                 DeltaKernelCompat.tableId(latest()));
         AtomicInteger attempts = new AtomicInteger();
         DeltaKernelCompat.editExistingSchema(target, snapshot -> {
-            DeltaLakeColumnDependencies.checkChange(snapshot.getSchema(), ConnectorColumnPath.of("spare"));
+            DeltaLakeColumnDependencies.checkChange(snapshot, ConnectorColumnPath.of("spare"));
             if (attempts.incrementAndGet() == 1) {
                 ddl.setTableProperties(null, handle, Map.of("delta.checkpointInterval", "19"));
             }
