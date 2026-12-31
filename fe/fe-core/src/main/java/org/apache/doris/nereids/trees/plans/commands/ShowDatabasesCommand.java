@@ -28,6 +28,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -104,7 +105,8 @@ public class ShowDatabasesCommand extends ShowCommand {
         }
     }
 
-    private ShowResultSet execute(ConnectContext ctx, StmtExecutor executor, String whereClause) {
+    private ShowResultSet execute(ConnectContext ctx, StmtExecutor executor, String whereClause)
+            throws UserException {
         List<AliasInfo> selectList = new ArrayList<>();
         selectList.add(AliasInfo.of(ORI_DB_COL, DB_COL));
 
