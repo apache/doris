@@ -53,6 +53,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.spm.placeholder.SpmAliasCall;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -118,6 +119,7 @@ import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.thrift.TDictFunction;
 
 import com.google.common.collect.ImmutableList;
@@ -151,6 +153,14 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
      */
     public static Expr translate(Expression expression, PlanTranslatorContext context) {
         return expression.accept(INSTANCE, context);
+    }
+
+    @Override
+    public Expr visit(Expression expression, PlanTranslatorContext context) {
+        if (expression instanceof SpmAliasCall) {
+            throw new IllegalStateException("SPM capture-only ALIAS invocation reached execution translation");
+        }
+        return super.visit(expression, context);
     }
 
     @Override
@@ -306,7 +316,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
             List<Expr> inList = inPredicate.getOptions().stream()
                     .map(e -> translate(e, context))
                     .collect(Collectors.toList());
-            boolean allConstant = inPredicate.getOptions().stream().allMatch(Expression::isConstant);
+            boolean allConstant = inPredicate.getOptions().stream()
+                    .allMatch(ExpressionUtils::isUnparameterizedConstant);
             org.apache.doris.analysis.InPredicate in = new org.apache.doris.analysis.InPredicate(
                     inPredicate.getCompareExpr().accept(this, context),
                     inList, true, allConstant, inPredicate.nullable());
@@ -484,7 +495,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         List<Expr> inList = inPredicate.getOptions().stream()
                 .map(e -> e.accept(this, context))
                 .collect(Collectors.toList());
-        boolean allConstant = inPredicate.getOptions().stream().allMatch(Expression::isConstant);
+        boolean allConstant = inPredicate.getOptions().stream()
+                .allMatch(ExpressionUtils::isUnparameterizedConstant);
         org.apache.doris.analysis.InPredicate in = new org.apache.doris.analysis.InPredicate(
                 inPredicate.getCompareExpr().accept(this, context),
                 inList, false, allConstant, inPredicate.nullable());

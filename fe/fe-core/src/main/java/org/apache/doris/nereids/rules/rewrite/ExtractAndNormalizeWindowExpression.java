@@ -75,7 +75,7 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                         ImmutableList.Builder<Expression> nonLiteralPartitionKeys =
                                 ImmutableList.builderWithExpectedSize(windowExpression.getPartitionKeys().size());
                         for (Expression partitionKey : windowExpression.getPartitionKeys()) {
-                            if (!partitionKey.isConstant()) {
+                            if (!ExpressionUtils.isUnparameterizedConstant(partitionKey)) {
                                 nonLiteralPartitionKeys.add(partitionKey);
                             }
                         }
@@ -83,7 +83,7 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                         ImmutableList.Builder<OrderExpression> nonLiteralOrderExpressions =
                                 ImmutableList.builderWithExpectedSize(windowExpression.getOrderKeys().size());
                         for (OrderExpression orderExpr : windowExpression.getOrderKeys()) {
-                            if (!orderExpr.getOrderKey().getExpr().isConstant()) {
+                            if (!ExpressionUtils.isUnparameterizedConstant(orderExpr.getOrderKey().getExpr())) {
                                 nonLiteralOrderExpressions.add(orderExpr);
                             }
                         }
@@ -173,9 +173,10 @@ public class ExtractAndNormalizeWindowExpression extends OneRewriteRuleFactory i
                     return Stream.concat(
                             collects.stream().flatMap(windowExpression ->
                                     windowExpression.getExpressionsInWindowSpec().stream()
-                                    // constant arguments may in WindowFunctions(e.g. Lead, Lag)
-                                    // which shouldn't be pushed down
-                                    .filter(expr -> !expr.isConstant())
+                                    // Keep constant LAG/NTILE arguments in the function. Parameterized
+                                    // partition and order keys still need their input projections.
+                                    .filter(expr -> windowExpression.getFunction().children().contains(expr)
+                                            ? !expr.isConstant() : !ExpressionUtils.isUnparameterizedConstant(expr))
                             ),
                             inputSlots.stream()
                     ).distinct();

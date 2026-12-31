@@ -17,13 +17,18 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
@@ -39,6 +44,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -76,6 +82,22 @@ public class PushDownFilterThroughJoinTest implements MemoPatternMatchSupported 
         testRight(JoinType.ASOF_RIGHT_OUTER_JOIN);
         testRight(JoinType.RIGHT_SEMI_JOIN);
         testRight(JoinType.RIGHT_ANTI_JOIN);
+    }
+
+    @Test
+    public void testCrossMarkJoinKeepsBuildFilterAboveJoin() {
+        MarkJoinSlotReference mark = new MarkJoinSlotReference("m");
+        LogicalJoin<LogicalPlan, LogicalPlan> join = new LogicalJoin<>(JoinType.CROSS_JOIN,
+                ImmutableList.of(), ImmutableList.of(), new DistributeHint(DistributeType.NONE),
+                Optional.of(mark), rStudent, rScore, new JoinReorderContext());
+        Expression build = new GreaterThan(rScore.getOutput().get(1), Literal.of(0));
+        Expression probe = new GreaterThan(rStudent.getOutput().get(1), Literal.of(0));
+        LogicalPlan plan = new LogicalPlanBuilder(join).filter(ImmutableSet.of(build, probe)).build();
+        PlanChecker.from(connectContext, plan)
+                .applyTopDown(PushDownFilterThroughJoin.INSTANCE, new PushFilterInsideJoin())
+                .matchesFromRoot(logicalFilter(logicalJoin(logicalFilter(logicalOlapScan()), logicalOlapScan())
+                        .when(LogicalJoin::isMarkJoin))
+                        .when(filter -> filter.getConjuncts().equals(ImmutableSet.of(build))));
     }
 
     private void testLeft(JoinType joinType) {

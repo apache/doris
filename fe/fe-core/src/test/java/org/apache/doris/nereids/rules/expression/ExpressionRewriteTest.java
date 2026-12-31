@@ -29,9 +29,13 @@ import org.apache.doris.nereids.rules.expression.rules.SimplifyComparisonPredica
 import org.apache.doris.nereids.rules.expression.rules.SimplifyConflictCompound;
 import org.apache.doris.nereids.rules.expression.rules.SimplifyNotExprRule;
 import org.apache.doris.nereids.rules.expression.rules.SimplifyRange;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.CharLiteral;
@@ -56,6 +60,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -493,5 +499,26 @@ class ExpressionRewriteTest extends ExpressionRewriteTestHelper {
         assertRewriteAfterTypeCoercion("TA in (TB, TC, TB)", "TA = TB or TA = TC");
         assertRewriteAfterTypeCoercion("TA in (3, 2, 1, TB, TC, TB)", "TA in (3, 2, 1) or TA = TB or TA = TC");
         assertRewriteAfterTypeCoercion("IA in (1 + 2, 2 + 3, 3 + TB)", "IA in (cast(1 + 2 as int), cast(2 + 3 as int)) or IA = cast(3 + TB as int)");
+    }
+
+    @Test
+    public void testInPredicateKeepsMixedPlaceholderList() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(
+                bottomUp(InPredicateExtractNonConstant.INSTANCE, InPredicateToEqualToRule.INSTANCE)));
+        InPredicate in = (InPredicate) typeCoercion(replaceUnboundSlot(
+                PARSER.parseExpression("IA in (1, TB)"), Maps.newHashMap()));
+        SpmConstVar marker = SpmConstVar.of(1L, new IntegerLiteral(1));
+        InPredicate mixed = new InPredicate(in.getCompareExpr(), List.of(marker, in.getOptions().get(1)));
+        SpmConstList list = SpmConstList.of(1L, List.of(new IntegerLiteral(1), new IntegerLiteral(2)));
+        InPredicate single = new InPredicate(in.getCompareExpr(), List.of(list));
+
+        // A single list marker can expand to multiple options. Keep the original coercion group in both cases.
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Assertions.assertEquals(mixed, executor.rewrite(mixed, context));
+            Assertions.assertEquals(single, executor.rewrite(single, context));
+        }
+        Assertions.assertNotEquals(mixed, executor.rewrite(mixed, context));
+        Assertions.assertInstanceOf(EqualTo.class, executor.rewrite(single, context));
     }
 }

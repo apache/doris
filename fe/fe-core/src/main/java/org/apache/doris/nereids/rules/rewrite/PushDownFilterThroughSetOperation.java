@@ -21,6 +21,8 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMCaptureRules;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -79,7 +81,8 @@ public class PushDownFilterThroughSetOperation extends OneRewriteRuleFactory {
                 Set<Expression> pushableConjuncts;
                 Set<Expression> keptAboveConjuncts;
                 boolean allConjunctsPushable;
-                if (canPushVolatileExpr) {
+                boolean freeze = SPMOptimizer.isCaptureInProgress();
+                if (canPushVolatileExpr && !freeze) {
                     pushableConjuncts = origFilter.getConjuncts();
                     keptAboveConjuncts = ImmutableSet.of();
                     allConjunctsPushable = true;
@@ -87,7 +90,8 @@ public class PushDownFilterThroughSetOperation extends OneRewriteRuleFactory {
                     pushableConjuncts = new LinkedHashSet<>();
                     Set<Expression> kept = new LinkedHashSet<>();
                     for (Expression c : origFilter.getConjuncts()) {
-                        if (c.containsVolatileOrNoneMovableExpression()) {
+                        if (c.containsVolatileOrNoneMovableExpression()
+                                || (freeze && !SPMCaptureRules.canPushThroughSetOperation(c, setOperation))) {
                             kept.add(c);
                         } else {
                             pushableConjuncts.add(c);

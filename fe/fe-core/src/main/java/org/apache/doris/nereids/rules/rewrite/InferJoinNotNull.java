@@ -55,8 +55,7 @@ public class InferJoinNotNull extends OneRewriteRuleFactory {
                 Set<Expression> conjuncts = new LinkedHashSet<>();
                 conjuncts.addAll(join.getHashJoinConjuncts());
                 conjuncts.addAll(join.getOtherJoinConjuncts());
-                Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(
-                        conjuncts, ctx.cascadesContext);
+                Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(conjuncts, ctx.cascadesContext);
 
                 Plan left = join.left();
                 Plan right = join.right();

@@ -50,8 +50,8 @@ public class EliminateOuterJoin extends OneRewriteRuleFactory {
         ).thenApply(ctx -> {
             LogicalJoin<Plan, Plan> join = ctx.root.child();
 
-            Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(
-                    ctx.root.getConjuncts(), join.getNullableSideOutput(), ctx.cascadesContext);
+            Set<Slot> notNullSlots = ExpressionUtils.inferNotNullSlots(ctx.root.getConjuncts(),
+                    join.getNullableSideOutput(), ctx.cascadesContext);
             boolean canFilterLeftNull = Utils.isIntersecting(join.left().getOutputSet(), notNullSlots);
             boolean canFilterRightNull = Utils.isIntersecting(join.right().getOutputSet(), notNullSlots);
             if (!canFilterRightNull && !canFilterLeftNull) {

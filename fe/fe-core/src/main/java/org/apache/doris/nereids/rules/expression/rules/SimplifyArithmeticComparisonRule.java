@@ -91,8 +91,8 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
         );
     }
 
-    /** simplify */
-    public static Expression simplify(ComparisonPredicate comparison, ExpressionRewriteContext context) {
+    /** Without a planner context (statistics only), evaluate constants locally on the FE. */
+    public static Expression simplify(ComparisonPredicate comparison, @Nullable ExpressionRewriteContext context) {
         if (!couldRearrange(comparison)) {
             return comparison;
         }
@@ -135,11 +135,13 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
     }
 
     private static @Nullable List<Expression> tryRearrangeChildren(Expression left, Expression right,
-            ExpressionRewriteContext context) throws Exception {
+            @Nullable ExpressionRewriteContext context) throws Exception {
         if (!left.child(1).isConstant()) {
             throw new RuntimeException(String.format("Expected literal when arranging children for Expr %s", left));
         }
-        ComparableLiteral leftLiteral = (ComparableLiteral) FoldConstantRule.evaluate(left.child(1), context);
+        ComparableLiteral leftLiteral = (ComparableLiteral) (context == null
+                ? FoldConstantRuleOnFE.evaluateWithoutContext(left.child(1))
+                : FoldConstantRule.evaluate(left.child(1), context));
         Expression leftExpr = left.child(0);
 
         Class<? extends Expression> oppositeOperator = REARRANGEMENT_MAP.get(left.getClass());
@@ -151,8 +153,9 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
             // become d < days_add(MAX, 1). Check the inverse on FE before accepting the rewrite.
             // NULL and expressions that cannot fold are not valid date boundaries. This also
             // excludes a boundary supplied by a column, which can contain MAX at execution time.
-            newChild = FoldConstantRuleOnFE.evaluate(
-                    TypeCoercionUtils.processBoundFunction((BoundFunction) newChild), context);
+            newChild = TypeCoercionUtils.processBoundFunction((BoundFunction) newChild);
+            newChild = context == null ? FoldConstantRuleOnFE.evaluateWithoutContext(newChild)
+                    : FoldConstantRuleOnFE.evaluate(newChild, context);
             if (!(newChild instanceof DateLiteral)) {
                 return null;
             }

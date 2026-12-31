@@ -19,6 +19,8 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.OrderKey;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Subtract;
@@ -316,7 +318,11 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
      */
     @Override
     public FirstOrLastValue visitFirstValue(FirstValue firstValue, Void ctx) {
-        FirstOrLastValue.checkSecondParameter(firstValue);
+        FirstOrLastValue.checkSecondParameter((FirstOrLastValue) SPMOptimizer.forPostRewriteCheck(firstValue));
+        // Defer flag-dependent frame normalization and removal of FALSE until the caller rebinds.
+        if (firstValue.arity() == 2 && firstValue.child(1).containsType(SpmConstVar.class)) {
+            return firstValue;
+        }
         if (2 == firstValue.arity()) {
             if (firstValue.child(1).equals(BooleanLiteral.TRUE)) {
                 return firstValue;
@@ -352,7 +358,7 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
     @Override
     public FirstOrLastValue visitLastValue(LastValue lastValue, Void ctx) {
-        FirstOrLastValue.checkSecondParameter(lastValue);
+        FirstOrLastValue.checkSecondParameter((FirstOrLastValue) SPMOptimizer.forPostRewriteCheck(lastValue));
         if (2 == lastValue.arity() && lastValue.child(1).equals(BooleanLiteral.FALSE)) {
             lastValue = (LastValue) lastValue.withChildren(lastValue.child(0));
             windowExpression = windowExpression.withFunction(lastValue);
@@ -435,7 +441,7 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
     @Override
     public NthValue visitNthValue(NthValue nthValue, Void ctx) {
-        NthValue.checkSecondParameter(nthValue);
+        NthValue.checkSecondParameter((NthValue) SPMOptimizer.forPostRewriteCheck(nthValue));
         return nthValue;
     }
 

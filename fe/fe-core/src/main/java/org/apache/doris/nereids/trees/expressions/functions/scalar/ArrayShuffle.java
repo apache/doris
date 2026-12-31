@@ -19,6 +19,8 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
@@ -84,7 +86,8 @@ public class ArrayShuffle extends UniqueFunction
     @Override
     public boolean foldable() {
         // Only NULL propagation is safe; non-NULL permutations depend on the input block.
-        return ExpressionUtils.hasNullLiteral(getArguments());
+        return ExpressionUtils.hasNullLiteral(getArguments())
+                && !containsType(SpmConstVar.class, SpmConstList.class);
     }
 
     @Override

@@ -29,12 +29,14 @@ import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -372,6 +374,34 @@ class PullUpJoinFromUnionAllTest {
                 .getPlan();
 
         Assertions.assertInstanceOf(LogicalUnion.class, rewritten);
+    }
+
+    @Test
+    void preserveEachHintedBranchEvenWithIdenticalHints() {
+        for (DistributeType first : DistributeType.values()) {
+            for (DistributeType second : DistributeType.values()) {
+                for (boolean commonOnLeft : List.of(false, true)) {
+                    LogicalUnion input = union(hintedBranch(41, first, false), hintedBranch(42, second, commonOnLeft));
+                    Plan rewritten = PlanChecker.from(MemoTestUtils.createConnectContext(), input)
+                            .applyTopDown(new PullUpJoinFromUnionAll()).getPlan();
+                    if (first == DistributeType.NONE && second == DistributeType.NONE) {
+                        Assertions.assertInstanceOf(LogicalProject.class, rewritten);
+                    } else {
+                        Assertions.assertInstanceOf(LogicalUnion.class, rewritten);
+                    }
+                }
+            }
+        }
+    }
+
+    private LogicalProject<Plan> hintedBranch(long id, DistributeType type, boolean commonOnLeft) {
+        LogicalOlapScan common = newScan(40, "common");
+        LogicalOlapScan other = newScan(id, "other_" + id);
+        Expression condition = new EqualTo(common.getOutput().get(0), other.getOutput().get(0));
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.INNER_JOIN, ImmutableList.of(condition),
+                ImmutableList.of(), new DistributeHint(type), commonOnLeft ? common : other,
+                commonOnLeft ? other : common, null);
+        return outputProject(join, "x", common.getOutput().get(0), "y", other.getOutput().get(1));
     }
 
     private static LogicalOlapScan newScan(long tableId, String tableName) {

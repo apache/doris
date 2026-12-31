@@ -25,6 +25,8 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -53,6 +55,8 @@ import org.apache.doris.thrift.TStorageType;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 class EliminateNotNullTest implements MemoPatternMatchSupported {
     private static final String SCAN_COLUMN = "nullable_col";
@@ -72,6 +76,28 @@ class EliminateNotNullTest implements MemoPatternMatchSupported {
         PlanChecker.from(MemoTestUtils.createConnectContext(), plan)
                 .applyTopDown(new EliminateNotNull())
                 .matches(logicalFilter().when(filter -> filter.getConjuncts().size() == 1));
+    }
+
+    @Test
+    void testCaptureUsesPredicateProofButNotSlotNullability() {
+        SlotReference derived = new SlotReference("derived", IntegerType.INSTANCE, false);
+        LogicalOneRowRelation input = new LogicalOneRowRelation(new RelationId(2), ImmutableList.of(slot, derived));
+        Expression comparison = new EqualTo(slot, SpmConstVar.of(1, Literal.of(1)));
+        Expression independent = new Not(new IsNull(derived));
+        LogicalPlan plan = new LogicalPlanBuilder(input)
+                .filter(ImmutableSet.of(comparison, new Not(new IsNull(slot)), independent))
+                .build();
+
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            PlanChecker.from(MemoTestUtils.createConnectContext(), plan)
+                    .applyTopDown(new EliminateNotNull())
+                    .matches(logicalFilter().when(filter ->
+                            filter.getConjuncts().equals(ImmutableSet.of(comparison, independent))));
+        }
+        PlanChecker.from(MemoTestUtils.createConnectContext(), plan)
+                .applyTopDown(new EliminateNotNull())
+                .matches(logicalFilter().when(filter -> filter.getConjuncts().equals(ImmutableSet.of(comparison))));
     }
 
     @Test

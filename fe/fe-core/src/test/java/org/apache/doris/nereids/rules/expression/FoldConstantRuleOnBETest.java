@@ -23,6 +23,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnBE;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -34,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbParse;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
@@ -162,6 +164,22 @@ class FoldConstantRuleOnBETest extends ExpressionRewriteTestHelper {
             Assertions.assertTrue(expression.isConstant());
             Assertions.assertTrue(collectConstants(expression).isEmpty(), expression.toSql());
         }
+    }
+
+    @Test
+    void testFoldSiblingWithoutUpdatingSpmPayload() {
+        Expression payload = new Cast(new IntegerLiteral(1), BigIntType.INSTANCE);
+        SpmConstVar marker = SpmConstVar.of(1, payload);
+        Expression root = new Add(marker, payload);
+        Assertions.assertTrue(root.isConstant());
+        Assertions.assertEquals(List.of(payload), collectConstants(root));
+        // The sibling also occurs inside the marker. Only the sibling may be replaced.
+        BigIntLiteral result = new BigIntLiteral(1);
+        Expression replaced = Deencapsulation.invoke(FoldConstantRuleOnBE.class, "replace",
+                root, ImmutableMap.of("1", payload), ImmutableMap.of("1", result));
+        Assertions.assertSame(marker, replaced.child(0));
+        Assertions.assertSame(payload, marker.getValue());
+        Assertions.assertSame(result, replaced.child(1));
     }
 
     @Test

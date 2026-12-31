@@ -20,6 +20,8 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
@@ -93,6 +95,11 @@ public class PercentileReservoir extends NullableAggregateFunction
     @Override
     public Expression rewriteWhenAnalyze() {
         Expression levelArgument = getArgument(1);
+        // Both legality checks validate the creation value. Materialize the level only on replay,
+        // otherwise replacing it with a DOUBLE literal here would discard the caller's parameter.
+        if (SPMOptimizer.isCaptureInProgress() && levelArgument.containsType(SpmConstVar.class)) {
+            return this;
+        }
         Literal level = checkLevel(levelArgument);
         return withChildren(ImmutableList.of(getArgument(0),
                 levelArgument.nullable() && !level.nullable() ? new Nullable(level) : level));

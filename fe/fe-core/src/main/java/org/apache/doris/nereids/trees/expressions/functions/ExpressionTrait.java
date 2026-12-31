@@ -19,6 +19,8 @@ package org.apache.doris.nereids.trees.expressions.functions;
 
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.UnboundException;
+import org.apache.doris.nereids.spm.placeholder.SpmConstList;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.VolatileExpression;
@@ -98,7 +100,8 @@ public interface ExpressionTrait extends TreeNode<Expression> {
      * you should use Expression::containsVolatileExpression instead.
      */
     default boolean foldable() {
-        return true;
+        // A parameter is constant within one execution, but its value belongs to the caller.
+        return !containsType(SpmConstVar.class, SpmConstList.class);
     }
 
     /**

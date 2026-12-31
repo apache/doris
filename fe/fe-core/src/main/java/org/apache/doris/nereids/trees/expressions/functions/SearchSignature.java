@@ -202,7 +202,7 @@ public class SearchSignature {
             if (finalType == null) {
                 finalType = DecimalV3Type.forType(arguments.get(i).getDataType());
             } else {
-                Expression arg = arguments.get(i);
+                Expression arg = TypeCoercionUtils.forTypeInference(arguments.get(i));
                 if (arg.isNullLiteral()) {
                     // do nothing
                 } else if (arg.isLiteral() && arg.getDataType().isIntegralType()) {

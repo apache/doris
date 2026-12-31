@@ -24,6 +24,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.rewrite.ExistsApplyToJoin;
+import org.apache.doris.nereids.rules.rewrite.FindHashConditionForJoin;
 import org.apache.doris.nereids.rules.rewrite.InApplyToJoin;
 import org.apache.doris.nereids.rules.rewrite.MergeProjectable;
 import org.apache.doris.nereids.rules.rewrite.PullUpCorrelatedFilterUnderApplyAggregateProject;
@@ -35,6 +36,7 @@ import org.apache.doris.nereids.rules.rewrite.UnCorrelatedApplyProjectFilter;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -292,6 +294,22 @@ public class AnalyzeWhereSubqueryTest extends TestWithFeService implements MemoP
                             .when(join -> join.getOtherJoinConjuncts().get(0).containsType(GreaterThanEqual.class))
                             .when(join -> join.getOtherJoinConjuncts().get(0).containsType(BitmapContains.class))
                             .when(join -> join.getOtherJoinConjuncts().get(0).containsType(If.class)));
+        }
+    }
+
+    @Test
+    public void testProjectedInMaterializesVolatileProbe() {
+        for (String operator : ImmutableList.of("in", "not in")) {
+            PlanChecker.from(connectContext)
+                    .analyze("select random() " + operator + " (select k1 from t6) from t7")
+                    .applyBottomUp(new InApplyToJoin())
+                    .applyTopDown(new FindHashConditionForJoin())
+                    .matches(logicalJoin(
+                            logicalProject().when(project -> project.getProjects().stream()
+                                    .filter(Expression::containsVolatileExpression).count() == 1), any())
+                            .when(join -> join.getMarkJoinConjuncts().size() == 1)
+                            .when(join -> !join.getMarkJoinConjuncts().get(0).containsVolatileExpression())
+                            .when(join -> join.getMarkJoinConjuncts().get(0).getInputSlots().size() == 2));
         }
     }
 

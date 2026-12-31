@@ -19,6 +19,8 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullIgnoringAggregateFunction;
@@ -68,7 +70,18 @@ public final class EliminateAggCaseWhen extends OneRewriteRuleFactory {
                 // only If expression is needed to process cause CaseWhenToIf have already changed case when to if
                 if (aggFun.getArgument(0) instanceof If) {
                     If anIf = (If) aggFun.getArgument(0);
-                    if (!(anIf.getArgument(2) instanceof NullLiteral)) {
+                    Expression otherwise = anIf.getFalseValue();
+                    if (SPMOptimizer.isCaptureInProgress()) {
+                        if (anIf.containsVolatileOrNoneMovableExpression()) {
+                            return null;
+                        }
+                        // CASE without ELSE has a protected coercion of bare NULL. An explicit
+                        // CAST or a user placeholder must still be present when the plan is replayed.
+                        if (otherwise instanceof Cast && ((Cast) otherwise).isSpmImplicitCoercion()) {
+                            otherwise = ((Cast) otherwise).getSpmCoercionOperand();
+                        }
+                    }
+                    if (!(otherwise instanceof NullLiteral)) {
                         return null;
                     }
                     Expression operand = anIf.getArgument(0);

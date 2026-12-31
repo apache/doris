@@ -242,7 +242,7 @@ public abstract class AbstractPhysicalJoin<
     @Override
     public List<Slot> computeOutput() {
         return ImmutableList.<Slot>builder()
-                .addAll(JoinUtils.getJoinOutput(joinType, left(), right()))
+                .addAll(JoinUtils.getJoinOutput(joinType, left(), right(), false, isMarkJoin()))
                 .addAll(isMarkJoin()
                         ? ImmutableList.of(markJoinSlotReference.get()) : ImmutableList.of())
                 .build();

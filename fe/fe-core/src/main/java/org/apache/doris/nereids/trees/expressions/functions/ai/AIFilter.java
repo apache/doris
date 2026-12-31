@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
@@ -47,7 +48,8 @@ public class AIFilter extends AIFunction {
      * constructor with 1 argument.
      */
     public AIFilter(Expression arg) {
-        this(new StringLiteral(getResourceName()), arg);
+        super(ScalarFunctionParams.withImplicitArguments("ai_filter", 1,
+                new StringLiteral(getResourceName()), arg));
     }
 
     /**
@@ -57,10 +59,17 @@ public class AIFilter extends AIFunction {
         super("ai_filter", arg0, arg1);
     }
 
+    private AIFilter(ScalarFunctionParams params) {
+        super(params);
+    }
+
     @Override
     public AIFilter withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
                 "AI_FILTER only accepts 1 or 2 arguments");
+        if (getSpmOriginalArity() > 0 && children.size() == getMaxArgsNum()) {
+            return new AIFilter(getFunctionParams(children));
+        }
         if (children.size() == 1) {
             return new AIFilter(new StringLiteral(getResourceName()),
                     children.get(0));

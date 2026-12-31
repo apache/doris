@@ -306,7 +306,7 @@ public class LogicalJoin<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYPE extends 
     @Override
     public List<Slot> computeOutput() {
         return ImmutableList.<Slot>builder()
-                .addAll(JoinUtils.getJoinOutput(joinType, left(), right()))
+                .addAll(JoinUtils.getJoinOutput(joinType, left(), right(), false, isMarkJoin()))
                 .addAll(isMarkJoin()
                         ? ImmutableList.of(markJoinSlotReference.get()) : ImmutableList.of())
                 .build();
@@ -314,7 +314,7 @@ public class LogicalJoin<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYPE extends 
 
     @Override
     public List<Slot> computeAsteriskOutput() {
-        List<Slot> output = Lists.newArrayList(JoinUtils.getJoinOutput(joinType, left(), right(), true));
+        List<Slot> output = Lists.newArrayList(JoinUtils.getJoinOutput(joinType, left(), right(), true, isMarkJoin()));
         if (isMarkJoin()) {
             output.add(markJoinSlotReference.get());
         }

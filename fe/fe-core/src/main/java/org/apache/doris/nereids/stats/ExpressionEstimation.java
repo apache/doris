@@ -20,6 +20,7 @@ package org.apache.doris.nereids.stats;
 import org.apache.doris.analysis.NumericLiteralExpr;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.spm.placeholder.SpmAliasCall;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -145,6 +146,9 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visit(Expression expr, Statistics context) {
+        if (expr instanceof SpmAliasCall) {
+            return ColumnStatistic.createUnknownByDataType(expr.getDataType());
+        }
         ColumnStatistic stats = context.findColumnStatistics(expr);
         if (stats != null) {
             return stats;

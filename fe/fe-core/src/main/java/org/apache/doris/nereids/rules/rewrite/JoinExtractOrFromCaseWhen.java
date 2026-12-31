@@ -22,6 +22,8 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.SPMCaptureRules;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -158,7 +160,8 @@ public class JoinExtractOrFromCaseWhen implements RewriteRuleFactory {
             AtomicReference<Pair<Expression, Integer>> leastOrExpandCondRef) {
         Set<Slot> leftSlots = join.left().getOutputSet();
         Set<Slot> rightSlots = join.right().getOutputSet();
-        if (!isConditionNeedRewrite(expr, leftSlots, rightSlots)) {
+        if (!isConditionNeedRewrite(expr, leftSlots, rightSlots)
+                || (SPMOptimizer.isCaptureInProgress() && !SPMCaptureRules.canExtractJoinBranches(join, expr))) {
             return;
         }
         List<Integer> containsLeftSlotChildIndexes = Lists.newArrayList();

@@ -215,7 +215,9 @@ public class AddMinMax implements ExpressionPatternRuleFactory, ValueDescVisitor
         Expression replaceOriginExpr = replaceCmpMinMax(expr, Sets.newHashSet(addExprs));
 
         addExprs.add(0, replaceOriginExpr);
-        Expression result = FoldConstantRuleOnFE.evaluate(ExpressionUtils.and(addExprs), context);
+        Expression combined = ExpressionUtils.and(addExprs);
+        Expression result = context == null ? FoldConstantRuleOnFE.evaluateWithoutContext(combined)
+                : FoldConstantRuleOnFE.evaluate(combined, context);
         if (result.equals(expr)) {
             return expr;
         }

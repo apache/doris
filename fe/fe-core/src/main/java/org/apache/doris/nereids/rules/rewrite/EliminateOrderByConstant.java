@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -37,7 +38,7 @@ public class EliminateOrderByConstant extends OneRewriteRuleFactory {
             ImmutableList.Builder<OrderKey> orderKeysWithoutConstBuilder
                     = ImmutableList.builderWithExpectedSize(orderKeys.size());
             for (OrderKey orderKey : orderKeys) {
-                if (!orderKey.getExpr().isConstant()) {
+                if (!ExpressionUtils.isUnparameterizedConstant(orderKey.getExpr())) {
                     orderKeysWithoutConstBuilder.add(orderKey);
                 }
             }

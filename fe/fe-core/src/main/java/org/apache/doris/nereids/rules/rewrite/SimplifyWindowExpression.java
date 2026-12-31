@@ -21,6 +21,8 @@ import org.apache.doris.nereids.annotation.DependsRules;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMCaptureRules;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -83,11 +85,18 @@ public class SimplifyWindowExpression extends OneRewriteRuleFactory {
             // after normalize window, partition key must be slot
             List<Slot> partitionSlots = (List<Slot>) (List) windowExpression.getPartitionKeys();
             Set<Slot> partitionSlotSet = new HashSet<>(partitionSlots);
+            Expression function = windowExpression.getFunction();
+            if (SPMOptimizer.isCaptureInProgress()
+                    && (!(function instanceof BoundFunction)
+                            || !REWRRITE_TO_CONST_WINDOW_FUNCTIONS.contains(((BoundFunction) function).getName())
+                            || !SPMCaptureRules.groupedByPartition(window.child(), partitionSlotSet))) {
+                remainWindowExpression.add(expr);
+                continue;
+            }
             if (!window.getLogicalProperties().getTrait().isUnique(partitionSlotSet)) {
                 remainWindowExpression.add(expr);
                 continue;
             }
-            Expression function = windowExpression.getFunction();
             if (function instanceof BoundFunction) {
                 BoundFunction boundFunction = (BoundFunction) function;
                 String name = ((BoundFunction) function).getName();

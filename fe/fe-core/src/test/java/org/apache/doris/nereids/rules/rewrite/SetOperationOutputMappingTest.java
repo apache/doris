@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -29,6 +31,7 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -62,6 +65,23 @@ class SetOperationOutputMappingTest extends TestWithFeService implements MemoPat
     @Override
     protected void runBeforeEach() throws Exception {
         StatementScopeIdGenerator.clear();
+    }
+
+    @Test
+    void testCaptureUnionRetainsBalancedCoercionGroups() throws Exception {
+        String branch = "SELECT k FROM set_operation_output_mapping_t";
+        String sql = String.join(" UNION ALL ", java.util.Collections.nCopies(5, branch));
+        Plan merged = PlanChecker.from(connectContext).analyze(sql).applyBottomUp(new MergeSetOperations()).getPlan();
+        List<LogicalUnion> ordinary = merged.collectToList(node -> node instanceof LogicalUnion);
+        Assertions.assertEquals(1, ordinary.size());
+        Assertions.assertEquals(5, ordinary.get(0).arity());
+
+        // Exercise the capture rule mask. Each binary UNION preserves one common-type decision.
+        Plan captured = SPMOptimizer.optimize(connectContext, new NereidsParser().parseSingle(sql), sql)
+                .getPhysicalPlan();
+        List<PhysicalUnion> unions = captured.collectToList(node -> node instanceof PhysicalUnion);
+        Assertions.assertEquals(4, unions.size(), captured::treeString);
+        Assertions.assertTrue(unions.stream().allMatch(union -> union.arity() == 2), captured::treeString);
     }
 
     @Test

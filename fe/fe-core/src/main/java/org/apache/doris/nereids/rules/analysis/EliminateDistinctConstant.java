@@ -19,10 +19,10 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
-import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 /**
  * EliminateDistinctConstant.
@@ -40,7 +40,8 @@ public class EliminateDistinctConstant extends OneAnalysisRuleFactory {
         return RuleType.ELIMINATE_DISTINCT_CONSTANT.build(
                 logicalProject()
                         .when(LogicalProject::isDistinct)
-                        .when(project -> project.getProjects().stream().allMatch(Expression::isConstant))
+                        .when(project -> project.getProjects().stream()
+                                .allMatch(ExpressionUtils::isUnparameterizedConstant))
                         .then(project -> new LogicalProject(project.getProjects(), new LogicalLimit<>(1, 0,
                                 LimitPhase.ORIGIN, project.child())))
         );

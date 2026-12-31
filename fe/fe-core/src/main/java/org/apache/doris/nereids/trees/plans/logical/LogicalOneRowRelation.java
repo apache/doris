@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -57,15 +58,28 @@ public class LogicalOneRowRelation extends LogicalRelation implements OneRowRela
     );
 
     private final List<NamedExpression> projects;
+    private final boolean parserSeed;
 
     public LogicalOneRowRelation(RelationId relationId, List<NamedExpression> projects) {
-        this(relationId, projects, Optional.empty(), Optional.empty());
+        this(relationId, projects, Optional.empty(), Optional.empty(), false);
     }
 
     private LogicalOneRowRelation(RelationId relationId, List<NamedExpression> projects,
-            Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties) {
+            Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
+            boolean parserSeed) {
         super(relationId, PlanType.LOGICAL_ONE_ROW_RELATION, groupExpression, logicalProperties);
         this.projects = Utils.fastToImmutableList(Objects.requireNonNull(projects, "projects can not be null"));
+        this.parserSeed = parserSeed;
+    }
+
+    /** A syntax-generated source row for a SELECT without FROM or for UNNEST, not a user projection. */
+    public static LogicalOneRowRelation parserSeed(RelationId relationId) {
+        return new LogicalOneRowRelation(relationId, ImmutableList.of(new Alias(Literal.of(0))),
+                Optional.empty(), Optional.empty(), true);
+    }
+
+    public boolean isParserSeed() {
+        return parserSeed;
     }
 
     @Override
@@ -98,14 +112,15 @@ public class LogicalOneRowRelation extends LogicalRelation implements OneRowRela
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalOneRowRelation(relationId, projects, groupExpression, Optional.of(getLogicalProperties())));
+                new LogicalOneRowRelation(relationId, projects, groupExpression,
+                        Optional.of(getLogicalProperties()), parserSeed));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalOneRowRelation(relationId, projects, groupExpression, logicalProperties));
+                new LogicalOneRowRelation(relationId, projects, groupExpression, logicalProperties, parserSeed));
     }
 
     @Override
@@ -154,7 +169,7 @@ public class LogicalOneRowRelation extends LogicalRelation implements OneRowRela
 
     public LogicalOneRowRelation withProjects(List<NamedExpression> namedExpressions) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalOneRowRelation(relationId, namedExpressions, Optional.empty(), Optional.empty()));
+                new LogicalOneRowRelation(relationId, namedExpressions));
     }
 
     @Override
@@ -175,7 +190,7 @@ public class LogicalOneRowRelation extends LogicalRelation implements OneRowRela
     @Override
     public void computeUniform(DataTrait.Builder builder) {
         for (NamedExpression project : getProjects()) {
-            if (project instanceof Alias && project.child(0).isConstant()) {
+            if (project instanceof Alias && ExpressionUtils.isUnparameterizedConstant(project.child(0))) {
                 // A one row relation's constant projects are known literals/constant expressions,
                 // register the value so that constant propagation and predicate inference outside
                 // the relation can fold predicates over these slots (e.g. a constant CTE whose

@@ -39,6 +39,8 @@ import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionTraverseListener;
 import org.apache.doris.nereids.rules.expression.ExpressionTraverseListenerFactory;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.spm.SPMContextFunctions;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -62,8 +64,6 @@ import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
-import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
-import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ConnectionId;
@@ -388,7 +388,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitDatabase(Database database, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(database)) {
             return database;
         }
         String res = context.cascadesContext.getConnectContext().getDatabase();
@@ -424,7 +425,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCurrentUser(CurrentUser currentUser, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(currentUser)) {
             return currentUser;
         }
         String res = context.cascadesContext.getConnectContext().getCurrentUserIdentity().toString();
@@ -433,7 +435,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCurrentCatalog(CurrentCatalog currentCatalog, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(currentCatalog)) {
             return currentCatalog;
         }
         String res = context.cascadesContext.getConnectContext().getDefaultCatalog();
@@ -442,7 +445,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitUser(User user, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(user)) {
             return user;
         }
         String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
@@ -451,7 +455,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitSessionUser(SessionUser user, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(user)) {
             return user;
         }
         String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
@@ -460,7 +465,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitLastQueryId(LastQueryId queryId, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(queryId)) {
             return queryId;
         }
         String res = "Not Available";
@@ -473,7 +479,8 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitConnectionId(ConnectionId connectionId, ExpressionRewriteContext context) {
-        if (!foldContextDependentExpressions) {
+        if (!foldContextDependentExpressions
+                || SPMContextFunctions.shouldPreserve(connectionId)) {
             return connectionId;
         }
         return new BigIntLiteral(context.cascadesContext.getConnectContext().getConnectionId());
@@ -573,7 +580,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
+        if (SPMContextFunctions.shouldPreserve(cast)) {
+            return cast;
+        }
         cast = rewriteChildren(cast, context);
+        if (cast.isSpmProtectedCast()) {
+            return cast;
+        }
         Optional<Expression> checkedExpr = preProcess(cast);
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
@@ -636,7 +649,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
+        if (SPMContextFunctions.shouldPreserve(boundFunction)) {
+            return boundFunction;
+        }
         boundFunction = rewriteChildren(boundFunction, context);
+        if (SPMOptimizer.shouldPreserveConditionalStructure(boundFunction)) {
+            return boundFunction;
+        }
         Optional<Expression> checkedExpr = preProcess(boundFunction);
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
@@ -658,6 +677,9 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitCaseWhen(CaseWhen caseWhen, ExpressionRewriteContext context) {
         CaseWhen originCaseWhen = caseWhen;
         caseWhen = rewriteChildren(caseWhen, context);
+        if (SPMOptimizer.shouldPreserveConditionalStructure(caseWhen)) {
+            return caseWhen;
+        }
         final Expression oldDefault = caseWhen.getDefaultValue().orElse(null);
         Expression newDefault = oldDefault;
         ImmutableList.Builder<WhenClause> whenClausesBuilder
@@ -705,6 +727,9 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitIf(If ifExpr, ExpressionRewriteContext context) {
         If originIf = ifExpr;
         ifExpr = rewriteChildren(ifExpr, context);
+        if (SPMOptimizer.shouldPreserveConditionalStructure(ifExpr)) {
+            return ifExpr;
+        }
         Expression condition = ifExpr.getCondition();
         Expression typeCoercionTrueValue
                 = TypeCoercionUtils.ensureSameResultType(originIf, ifExpr.getTrueValue(), context);
@@ -747,6 +772,11 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         Expression condition = ifExpr.getCondition();
         if (deepRewrite) {
             condition = condition.accept(this, context);
+        }
+        if (SPMOptimizer.isCaptureInProgress()) {
+            // Do not evaluate an unreachable branch just to preserve the function.
+            return ifExpr.withChildren(ImmutableList.of(
+                    condition, ifExpr.getTrueValue(), ifExpr.getFalseValue()));
         }
         if (condition.equals(BooleanLiteral.TRUE)) {
             Expression selected = deepRewrite
@@ -843,6 +873,9 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitVersion(Version version, ExpressionRewriteContext context) {
+        if (SPMContextFunctions.shouldPreserve(version)) {
+            return version;
+        }
         return new StringLiteral(GlobalVariable.version);
     }
 
@@ -850,6 +883,9 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     public Expression visitNvl(Nvl nvl, ExpressionRewriteContext context) {
         Nvl originNvl = nvl;
         nvl = rewriteChildren(nvl, context);
+        if (SPMOptimizer.shouldPreserveConditionalStructure(nvl)) {
+            return nvl;
+        }
         Expression first = nvl.left();
         Expression second = nvl.right();
         Expression result = nvl;
@@ -927,7 +963,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
             return Optional.of(expression);
         }
         if (ExpressionUtils.hasNullLiteral(expression.getArguments())
-                && (expression instanceof PropagateNullLiteral || expression instanceof PropagateNullable)) {
+                && ExpressionUtils.propagatesNullLiteral(expression)) {
             return Optional.of(new NullLiteral(expression.getDataType()));
         }
         if (!ExpressionUtils.isAllLiteral(expression.getArguments())) {

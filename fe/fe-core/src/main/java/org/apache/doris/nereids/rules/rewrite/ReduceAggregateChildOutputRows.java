@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -50,7 +51,7 @@ public class ReduceAggregateChildOutputRows extends OneRewriteRuleFactory {
             if (!(agg.child() instanceof LogicalLimit && ((LogicalLimit) agg.child()).getLimit() == 1)
                     || aggFunctions.isEmpty() || !aggFunctions.stream().allMatch(
                         f -> (f instanceof Min || f instanceof Max)
-                            && (f.arity() == 1 && f.child(0).isConstant()))) {
+                            && (f.arity() == 1 && ExpressionUtils.isUnparameterizedConstant(f.child(0))))) {
                 return null;
             }
 

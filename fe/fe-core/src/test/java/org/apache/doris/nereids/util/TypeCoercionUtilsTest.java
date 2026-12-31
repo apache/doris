@@ -21,6 +21,11 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.rules.expression.rules.CaseWhenToIf;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.builder.SPMExprSqlBuilder;
+import org.apache.doris.nereids.spm.builder.SQLRelation;
+import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -39,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
+import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
@@ -57,7 +63,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Pi;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToJson;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.CharLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -68,13 +76,17 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
@@ -116,12 +128,188 @@ import org.apache.doris.qe.GlobalVariable;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Optional;
 
 public class TypeCoercionUtilsTest {
+    @Test
+    public void testSpmCoercionPreservesComputationAndMarker() {
+        SlotReference integer = new SlotReference("k", IntegerType.INSTANCE);
+        SpmConstVar text = SpmConstVar.of(1, new StringLiteral("1"));
+        SpmConstVar number = SpmConstVar.of(2, new LargeIntLiteral(new BigInteger("9223372036854775808")));
+        DecimalV3Type decimal = DecimalV3Type.createDecimalV3Type(16, 15);
+        Cast computed = new Cast(new DoubleLiteral(Math.PI), decimal, true);
+        Assertions.assertSame(number, TypeCoercionUtils.forTypeInference(number));
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Expression subtract = TypeCoercionUtils.processBinaryArithmetic(new Subtract(integer, text));
+            Assertions.assertEquals(BigIntType.INSTANCE, subtract.getDataType());
+            Cast widened = (Cast) subtract.child(1);
+            Assertions.assertTrue(widened.isSpmImplicitCoercion());
+            Cast parsed = (Cast) widened.getSpmCoercionOperand();
+            Assertions.assertEquals(IntegerType.INSTANCE, parsed.getDataType());
+            Assertions.assertSame(text, parsed.getSpmCoercionOperand());
+            Assertions.assertEquals("_spm_const_var(1, 'BIGINT', 'INT')",
+                    new SPMExprSqlBuilder().print(widened, new SQLRelation()));
+
+            Cast semantic = parsed.withSpmSemanticCast();
+            Assertions.assertTrue(semantic.isSpmSemanticCast());
+            Assertions.assertFalse(semantic.isSpmImplicitCoercion());
+            Assertions.assertEquals("CAST(_spm_const_var(1) AS INT)",
+                    new SPMExprSqlBuilder().print(semantic, new SQLRelation()));
+
+            Cast arithmetic = (Cast) TypeCoercionUtils.processBinaryArithmetic(
+                    new Subtract(computed, number)).child(0);
+            Assertions.assertSame(computed, arithmetic.getSpmCoercionOperand());
+            Assertions.assertFalse(arithmetic.foldable());
+            Cast setInput = (Cast) TypeCoercionUtils.castForCommonTypeWithExactTarget(computed,
+                    DecimalV3Type.createDecimalV3Type(38, 8));
+            Assertions.assertSame(computed, setInput.getSpmCoercionOperand());
+            Assertions.assertSame(computed, TypeCoercionUtils.castForCommonTypeWithExactTarget(computed, decimal));
+            Assertions.assertSame(number.getValue(), TypeCoercionUtils.forTypeInference(number));
+            Assertions.assertFalse(number.isLiteral());
+            Assertions.assertFalse(number.foldable());
+        }
+        Assertions.assertSame(number, TypeCoercionUtils.forTypeInference(number));
+    }
+
+    @Test
+    public void testSpmSignaturePreservesIntegerRoleEvenWithoutAlignment() {
+        SpmConstVar marker = SpmConstVar.of(1, new LargeIntLiteral(new BigInteger("9223372036854775808")));
+        Cast computed = new Cast(new Pi(), LargeIntType.INSTANCE, true);
+        If choice = new If(BooleanLiteral.TRUE, computed, marker);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Expression aligned = TypeCoercionUtils.implicitCastInputTypes(choice, choice.expectedInputTypes());
+            Assertions.assertTrue(((Cast) aligned.child(1)).isSpmSemanticCast());
+            Assertions.assertFalse(aligned.child(1).foldable());
+            Assertions.assertSame(marker, aligned.child(2));
+            SlotReference peer = new SlotReference("d", DecimalV3Type.createDecimalV3Type(16, 15));
+            If nativeIf = new If(BooleanLiteral.TRUE, marker.getValue(), peer);
+            If captured = new If(BooleanLiteral.TRUE, marker, peer);
+            Assertions.assertEquals(nativeIf.expectedInputTypes(), captured.expectedInputTypes());
+            Expression branch = TypeCoercionUtils.processCaseWhen(new CaseWhen(
+                    List.of(new WhenClause(BooleanLiteral.TRUE, marker)), peer));
+            Assertions.assertEquals(branch.getDataType(), captured.expectedInputTypes().get(1));
+            Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(34, 15),
+                    new Coalesce(marker, peer).expectedInputTypes().get(0));
+        }
+        Assertions.assertFalse(computed.isSpmProtectedCast());
+    }
+
+    @Test
+    public void testIfUsesCaseBranchPrecision() {
+        Expression decimal = new DecimalV3Literal(new BigDecimal("0.25"));
+        for (Expression other : List.of(NullLiteral.INSTANCE, new TinyIntLiteral((byte) 1),
+                new Cast(NullLiteral.INSTANCE, TinyIntType.INSTANCE, true))) {
+            DecimalV3Type expected = DecimalV3Type.createDecimalV3Type(other.isNullLiteral() ? 2 : 5, 2);
+            for (boolean reverse : List.of(false, true)) {
+                Expression left = reverse ? other : decimal;
+                Expression right = reverse ? decimal : other;
+                Expression branch = TypeCoercionUtils.processCaseWhen(new CaseWhen(
+                        List.of(new WhenClause(BooleanLiteral.TRUE, left)), right));
+                If choice = new If(BooleanLiteral.TRUE, left, right);
+                Assertions.assertEquals(expected, branch.getDataType());
+                Assertions.assertEquals(expected, choice.getDataType());
+                Assertions.assertEquals(expected, choice.expectedInputTypes().get(1));
+                Assertions.assertEquals(expected, choice.expectedInputTypes().get(2));
+            }
+        }
+    }
+
+    @Test
+    public void testOmittedElseRetainsBareNullDuringCapture() {
+        CaseWhen branch = new CaseWhen(List.of(new WhenClause(BooleanLiteral.TRUE, new IntegerLiteral(1))));
+        If normal = (If) CaseWhenToIf.rewrite(branch);
+        Assertions.assertTrue(normal.getFalseValue().isNullLiteral());
+        Assertions.assertEquals(IntegerType.INSTANCE, normal.getFalseValue().getDataType());
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            If frozen = (If) CaseWhenToIf.rewrite(branch);
+            Cast otherwise = (Cast) frozen.getFalseValue();
+            Assertions.assertEquals(IntegerType.INSTANCE, otherwise.getDataType());
+            Assertions.assertSame(NullLiteral.INSTANCE, otherwise.getSpmCoercionOperand());
+            Assertions.assertFalse(otherwise.foldable());
+            Assertions.assertEquals("NULL", new SPMExprSqlBuilder().print(otherwise, new SQLRelation()));
+        }
+    }
+
+    @Test
+    public void testSpmComparisonAlignmentPreservesNormalCoercionAndOriginalOperand() {
+        SlotReference integer = new SlotReference("i", IntegerType.INSTANCE);
+        SlotReference floating = new SlotReference("d", DoubleType.INSTANCE);
+        Expression normal = TypeCoercionUtils.processComparisonPredicate(new EqualTo(integer, floating));
+        Cast normalCast = (Cast) normal.child(0);
+        Assertions.assertFalse(normalCast.isSpmImplicitCoercion());
+
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Expression aligned = TypeCoercionUtils.processComparisonPredicate(new EqualTo(integer, floating));
+            Cast cast = (Cast) aligned.child(0);
+            Assertions.assertEquals(normalCast.getDataType(), cast.getDataType());
+            Assertions.assertSame(integer, cast.getSpmCoercionOperand());
+            Assertions.assertTrue(cast.isSpmImplicitCoercion());
+            Assertions.assertSame(floating, aligned.child(1));
+            Assertions.assertEquals("i", new SPMExprSqlBuilder().print(cast, new SQLRelation()));
+
+            Expression in = TypeCoercionUtils.processInPredicate(new InPredicate(integer, List.of(floating)));
+            Assertions.assertTrue(((Cast) in.child(0)).isSpmImplicitCoercion());
+
+            Cast explicit = new Cast(integer, DoubleType.INSTANCE, true);
+            Assertions.assertSame(explicit,
+                    TypeCoercionUtils.processComparisonPredicate(new EqualTo(explicit, floating)).child(0));
+            Assertions.assertFalse(explicit.isSpmImplicitCoercion());
+
+            SlotReference date = new SlotReference("date", DateV2Type.INSTANCE);
+            SlotReference nanos = new SlotReference("ns", TimeStampNsType.INSTANCE);
+            Cast strict = (Cast) TypeCoercionUtils.processComparisonPredicate(new EqualTo(date, nanos)).child(0);
+            Assertions.assertTrue(strict.isStrict());
+            Assertions.assertTrue(strict.isSpmImplicitCoercion());
+            Assertions.assertSame(date, strict.getSpmCoercionOperand());
+
+            ScalarSubquery subquery = new ScalarSubquery(new LogicalOneRowRelation(
+                    new RelationId(0), List.of(new Alias(new IntegerLiteral(17)))));
+            ScalarSubquery coerced = (ScalarSubquery) TypeCoercionUtils.processComparisonPredicate(
+                    new EqualTo(subquery, floating)).child(0);
+            Cast output = (Cast) coerced.getSubqueryOutput();
+            Assertions.assertTrue(output.isSpmImplicitCoercion());
+            Assertions.assertEquals(DoubleType.INSTANCE, output.getDataType());
+        }
+        Assertions.assertFalse(((Cast) TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(integer, floating)).child(0)).isSpmImplicitCoercion());
+    }
+
+    @Test
+    public void testSpmComparisonAlignmentPreservesReplacedLiterals() {
+        StringLiteral original = new StringLiteral("128");
+        SlotReference tiny = new SlotReference("t", TinyIntType.INSTANCE);
+        Expression normal = TypeCoercionUtils.processComparisonPredicate(new EqualTo(original, tiny));
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Expression aligned = TypeCoercionUtils.processComparisonPredicate(new EqualTo(original, tiny));
+            Cast cast = (Cast) aligned.child(0);
+            Assertions.assertTrue(cast.isSpmImplicitCoercion());
+            Assertions.assertSame(original, cast.getSpmCoercionOperand());
+            Assertions.assertEquals(normal.child(0).getDataType(), cast.getDataType());
+            Assertions.assertEquals(normal.child(0), cast.child());
+            Assertions.assertSame(original, cast.withChildren(List.of(cast.child())).getSpmCoercionOperand());
+            Assertions.assertSame(original, cast.withTargetType(DoubleType.INSTANCE).getSpmCoercionOperand());
+            Expression in = TypeCoercionUtils.processInPredicate(new InPredicate(tiny, List.of(original)));
+            Assertions.assertSame(original, ((Cast) in.child(1)).getSpmCoercionOperand());
+
+            IntegerLiteral literal = new IntegerLiteral(17);
+            SlotReference big = new SlotReference("b", BigIntType.INSTANCE);
+            Cast promoted = (Cast) TypeCoercionUtils.processComparisonPredicate(new EqualTo(literal, big)).child(0);
+            Assertions.assertSame(literal, promoted.getSpmCoercionOperand());
+            Assertions.assertEquals(new BigIntLiteral(17), promoted.child());
+        }
+    }
+
     @Test
     public void testTimestampTzComparisonPreservesScaleInBothModes() {
         boolean oldBehavior = GlobalVariable.enableNewTypeCoercionBehavior;

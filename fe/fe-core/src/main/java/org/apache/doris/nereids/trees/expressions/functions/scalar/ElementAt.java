@@ -106,7 +106,7 @@ public class ElementAt extends ScalarFunction
         if (child(0).getDataType() instanceof MapType && child(1) instanceof NullLiteral) {
             return false;
         }
-        return true;
+        return super.foldable();
     }
 
     @Override

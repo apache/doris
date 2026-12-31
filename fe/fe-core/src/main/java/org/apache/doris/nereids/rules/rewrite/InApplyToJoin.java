@@ -21,6 +21,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -30,11 +31,13 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapUnion;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapContains;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -117,18 +120,29 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
             }
 
             //in-predicate to equal
-            Expression predicate;
+            // An implicit conversion may make the predicate nullable after substitution.
+            boolean capture = SPMOptimizer.isCaptureInProgress();
             Expression left = apply.getCompareExpr().get();
             // TODO: trick here, because when deep copy logical plan the apply right child
             //  is not same with query plan in subquery expr, since the scan node copy twice
             Expression right = apply.getSubqueryOutput();
+            // A projected IN needs one probe value per outer row even for a volatile expression.
+            Plan probeInput = apply.left();
+            boolean materializeProbe = apply.isMarkJoin() && left.containsVolatileExpression();
+            if (materializeProbe) {
+                Alias probe = new Alias(left);
+                probeInput = new LogicalProject<>(ImmutableList.<NamedExpression>builder()
+                        .addAll(probeInput.getOutput()).add(probe).build(), probeInput);
+                left = probe.toSlot();
+            }
+            Expression comparison = new EqualTo(left, right);
+            boolean mayBeNull = capture || comparison.nullable();
             if (apply.isMarkJoin()) {
                 List<Expression> joinConjuncts = apply.getCorrelationFilter().isPresent()
                         ? ExpressionUtils.extractConjunction(apply.getCorrelationFilter().get())
                         : Lists.newArrayList();
-                predicate = new EqualTo(left, right);
-                List<Expression> markConjuncts = Lists.newArrayList(predicate);
-                if (!predicate.nullable() || (apply.isMarkJoinSlotNotNull() && !apply.isNot())) {
+                List<Expression> markConjuncts = Lists.newArrayList(comparison);
+                if (!mayBeNull || (apply.isMarkJoinSlotNotNull() && !apply.isNot())) {
                     // we can merge mark conjuncts with hash conjuncts in 2 scenarios
                     // 1. the mark join predicate is not nullable, so no null value would be produced
                     // 2. semi join with non-nullable mark slot.
@@ -137,45 +151,32 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
                     joinConjuncts.addAll(markConjuncts);
                     markConjuncts.clear();
                 }
-                return new LogicalJoin<>(
+                LogicalJoin<Plan, Plan> join = new LogicalJoin<>(
                         apply.isNot() ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN,
                         Lists.newArrayList(), joinConjuncts, markConjuncts,
                         new DistributeHint(DistributeType.NONE), apply.getMarkJoinSlotReference(),
-                        apply.children(), null);
+                        probeInput, apply.right(), null);
+                return materializeProbe ? new LogicalProject<>(ImmutableList.copyOf(apply.getOutput()), join) : join;
             } else {
-                // apply.isCorrelated() only check if correlated slot exits
-                // but correlation filter may be eliminated by SimplifyConflictCompound rule
-                // so we need check both correlated slot and correlation filter exists
-                // before creating LogicalJoin node
-                if (apply.isCorrelated() && apply.getCorrelationFilter().isPresent()) {
+                Expression predicate = comparison;
+                // Folding a correlation filter to TRUE can leave stale correlation slots.
+                // Use the effective correlation for both the predicate and the anti join type.
+                boolean effectivelyCorrelated = apply.isCorrelated() && apply.getCorrelationFilter().isPresent();
+                if (effectivelyCorrelated) {
                     if (apply.isNot()) {
-                        predicate = ExpressionUtils.and(ExpressionUtils.or(new EqualTo(left, right),
-                                        new IsNull(left), new IsNull(right)),
-                                apply.getCorrelationFilter().get());
-                    } else {
-                        predicate = ExpressionUtils.and(new EqualTo(left, right),
-                                apply.getCorrelationFilter().get());
+                        // Replay may change the comparison's common type. Preserve UNKNOWN without
+                        // freezing separate null tests on its implicitly cast operands.
+                        predicate = capture
+                                ? new Not(new NullSafeEqual(comparison, BooleanLiteral.FALSE))
+                                : ExpressionUtils.or(comparison, new IsNull(left), new IsNull(right));
                     }
-                } else {
-                    predicate = new EqualTo(left, right);
+                    predicate = ExpressionUtils.and(predicate, apply.getCorrelationFilter().get());
                 }
 
                 List<Expression> conjuncts = ExpressionUtils.extractConjunction(predicate);
                 if (apply.isNot()) {
-                    // the correlation slot can be STALE: analysis records the outer slot, but a
-                    // later normalization may fold the correlation predicate away (e.g.
-                    // `s.g = o.g or true` becomes `true`), leaving isCorrelated() true while no
-                    // effective correlation remains. for NOT IN the null-aware anti join must be
-                    // selected on the EFFECTIVE correlation (a present correlation filter):
-                    // otherwise a nullable build side (s.v contains NULL) would let the ordinary
-                    // anti join emit the row even though NOT IN evaluates to NULL and the ifnull
-                    // predicate must reject it. the predicate branch above already uses the same
-                    // effective-correlation test to decide whether to include the correlation
-                    // filter, so the join-type decision is made consistent with it here.
-                    boolean effectivelyCorrelated =
-                            apply.isCorrelated() && apply.getCorrelationFilter().isPresent();
                     return new LogicalJoin<>(
-                            predicate.nullable() && !effectivelyCorrelated
+                            mayBeNull && !effectivelyCorrelated
                                     ? JoinType.NULL_AWARE_LEFT_ANTI_JOIN
                                     : JoinType.LEFT_ANTI_JOIN,
                             Lists.newArrayList(), conjuncts, new DistributeHint(DistributeType.NONE),
