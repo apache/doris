@@ -3082,6 +3082,74 @@ public class IcebergConnectorTransactionTest {
                 .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"before_begin", "before_commit", "replay"})
+    void rewriteRejectsRemovalOfReadDelete(String phase) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String path = "s3://b/db1/t1/original.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        DeleteFile deletion = fileScopedDelete(table.spec(), "s3://b/db1/t1/delete.parquet", path);
+        table.newRowDelta().addDeletes(deletion).commit();
+        Table writer = catalog.loadTable(id);
+        Runnable restore = () -> writer.newRowDelta().removeDeletes(deletion)
+                .addRows(dataFile(writer.spec(), "s3://b/db1/t1/append.parquet", 1L)).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        AtomicBoolean raced = new AtomicBoolean();
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                    if ("replay".equals(phase) && "commit".equals(method.getName())
+                            && raced.compareAndSet(false, true)) {
+                        restore.run();
+                    }
+                    return invokeUnwrapped(ops, method, args);
+                }), table.name());
+        IcebergConnectorTransaction txn = rewriteTxn(target);
+        if ("before_begin".equals(phase)) {
+            restore.run();
+        }
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/compacted.parquet", 4L, 2048L)));
+        if ("before_commit".equals(phase)) {
+            restore.run();
+        }
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(ValidationException.class, failure.getCause());
+        Assertions.assertTrue(failure.getMessage().contains("removed delete"), failure.getMessage());
+        Assertions.assertEquals("replay".equals(phase), raced.get());
+        table.refresh();
+        Assertions.assertEquals(writer.currentSnapshot().snapshotId(), table.currentSnapshot().snapshotId());
+        Assertions.assertEquals("6", table.currentSnapshot().summary().get("total-records"));
+    }
+
+    @Test
+    void rewriteAllowsUnrelatedDeleteRemoval() {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), PART_SCHEMA, spec,
+                props("format-version", "2"));
+        String source = "s3://b/us.parquet";
+        String other = "s3://b/eu.parquet";
+        table.newAppend().appendFile(partitionedDataFile(spec, source, 5L, "region=us"))
+                .appendFile(partitionedDataFile(spec, other, 3L, "region=eu")).commit();
+        DeleteFile keep = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPartitionPath("region=us")
+                .withPath("s3://b/us-delete.parquet").withFileSizeInBytes(32L).withRecordCount(1).build();
+        DeleteFile remove = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPartitionPath("region=eu")
+                .withPath("s3://b/eu-delete.parquet").withFileSizeInBytes(32L).withRecordCount(1).build();
+        table.newRowDelta().addDeletes(keep).addDeletes(remove).commit();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        table.newRowDelta().removeDeletes(remove).commit();
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(source));
+        String output = "s3://b/us-output.parquet";
+        txn.addCommitData(commitBytes(dataFileItem(output, 4L, 128L, Collections.singletonList("us"))));
+        txn.commit();
+        table.refresh();
+        Assertions.assertEquals(Set.of(output, other), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
+    }
+
     @Test
     public void rewriteCommitsThePinnedFileFormat() {
         Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
