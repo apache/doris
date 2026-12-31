@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
+import org.apache.doris.connector.spi.write.ConnectorWriteAssertion;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
@@ -635,6 +636,57 @@ class DeltaLakeWritePlanProviderTest {
         writes.planWrite(session, request);
         transaction.commit();
         Assertions.assertFalse(Files.exists(warehouse.resolve("db/t/_delta_log/00000000000000000001.json")));
+    }
+
+    @Test
+    void checkWithoutGeneratedColumnsStillRequiresBindingOnEveryStatement() throws Exception {
+        version(0, SCHEMA, Map.of("minReaderVersion", 1, "minWriterVersion", 3),
+                Map.of("Delta.Constraints.Positive", "ID > 0"));
+        Request bound = bind(Map.of());
+        var writes = connector.getWritePlanProvider(bound.table());
+        var rules = writes.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertTrue(rules.getGeneratedColumns().isEmpty());
+        Assertions.assertEquals(List.of(new ConnectorWriteAssertion("ID > 0", "Check constraint failed: Positive")),
+                rules.getAssertions());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
+        rules.markBound();
+        Assertions.assertDoesNotThrow(() -> writes.planWrite(session, bound));
+        var other = new TestingConnectorSession("c-d");
+        Assertions.assertFalse(writes.getWriteRules(other, bound.table(), Optional.empty()).orElseThrow().isBound());
+    }
+
+    @Test
+    void unsupportedCheckDefersFailureUntilTheWriterNeedsNewRows() throws Exception {
+        version(0, SCHEMA, Map.of("minReaderVersion", 1, "minWriterVersion", 3),
+                Map.of("delta.constraints.p", "P LIKE 'a%'"));
+        Request bound = bind(Map.of());
+        var writes = connector.getWritePlanProvider(bound.table());
+        var rules = writes.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertTrue(rules.getGeneratedColumnNames().isEmpty());
+        Assertions.assertThrows(DorisConnectorException.class, rules::getGeneratedColumns);
+        Assertions.assertFalse(rules.isBound());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bound));
+    }
+
+    @Test
+    void collectsLegacyAndTableChecksOnThePinnedVersion() throws Exception {
+        FieldMetadata invariant = FieldMetadata.builder().putString("delta.invariants",
+                "{\"expression\":{\"expression\":\"amount > 0\"}}").build();
+        StructType schema = SCHEMA.add("amount", IntegerType.INTEGER, true, invariant);
+        version(0, schema, Map.of("minReaderVersion", 1, "minWriterVersion", 3),
+                Map.of("delta.constraints.positive_id", "ID > 0"));
+        Request bound = bind(Map.of());
+        var provider = connector.getWritePlanProvider(bound.table());
+        var rules = provider.getWriteRules(session, bound.table(), Optional.empty()).orElseThrow();
+        Assertions.assertEquals(List.of(
+                new ConnectorWriteAssertion("ID > 0", "Check constraint failed: positive_id"),
+                new ConnectorWriteAssertion("amount > 0",
+                        "Check constraint failed: delta.invariants on column amount")),
+                rules.getAssertions());
+        Assertions.assertEquals(Map.of("P", "IF(LENGTH(`P`) = 0, NULL, `P`)"), rules.getInputProjections());
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planWrite(session, bound));
+        rules.markBound();
+        Assertions.assertDoesNotThrow(() -> provider.planWrite(session, bound));
     }
 
     @Test

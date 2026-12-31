@@ -58,12 +58,14 @@ final class DeltaLakeWriterFeatureCheck {
         // Upgrading legacy protocols to writer version 7 makes even inactive legacy features explicit.
         // Check actual requirements in the schema and configuration below, including on legacy tables.
         unsupported.removeAll(Set.of("checkConstraints", "generatedColumns", "identityColumns"));
-        if (hasCheckConstraints) {
+        if (hasCheckConstraints && (writerVersion < 3
+                || writerVersion == 7 && !writerFeatures.contains("checkConstraints"))) {
             unsupported.add("checkConstraints");
         }
         fields.forEach(field -> {
             FieldMetadata metadata = field.getMetadata();
-            if (metadata.contains("delta.invariants")) {
+            if (metadata.contains(DeltaLakeWriteRules.INVARIANT)
+                    && (writerVersion < 2 || writerVersion == 7 && !writerFeatures.contains("invariants"))) {
                 unsupported.add("invariants (delta.invariants on column " + field.getName() + ")");
             }
             if (metadata.contains(DeltaLakeWriteRules.GENERATION)

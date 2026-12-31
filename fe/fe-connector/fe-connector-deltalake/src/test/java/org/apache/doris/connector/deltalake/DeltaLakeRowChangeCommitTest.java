@@ -159,6 +159,19 @@ class DeltaLakeRowChangeCommitTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void newConstraintAfterPlanningAbortsThePendingMerge() throws Exception {
+        prepare(false);
+        var txn = begin(base, WriteOperation.MERGE);
+        var pending = image("new", false, 0);
+        txn.addCommitData(serialize(pending));
+        addRemoteCheck(2, "p <> 'new'");
+        Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertFalse(Files.exists(path(pending)));
+        Assertions.assertEquals(2L, latest().getVersion());
+        Assertions.assertEquals("p <> 'new'", latest().getTableProperties().get("delta.constraints.valid"));
+    }
+
+    @Test
     void schemaCompetitionCleansAnUnpublishedImageAndNeverAltersTheWinner() throws Exception {
         prepare(false);
         var txn = begin(base, WriteOperation.MERGE);

@@ -430,6 +430,11 @@ final class DeltaKernelCompat {
             }
             initialSchema = snapshot.getSchema();
             validateAppend(snapshot, target.catalog());
+            if (snapshot.getTableProperties().keySet().stream().anyMatch(DeltaLakeWriteRules::isCheckProperty)
+                    || snapshot.getSchema().fields().stream()
+                            .anyMatch(field -> field.getMetadata().contains(DeltaLakeWriteRules.INVARIANT))) {
+                throw new DorisConnectorException("Delta Lake ALTER cannot change checkConstraints or invariants");
+            }
             var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
             Snapshot wrapped = ddlView(engine, snapshot, guard.wrap(snapshot.getCommitter()), snapshot.getMetadata());
             TransactionImpl transaction = prepare.apply(wrapped);
@@ -1226,7 +1231,7 @@ final class DeltaKernelCompat {
         Protocol protocol = mergeRestoreProtocol(latest.getProtocol(), plan.target.getProtocol());
         Metadata metadata = restoreMetadata(latest, plan.target, protocol);
         validateDdl(destination.path(), protocol, metadata, destination.catalog());
-        TableFeatures.validateKernelCanWriteToTable(protocol, metadata, destination.path());
+        validateNativeWriter(protocol, metadata, destination.path());
         // Kernel checks the resulting metadata. The old state permits removals even when the
         // restore re-enables appendOnly. Always publish the original dataChange=true actions.
         boolean mask = !plan.removals.isEmpty() && (TableConfig.APPEND_ONLY_ENABLED.fromMetadata(metadata)
@@ -2107,6 +2112,8 @@ final class DeltaKernelCompat {
         TableFeatures.validateKernelCanReadTheTable(protocol, path);
         for (TableFeature feature : protocol.getImplicitlyAndExplicitlySupportedFeatures()) {
             if (feature != TableFeatures.GENERATED_COLUMNS_W_FEATURE
+                    && feature != TableFeatures.CONSTRAINTS_W_FEATURE
+                    && feature != TableFeatures.INVARIANTS_W_FEATURE
                     && !feature.hasKernelWriteSupport(metadata)) {
                 throw new DorisConnectorException("Unsupported Delta Lake writer feature: " + feature.featureName());
             }
@@ -2118,8 +2125,8 @@ final class DeltaKernelCompat {
             return snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE).withMaxRetries(retries)
                     .build(engine);
         }
-        // Kernel's data transform cannot compute generated columns. The engine has already bound the
-        // projections for every new row. The only other actions here preserve rows or remove them.
+        // The engine binds projections and assertions for every new row before planning the sink.
+        // Deletes and physical rewrites only preserve existing rows or remove them.
         // Keep the snapshot, committer, protocol, OCC and all unrelated writer feature checks intact.
         validateNativeWriter(snapshot.getProtocol(), snapshot.getMetadata(), snapshot.getPath());
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of((SnapshotImpl) snapshot), ENGINE_INFO,
@@ -2793,29 +2800,32 @@ final class DeltaKernelCompat {
     static void checkWriterFeatures(Protocol protocol, Metadata metadata, DeltaLakeCatalogType catalogType) {
         // Read raw feature names so future features reach the connector's fail-closed diagnostic.
         DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
-                protocol.getWriterFeatures(), TableFeatures.hasCheckConstraints(metadata),
+                protocol.getWriterFeatures(), !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty(),
                 new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
-        new SchemaIterable(metadata.getSchema()).stream()
-                .filter(element -> element.getField().getMetadata().contains(DeltaLakeWriteRules.GENERATION))
-                .forEach(element -> {
-                    var field = element.getField();
-                    if (!element.isStructField() || element.getParentStructFieldAndPath().isPresent()
-                            || !(field.getMetadata().get(DeltaLakeWriteRules.GENERATION) instanceof String sql)
-                            || sql.isBlank() || field.getMetadata().contains(DeltaLakeColumnDefaults.KEY)) {
-                        throw new DorisConnectorException("Invalid Delta Lake generatedColumns field: "
-                                + element.getNamePath());
-                    }
-                });
-        new SchemaIterable(metadata.getSchema()).stream()
-                .filter(element -> element.getField().getMetadata().contains(DeltaLakeColumnDefaults.KEY))
-                .forEach(element -> {
-                    if (!protocol.supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)
-                            || !element.isStructField() || element.getParentStructFieldAndPath().isPresent()) {
-                        throw new DorisConnectorException("Delta Lake CURRENT_DEFAULT requires allowColumnDefaults "
-                                + "and a top-level column: " + element.getNamePath());
-                    }
-                    DeltaLakeColumnDefaults.forWrite(element.getField());
-                });
+        for (var element : new SchemaIterable(metadata.getSchema())) {
+            StructField field = element.getField();
+            FieldMetadata attributes = field.getMetadata();
+            boolean root = element.isStructField() && element.getParentStructFieldAndPath().isEmpty();
+            if (attributes.contains(DeltaLakeWriteRules.INVARIANT)) {
+                if (!root) {
+                    throw new DorisConnectorException("Unsupported nested delta.invariants on column "
+                            + field.getName());
+                }
+                DeltaLakeWriteRules.invariant(field);
+            }
+            if (attributes.contains(DeltaLakeWriteRules.GENERATION)
+                    && (!root || !(attributes.get(DeltaLakeWriteRules.GENERATION) instanceof String sql)
+                            || sql.isBlank() || attributes.contains(DeltaLakeColumnDefaults.KEY))) {
+                throw new DorisConnectorException("Invalid Delta generatedColumns field: " + element.getNamePath());
+            }
+            if (attributes.contains(DeltaLakeColumnDefaults.KEY)) {
+                if (!root || !protocol.supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)) {
+                    throw new DorisConnectorException("Delta Lake CURRENT_DEFAULT requires allowColumnDefaults "
+                            + "and a top-level column: " + element.getNamePath());
+                }
+                DeltaLakeColumnDefaults.forWrite(field);
+            }
+        }
     }
 
     static void checkAppendOnly(Metadata metadata, boolean isOverwrite) {

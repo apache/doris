@@ -21,6 +21,7 @@ import org.apache.doris.thrift.TDeltaLakeCommitData;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.commit.CommitFailedException;
@@ -126,6 +127,22 @@ abstract class DeltaLakeWriteTestBase {
     Snapshot withCommitter(Snapshot base, Committer committer) {
         return TableManager.loadSnapshot(location).atVersion(base.getVersion()).withCommitter(committer)
                 .build(runtime.engine);
+    }
+
+    // Simulate a remote writer adding a check to a table whose initial metadata is in v0.
+    void addRemoteCheck(long version, String sql) throws IOException {
+        ObjectNode protocol = (ObjectNode) actions(0, "protocol").get(0);
+        if (protocol.path("minWriterVersion").asInt() == 7) {
+            if (!latest().getProtocol().getWriterFeatures().contains("checkConstraints")) {
+                protocol.withArray("writerFeatures").add("checkConstraints");
+            }
+        } else if (protocol.path("minWriterVersion").asInt() < 3) {
+            protocol.put("minWriterVersion", 3);
+        }
+        ObjectNode metadata = (ObjectNode) actions(0, "metaData").get(0);
+        metadata.set("configuration", JSON.valueToTree(latest().getTableProperties()));
+        ((ObjectNode) metadata.get("configuration")).put("delta.constraints.valid", sql);
+        log(version, Map.of("protocol", protocol), Map.of("metaData", metadata));
     }
 
     Path version(long number) {

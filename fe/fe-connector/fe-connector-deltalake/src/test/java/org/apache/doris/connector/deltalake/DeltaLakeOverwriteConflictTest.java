@@ -548,7 +548,7 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"add", "extendedRemove", "protocol", "metaData", "appendOnly"})
+    @ValueSource(strings = {"add", "extendedRemove", "protocol", "metaData", "appendOnly", "check"})
     void rejectsOverlappingFilesAndEveryProtocolOrMetadataAction(String change) throws Exception {
         Snapshot base = seed();
         var tx = overwrite(base, DeltaLakeOverwrite.Mode.DYNAMIC_PARTITION, Map.of());
@@ -560,6 +560,8 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         } else if ("extendedRemove".equals(change)) {
             log(2, Map.of("remove", Map.of("path", "elsewhere.parquet", "dataChange", false,
                     "partitionValues", Map.of("p", "a"))));
+        } else if ("check".equals(change)) {
+            addRemoteCheck(2, "id > 0");
         } else if ("appendOnly".equals(change)) {
             DeltaKernelCompat.updateProperties(runtime.engine, location, DeltaKernelCompat.tableId(base),
                     Map.of("delta.appendOnly", "true"));
