@@ -39,44 +39,57 @@ suite("create_ann_index_test") {
     );
     """
 
-    sql "DROP TABLE IF EXISTS tbl_ann_no_light_schema_change"
-    test {
-        sql """
-            CREATE TABLE tbl_ann_no_light_schema_change (
-                id INT NOT NULL,
-                embedding ARRAY<FLOAT> NOT NULL,
-                INDEX idx_ann (embedding) USING ANN PROPERTIES (
-                    "index_type"="hnsw", "metric_type"="l2_distance", "dim"="3"
-                )
-            ) UNIQUE KEY(id)
-            DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES ("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                        "light_schema_change"="false")
-        """
-        exception "ANN indexes require light_schema_change = true"
-    }
+    // CloudPropertyAnalyzer forces light_schema_change=true in cloud mode.
+    if (!isCloudMode()) {
+        def table = "tbl_ann_no_light_schema_change"
+        def ann = """(embedding) USING ANN PROPERTIES (
+            "index_type"="hnsw", "metric_type"="l2_distance", "dim"="3"
+        )"""
+        sql "DROP TABLE IF EXISTS ${table}"
+        test {
+            sql """
+                CREATE TABLE ${table} (
+                    id INT NOT NULL,
+                    embedding ARRAY<FLOAT> NOT NULL,
+                    INDEX idx_ann ${ann}
+                ) UNIQUE KEY(id)
+                DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num"="1", "enable_unique_key_merge_on_write"="true",
+                            "light_schema_change"="false")
+            """
+            exception "ANN indexes require light_schema_change = true"
+        }
 
-    sql """
-        CREATE TABLE tbl_ann_no_light_schema_change (
-            id INT NOT NULL,
-            embedding ARRAY<FLOAT> NOT NULL
-        ) DUPLICATE KEY(id)
-        DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES ("replication_num"="1", "light_schema_change"="false")
-    """
-    test {
         sql """
-            CREATE INDEX idx_ann ON tbl_ann_no_light_schema_change (embedding) USING ANN
-            PROPERTIES ("index_type"="hnsw", "metric_type"="l2_distance", "dim"="3")
+            CREATE TABLE ${table} (
+                id INT NOT NULL,
+                bf INT,
+                embedding ARRAY<FLOAT> NOT NULL,
+                INDEX idx_existing (id) USING INVERTED
+            ) DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num"="1", "light_schema_change"="false", "bloom_filter_columns"="bf")
         """
-        exception "ANN indexes require light_schema_change = true"
-    }
-    test {
-        sql """
-            ALTER TABLE tbl_ann_no_light_schema_change ADD INDEX idx_ann (embedding) USING ANN
-            PROPERTIES ("index_type"="hnsw", "metric_type"="l2_distance", "dim"="3")
-        """
-        exception "ANN indexes require light_schema_change = true"
+        test {
+            sql "CREATE INDEX idx_ann ON ${table} ${ann}"
+            exception "ANN indexes require light_schema_change = true"
+        }
+        test {
+            sql "ALTER TABLE ${table} ADD INDEX IF NOT EXISTS idx_ann ${ann}"
+            exception "ANN indexes require light_schema_change = true"
+        }
+
+        def originalDdl = sql("SHOW CREATE TABLE ${table}")[0][1]
+        sql "CREATE INDEX IF NOT EXISTS IDX_EXISTING ON ${table} ${ann}"
+        assertEquals(originalDdl, sql("SHOW CREATE TABLE ${table}")[0][1])
+
+        // A rejected ADD INDEX must leave the bloom filter on bf intact.
+        test {
+            sql "ALTER TABLE ${table} DROP COLUMN bf, ADD INDEX idx_ann ${ann}"
+            exception "ANN indexes require light_schema_change = true"
+        }
+        assertEquals(originalDdl, sql("SHOW CREATE TABLE ${table}")[0][1])
+        sql "DROP TABLE ${table}"
     }
 
     sql "drop table if exists tbl_mor_without_ann"

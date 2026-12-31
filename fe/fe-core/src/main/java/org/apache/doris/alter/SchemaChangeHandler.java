@@ -2409,6 +2409,23 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException(PropertyAnalyzer.ROW_TTL_SEQUENCE_COLUMN_CONFLICT);
             }
 
+            // Reject ANN additions before a preceding DROP COLUMN can change the table's bloom filter metadata.
+            if (!olapTable.getEnableLightSchemaChange()) {
+                for (AlterOp op : alterOps) {
+                    if (!(op instanceof CreateIndexOp) || !((CreateIndexOp) op).getIndexDef().isAnnIndex()) {
+                        continue;
+                    }
+                    // Preserve the existing IF NOT EXISTS no-op before enforcing the creation requirement.
+                    IndexDefinition indexDef = ((CreateIndexOp) op).getIndexDef();
+                    Set<String> columns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+                    columns.addAll(indexDef.getColumnNames());
+                    if (checkDuplicateIndexes(newIndexes, indexDef, columns, Sets.newHashSet(), olapTable)) {
+                        return;
+                    }
+                    throw new AnalysisException("ANN indexes require light_schema_change = true");
+                }
+            }
+
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
                     && ((CreateIndexOp) op).getIndex().isVariantValuesIndex());
             if (addsValuesIndex) {
@@ -3397,9 +3414,6 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         if (indexDef.isAnnIndex()) {
-            if (!olapTable.getEnableLightSchemaChange()) {
-                throw new AnalysisException("ANN indexes require light_schema_change = true");
-            }
             if (olapTable.getKeysType() != KeysType.DUP_KEYS
                     && !(olapTable.getKeysType() == KeysType.UNIQUE_KEYS
                     && olapTable.getEnableUniqueKeyMergeOnWrite())) {
