@@ -17,11 +17,8 @@
 
 package org.apache.doris.datasource.plugin;
 
-import org.apache.doris.analysis.ColumnPath;
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
 import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
 import org.apache.doris.catalog.info.DropBranchInfo;
@@ -54,8 +51,6 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
-import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -70,7 +65,6 @@ import org.apache.doris.datasource.ExternalResourceReclaimer;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.connector.converter.ConnectorBranchTagConverter;
-import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldConverter;
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
@@ -1192,213 +1186,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     /**
-     * Routes {@code ALTER TABLE ... ADD/DROP/RENAME/MODIFY/REORDER COLUMN} through the SPI's
-     * {@code ConnectorTableOps} column-evolution methods instead of the legacy {@code metadataOps} path used
-     * by other {@link ExternalCatalog} subclasses (which PluginDriven never sets, so the base ops would
-     * throw {@code metadataOps == null}).
-     *
-     * <p>Each override resolves the connector handle (by REMOTE names, like {@link #dropTable}), converts the
-     * Doris {@link Column}/{@link ColumnPosition} to the neutral SPI types, dispatches, wraps a
-     * {@link DorisConnectorException} as a {@link DdlException}, and runs {@link #afterExternalDdl} for the
-     * editlog + cache invalidation the base op delegated to {@code metadataOps}.</p>
-     */
-    @Override
-    public void addColumn(TableIf dorisTable, Column column, ColumnPosition position) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.addColumn(session, handle, ConnectorColumnConverter.toConnectorColumn(column),
-                    toConnectorPosition(position));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void addColumns(TableIf dorisTable, List<Column> columns) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.addColumns(session, handle, ConnectorColumnConverter.toConnectorColumns(columns));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void dropColumn(TableIf dorisTable, String columnName) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.dropColumn(session, handle, columnName);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void renameColumn(TableIf dorisTable, String oldName, String newName) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.renameColumn(session, handle, oldName, newName);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void modifyColumn(TableIf dorisTable, Column column, ColumnPosition position) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.modifyColumn(session, handle, ConnectorColumnConverter.toConnectorColumn(column),
-                    toConnectorPosition(position));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void reorderColumns(TableIf dorisTable, List<String> newOrder) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.reorderColumns(session, handle, newOrder);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    /**
-     * {@code ColumnPath} column-DDL overrides. #65329 rewired {@code Alter.java} to dispatch every external
-     * column op through the {@code ColumnPath} overloads; the base {@link ExternalCatalog} throws for them, so
-     * without these overrides even top-level iceberg column DDL would fall through to "not supported for
-     * catalog". Each override handles the top-level (non-nested) case by delegating to the matching flat
-     * override above (which routes to {@code ConnectorTableOps}); nested paths are neutralized to
-     * {@link ConnectorColumnPath} and dispatched to the path-addressed connector ops. {@code MODIFY COLUMN
-     * COMMENT} (a #65329 op with no flat equivalent) always goes through the path op.
-     */
-    @Override
-    public void addColumn(TableIf dorisTable, ColumnPath columnPath, Column column, ColumnPosition position)
-            throws UserException {
-        if (!columnPath.isNested()) {
-            addColumn(dorisTable, column, position);
-            return;
-        }
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.addNestedColumn(session, handle, toConnectorPath(columnPath),
-                    ConnectorColumnConverter.toConnectorColumn(column), toConnectorPosition(position));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void dropColumn(TableIf dorisTable, ColumnPath columnPath) throws UserException {
-        if (!columnPath.isNested()) {
-            dropColumn(dorisTable, columnPath.getTopLevelName());
-            return;
-        }
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.dropNestedColumn(session, handle, toConnectorPath(columnPath));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void renameColumn(TableIf dorisTable, ColumnPath columnPath, String newName) throws UserException {
-        if (!columnPath.isNested()) {
-            renameColumn(dorisTable, columnPath.getTopLevelName(), newName);
-            return;
-        }
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.renameNestedColumn(session, handle, toConnectorPath(columnPath), newName);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void modifyColumn(TableIf dorisTable, ColumnPath columnPath, Column column, ColumnPosition position)
-            throws UserException {
-        if (!columnPath.isNested()) {
-            modifyColumn(dorisTable, column, position);
-            return;
-        }
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.modifyNestedColumn(session, handle, toConnectorPath(columnPath),
-                    ConnectorColumnConverter.toConnectorColumn(column), toConnectorPosition(position));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void modifyColumnComment(TableIf dorisTable, ColumnPath columnPath, String comment) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.modifyColumnComment(session, handle, toConnectorPath(columnPath), comment);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    /**
      * Routes {@code ALTER TABLE ... CREATE/REPLACE/DROP BRANCH/TAG} through the SPI's {@code ConnectorTableOps}
      * branch/tag methods instead of the legacy {@code metadataOps} path (which PluginDriven never sets, so the
      * base ops throw {@code metadataOps == null}).
@@ -1564,7 +1351,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * Resolves the connector handle for an ALTER by the table's REMOTE names (mirroring {@link #dropTable}),
      * failing loud as a {@link DdlException} when the table no longer exists remotely.
      */
-    private ConnectorTableHandle resolveAlterHandle(ExternalTable externalTable, ConnectorSession session,
+    ConnectorTableHandle resolveAlterHandle(ExternalTable externalTable, ConnectorSession session,
             ConnectorMetadata metadata) throws DdlException {
         Optional<ConnectorTableHandle> handle = metadata.getTableHandleForDdl(
                 session, externalTable.getRemoteDbName(), externalTable.getRemoteName());
@@ -1573,20 +1360,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     + "' in database: " + externalTable.getDbName());
         }
         return handle.get();
-    }
-
-    /** Neutralizes the fe-catalog {@link ColumnPosition} to the SPI {@link ConnectorColumnPosition}; null-safe. */
-    private static ConnectorColumnPosition toConnectorPosition(ColumnPosition position) {
-        if (position == null) {
-            return null;
-        }
-        return position.isFirst()
-                ? ConnectorColumnPosition.FIRST
-                : ConnectorColumnPosition.after(position.getLastCol());
-    }
-
-    private static ConnectorColumnPath toConnectorPath(ColumnPath columnPath) {
-        return ConnectorColumnPath.of(columnPath.getParts());
     }
 
     /** Persists replay identity, then refreshes the cached table when present or the resolved transient table. */

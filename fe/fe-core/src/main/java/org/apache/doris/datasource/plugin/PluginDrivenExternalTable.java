@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
@@ -25,7 +26,9 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.Util;
@@ -526,6 +529,41 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public boolean supportsNestedColumnSchemaChange() {
         return hasCapability(ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE);
+    }
+
+    @Override
+    public void addColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
+        PluginTableOperations.addColumn(this, path, column, position);
+    }
+
+    @Override
+    public void addColumns(List<Column> columns) throws DdlException {
+        PluginTableOperations.addColumns(this, columns);
+    }
+
+    @Override
+    public void dropColumn(ColumnPath path) throws DdlException {
+        PluginTableOperations.dropColumn(this, path);
+    }
+
+    @Override
+    public void renameColumn(ColumnPath path, String newName) throws DdlException {
+        PluginTableOperations.renameColumn(this, path, newName);
+    }
+
+    @Override
+    public void modifyColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
+        PluginTableOperations.modifyColumn(this, path, column, position);
+    }
+
+    @Override
+    public void modifyColumnComment(ColumnPath path, String comment) throws DdlException {
+        PluginTableOperations.modifyColumnComment(this, path, comment);
+    }
+
+    @Override
+    public void reorderColumns(List<String> newOrder) throws DdlException {
+        PluginTableOperations.reorderColumns(this, newOrder);
     }
 
     /**

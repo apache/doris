@@ -17,14 +17,11 @@
 
 package org.apache.doris.datasource;
 
-import org.apache.doris.analysis.ColumnPath;
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.MysqlDb;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
 import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
 import org.apache.doris.catalog.info.DropBranchInfo;
@@ -1853,79 +1850,6 @@ public abstract class ExternalCatalog
      */
     public void resetMetaCacheNames() {
         invalidateDatabaseNamesOnly();
-    }
-
-    @Override
-    public void addColumn(TableIf dorisTable, Column column, ColumnPosition position) throws UserException {
-        addColumn(dorisTable, ColumnPath.of(column.getName()), column, position);
-    }
-
-    @Override
-    public void addColumn(TableIf dorisTable, ColumnPath columnPath, Column column, ColumnPosition position)
-            throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Add column operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void addColumns(TableIf dorisTable, List<Column> columns) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Add columns operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void dropColumn(TableIf dorisTable, String columnName) throws UserException {
-        dropColumn(dorisTable, ColumnPath.of(columnName));
-    }
-
-    @Override
-    public void dropColumn(TableIf dorisTable, ColumnPath columnPath) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Drop column operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void renameColumn(TableIf dorisTable, String oldName, String newName) throws UserException {
-        renameColumn(dorisTable, ColumnPath.of(oldName), newName);
-    }
-
-    @Override
-    public void renameColumn(TableIf dorisTable, ColumnPath columnPath, String newName) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Rename column operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void modifyColumn(TableIf dorisTable, Column column, ColumnPosition columnPosition) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Modify column operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void modifyColumn(TableIf dorisTable, ColumnPath columnPath, Column column, ColumnPosition columnPosition)
-            throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Modify column operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void modifyColumnComment(TableIf dorisTable, ColumnPath columnPath, String comment) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Modify column comment operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void reorderColumns(TableIf dorisTable, List<String> newOrder) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Reorder columns operation is not supported for catalog: " + getName());
     }
 
     @Override

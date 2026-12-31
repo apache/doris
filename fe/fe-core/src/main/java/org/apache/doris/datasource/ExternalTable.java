@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource;
 
+import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -25,7 +26,9 @@ import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.catalog.TableAttributes;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIndexes;
+import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
@@ -134,6 +137,39 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         this.type = type;
         this.objectCreated = false;
         this.nameMapping = new NameMapping(catalog.getId(), dbName, name, db.getRemoteName(), getRemoteName());
+    }
+
+    public void addColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
+        throw unsupportedColumnOperation("Add column");
+    }
+
+    public void addColumns(List<Column> columns) throws DdlException {
+        throw unsupportedColumnOperation("Add columns");
+    }
+
+    public void dropColumn(ColumnPath path) throws DdlException {
+        throw unsupportedColumnOperation("Drop column");
+    }
+
+    public void renameColumn(ColumnPath path, String newName) throws DdlException {
+        throw unsupportedColumnOperation("Rename column");
+    }
+
+    public void modifyColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
+        throw unsupportedColumnOperation("Modify column");
+    }
+
+    public void modifyColumnComment(ColumnPath path, String comment) throws DdlException {
+        throw unsupportedColumnOperation("Modify column comment");
+    }
+
+    public void reorderColumns(List<String> newOrder) throws DdlException {
+        throw unsupportedColumnOperation("Reorder columns");
+    }
+
+    private DdlException unsupportedColumnOperation(String operation) {
+        catalog.makeSureInitialized();
+        return new DdlException(operation + " operation is not supported for catalog: " + catalog.getName());
     }
 
     public void setCatalog(ExternalCatalog catalog) {
