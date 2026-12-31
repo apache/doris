@@ -27,6 +27,7 @@ import org.apache.doris.service.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
@@ -41,7 +42,6 @@ import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.List;
 
 public class DorisFlightSqlProducerTest {
 
@@ -52,7 +52,8 @@ public class DorisFlightSqlProducerTest {
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getClusterId()).thenReturn(42);
         Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(new TokenManager.Snapshot(
-                List.of(new TokenManager.TokenEntry("T1", "active"), new TokenManager.TokenEntry("T2", "pending")),
+                ImmutableList.of(new TokenManager.TokenEntry("T1", "active"),
+                        new TokenManager.TokenEntry("T2", "pending")),
                 "T1"));
         ctx.setEnv(env);
         FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
@@ -79,7 +80,8 @@ public class DorisFlightSqlProducerTest {
                     .getStatementHandle().toStringUtf8();
             Assert.assertEquals(9, handle.split("&", -1).length);
             Assert.assertTrue(handle.startsWith("1-2&127.0.0.1&8060&v1&42&T1&"));
-            Assert.assertEquals(List.of(Location.forGrpcInsecure("127.0.0.1", 8050)), endpoint.getLocations());
+            Assert.assertEquals(ImmutableList.of(Location.forGrpcInsecure("127.0.0.1", 8050)),
+                    endpoint.getLocations());
         } finally {
             producer.close();
         }

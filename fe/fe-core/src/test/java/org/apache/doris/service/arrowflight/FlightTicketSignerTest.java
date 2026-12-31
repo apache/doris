@@ -21,6 +21,7 @@ import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.Config;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -32,7 +33,8 @@ public class FlightTicketSignerTest {
     @Test
     public void testActiveTokenAndBackendVector() throws Exception {
         TokenManager tokens = new TokenManager();
-        List<TokenEntry> entries = List.of(new TokenEntry("T1", "flight-test-token"), new TokenEntry("T2", "next"));
+        List<TokenEntry> entries = ImmutableList.of(new TokenEntry("T1", "flight-test-token"),
+                new TokenEntry("T2", "next"));
         tokens.replay(entries, "T1");
         FlightTicketSigner signer = new FlightTicketSigner(tokens.getSnapshot(), 42, 1700000000000L, 300);
         // The same vector is decoded by FlightTicketTest on the BE.
@@ -48,8 +50,8 @@ public class FlightTicketSignerTest {
 
     @Test
     public void testDefaultTicketLastsThreeHours() throws Exception {
-        TokenManager.Snapshot snapshot = new TokenManager.Snapshot(List.of(new TokenEntry("T1", "flight-test-token")),
-                "T1");
+        TokenManager.Snapshot snapshot = new TokenManager.Snapshot(
+                ImmutableList.of(new TokenEntry("T1", "flight-test-token")), "T1");
         FlightTicketSigner signer = new FlightTicketSigner(snapshot, 42, 1700000000000L,
                 Config.arrow_flight_ticket_lifetime_seconds);
         Assertions.assertEquals(BODY + "&v1&42&T1&1700000000000&1700010800000&"
