@@ -31,9 +31,10 @@
 #include "core/block/block.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/scan/scanner.h"
-#include "exec/scan/split_source_connector.h"
+#include "exec/scan/split_source.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/file_scan_context.h"
 #include "format_v2/itable_reader.h"
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -118,9 +119,8 @@ public:
 #endif
 
     FileScannerV2(RuntimeState* state, FileScanLocalState* parent, int64_t limit,
-                  std::shared_ptr<SplitSourceConnector> split_source, RuntimeProfile* profile,
-                  ShardedKVCache* kv_cache,
-                  const std::unordered_map<std::string, int>* colname_to_slot_id);
+                  SplitSourceSPtr split_source, RuntimeProfile* profile, ShardedKVCache* kv_cache,
+                  const TFileScanRangeParams* params);
 
     // Standalone scanner used by TopN two-phase materialization.
     FileScannerV2(RuntimeState* state, RuntimeProfile* profile, const TFileScanRangeParams* params,
@@ -220,14 +220,14 @@ private:
     };
 
     const TFileScanRangeParams* _params = nullptr;
-    std::shared_ptr<SplitSourceConnector> _split_source;
+    SplitSourceSPtr _split_source;
     bool _first_scan_range = false;
     bool _has_prepared_split = false;
     int _table_reader_rf_num = 0;
     int _predicate_snapshot_rf_num = -1;
     std::shared_ptr<const format::PredicateSnapshot> _predicate_snapshot;
     TFileRangeDesc _current_range;
-    FileScanSplit _current_split;
+    FileScanSplitSPtr _current_split;
 
     std::unique_ptr<format::ITableReader> _table_reader;
     std::vector<format::ColumnDefinition> _projected_columns;

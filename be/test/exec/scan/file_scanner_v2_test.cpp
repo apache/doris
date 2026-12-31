@@ -69,7 +69,7 @@
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exec/scan/file_scan_io_context.h"
 #include "exec/scan/file_scan_range_utils.h"
-#include "exec/scan/split_source_connector.h"
+#include "exec/scan/lakehouse_file_split_source.h"
 #include "exprs/create_predicate_function.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "exprs/runtime_filter_expr.h"
@@ -193,7 +193,8 @@ TEST(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
             ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
     scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
     scanner._adaptive_batch_probe_count_counter = ADD_COUNTER(&profile, "Probes", TUnit::UNIT);
-    scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+    scanner._current_split = std::make_shared<FileScanSplit>();
+    scanner._current_split->source_progress = std::make_shared<SourceSplitProgress>();
     scanner._init_adaptive_batch_size_state(TFileFormatType::FORMAT_PARQUET);
     ASSERT_NE(scanner._block_size_predictor, nullptr);
     auto type = std::make_shared<DataTypeInt32>();
@@ -208,13 +209,14 @@ TEST(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
     scanner._update_adaptive_batch_size(block);
     EXPECT_FALSE(scanner._block_size_predictor->has_history());
     EXPECT_FALSE(
-            scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+            scanner._current_split->source_progress->adaptive_batch_bytes_per_row().has_value());
 
     runtime->_current_split_uses_aggregate_pushdown = false;
     EXPECT_TRUE(scanner._should_run_adaptive_batch_size());
     scanner._update_adaptive_batch_size(block);
     EXPECT_TRUE(scanner._block_size_predictor->has_history());
-    EXPECT_TRUE(scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+    EXPECT_TRUE(
+            scanner._current_split->source_progress->adaptive_batch_bytes_per_row().has_value());
     EXPECT_EQ(scanner._adaptive_batch_probe_count_counter->value(), 1);
 }
 
@@ -2137,7 +2139,7 @@ void with_test_scanner(std::unique_ptr<format::ITableReader> reader,
     scanner._constructed_scanners = 2;
     ShardedKVCache cache(1);
     scanner._kv_cache = &cache;
-    scanner._split_source = std::make_shared<LocalSplitSourceConnector>(
+    scanner._split_source = std::make_shared<LakehouseLocalFileSplitSource>(
             std::vector<TScanRangeParams> {std::move(split)}, 1);
     scanner._file_counter = ADD_COUNTER(&profile, "FileNumber", TUnit::UNIT);
     scanner._not_found_file_counter = ADD_COUNTER(&profile, "NotFoundFileNum", TUnit::UNIT);
@@ -2170,20 +2172,21 @@ void check_split_planning(const TFileRangeDesc& range, int scanners, bool expect
                  << "scanners=" << scanners << " target=" << range.target_split_size);
     auto reader = std::make_unique<ErrorContextTableReader>();
     auto* observed = reader.get();
-    with_test_scanner(std::move(reader), range, "plan-input-", 1, false,
-                      [&](FileScannerV2& scanner, RuntimeState&) {
-                          // Start with a claimed split so the planning test needs no encrypted I/O.
-                          bool has_next = false;
-                          ASSERT_TRUE(scanner._split_source
-                                              ->get_next_split(&has_next, &scanner._current_split)
-                                              .ok());
-                          ASSERT_TRUE(has_next);
-                          scanner._current_range = scanner._current_split.materialize_range();
-                          scanner._constructed_scanners = scanners;
-                          const auto status = scanner._prepare_current_split();
-                          ASSERT_TRUE(status.ok()) << status;
-                          EXPECT_EQ(observed->plan_calls, expect_planning ? 1 : 0);
-                      });
+    with_test_scanner(
+            std::move(reader), range, "plan-input-", 1, false,
+            [&](FileScannerV2& scanner, RuntimeState&) {
+                // Start with a claimed split so the planning test needs no encrypted I/O.
+                bool has_next = false;
+                ScanSplitSPtr split;
+                ASSERT_TRUE(scanner._split_source->get_next_split(&split, &has_next).ok());
+                ASSERT_TRUE(has_next);
+                scanner._current_split = std::static_pointer_cast<FileScanSplit>(split);
+                scanner._current_range = scanner._current_split->materialize_range();
+                scanner._constructed_scanners = scanners;
+                const auto status = scanner._prepare_current_split();
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(observed->plan_calls, expect_planning ? 1 : 0);
+            });
 }
 
 class FileScannerMissingFileTest : public testing::TestWithParam<ReaderFailurePoint> {
@@ -2467,9 +2470,10 @@ TEST(FileScannerV2Test, InterruptedReadDoesNotCompleteAnEmptySplit) {
         reader->read_status = Status::EndOfFile("stop read.");
         FileScannerV2 scanner(&state, &profile, std::move(reader));
         scanner._has_prepared_split = true;
-        scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
-        scanner._split_source =
-                std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 1);
+        scanner._current_split = std::make_shared<FileScanSplit>();
+        scanner._current_split->source_progress = std::make_shared<SourceSplitProgress>();
+        scanner._split_source = std::make_shared<LakehouseLocalFileSplitSource>(
+                std::vector<TScanRangeParams> {}, 1);
         scanner._empty_file_counter = ADD_COUNTER(&profile, "EmptyFileNum", TUnit::UNIT);
         scanner._io_ctx = std::make_shared<io::IOContext>();
         scanner._should_stop = stop_scanner;
@@ -2567,8 +2571,8 @@ TEST(FileScannerV2Test, OpenErrorsNameSelectedRangeBeforePreparingReader) {
     split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(range);
     FileScannerV2 scanner(&state, &profile, nullptr);
     scanner._params = &params;
-    scanner._split_source =
-            std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {split}, 1);
+    scanner._split_source = std::make_shared<LakehouseLocalFileSplitSource>(
+            std::vector<TScanRangeParams> {split}, 1);
     const auto status = scanner._open_impl(&state);
     EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR);
     EXPECT_NE(status.to_string().find("LakeSoul reads are no longer supported"), std::string::npos)
@@ -2615,8 +2619,8 @@ TEST(FileScannerV2Test, PrepareErrorsNameNextFileInsteadOfPreviousFile) {
     range.__set_path("s3://test-bucket/next.wal");
     TScanRangeParams split;
     split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(range);
-    scanner._split_source =
-            std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {split}, 1);
+    scanner._split_source = std::make_shared<LakehouseLocalFileSplitSource>(
+            std::vector<TScanRangeParams> {split}, 1);
     Block block;
     bool eof = false;
     const auto status = scanner._get_block_impl(&state, &block, &eof);
@@ -2832,14 +2836,16 @@ TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFi
 
 TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
+    LakehouseRemoteFileSplitSource source(&state, nullptr, 1, 1, 1);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
-    TFileRangeDesc range;
+    ScanSplitSPtr split;
 
     ASSERT_FALSE(state.is_cancelled());
-    ASSERT_TRUE(source.get_next(&has_next, &range, &scanner_stop).ok());
+    ASSERT_TRUE(source.get_next_split(&split, &has_next, &scanner_stop).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_EQ(split, nullptr);
+    EXPECT_FALSE(source.is_stopped());
 }
 
 // Scenario: every range of a fluss scan carries the one table format "fluss", and which side reads
@@ -2967,6 +2973,8 @@ TEST(FileScannerV2Test, PartitionPruningRemainsEnabledWhenSessionSwitchIsFalse) 
             slot_ref(7, 7, std::make_shared<DataTypeInt32>(), "partition_col"))};
 
     const auto range = range_with_format("hive", TFileFormatType::FORMAT_PARQUET);
+    scanner._current_split = std::make_shared<FileScanSplit>();
+    scanner._current_split->range = range;
     ASSERT_TRUE(scanner._prepare_table_reader_split(range, {}).ok());
     EXPECT_EQ(captured->conjunct_count, 1);
     EXPECT_EQ(captured->partition_prune_conjunct_count, 0);
@@ -3439,12 +3447,13 @@ TScanRangeParams scan_range_with_path(std::string path) {
     return params;
 }
 
-class RemoteStyleSplitSourceConnector final : public SplitSourceConnector {
+class RemoteStyleSplitSource final : public LakehouseFileSplitSource {
 public:
-    explicit RemoteStyleSplitSourceConnector(std::vector<TFileRangeDesc> ranges)
+    explicit RemoteStyleSplitSource(std::vector<TFileRangeDesc> ranges)
             : _ranges(std::move(ranges)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status _get_next_range(bool* has_next, TFileRangeDesc* range,
+                           const std::atomic_bool*) override {
         std::scoped_lock lock(_lock);
         ++_get_next_calls;
         *has_next = _next < _ranges.size();
@@ -3454,7 +3463,7 @@ public:
         return Status::OK();
     }
 
-    int num_scan_ranges() override { return cast_set<int>(_ranges.size()); }
+    int num_scan_ranges() const override { return cast_set<int>(_ranges.size()); }
 
     TFileScanRangeParams* get_params() override { return &_params; }
 
@@ -3468,12 +3477,12 @@ private:
     TFileScanRangeParams _params;
 };
 
-class BlockingRemoteStyleSplitSourceConnector final : public SplitSourceConnector {
+class BlockingRemoteStyleSplitSource final : public LakehouseFileSplitSource {
 public:
-    explicit BlockingRemoteStyleSplitSourceConnector(TFileRangeDesc range)
-            : _range(std::move(range)) {}
+    explicit BlockingRemoteStyleSplitSource(TFileRangeDesc range) : _range(std::move(range)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status _get_next_range(bool* has_next, TFileRangeDesc* range,
+                           const std::atomic_bool*) override {
         std::unique_lock lock(_lock);
         if (!_source_returned) {
             _source_returned = true;
@@ -3501,7 +3510,7 @@ public:
         _fetch_cv.notify_all();
     }
 
-    int num_scan_ranges() override { return 1; }
+    int num_scan_ranges() const override { return 1; }
 
     TFileScanRangeParams* get_params() override { return &_params; }
 
@@ -3515,80 +3524,81 @@ private:
     TFileScanRangeParams _params;
 };
 
-void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) {
-    FileScanSplit source;
+void expect_generated_splits_keep_source_alive(SplitSource* connector) {
+    ScanSplitSPtr source;
     bool has_next = false;
-    ASSERT_TRUE(connector->get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(connector->get_next_split(&source, &has_next).ok());
     ASSERT_TRUE(has_next);
-    ASSERT_TRUE(source.is_source_split);
+    ASSERT_TRUE(source->is_source_split);
 
     auto waiter = std::async(std::launch::async, [&]() {
-        FileScanSplit split;
+        ScanSplitSPtr split;
         bool waiter_has_next = false;
-        auto status = connector->get_next_split(&waiter_has_next, &split);
+        auto status = connector->get_next_split(&split, &waiter_has_next);
         return std::make_tuple(status, waiter_has_next, std::move(split));
     });
     EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
 
-    FileScanSplit child;
-    child.range = source.range;
-    child.range.__set_start_offset(101);
-    child.range.__set_size(17);
+    auto child = std::make_shared<FileScanSplit>();
+    child->range = std::static_pointer_cast<FileScanSplit>(source)->range;
+    child->range.__set_start_offset(101);
+    child->range.__set_size(17);
     ASSERT_TRUE(connector->finish_source_split(source, {child}).ok());
 
     ASSERT_EQ(waiter.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     auto [status, waiter_has_next, generated] = waiter.get();
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(waiter_has_next);
-    EXPECT_FALSE(generated.is_source_split);
-    EXPECT_EQ(generated.range.start_offset, 101);
-    EXPECT_EQ(generated.range.size, 17);
+    EXPECT_FALSE(generated->is_source_split);
+    EXPECT_EQ(generated->source_split_id, source->source_split_id);
+    EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.start_offset, 101);
+    EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.size, 17);
 
-    FileScanSplit end;
-    ASSERT_TRUE(connector->get_next_split(&has_next, &end).ok());
+    ScanSplitSPtr end;
+    ASSERT_TRUE(connector->get_next_split(&end, &has_next).ok());
     EXPECT_FALSE(has_next);
 }
 
 TEST(FileScannerV2Test, LocalSplitSourceWaitsForGeneratedRowGroupSplits) {
-    LocalSplitSourceConnector connector({scan_range_with_path("local.parquet")}, 4);
-    expect_generated_splits_keep_source_alive(&connector);
+    LakehouseLocalFileSplitSource connector({scan_range_with_path("local.parquet")}, 4);
+    ASSERT_NO_FATAL_FAILURE(expect_generated_splits_keep_source_alive(&connector));
 }
 
 TEST(FileScannerV2Test, RemoteStyleSplitSourceWaitsForGeneratedRowGroupSplits) {
     TFileRangeDesc range;
     range.__set_path("remote.parquet");
-    RemoteStyleSplitSourceConnector connector({range});
-    expect_generated_splits_keep_source_alive(&connector);
+    RemoteStyleSplitSource connector({range});
+    ASSERT_NO_FATAL_FAILURE(expect_generated_splits_keep_source_alive(&connector));
     EXPECT_EQ(connector.get_next_calls(), 2);
 }
 
 TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
     TFileRangeDesc range;
     range.__set_path("remote.parquet");
-    BlockingRemoteStyleSplitSourceConnector connector(std::move(range));
-    FileScanSplit source;
+    BlockingRemoteStyleSplitSource connector(std::move(range));
+    ScanSplitSPtr source;
     bool has_next = false;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(connector.get_next_split(&source, &has_next).ok());
     ASSERT_TRUE(has_next);
 
     auto remote_fetch = std::async(std::launch::async, [&]() {
-        FileScanSplit split;
+        ScanSplitSPtr split;
         bool fetch_has_next = false;
-        auto status = connector.get_next_split(&fetch_has_next, &split);
+        auto status = connector.get_next_split(&split, &fetch_has_next);
         return std::make_pair(status, fetch_has_next);
     });
     connector.wait_for_fetch();
     auto child_waiter = std::async(std::launch::async, [&]() {
-        FileScanSplit split;
+        ScanSplitSPtr split;
         bool child_available = false;
-        auto status = connector.get_next_split(&child_available, &split);
+        auto status = connector.get_next_split(&split, &child_available);
         return std::make_tuple(status, child_available, std::move(split));
     });
     EXPECT_EQ(child_waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
 
-    FileScanSplit child;
-    child.range = source.range;
-    child.range.__set_start_offset(101);
+    auto child = std::make_shared<FileScanSplit>();
+    child->range = std::static_pointer_cast<FileScanSplit>(source)->range;
+    child->range.__set_start_offset(101);
     auto publish = std::async(std::launch::async,
                               [&]() { return connector.finish_source_split(source, {child}); });
     const bool publish_completed_while_fetch_blocked =
@@ -3604,7 +3614,7 @@ TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
     auto [child_status, child_available, generated] = child_waiter.get();
     ASSERT_TRUE(child_status.ok()) << child_status;
     ASSERT_TRUE(child_available);
-    EXPECT_EQ(generated.range.start_offset, 101);
+    EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.start_offset, 101);
     auto [fetch_status, fetch_has_next] = remote_fetch.get();
     ASSERT_TRUE(fetch_status.ok()) << fetch_status;
     EXPECT_FALSE(fetch_has_next);
@@ -3613,24 +3623,24 @@ TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
 TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     TFileRangeDesc range;
     range.__set_path("remote.parquet");
-    BlockingRemoteStyleSplitSourceConnector connector(std::move(range));
-    FileScanSplit source;
+    BlockingRemoteStyleSplitSource connector(std::move(range));
+    ScanSplitSPtr source;
     bool has_next = false;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(connector.get_next_split(&source, &has_next).ok());
     ASSERT_TRUE(has_next);
 
     auto remote_fetch = std::async(std::launch::async, [&]() {
-        FileScanSplit split;
+        ScanSplitSPtr split;
         bool fetch_has_next = false;
-        auto status = connector.get_next_split(&fetch_has_next, &split);
+        auto status = connector.get_next_split(&split, &fetch_has_next);
         return std::make_tuple(status, fetch_has_next, std::move(split));
     });
     connector.wait_for_fetch();
 
-    FileScanSplit child;
-    child.range = source.range;
-    child.range.__set_start_offset(101);
-    child.range.__set_size(17);
+    auto child = std::make_shared<FileScanSplit>();
+    child->range = std::static_pointer_cast<FileScanSplit>(source)->range;
+    child->range.__set_start_offset(101);
+    child->range.__set_size(17);
     ASSERT_TRUE(connector.finish_source_split(source, {child}).ok());
     connector.release_fetch();
 
@@ -3638,36 +3648,39 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     auto [fetch_status, fetch_has_next, generated] = remote_fetch.get();
     ASSERT_TRUE(fetch_status.ok()) << fetch_status;
     ASSERT_TRUE(fetch_has_next);
-    EXPECT_EQ(generated.range.start_offset, 101);
-    EXPECT_EQ(generated.range.size, 17);
+    EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.start_offset, 101);
+    EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.size, 17);
 
-    FileScanSplit end;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &end).ok());
+    ScanSplitSPtr end;
+    ASSERT_TRUE(connector.get_next_split(&end, &has_next).ok());
     EXPECT_FALSE(has_next);
 }
 
 TEST(FileScannerV2Test, RawSourceClearsGeneratedChildEnvelope) {
-    LocalSplitSourceConnector connector({scan_range_with_path("next-local.parquet")}, 1);
-    FileScanSplit reused;
+    LakehouseLocalFileSplitSource connector({scan_range_with_path("next-local.parquet")}, 1);
+    auto stale = std::make_shared<FileScanSplit>();
     auto stale_source_range = std::make_shared<TFileRangeDesc>();
     stale_source_range->__set_path("stale-child.parquet");
-    reused.source_range = std::move(stale_source_range);
-    reused.start_offset = 101;
-    reused.size = 17;
-    reused.clear_table_level_row_count = true;
-    reused.file_context = std::make_shared<const FileContext>();
-    reused.condition_cache_split_context = std::make_shared<ConditionCacheSplitContext>(1);
-    reused.format_split_id = 3;
+    stale->source_range = std::move(stale_source_range);
+    stale->start_offset = 101;
+    stale->size = 17;
+    stale->clear_table_level_row_count = true;
+    stale->file_context = std::make_shared<const FileContext>();
+    stale->condition_cache_split_context = std::make_shared<ConditionCacheSplitContext>(1);
+    stale->format_split_id = 3;
 
+    ScanSplitSPtr reused = stale;
     bool has_next = false;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &reused).ok());
+    ASSERT_TRUE(connector.get_next_split(&reused, &has_next).ok());
     ASSERT_TRUE(has_next);
-    EXPECT_TRUE(reused.is_source_split);
-    EXPECT_EQ(reused.materialize_range().path, "next-local.parquet");
-    EXPECT_EQ(reused.source_range, nullptr);
-    EXPECT_EQ(reused.file_context, nullptr);
-    EXPECT_EQ(reused.condition_cache_split_context, nullptr);
-    EXPECT_EQ(reused.format_split_id, -1);
+    ASSERT_NE(reused, stale);
+    auto file = std::static_pointer_cast<FileScanSplit>(reused);
+    EXPECT_TRUE(file->is_source_split);
+    EXPECT_EQ(file->materialize_range().path, "next-local.parquet");
+    EXPECT_EQ(file->source_range, nullptr);
+    EXPECT_EQ(file->file_context, nullptr);
+    EXPECT_EQ(file->condition_cache_split_context, nullptr);
+    EXPECT_EQ(file->format_split_id, -1);
     ASSERT_TRUE(connector.finish_source_split(reused, {}).ok());
 }
 
@@ -3677,7 +3690,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
     range.__set_file_type(TFileType::FILE_S3);
     auto split_source =
-            std::make_shared<RemoteStyleSplitSourceConnector>(std::vector<TFileRangeDesc> {range});
+            std::make_shared<RemoteStyleSplitSource>(std::vector<TFileRangeDesc> {range});
 
     TFileScanRangeParams params;
     params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
@@ -3700,7 +3713,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
 
     range.__set_file_type(TFileType::FILE_STREAM);
     scanner._split_source =
-            std::make_shared<RemoteStyleSplitSourceConnector>(std::vector<TFileRangeDesc> {range});
+            std::make_shared<RemoteStyleSplitSource>(std::vector<TFileRangeDesc> {range});
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
     ASSERT_TRUE(has_next);
     // EOS is observable only after the claimed source is retired; otherwise the connector must
@@ -3712,31 +3725,43 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenCompleteSourceProgressOnlyOnce) {
-    LocalSplitSourceConnector connector({scan_range_with_path("two-groups.parquet")}, 1);
-    FileScanSplit source;
+    MockRuntimeState state;
+    RuntimeProfile profile("source_progress");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    auto source = std::make_shared<LakehouseLocalFileSplitSource>(
+            std::vector<TScanRangeParams> {scan_range_with_path("two-groups.parquet")}, 1);
+    scanner._split_source = source;
+    ScanSplitSPtr split;
     bool has_next = false;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(source->get_next_split(&split, &has_next).ok());
     ASSERT_TRUE(has_next);
-    ASSERT_NE(source.source_progress, nullptr);
+    scanner._current_split = std::static_pointer_cast<FileScanSplit>(split);
+    auto progress = scanner._current_split->source_progress;
+    ASSERT_NE(progress, nullptr);
 
     FileScanSplit first_child;
-    first_child.range = source.range;
+    first_child.range = scanner._current_split->range;
     first_child.range.__set_start_offset(0);
     FileScanSplit second_child;
-    second_child.range = source.range;
+    second_child.range = scanner._current_split->range;
     second_child.range.__set_start_offset(100);
-    ASSERT_TRUE(connector.finish_source_split(source, {first_child, second_child}).ok());
+    ASSERT_TRUE(scanner._retire_current_source_split({first_child, second_child}).ok());
+    EXPECT_EQ(scanner._current_split->source_progress, nullptr);
+    EXPECT_EQ(state.num_finished_range(), 0);
 
-    FileScanSplit first;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &first).ok());
-    ASSERT_TRUE(has_next);
-    FileScanSplit second;
-    ASSERT_TRUE(connector.get_next_split(&has_next, &second).ok());
-    ASSERT_TRUE(has_next);
-    ASSERT_NE(first.source_progress, nullptr);
-    EXPECT_EQ(first.source_progress, second.source_progress);
-    EXPECT_FALSE(first.source_progress->complete_one());
-    EXPECT_TRUE(second.source_progress->complete_one());
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(source->get_next_split(&split, &has_next).ok());
+        ASSERT_TRUE(has_next);
+        scanner._current_split = std::static_pointer_cast<FileScanSplit>(split);
+        EXPECT_EQ(scanner._current_split->range.start_offset, i * 100);
+        ASSERT_EQ(scanner._current_split->source_progress, progress);
+        ASSERT_TRUE(scanner._complete_current_split().ok());
+        EXPECT_EQ(state.num_finished_range(), i);
+    }
+    ASSERT_TRUE(scanner._complete_current_split().ok());
+    EXPECT_EQ(state.num_finished_range(), 1);
+    ASSERT_TRUE(source->get_next_split(&split, &has_next).ok());
+    EXPECT_FALSE(has_next);
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenShareAdaptiveBatchHistory) {

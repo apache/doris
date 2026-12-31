@@ -47,9 +47,10 @@
 
 #include "common/config.h"
 #include "exec/scan/file_scan_range_utils.h"
-#include "exec/scan/split_source_connector.h"
+#include "exec/scan/lakehouse_file_split_source.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
+#include "format_v2/file_scan_context.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
 #include "gen_cpp/TPaloBrokerService.h"
@@ -410,9 +411,14 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
     auto query = QueryContext::create_shared(query_id, env, options, address, true, address,
                                              QuerySource::INTERNAL_FRONTEND);
     RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
-    RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
-    std::atomic_bool scanner_stop {false};
-    return source.get_next(has_next, range, &scanner_stop);
+    LakehouseRemoteFileSplitSource source(&state, nullptr, source_id, 1, 1);
+    ScanSplitSPtr split;
+    RETURN_IF_ERROR(source.get_next_split(&split, has_next));
+    if (*has_next) {
+        *range = std::static_pointer_cast<FileScanSplit>(split)->materialize_range();
+        RETURN_IF_ERROR(source.finish_source_split(split, {}));
+    }
+    return Status::OK();
 }
 
 void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {

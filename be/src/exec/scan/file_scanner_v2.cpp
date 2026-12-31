@@ -260,23 +260,17 @@ void FileScannerV2::TEST_report_file_cache_profile(
 #endif
 
 FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_state, int64_t limit,
-                             std::shared_ptr<SplitSourceConnector> split_source,
-                             RuntimeProfile* profile, ShardedKVCache* kv_cache,
-                             const std::unordered_map<std::string, int>* colname_to_slot_id)
+                             SplitSourceSPtr split_source, RuntimeProfile* profile,
+                             ShardedKVCache* kv_cache, const TFileScanRangeParams* params)
         : Scanner(state, local_state, limit, profile),
+          _params(params),
           _split_source(std::move(split_source)),
           _kv_cache(kv_cache),
           _file_reader_services(
                   std::make_shared<format::FileReaderServices>(format::FileReaderServices {
                           .parquet_profile_cache = local_state->_parquet_profile_cache.get()})),
           _constructed_scanners(local_state->_max_scanners) {
-    (void)colname_to_slot_id;
-    if (state->get_query_ctx() != nullptr &&
-        state->get_query_ctx()->file_scan_range_params_map.count(local_state->parent_id()) > 0) {
-        _params = &(state->get_query_ctx()->file_scan_range_params_map[local_state->parent_id()]);
-    } else {
-        _params = _split_source->get_params();
-    }
+    DCHECK(_params != nullptr);
 }
 
 Status FileScannerV2::init(RuntimeState* state) {
@@ -379,12 +373,17 @@ Status FileScannerV2::_open_wrapped(RuntimeState* state) {
 Status FileScannerV2::_get_next_scan_range(bool* has_next) {
     SCOPED_TIMER(_get_next_range_timer);
     DORIS_CHECK(has_next != nullptr);
-    RETURN_IF_ERROR(_split_source->get_next_split(has_next, &_current_split, &_should_stop));
+    ScanSplitSPtr next;
+    RETURN_IF_ERROR(_split_source->get_next_split(&next, has_next, &_should_stop));
     if (*has_next) {
-        _current_range = _current_split.materialize_range();
+        // FileScanLocalState only constructs lakehouse sources. All children
+        // published by this scanner are FileScanSplit instances as well.
+        DCHECK(dynamic_cast<FileScanSplit*>(next.get()) != nullptr);
+        _current_split = std::static_pointer_cast<FileScanSplit>(std::move(next));
+        _current_range = _current_split->materialize_range();
         RETURN_IF_ERROR(validate_file_scan_support(*_params, &_current_range));
     } else {
-        _current_split = {};
+        _current_split.reset();
         // Final counter publication happens after EOS. Keep the last materialized range so its
         // range-only file type still controls storage and load accounting during that publication.
     }
@@ -392,26 +391,36 @@ Status FileScannerV2::_get_next_scan_range(bool* has_next) {
 }
 
 Status FileScannerV2::_retire_current_source_split(std::vector<FileScanSplit> generated_splits) {
-    if (!_current_split.is_source_split) {
+    if (!_current_split || !_current_split->is_source_split) {
         return Status::OK();
     }
-    const bool transferred_progress = !generated_splits.empty();
-    RETURN_IF_ERROR(
-            _split_source->finish_source_split(_current_split, std::move(generated_splits)));
-    _current_split.is_source_split = false;
-    if (transferred_progress) {
-        _current_split.source_progress.reset();
+    // The table reader returns file descriptors by value. Share the source's progress
+    // before publishing any child so even the fastest reader counts the whole group.
+    std::vector<ScanSplitSPtr> children;
+    if (!generated_splits.empty()) {
+        children.reserve(generated_splits.size());
+        for (auto& child : generated_splits) {
+            child.source_progress = _current_split->source_progress;
+            children.emplace_back(std::make_shared<FileScanSplit>(std::move(child)));
+        }
+        DORIS_CHECK(_current_split->source_progress != nullptr);
+        _current_split->source_progress->reset_for_children(children.size());
+    }
+    RETURN_IF_ERROR(_split_source->finish_source_split(_current_split, std::move(children)));
+    _current_split->is_source_split = false;
+    if (!generated_splits.empty()) {
+        _current_split->source_progress.reset();
     }
     return Status::OK();
 }
 
 Status FileScannerV2::_complete_current_split() {
     RETURN_IF_ERROR(_retire_current_source_split());
-    if (_current_split.source_progress != nullptr) {
-        if (_current_split.source_progress->complete_one()) {
+    if (_current_split && _current_split->source_progress != nullptr) {
+        if (_current_split->source_progress->complete_one()) {
             _state->update_num_finished_scan_range(1);
         }
-        _current_split.source_progress.reset();
+        _current_split->source_progress.reset();
     }
     return Status::OK();
 }
@@ -532,11 +541,11 @@ Status FileScannerV2::_prepare_current_split() {
     if (!status.ok()) {
         return _handle_split_error(status);
     }
-    _update_file_counter(_file_counter, _current_split);
+    _update_file_counter(_file_counter, *_current_split);
     // With a single scanner, scheduling children only repeats reader setup.
-    if (!_is_load && _current_split.is_source_split && _constructed_scanners >= 2 &&
+    if (!_is_load && _current_split->is_source_split && _constructed_scanners >= 2 &&
         can_refine_source_split(_current_range)) {
-        auto result = _table_reader->build_physical_splits(_current_split);
+        auto result = _table_reader->build_physical_splits(*_current_split);
         if (!result) {
             return _handle_split_error(result.error());
         }
@@ -548,7 +557,7 @@ Status FileScannerV2::_prepare_current_split() {
             return _retire_current_source_split(std::move(*plan));
         }
     }
-    if (_current_split.is_source_split) {
+    if (_current_split->is_source_split) {
         // Non-refinable and metadata-only source splits are already fully prepared and cannot
         // publish children. Release the source reservation before yielding the scanner worker
         // so waiters never depend on a later get_block() turn to observe completion.
@@ -777,7 +786,7 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
         // keeps safe partition pruning enabled independently of the legacy session gate.
         RETURN_IF_ERROR(_build_table_conjuncts(&partition_prune_conjuncts));
     }
-    const auto& source_identity = _current_split.source_identity_range();
+    const auto& source_identity = _current_split->source_identity_range();
     const auto source_start =
             source_identity.__isset.start_offset ? source_identity.start_offset : 0;
     const auto source_size = source_identity.__isset.size ? source_identity.size : -1;
@@ -792,13 +801,13 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
             .cache = _kv_cache,
             .current_range = range,
             .current_split_format = current_split_format,
-            .file_context = _current_split.file_context,
+            .file_context = _current_split->file_context,
             .condition_cache_source_range = std::pair(source_start, source_size),
-            .condition_cache_split_context = _current_split.condition_cache_split_context,
-            .format_split_id = _current_split.format_split_id,
-            .format_split_id_end = _current_split.format_split_id_end,
+            .condition_cache_split_context = _current_split->condition_cache_split_context,
+            .format_split_id = _current_split->format_split_id,
+            .format_split_id_end = _current_split->format_split_id_end,
             .global_rowid_context =
-                    _create_global_rowid_context(_current_split.source_identity_range()),
+                    _create_global_rowid_context(_current_split->source_identity_range()),
             .row_ids = std::nullopt,
             .predicate_snapshot = _predicate_snapshot,
     }));
@@ -1139,8 +1148,8 @@ void FileScannerV2::_init_adaptive_batch_size_state(TFileFormatType::type format
     _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
             _state->preferred_block_size_bytes(), 0.0, ADAPTIVE_BATCH_INITIAL_PROBE_ROWS,
             _state->batch_size());
-    if (_current_split.source_progress != nullptr) {
-        const auto source_history = _current_split.source_progress->adaptive_batch_bytes_per_row();
+    if (_current_split && _current_split->source_progress != nullptr) {
+        const auto source_history = _current_split->source_progress->adaptive_batch_bytes_per_row();
         if (source_history.has_value()) {
             // Generated children share one FE source budget. Seed the per-scanner predictor from
             // that source so physical refinement does not restart the probe for every child.
@@ -1214,8 +1223,8 @@ void FileScannerV2::_update_adaptive_batch_size(const Block& block) {
     // columns, such as map/string payloads, after the first probe batch.
     bool first_history_sample = !_block_size_predictor->has_history();
     _block_size_predictor->update(block);
-    if (_current_split.source_progress != nullptr) {
-        first_history_sample = _current_split.source_progress->update_adaptive_batch_bytes_per_row(
+    if (_current_split && _current_split->source_progress != nullptr) {
+        first_history_sample = _current_split->source_progress->update_adaptive_batch_bytes_per_row(
                 static_cast<double>(block.bytes()) / static_cast<double>(block.rows()));
     }
     if (first_history_sample) {
@@ -1252,7 +1261,10 @@ Status FileScannerV2::close(RuntimeState* state) {
 
 void FileScannerV2::try_stop() {
     Scanner::try_stop();
-    _split_source->stop();
+    // Standalone TopN readers have no shared split source.
+    if (_split_source) {
+        _split_source->stop();
+    }
     if (_io_ctx) {
         _io_ctx->should_stop = true;
     }

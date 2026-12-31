@@ -17,54 +17,35 @@
 
 #pragma once
 
-#include <algorithm>
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <unordered_set>
+#include <gen_cpp/PaloInternalService_types.h>
+#include <gen_cpp/PlanNodes_types.h>
+#include <gen_cpp/Planner_types.h>
 
-#include "common/config.h"
+#include <atomic>
+#include <type_traits>
+#include <vector>
+
+#include "common/exception.h"
+#include "common/logging.h"
 #include "core/custom_allocator.h"
-#include "format_v2/file_scan_context.h"
-#include "runtime/runtime_state.h"
-#include "util/client_cache.h"
+#include "exec/scan/split_source.h"
+#include "runtime/runtime_profile.h"
 
 namespace doris {
 
-/*
- * Multiple scanners within a scan node share a split source.
- * Each scanner call `get_next` to get the next scan range. A fast scanner will immediately obtain
- * the next scan range, so there is no situation of data skewing.
- */
-class SplitSourceConnector {
+// File parameters and FE range grouping belong to lakehouse scans only.
+class LakehouseFileSplitSource : public SplitSource {
 public:
-    SplitSourceConnector() = default;
-    virtual ~SplitSourceConnector() = default;
-
-    /**
-     * Get the next scan range. has_next should be to true to fetch the next scan range.
-     * @param has_next whether exists the next scan range
-     * @param range the obtained next scan range
-     * @param scanner_stop the caller's local stop signal, which can be set without query cancellation
-     */
-    virtual Status get_next(bool* has_next, TFileRangeDesc* range,
-                            const std::atomic_bool* scanner_stop) = 0;
-
-    // FileScannerV2 may replace one FE split with several physical children after inspecting file
-    // metadata. These methods are shared by local and remote sources so neither source can report
-    // EOS while a claimed source split is still producing children.
-    Status get_next_split(bool* has_next, FileScanSplit* split,
-                          const std::atomic_bool* scanner_stop = nullptr);
-    bool is_stopped() const { return _stopped.load(std::memory_order_acquire); }
-    Status finish_source_split(const FileScanSplit& source_split,
-                               std::vector<FileScanSplit> generated_splits);
-    void stop();
-
-    virtual int num_scan_ranges() = 0;
-
     virtual TFileScanRangeParams* get_params() = 0;
 
 protected:
+    // SplitSource serializes generation, including access to the FE range indices.
+    virtual Status _get_next_range(bool* has_next, TFileRangeDesc* range,
+                                   const std::atomic_bool* scanner_stop) = 0;
+
+    Status _generate_splits(std::vector<ScanSplitSPtr>* splits, bool* eos,
+                            const std::atomic_bool* scanner_stop) final;
+
     template <typename T, typename V1 = std::vector<T>, typename V2 = std::vector<T>>
         requires(std::is_same_v<std::remove_cvref_t<V1>,
                                 std::vector<T, typename V1::allocator_type>> &&
@@ -108,43 +89,27 @@ protected:
         LOG(INFO) << "Merge " << scan_ranges.size() << " scan ranges to " << merged_ranges.size();
     }
 
-protected:
-    int _max_scanners;
-
-private:
-    std::mutex _split_lock;
-    std::condition_variable _split_ready;
-    std::deque<FileScanSplit> _generated_splits;
-    std::unordered_set<uint64_t> _active_source_splits;
-    uint64_t _next_source_split_id = 1;
-    bool _source_claim_in_progress = false;
-    bool _source_exhausted = false;
-    std::atomic_bool _stopped {false};
+    int _max_scanners = 0;
 };
 
-/**
- * The file splits are already assigned in `TFileScanRange.ranges`. Scan node has need to
- * fetch the scan ranges from frontend.
- *
- * In cases where the number of files is small, the splits are directly transmitted to backend.
- */
-class LocalSplitSourceConnector : public SplitSourceConnector {
+// The FE sends all file ranges with the fragment.
+class LakehouseLocalFileSplitSource : public LakehouseFileSplitSource {
 private:
-    std::mutex _range_lock;
+    Status _get_next_range(bool* has_next, TFileRangeDesc* range,
+                           const std::atomic_bool* scanner_stop) override;
+
     DorisVector<TScanRangeParams> _scan_ranges;
     int _scan_index = 0;
     int _range_index = 0;
 
 public:
-    LocalSplitSourceConnector(const std::vector<TScanRangeParams>& scan_ranges, int max_scanners) {
+    LakehouseLocalFileSplitSource(const std::vector<TScanRangeParams>& scan_ranges,
+                                  int max_scanners) {
         _max_scanners = max_scanners;
         _merge_ranges<TScanRangeParams>(_scan_ranges, scan_ranges);
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
-                    const std::atomic_bool* scanner_stop) override;
-
-    int num_scan_ranges() override { return static_cast<int>(_scan_ranges.size()); }
+    int num_scan_ranges() const override { return static_cast<int>(_scan_ranges.size()); }
 
     TFileScanRangeParams* get_params() override {
         if (_scan_ranges.size() > 0 &&
@@ -164,9 +129,11 @@ public:
  *
  * In the case of a large number of files, backend can scan data while obtaining splits information.
  */
-class RemoteSplitSourceConnector : public SplitSourceConnector {
+class LakehouseRemoteFileSplitSource : public LakehouseFileSplitSource {
 private:
-    std::mutex _range_lock;
+    Status _get_next_range(bool* has_next, TFileRangeDesc* range,
+                           const std::atomic_bool* scanner_stop) override;
+
     RuntimeState* _state;
     RuntimeProfile::Counter* _get_split_timer;
     int64_t _split_source_id;
@@ -178,8 +145,8 @@ private:
     int _range_index = 0;
 
 public:
-    RemoteSplitSourceConnector(RuntimeState* state, RuntimeProfile::Counter* get_split_timer,
-                               int64_t split_source_id, int num_splits, int max_scanners)
+    LakehouseRemoteFileSplitSource(RuntimeState* state, RuntimeProfile::Counter* get_split_timer,
+                                   int64_t split_source_id, int num_splits, int max_scanners)
             : _state(state),
               _get_split_timer(get_split_timer),
               _split_source_id(split_source_id),
@@ -187,14 +154,11 @@ public:
         _max_scanners = max_scanners;
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
-                    const std::atomic_bool* scanner_stop) override;
-
     /*
      * Remote split source is fetched in batch mode, and the splits are generated while scanning,
      * so the number of scan ranges may not be accurate.
      */
-    int num_scan_ranges() override { return _num_splits; }
+    int num_scan_ranges() const override { return _num_splits; }
 
     TFileScanRangeParams* get_params() override {
         throw Exception(
