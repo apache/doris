@@ -2915,6 +2915,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // bypasses cache A because its numeric key is otherwise indistinguishable from an unresolved latest
             // read, even though only the former is a query-begin MVCC boundary.
             return executeAuthenticated(() -> {
+                IcebergStatementScope.RewriteRead rewrite = IcebergStatementScope.workerRead(
+                        session, iceHandle.getDbName(), iceHandle.getTableName());
+                if (rewrite != null && !iceHandle.isResolvedEmptySnapshot()) {
+                    // Retain this worker's lease and perform the usual read checks. A delayed worker must not
+                    // refill either catalog cache after a REFRESH that kept the same snapshot and spec IDs.
+                    resolveTableForRead(session, iceHandle);
+                    return Optional.of(rewrite.partitionView());
+                }
                 if (mvccPartitionViewCache == null || iceHandle.isResolvedEmptySnapshot()) {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
@@ -3036,6 +3044,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // pruning path (which always passes Optional.empty()) and is not keyed by (snapshot, schema) alone -- or
             // when the cache is null (session=user / no-cache catalog): compute directly every call.
             return executeAuthenticated(() -> {
+                IcebergStatementScope.RewriteRead rewrite = IcebergStatementScope.workerRead(
+                        session, iceHandle.getDbName(), iceHandle.getTableName());
+                if (rewrite != null) {
+                    // The LIST fallback must share the same isolation as the RANGE view.
+                    resolveTableForRead(session, iceHandle);
+                    return rewrite.partitions();
+                }
                 if (listPartitionsViewCache == null || filter.isPresent()) {
                     return listPartitionsUncached(session, iceHandle);
                 }

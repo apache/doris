@@ -17,10 +17,12 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 
 import com.google.common.base.Suppliers;
@@ -90,11 +92,25 @@ final class IcebergStatementScope {
         private final IcebergTableHandle handle;
         private final Object owner;
         private Supplier<IcebergWriteSchemaContext> writer;
+        private final Supplier<ConnectorMvccPartitionView> partitionView;
+        private final Supplier<List<ConnectorPartitionInfo>> partitions;
 
         private RewriteRead(ConnectorSession session, IcebergTableHandle handle, Object owner) {
             this.catalogId = session.getCatalogId();
             this.handle = handle;
             this.owner = owner;
+            this.partitionView = Suppliers.memoize(
+                    () -> IcebergPartitionUtils.buildMvccPartitionView(table(), handle.getSnapshotId()));
+            this.partitions = Suppliers.memoize(
+                    () -> IcebergPartitionUtils.listPartitions(table(), handle.getSnapshotId(), null, null));
+        }
+
+        ConnectorMvccPartitionView partitionView() {
+            return partitionView.get();
+        }
+
+        List<ConnectorPartitionInfo> partitions() {
+            return partitions.get();
         }
 
         Table table() {

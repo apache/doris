@@ -46,11 +46,13 @@ suite("test_iceberg_rewrite_read_snapshot", "p0,external,iceberg,external_docker
         PROPERTIES ("format-version" = "2", "write.delete.mode" = "merge-on-read")
     """
 
-    // Separate writes give each partition two source files and its own rewrite group.
+    // Separate writes give each partition two matching files and its own rewrite group.
     sql "INSERT INTO rewrite_read_snapshot VALUES (1, 10, 100), (2, 10, 200)"
     sql "INSERT INTO rewrite_read_snapshot VALUES (3, 10, 300)"
     sql "INSERT INTO rewrite_read_snapshot VALUES (4, 20, 400), (5, 20, 500)"
     sql "INSERT INTO rewrite_read_snapshot VALUES (6, 20, 600)"
+    // A file wholly outside the renamed predicate must stay in place.
+    sql "INSERT INTO rewrite_read_snapshot VALUES (7, 10, 50)"
     sql "DELETE FROM rewrite_read_snapshot WHERE id IN (1, 4)"
 
     order_qt_has_position_deletes """

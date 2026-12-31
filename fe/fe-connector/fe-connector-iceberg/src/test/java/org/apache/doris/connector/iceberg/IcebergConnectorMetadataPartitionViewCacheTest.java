@@ -32,12 +32,14 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -282,6 +284,65 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     // ---------------------------------------------------------------------
     // getMvccPartitionView
     // ---------------------------------------------------------------------
+
+    @Test
+    public void delayedRewriteDoesNotRefillInvalidatedPartitionCaches() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Schema schema = new Schema(Types.NestedField.optional(1, "d", Types.DateType.get()),
+                Types.NestedField.required(2, "id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).day("d").build();
+        Table table = catalog.createTable(id, schema, spec, Collections.singletonMap("format-version", "2"));
+        table.newAppend().appendFile(dayFile(spec, "day.parquet", "d_day=2024-03-01")).commit();
+        long expired = table.currentSnapshot().snapshotId();
+        table.newAppend().appendFile(DataFiles.builder(spec).withPath("null.parquet")
+                .withPartition(new PartitionData(spec.partitionType())).withFileSizeInBytes(100)
+                .withRecordCount(1).build()).commit();
+        // An unused spec makes the nullable DATE view unsafe until metadata cleanup drops the spec.
+        TableOperations operations = ((HasTableOperations) table).operations();
+        TableMetadata base = operations.current();
+        operations.commit(base, TableMetadata.buildFrom(base)
+                .addPartitionSpec(PartitionSpec.builderFor(schema).day("d").identity("id").build()).build());
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        ConnectorMetadataCache<ConnectorMvccPartitionView> cache = mvccCache();
+        IcebergPartitionCache raw = new IcebergPartitionCache(-1L, 10);
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), context,
+                new IcebergLatestSnapshotCache(0L, 1), null, raw, null, cache, listCache());
+        IcebergTableHandle pin = handle().withSnapshot(table.currentSnapshot().snapshotId(), null,
+                table.schema().schemaId());
+        try (IcebergConnectorTransaction txn = IcebergWritePlanProviderTest.rewriteTransaction(ops, context)) {
+            Assertions.assertEquals(ConnectorMvccPartitionView.Style.UNPARTITIONED,
+                    md.getMvccPartitionView(null, pin).orElseThrow().getStyle());
+            table.expireSnapshots().expireSnapshotId(expired)
+                    .cleanExpiredFiles(false).cleanExpiredMetadata(true).commit();
+            ops.table = catalog.loadTable(id);
+            Assertions.assertEquals(1, ops.table.specs().size());
+            Assertions.assertEquals(ConnectorMvccPartitionView.Style.RANGE,
+                    IcebergPartitionUtils.buildMvccPartitionView(ops.table, pin.getSnapshotId()).getStyle());
+            cache.invalidateTable("db1", "t1");
+            raw.invalidate(id);
+            IcebergWritePlanProviderTest.WriteSession worker = new IcebergWritePlanProviderTest.WriteSession(txn);
+            ConnectorMvccPartitionView oldView = md.getMvccPartitionView(worker, pin).orElseThrow();
+            List<ConnectorPartitionInfo> oldList = md.listPartitions(worker, pin, Optional.empty());
+            worker.getStatementScope().closeAll();
+            IcebergWritePlanProviderTest.WriteSession other = new IcebergWritePlanProviderTest.WriteSession(txn);
+            Assertions.assertSame(oldList, md.listPartitions(other, pin, Optional.empty()));
+            other.getStatementScope().closeAll();
+            Assertions.assertEquals(ConnectorMvccPartitionView.Style.UNPARTITIONED, oldView.getStyle());
+            int entriesAfterWorker = raw.size();
+            ConnectorMvccPartitionView fresh = md.getMvccPartitionView(null, pin).orElseThrow();
+            Assertions.assertEquals(ConnectorMvccPartitionView.Style.RANGE, fresh.getStyle());
+            Assertions.assertEquals(0, entriesAfterWorker);
+            Assertions.assertNotSame(oldList, md.listPartitions(null, pin, Optional.empty()));
+            Assertions.assertSame(fresh, md.getMvccPartitionView(null, pin).orElseThrow());
+            Assertions.assertEquals(1, raw.size());
+        }
+    }
 
     @Test
     public void getMvccPartitionViewCachesDerivedViewAcrossQueries() {
