@@ -35,6 +35,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -49,6 +50,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
@@ -72,10 +74,7 @@ import java.util.stream.Collectors;
  */
 public class IcebergProcedureOps implements ConnectorProcedureOps {
 
-    // Catalog-level properties seam, retained for structural symmetry with IcebergWritePlanProvider. The
-    // per-procedure arguments arrive through execute()'s own {@code properties} parameter (the EXECUTE
-    // properties), so this field is not read here.
-    private final Map<String, String> properties;
+    private final IcebergCatalogProperties catalogProps;
     // Per-request catalog-ops resolver: applied with the current ConnectorSession to obtain the IcebergCatalogOps
     // for that request. For a iceberg.rest.session=user catalog the connector passes this::newCatalogBackedOps so
     // ALTER TABLE ... EXECUTE loads the target table through the querying user's per-request delegated REST catalog
@@ -105,7 +104,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     IcebergProcedureOps(Map<String, String> properties,
             Function<ConnectorSession, IcebergCatalogOps> catalogOpsResolver, ConnectorContext context,
             IcebergCatalogResourceTracker resourceTracker) {
-        this.properties = properties;
+        this.catalogProps = IcebergCatalogProperties.of(properties);
         this.catalogOpsResolver = catalogOpsResolver;
         this.context = context;
         this.resourceTracker = resourceTracker;
@@ -258,8 +257,19 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
-            return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
-                    ? table : wrapTableForProcedure(table));
+            PartitionSpec outputSpec = action.resolveOutputSpec(table);
+            Table planningTable = IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? table : wrapTableForProcedure(table);
+            List<RewriteDataGroup> groups = planner.planAndOrganizeTasks(planningTable);
+            if (!groups.isEmpty()) {
+                // Each group has its own statement scope. The outer transaction carries one writer definition
+                // to every group, including when the default spec changes between planning and execution.
+                IcebergWriteSchemaContext schema = IcebergWriteSchemaContext.create(planningTable,
+                        handle.getTableName(), Optional.empty(), outputSpec, catalogProps.isEnableMappingVarbinary(),
+                        catalogProps.isEnableMappingTimestampTz());
+                IcebergStatementScope.pinRewriteSchema(session, handle.getDbName(), handle.getTableName(), schema);
+            }
+            return groups;
         };
         List<RewriteDataGroup> groups;
         if (context == null) {
@@ -287,7 +297,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                         IcebergExecuteActionFactory.CHERRYPICK_SNAPSHOT,
                         IcebergExecuteActionFactory.PUBLISH_CHANGES).contains(procedure)) {
             // These maintenance actions can create plaintext manifests even without a native data sink.
-            IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
+            IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
         }
     }
 

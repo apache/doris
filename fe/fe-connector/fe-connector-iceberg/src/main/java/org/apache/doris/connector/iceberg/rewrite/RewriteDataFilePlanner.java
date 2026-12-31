@@ -339,7 +339,6 @@ public class RewriteDataFilePlanner {
                 long maxFileGroupSizeBytes,
                 int deleteFileThreshold,
                 double deleteRatioThreshold,
-                long outputSpecId,
                 ConnectorPredicate whereCondition) {
             this.targetFileSizeBytes = targetFileSizeBytes;
             this.minFileSizeBytes = minFileSizeBytes;
@@ -349,7 +348,6 @@ public class RewriteDataFilePlanner {
             this.maxFileGroupSizeBytes = maxFileGroupSizeBytes;
             this.deleteFileThreshold = deleteFileThreshold;
             this.deleteRatioThreshold = deleteRatioThreshold;
-            // outputSpecId is accepted but unused (verbatim with legacy: the field is never stored or read).
             this.whereCondition = whereCondition;
         }
 

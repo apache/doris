@@ -108,6 +108,10 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
         }
     }
 
+    public static boolean isRestTableOperations(TableOperations operations) {
+        return operations instanceof RESTTableOperations;
+    }
+
     @Override
     protected RESTTableOperations newTableOps(RESTClient client, String path,
             Supplier<Map<String, String>> readHeaders, Supplier<Map<String, String>> mutationHeaders,

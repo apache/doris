@@ -190,6 +190,37 @@ class IcebergRestSchemaCompatibilityTest {
     }
 
     @Test
+    void rewriteProtectsNewDefaultWithoutAddingAMetadataUpdate() {
+        TableMetadata initial = metadata(2);
+        TableMetadata base = TableMetadata.buildFrom(initial).setDefaultPartitionSpec(
+                PartitionSpec.builderFor(initial.schema()).identity("c1").build()).build();
+        TableMetadata changed = TableMetadata.buildFrom(base).setDefaultPartitionSpec(0).build();
+        TableMetadata evolved = TableMetadata.buildFrom(base).setDefaultPartitionSpec(
+                PartitionSpec.builderFor(base.schema()).identity("c1").identity("c2").build()).build();
+        TableMetadata restored = TableMetadata.buildFrom(evolved).setDefaultPartitionSpec(base.defaultSpecId()).build();
+        Assertions.assertTrue(restored.lastAssignedPartitionId() > base.lastAssignedPartitionId());
+        UpdateTableRequest request = new UpdateTableRequest(List.of(new UpdateRequirement.AssertTableUUID(base.uuid())),
+                List.of(new MetadataUpdate.SetProperties(Map.of("test", "value"))));
+        TableOperations operations = new StaticTableOperations(base, new org.apache.iceberg.inmemory.InMemoryFileIO()) {
+            @Override
+            public void commit(TableMetadata ignored, TableMetadata updated) {
+                try {
+                    UpdateTableRequest sent = UpdateTableRequestParser.fromJson(mapper.writeValueAsString(request));
+                    Assertions.assertEquals(request.updates().size(), sent.updates().size());
+                    sent.requirements().forEach(requirement -> requirement.validate(base));
+                    for (TableMetadata concurrent : List.of(changed, restored)) {
+                        Assertions.assertThrows(CommitFailedException.class,
+                                () -> sent.requirements().forEach(requirement -> requirement.validate(concurrent)));
+                    }
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+        };
+        IcebergRestSchemaCompatibility.commitWithFormatFence(operations, base, base, base.formatVersion(), true);
+    }
+
+    @Test
     void formatFenceDoesNotDuplicateAnExistingUpgrade() {
         TableMetadata base = metadata(3);
         UpdateTableRequest request = UpdateTableRequest.create(TableIdentifier.of("db", "table"),
