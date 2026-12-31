@@ -17,8 +17,12 @@
 
 #include "storage/index/ann/ivf_row_id_map.h"
 
-#include <crc32c/crc32c.h>
+// clang-format off
+#include "common/compile_check_avoid_begin.h"
 #include <faiss/IndexIVF.h>
+#include "common/compile_check_avoid_end.h"
+// clang-format on
+#include <crc32c/crc32c.h>
 #include <faiss/invlists/PreadInvertedLists.h>
 #include <gen_cpp/snii.pb.h>
 
