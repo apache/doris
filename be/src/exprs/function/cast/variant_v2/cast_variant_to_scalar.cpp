@@ -516,6 +516,14 @@ Status cast_typed_variant_to_scalar(FunctionContext* context, const ColumnVarian
     if (!source.is_typed() || source.size() != rows) {
         return Status::InternalError("Expected a typed Variant V2 source with {} rows", rows);
     }
+    if (source.typed_type()->equals(*target_type)) {
+        const auto& typed = assert_cast<const ColumnNullable&>(source.typed_column());
+        if (forced_nulls.empty() || std::ranges::equal(typed.get_null_map_data(), forced_nulls)) {
+            *output = typed.get_ptr();
+            return Status::OK();
+        }
+        return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
+    }
     ColumnPtr converted;
     RETURN_IF_ERROR(execute_typed_cast(context, source.typed_column().get_ptr(),
                                        source.typed_type(), target_type, rows, &converted));
