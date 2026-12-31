@@ -144,6 +144,10 @@ public class ShowCreateMTMVTest extends SqlTestBase {
         // The DDL should not contain physical details that would cause re-execution to fail.
         Assertions.assertFalse(ddl.contains("enable_unique_key_merge_on_write"),
                 "Replayable DDL must not contain MOW property:\n" + ddl);
+        Assertions.assertFalse(ddl.contains("function_column.sequence_type"),
+                "Replayable DDL must not contain internal sequence_type property:\n" + ddl);
+        Assertions.assertFalse(ddl.contains("enable_mow_light_delete"),
+                "Replayable DDL must not contain internal enable_mow_light_delete property:\n" + ddl);
         Assertions.assertFalse(ddl.contains("__DORIS_IVM_"),
                 "Replayable DDL must not contain IVM hidden columns:\n" + ddl);
         Assertions.assertTrue(ddl.contains("DISTRIBUTED BY RANDOM BUCKETS AUTO"),
@@ -152,6 +156,46 @@ public class ShowCreateMTMVTest extends SqlTestBase {
                 "Replayable DDL must contain REFRESH INCREMENTAL:\n" + ddl);
 
         createMvByNereids(ddl.replace("mv_show_ivm_replay", "mv_show_ivm_replay_copy"));
+    }
+
+    @Test
+    public void testShowCreateAutoIvmReplayOnNonChangelogBaseTable() throws Exception {
+        createTable("CREATE TABLE IF NOT EXISTS show_create_nocl_base (\n"
+                + "    id bigint,\n"
+                + "    score bigint\n"
+                + ")\n"
+                + "DUPLICATE KEY(id)\n"
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
+                + "PROPERTIES (\n"
+                + "  \"replication_num\" = \"1\"\n"
+                + ")\n");
+
+        // REFRESH AUTO on a changelog-enabled base table creates a MoW aggregate IVM.
+        createMvByNereids("create materialized view mv_show_auto_ivm "
+                + "BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + "DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1')\n"
+                + "as select id, sum(score) as s from test.show_create_ivm_base group by id;");
+
+        Database db = Env.getCurrentEnv().getInternalCatalog().getDbOrAnalysisException("test");
+        MTMV mtmv = (MTMV) db.getTableOrAnalysisException("mv_show_auto_ivm");
+        Assertions.assertTrue(mtmv.isIvm());
+        String ddl = Env.getMTMVDdl(mtmv);
+
+        Assertions.assertFalse(ddl.contains("function_column.sequence_type"),
+                "AUTO IVM SHOW CREATE must not leak function_column.sequence_type:\n" + ddl);
+        Assertions.assertFalse(ddl.contains("enable_mow_light_delete"),
+                "AUTO IVM SHOW CREATE must not leak enable_mow_light_delete:\n" + ddl);
+
+        // Replaying the SHOW CREATE DDL against a base table without changelog must fall back
+        // cleanly to a non-IVM async MV instead of failing with "sequence column only support UNIQUE_KEYS".
+        String replayDdl = ddl
+                .replace("mv_show_auto_ivm", "mv_show_auto_ivm_nocl_replay")
+                .replace("show_create_ivm_base", "show_create_nocl_base");
+        createMvByNereids(replayDdl);
+
+        MTMV replayed = (MTMV) db.getTableOrAnalysisException("mv_show_auto_ivm_nocl_replay");
+        Assertions.assertFalse(replayed.isIvm());
     }
 
     @Test
