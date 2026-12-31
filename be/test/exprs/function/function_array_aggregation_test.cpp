@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -372,6 +373,20 @@ TEST(VFunctionArrayAggregationTest, TestArrayProduct) {
             func_name, data_set, PrimitiveType::TYPE_FLOAT, PrimitiveType::TYPE_FLOAT));
     static_cast<void>(check_function_array_wrapper<DataTypeFloat64, DataTypeFloat64>(
             func_name, data_set, PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_DOUBLE));
+}
+
+TEST(VFunctionArrayAggregationTest, TestArrayProductFloatSequentialOrder) {
+    const std::string func_name = "array_product";
+    std::vector<std::pair<std::vector<AnyValue<double>>, AnyValue<double>>> double_data_set = {
+            {{std::ldexp(1.0, 600), std::ldexp(1.0, -400), std::ldexp(1.0, 600),
+              std::ldexp(1.0, -400)},
+             std::ldexp(1.0, 400)},
+            {{std::ldexp(1.0, -600), std::ldexp(1.0, 400), std::ldexp(1.0, -600),
+              std::ldexp(1.0, 400)},
+             std::ldexp(1.0, -400)},
+    };
+    static_cast<void>(check_function_array_wrapper<DataTypeFloat64, DataTypeFloat64>(
+            func_name, double_data_set, PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_DOUBLE));
 }
 
 TEST(VFunctionArrayAggregationTest, TestArrayProductNullable) {

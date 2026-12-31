@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <type_traits>
 
-#include "common/compiler_util.h"
 #include "core/arena.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_vector.h"
@@ -50,7 +49,6 @@ struct AggregateFunctionProductData {
             }
         } else {
             // which type is float or double
-            ALLOW_FP_REASSOCIATION
             product_ref *= value;
         }
     }
