@@ -40,8 +40,7 @@ class DeltaLakeWriteRulesTest {
                 .add("a.`p", StringType.STRING, true, generation("`input`"));
         var rules = DeltaLakeWriteRules.build(schema, List.of(schema.at(1), schema.at(2)));
         Assertions.assertEquals(Map.of("a.`p", "`input`"), rules.getGeneratedColumns());
-        Assertions.assertEquals(Map.of("bin", "IF(LENGTH(`bin`) = 0, NULL, `bin`)",
-                "a.`p", "IF(LENGTH(`a.``p`) = 0, NULL, `a.``p`)"), rules.getInputProjections());
+        Assertions.assertEquals(Map.of("bin", "IF(LENGTH(`bin`) = 0, NULL, `bin`)"), rules.getInputProjections());
         Assertions.assertEquals(List.of(new ConnectorWriteAssertion(
                 "`a.``p` IS NULL OR LENGTH(`a.``p`) > 0", "Empty generated partition value: a.`p")),
                 rules.getAssertions());

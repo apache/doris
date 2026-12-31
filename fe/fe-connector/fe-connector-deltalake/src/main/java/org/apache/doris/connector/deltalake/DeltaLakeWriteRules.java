@@ -86,11 +86,12 @@ final class DeltaLakeWriteRules {
             if (field.getDataType() instanceof StringType || field.getDataType() instanceof BinaryType) {
                 String name = field.getName();
                 String ref = "`" + name.replace("`", "``") + "`";
-                projections.put(name, "IF(LENGTH(" + ref + ") = 0, NULL, " + ref + ")");
                 if (generated.containsKey(name)) {
-                    // A computed empty partition would become NULL and violate the generation equation.
+                    // Compare an explicit value as supplied. Normalizing '' first would match a computed NULL.
                     assertions.add(new ConnectorWriteAssertion(ref + " IS NULL OR LENGTH(" + ref + ") > 0",
                             "Empty generated partition value: " + name));
+                } else {
+                    projections.put(name, "IF(LENGTH(" + ref + ") = 0, NULL, " + ref + ")");
                 }
             }
         }

@@ -316,12 +316,26 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
         assertEquals(initial, sql('select max(version) from `generated_partition$history`'))
 
         sql "insert into generated_partition partition(region='east') values (2, 'east')"
-        sql "insert into generated_partition partition(region='') values (3, null)"
+        // Do not normalize an explicitly supplied empty value to NULL before comparison.
+        def afterEast = sql('select max(version) from `generated_partition$history`')
+        [
+            "insert into generated_partition partition(region='') values (3, null)",
+            "insert into generated_partition (id, source_region, region) values (3, null, '')"
+        ].each { statement ->
+            test {
+                sql statement
+                exception "Empty generated partition value: region"
+            }
+            assertEquals(afterEast, sql('select max(version) from `generated_partition$history`'))
+        }
         test {
             sql "insert into generated_partition partition(region='east') values (4, 'west')"
             exception "Generated column mismatch"
         }
-        assertSparkDorisResultEquals(reference("select 2, 'east' union all select 3, cast(null as string) order by 1"),
+        assertEquals(afterEast, sql('select max(version) from `generated_partition$history`'))
+        sql "insert into generated_partition partition(region=null) values (3, null)"
+        sql "insert into generated_partition (id, source_region, region) values (4, null, null)"
+        assertSparkDorisResultEquals(reference("select * from values (2,'east'), (3,null), (4,null) as t(id,r) order by id"),
                 sql("select id, region from generated_partition order by id"))
 
         sql "drop table if exists derived_values"
