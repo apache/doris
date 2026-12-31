@@ -2409,6 +2409,12 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException(PropertyAnalyzer.ROW_TTL_SEQUENCE_COLUMN_CONFLICT);
             }
 
+            // Check the table prerequisite before DROP COLUMN can change bloom filter metadata.
+            if (!olapTable.getEnableLightSchemaChange() && alterOps.stream().anyMatch(op ->
+                    op instanceof CreateIndexOp && ((CreateIndexOp) op).getIndexDef().isAnnIndex())) {
+                throw new AnalysisException("ANN indexes require light_schema_change = true");
+            }
+
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
                     && ((CreateIndexOp) op).getIndex().isVariantValuesIndex());
             if (addsValuesIndex) {
