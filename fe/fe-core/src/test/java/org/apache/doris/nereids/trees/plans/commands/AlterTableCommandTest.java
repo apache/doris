@@ -412,6 +412,38 @@ public class AlterTableCommandTest {
     }
 
     @Test
+    void testExternalColumnCommentRequiresNestedSchemaChangeSupport() throws AnalysisException {
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        Mockito.when(table.getType()).thenReturn(TableIf.TableType.PLUGIN_EXTERNAL_TABLE);
+        Mockito.when(table.getName()).thenReturn("t");
+        List<AlterTableOp> comment = parseAlter("ALTER TABLE t MODIFY COLUMN c COMMENT 'new comment'").getOps();
+
+        AlterTableCommand.checkExternalTableOperations(table, parseAlter("ALTER TABLE t DROP COLUMN c").getOps());
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkExternalTableOperations(table, comment));
+        Assertions.assertTrue(error.getMessage().contains("do not support MODIFY_COLUMN_COMMENT clause now"));
+
+        Mockito.when(table.supportsNestedColumnSchemaChange()).thenReturn(true);
+        AlterTableCommand.checkExternalTableOperations(table, comment);
+    }
+
+    @Test
+    void testExternalColumnValidationErrorOrder() {
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        List<AlterTableOp> ops = parseAlter(
+                "ALTER TABLE t DROP COLUMN s.c, ADD COLUMN (c1 INT NULL, c2 INT AS (id + 1) NULL)").getOps();
+
+        AnalysisException generated = Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, ops));
+        Assertions.assertTrue(generated.getMessage().contains("Generated columns are not supported for external"));
+
+        Mockito.when(table.supportsNestedColumnSchemaChange()).thenReturn(true);
+        AnalysisException compound = Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, ops));
+        Assertions.assertTrue(compound.getMessage().contains("Multiple Iceberg ALTER clauses are not supported"));
+    }
+
+    @Test
     void testRejectNestedColumnPathForNonIcebergTable() {
         TableIf table = Mockito.mock(TableIf.class);
         for (String sql : Arrays.asList(

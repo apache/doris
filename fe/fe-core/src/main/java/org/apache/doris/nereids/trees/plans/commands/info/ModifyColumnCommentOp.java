@@ -32,8 +32,7 @@ import java.util.Map;
 /**
  * ModifyColumnCommentOp
  */
-public class ModifyColumnCommentOp extends AlterTableOp {
-    private ColumnPath columnPath;
+public class ModifyColumnCommentOp extends ColumnAlterOp {
     private String comment;
 
     public ModifyColumnCommentOp(String colName, String comment) {
@@ -41,17 +40,12 @@ public class ModifyColumnCommentOp extends AlterTableOp {
     }
 
     public ModifyColumnCommentOp(ColumnPath columnPath, String comment) {
-        super(AlterOpType.MODIFY_COLUMN_COMMENT);
-        this.columnPath = columnPath;
+        super(AlterOpType.MODIFY_COLUMN_COMMENT, columnPath, null, null);
         this.comment = Strings.nullToEmpty(comment);
     }
 
     public String getColName() {
         return columnPath.getFullPath();
-    }
-
-    public ColumnPath getColumnPath() {
-        return columnPath;
     }
 
     public String getComment() {

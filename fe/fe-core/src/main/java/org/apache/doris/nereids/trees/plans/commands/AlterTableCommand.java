@@ -44,15 +44,14 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
-import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddRollupOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnAlterOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropBranchOp;
-import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropRollupOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropTagOp;
@@ -60,9 +59,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.EnableFeatureOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnCommentOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
-import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameTableOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -154,7 +151,7 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 return new ReplaceTableBindings(dbIf, dbName, resolvedDbName, original, replacement);
             }
         } else {
-            checkExternalTableOperationAllow(tableIf);
+            checkExternalTableOperations(tableIf, ops);
         }
         return null;
     }
@@ -193,116 +190,65 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 ctx.getQualifiedUser(), ctx.getRemoteIP(), database + ": " + name);
     }
 
-    static void checkColumnOperationsSupported(TableIf table, List<AlterTableOp> alterTableOps)
-            throws AnalysisException {
-        if (table instanceof PluginDrivenExternalTable
-                && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange()) {
-            checkIcebergCompoundColumnOperations(alterTableOps);
-            for (AlterTableOp alterTableOp : alterTableOps) {
-                ColumnDefinition columnDefinition = getColumnDefinition(alterTableOp);
-                ColumnPath nestedColumnPath = getNestedColumnPath(alterTableOp);
-                // Keep this before AddColumnOp.validate(), whose generic NOT NULL check would mask
-                // the Iceberg nested-field invariant. Metadata validation retains the same guard for other callers.
-                if (alterTableOp instanceof AddColumnOp && columnDefinition != null && nestedColumnPath != null
-                        && !columnDefinition.isNullable()) {
-                    throw new AnalysisException("New nested field '" + nestedColumnPath.getFullPath()
-                            + "' must be nullable");
-                }
-                if (!isIcebergColumnSchemaOperation(alterTableOp)) {
+    static void checkColumnOperationsSupported(TableIf table, List<AlterTableOp> ops) throws AnalysisException {
+        if (table instanceof PluginDrivenExternalTable plugin && plugin.supportsNestedColumnSchemaChange()) {
+            for (AlterTableOp op : ops) {
+                if (!(op instanceof ColumnAlterOp columnOp)) {
                     continue;
                 }
-                if (getRollupName(alterTableOp) != null) {
-                    throw new AnalysisException("Rollup is not supported for Iceberg column operations");
+                if (ops.size() > 1) {
+                    throw new AnalysisException("Multiple Iceberg ALTER clauses are not supported when a statement "
+                            + "contains a column operation");
                 }
-                Map<String, String> properties = alterTableOp.getProperties();
-                if (properties != null && !properties.isEmpty()) {
-                    throw new AnalysisException("PROPERTIES are not supported for Iceberg column operations");
-                }
-                checkIcebergColumnDefinition(alterTableOp, columnDefinition);
-                if (alterTableOp instanceof AddColumnsOp) {
-                    for (ColumnDefinition definition : ((AddColumnsOp) alterTableOp).getColumnDefinitions()) {
-                        checkIcebergColumnDefinition(alterTableOp, definition);
-                    }
-                }
+                checkIcebergColumnOperation(columnOp);
             }
             return;
         }
+        // Check all generated columns before reporting a nested path, even in an earlier clause.
         if (table instanceof PluginDrivenExternalTable) {
-            for (AlterTableOp alterTableOp : alterTableOps) {
-                checkExternalGeneratedColumn(getColumnDefinition(alterTableOp));
-                if (alterTableOp instanceof AddColumnsOp) {
-                    for (ColumnDefinition definition : ((AddColumnsOp) alterTableOp).getColumnDefinitions()) {
-                        checkExternalGeneratedColumn(definition);
+            for (AlterTableOp op : ops) {
+                if (!(op instanceof ColumnAlterOp columnOp)) {
+                    continue;
+                }
+                for (ColumnDefinition definition : columnOp.getColumnDefinitions()) {
+                    if (definition != null && definition.getGeneratedColumnDesc().isPresent()) {
+                        throw new AnalysisException(
+                                "Generated columns are not supported for external ADD/MODIFY COLUMN");
                     }
                 }
             }
         }
-        for (AlterTableOp alterTableOp : alterTableOps) {
-            ColumnPath columnPath = getNestedColumnPath(alterTableOp);
-            if (columnPath != null) {
-                throw new AnalysisException("Nested column path is only supported for Iceberg tables: "
-                        + columnPath.getFullPath());
+        for (AlterTableOp op : ops) {
+            if (op instanceof ColumnAlterOp columnOp) {
+                ColumnPath path = columnOp.getColumnPath();
+                if (path != null && path.isNested()) {
+                    throw new AnalysisException("Nested column path is only supported for Iceberg tables: "
+                            + path.getFullPath());
+                }
             }
         }
     }
 
-    private static void checkExternalGeneratedColumn(ColumnDefinition columnDefinition) throws AnalysisException {
-        if (columnDefinition != null && columnDefinition.getGeneratedColumnDesc().isPresent()) {
-            throw new AnalysisException(
-                    "Generated columns are not supported for external ADD/MODIFY COLUMN");
+    private static void checkIcebergColumnOperation(ColumnAlterOp op) throws AnalysisException {
+        // Report the nested-field error before AddColumnOp.validate() checks NOT NULL.
+        if (op instanceof AddColumnOp add && add.getColumnDef() != null && add.getColumnPath() != null
+                && add.getColumnPath().isNested() && !add.getColumnDef().isNullable()) {
+            throw new AnalysisException("New nested field '" + add.getColumnPath().getFullPath()
+                    + "' must be nullable");
+        }
+        if (op.getRollupName() != null) {
+            throw new AnalysisException("Rollup is not supported for Iceberg column operations");
+        }
+        Map<String, String> properties = op.getProperties();
+        if (properties != null && !properties.isEmpty()) {
+            throw new AnalysisException("PROPERTIES are not supported for Iceberg column operations");
+        }
+        for (ColumnDefinition definition : op.getColumnDefinitions()) {
+            checkIcebergColumnDefinition(op, definition);
         }
     }
 
-    private static void checkIcebergCompoundColumnOperations(List<AlterTableOp> alterTableOps)
-            throws AnalysisException {
-        if (alterTableOps.size() <= 1) {
-            return;
-        }
-        for (AlterTableOp alterTableOp : alterTableOps) {
-            if (isIcebergColumnSchemaOperation(alterTableOp)) {
-                throw new AnalysisException("Multiple Iceberg ALTER clauses are not supported when a statement "
-                        + "contains a column operation");
-            }
-        }
-    }
-
-    private static ColumnPath getNestedColumnPath(AlterTableOp alterTableOp) {
-        ColumnPath columnPath = null;
-        if (alterTableOp instanceof AddColumnOp) {
-            columnPath = ((AddColumnOp) alterTableOp).getColumnPath();
-        } else if (alterTableOp instanceof DropColumnOp) {
-            columnPath = ((DropColumnOp) alterTableOp).getColumnPath();
-        } else if (alterTableOp instanceof RenameColumnOp) {
-            columnPath = ((RenameColumnOp) alterTableOp).getColumnPath();
-        } else if (alterTableOp instanceof ModifyColumnOp) {
-            columnPath = ((ModifyColumnOp) alterTableOp).getColumnPath();
-        } else if (alterTableOp instanceof ModifyColumnCommentOp) {
-            columnPath = ((ModifyColumnCommentOp) alterTableOp).getColumnPath();
-        }
-        return columnPath != null && columnPath.isNested() ? columnPath : null;
-    }
-
-    private static ColumnDefinition getColumnDefinition(AlterTableOp alterTableOp) {
-        if (alterTableOp instanceof AddColumnOp) {
-            return ((AddColumnOp) alterTableOp).getColumnDef();
-        }
-        if (alterTableOp instanceof ModifyColumnOp) {
-            return ((ModifyColumnOp) alterTableOp).getColumnDef();
-        }
-        return null;
-    }
-
-    private static boolean isIcebergColumnSchemaOperation(AlterTableOp alterTableOp) {
-        return alterTableOp instanceof AddColumnOp
-                || alterTableOp instanceof AddColumnsOp
-                || alterTableOp instanceof DropColumnOp
-                || alterTableOp instanceof RenameColumnOp
-                || alterTableOp instanceof ModifyColumnOp
-                || alterTableOp instanceof ModifyColumnCommentOp
-                || alterTableOp instanceof ReorderColumnsOp;
-    }
-
-    private static void checkIcebergColumnDefinition(AlterTableOp alterTableOp, ColumnDefinition columnDefinition)
+    private static void checkIcebergColumnDefinition(ColumnAlterOp alterTableOp, ColumnDefinition columnDefinition)
             throws AnalysisException {
         if (columnDefinition == null) {
             return;
@@ -313,36 +259,16 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         if (columnDefinition.getGeneratedColumnDesc().isPresent()) {
             throw new AnalysisException("Generated columns are not supported for Iceberg ADD/MODIFY COLUMN");
         }
-        if (alterTableOp instanceof ModifyColumnOp
-                && (columnDefinition.hasDefaultValue() || columnDefinition.hasOnUpdateDefaultValue())) {
-            columnDefinition.validateComplexTypeDefaultValue();
-            throw new AnalysisException("Modifying default values is not supported for Iceberg columns: "
-                    + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
-        }
-        if ((alterTableOp instanceof AddColumnOp || alterTableOp instanceof AddColumnsOp)
-                && columnDefinition.hasOnUpdateDefaultValue()) {
+        if (alterTableOp instanceof ModifyColumnOp) {
+            if (columnDefinition.hasDefaultValue() || columnDefinition.hasOnUpdateDefaultValue()) {
+                columnDefinition.validateComplexTypeDefaultValue();
+                throw new AnalysisException("Modifying default values is not supported for Iceberg columns: "
+                        + alterTableOp.getColumnPath().getFullPath());
+            }
+        } else if (columnDefinition.hasOnUpdateDefaultValue()) {
             throw new AnalysisException("ON UPDATE is not supported for Iceberg ADD COLUMN: "
                     + columnDefinition.getName());
         }
-    }
-
-    private static String getRollupName(AlterTableOp alterTableOp) {
-        if (alterTableOp instanceof AddColumnOp) {
-            return ((AddColumnOp) alterTableOp).getRollupName();
-        }
-        if (alterTableOp instanceof AddColumnsOp) {
-            return ((AddColumnsOp) alterTableOp).getRollupName();
-        }
-        if (alterTableOp instanceof DropColumnOp) {
-            return ((DropColumnOp) alterTableOp).getRollupName();
-        }
-        if (alterTableOp instanceof ModifyColumnOp) {
-            return ((ModifyColumnOp) alterTableOp).getRollupName();
-        }
-        if (alterTableOp instanceof ReorderColumnsOp) {
-            return ((ReorderColumnsOp) alterTableOp).getRollupName();
-        }
-        return null;
     }
 
     private void rewriteAlterOpForOlapTable(ConnectContext ctx, OlapTable table) throws UserException {
@@ -442,37 +368,27 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         ops = alterTableOps;
     }
 
-    /**
-     * checkExternalTableOperationAllow
-     */
-    private void checkExternalTableOperationAllow(TableIf table) throws UserException {
-        List<AlterTableOp> alterTableOps = new ArrayList<>();
-        for (AlterTableOp alterTableOp : ops) {
-            if (alterTableOp instanceof RenameTableOp
-                    || alterTableOp instanceof AddColumnOp
-                    || alterTableOp instanceof AddColumnsOp
-                    || alterTableOp instanceof DropColumnOp
-                    || alterTableOp instanceof RenameColumnOp
-                    || alterTableOp instanceof ModifyColumnOp
-                    || (alterTableOp instanceof ModifyColumnCommentOp
-                            && table instanceof PluginDrivenExternalTable
-                            && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange())
-                    || alterTableOp instanceof ReorderColumnsOp
-                    || alterTableOp instanceof ModifyTablePropertiesOp
-                    || alterTableOp instanceof CreateOrReplaceBranchOp
-                    || alterTableOp instanceof CreateOrReplaceTagOp
-                    || alterTableOp instanceof DropBranchOp
-                    || alterTableOp instanceof DropTagOp
-                    || alterTableOp instanceof AddPartitionFieldOp
-                    || alterTableOp instanceof DropPartitionFieldOp
-                    || alterTableOp instanceof ReplacePartitionFieldOp) {
-                alterTableOps.add(alterTableOp);
-            } else {
-                throw new AnalysisException(table.getType().toString() + " [" + table.getName() + "] "
-                        + "do not support " + alterTableOp.getOpType().toString() + " clause now");
+    static void checkExternalTableOperations(TableIf table, List<AlterTableOp> ops) throws AnalysisException {
+        for (AlterTableOp op : ops) {
+            if (op instanceof ModifyColumnCommentOp) {
+                if (table instanceof PluginDrivenExternalTable plugin && plugin.supportsNestedColumnSchemaChange()) {
+                    continue;
+                }
+            } else if (op instanceof ColumnAlterOp
+                    || op instanceof RenameTableOp
+                    || op instanceof ModifyTablePropertiesOp
+                    || op instanceof CreateOrReplaceBranchOp
+                    || op instanceof CreateOrReplaceTagOp
+                    || op instanceof DropBranchOp
+                    || op instanceof DropTagOp
+                    || op instanceof AddPartitionFieldOp
+                    || op instanceof DropPartitionFieldOp
+                    || op instanceof ReplacePartitionFieldOp) {
+                continue;
             }
+            throw new AnalysisException(table.getType().toString() + " [" + table.getName() + "] "
+                    + "do not support " + op.getOpType().toString() + " clause now");
         }
-        ops = alterTableOps;
     }
 
     /**

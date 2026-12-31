@@ -38,6 +38,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Sets;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,14 +46,9 @@ import java.util.Set;
 /**
  * ModifyColumnOp
  */
-public class ModifyColumnOp extends AlterTableOp {
+public class ModifyColumnOp extends ColumnAlterOp {
     private ColumnDefinition columnDef;
-    private ColumnPath columnPath;
     private ColumnPosition colPos;
-    // which rollup is to be modify, if rollup is null, modify base table.
-    private String rollupName;
-
-    private Map<String, String> properties;
 
     // set in analyze
     private Column column;
@@ -67,28 +63,17 @@ public class ModifyColumnOp extends AlterTableOp {
      */
     public ModifyColumnOp(ColumnDefinition columnDef, ColumnPath columnPath, ColumnPosition colPos,
             String rollup, Map<String, String> properties) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, columnPath, rollup, properties);
         this.columnDef = columnDef;
-        this.columnPath = columnPath;
         this.colPos = colPos;
-        this.rollupName = rollup;
-        this.properties = properties;
     }
 
     public Column getColumn() {
         return column;
     }
 
-    public ColumnPath getColumnPath() {
-        return columnPath;
-    }
-
     public ColumnPosition getColPos() {
         return colPos;
-    }
-
-    public String getRollupName() {
-        return rollupName;
     }
 
     public void setColumn(Column column) {
@@ -197,13 +182,13 @@ public class ModifyColumnOp extends AlterTableOp {
         }
     }
 
-    public ColumnDefinition getColumnDef() {
-        return columnDef;
+    @Override
+    public List<ColumnDefinition> getColumnDefinitions() {
+        return Collections.singletonList(columnDef);
     }
 
-    @Override
-    public Map<String, String> getProperties() {
-        return this.properties;
+    public ColumnDefinition getColumnDef() {
+        return columnDef;
     }
 
     @Override

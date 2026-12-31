@@ -42,12 +42,8 @@ import java.util.Set;
 /**
  * DropColumnOp
  */
-public class DropColumnOp extends AlterTableOp {
+public class DropColumnOp extends ColumnAlterOp {
     private String colName;
-    private ColumnPath columnPath;
-    private String rollupName;
-
-    private Map<String, String> properties;
 
     /**
      * DropColumnOp
@@ -57,23 +53,12 @@ public class DropColumnOp extends AlterTableOp {
     }
 
     public DropColumnOp(ColumnPath columnPath, String rollupName, Map<String, String> properties) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, columnPath, rollupName, properties);
         this.colName = columnPath.getLeafName();
-        this.columnPath = columnPath;
-        this.rollupName = rollupName;
-        this.properties = properties;
     }
 
     public String getColName() {
         return colName;
-    }
-
-    public ColumnPath getColumnPath() {
-        return columnPath;
-    }
-
-    public String getRollupName() {
-        return rollupName;
     }
 
     @Override
@@ -161,11 +146,6 @@ public class DropColumnOp extends AlterTableOp {
                 }
             }
         }
-    }
-
-    @Override
-    public Map<String, String> getProperties() {
-        return this.properties;
     }
 
     @Override

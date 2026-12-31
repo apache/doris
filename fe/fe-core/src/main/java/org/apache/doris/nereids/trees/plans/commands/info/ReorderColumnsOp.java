@@ -34,24 +34,16 @@ import java.util.Map;
 /**
  * ReorderColumnsOp
  */
-public class ReorderColumnsOp extends AlterTableOp {
+public class ReorderColumnsOp extends ColumnAlterOp {
     private List<String> columnsByPos;
-    private String rollupName;
-    private Map<String, String> properties;
 
     public ReorderColumnsOp(List<String> cols, String rollup, Map<String, String> properties) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, null, rollup, properties);
         this.columnsByPos = cols;
-        this.rollupName = rollup;
-        this.properties = properties;
     }
 
     public List<String> getColumnsByPos() {
         return columnsByPos;
-    }
-
-    public String getRollupName() {
-        return rollupName;
     }
 
     @Override
@@ -83,11 +75,6 @@ public class ReorderColumnsOp extends AlterTableOp {
                 }
             }
         }
-    }
-
-    @Override
-    public Map<String, String> getProperties() {
-        return this.properties;
     }
 
     @Override

@@ -28,26 +28,15 @@ import java.util.Map;
  * AlterTableOp
  */
 public abstract class AlterTableOp extends AlterOp {
-    protected AlterOpType opType;
-
     protected TableNameInfo tableName;
 
     public AlterTableOp(AlterOpType opType) {
         super(opType);
-        this.opType = opType;
-    }
-
-    public AlterOpType getOpType() {
-        return opType;
     }
 
     public void setTableName(TableNameInfo tableName) {
         this.tableName = tableName;
     }
-
-    public abstract boolean allowOpMTMV();
-
-    public abstract boolean needChangeMTMVState();
 
     public abstract String toSql();
 

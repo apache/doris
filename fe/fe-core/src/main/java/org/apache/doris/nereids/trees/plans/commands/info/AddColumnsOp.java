@@ -37,26 +37,20 @@ import java.util.Set;
 /**
  * AddColumnsOp
  */
-public class AddColumnsOp extends AlterTableOp {
+public class AddColumnsOp extends ColumnAlterOp {
     private List<ColumnDefinition> columnDefs;
-    private String rollupName;
 
-    private Map<String, String> properties;
     // set in analyze
     private List<Column> columns;
 
     public AddColumnsOp(List<ColumnDefinition> columnDefs, String rollupName, Map<String, String> properties) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, null, rollupName, properties);
         this.columnDefs = columnDefs;
-        this.rollupName = rollupName;
-        this.properties = properties;
     }
 
     public AddColumnsOp(String rollupName, Map<String, String> properties, List<Column> columns) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, null, rollupName, properties);
         this.columnDefs = Collections.emptyList();
-        this.rollupName = rollupName;
-        this.properties = properties;
         this.columns = columns;
     }
 
@@ -64,12 +58,9 @@ public class AddColumnsOp extends AlterTableOp {
         return columns;
     }
 
+    @Override
     public List<ColumnDefinition> getColumnDefinitions() {
         return columnDefs == null ? Collections.emptyList() : columnDefs;
-    }
-
-    public String getRollupName() {
-        return rollupName;
     }
 
     @Override
@@ -161,11 +152,6 @@ public class AddColumnsOp extends AlterTableOp {
             sb.append(" IN `").append(rollupName).append("`");
         }
         return sb.toString();
-    }
-
-    @Override
-    public Map<String, String> getProperties() {
-        return this.properties;
     }
 
     @Override

@@ -40,6 +40,7 @@ import org.apache.doris.qe.ConnectContext;
 import com.google.common.collect.Sets;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -47,15 +48,10 @@ import java.util.stream.Collectors;
 /**
  * AddColumnOp
  */
-public class AddColumnOp extends AlterTableOp {
+public class AddColumnOp extends ColumnAlterOp {
     private ColumnDefinition columnDef;
-    private ColumnPath columnPath;
     // Column position
     private ColumnPosition colPos;
-    // if rollupName is null, add to column to base index.
-    private String rollupName;
-
-    private Map<String, String> properties;
 
     // set in analyze
     private Column column;
@@ -70,32 +66,26 @@ public class AddColumnOp extends AlterTableOp {
      */
     public AddColumnOp(ColumnDefinition columnDef, ColumnPath columnPath, ColumnPosition colPos,
             String rollupName, Map<String, String> properties) {
-        super(AlterOpType.SCHEMA_CHANGE);
+        super(AlterOpType.SCHEMA_CHANGE, columnPath, rollupName, properties);
         this.columnDef = columnDef;
-        this.columnPath = columnPath;
         this.colPos = colPos;
-        this.rollupName = rollupName;
-        this.properties = properties;
     }
 
     public Column getColumn() {
         return column;
     }
 
+    @Override
+    public List<ColumnDefinition> getColumnDefinitions() {
+        return Collections.singletonList(columnDef);
+    }
+
     public ColumnDefinition getColumnDef() {
         return columnDef;
     }
 
-    public ColumnPath getColumnPath() {
-        return columnPath;
-    }
-
     public ColumnPosition getColPos() {
         return colPos;
-    }
-
-    public String getRollupName() {
-        return rollupName;
     }
 
     public void setColumn(Column column) {
@@ -109,11 +99,6 @@ public class AddColumnOp extends AlterTableOp {
         }
         validateColumnDef(tableName, columnDef, colPos, rollupName, columnPath.isNested());
         column = columnDef.translateToCatalogStyleForSchemaChange();
-    }
-
-    @Override
-    public Map<String, String> getProperties() {
-        return this.properties;
     }
 
     @Override

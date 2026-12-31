@@ -32,15 +32,13 @@ import org.apache.doris.qe.ConnectContext;
 import com.google.common.base.Strings;
 import com.google.common.collect.Sets;
 
-import java.util.Map;
 import java.util.Set;
 
 /**
  * RenameColumnOp
  */
-public class RenameColumnOp extends AlterTableOp {
+public class RenameColumnOp extends ColumnAlterOp {
     private String colName;
-    private ColumnPath columnPath;
     private String newColName;
 
     public RenameColumnOp(String colName, String newColName) {
@@ -48,18 +46,13 @@ public class RenameColumnOp extends AlterTableOp {
     }
 
     public RenameColumnOp(ColumnPath columnPath, String newColName) {
-        super(AlterOpType.RENAME);
+        super(AlterOpType.RENAME, columnPath, null, null);
         this.colName = columnPath.getLeafName();
-        this.columnPath = columnPath;
         this.newColName = newColName;
     }
 
     public String getColName() {
         return colName;
-    }
-
-    public ColumnPath getColumnPath() {
-        return columnPath;
     }
 
     public String getNewColName() {
@@ -100,11 +93,6 @@ public class RenameColumnOp extends AlterTableOp {
         } else {
             FeNameFormat.checkColumnName(newColName);
         }
-    }
-
-    @Override
-    public Map<String, String> getProperties() {
-        return null;
     }
 
     @Override
