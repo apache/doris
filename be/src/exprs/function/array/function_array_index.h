@@ -161,6 +161,13 @@ public:
             return Status::OK();
         }
 
+        // BKD stores -0 and +0 under different keys, but ARRAY_CONTAINS compares them
+        // equal. Leave both zero probes to scalar evaluation, including on existing indexes.
+        if ((param_value.get_type() == TYPE_FLOAT && param_value.get<TYPE_FLOAT>() == 0.0F) ||
+            (param_value.get_type() == TYPE_DOUBLE && param_value.get<TYPE_DOUBLE>() == 0.0)) {
+            return Status::OK();
+        }
+
         std::shared_ptr<roaring::Roaring> null_bitmap = std::make_shared<roaring::Roaring>();
         if (iter->has_null()) {
             segment_v2::InvertedIndexQueryCacheHandle null_bitmap_cache_handle;
