@@ -18,6 +18,7 @@
 package org.apache.doris.mysql;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 
 import java.nio.ByteBuffer;
 

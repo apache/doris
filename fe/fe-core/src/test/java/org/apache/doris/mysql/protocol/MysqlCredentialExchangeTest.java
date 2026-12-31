@@ -15,16 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.mysql.authenticate.password;
+package org.apache.doris.mysql.protocol;
 
+import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.common.Config;
 import org.apache.doris.mysql.CachingSha2PasswordExchange;
 import org.apache.doris.mysql.MysqlAuthPacket;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlPassword;
 import org.apache.doris.mysql.MysqlSerializer;
+import org.apache.doris.mysql.authenticate.AuthenticateRequest;
+import org.apache.doris.mysql.authenticate.password.ClearPassword;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
+import org.apache.doris.mysql.authenticate.password.NativePassword;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 
@@ -42,9 +46,11 @@ import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.Cipher;
 
-class NativePasswordResolverTest {
+class MysqlCredentialExchangeTest {
+    private static final String USER_NAME = "alice";
     private static final Map<String, String> MYSQL_9_CLIENT = ImmutableMap.of("_client_name", "libmysql",
             CachingSha2PasswordExchange.CLIENT_VERSION_ATTR, "9.4.0");
     private static final Map<String, String> MYSQL_8_CLIENT = ImmutableMap.of("_client_name", "libmysql",
@@ -53,11 +59,16 @@ class NativePasswordResolverTest {
     private String previousMode;
     private final MysqlHandshakePacket handshake = new MysqlHandshakePacket(1);
     private final MysqlChannel channel = Mockito.mock(MysqlChannel.class);
+    private final ConnectContext context = Mockito.mock(ConnectContext.class);
+    private final QueryState state = new QueryState();
 
     @BeforeEach
     void setUp() {
         previousMode = Config.mysql_caching_sha2_password_clients;
         Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+        Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
+        Mockito.when(context.getMysqlChannel()).thenReturn(channel);
+        Mockito.when(context.getState()).thenReturn(state);
     }
 
     @AfterEach
@@ -101,15 +112,9 @@ class NativePasswordResolverTest {
                 ByteBuffer.wrap(new byte[32]),
                 ByteBuffer.wrap(new byte[] {0x02}),
                 ByteBuffer.wrap(new byte[256]));
-        Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
-        ConnectContext context = Mockito.mock(ConnectContext.class);
-        QueryState state = new QueryState();
-        Mockito.when(context.getState()).thenReturn(state);
-        Mockito.when(context.getMysqlChannel()).thenReturn(channel);
 
-        Assertions.assertFalse(new NativePasswordResolver().resolvePassword(context, channel,
-                MysqlSerializer.newInstance(), authPacket(MysqlCapability.DEFAULT_CAPABILITY, MYSQL_9_CLIENT),
-                handshake).isPresent());
+        Assertions.assertFalse(exchange(authPacket(MysqlCapability.DEFAULT_CAPABILITY, MYSQL_9_CLIENT))
+                .nativePassword(USER_NAME).isPresent());
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
         // AuthSwitchRequest, perform-full-authentication, public key, the error packet
         Mockito.verify(channel, Mockito.times(4)).sendAndFlush(Mockito.any());
@@ -196,15 +201,64 @@ class NativePasswordResolverTest {
     void testClientClosingTheConnectionMidExchangeYieldsNoRequest() throws Exception {
         Mockito.when(channel.fetchOnePacket()).thenReturn(ByteBuffer.wrap(new byte[32]), (ByteBuffer) null);
 
-        Assertions.assertFalse(new NativePasswordResolver().resolvePassword(Mockito.mock(ConnectContext.class), channel,
-                MysqlSerializer.newInstance(), authPacket(MysqlCapability.DEFAULT_CAPABILITY, MYSQL_9_CLIENT),
-                handshake).isPresent());
+        Assertions.assertFalse(exchange(authPacket(MysqlCapability.DEFAULT_CAPABILITY, MYSQL_9_CLIENT))
+                .nativePassword(USER_NAME).isPresent());
+    }
+
+    @Test
+    void testClearPassword() throws Exception {
+        Mockito.when(channel.fetchOnePacket())
+                .thenReturn(ByteBuffer.wrap("secret-token\0".getBytes(StandardCharsets.UTF_8)), (ByteBuffer) null);
+        MysqlCredentialExchange exchange = exchange(Mockito.mock(MysqlAuthPacket.class));
+
+        AuthenticateRequest request = exchange.clearPassword(USER_NAME)
+                .orElseThrow(() -> new AssertionError("request is required"));
+
+        Assertions.assertEquals(CredentialType.CLEAR_TEXT_PASSWORD, request.getCredentialType());
+        Assertions.assertArrayEquals("secret-token".getBytes(StandardCharsets.UTF_8), request.getCredential());
+        Assertions.assertInstanceOf(ClearPassword.class, request.getPassword());
+
+        // the client closed the connection
+        Assertions.assertFalse(exchange.clearPassword(USER_NAME).isPresent());
+        // Every time the server asked with an AuthSwitchRequest. It never told the client about an error.
+        Mockito.verify(channel, Mockito.times(2)).sendAndFlush(Mockito.any());
+        Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, state.getStateType());
+    }
+
+    @Test
+    void testTokenOfTheLoginIsStillThereAfterTheSwitchToNativePassword() throws Exception {
+        byte[] token = "oidc-token".getBytes(StandardCharsets.UTF_8);
+        byte[] nativeResponse = "native-password-response".getBytes(StandardCharsets.UTF_8);
+        Mockito.when(channel.fetchOnePacket())
+                .thenReturn(ByteBuffer.wrap(nativeResponse))
+                .thenThrow(new AssertionError("the client has sent the token already"));
+        MysqlAuthPacket authPacket = authPacket(MysqlCapability.DEFAULT_CAPABILITY, MYSQL_9_CLIENT);
+        Mockito.when(authPacket.getPluginName()).thenReturn("authentication_openid_connect_client");
+        AtomicReference<byte[]> authResponse = new AtomicReference<>(token);
+        Mockito.when(authPacket.getAuthResponse()).thenAnswer(invocation -> authResponse.get());
+        Mockito.doAnswer(invocation -> {
+            authResponse.set(invocation.getArgument(0));
+            return null;
+        }).when(authPacket).setAuthResponse(Mockito.any());
+        MysqlCredentialExchange exchange = exchange(authPacket);
+
+        AuthenticateRequest password = exchange.nativePassword(USER_NAME).orElseThrow();
+        AuthenticateRequest volunteered = exchange.volunteeredToken(USER_NAME).orElseThrow();
+
+        Assertions.assertArrayEquals(nativeResponse, password.getCredential());
+        Assertions.assertTrue(exchange.offersToken());
+        Assertions.assertEquals(CredentialType.OAUTH_TOKEN, volunteered.getCredentialType());
+        Assertions.assertArrayEquals(token, volunteered.getCredential());
+        Assertions.assertEquals("oidc-token", ((ClearPassword) volunteered.getPassword()).getPassword());
+    }
+
+    private MysqlCredentialExchange exchange(MysqlAuthPacket authPacket) {
+        return new MysqlCredentialExchange(context, authPacket, handshake);
     }
 
     private NativePassword resolve(MysqlAuthPacket authPacket) throws Exception {
-        return (NativePassword) new NativePasswordResolver().resolvePassword(Mockito.mock(ConnectContext.class),
-                channel, MysqlSerializer.newInstance(), authPacket, handshake)
-                .orElseThrow(() -> new AssertionError("password is required"));
+        return (NativePassword) exchange(authPacket).nativePassword(USER_NAME)
+                .orElseThrow(() -> new AssertionError("password is required")).getPassword();
     }
 
     private static MysqlAuthPacket authPacket(MysqlCapability capability, Map<String, String> attributes) {

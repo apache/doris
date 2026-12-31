@@ -17,46 +17,31 @@
 
 package org.apache.doris.mysql.authenticate.password;
 
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
-import org.apache.doris.mysql.authenticate.MysqlAuthPacketCredentialExtractor;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.mysql.authenticate.CredentialExchange;
 
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Decorates a password resolver with support for credentials that are already
- * carried by the initial MySQL auth packet, such as OIDC tokens.
+ * Decorates a password resolver with support for credentials that the client has
+ * already sent without being asked, such as OIDC tokens.
  */
 public class AuthPacketAwarePasswordResolver implements PasswordResolver {
     private final PasswordResolver delegate;
-    private final MysqlAuthPacketCredentialExtractor credentialExtractor = new MysqlAuthPacketCredentialExtractor();
 
     public AuthPacketAwarePasswordResolver(PasswordResolver delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
     }
 
     @Override
-    public Optional<Password> resolvePassword(ConnectContext context, MysqlChannel channel, MysqlSerializer serializer,
-            MysqlAuthPacket authPacket, MysqlHandshakePacket handshakePacket) throws IOException {
-        return delegate.resolvePassword(context, channel, serializer, authPacket, handshakePacket);
-    }
-
-    @Override
-    public Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, ConnectContext context,
-            MysqlChannel channel, MysqlSerializer serializer, MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException {
-        Optional<AuthenticateRequest> extractedRequest =
-                credentialExtractor.extractAuthenticateRequest(userName, channel, authPacket);
-        if (extractedRequest.isPresent()) {
-            return extractedRequest;
+    public Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, CredentialExchange exchange)
+            throws IOException {
+        Optional<AuthenticateRequest> volunteeredToken = exchange.volunteeredToken(userName);
+        if (volunteeredToken.isPresent()) {
+            return volunteeredToken;
         }
-        return delegate.resolveAuthenticateRequest(userName, context, channel, serializer, authPacket,
-                handshakePacket);
+        return delegate.resolveAuthenticateRequest(userName, exchange);
     }
 }

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.mysql;
+package org.apache.doris.mysql.authenticate.password;
 
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;

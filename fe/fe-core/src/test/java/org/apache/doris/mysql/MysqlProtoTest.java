@@ -29,8 +29,10 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.mysql.authenticate.AuthenticatorManager;
+import org.apache.doris.mysql.authenticate.CredentialExchange;
 import org.apache.doris.mysql.authenticate.ldap.LdapAuthenticator;
 import org.apache.doris.mysql.authenticate.ldap.LdapManager;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -88,8 +90,7 @@ public class MysqlProtoTest {
         Mockito.when(env.getAuthenticatorManager()).thenReturn(authenticatorManager);
 
         Mockito.when(authenticatorManager.authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
-                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
-                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class))).thenReturn(true);
+                Mockito.any(CredentialExchange.class))).thenReturn(true);
 
         Mockito.when(catalog.getDbNullable(Mockito.anyString())).thenReturn(new Database());
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
@@ -285,8 +286,7 @@ public class MysqlProtoTest {
             authenticated.setPasswordResetRequired(true);
             return true;
         }).when(authenticatorManager).authenticate(Mockito.eq(context), Mockito.eq("root"),
-                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
-                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+                Mockito.any(CredentialExchange.class));
 
         Assertions.assertEquals(database.isEmpty(), MysqlProto.negotiate(context));
         if (!database.isEmpty()) {
@@ -352,8 +352,7 @@ public class MysqlProtoTest {
             ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
             return false;
         }).when(authenticatorManager).authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
-                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
-                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+                Mockito.any(CredentialExchange.class));
 
         Mockito.when(channel.isSend()).thenReturn(false);
 
@@ -381,8 +380,7 @@ public class MysqlProtoTest {
             ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
             return false;
         }).when(authenticatorManager).authenticate(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
-                Mockito.any(MysqlChannel.class), Mockito.any(MysqlSerializer.class),
-                Mockito.any(MysqlAuthPacket.class), Mockito.any(MysqlHandshakePacket.class));
+                Mockito.any(CredentialExchange.class));
 
         Mockito.when(channel.isSend()).thenReturn(true);
 

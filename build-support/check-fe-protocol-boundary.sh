@@ -53,40 +53,7 @@ export LC_ALL=C
 # The list is meant to get shorter. When a change removes a reference, delete its line in the same
 # change; when a change adds a line, give the reason in the PR.
 KNOWN='
-analysis/PassVar.java org.apache.doris.mysql.MysqlPassword
 load/loadv2/MysqlLoadManager.java org.apache.doris.mysql.MysqlSerializer
-mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlHandshakePacket
-mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlProto
-mysql/authenticate/AuthenticatorManager.java org.apache.doris.mysql.MysqlSerializer
-mysql/authenticate/MysqlAuthPacketCredentialExtractor.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/MysqlAuthPacketCredentialExtractor.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/MysqlAuthPacketCredentialExtractor.java org.apache.doris.mysql.MysqlProto
-mysql/authenticate/password/AuthPacketAwarePasswordResolver.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/password/AuthPacketAwarePasswordResolver.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/password/AuthPacketAwarePasswordResolver.java org.apache.doris.mysql.MysqlHandshakePacket
-mysql/authenticate/password/AuthPacketAwarePasswordResolver.java org.apache.doris.mysql.MysqlSerializer
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlAuthSwitchPacket
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlClearTextPacket
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlHandshakePacket
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlProto
-mysql/authenticate/password/ClearPasswordResolver.java org.apache.doris.mysql.MysqlSerializer
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.CachingSha2PasswordExchange
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlHandshakePacket
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlPassword
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlProto
-mysql/authenticate/password/NativePasswordResolver.java org.apache.doris.mysql.MysqlSerializer
-mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlAuthPacket
-mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlChannel
-mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlHandshakePacket
-mysql/authenticate/password/PasswordResolver.java org.apache.doris.mysql.MysqlSerializer
-mysql/privilege/Auth.java org.apache.doris.mysql.MysqlPassword
-mysql/privilege/UserManager.java org.apache.doris.mysql.MysqlPassword
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel

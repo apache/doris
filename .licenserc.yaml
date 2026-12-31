@@ -73,10 +73,11 @@ header:
     # data, and both BE readers consume every line as a record; a header would
     # become unexpected test data. Exclude only this fixture, not all TSV files.
     - "fe/fe-connector/fe-connector-hive/src/test/resources/hive-csv-oracle.tsv"
-    # Golden protocol traffic. MysqlPacketGoldenTest, FlightResultGoldenTest and
-    # FlightTicketFormatTest regenerate each file in full and compare it to this one byte for
-    # byte, so a header would read back as unexpected leading content; the tests print the
-    # regeneration command on mismatch.
+    # Golden protocol traffic. MysqlPacketGoldenTest, MysqlLoginGoldenTest,
+    # FlightResultGoldenTest and FlightTicketFormatTest regenerate each file in full and
+    # compare it to this one byte for byte, so a header would read back as unexpected leading
+    # content; the tests print the regeneration command on mismatch.
+    - "fe/fe-core/src/test/resources/protocol-golden/mysql-logins.txt"
     - "fe/fe-core/src/test/resources/protocol-golden/mysql-packets.txt"
     - "fe/fe-client-protocol-flight-sql/src/test/resources/protocol-golden/flight-results.txt"
     - "fe/fe-client-protocol-flight-sql/src/test/resources/protocol-golden/flight-tickets.txt"

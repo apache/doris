@@ -25,6 +25,7 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.protocol.MysqlCredentialExchange;
 import org.apache.doris.mysql.protocol.MysqlResponsePackets;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
@@ -219,8 +220,8 @@ public class MysqlProto {
         }
 
         //  authenticate
-        if (!Env.getCurrentEnv().getAuthenticatorManager()
-                .authenticate(context, qualifiedUser, channel, serializer, authPacket, handshakePacket)) {
+        if (!Env.getCurrentEnv().getAuthenticatorManager().authenticate(context, qualifiedUser,
+                new MysqlCredentialExchange(context, authPacket, handshakePacket))) {
             if (context.getState().getStateType() == QueryState.MysqlStateType.ERR && !channel.isSend()) {
                 sendResponsePacket(context);
             }

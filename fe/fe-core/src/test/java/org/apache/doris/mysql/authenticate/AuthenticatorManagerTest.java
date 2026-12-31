@@ -32,11 +32,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlProto;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.integration.AuthenticationIntegrationAuthenticator;
 import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.mysql.authenticate.password.ClearPassword;
@@ -61,12 +56,10 @@ import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
 
 class AuthenticatorManagerTest {
     private static final String USER_NAME = "alice";
@@ -75,6 +68,8 @@ class AuthenticatorManagerTest {
 
     private Env env;
     private Auth auth;
+    // The client neither uses TLS nor offers a token, unless a test says so.
+    private CredentialExchange exchange;
     private MockedStatic<Env> envMockedStatic;
     private String originalFallbackChain;
 
@@ -90,6 +85,9 @@ class AuthenticatorManagerTest {
         envMockedStatic = Mockito.mockStatic(Env.class);
         envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
         Mockito.when(env.getAuth()).thenReturn(auth);
+
+        exchange = Mockito.mock(CredentialExchange.class);
+        Mockito.when(exchange.remoteIp()).thenReturn(REMOTE_IP);
     }
 
     @AfterEach
@@ -180,16 +178,13 @@ class AuthenticatorManagerTest {
         PasswordResolver resolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primary.getPasswordResolver()).thenReturn(resolver);
         Mockito.doReturn(primary).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
-        Mockito.when(resolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(authenticateRequest(
+        Mockito.when(resolver.resolveAuthenticateRequest(USER_NAME, exchange)).thenReturn(authenticateRequest(
                         new ClearPassword("eyJsynthetic.password.shape")));
         Mockito.when(primary.authenticate(Mockito.any())).thenReturn(new AuthenticateResponse(true,
                 UserIdentity.createAnalyzedUserIdentWithIp(USER_NAME, REMOTE_IP), false));
         ConnectContext context = mockContext(new QueryState());
 
-        Assertions.assertTrue(manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class)));
+        Assertions.assertTrue(manager.authenticate(context, USER_NAME, exchange));
         Mockito.verify(primary).authenticate(Mockito.any());
     }
 
@@ -238,10 +233,9 @@ class AuthenticatorManagerTest {
         Mockito.doReturn(bound).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        Assertions.assertFalse(manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class)));
+        Assertions.assertFalse(manager.authenticate(context, USER_NAME, exchange));
         Assertions.assertEquals(ErrorCode.ERR_SECURE_TRANSPORT_REQUIRED, state.getErrorCode());
+        Mockito.verify(exchange).sendOutcome();
         Mockito.verify(bound, Mockito.never()).getPasswordResolver();
         Mockito.verify(bound, Mockito.never()).authenticate(Mockito.any());
     }
@@ -254,17 +248,14 @@ class AuthenticatorManagerTest {
         Mockito.when(bound.prepareBoundAuthentication()).thenReturn(false);
         PasswordResolver resolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(bound.getPasswordResolver()).thenReturn(resolver);
-        Mockito.when(resolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(resolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(bound.authenticate(Mockito.any())).thenReturn(AuthenticateResponse.failedResponse);
         AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager(AuthenticateType.DEFAULT.name()));
         Mockito.doReturn(bound).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        Assertions.assertFalse(manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class)));
+        Assertions.assertFalse(manager.authenticate(context, USER_NAME, exchange));
         Mockito.verify(manager, Mockito.never()).getAuthenticationChainAuthenticator();
     }
 
@@ -319,8 +310,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -340,9 +330,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Assertions.assertEquals(QueryState.MysqlStateType.OK, state.getStateType());
@@ -359,8 +347,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
@@ -382,9 +369,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -403,8 +388,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
@@ -426,9 +410,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -445,8 +427,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failed(AuthenticationFailureSummary.forClientVisibleFailure(
@@ -461,9 +442,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -479,8 +458,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
@@ -503,9 +481,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -525,8 +501,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any())).thenAnswer(invocation -> {
             state.setError(ErrorCode.ERR_ACCESS_DENIED_ERROR,
@@ -547,9 +522,7 @@ class AuthenticatorManagerTest {
         setStaticField("authTypeIdentifier", AuthenticateType.DEFAULT.name());
         Mockito.doReturn(chainAuthenticator).when(manager).getAuthenticationChainAuthenticator();
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -566,8 +539,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -576,8 +548,7 @@ class AuthenticatorManagerTest {
         PasswordResolver chainResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(chainAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(chainAuthenticator.getPasswordResolver()).thenReturn(chainResolver);
-        Mockito.when(chainResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(chainResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(chainAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(new AuthenticateResponse(true,
@@ -592,9 +563,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Mockito.verify(chainAuthenticator).authenticate(Mockito.any());
@@ -609,8 +578,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -636,9 +604,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Mockito.verify(context).setAuthenticatedPrincipal(principal);
@@ -653,8 +619,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -670,9 +635,7 @@ class AuthenticatorManagerTest {
         Mockito.when(state.getStateType()).thenReturn(QueryState.MysqlStateType.ERR);
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Mockito.verify(chainAuthenticator, Mockito.never()).authenticate(Mockito.any());
@@ -702,18 +665,15 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
-        MysqlChannel channel = context.getMysqlChannel();
-        Mockito.when(channel.fetchOnePacket()).thenReturn(clearTextResponse("oidc-token"));
+        Mockito.when(exchange.isSecure()).thenReturn(true);
+        Mockito.when(exchange.offersToken()).thenReturn(true);
+        Mockito.when(exchange.clearPassword(USER_NAME)).thenReturn(clearPasswordRequest("oidc-token"));
 
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        Mockito.when(authPacket.getPluginName()).thenReturn("authentication_openid_connect_client");
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
-
-        boolean result = manager.authenticate(context, USER_NAME, channel,
-                MysqlSerializer.newInstance(), authPacket, Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
+        // The client is not asked again.
+        Mockito.verify(exchange).clearPassword(USER_NAME);
         ArgumentCaptor<AuthenticateRequest> requestCaptor = ArgumentCaptor.forClass(AuthenticateRequest.class);
         Mockito.verify(chainAuthenticator).authenticate(requestCaptor.capture());
         Assertions.assertEquals(CredentialType.OAUTH_TOKEN, requestCaptor.getValue().getCredentialType());
@@ -727,8 +687,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(Optional.of(AuthenticateRequest.builder()
                         .userName(USER_NAME)
                         .password(new ClearPassword(OIDC_ID_TOKEN))
@@ -744,13 +703,8 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        Mockito.when(authPacket.getPluginName()).thenReturn(MysqlHandshakePacket.AUTH_PLUGIN_NAME);
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
-        Mockito.when(authPacket.getAuthResponse()).thenReturn(OIDC_ID_TOKEN.getBytes(StandardCharsets.UTF_8));
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), authPacket, Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -768,8 +722,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new NativePassword(new byte[] {1}, new byte[] {2})));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -778,8 +731,7 @@ class AuthenticatorManagerTest {
         PasswordResolver chainResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(chainAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(chainAuthenticator.getPasswordResolver()).thenReturn(chainResolver);
-        Mockito.when(chainResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(chainResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(Optional.of(AuthenticateRequest.builder()
                         .userName(USER_NAME)
                         .password(new ClearPassword(OIDC_ID_TOKEN))
@@ -796,12 +748,8 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        Mockito.when(authPacket.getPluginName()).thenReturn(MysqlHandshakePacket.AUTH_PLUGIN_NAME);
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.DEFAULT_CAPABILITY);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                MysqlSerializer.newInstance(), authPacket, Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertFalse(result);
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
@@ -819,8 +767,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new NativePassword(new byte[] {1}, new byte[] {2})));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -829,8 +776,7 @@ class AuthenticatorManagerTest {
         PasswordResolver chainResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(chainAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(chainAuthenticator.getPasswordResolver()).thenReturn(chainResolver);
-        Mockito.when(chainResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(chainResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(chainAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(new AuthenticateResponse(true,
@@ -845,13 +791,10 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
-        Mockito.verify(chainResolver).resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(chainResolver).resolveAuthenticateRequest(USER_NAME, exchange);
         Mockito.verify(chainAuthenticator).authenticate(Mockito.any());
     }
 
@@ -884,29 +827,20 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
-        MysqlChannel channel = context.getMysqlChannel();
-        Mockito.when(channel.fetchOnePacket())
-                .thenReturn(ByteBuffer.wrap(nativePasswordResponse))
-                .thenThrow(new AssertionError("fallback should reuse original OIDC token from auth packet"));
+        Mockito.when(exchange.isSecure()).thenReturn(true);
+        Mockito.when(exchange.offersToken()).thenReturn(true);
+        Mockito.when(exchange.nativePassword(USER_NAME)).thenReturn(
+                authenticateRequest(new NativePassword(nativePasswordResponse, new byte[] {1, 2, 3})));
+        Mockito.when(exchange.volunteeredToken(USER_NAME)).thenReturn(Optional.of(AuthenticateRequest.builder()
+                .userName(USER_NAME)
+                .password(new ClearPassword("oidc-token"))
+                .remoteHost(REMOTE_IP)
+                .clientType("mysql")
+                .credentialType(CredentialType.OAUTH_TOKEN)
+                .credential(originalOidcToken)
+                .build()));
 
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        AtomicReference<byte[]> authResponseRef = new AtomicReference<>(originalOidcToken.clone());
-        Mockito.when(authPacket.getPluginName()).thenReturn("authentication_openid_connect_client");
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
-        Mockito.when(authPacket.getAuthResponse()).thenAnswer(invocation -> authResponseRef.get());
-        Mockito.doAnswer(invocation -> {
-            byte[] authResponse = invocation.getArgument(0);
-            authResponseRef.set(authResponse);
-            return null;
-        }).when(authPacket).setAuthResponse(Mockito.any());
-
-        MysqlHandshakePacket handshakePacket = Mockito.mock(MysqlHandshakePacket.class);
-        Mockito.when(handshakePacket.checkAuthPluginSameAsDoris(Mockito.anyString())).thenReturn(false);
-        Mockito.when(handshakePacket.getAuthPluginData()).thenReturn(new byte[] {1, 2, 3});
-
-        boolean result = manager.authenticate(context, USER_NAME, channel,
-                MysqlSerializer.newInstance(), authPacket, handshakePacket);
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         ArgumentCaptor<AuthenticateRequest> requestCaptor = ArgumentCaptor.forClass(AuthenticateRequest.class);
@@ -916,7 +850,8 @@ class AuthenticatorManagerTest {
         Assertions.assertArrayEquals(originalOidcToken, chainRequest.getCredential());
         Assertions.assertInstanceOf(ClearPassword.class, chainRequest.getPassword());
         Assertions.assertEquals("oidc-token", ((ClearPassword) chainRequest.getPassword()).getPassword());
-        Mockito.verify(channel, Mockito.times(1)).fetchOnePacket();
+        Mockito.verify(exchange).nativePassword(USER_NAME);
+        Mockito.verify(exchange, Mockito.never()).clearPassword(Mockito.any());
     }
 
     @Test
@@ -925,8 +860,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(Optional.of(AuthenticateRequest.builder()
                         .userName(USER_NAME)
                         .password(new ClearPassword(OIDC_ID_TOKEN))
@@ -948,12 +882,9 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
-        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
+        Mockito.when(exchange.isSecure()).thenReturn(true);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                MysqlSerializer.newInstance(), authPacket, Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         ArgumentCaptor<SessionContext> sessionContextCaptor = ArgumentCaptor.forClass(SessionContext.class);
@@ -974,8 +905,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -995,9 +925,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Mockito.verify(chainAuthenticator).authenticate(Mockito.any());
@@ -1016,8 +944,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -1037,9 +964,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Mockito.verify(ldapManager, Mockito.never()).doesUserExist(USER_NAME);
@@ -1055,8 +980,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -1076,9 +1000,7 @@ class AuthenticatorManagerTest {
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
 
-        boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                Mockito.mock(MysqlHandshakePacket.class));
+        boolean result = manager.authenticate(context, USER_NAME, exchange);
 
         Assertions.assertTrue(result);
         Mockito.verify(auth, Mockito.never()).doesUserExist(USER_NAME, REMOTE_IP);
@@ -1093,8 +1015,7 @@ class AuthenticatorManagerTest {
         PasswordResolver primaryResolver = Mockito.mock(PasswordResolver.class);
         Mockito.when(primaryAuthenticator.canDeal(USER_NAME)).thenReturn(true);
         Mockito.when(primaryAuthenticator.getPasswordResolver()).thenReturn(primaryResolver);
-        Mockito.when(primaryResolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(primaryResolver.resolveAuthenticateRequest(USER_NAME, exchange))
                 .thenReturn(authenticateRequest(new ClearPassword("secret")));
         Mockito.when(primaryAuthenticator.authenticate(Mockito.any()))
                 .thenReturn(AuthenticateResponse.failedResponse);
@@ -1107,17 +1028,12 @@ class AuthenticatorManagerTest {
         Mockito.when(state.getStateType()).thenReturn(QueryState.MysqlStateType.ERR);
         ConnectContext context = mockContext(state);
 
-        try (MockedStatic<MysqlProto> mysqlProto = Mockito.mockStatic(MysqlProto.class)) {
-            mysqlProto.when(() -> MysqlProto.sendResponsePacket(context))
-                    .thenThrow(new IOException("send failed"));
+        Mockito.doThrow(new IOException("send failed")).when(exchange).sendOutcome();
 
-            IOException exception = Assertions.assertThrows(IOException.class, () ->
-                    manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
-                            Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
-                            Mockito.mock(MysqlHandshakePacket.class)));
+        IOException exception = Assertions.assertThrows(IOException.class, () ->
+                manager.authenticate(context, USER_NAME, exchange));
 
-            Assertions.assertEquals("send failed", exception.getMessage());
-        }
+        Assertions.assertEquals("send failed", exception.getMessage());
     }
 
     private static void resetAuthenticatorManagerState() throws Exception {
@@ -1128,17 +1044,19 @@ class AuthenticatorManagerTest {
 
     private ConnectContext mockContext(QueryState state) {
         ConnectContext context = Mockito.mock(ConnectContext.class);
-        MysqlChannel channel = Mockito.mock(MysqlChannel.class);
-        MysqlSerializer serializer = MysqlSerializer.newInstance();
-        Mockito.when(context.getMysqlChannel()).thenReturn(channel);
         Mockito.when(context.getState()).thenReturn(state);
-        Mockito.when(channel.getRemoteIp()).thenReturn(REMOTE_IP);
-        Mockito.when(channel.getSerializer()).thenReturn(serializer);
         return context;
     }
 
-    private static ByteBuffer clearTextResponse(String password) {
-        return ByteBuffer.wrap((password + "\0").getBytes(StandardCharsets.UTF_8));
+    private static Optional<AuthenticateRequest> clearPasswordRequest(String password) {
+        return Optional.of(AuthenticateRequest.builder()
+                .userName(USER_NAME)
+                .password(new ClearPassword(password))
+                .remoteHost(REMOTE_IP)
+                .clientType("mysql")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential(password.getBytes(StandardCharsets.UTF_8))
+                .build());
     }
 
     private Optional<AuthenticateRequest> authenticateRequest(
@@ -1166,11 +1084,9 @@ class AuthenticatorManagerTest {
                 .when(auth).checkAccountLocked(locked);
         AuthenticatorManager manager = new AuthenticatorManager("password");
         ConnectContext context = new ConnectContext();
-        try (MockedStatic<MysqlProto> mysqlProto = Mockito.mockStatic(MysqlProto.class)) {
-            Assertions.assertFalse(manager.finishSuccessfulAuthentication(context, REMOTE_IP,
-                    new AuthenticateResponse(true, locked), true));
-            mysqlProto.verify(() -> MysqlProto.sendResponsePacket(context));
-        }
+        Assertions.assertFalse(manager.finishSuccessfulAuthentication(context, exchange, REMOTE_IP,
+                new AuthenticateResponse(true, locked), true));
+        Mockito.verify(exchange).sendOutcome();
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, context.getState().getStateType());
         Assertions.assertTrue(context.getState().getErrorMessage().contains("Account is locked"),
                 context.getState().getErrorMessage());
@@ -1179,10 +1095,11 @@ class AuthenticatorManagerTest {
         // an account that is not locked finishes as before
         UserIdentity open = UserIdentity.createAnalyzedUserIdentWithIp("bob", "%");
         ConnectContext openContext = new ConnectContext();
-        Assertions.assertTrue(manager.finishSuccessfulAuthentication(openContext, REMOTE_IP,
+        Assertions.assertTrue(manager.finishSuccessfulAuthentication(openContext, exchange, REMOTE_IP,
                 new AuthenticateResponse(true, open), false));
         Assertions.assertEquals(open, openContext.getCurrentUserIdentity());
         Mockito.verify(auth).checkAccountLocked(open);
+        Mockito.verify(exchange).sendOutcome(); // still the one for the locked account
     }
 
     @Test
@@ -1194,10 +1111,8 @@ class AuthenticatorManagerTest {
                 .when(auth).checkAccountLocked(locked);
         AuthenticatorManager manager = new AuthenticatorManager("password");
         ConnectContext context = new ConnectContext();
-        try (MockedStatic<MysqlProto> mysqlProto = Mockito.mockStatic(MysqlProto.class)) {
-            Assertions.assertTrue(manager.refuseIfAccountLocked(context, locked));
-            mysqlProto.verify(() -> MysqlProto.sendResponsePacket(context));
-        }
+        Assertions.assertTrue(manager.refuseIfAccountLocked(context, exchange, locked));
+        Mockito.verify(exchange).sendOutcome();
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, context.getState().getStateType());
         Assertions.assertTrue(context.getState().getErrorMessage().contains("Account is locked"),
                 context.getState().getErrorMessage());
@@ -1205,7 +1120,7 @@ class AuthenticatorManagerTest {
 
         UserIdentity open = UserIdentity.createAnalyzedUserIdentWithIp("bob", "%");
         ConnectContext openContext = new ConnectContext();
-        Assertions.assertFalse(manager.refuseIfAccountLocked(openContext, open));
+        Assertions.assertFalse(manager.refuseIfAccountLocked(openContext, exchange, open));
         Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, openContext.getState().getStateType());
     }
 }

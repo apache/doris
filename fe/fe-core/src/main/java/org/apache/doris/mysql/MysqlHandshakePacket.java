@@ -17,6 +17,7 @@
 
 package org.apache.doris.mysql;
 
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.qe.GlobalVariable;
 
 // MySQL protocol handshake packet.

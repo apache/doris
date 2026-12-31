@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.mysql.authenticate;
+package org.apache.doris.mysql.protocol;
 
 import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.mysql.MysqlAuthPacket;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlProto;
+import org.apache.doris.mysql.authenticate.AuthenticateRequest;
 import org.apache.doris.mysql.authenticate.password.ClearPassword;
 
 import java.nio.ByteBuffer;
@@ -31,7 +32,7 @@ import java.util.Optional;
  * Extracts non-password credentials that are already carried by the initial MySQL auth packet.
  */
 public class MysqlAuthPacketCredentialExtractor {
-    private static final String OIDC_CLIENT_PLUGIN_NAME = "authentication_openid_connect_client";
+    static final String OIDC_CLIENT_PLUGIN_NAME = "authentication_openid_connect_client";
     private static final byte JWT_PREFIX_FIRST_CHAR = 'e';
     private static final byte JWT_PREFIX_SECOND_CHAR = 'y';
     private static final byte JWT_PREFIX_THIRD_CHAR = 'J';

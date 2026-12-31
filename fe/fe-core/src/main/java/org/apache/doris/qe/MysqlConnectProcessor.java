@@ -38,10 +38,10 @@ import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.MysqlServerStatusFlag;
-import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.protocol.MysqlBinaryParameters;
+import org.apache.doris.mysql.protocol.MysqlCredentialExchange;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -654,7 +654,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             MysqlChannel channel = ctx.getMysqlChannel();
             MysqlSerializer serializer = MysqlSerializer.newInstance();
             if (CachingSha2PasswordExchange.serves(authPluginName, ctx.getConnectAttributes())) {
-                // Same client class as at login (see NativePasswordResolver): full authentication,
+                // Same client class as at login (see MysqlCredentialExchange): full authentication,
                 // then the plaintext is checked the native way below.
                 String plainPassword;
                 try {
@@ -668,7 +668,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
                     return;
                 }
-                password = NativePasswordResolver.nativeScramble(plainPassword, authPluginData);
+                password = MysqlCredentialExchange.nativeScramble(plainPassword, authPluginData);
             } else {
                 serializer.writeInt1((byte) 0xfe);
                 serializer.writeNulTerminateString(MysqlHandshakePacket.AUTH_PLUGIN_NAME);

@@ -1,0 +1,984 @@
+=== native password
+server 0: greeting, without the nonce
+    0000  0a 35 2e 37 2e 39 39 00 07 00 00 00 3f 3f 3f 3f  |.5.7.99.....????|
+    0010  3f 3f 3f 3f 00 8c 82 21 00 00 3f 01 15 00 00 00  |????...!..?.....|
+    0020  00 00 00 00 00 00 00 3f 3f 3f 3f 3f 3f 3f 3f 3f  |.......?????????|
+    0030  3f 3f 3f 00 6d 79 73 71 6c 5f 6e 61 74 69 76 65  |???.mysql_native|
+    0040  5f 70 61 73 73 77 6f 72 64 00                    |_password.|
+client: logs in as "golden", mysql_native_password, scramble of "right"
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== native password, wrong
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== native password, not given
+server 0: greeting
+client: logs in as "golden", mysql_native_password, nothing
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: NO)
+the server closes the connection
+
+=== native password, cut short
+server 0: greeting
+client: logs in as "golden", mysql_native_password, 8 bytes
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== native password, unknown account
+server 0: greeting
+client: logs in as "nobody", mysql_native_password, scramble of "right"
+server 2: ERR 1045 28000 Access denied for user 'nobody@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== account without a password
+server 0: greeting
+client: logs in as "open", mysql_native_password, nothing
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'open'@'%' from 192.0.2.10
+
+=== account without a password, one given
+server 0: greeting
+client: logs in as "open", mysql_native_password, scramble of "right"
+server 2: ERR 1045 28000 Access denied for user 'open@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== user name with a workload group
+server 0: greeting
+client: logs in as "golden#high", mysql_native_password, scramble of "right"
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== no user name
+server 0: greeting
+client: logs in as "", mysql_native_password, scramble of "right"
+server 2: ERR 1045 28000 Access denied for user 'anonym@null' (using password: YES)
+the server closes the connection
+
+=== no user name, no password
+server 0: greeting
+client: logs in as "", mysql_native_password, nothing
+server 2: ERR 1045 28000 Access denied for user 'anonym@null' (using password: NO)
+the server closes the connection
+
+=== database
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right", database golden_login_db
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10, in internal.golden_login_db
+
+=== database, unknown
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right", database no_such_db
+server 2: ERR 1044 42000 errCode = 2, detailMessage = Access denied for user 'golden' to database 'no_such_db'
+the server closes the connection
+
+=== database, no privilege
+server 0: greeting
+client: logs in as "open", mysql_native_password, nothing, database golden_login_db
+server 2: ERR 1044 42000 errCode = 2, detailMessage = Access denied for user 'open' to database 'golden_login_db'
+the server closes the connection
+
+=== client without authentication plugins
+server 0: greeting
+client: logs in as "golden", no plugin, scramble of "right", no CLIENT_PLUGIN_AUTH
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== client that is older than protocol 4.1
+server 0: greeting
+client: logs in as "golden", no plugin, scramble of "right", no CLIENT_PROTOCOL_41
+server 2: ERR 1251 08004 Client does not support authentication protocol requested by server; consider upgrading MariaDB client
+the server closes the connection
+
+=== client that asks for TLS, which is off
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right", CLIENT_SSL
+server 2: ERR 1105 HY000 Client requested TLS/SSL, but Doris FE MySQL SSL is disabled
+the server closes the connection
+
+=== client that leaves after the greeting
+server 0: greeting
+client: closes the connection
+the server closes the connection
+
+=== switch to the native password
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, 32 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== switch to the native password, wrong
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, 32 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "wrong"
+server 4: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== switch to the native password, account without one
+server 0: greeting
+client: logs in as "open", caching_sha2_password, nothing
+server 2: use mysql_native_password, with the nonce of the greeting
+client: nothing
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'open'@'%' from 192.0.2.10
+
+=== switch to the native password, client leaves
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, 32 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: closes the connection
+the server closes the connection
+
+=== switch to the native password from an unknown plugin
+server 0: greeting
+client: logs in as "golden", client_ed25519, 64 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: "right" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 8: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password, the padding of Connector/J
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: "right" encrypted, RSA/ECB/PKCS1Padding
+server 8: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password, client that has the key
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: "right" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 6: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password, wrong
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: "wrong" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 8: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== caching_sha2_password, account without a password
+server 0: greeting
+client: logs in as "open", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: a zero byte
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'open'@'%' from 192.0.2.10
+
+=== caching_sha2_password, none given
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: nothing
+server 4: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: NO)
+the server closes the connection
+
+=== caching_sha2_password, scramble of a wrong length
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 20 bytes
+server 4: ERR 1251 08004 Client does not support authentication protocol requested by server; consider upgrading MariaDB client
+the server closes the connection
+
+=== caching_sha2_password, not encrypted with the key
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: 256 bytes
+server 8: ERR 1251 08004 Client does not support authentication protocol requested by server; consider upgrading MariaDB client
+the server closes the connection
+
+=== caching_sha2_password, client leaves at the scramble
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: closes the connection
+the server closes the connection
+
+=== caching_sha2_password, client leaves at the password
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: closes the connection
+the server closes the connection
+
+=== caching_sha2_password, client leaves with the key
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: closes the connection
+the server closes the connection
+
+=== caching_sha2_password over TLS
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: "right"
+server 6: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password over TLS, wrong
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: "wrong"
+server 6: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== caching_sha2_password, client of MySQL 8
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, 32 bytes, version 8.4.3
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password for all, client of MySQL 8
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, 32 bytes, version 8.4.3
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: "right" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 8: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== caching_sha2_password for nobody, client of MySQL 9
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== LDAP
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'in_ldap'@'%' from 192.0.2.10
+
+=== LDAP, no account in Doris
+server 0: greeting
+client: logs in as "in_ldap_only", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'in_ldap_only'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris
+
+=== LDAP, wrong password
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "wrong"
+server 4: ERR 1045 28000 Access denied for user 'in_ldap' (using password: 192.0.2.10)
+the server closes the connection
+
+=== LDAP, no password
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, nothing
+server 2: use mysql_clear_password
+client: ""
+server 4: ERR 1045 28000 Access denied for user 'in_ldap' (using password: 192.0.2.10)
+the server closes the connection
+
+=== LDAP, server not reachable
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, nothing
+server 2: use mysql_clear_password
+client: "unreachable"
+server 4: ERR 1045 28000 Access denied for user 'in_ldap' (using password: 192.0.2.10)
+the server closes the connection
+
+=== LDAP, client leaves
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: closes the connection
+the server closes the connection
+
+=== LDAP, account locked in Doris
+server 0: greeting
+client: logs in as "in_ldap_locked", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "right"
+server 4: ERR 3118 HY000 Access denied for user 'in_ldap_locked'@'%'. Account is locked.
+the server closes the connection
+
+=== LDAP, caching_sha2_password does not matter
+server 0: greeting
+client: logs in as "in_ldap", caching_sha2_password, nothing, version 9.1.0
+server 2: use mysql_clear_password
+client: "right"
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'in_ldap'@'%' from 192.0.2.10
+
+=== LDAP, account that is not in there
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== token over TLS
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-golden
+plugin oidc checks alice from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-golden" {}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for __config_auth_type__:oidc, keeps ACCESS_TOKEN eyJ-golden
+
+=== token over TLS, as MySQL packs it
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, flags and eyJ-golden
+plugin oidc checks alice from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-golden" {}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for __config_auth_type__:oidc, keeps ACCESS_TOKEN eyJ-golden
+
+=== token over TLS, account in Doris
+server 0: greeting
+client: logs in as "golden", authentication_openid_connect_client, eyJ-golden
+plugin oidc checks golden from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-golden" {}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10, golden for __config_auth_type__:oidc, keeps ACCESS_TOKEN eyJ-golden
+
+=== token over TLS, refused
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-old
+plugin oidc checks alice from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-old" {}
+server 2: ERR 1105 HY000 OIDC token has expired
+the server closes the connection
+
+=== token over TLS, sent when asked
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, nothing
+server 2: use mysql_clear_password
+client: "eyJ-golden"
+plugin oidc cannot check alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "eyJ-golden" {}
+server 4: ERR 1045 28000 Access denied for user 'alice' (using password: 192.0.2.10)
+the server closes the connection
+
+=== token over TLS, client leaves when asked
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, nothing
+server 2: use mysql_clear_password
+client: closes the connection
+the server closes the connection
+
+=== token without TLS
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-golden
+server 2: ERR 3159 HY000 Authentication requires secure transport
+the server closes the connection
+
+=== token without TLS for another plugin
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-golden
+server 2: ERR 3159 HY000 OIDC authentication requires TLS/SSL; reconnect with sslMode=REQUIRED
+the server closes the connection
+
+=== plugin that cannot reach its server
+server 0: greeting
+client: logs in as "alice", mysql_native_password, nothing
+server 2: use mysql_clear_password
+client: "unreachable"
+plugin ldap checks alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "unreachable" {}
+server 4: ERR 1105 HY000 Authentication failed because no configured authentication method succeeded due to service or configuration issues; check FE logs for details
+the server closes the connection
+
+=== plugin for a native password
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+plugin native checks alice from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for __config_auth_type__:native
+
+=== plugin for a native password, wrong
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "wrong"
+plugin native checks alice from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "wrong" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: ERR 1045 28000 Access denied for user 'alice' (using password: 192.0.2.10)
+the server closes the connection
+
+=== plugin for a native password, client switches
+server 0: greeting
+client: logs in as "alice", caching_sha2_password, 32 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+plugin native checks alice from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for __config_auth_type__:native
+
+=== chain, not needed
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== chain asks for the password again
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "right"
+plugin ldap checks alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "right" {}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for corp_ldap
+
+=== chain, for an account in Doris
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "wrong"
+server 2: use mysql_clear_password
+client: "right"
+plugin ldap checks golden from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "right" {}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10, golden for corp_ldap
+
+=== chain, wrong password
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "wrong"
+plugin ldap checks alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "wrong" {}
+server 4: ERR 1045 28000 Access denied for user 'alice@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== chain, client leaves
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: closes the connection
+server 3: ERR 1045 28000 Access denied for user 'alice@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== chain, not for root
+server 0: greeting
+client: logs in as "root", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'root@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== chain after LDAP does not ask again
+server 0: greeting
+client: logs in as "in_ldap", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "wrong"
+plugin ldap checks in_ldap from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "wrong" {}
+server 4: ERR 1045 28000 Access denied for user 'in_ldap' (using password: 192.0.2.10)
+the server closes the connection
+
+=== chain that needs TLS does not ask without it
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+plugin oidc cannot check alice from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: ERR 1045 28000 Access denied for user 'alice@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== chain with the token of the login
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-golden
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+plugin oidc checks alice from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-golden" {}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for corp_oidc, keeps ACCESS_TOKEN eyJ-golden
+
+=== chain with the token of the login, no TLS
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, eyJ-golden
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 4: ERR 3159 HY000 OIDC authentication requires TLS/SSL; reconnect with sslMode=REQUIRED
+the server closes the connection
+
+=== chain over TLS asks for the token
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "eyJ-golden"
+plugin oidc cannot check alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "eyJ-golden" {}
+server 4: ERR 1045 28000 Access denied for user 'alice@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== chain with the token that was sent when asked
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, nothing
+server 2: use mysql_clear_password
+client: "eyJ-golden"
+plugin ldap checks alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "eyJ-golden" {}
+plugin oidc checks alice from 192.0.2.10, mysql, OAUTH_TOKEN "eyJ-golden" {}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for corp_oidc, keeps ACCESS_TOKEN eyJ-golden
+
+=== chain with the token that was sent when asked, no TLS
+server 0: greeting
+client: logs in as "alice", authentication_openid_connect_client, nothing
+server 2: use mysql_clear_password
+client: "eyJ-golden"
+plugin ldap checks alice from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "eyJ-golden" {}
+server 4: ERR 3159 HY000 OIDC authentication requires TLS/SSL; reconnect with sslMode=REQUIRED
+the server closes the connection
+
+=== chain that does not exist
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+server 2: ERR 1045 28000 Access denied for user 'alice@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== bound account
+server 0: greeting
+client: logs in as "bound_native", mysql_native_password, scramble of "right"
+plugin native checks bound_native from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'bound_native'@'%' from 192.0.2.10, bound_native for corp_native
+
+=== bound account, wrong password
+server 0: greeting
+client: logs in as "bound_native", mysql_native_password, scramble of "wrong"
+plugin native checks bound_native from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "wrong" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: ERR 1045 28000 Access denied for user 'bound_native' (using password: 192.0.2.10)
+the server closes the connection
+
+=== bound account, client switches
+server 0: greeting
+client: logs in as "bound_native", caching_sha2_password, 32 bytes
+server 2: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+plugin native checks bound_native from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'bound_native'@'%' from 192.0.2.10, bound_native for corp_native
+
+=== bound account, of somebody else
+server 0: greeting
+client: logs in as "bound_to_another", mysql_native_password, scramble of "right"
+plugin native checks bound_to_another from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: ERR 1045 28000 Access denied for user 'bound_to_another' (using password: 192.0.2.10)
+the server closes the connection
+
+=== bound account that needs TLS
+server 0: greeting
+client: logs in as "bound_iam", mysql_native_password, scramble of "right"
+server 2: ERR 3159 HY000 Authentication requires secure transport
+the server closes the connection
+
+=== bound account over TLS
+server 0: greeting
+client: logs in as "bound_iam", mysql_native_password, scramble of "right"
+server 2: use mysql_clear_password
+client: "right"
+plugin aws_iam checks bound_iam from 192.0.2.10, mysql, CLEAR_TEXT_PASSWORD "right" {}
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'bound_iam'@'%' from 192.0.2.10, bound_iam for corp_aws_iam
+
+=== bound account does not use the chain
+server 0: greeting
+client: logs in as "bound_native", mysql_native_password, scramble of "wrong"
+plugin native checks bound_native from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "wrong" {mysql.random_string=nonce of the greeting, proxyProtocol=false}
+server 2: ERR 1045 28000 Access denied for user 'bound_native' (using password: 192.0.2.10)
+the server closes the connection
+
+=== client certificate, refused
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+certificate check: golden from 192.0.2.10, the certificate of the client
+server 2: ERR 1045 28000 SAN does not match
+the server closes the connection
+
+=== client certificate, refused without a reason
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+certificate check: golden from 192.0.2.10, no certificate
+server 2: ERR 1045 28000 TLS certificate verification failed
+the server closes the connection
+
+=== client certificate instead of a password
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing
+certificate check: golden from 192.0.2.10, the certificate of the client
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== client certificate instead of a password, bound account
+server 0: greeting
+client: logs in as "bound_native", mysql_native_password, scramble of "right"
+certificate check: bound_native from 192.0.2.10, the certificate of the client
+server 2: ERR 1045 28000 Access denied for user 'bound_native' (using password: 192.0.2.10)
+the server closes the connection
+
+=== client certificate instead of a password, locked account
+server 0: greeting
+client: logs in as "locked", mysql_native_password, scramble of "right"
+certificate check: locked from 192.0.2.10, the certificate of the client
+server 2: ERR 3118 HY000 Access denied for user 'locked'@'%'. Account is locked.
+the server closes the connection
+
+=== client certificate and password
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+certificate check: golden from 192.0.2.10, the certificate of the client
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== client certificate and password, wrong
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "wrong"
+certificate check: golden from 192.0.2.10, the certificate of the client
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== client certificate of another account
+server 0: greeting
+client: logs in as "nobody", mysql_native_password, scramble of "right"
+certificate check: nobody from 192.0.2.10, the certificate of the client
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== nonce of a proxy
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right" with the nonce of the proxy, nonce of a proxy
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== nonce of a proxy, wrong password
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "wrong" with the nonce of the proxy, nonce of a proxy
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== nonce of a proxy, but the scramble is not
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right", nonce of a proxy
+server 2: ERR 1045 28000 Access denied for user 'golden@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== nonce of a proxy, caching_sha2_password
+server 0: greeting
+client: logs in as "golden", caching_sha2_password, nothing, version 9.1.0, nonce of a proxy
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 4: send the password itself
+client: asks for the public key
+server 6: RSA public key, 452 bytes
+client: "right" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 8: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== nonce of a proxy, plugin
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right" with the nonce of the proxy, nonce of a proxy
+plugin native checks alice from 192.0.2.10, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the proxy, proxyProtocol=false}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'192.0.2.10' from 192.0.2.10, an account that is not in Doris, alice for __config_auth_type__:native
+
+=== nonce of a proxy, ignored
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right", nonce of a proxy
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 192.0.2.10
+
+=== PROXY protocol
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "right"
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 198.51.100.4
+
+=== PROXY protocol, wrong password
+server 0: greeting
+client: logs in as "golden", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'golden@198.51.100.4' (using password: YES)
+the server closes the connection
+
+=== PROXY protocol, plugin
+server 0: greeting
+client: logs in as "alice", mysql_native_password, scramble of "right"
+plugin native checks alice from 198.51.100.4, mysql, MYSQL_NATIVE_PASSWORD scramble of "right" {mysql.random_string=nonce of the greeting, proxyProtocol=true}
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'alice'@'198.51.100.4' from 198.51.100.4, an account that is not in Doris, alice for __config_auth_type__:native
+
+=== locked account
+server 0: greeting
+client: logs in as "locked", mysql_native_password, scramble of "right"
+server 2: ERR 3118 HY000 Access denied for user 'locked'@'%'. Account is locked.
+the server closes the connection
+
+=== locked account, wrong password
+server 0: greeting
+client: logs in as "locked", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'locked@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== two failures lock the account: first
+server 0: greeting
+client: logs in as "impatient", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'impatient@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== two failures lock the account: second
+server 0: greeting
+client: logs in as "impatient", mysql_native_password, scramble of "wrong"
+server 2: ERR 1045 28000 Access denied for user 'impatient@192.0.2.10' (using password: YES)
+the server closes the connection
+
+=== two failures lock the account: third
+server 0: greeting
+client: logs in as "impatient", mysql_native_password, scramble of "right"
+server 2: ERR 3955 HY000 Access denied for user 'impatient'@'%'. Account is blocked for -1 second(s) (9999 second(s) remaining) due to 2 consecutive failed logins.
+the server closes the connection
+
+=== first login
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'root'@'%' from 127.0.0.1, has to set its password
+
+=== first login, caching_sha2_password
+server 0: greeting
+client: logs in as "root", caching_sha2_password, nothing, version 9.1.0
+server 2: use caching_sha2_password, with the nonce of the greeting
+client: a zero byte
+server 4: OK 00 00 00 00 00 00 00 00
+session: 'root'@'%' from 127.0.0.1, has to set its password
+
+=== first login with a database
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing, database information_schema
+server 2: ERR 1820 HY000 Set a nonempty root password before executing this statement: SET PASSWORD = PASSWORD('...') or ALTER USER root IDENTIFIED BY '...'
+the server closes the connection
+
+=== first login from another machine
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+server 2: ERR 1045 28000 Access denied for user 'root@192.0.2.10' (using password: NO). Empty-password root and admin access is restricted on new clusters. Log in as root from the FE host and run SET PASSWORD = PASSWORD('...'); then enable admin with ALTER USER 'admin' IDENTIFIED BY '...' if needed. Deployment tools can configure initial_root_password before initialization. For tests only, see allow_empty_password_for_root_admin.
+the server closes the connection
+
+=== first login with a password
+server 0: greeting
+client: logs in as "root", mysql_native_password, scramble of "right"
+server 2: ERR 1045 28000 Access denied for user 'root@127.0.0.1' (using password: YES)
+the server closes the connection
+
+=== first login as admin
+server 0: greeting
+client: logs in as "admin", mysql_native_password, nothing
+server 2: ERR 1045 28000 Access denied for user 'admin@127.0.0.1' (using password: NO). Empty-password root and admin access is restricted on new clusters. Log in as root from the FE host and run SET PASSWORD = PASSWORD('...'); then enable admin with ALTER USER 'admin' IDENTIFIED BY '...' if needed. Deployment tools can configure initial_root_password before initialization. For tests only, see allow_empty_password_for_root_admin.
+the server closes the connection
+
+=== first login through a proxy
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+server 2: ERR 1045 28000 Access denied for user 'root@127.0.0.1' (using password: NO). Empty-password root and admin access is restricted on new clusters. Log in as root from the FE host and run SET PASSWORD = PASSWORD('...'); then enable admin with ALTER USER 'admin' IDENTIFIED BY '...' if needed. Deployment tools can configure initial_root_password before initialization. For tests only, see allow_empty_password_for_root_admin.
+the server closes the connection
+
+=== first login with a client certificate
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+certificate check: root from 127.0.0.1, the certificate of the client
+server 2: OK 00 00 00 00 00 00 00 00
+session: 'root'@'%' from 127.0.0.1, has to set its password
+
+=== first login with a client certificate from another machine
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+certificate check: root from 192.0.2.10, the certificate of the client
+server 2: ERR 1045 28000 errCode = 2, detailMessage = Access denied for user 'root@192.0.2.10' (using password: NO). Empty-password root and admin access is restricted on new clusters. Log in as root from the FE host and run SET PASSWORD = PASSWORD('...'); then enable admin with ALTER USER 'admin' IDENTIFIED BY '...' if needed. Deployment tools can configure initial_root_password before initialization. For tests only, see allow_empty_password_for_root_admin.
+the server closes the connection
+
+=== first login with a client certificate through a proxy
+server 0: greeting
+client: logs in as "root", mysql_native_password, nothing
+certificate check: root from 127.0.0.1, the certificate of the client
+server 2: ERR 1045 28000 errCode = 2, detailMessage = Access denied for user 'root@127.0.0.1' (using password: NO). Empty-password root and admin access is restricted on new clusters. Log in as root from the FE host and run SET PASSWORD = PASSWORD('...'); then enable admin with ALTER USER 'admin' IDENTIFIED BY '...' if needed. Deployment tools can configure initial_root_password before initialization. For tests only, see allow_empty_password_for_root_admin.
+the server closes the connection
+
+=== change user
+client: changes to "other", mysql_native_password, scramble of "right"
+server 1: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 192.0.2.10
+
+=== change user, wrong password
+client: changes to "other", mysql_native_password, scramble of "wrong"
+server 1: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, unknown account
+client: changes to "nobody", mysql_native_password, scramble of "right"
+server 1: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, account without a password
+client: changes to "open", mysql_native_password, nothing
+server 1: OK 00 00 00 00 00 00 00 00
+session: 'open'@'%' from 192.0.2.10
+
+=== change user, locked account
+client: changes to "locked", mysql_native_password, scramble of "right"
+server 1: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, bound account
+client: changes to "bound_native", mysql_native_password, scramble of "right"
+server 1: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, root
+client: changes to "root", mysql_native_password, nothing
+server 1: ERR 1045 28000 Change to root or admin is forbidden
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, admin with another plugin
+client: changes to "admin", caching_sha2_password, 32 bytes
+server 1: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 3: ERR 1045 28000 Change to root or admin is forbidden
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, database
+client: changes to "other", mysql_native_password, scramble of "right", database golden_login_db
+server 1: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 192.0.2.10, in internal.golden_login_db
+
+=== change user, unknown database
+client: changes to "other", mysql_native_password, scramble of "right", database no_such_db
+server 1: ERR 1044 42000 errCode = 2, detailMessage = Access denied for user 'other' to database 'no_such_db'
+session: 'other'@'%' from 192.0.2.10
+
+=== change user, database without a privilege
+client: changes to "open", mysql_native_password, nothing, database golden_login_db
+server 1: ERR 1044 42000 errCode = 2, detailMessage = Access denied for user 'open' to database 'golden_login_db'
+session: 'open'@'%' from 192.0.2.10
+
+=== change user, switch to the native password
+client: changes to "other", caching_sha2_password, 32 bytes
+server 1: use mysql_native_password, with the nonce of the greeting
+client: scramble of "right"
+server 3: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 192.0.2.10
+
+=== change user, switch to the native password, wrong
+client: changes to "other", caching_sha2_password, 32 bytes
+server 1: use mysql_native_password, with the nonce of the greeting
+client: scramble of "wrong"
+server 3: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, switch to the native password, client leaves
+client: changes to "other", caching_sha2_password, 32 bytes
+server 1: use mysql_native_password, with the nonce of the greeting
+client: closes the connection
+the server closes the connection
+
+=== change user, caching_sha2_password
+client: changes to "other", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 3: send the password itself
+client: asks for the public key
+server 5: RSA public key, 452 bytes
+client: "right" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 7: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 192.0.2.10
+
+=== change user, caching_sha2_password, wrong
+client: changes to "other", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 3: send the password itself
+client: asks for the public key
+server 5: RSA public key, 452 bytes
+client: "wrong" encrypted, RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+server 7: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, caching_sha2_password, account without a password
+client: changes to "open", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: a zero byte
+server 3: OK 00 00 00 00 00 00 00 00
+session: 'open'@'%' from 192.0.2.10
+
+=== change user, caching_sha2_password, scramble of a wrong length
+client: changes to "other", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: 20 bytes
+server 3: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, caching_sha2_password, client leaves
+client: changes to "other", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 3: send the password itself
+client: closes the connection
+server 4: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user, caching_sha2_password over TLS
+client: changes to "other", caching_sha2_password, nothing
+server 1: use caching_sha2_password, with the nonce of the greeting
+client: 32 bytes
+server 3: send the password itself
+client: "right"
+server 5: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 192.0.2.10
+
+=== change user does not ask LDAP
+client: changes to "in_ldap", mysql_native_password, scramble of "right"
+server 1: ERR 1045 28000 Authentication failed.
+session: 'golden'@'%' from 192.0.2.10
+
+=== change user before the first password is set
+client: changes to "golden", mysql_native_password, scramble of "right"
+server 1: OK 00 00 00 00 00 00 00 00
+session: 'golden'@'%' from 127.0.0.1
+
+=== change user, PROXY protocol
+client: changes to "other", mysql_native_password, scramble of "right"
+server 1: OK 00 00 00 00 00 00 00 00
+session: 'other'@'%' from 198.51.100.4
+

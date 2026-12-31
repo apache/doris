@@ -65,7 +65,7 @@ ${KNOWN}
 mysql/MysqlServer.java org.apache.doris.mysql.MysqlChannel
 qe/MysqlConnectProcessor.java org.apache.doris.mysql.MysqlChannel
 EOF
-mkdir -p "${FLIGHT}"
+mkdir -p "${FLIGHT}" "${SRC}/mysql/authenticate" "${SRC}/mysql/privilege"
 echo 'import org.apache.doris.mysql.authenticate.Authenticator;' > "${FLIGHT}/DorisFlightSqlService.java"
 check "clean fixture" 0 "" ""
 
