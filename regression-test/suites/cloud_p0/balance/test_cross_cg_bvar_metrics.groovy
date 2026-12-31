@@ -232,6 +232,8 @@ suite('test_cross_cg_bvar_metrics', 'docker') {
         assert beA2 != null : "Could not identify BE_A2"
         logger.info("T_bvar2: BE_A2 host={} brpcPort={}", beA2.Host, beA2.BrpcPort)
 
+        // SHOW TABLETS resolves routes in the session's compute group. T_bvar3 left it on CG-B.
+        sql "use @compute_cluster"
         // Wait until this table has at least one tablet routed to BE_A2. TabletNum and the
         // process-wide mapping gauge may become positive before FE updates this table's route.
         def routedTabletIds = []
@@ -247,7 +249,6 @@ suite('test_cross_cg_bvar_metrics', 'docker') {
             !routedTabletIds.isEmpty() && candidateReady
         }
 
-        sql "use @compute_cluster"
         // Retries must reach BE_A2 after its tablet route becomes active. Otherwise the first
         // result can be served repeatedly from FE SQL cache without exercising same-CG reads.
         sql "SET enable_sql_cache = false"

@@ -159,6 +159,13 @@ suite("test_workload_sched_policy") {
         exception "Can not find workload group"
     }
 
+    // Release the shared compute group's slots before creating policy_group_be.
+    sql "drop workload policy test_cancel_query_policy"
+    sql "drop workload policy test_cancel_query_policy2"
+    sql "drop workload group policy_group $forComputeGroupStr"
+    sql "drop workload group policy_group2 $forComputeGroupStr"
+    sql "drop user test_policy_user"
+
     // test alter policy property
     sql "drop user if exists test_alter_policy_user"
     sql "CREATE USER 'test_alter_policy_user'@'%' IDENTIFIED BY '12345';"
