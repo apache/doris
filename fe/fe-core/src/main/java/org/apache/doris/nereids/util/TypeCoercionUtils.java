@@ -48,7 +48,6 @@ import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -1404,11 +1403,10 @@ public class TypeCoercionUtils {
                 && ((VariantType) left.getDataType()).isExecutionV2();
         boolean rightIsVariantV2 = right.getDataType() instanceof VariantType
                 && ((VariantType) right.getDataType()).isExecutionV2();
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariantV2 != rightIsVariantV2
-                && ((leftIsVariantV2 && left instanceof ElementAt)
-                        || (rightIsVariantV2 && right instanceof ElementAt));
-        if ((leftIsVariantV2 || rightIsVariantV2)
-                && !isDirectVariantSubpathScalarComparison) {
+        DataType peerType = (leftIsVariantV2 ? right : left).getDataType();
+        boolean isMixedVariantComparison = leftIsVariantV2 != rightIsVariantV2
+                && !peerType.isVariantType() && !peerType.isNullType();
+        if ((leftIsVariantV2 || rightIsVariantV2) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariantV2
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType

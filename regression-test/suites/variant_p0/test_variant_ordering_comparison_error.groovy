@@ -56,11 +56,6 @@ suite("test_variant_ordering_comparison_error", "p0,nonConcurrent") {
 
     if (enableVariantV2) {
         test {
-            sql "SELECT CAST('2' AS VARIANT) > 1"
-            exception "CAST to a concrete type first"
-        }
-
-        test {
             sql "SELECT CAST('2' AS VARIANT) <=> CAST('1' AS VARIANT)"
             exception "CAST to a concrete type first"
         }
