@@ -411,27 +411,22 @@ java_version="$(
 
 CUR_DATE=$(date +%Y%m%d-%H%M%S)
 LOG_PATH="-DlogPath=${DORIS_HOME}/log/jni.log"
-COMMON_OPTS="-Dsun.java.command=DorisBE -XX:-CriticalJNINatives"
+COMMON_OPTS="-Dsun.java.command=DorisBE"
 
-if [[ "${java_version}" -eq 17 ]]; then
-    if [[ -z ${JAVA_OPTS_FOR_JDK_17} ]]; then
-        JAVA_OPTS_FOR_JDK_17="-Xmx1024m ${LOG_PATH} -Xlog:gc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} ${COMMON_OPTS} --add-opens=java.base/java.net=ALL-UNNAMED"
-    fi
-    final_java_opt="${JAVA_OPTS_FOR_JDK_17}"
-else
-    echo "ERROR: The jdk_version is ${java_version}, it must be 17." >>"${LOG_DIR}/be.out"
+if [[ "${java_version}" -ne 21 ]]; then
+    echo "ERROR: The jdk_version is ${java_version}, it must be 21." >>"${LOG_DIR}/be.out"
     exit 1
 fi
+
+# Keep existing JVM settings when there is no JDK 21-specific configuration.
+default_java_opts="-Xmx1024m ${LOG_PATH} -Xlog:gc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} ${COMMON_OPTS} --add-opens=java.base/java.net=ALL-UNNAMED"
+final_java_opt="${JAVA_OPTS_FOR_JDK_21:-${JAVA_OPTS_FOR_JDK_17:-${default_java_opts}}}"
 
 if [[ "${MACHINE_OS}" == "Darwin" ]]; then
     max_fd_limit='-XX:-MaxFDLimit'
 
     if ! echo "${final_java_opt}" | grep "${max_fd_limit/-/\\-}" >/dev/null; then
         final_java_opt="${final_java_opt} ${max_fd_limit}"
-    fi
-
-    if [[ -n "${JAVA_OPTS_FOR_JDK_17}" ]] && ! echo "${JAVA_OPTS_FOR_JDK_17}" | grep "${max_fd_limit/-/\\-}" >/dev/null; then
-        export JAVA_OPTS="${JAVA_OPTS_FOR_JDK_17} ${max_fd_limit}"
     fi
 fi
 
@@ -533,7 +528,7 @@ add_java_opt_if_missing() {
 }
 
 # Add essential Java options if they are not already present in final_java_opt.
-# Users can customize JAVA_OPTS_FOR_JDK_17 in fe.conf, but these options ensure
+# Users can customize JAVA_OPTS_FOR_JDK_21 in be.conf, but these options ensure
 # basic functionality and compatibility.
 add_java_opt_if_missing "-Dhadoop.shell.setsid.enabled=false"
 add_java_opt_if_missing "-Darrow.enable_null_check_for_get=false"
@@ -558,6 +553,8 @@ add_java_opt_if_missing "--add-opens=java.security.jgss/sun.security.krb5=ALL-UN
 add_java_opt_if_missing "--add-opens=java.management/sun.management=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/jdk.internal.ref=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.xml/com.sun.org.apache.xerces.internal.jaxp=ALL-UNNAMED"
+# Gson can reach Continuation through Thread while binding metadata lock fields.
+add_java_opt_if_missing "--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED"
 
 # set LIBHDFS_OPTS for hadoop libhdfs
 export LIBHDFS_OPTS="${final_java_opt}"

@@ -239,14 +239,13 @@ public class PercentileReservoirParameterTest {
 
     @Test
     void testAnalyzedLevelIsTheValidatedLiteral() {
-        // BE executes the folded level instead of evaluating the constant expression again, so an
-        // unfolded plan (load, DISTINCT, debug_skip_fold_constant) cannot compute another value,
-        // e.g. BE widens FLOAT 0.1 to 0.10000000149011612 while FE folds it to 0.1
+        // Execute the validated literal even when regular constant folding is skipped.
+        // Widening FLOAT to DOUBLE preserves the stored FLOAT value.
         Expression floatLevel = new Cast(new FloatLiteral(0.1f), DoubleType.INSTANCE);
         Expression sumLevel = new Add(new DoubleLiteral(0.25), new DoubleLiteral(0.25));
         Expression invalidStringLevel = new Cast(new VarcharLiteral(""), DoubleType.INSTANCE);
         withStrictCast(false, () -> {
-            assertAnalyzedLevel(floatLevel, new DoubleLiteral(0.1));
+            assertAnalyzedLevel(floatLevel, new DoubleLiteral((double) 0.1f));
             assertAnalyzedLevel(sumLevel, new DoubleLiteral(0.5));
             assertAnalyzedLevel(invalidStringLevel, new NullLiteral(DoubleType.INSTANCE));
         });

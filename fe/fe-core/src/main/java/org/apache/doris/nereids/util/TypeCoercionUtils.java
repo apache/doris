@@ -22,6 +22,8 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
+import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
@@ -48,9 +50,12 @@ import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Round;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -926,8 +931,25 @@ public class TypeCoercionUtils {
             return new MapLiteral();
         }
 
-        // type coercion
-        return implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        Expression coerced = implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        if ((coerced instanceof Round || coerced instanceof Ceil || coerced instanceof Floor)
+                && coerced.arity() == 2 && coerced.child(0).getDataType().isDoubleType()) {
+            Expression scale;
+            try {
+                scale = ExpressionUtils.foldConstantArgument(coerced.child(1));
+            } catch (CastException | NotSupportedException e) {
+                // Leave failures while computing the scale to the usual evaluation path.
+                return coerced;
+            }
+            if (scale instanceof IntegerLiteral) {
+                int value = ((IntegerLiteral) scale).getValue();
+                if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
+                    throw new AnalysisException("Scale argument for function " + boundFunction.getName()
+                            + " is out of bound: " + value);
+                }
+            }
+        }
+        return coerced;
     }
 
     /**
