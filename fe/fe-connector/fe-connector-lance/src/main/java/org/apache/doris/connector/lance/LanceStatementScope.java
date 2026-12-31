@@ -17,11 +17,17 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The per-statement memo of table metadata. One statement asks for the same table version several times
@@ -39,6 +45,7 @@ final class LanceStatementScope {
     static final String INDEX_METADATA_NAMESPACE = "lance.index_metadata";
     /** Namespace for the per-statement memo of the datasets file table functions name, one per resolved handle. */
     static final String FILE_METADATA_NAMESPACE = "lance.file_metadata";
+    static final String ZONEMAP_STATISTICS_NAMESPACE = "lance.zonemap_statistics";
 
     private LanceStatementScope() {
     }
@@ -93,5 +100,50 @@ final class LanceStatementScope {
         return ConnectorStatementScopes.resolveInStatement(session, INDEX_METADATA_NAMESPACE, handle.getDbName(),
                 versionKey(handle.getTableName(), metadata.getBranch(), String.valueOf(metadata.getVersion())),
                 loader);
+    }
+
+    static ZoneMapCache zoneMapCache(ConnectorSession session, LanceTableHandle handle, LanceTableMetadata metadata) {
+        // One full four-column scan fits. All snapshots and catalogs in the statement share this allowance.
+        int limit = LanceZoneMapPlanner.MAX_PRUNING_COLUMNS * LanceZoneMapStatisticsReader.MAX_ZONES_PER_COLUMN;
+        if (session == null) {
+            return new ZoneMapCache(new AtomicInteger(limit));
+        }
+        String namespace = ZONEMAP_STATISTICS_NAMESPACE + ":" + session.getQueryId();
+        AtomicInteger remaining = session.getStatementScope().computeIfAbsentForPlanning(namespace,
+                () -> new AtomicInteger(limit));
+        // Length-prefix each coordinate to distinguish e.g. database a:b / table t from database a / table b:t.
+        String snapshot = Stream.of(handle.getDbName(), handle.getTableName(),
+                        metadata.getBranch().map(branch -> "branch:" + branch).orElse("main"),
+                        String.valueOf(metadata.getVersion()))
+                .map(component -> component.length() + ":" + component)
+                .collect(Collectors.joining());
+        return session.getStatementScope().computeIfAbsentForPlanning(
+                namespace + ":" + session.getCatalogId() + ":" + snapshot, () -> new ZoneMapCache(remaining));
+    }
+
+    /** A snapshot's planning-only cache. A failed or over-budget read stays a miss for subsequent passes. */
+    static final class ZoneMapCache {
+        private final Map<String, Optional<ColumnZoneMapStatistics>> columns = new ConcurrentHashMap<>();
+        private final AtomicInteger remaining;
+
+        ZoneMapCache(AtomicInteger remaining) {
+            this.remaining = remaining;
+        }
+
+        boolean needsRead(String name) {
+            return !columns.containsKey(name) && remaining.get() > 0;
+        }
+
+        Optional<ColumnZoneMapStatistics> getOrLoad(String name, Supplier<Optional<ColumnZoneMapStatistics>> loader) {
+            return columns.computeIfAbsent(name, ignored -> {
+                if (remaining.get() == 0) {
+                    return Optional.empty();
+                }
+                Optional<ColumnZoneMapStatistics> loaded = loader.get();
+                int count = loaded.map(ColumnZoneMapStatistics::zoneCount).orElse(0);
+                int available = remaining.getAndUpdate(left -> left >= count ? left - count : left);
+                return count <= available ? loaded : Optional.empty();
+            });
+        }
     }
 }

@@ -18,8 +18,11 @@
 package org.apache.doris.connector.paimon;
 
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -40,8 +43,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 
 /** Compatibility checks for the pinned paimon-rust reader, beyond storage capabilities. */
 final class PaimonRustReaderCapabilities {
@@ -50,40 +56,123 @@ final class PaimonRustReaderCapabilities {
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
             "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
             "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
-    // Sort-merge holds input batches while an output batch is incomplete. Bound the entire
-    // merge, including a repeated key spanning batches, independently of read.batch-size.
-    private static final int MAX_MERGE_FILES = 4;
-    private static final int MAX_MERGE_ROWS = 1024;
-    private static final long MAX_MERGE_BYTES = 1024 * 1024;
+    // Established merge limits also bound expansions with deletes or quadratic key comparisons.
+    static final int MAX_MERGE_FILES = 4;
+    static final int MAX_MERGE_ROWS = 1024;
+    static final long MAX_MERGE_BYTES = 1024 * 1024;
     private final boolean requiresReduction;
     private final boolean deletionVectors;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
-    private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
+    private final List<DataField> nanosInputs;
+    private final boolean hasNanos;
+    private final Supplier<PaimonRustReaderExpansion> expansion;
+    private final Map<Long, FileSchema> fileSchemas = new ConcurrentHashMap<>();
+
+    private record FileSchema(TableSchema schema, boolean compatible) {
+    }
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
+        this(table, Set.of());
+    }
+
+    PaimonRustReaderCapabilities(FileStoreTable table, Set<Integer> readFieldIds) {
         this.table = table;
+        expansion = Suppliers.memoize(() -> new PaimonRustReaderExpansion(table, readFieldIds, this::fileSchema));
         this.schema = table.schema();
         CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
         deletionVectors = table.coreOptions().deletionVectorsEnabled();
         requiresReduction = engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
-                && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
+        hasNanos = schema != null && !hasRustCompatibleTimestamps(schema.fields());
+        nanosInputs = hasNanos ? PaimonRustReaderExpansion.mergeInputs(schema, table.coreOptions(), readFieldIds)
+                .stream().filter(field -> !hasRustCompatibleTimestamps(field.type())).toList() : List.of();
     }
 
     boolean canRead(DataSplit split) {
+        return canRead(split, split, false);
+    }
+
+    boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         if (!tableCompatible) {
             return false;
         }
-        boolean primaryKey = !schema.primaryKeys().isEmpty();
-        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
-        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
-        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+        if (hasNanos && !canReadNanos(split)) {
+            return false;
+        }
+        boolean merge = requiresMerge(split);
+        // Neither direct reads nor physical row counts can discard tombstones.
+        if (!schema.primaryKeys().isEmpty() && !merge && !split.isStreaming() && split.dataFiles().stream()
+                .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
+            return false;
+        }
+        // Normalization can turn a previously ineligible raw snapshot into a small merge.
+        // Only a split that already required merging may reuse the original merge limits.
+        boolean newMerge = merge && planned != split && !requiresMerge(planned);
+        return (!newMerge && withinOriginalLimits(split, merge)) || expansion.get().canRead(split, merge, audit);
+    }
+
+    private boolean canReadNanos(DataSplit split) {
+        for (DataFileMeta file : split.dataFiles()) {
+            // Stats and hidden merge inputs must have exactly the types used to decode them.
+            if (file.schemaId() != schema.id()) {
+                return false;
+            }
+            if ("row".equalsIgnoreCase(file.fileFormat())) {
+                // Row decodes all fields with checked arithmetic, including unprojected fields.
+                if (schema.fields().stream().anyMatch(f -> PaimonScanUtils.containsTimestampLtz(f.type())
+                        && !hasRustCompatibleTimestamps(f.type()))) {
+                    return false;
+                }
+                continue;
+            }
+            if (!"parquet".equalsIgnoreCase(file.fileFormat()) && !"orc".equalsIgnoreCase(file.fileFormat())) {
+                return false;
+            }
+            for (DataField field : nanosInputs) {
+                if (!field.type().is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                        || schema.partitionKeys().contains(field.name()) || !fitsArrowNanos(file, field)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean fitsArrowNanos(DataFileMeta file, DataField field) {
+        // Java timestamps cover a wider range. INT96 can wrap and ORC can yield NULL before
+        // Doris sees the Arrow array. Reserve a day for the ORC writer timezone adjustment.
+        List<String> names = file.valueStatsCols() == null ? schema.fieldNames() : file.valueStatsCols();
+        int index = names.indexOf(field.name());
+        if (index < 0 || file.valueStats() == null) {
+            return false;
+        }
+        BinaryRow min = file.valueStats().minValues();
+        BinaryRow max = file.valueStats().maxValues();
+        if (min.getFieldCount() != names.size() || max.getFieldCount() != names.size()
+                || min.isNullAt(index) || max.isNullAt(index)) {
+            return false;
+        }
+        int precision = DataTypeChecks.getPrecision(field.type());
+        Timestamp lower = min.getTimestamp(index, precision);
+        Timestamp upper = max.getTimestamp(index, precision);
+        long margin = "orc".equalsIgnoreCase(file.fileFormat()) ? 86_400_000L : 0;
+        return lower.compareTo(upper) <= 0
+                && lower.getMillisecond() >= Long.MIN_VALUE / 1_000_000L + margin
+                && upper.getMillisecond() < Long.MAX_VALUE / 1_000_000L - margin;
+    }
+
+    private boolean requiresMerge(DataSplit split) {
+        // Mirror TableRead::read_pk. Streaming and materialized DV splits bypass sort-merge.
+        return !schema.primaryKeys().isEmpty() && !split.isStreaming() && (deletionVectors
+                ? !isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
+    }
+
+    private boolean withinOriginalLimits(DataSplit split, boolean merge) {
         if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
         }
@@ -98,29 +187,42 @@ final class PaimonRustReaderCapabilities {
                 remainingRows -= file.rowCount();
                 remainingBytes -= file.fileSize();
             }
-            // A raw snapshot cannot discard tombstones. A streaming read must return
-            // the events themselves, and a bounded KV merge reconciles them by key.
-            if (primaryKey && !merge && !split.isStreaming() && file.deleteRowCount().orElse(-1L) != 0L) {
-                return false;
-            }
-            if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
-                    file.schemaId(), this::hasCompatibleFileSchema)) {
+            if (file.schemaId() != schema.id() && !fileSchemas.computeIfAbsent(
+                    file.schemaId(), this::loadFileSchema).compatible()) {
                 return false;
             }
         }
         return true;
     }
 
-    private boolean hasCompatibleFileSchema(long id) {
+    private TableSchema fileSchema(long id) {
+        return id == schema.id() ? schema : fileSchemas.computeIfAbsent(id, this::loadFileSchema).schema();
+    }
+
+    private FileSchema loadFileSchema(long id) {
         try {
-            TableSchema fileSchema = table.schemaManager().schema(id);
-            // Match historical types by ID: renames and added fields do not require value casts.
-            return fileSchema != null && hasCompatibleSchemaVersion(fileSchema)
-                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields());
+            TableSchema source = table.schemaManager().schema(id);
+            if (source != null && hasCompatibleSchemaVersion(source)) {
+                return new FileSchema(source, !hasIncompatibleEvolution(
+                        source.fields(), schema.fields(), false, PaimonRustReaderCapabilities::unsupportedCast));
+            }
         } catch (RuntimeException e) {
-            // Failure to establish compatibility must not opt a historical file into Rust.
+            // A missing historical schema cannot establish compatibility for either path.
+        }
+        return new FileSchema(null, false);
+    }
+
+    static boolean isFullyMaterializedPkDvSplit(DataSplit split) {
+        if (!split.rawConvertible()) {
             return false;
         }
+        for (DataFileMeta file : split.dataFiles()) {
+            Optional<Long> deleteRowCount = file.deleteRowCount();
+            if (file.level() == 0 || !deleteRowCount.isPresent() || deleteRowCount.get() != 0L) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean hasCompatibleSchemaVersion(TableSchema schema) {
@@ -132,12 +234,11 @@ final class PaimonRustReaderCapabilities {
         return fields.stream().allMatch(field -> hasRustCompatibleTimestamps(field.type()));
     }
 
-    private static boolean hasRustCompatibleTimestamps(DataType type) {
+    static boolean hasRustCompatibleTimestamps(DataType type) {
         DataTypeRoot root = type.getTypeRoot();
         if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
                 || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
-            // Arrow's nanosecond representation cannot cover the date range that Java Paimon
-            // supports. Keep precision 7-9 on JNI even when the file uses the current schema.
+            // Higher precision requires a per-file range check or a checked decoder.
             return DataTypeChecks.getPrecision(type) <= 6;
         }
         if (type instanceof RowType) {
@@ -157,37 +258,47 @@ final class PaimonRustReaderCapabilities {
         return true;
     }
 
-    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
+    static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type())) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), repeated, unsupported)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType,
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
-            return hasIncompatibleEvolution(((RowType) oldType).getFields(), ((RowType) newType).getFields());
+            return hasIncompatibleEvolution(((RowType) oldType).getFields(),
+                    ((RowType) newType).getFields(), repeated, unsupported);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType());
+                    ((ArrayType) newType).getElementType(), true, unsupported);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), true, unsupported)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), true, unsupported);
         }
+        // Rust pads every element before filtering or merging. File rows do not bound the
+        // number of elements inside an array or map, even through intermediate ROW fields.
+        return (repeated && newType.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.BINARY))
+                || unsupported.test(oldType, newType);
+    }
+
+    private static boolean unsupportedCast(DataType oldType, DataType newType) {
         DataTypeRoot oldRoot = oldType.getTypeRoot();
         DataTypeRoot newRoot = newType.getTypeRoot();
         int oldWidth = integerWidth(oldRoot);
@@ -277,14 +388,15 @@ final class PaimonRustReaderCapabilities {
             if (function == null) {
                 function = options.get("fields.default-aggregate-function");
             }
-            if (function != null && !supportsAggregate(function, field.type())) {
+            if (function != null && !supportsAggregate(function, field.type(), options, "fields." + field.name())) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean supportsAggregate(String function, DataType type) {
+    private static boolean supportsAggregate(String function, DataType type, Map<String, String> options,
+            String prefix) {
         DataTypeRoot root = type.getTypeRoot();
         switch (function) {
             case "sum":
@@ -299,19 +411,24 @@ final class PaimonRustReaderCapabilities {
             case "merge_map":
                 return type instanceof MapType;
             case "merge_map_with_keytime":
-                if (!(type instanceof MapType)) {
-                    return false;
-                }
-                DataType value = ((MapType) type).getValueType();
-                return value instanceof RowType && ((RowType) value).getFieldCount() >= 2;
+                // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
+                // can reverse the winner for supplementary characters even with a named ts-field.
+                return false;
             case "nested_update":
+                // Keyed reductions enumerate different hash maps in Java and Rust. Array order
+                // is observable through subscripts, including when one nested key is null.
+                return !options.containsKey(prefix + ".nested-key") && type instanceof ArrayType
+                        && ((ArrayType) type).getElementType() instanceof RowType;
             case "nested_partial_update":
-                return type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+                // The Java factory requires a nested key for this variant.
+                return false;
             case "rbm32":
             case "rbm64":
             case "hll_sketch":
             case "theta_sketch":
-                return root == DataTypeRoot.VARBINARY;
+                // SQL exposes union bytes. Rust 0.6 differs on bitmap encoding and mixed HLL
+                // precision, and rejects compressed Theta sketches accepted by Java.
+                return false;
             case "min":
             case "max":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE

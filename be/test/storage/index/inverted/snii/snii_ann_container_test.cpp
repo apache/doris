@@ -31,6 +31,8 @@
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -117,10 +119,7 @@ TabletIndex make_ann_index_meta() {
     return meta;
 }
 
-// IVF_ON_DISK is the ONLY ANN configuration that emits more than one sub-file,
-// and faiss writes them in the order ann.ivfdata, ann.faiss -- the REVERSE of
-// the name order the container must seal them in. It is therefore the only shape
-// in which the ordering contract can fail, and the shape the ordering test uses.
+// IVF_ON_DISK produces ann.ivfmap, ann.ivfdata and ann.faiss in reverse name order.
 TabletIndex make_ivf_on_disk_index_meta() {
     TabletIndexPB pb;
     pb.set_index_type(IndexType::ANN);
@@ -351,7 +350,7 @@ TEST_F(SniiAnnContainerTest, FaissLoadsTheIndexBackOutOfTheContainer) {
                                                     InvertedIndexStorageFormatPB::SNII);
     assert_ok(reader->init());
 
-    auto ann_reader = std::make_shared<AnnIndexReader>(&_meta, reader);
+    auto ann_reader = std::make_shared<AnnIndexReader>(&_meta, reader, "", 0, kRows);
     io::FileCacheStatistics stats;
     io::IOContext io_ctx;
     io_ctx.file_cache_stats = &stats;
@@ -361,12 +360,12 @@ TEST_F(SniiAnnContainerTest, FaissLoadsTheIndexBackOutOfTheContainer) {
     EXPECT_GT(stats.inverted_index_io_timer, 0);
 }
 
-// IVF-on-disk is the only ANN shape that emits two sub-files, and ann.ivfdata --
+// IVF-on-disk stores postings in a separate sub-file. ann.ivfdata --
 // the bulk of the index -- is the one whose bytes reach faiss through
 // StagedBlobFile::read_at and SniiAnnInput rather than through faiss's own file
 // handling. Nothing else exercises that: the load test above uses _meta (a
 // single ann.faiss), IvfOnDiskSubFilesAreSealedInAscendingNameOrder checks only
-// the two names and their order, and the standalone IVF save/load test runs on a
+// the names and their order, and the standalone IVF save/load test runs on a
 // RAMDirectory. A wrong length or a wrong absolute extent on ann.ivfdata would
 // leave every one of those green and surface only when the index is queried.
 //
@@ -390,7 +389,7 @@ TEST_F(SniiAnnContainerTest, IvfOnDiskAnswersAQueryThroughTheProductionReader) {
     auto reader = std::make_shared<IndexFileReader>(io::global_local_filesystem(), prefix,
                                                     InvertedIndexStorageFormatPB::SNII);
     assert_ok(reader->init());
-    auto ann_reader = std::make_shared<AnnIndexReader>(&_ivf_on_disk_meta, reader);
+    auto ann_reader = std::make_shared<AnnIndexReader>(&_ivf_on_disk_meta, reader, "", 0, kRows);
     io::IOContext io_ctx;
     assert_ok(ann_reader->load_index(&io_ctx));
 
@@ -687,6 +686,29 @@ TEST_F(SniiAnnContainerTest, FinalBufferedAppendFailureIsReturnedFromFinish) {
 }
 
 TEST_F(SniiAnnContainerTest, IvfDataWriteFailuresAreReturnedFromFinish) {
+    // Enable the fault when the requested sub-file opens. Otherwise the first
+    // write (ann.ivfmap) fails before the writer can reach ann.ivfdata.
+    class FaultSink final : public AnnIndexSink {
+    public:
+        FaultSink(std::shared_ptr<AnnIndexSink> sink, std::string_view target, const char* point)
+                : _sink(std::move(sink)), _target(target), _point(point) {}
+
+        Result<std::unique_ptr<AnnIndexOutput>> create_output(std::string_view name) override {
+            if (name == _target) {
+                _debug_points.enable(_point);
+            }
+            return _sink->create_output(name);
+        }
+
+        std::string debug_string() const override { return _sink->debug_string(); }
+
+    private:
+        ScopedDebugPoints _debug_points;
+        std::shared_ptr<AnnIndexSink> _sink;
+        std::string_view _target;
+        const char* _point;
+    };
+
     struct FaultCase {
         const char* debug_point;
         const char* message;
@@ -700,28 +722,34 @@ TEST_F(SniiAnnContainerTest, IvfDataWriteFailuresAreReturnedFromFinish) {
                        "finalize", 9907},
     };
 
-    for (const auto& fault : faults) {
-        SCOPED_TRACE(fault.debug_point);
-        ScopedDebugPoints debug_points;
-        debug_points.enable(fault.debug_point);
+    for (const auto& [file, expected_error] :
+         {std::pair {faiss_ivfdata_file_name, "Failed to close IVF data output"},
+          std::pair {ivf_map_file_name, "Failed to close ann.ivfmap"}}) {
+        SCOPED_TRACE(file);
+        for (const auto& fault : faults) {
+            SCOPED_TRACE(fault.debug_point);
 
-        const std::string prefix = std::string(kTestDir) + "/ivf_" + fault.suffix + "_failure_seg";
-        io::FileWriterPtr file_writer;
-        assert_ok(io::global_local_filesystem()->create_file(
-                InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer));
-        IndexFileWriter writer(io::global_local_filesystem(), prefix, "snii_ivf_write_failure",
-                               /*seg_id=*/0, InvertedIndexStorageFormatPB::SNII,
-                               std::move(file_writer),
-                               /*can_use_ram_dir=*/false, fault.tablet_id);
+            const std::string prefix =
+                    std::string(kTestDir) + "/" + file + "_" + fault.suffix + "_failure_seg";
+            io::FileWriterPtr file_writer;
+            assert_ok(io::global_local_filesystem()->create_file(
+                    InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer));
+            IndexFileWriter writer(io::global_local_filesystem(), prefix, "snii_ivf_write_failure",
+                                   /*seg_id=*/0, InvertedIndexStorageFormatPB::SNII,
+                                   std::move(file_writer),
+                                   /*can_use_ram_dir=*/false, fault.tablet_id);
 
-        Status finish_status = Status::OK();
-        ASSERT_NO_THROW({ finish_status = finish_ann_index(&writer, &_ivf_on_disk_meta); });
-        EXPECT_FALSE(finish_status.ok());
-        EXPECT_NE(finish_status.to_string().find("Failed to close IVF data output"),
-                  std::string::npos)
-                << finish_status.to_string();
-        EXPECT_NE(finish_status.to_string().find(fault.message), std::string::npos)
-                << finish_status.to_string();
+            AnnIndexColumnWriter ann(&writer, &_ivf_on_disk_meta);
+            assert_ok(ann.init());
+            ann._sink = std::make_shared<FaultSink>(ann._sink, file, fault.debug_point);
+            Status finish_status = Status::OK();
+            ASSERT_NO_THROW({ finish_status = feed_and_finish(&ann); });
+            EXPECT_FALSE(finish_status.ok());
+            EXPECT_NE(finish_status.to_string().find(expected_error), std::string::npos)
+                    << finish_status.to_string();
+            EXPECT_NE(finish_status.to_string().find(fault.message), std::string::npos)
+                    << finish_status.to_string();
+        }
     }
 }
 
@@ -856,7 +884,7 @@ TEST_F(SniiAnnContainerTest, AbandoningASegmentDropsEveryStagedAnnFile) {
         assert_ok(finish_status);
         producers.push_back(std::move(producer));
     }
-    ASSERT_EQ(staged_ann_files().size(), before.size() + 3);
+    ASSERT_EQ(staged_ann_files().size(), before.size() + 4);
 
     writer.abandon_snii_staging();
     // The producers are still alive, as they are in a segment writer whose
@@ -871,8 +899,8 @@ TEST_F(SniiAnnContainerTest, AbandoningASegmentDropsEveryStagedAnnFile) {
 // The same handover inside ONE container: _snii_ann_staging holds every staging
 // for the whole of finish(), so the per-blob release in
 // SniiCompoundWriter::finish() can only free a sub-file that the staging has
-// already given up. Two ANN indexes, three sub-files (hnsw writes ann.faiss,
-// ivf_on_disk writes ann.faiss and ann.ivfdata).
+// already given up. Two ANN indexes, four sub-files (hnsw writes ann.faiss,
+// ivf_on_disk writes ann.faiss, ann.ivfdata and ann.ivfmap).
 TEST_F(SniiAnnContainerTest, EveryAnnIndexInOneContainerIsDrainedBySealing) {
     const std::set<std::string> before = staged_ann_files();
     const std::string prefix = std::string(kTestDir) + "/multi_ann_seg";
@@ -893,7 +921,7 @@ TEST_F(SniiAnnContainerTest, EveryAnnIndexInOneContainerIsDrainedBySealing) {
         assert_ok(finish_status);
         producers.push_back(std::move(producer));
     }
-    ASSERT_EQ(staged_ann_files().size(), before.size() + 3);
+    ASSERT_EQ(staged_ann_files().size(), before.size() + 4);
 
     assert_ok(writer.begin_close());
     EXPECT_EQ(staged_ann_files(), before)
@@ -1026,14 +1054,8 @@ TEST_F(SniiAnnContainerTest, IvfOnDiskSubFilesAreSealedInAscendingNameOrder) {
     for (const auto& blob : entry->files) {
         sealed.push_back(blob.name);
     }
-    // Both sub-files must be there, or the ordering assertion below is vacuous.
-    ASSERT_EQ(sealed.size(), 2U) << "IVF_ON_DISK must emit ann.faiss and ann.ivfdata";
-    EXPECT_TRUE(std::is_sorted(sealed.begin(), sealed.end()))
-            << "sub-files were sealed in producer order, not name order: " << sealed[0] << ", "
-            << sealed[1];
-
-    // Producer order really is the reverse, so the assertion above has teeth.
-    ASSERT_LT(std::string(faiss_index_fila_name), std::string(faiss_ivfdata_file_name));
+    EXPECT_EQ(sealed, (std::vector<std::string> {faiss_index_fila_name, faiss_ivfdata_file_name,
+                                                 ivf_map_file_name}));
 }
 
 // The Defer on begin_close()'s SNII path must release the ANN staging on the

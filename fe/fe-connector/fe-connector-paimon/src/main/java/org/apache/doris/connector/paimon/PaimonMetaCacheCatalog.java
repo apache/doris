@@ -145,6 +145,7 @@ final class PaimonMetaCacheCatalog extends DelegateCatalog {
             requirePositive(expireAfterWrite, CatalogOptions.CACHE_EXPIRE_AFTER_WRITE.key());
         }
         long paimonAccessNanos = cacheEnabled ? saturatedNanos(expireAfterAccess) : Long.MAX_VALUE;
+        // A positive Doris table TTL caps Paimon's own access expiry; -1 (no expiration) leaves it to Paimon.
         this.tableExpireAfterAccessNanos = cacheEnabled && tableCacheTtlSecond > 0
                 ? Math.min(paimonAccessNanos, saturatedNanos(Duration.ofSeconds(tableCacheTtlSecond)))
                 : paimonAccessNanos;
@@ -156,7 +157,7 @@ final class PaimonMetaCacheCatalog extends DelegateCatalog {
                 ? catalogOptions.get(CatalogOptions.CACHE_SNAPSHOT_MAX_NUM_PER_TABLE) : 0;
 
         CacheSpec tableSpec = CacheSpec.of(cacheEnabled,
-                cacheEnabled && tableCacheTtlSecond > 0
+                cacheEnabled && !CacheSpec.ttlDisablesCache(tableCacheTtlSecond)
                         ? CacheSpec.CACHE_NO_TTL : CacheSpec.CACHE_TTL_DISABLE_CACHE,
                 tableCacheMaxSize);
         MetaCache<Identifier, ExpiringValue<Table>> createdTableCache = metaCache.create(

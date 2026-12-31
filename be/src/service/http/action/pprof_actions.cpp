@@ -207,23 +207,6 @@ void ProfileAction::handle(HttpRequest* req) {
 #endif
 }
 
-class PmuProfileAction : public HttpHandlerWithAuth {
-public:
-    PmuProfileAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
-
-    virtual ~PmuProfileAction() {}
-    virtual void handle(HttpRequest* req) override {}
-};
-
-class ContentionAction : public HttpHandlerWithAuth {
-public:
-    ContentionAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
-
-    virtual ~ContentionAction() {}
-
-    virtual void handle(HttpRequest* req) override {}
-};
-
 class CmdlineAction : public HttpHandlerWithAuth {
 public:
     CmdlineAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
@@ -315,10 +298,6 @@ Status PprofActions::setup(ExecEnv* exec_env, EvHttpServer* http_server, ObjectP
                                   pool.add(new GrowthAction(exec_env)));
     http_server->register_handler(HttpMethod::GET, "/pprof/profile",
                                   pool.add(new ProfileAction(exec_env)));
-    http_server->register_handler(HttpMethod::GET, "/pprof/pmuprofile",
-                                  pool.add(new PmuProfileAction(exec_env)));
-    http_server->register_handler(HttpMethod::GET, "/pprof/contention",
-                                  pool.add(new ContentionAction(exec_env)));
     http_server->register_handler(HttpMethod::GET, "/pprof/cmdline",
                                   pool.add(new CmdlineAction(exec_env)));
     auto action = pool.add(new SymbolAction(exec_env->bfd_parser(), exec_env));

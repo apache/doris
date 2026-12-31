@@ -6595,6 +6595,62 @@ TEST(IcebergV2ReaderTest, HiddenIdentityPartitionEqualityKeyUsesSplitValue) {
     ASSERT_NO_FATAL_FAILURE(check(false, false, false, true));
 }
 
+TEST(IcebergV2ReaderTest, AvroHiddenBinaryPartitionEqualityKeyUsesExactBytes) {
+    doris::test::ScopedTempDirectory dir("avro_identity_binary");
+    const auto data = (dir.path() / "data.avro").string();
+    const auto deletes = (dir.path() / "keys.parquet").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"id","type":"int","field-id":1}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(data.c_str(), schema);
+        ::avro::GenericDatum row(schema);
+        row.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = 1;
+        writer.write(row);
+        writer.close();
+    }
+    ASSERT_NO_FATAL_FAILURE(write_iceberg_binary_equality_delete_parquet_file(
+            deletes, 2, std::string("\xab\0", 2), "part"));
+    const std::vector<ColumnDefinition> projected {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    RuntimeProfile profile("avro_identity_binary");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 1),
+                  external_schema_field("part", 2, {}, std::nullopt,
+                                        external_primitive_type(TPrimitiveType::VARBINARY, 2),
+                                        false, true)})});
+    ShardedKVCache cache(1);
+    doris::format::iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, projected, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                FileFormat::AVRO));
+    auto split = build_split_options(data);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = &cache;
+    split.current_range.__set_columns_from_path_keys({"part"});
+    split.current_range.__set_columns_from_path_is_null({false});
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+            data, {make_iceberg_equality_delete_file(deletes, {2})}));
+    // Reuse the cached delete file across partitions. Only the exact non-UTF8 key matches.
+    for (const std::string hex : {"0xAB01", "0xAB00", "0x"}) {
+        SCOPED_TRACE(hex);
+        split.current_range.__set_columns_from_path({hex});
+        const auto status = reader.prepare_split(split);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto ids = read_iceberg_ids(&reader, projected);
+        if (hex == "0xAB00") {
+            EXPECT_TRUE(ids.empty());
+        } else {
+            EXPECT_EQ(ids, std::vector<int32_t> {1});
+        }
+    }
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(IcebergV2ReaderTest, IcebergEqualityDeleteMatchesInitialDefaultForMissingDataColumn) {
     const doris::test::ScopedTempDirectory scoped_test_dir("iceberg_reader_test");
     const auto test_dir =

@@ -26,6 +26,8 @@ import org.apache.logging.log4j.Logger;
 import org.lance.Dataset;
 import org.lance.index.Index;
 import org.lance.index.IndexDescription;
+import org.lance.index.IndexFile;
+import org.lance.index.IndexType;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 
@@ -37,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.Supplier;
 
@@ -52,15 +55,17 @@ final class LanceIndexMetadata {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final boolean fieldIdsAvailable;
+    private final boolean hasFragmentReuse;
     private final Map<String, Integer> lanceFieldIds;
     private final List<LanceIndexSegmentGroup> indexes;
 
     LanceIndexMetadata(Map<String, Integer> lanceFieldIds, List<LanceIndexSegmentInfo> indexSegments) {
-        this(true, lanceFieldIds, indexSegments);
+        this(true, lanceFieldIds, indexSegments, false);
     }
 
-    private LanceIndexMetadata(boolean fieldIdsAvailable, Map<String, Integer> lanceFieldIds,
-            List<LanceIndexSegmentInfo> indexSegments) {
+    LanceIndexMetadata(boolean fieldIdsAvailable, Map<String, Integer> lanceFieldIds,
+            List<LanceIndexSegmentInfo> indexSegments, boolean hasFragmentReuse) {
+        this.hasFragmentReuse = hasFragmentReuse;
         this.fieldIdsAvailable = fieldIdsAvailable;
         this.lanceFieldIds = Collections.unmodifiableMap(new HashMap<>(lanceFieldIds));
         this.indexes = LanceIndexSegmentGroup.groupByName(indexSegments);
@@ -68,12 +73,12 @@ final class LanceIndexMetadata {
 
     /** Keeps the discovered indexes when the SDK cannot map the schema's fields to Lance field ids. */
     static LanceIndexMetadata withUnavailableFieldIds(List<LanceIndexSegmentInfo> indexSegments) {
-        return new LanceIndexMetadata(false, Collections.emptyMap(), indexSegments);
+        return new LanceIndexMetadata(false, Collections.emptyMap(), indexSegments, false);
     }
 
     /** Reads the field ids and the index segments of the caller's open snapshot, timing each into {@code timer}. */
     static LanceIndexMetadata read(Dataset dataset, LanceMetadataMetrics.Timer timer) {
-        return read(dataset::getLanceSchema, () -> LanceDatasetIndexDiscovery.describeUserIndexes(dataset),
+        return read(dataset::getLanceSchema, () -> LanceDatasetIndexDiscovery.discover(dataset),
                 dataset.version(), timer);
     }
 
@@ -81,16 +86,36 @@ final class LanceIndexMetadata {
      * {@link #read(Dataset, LanceMetadataMetrics.Timer)} over the two SDK reads it makes: the Lance schema, and the
      * validated user indexes.
      */
-    static LanceIndexMetadata read(Supplier<LanceSchema> lanceSchema, Supplier<List<IndexDescription>> userIndexes,
+    static LanceIndexMetadata read(Supplier<LanceSchema> lanceSchema, Supplier<LanceDatasetIndexDiscovery> userIndexes,
             long version, LanceMetadataMetrics.Timer timer) {
         Map<String, Integer> lanceFieldIds = timer.measure(Stage.FIELD_IDS,
                 () -> loadTopLevelFieldIds(lanceSchema, version));
         // Keep index validation even when the known schema conversion error disables field-ID mapping.
-        List<LanceIndexSegmentInfo> indexSegments = timer.measure(Stage.INDEXES,
-                () -> loadIndexSegments(userIndexes.get()));
-        return lanceFieldIds == null
-                ? withUnavailableFieldIds(indexSegments)
-                : new LanceIndexMetadata(lanceFieldIds, indexSegments);
+        return timer.measure(Stage.INDEXES, () -> {
+            LanceDatasetIndexDiscovery discovery = userIndexes.get();
+            List<LanceIndexSegmentInfo> segments = loadIndexSegments(discovery.descriptions);
+            return lanceFieldIds == null ? withUnavailableFieldIds(segments)
+                    : new LanceIndexMetadata(true, lanceFieldIds, segments, discovery.hasFragmentReuse);
+        });
+    }
+
+    /** Raw offsets cannot be remapped after fragment reuse. The SDK also cannot disambiguate two ZoneMaps. */
+    Optional<LanceIndexSegmentGroup> zoneMapIndex(int fieldId) {
+        if (hasFragmentReuse) {
+            return Optional.empty();
+        }
+        LanceIndexSegmentGroup match = null;
+        for (LanceIndexSegmentGroup index : indexes) {
+            LanceIndexSegmentInfo first = index.getSegments().get(0);
+            if (first.getIndexType() == IndexType.ZONEMAP && !first.getFieldIds().isEmpty()
+                    && first.getFieldIds().get(0) == fieldId) {
+                if (match != null) {
+                    return Optional.empty();
+                }
+                match = index;
+            }
+        }
+        return Optional.ofNullable(match);
     }
 
     /** Whether index segments can be planned: the field ids that name the indexed columns are known. */
@@ -146,20 +171,35 @@ final class LanceIndexMetadata {
                 if (segment.indexType() == null) {
                     continue;
                 }
-                List<Long> fragmentIds = segment.fragments()
-                        .map(ids -> {
-                            List<Long> values = new ArrayList<>(ids.size());
-                            for (Integer id : ids) {
-                                values.add(Integer.toUnsignedLong(id));
-                            }
-                            return values;
-                        })
-                        .orElse(null);
-                result.add(new LanceIndexSegmentInfo(segment.uuid(), description.getName(),
-                        description.getFieldIds(), fragmentIds, segment.indexType(), metric));
+                result.add(segmentInfo(segment, description.getName(), description.getFieldIds(), metric));
             }
         }
         return result;
+    }
+
+    static LanceIndexSegmentInfo segmentInfo(Index segment, String name, List<Integer> fieldIds, String metric) {
+        List<Long> fragmentIds = segment.fragments().map(ids -> {
+            List<Long> values = new ArrayList<>(ids.size());
+            for (Integer id : ids) {
+                values.add(Integer.toUnsignedLong(id));
+            }
+            return values;
+        }).orElse(null);
+        long zoneMapBytes = -1;
+        if (segment.indexType() == IndexType.ZONEMAP && segment.getFiles().isPresent()) {
+            for (IndexFile file : segment.getFiles().get()) {
+                if ("zonemap.lance".equals(file.getPath())) {
+                    if (zoneMapBytes >= 0) {
+                        // An ambiguous payload cannot be budgeted reliably.
+                        zoneMapBytes = -1;
+                        break;
+                    }
+                    zoneMapBytes = file.getSizeBytes();
+                }
+            }
+        }
+        return new LanceIndexSegmentInfo(segment.uuid(), name, fieldIds, fragmentIds, segment.indexType(),
+                metric, zoneMapBytes);
     }
 
     /**

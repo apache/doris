@@ -30,9 +30,9 @@
 
 namespace doris::vector_search_utils {
 Status save_to_directory(segment_v2::VectorIndex* index,
-                         std::shared_ptr<lucene::store::Directory> dir) {
+                         std::shared_ptr<lucene::store::Directory> dir, size_t rows_of_segment) {
     segment_v2::LuceneAnnSink sink(std::move(dir));
-    return index->save(&sink);
+    return index->save(&sink, rows_of_segment);
 }
 
 Status load_from_directory(segment_v2::VectorIndex* index,
@@ -282,7 +282,7 @@ float get_radius_from_matrix(const float* vector, int dim,
 }
 
 std::pair<std::unique_ptr<MockTabletIndex>, std::shared_ptr<segment_v2::AnnIndexReader>>
-create_tmp_ann_index_reader(std::map<std::string, std::string> properties) {
+create_tmp_ann_index_reader(std::map<std::string, std::string> properties, size_t rows_of_segment) {
     // Ensure required properties exist for tests
     if (properties.find("index_type") == properties.end()) {
         properties["index_type"] = "hnsw";
@@ -296,8 +296,8 @@ create_tmp_ann_index_reader(std::map<std::string, std::string> properties) {
     auto mock_tablet_index = std::make_unique<MockTabletIndex>();
     mock_tablet_index->_properties = properties;
     auto mock_index_file_reader = std::make_shared<MockIndexFileReader>();
-    auto ann_reader = std::make_shared<segment_v2::AnnIndexReader>(mock_tablet_index.get(),
-                                                                   mock_index_file_reader);
+    auto ann_reader = std::make_shared<segment_v2::AnnIndexReader>(
+            mock_tablet_index.get(), mock_index_file_reader, "", 0, rows_of_segment);
     return std::make_pair(std::move(mock_tablet_index), ann_reader);
 }
 } // namespace doris::vector_search_utils

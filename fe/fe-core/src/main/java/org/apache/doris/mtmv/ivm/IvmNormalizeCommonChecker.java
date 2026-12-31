@@ -17,9 +17,12 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
@@ -30,6 +33,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 
 import com.google.common.collect.ImmutableSet;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -96,13 +101,48 @@ final class IvmNormalizeCommonChecker {
     }
 
     /**
+     * When normalizing a {@link LogicalResultSink} against an existing MV (such as
+     * {@code REFRESH ... INCREMENTAL WITH DRY RUN}), {@code BindExpression} skips
+     * {@code InferPlanOutputAlias} because the statement is a query, leaving unnamed expressions
+     * with raw expression names instead of the MV's physical column names. Rename each visible
+     * output slot positionally to the MV's visible column name (preserving ExprId) so downstream
+     * name validation, state rebinding, and delta finalization see the MV's actual column names.
+     */
+    static List<NamedExpression> alignResultSinkOutputsWithMtmv(MTMV mtmv, List<NamedExpression> outputs) {
+        if (mtmv == null) {
+            return outputs;
+        }
+        List<Column> visibleColumns = mtmv.getBaseSchema(false);
+        if (visibleColumns.size() != outputs.size()) {
+            return outputs;
+        }
+        boolean changed = false;
+        List<NamedExpression> aligned = new ArrayList<>(outputs.size());
+        for (int i = 0; i < outputs.size(); i++) {
+            NamedExpression output = outputs.get(i);
+            String mvColName = visibleColumns.get(i).getName();
+            if (output instanceof Slot && !mvColName.equals(output.getName())) {
+                aligned.add(((Slot) output).withName(mvColName));
+                changed = true;
+            } else {
+                aligned.add(output);
+            }
+        }
+        return changed ? aligned : outputs;
+    }
+
+    /**
      * Rejects an MV output column whose name a Doris hidden column already owns. Both models lay hidden
      * columns on the MV they build -- the unique-key model its row-id, any model that enables changelog
      * its own commit tso and row lsn -- so a user column taking a reserved prefix would be filtered out of
      * the schema the user reads, leaving an MV that holds fewer columns than its query produced.
      */
     static void checkResultSinkOutputNames(LogicalResultSink<? extends Plan> sink) {
-        for (NamedExpression output : sink.getOutputExprs()) {
+        checkResultSinkOutputNames(sink.getOutputExprs());
+    }
+
+    static void checkResultSinkOutputNames(List<NamedExpression> outputs) {
+        for (NamedExpression output : outputs) {
             try {
                 FeNameFormat.checkColumnName(output.getName());
             } catch (AnalysisException e) {

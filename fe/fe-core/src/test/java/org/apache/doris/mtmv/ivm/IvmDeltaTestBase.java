@@ -238,7 +238,7 @@ abstract class IvmDeltaTestBase {
         db.registerTable(baseTable);
         String streamName = IvmUtil.streamName(mvId, baseTable.getFullQualifiers());
         db.unregisterTable(streamName);
-        OlapTableStream stream = new OlapTableStream(baseTable.getId() + 10_000L + mvId,
+        OlapTableStream stream = new OlapTableStream(baseTable.getId() * 10L + 10_000L + mvId,
                 streamName, baseTable);
         db.registerTable(stream);
         Env.getCurrentEnv().getTableStreamManager().addTableStream(stream);
@@ -540,7 +540,7 @@ abstract class IvmDeltaTestBase {
         addTestPartition(table, "p1", partitionId);
     }
 
-    private void addTestPartition(OlapTable table, String name, long partitionId) {
+    protected void addTestPartition(OlapTable table, String name, long partitionId) {
         Partition partition = new Partition(partitionId, name,
                 new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
                 new RandomDistributionInfo(1));

@@ -21,6 +21,7 @@
 
 #include "core/data_type/data_type_agg_state.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_legacy_nullable.h"
 
 namespace doris {
 const static std::string AGG_UNION_SUFFIX = "_union";
@@ -28,8 +29,8 @@ const static std::string AGG_UNION_SUFFIX = "_union";
 class AggregateStateUnion : public AggregateFunctionNonFinalBase,
                             public IAggregateFunctionHelper<AggregateStateUnion> {
 public:
-    AggregateStateUnion(AggregateFunctionPtr function, const DataTypes& argument_types_,
-                        DataTypePtr return_type)
+    AggregateStateUnion(AggregateFunctionPtr function, DataTypePtr return_type,
+                        const DataTypes& argument_types_)
             : IAggregateFunctionHelper(argument_types_),
               _function(std::move(function)),
               _return_type(std::move(return_type)) {}
@@ -42,7 +43,7 @@ public:
         if (function == nullptr) {
             return nullptr;
         }
-        return std::make_shared<AggregateStateUnion>(function, argument_types_, return_type);
+        return std::make_shared<AggregateStateUnion>(function, return_type, argument_types_);
     }
 
     void set_version(const int version_) override {
@@ -65,6 +66,10 @@ public:
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
+        // The range has an inclusive end. An empty batch has no last row.
+        if (batch_size == 0) {
+            return;
+        }
         _function->deserialize_and_merge_from_column_range(place, *columns[0], 0, batch_size - 1,
                                                            arena);
     }
@@ -95,7 +100,8 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->serialize_without_key_to_column(place, to);
+        _function->serialize_without_key_to_column(
+                place, get_agg_state_result_column(*_function, to, place));
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {

@@ -74,6 +74,14 @@ final class MappingReadFixtures {
         // The first delete removes a whole partition. The second must leave the other NULL key intact.
         delete(table, first, 13, null);
         delete(table, second, null, 2);
+        addBinaryIdentity(catalog, db);
+
+        // Exercise every data/delete encoding pair, with NULL as part of a composite equality key.
+        for (FileFormat data : new FileFormat[] {FileFormat.PARQUET, FileFormat.ORC, FileFormat.AVRO}) {
+            for (FileFormat tombstone : new FileFormat[] {FileFormat.PARQUET, FileFormat.ORC, FileFormat.AVRO}) {
+                createDeletePair(catalog, db, data, tombstone);
+            }
+        }
 
         Schema imported = new Schema(Types.NestedField.optional(1, "rid", INT),
                 Types.NestedField.optional(2, "score", INT), Types.NestedField.optional(3, "metric", INT));
@@ -103,8 +111,82 @@ final class MappingReadFixtures {
         }
     }
 
+    private static void createDeletePair(Catalog catalog, String db, FileFormat data, FileFormat tombstone)
+            throws Exception {
+        String name = "delete_" + data.name().toLowerCase(java.util.Locale.ROOT) + "_"
+                + tombstone.name().toLowerCase(java.util.Locale.ROOT);
+        TableIdentifier id = TableIdentifier.of(db, name);
+        catalog.dropTable(id, true);
+        Schema schema = new Schema(Types.NestedField.optional(1, "rid", INT),
+                Types.NestedField.optional(2, "grp", INT), Types.NestedField.optional(3, "marker", INT));
+        Table table = catalog.createTable(id, schema, PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        appendRows(table, data, 1, 2, 3);
+        Schema key = table.schema().select("grp", "marker");
+        int[] ids = key.columns().stream().mapToInt(Types.NestedField::fieldId).toArray();
+        EqualityDeleteWriter<Record> writer = new GenericAppenderFactory(table.schema(), table.spec(), ids, key, null)
+                .newEqDeleteWriter(EncryptedFiles.plainAsEncryptedOutput(output(table,
+                        tombstone.name().toLowerCase(java.util.Locale.ROOT))), tombstone, null);
+        try (writer) {
+            GenericRecord row = GenericRecord.create(key);
+            row.setField("grp", 7);
+            row.setField("marker", null);
+            writer.write(row);
+        }
+        table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+        // A newer row with exactly the deleted key must survive.
+        appendRows(table, data, 4);
+        if (data == FileFormat.PARQUET && tombstone == FileFormat.PARQUET) {
+            table.updateProperties().set("format-version", "3").commit();
+            table.updateSchema().addColumn("clock_time", Types.TimeType.get())
+                    .addColumn("zoned_ns", Types.TimestampNanoType.withZone())
+                    .addColumn("nested_clock", Types.StructType.of(
+                            Types.NestedField.optional(7, "clock_time", Types.TimeType.get()))).commit();
+        }
+    }
+
+    private static void appendRows(Table table, FileFormat format, int... rows) throws Exception {
+        DataWriter<Record> writer = new GenericAppenderFactory(table.schema()).newDataWriter(
+                EncryptedFiles.plainAsEncryptedOutput(output(table, format.name().toLowerCase(java.util.Locale.ROOT))),
+                format, null);
+        try (writer) {
+            for (int id : rows) {
+                GenericRecord row = GenericRecord.create(table.schema());
+                row.setField("rid", id);
+                row.setField("grp", id == 2 ? 8 : 7);
+                row.setField("marker", id == 3 ? 99 : null);
+                writer.write(row);
+            }
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+    }
+
     private static OutputFile output(Table table, String format) {
         return table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + "." + format);
+    }
+
+    private static void addBinaryIdentity(Catalog catalog, String db) throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "rid", INT),
+                Types.NestedField.optional(2, "part_key", Types.BinaryType.get()));
+        TableIdentifier name = TableIdentifier.of(db, "identity_binary");
+        catalog.dropTable(name, true);
+        Table table = catalog.createTable(name, schema, PartitionSpec.builderFor(schema).identity("part_key").build(),
+                Map.of("format-version", "2"));
+        PartitionKey key = new PartitionKey(table.spec(), table.schema());
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(new byte[] {(byte) 0xab, 0});
+        key.set(0, bytes.duplicate());
+        // The equality key cannot be recovered from the Avro record or round-tripped through UTF-8.
+        Schema physical = table.schema().select("rid");
+        DataWriter<Record> writer = new GenericAppenderFactory(physical, table.spec()).newDataWriter(
+                EncryptedFiles.plainAsEncryptedOutput(output(table, "avro")), FileFormat.AVRO, key);
+        try (writer) {
+            for (int id : new int[] {1, 2}) {
+                GenericRecord row = GenericRecord.create(physical);
+                row.setField("rid", id);
+                writer.write(row);
+            }
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        delete(table, key, bytes, 1);
     }
 
     private static PartitionKey addRows(Table table, AppendFiles append, int zone, Integer part, int... ids)
@@ -129,7 +211,7 @@ final class MappingReadFixtures {
         return key;
     }
 
-    private static void delete(Table table, PartitionKey partition, Integer part, Integer id) throws Exception {
+    private static void delete(Table table, PartitionKey partition, Object part, Integer id) throws Exception {
         Schema keys = id == null ? table.schema().select("part_key") : table.schema().select("rid", "part_key");
         int[] ids = keys.columns().stream().mapToInt(Types.NestedField::fieldId).toArray();
         EqualityDeleteWriter<Record> writer = new GenericAppenderFactory(table.schema(), table.spec(), ids, keys, null)

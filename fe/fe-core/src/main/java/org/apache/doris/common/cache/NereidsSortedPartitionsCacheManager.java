@@ -72,6 +72,12 @@ public class NereidsSortedPartitionsCacheManager {
         partitionCaches.invalidate(key);
     }
 
+    /** Remove the cached entry under {@code (catalog, db, table)} only if it still belongs to {@code tableId}. */
+    public void invalidateTable(String catalog, String db, String table, long tableId) {
+        TableIdentifier key = new TableIdentifier(catalog, db, table);
+        partitionCaches.asMap().computeIfPresent(key, (k, v) -> v.tableId == tableId ? null : v);
+    }
+
     /** Match the stable ID as well, including entries under a table's previous name. */
     public void invalidateTable(long tableId) {
         partitionCaches.asMap().entrySet().removeIf(entry -> entry.getValue().tableId == tableId);

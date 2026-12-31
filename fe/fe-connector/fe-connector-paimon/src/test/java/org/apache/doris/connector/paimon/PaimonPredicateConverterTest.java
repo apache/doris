@@ -40,6 +40,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
@@ -68,6 +69,74 @@ public class PaimonPredicateConverterTest {
                 new ConnectorColumnRef(colName, ANY),
                 new ConnectorLiteral(ANY, literalValue));
         return converter.convert(cmp);
+    }
+
+    @Test
+    public void integerPredicatesMustPreserveLiteralValues() {
+        RowType type = RowType.builder().field("tiny", DataTypes.TINYINT()).field("small", DataTypes.SMALLINT())
+                .field("i", DataTypes.INT()).field("big", DataTypes.BIGINT()).field("pt", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("pt", ANY), ConnectorLiteral.ofInt(7));
+        for (int i = 0; i < 4; i++) {
+            int bits = 8 << i;
+            String name = type.getFieldNames().get(i);
+            ConnectorColumnRef col = new ConnectorColumnRef(name, ANY);
+            BigDecimal limit = BigDecimal.valueOf(2).pow(bits - 1);
+            for (BigDecimal value : Arrays.asList(limit, limit.negate().subtract(BigDecimal.ONE),
+                    new BigDecimal("-1.5"), new BigDecimal("1.5"))) {
+                ConnectorLiteral literal = ConnectorLiteral.ofDecimal(value, value.precision(), value.scale());
+                for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                    ConnectorComparison cmp = new ConnectorComparison(op, col, literal);
+                    Assertions.assertTrue(converter.convert(cmp).isEmpty(), name + " " + op + " " + value);
+                    Assertions.assertEquals(converter.convert(partition),
+                            converter.convert(new ConnectorAnd(Arrays.asList(partition, cmp))));
+                    Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(partition, cmp))).isEmpty());
+                }
+                for (boolean negated : new boolean[] {true, false}) {
+                    Assertions.assertTrue(converter.convert(new ConnectorIn(col,
+                            Arrays.asList(ConnectorLiteral.ofInt(0), literal), negated)).isEmpty());
+                }
+            }
+            for (long bound : new long[] {limit.negate().longValueExact(),
+                    limit.subtract(BigDecimal.ONE).longValueExact()}) {
+                Assertions.assertEquals(1, convertEq(type, name, bound).size());
+            }
+        }
+        Assertions.assertTrue(convertEq(type, "tiny", 128L).isEmpty());
+        Assertions.assertTrue(convertEq(type, "i", Long.MIN_VALUE).isEmpty());
+        Assertions.assertTrue(convertEq(type, "big", Double.NaN).isEmpty());
+    }
+
+    @Test
+    public void nullLikePatternStaysResidual() {
+        Assertions.assertTrue(convertLike(null).isEmpty());
+    }
+
+    @Test
+    public void signedZeroPredicatesCannotPruneTheOppositeSign() {
+        RowType type = RowType.builder().field("d", DataTypes.DOUBLE()).field("id", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        ConnectorComparison safe = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ANY), ConnectorLiteral.ofInt(7));
+        for (double zero : new double[] {-0.0d, 0.0d}) {
+            ConnectorLiteral literal = ConnectorLiteral.ofDouble(zero);
+            for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                ConnectorComparison cmp = new ConnectorComparison(op, d, literal);
+                Assertions.assertTrue(converter.convert(cmp).isEmpty(), op.toString());
+                Assertions.assertEquals(converter.convert(safe),
+                        converter.convert(new ConnectorAnd(Arrays.asList(cmp, safe))));
+                Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(cmp, safe))).isEmpty());
+            }
+            for (boolean negated : new boolean[] {true, false}) {
+                Assertions.assertTrue(converter.convert(new ConnectorIn(d,
+                        Arrays.asList(ConnectorLiteral.ofDouble(1), literal), negated)).isEmpty());
+            }
+        }
+        for (double nonzero : new double[] {-Double.MIN_VALUE, Double.MIN_VALUE, -1, 1}) {
+            Assertions.assertEquals(1, convertEq(type, "d", nonzero).size());
+        }
     }
 
     @Test
@@ -150,16 +219,37 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
-    public void nanosecondTimestampComparisonsRemainResidual() {
-        RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP(9)).build();
-        LocalDateTime stored = LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_456_789);
-        LocalDateTime visible = stored.withNano(123_456_000);
-        Assertions.assertNotEquals(Timestamp.fromLocalDateTime(stored), Timestamp.fromLocalDateTime(visible));
-        for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
-            ConnectorComparison comparison = new ConnectorComparison(operator,
-                    new ConnectorColumnRef("ts", ANY), new ConnectorLiteral(ANY, visible));
-            Assertions.assertTrue(new PaimonPredicateConverter(rowType).convert(comparison).isEmpty(),
-                    "sub-microsecond source values must be compared after Doris truncation: " + operator);
+    public void nanosecondTimestampComparisonsRetainEveryDigit() {
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorColumnRef ts = new ConnectorColumnRef("ts", type);
+        ConnectorLiteral first = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456789");
+        ConnectorLiteral second = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456788");
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("part", ANY), ConnectorLiteral.ofInt(1));
+        for (int precision : new int[] {7, 8, 9}) {
+            RowType rowType = RowType.builder().field("part", DataTypes.INT())
+                    .field("ts", DataTypes.TIMESTAMP(precision)).build();
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+            ConnectorLiteral typed = new ConnectorLiteral(type, LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123456789));
+            for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
+                LeafPredicate leaf = (LeafPredicate) single(converter.convert(
+                        new ConnectorComparison(operator, ts, typed)));
+                Assertions.assertEquals(Timestamp.fromLocalDateTime((LocalDateTime) typed.getValue()),
+                        leaf.literals().get(0));
+            }
+            for (boolean negated : new boolean[] {false, true}) {
+                ConnectorIn in = new ConnectorIn(ts, Arrays.asList(first, second), negated);
+                Predicate exact = single(converter.convert(in));
+                Assertions.assertEquals(!negated, exact.test(GenericRow.of(1, Timestamp.fromLocalDateTime(
+                        (LocalDateTime) typed.getValue()))));
+                Assertions.assertEquals(negated, exact.test(GenericRow.of(1, Timestamp.fromEpochMillis(0, 1))));
+                PaimonPredicateConverter repair = new PaimonPredicateConverter(rowType, true);
+                Assertions.assertTrue(repair.convert(in).isEmpty());
+                Predicate pushed = single(repair.convert(new ConnectorAnd(Arrays.asList(partition, in))));
+                Assertions.assertTrue(pushed.test(GenericRow.of(1, null)));
+                Assertions.assertFalse(pushed.test(GenericRow.of(0, null)));
+                Assertions.assertTrue(repair.convert(new ConnectorOr(Arrays.asList(partition, in))).isEmpty());
+            }
         }
     }
 

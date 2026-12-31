@@ -208,11 +208,11 @@ public class ExecuteCommandTest {
         StatementContext statementContext = new StatementContext();
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", logicalPlan, Collections.emptyList(), new OriginStatement(sql, 0));
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 
@@ -267,11 +267,11 @@ public class ExecuteCommandTest {
         StatementContext statementContext = new StatementContext();
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", logicalPlan, Collections.emptyList(), new OriginStatement(sql, 0));
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 
@@ -295,11 +295,11 @@ public class ExecuteCommandTest {
         StatementContext statementContext = new StatementContext();
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", logicalPlan, Collections.emptyList(), new OriginStatement(sql, 0));
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 
@@ -339,11 +339,11 @@ public class ExecuteCommandTest {
         StatementContext statementContext = new StatementContext();
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", logicalPlan, Collections.emptyList(), new OriginStatement(sql, 0));
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 
@@ -396,6 +396,9 @@ public class ExecuteCommandTest {
         statementContext.setShortCircuitQuery(true);
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", logicalPlan, Collections.emptyList(), new OriginStatement(sql, 0));
+        SessionVariable sessionVariable = new SessionVariable();
+        sessionVariable.enableGroupCommitFullPrepare = false;
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(sessionVariable);
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
 
@@ -420,9 +423,6 @@ public class ExecuteCommandTest {
 
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        SessionVariable sessionVariable = new SessionVariable();
-        sessionVariable.enableGroupCommitFullPrepare = false;
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(sessionVariable);
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 
@@ -460,11 +460,11 @@ public class ExecuteCommandTest {
         StatementContext statementContext = new StatementContext();
         PrepareCommand prepareCommand = new PrepareCommand(
                 "stmt", command, Collections.emptyList(), new OriginStatement(sql, 0));
+        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         PreparedStatementContext preparedStatement = new PreparedStatementContext(
                 prepareCommand, connectContext, statementContext, "stmt");
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         Mockito.when(connectContext.getPreparedStementContext("stmt")).thenReturn(preparedStatement);
-        Mockito.when(connectContext.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(executor.getContext()).thenReturn(connectContext);
 

@@ -242,6 +242,7 @@ private:
     // builds them from the FE slot types); the arrow side is always boundless,
     // so every bounded CHAR/VARCHAR column truncates to its declared length.
     Status _truncate_char_or_varchar_columns(Block* block);
+    bool _truncates_partition_strings() const override { return true; }
     // Evaluate a constant expression (VLiteral or default_expr) on a one-row
     // block and broadcast the result to `rows` as a ColumnConst.
     Status _materialize_constant_column(const VExprContextSPtr& expr, const DataTypePtr& type,

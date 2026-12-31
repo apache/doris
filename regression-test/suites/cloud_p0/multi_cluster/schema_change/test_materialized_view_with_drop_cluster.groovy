@@ -46,7 +46,7 @@ suite("test_materialized_with_drop_cluster") {
     logger.info("beUniqueIdList:{}", beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -100,7 +100,7 @@ suite("test_materialized_with_drop_cluster") {
     sql "insert into ${tbName1} values(3, 1, 'test1', 100,100);"
 
 
-    sql """create materialized view ${mvName1} as select siteid from ${tbName1} group by siteid;""";
+    sql """create materialized view ${mvName1} as select siteid as ${mvName1}_siteid from ${tbName1} group by siteid;""";
 
     // drop cluster
     drop_cluster.call("regression_cluster_name0", "regression_cluster_id0");

@@ -573,6 +573,9 @@ private:
     // So we choose to use raw pointer, please remember to delete these pointer in deconstructor.
     TabletSchemaCache* _tablet_schema_cache = nullptr;
     TabletColumnObjectPool* _tablet_column_object_pool = nullptr;
+    // If startup fails before ready(), destroy() skips cleanup. Declare the services first
+    // so the cloud engine joins its workers before the RPC services are destroyed.
+    std::unique_ptr<MSRpcRateLimitServices> _ms_rpc_rate_limit_services;
     std::unique_ptr<BaseStorageEngine> _storage_engine;
     StoragePageCache* _storage_page_cache = nullptr;
     SegmentLoader* _segment_loader = nullptr;
@@ -610,7 +613,6 @@ private:
     io::HdfsMgr* _hdfs_mgr = nullptr;
     io::PackedFileManager* _packed_file_manager = nullptr;
     S3RateLimiterHolder* _warmup_download_rate_limiter = nullptr;
-    std::unique_ptr<MSRpcRateLimitServices> _ms_rpc_rate_limit_services;
     LRUCachePolicy* _fluss_union_tail_cache = nullptr;
 };
 

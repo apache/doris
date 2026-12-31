@@ -321,7 +321,6 @@ def deploymentKeys = [
     "kerberosPrimaryHmsPort", "kerberosPrimaryHdfsPort", "kerberosPrimaryKeytabDir",
     "enableExternalHiveTest", "enableExternalIcebergTest", "enableOssHdfsHmsCatalogTest",
     "iceberg_rest_uri_port_s3", "emrHmsProps",
-    "paimonDlfWarehouseOnOssHdfsQueryTable", "paimonDlfWarehouseOnOssHdfsQueryCount",
     "paimonDlfOnOssHdfsCatalogOldProperties", "paimonDlfOnOssHdfsCatalogNewProperties1",
     "paimonDlfOnOssHdfsCatalogNewProperties2",
     "ciFixtureBaseUrl", "ciBackupRepositoryEnabled", "ciBackupRepositoryBucket",

@@ -30,6 +30,8 @@ class SM3Digest {
 public:
     SM3Digest();
     ~SM3Digest();
+    // Start a new digest using the existing context.
+    void reset();
     void update(const void* data, size_t length);
     void digest();
 

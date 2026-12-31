@@ -141,7 +141,7 @@
  *     <td>{@code String} from {@code Expr.getStringValue()}</td></tr>
  * </table>
  *
- * <h2>Rule 5 — telling the engine what you consumed: two protocols, one of which does nothing</h2>
+ * <h2>Rule 5 — telling the engine what you consumed: residuals and per-conjunct proofs</h2>
  *
  * <table border="1">
  * <caption>Residual protocols and their real effect</caption>
@@ -150,18 +150,17 @@
  *     <td>{@code PluginDrivenScanNode.convertPredicate} clears ALL conjuncts. BE re-evaluates nothing, so
  *         every predicate you were given must have been pushed EXACTLY.</td></tr>
  * <tr><td>{@code getRemainingFilter()} != {@code null} (any expression, including the original one)</td>
- *     <td><b>Nothing is removed.</b> The engine keeps every conjunct; matching residual sub-expressions back
+ *     <td><b>Nothing is removed at this step.</b> The engine keeps all conjuncts. Matching residuals back
  *         to individual conjuncts is not implemented. Returning "the half I did not push" does not give you
  *         credit for the half you did.</td></tr>
  * <tr><td>{@code ScanNodePropertiesResult} with not-pushed conjunct indices</td>
  *     <td>{@code PluginDrivenScanNode.pruneConjunctsFromNodeProperties} really does prune: conjuncts whose
- *         index you did NOT report are removed. This is the only protocol with per-conjunct granularity;
- *         it is used by exactly one shipped connector (es).</td></tr>
+ *         index you did NOT report are removed.</td></tr>
+ * <tr><td>{@code supportsPartitionEnforcedFilters()} and per-range enforced indices</td>
+ *     <td>Eager scans may remove only indices proven by every range in a nonempty plan.
+ *         Here an index is a proof to remove, the opposite of a not-pushed index. Streaming scans
+ *         cannot establish that intersection and retain the predicates.</td></tr>
  * </table>
- *
- * <p>Consequence for everyone else: all three {@code applyFilter} implementations shipped today return the
- * original expression as the residual, so their predicates are also evaluated on BE. That is correct but not
- * free — and it is the reason a slightly-too-wide pushdown is survivable today.</p>
  *
  * <h2>Rule 6 — {@link ConnectorFunctionCall} is also the fallback carrier and the user-defined function.
  * Match it by name only when it is a builtin</h2>

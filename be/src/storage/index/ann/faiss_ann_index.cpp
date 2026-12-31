@@ -25,6 +25,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -51,6 +52,7 @@
 #include "faiss/IndexIVFPQ.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
+#include "faiss/impl/AuxIndexStructures.h"
 #include "faiss/impl/FaissException.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/io.h"
@@ -60,6 +62,7 @@
 #include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/ann/ann_search_params.h"
+#include "storage/index/ann/ivf_row_id_map.h"
 #include "util/thread.h"
 #include "util/time.h"
 
@@ -512,7 +515,7 @@ doris::Status FaissVectorIndex::add(Int64 n, const float* vec) {
     DCHECK(vec != nullptr);
     DCHECK(_index != nullptr);
 
-    _indexed_rows.reset();
+    _reset_row_metadata();
     ScopedThreadName scoped_name("faiss_build_idx");
     // Apply the same thread budget when adding vectors to limit concurrency.
     ScopedOmpThreadBudget thread_budget;
@@ -533,6 +536,7 @@ doris::Status FaissVectorIndex::add_with_ids(Int64 n, const float* vec, const In
     // The writer buffers a whole segment. Wrapping a populated HNSW would lose the
     // external labels of its existing nodes, so sparse builds must start empty.
     DORIS_CHECK(_index->ntotal == 0);
+    _reset_row_metadata();
     ScopedThreadName scoped_name("faiss_build_idx");
     ScopedOmpThreadBudget thread_budget;
     try {
@@ -587,7 +591,7 @@ Int64 FaissVectorIndex::get_min_train_rows() const {
 }
 
 void FaissVectorIndex::build(const FaissBuildParameter& params) {
-    _indexed_rows.reset();
+    _reset_row_metadata();
     _params = params;
     _dimension = params.dim;
     switch (params.metric_type) {
@@ -696,15 +700,12 @@ void FaissVectorIndex::build(const FaissBuildParameter& params) {
                         faiss::ScalarQuantizer::QT_8bit, faiss::METRIC_INNER_PRODUCT);
             }
         } else if (params.quantizer == FaissBuildParameter::Quantizer::PQ) {
-            if (params.metric_type == FaissBuildParameter::MetricType::L2) {
-                ivf_index = std::make_unique<faiss::IndexIVFPQ>(_quantizer.get(), params.dim,
-                                                                params.ivf_nlist, params.pq_m,
-                                                                params.pq_nbits, faiss::METRIC_L2);
-            } else {
-                ivf_index = std::make_unique<faiss::IndexIVFPQ>(
-                        _quantizer.get(), params.dim, params.ivf_nlist, params.pq_m,
-                        params.pq_nbits, faiss::METRIC_INNER_PRODUCT);
-            }
+            auto pq = std::make_unique<faiss::IndexIVFPQ>(_quantizer.get(), params.dim,
+                                                          params.ivf_nlist, params.pq_m,
+                                                          params.pq_nbits, _quantizer->metric_type);
+            // Avoid building a residual L2 table that both IVF loaders skip on reload.
+            pq->use_precomputed_table = -1;
+            ivf_index = std::move(pq);
         } else {
             throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
                                    "Unsupported quantizer for IVF: {}",
@@ -766,6 +767,10 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         result.distances = std::shared_ptr<float[]>(new float[0]);
         return Status::OK();
     }
+    // Reject invalid limits before allocating the result buffers.
+    if (k <= 0) {
+        return Status::InvalidArgument("ANN TopN requires a positive k, got {}", k);
+    }
     const int64_t cache_hit_cnt_before = g_ivf_on_disk_cache_stats.hit_cnt;
     const int64_t cache_miss_cnt_before = g_ivf_on_disk_cache_stats.miss_cnt;
     std::unique_ptr<float[]> distances_ptr;
@@ -783,12 +788,33 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
     DCHECK(params.roaring != nullptr)
             << "Roaring should not be null for topN search, please set roaring in params";
 
+    // IDSelectorBitmap borrows the bytes until the synchronous search returns.
+    namespace cr = roaring::api;
+    std::unique_ptr<cr::bitset_t, decltype(&cr::bitset_free)> filter_bitmap(nullptr,
+                                                                            cr::bitset_free);
     std::unique_ptr<faiss::SearchParameters> search_param;
     std::unique_ptr<faiss::IDSelector> id_sel = nullptr;
-    // Costs of roaring to faiss selector is very high especially when the cardinality is very high.
-    if (params.roaring->cardinality() != params.rows_of_segment) {
+    const size_t candidates = params.roaring->cardinality();
+    if (candidates != params.rows_of_segment) {
         SCOPED_RAW_TIMER(&result.engine_prepare_ns);
-        id_sel = roaring_to_faiss_selector(*params.roaring);
+        // Faiss interprets the native bitset words as low-bit-first bytes.
+        if (_index_type == AnnIndexType::IVF && candidates != 0 &&
+            std::endian::native == std::endian::little) {
+            const size_t last = params.roaring->maximum();
+            // CRoaring 2.1.2 sizes the conversion for ceil(last / 64) words.
+            // Reserve the final word up front and restore its bit for IDs 0, 64, ...
+            filter_bitmap.reset(cr::bitset_create_with_capacity(last + 1));
+            if (!filter_bitmap ||
+                !cr::roaring_bitmap_to_bitset(&params.roaring->roaring, filter_bitmap.get())) {
+                return Status::MemoryAllocFailed("Failed to allocate IVF filter for row {}", last);
+            }
+            cr::bitset_set(filter_bitmap.get(), last);
+            id_sel = std::make_unique<faiss::IDSelectorBitmap>(
+                    cr::bitset_size_in_bytes(filter_bitmap.get()),
+                    reinterpret_cast<const uint8_t*>(filter_bitmap->array));
+        } else {
+            id_sel = roaring_to_faiss_selector(*params.roaring);
+        }
     }
 
     if (_index_type == AnnIndexType::HNSW) {
@@ -871,44 +897,40 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
     return doris::Status::OK();
 }
 
-Status FaissVectorIndex::_init_indexed_rows() {
-    std::lock_guard lock(_indexed_rows_mutex);
-    if (_indexed_rows != nullptr) {
+void FaissVectorIndex::_reset_row_metadata() {
+    _indexed_rows.reset();
+    _ivf_map_input.reset();
+}
+
+Status FaissVectorIndex::_init_row_metadata(size_t rows_of_segment, const io::IOContext* io_ctx) {
+    std::lock_guard lock(_row_metadata_mutex);
+    if (_indexed_rows) {
         return Status::OK();
     }
-    auto rows = std::make_unique<roaring::Roaring>();
+
+    std::unique_ptr<roaring::Roaring> rows;
     try {
         RETURN_IF_CATCH_EXCEPTION({
-            if (const auto* mapped = dynamic_cast<const faiss::IndexIDMap*>(_index.get())) {
+            rows = std::make_unique<roaring::Roaring>();
+            if (const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(_index.get())) {
+                if (_ivf_map_input) {
+                    // The persisted map avoids reading every list in a sparse segment.
+                    IvfRowIdMap map;
+                    RETURN_IF_ERROR(map.load(*_ivf_map_input, rows_of_segment, ivf->nlist, io_ctx));
+                    for (size_t row = 0; row < rows_of_segment; ++row) {
+                        const auto id = cast_set<uint32_t>(row);
+                        if (map.entry(id) != 0) {
+                            rows->add(id);
+                        }
+                    }
+                } else {
+                    // Legacy lists already give us the indexed IDs. For [[], v, []],
+                    // add row 1 directly instead of building and scanning a three-entry map.
+                    RETURN_IF_ERROR(collect_ivf_row_ids(*ivf, rows_of_segment, *rows));
+                }
+            } else if (const auto* mapped = dynamic_cast<const faiss::IndexIDMap*>(_index.get())) {
                 for (auto id : mapped->id_map) {
                     rows->add(cast_set<uint32_t>(id));
-                }
-            } else if (const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(_index.get())) {
-                const auto* lists = ivf->invlists;
-                const auto* pread = dynamic_cast<const faiss::PreadInvertedLists*>(lists);
-                for (size_t list_no = 0; list_no < lists->nlist; ++list_no) {
-                    const auto size = lists->list_size(list_no);
-                    if (size == 0) {
-                        continue;
-                    }
-                    if (pread != nullptr) {
-                        // Read only IDs, not vector codes. The borrowed reference owns/pins the
-                        // bytes until this list is consumed, including on exceptions.
-                        const auto& list = pread->lists[list_no];
-                        auto ref = pread->reader().borrow(
-                                list.offset + list.capacity * lists->code_size,
-                                size * sizeof(faiss::idx_t));
-                        for (size_t i = 0; i < size; ++i) {
-                            faiss::idx_t id;
-                            std::memcpy(&id, ref->data() + i * sizeof(id), sizeof(id));
-                            rows->add(cast_set<uint32_t>(id));
-                        }
-                    } else {
-                        faiss::InvertedLists::ScopedIds ids(lists, list_no);
-                        for (size_t i = 0; i < size; ++i) {
-                            rows->add(cast_set<uint32_t>(ids[i]));
-                        }
-                    }
                 }
             } else {
                 // Original HNSW files have implicit, contiguous labels.
@@ -918,10 +940,10 @@ Status FaissVectorIndex::_init_indexed_rows() {
             rows->runOptimize();
         });
     } catch (const faiss::FaissException& e) {
-        return Status::RuntimeError("Failed to collect ANN rowids: {}", e.what());
+        return Status::RuntimeError("Failed to initialize ANN row metadata: {}", e.what());
     }
-    // Publish only a complete domain; a failed disk read must not leave a partial cache.
     _indexed_rows = std::move(rows);
+    _ivf_map_input.reset();
     return Status::OK();
 }
 
@@ -1000,12 +1022,12 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
     // complements the hits. E.g. [] is absent from both sides of a distance comparison.
     roaring::Roaring sparse_candidates;
     const roaring::Roaring* range_domain = params.roaring;
-    // Dense files already cover every data row. Avoid collecting all IVF list IDs
-    // (and reading every on-disk list) just to reconstruct the same candidate domain.
+    // Dense segments already cover every row, so they need no membership bitmap.
     if (needs_complement && cast_set<size_t>(_index->ntotal) != params.rows_of_segment) {
         SCOPED_RAW_TIMER(&result.engine_prepare_ns);
         ScopedIoCtxBinding io_ctx_binding(params.io_ctx);
-        RETURN_IF_ERROR(_init_indexed_rows());
+        RETURN_IF_ERROR(_init_row_metadata(params.rows_of_segment, params.io_ctx));
+        DCHECK(_indexed_rows != nullptr);
         sparse_candidates = *params.roaring & *_indexed_rows;
         range_domain = &sparse_candidates;
     }
@@ -1020,23 +1042,19 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
             // Include equality by moving the bound one float toward the outside.
             // Complementing flips inclusiveness: L2 > 3 must exclude L2 <= 3.
             const bool include_boundary = params.include_boundary != needs_complement;
+            float search_radius = radius;
             if (_metric == AnnIndexMetric::L2) {
-                float search_radius = radius > 0 ? radius * radius : 0.0F;
+                search_radius = radius > 0 ? radius * radius : 0.0F;
                 // Negative L2 bounds have no matching distances, including at zero.
                 if (include_boundary && radius >= 0) {
                     search_radius =
                             std::nextafter(search_radius, std::numeric_limits<float>::infinity());
                 }
-                search_index->range_search(1, query_vec, search_radius, &native_search_result,
-                                           search_param.get());
-            } else if (_metric == AnnIndexMetric::IP) {
-                const float search_radius =
-                        include_boundary
-                                ? std::nextafter(radius, -std::numeric_limits<float>::infinity())
-                                : radius;
-                search_index->range_search(1, query_vec, search_radius, &native_search_result,
-                                           search_param.get());
+            } else if (_metric == AnnIndexMetric::IP && include_boundary) {
+                search_radius = std::nextafter(radius, -std::numeric_limits<float>::infinity());
             }
+            search_index->range_search(1, query_vec, search_radius, &native_search_result,
+                                       search_param.get());
         } catch (faiss::FaissException& e) {
             return doris::Status::RuntimeError("exception occurred during ann range search: {}",
                                                e.what());
@@ -1156,8 +1174,16 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
     return Status::OK();
 }
 
-doris::Status FaissVectorIndex::save(AnnIndexSink* sink) {
+doris::Status FaissVectorIndex::save(AnnIndexSink* sink, size_t rows_of_segment) {
     auto start_time = std::chrono::high_resolution_clock::now();
+
+    // For [v, [], []] the map needs three entries even though ntotal is one.
+    // Write the map before the on-disk writer replaces the lists with metadata.
+    const auto* index = dynamic_cast<const faiss::IndexIVF*>(_index.get());
+    if (index != nullptr && index->ntotal > 0) {
+        RETURN_IF_CATCH_EXCEPTION(
+                { RETURN_IF_ERROR(IvfRowIdMap::write(sink, *index, rows_of_segment)); });
+    }
 
     if (_index_type == AnnIndexType::IVF_ON_DISK) {
         // IVF_ON_DISK: write ivf data to a separate file, then write index metadata.
@@ -1244,7 +1270,7 @@ doris::Status FaissVectorIndex::load(AnnIndexSource* source, const io::IOContext
     FaissIndexReader reader(idx_input.get(), io_ctx);
     std::unique_ptr<faiss::Index> idx;
 
-    _indexed_rows.reset();
+    _reset_row_metadata();
 
     if (_index_type == AnnIndexType::IVF_ON_DISK) {
         // IVF_ON_DISK load:
@@ -1308,6 +1334,13 @@ doris::Status FaissVectorIndex::load(AnnIndexSource* source, const io::IOContext
         const int read_flags =
                 (_index_type == AnnIndexType::IVF) ? faiss::IO_FLAG_SKIP_PRECOMPUTE_TABLE : 0;
         RETURN_IF_CATCH_EXCEPTION(idx.reset(faiss::read_index(&reader, read_flags)));
+    }
+
+    if (dynamic_cast<const faiss::IndexIVF*>(idx.get()) != nullptr) {
+        const bool has_map = DORIS_TRY(source->has_file(ivf_map_file_name));
+        if (has_map) {
+            _ivf_map_input = DORIS_TRY(source->open_input(ivf_map_file_name));
+        }
     }
 
     auto end_time = std::chrono::high_resolution_clock::now();

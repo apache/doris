@@ -42,6 +42,7 @@ import org.apache.doris.nereids.analyzer.UnboundDictionarySink;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.analyzer.UnboundTVFTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -69,6 +70,7 @@ import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.tablefunction.QueryTableValueFunction;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -145,6 +147,12 @@ public class CollectRelation implements AnalysisRuleFactory {
     }
 
     private Plan collectFromAny(MatchingContext<Plan> ctx) {
+        if (ctx.root instanceof UnboundTVFRelation) {
+            UnboundTVFRelation tvf = (UnboundTVFRelation) ctx.root;
+            if (QueryTableValueFunction.NAME.equalsIgnoreCase(tvf.getFunctionName())) {
+                ctx.statementContext.registerQueryTableFunction(tvf.getProperties());
+            }
+        }
         for (Expression expression : ctx.root.getExpressions()) {
             expression.foreach(e -> {
                 if (e instanceof SubqueryExpr) {
@@ -306,6 +314,9 @@ public class CollectRelation implements AnalysisRuleFactory {
             for (MTMV mtmv : mtmvSet) {
                 cascadesContext.getStatementContext().getCandidateMTMVs().add(mtmv);
                 cascadesContext.getStatementContext().getMtmvRelatedTables().put(mtmv.getFullQualifiers(), mtmv);
+                // Record candidate MTMV baseline revisions before table read locks are acquired;
+                // only MTMVs actually scanned by the final plan are promoted into cache dependencies.
+                cascadesContext.getStatementContext().watchTableMetadata(mtmv);
                 List<List<String>> baseTableQualifiers;
                 mtmv.readMvLock();
                 try {

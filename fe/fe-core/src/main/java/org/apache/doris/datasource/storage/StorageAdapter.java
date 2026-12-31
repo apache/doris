@@ -567,15 +567,14 @@ public final class StorageAdapter {
             // AWS_EXTERNAL_ID pass through unconditionally when set (the SPI already emits them).
             aligned.put("AWS_CREDENTIALS_PROVIDER_TYPE", s3CredentialsMode.getMode());
         } else {
-            // Non-S3 dialects never emit role keys. Preserve an explicit credential mode
-            // supplied by the filesystem plugin when no static or native credentials are present.
+            // Non-S3 dialects never emit role keys; each plugin owns its keyless
+            // AWS_CREDENTIALS_PROVIDER_TYPE (COS/OBS/MinIO/Ozone/GCS-HMAC emit ANONYMOUS,
+            // while GCS-native and OSS omit it).
             aligned.remove("AWS_ROLE_ARN");
             aligned.remove("AWS_EXTERNAL_ID");
             if (s3.hasStaticCredentials()
                     || resolveAuthentication(aligned).map(ObjectStorageAuthentication::isNative).orElse(false)) {
                 aligned.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
-            } else {
-                aligned.putIfAbsent("AWS_CREDENTIALS_PROVIDER_TYPE", AwsCredentialsProviderMode.ANONYMOUS.name());
             }
         }
         return aligned;

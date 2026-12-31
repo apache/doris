@@ -17,11 +17,17 @@
 
 #pragma once
 
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 
+#include <memory>
 #include <string_view>
 
 namespace doris {
+
+// Each reset() starts a new message. Call digest() once per message. An empty view
+// indicates failure. A successful view remains valid until reset() or destruction.
+using ShaCtx = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
 
 class SHA1Digest {
 public:
@@ -29,7 +35,7 @@ public:
     std::string_view digest();
 
 private:
-    SHA_CTX _sha_ctx;
+    ShaCtx _sha_ctx {nullptr, EVP_MD_CTX_free};
     char _reuse_hex[2 * SHA_DIGEST_LENGTH];
 };
 
@@ -39,7 +45,7 @@ public:
     std::string_view digest();
 
 private:
-    SHA256_CTX _sha224_ctx;
+    ShaCtx _sha224_ctx {nullptr, EVP_MD_CTX_free};
     char _reuse_hex[2 * SHA224_DIGEST_LENGTH];
 };
 
@@ -49,7 +55,7 @@ public:
     std::string_view digest();
 
 private:
-    SHA256_CTX _sha256_ctx;
+    ShaCtx _sha256_ctx {nullptr, EVP_MD_CTX_free};
     char _reuse_hex[2 * SHA256_DIGEST_LENGTH];
 };
 
@@ -59,7 +65,7 @@ public:
     std::string_view digest();
 
 private:
-    SHA512_CTX _sha384_ctx;
+    ShaCtx _sha384_ctx {nullptr, EVP_MD_CTX_free};
     char _reuse_hex[2 * SHA384_DIGEST_LENGTH];
 };
 
@@ -69,7 +75,7 @@ public:
     std::string_view digest();
 
 private:
-    SHA512_CTX _sha512_ctx;
+    ShaCtx _sha512_ctx {nullptr, EVP_MD_CTX_free};
     char _reuse_hex[2 * SHA512_DIGEST_LENGTH];
 };
 } // namespace doris

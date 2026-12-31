@@ -19,6 +19,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,17 +29,21 @@
 namespace doris {
 namespace {
 
-void md5_serial_hex_batch(const unsigned char* const inputs[], const size_t lengths[],
+bool md5_serial_hex_batch(const unsigned char* const inputs[], const size_t lengths[],
                           char* outputs, size_t count) {
-    static constexpr char digits[] = "0123456789abcdef";
+    Md5Digest digest;
     for (size_t i = 0; i < count; ++i) {
-        unsigned char digest[MD5_DIGEST_LENGTH];
-        MD5(inputs[i], lengths[i], digest);
-        for (size_t j = 0; j < MD5_DIGEST_LENGTH; ++j) {
-            outputs[i * MD5_HEX_LENGTH + 2 * j] = digits[digest[j] >> 4];
-            outputs[i * MD5_HEX_LENGTH + 2 * j + 1] = digits[digest[j] & 15];
+        if (i != 0) {
+            digest.reset();
         }
+        digest.update(inputs[i], lengths[i]);
+        if (!digest.digest()) {
+            return false;
+        }
+        const auto& hex = digest.hex();
+        outputs = std::copy(hex.begin(), hex.end(), outputs);
     }
+    return true;
 }
 
 struct Md5BenchmarkData {
@@ -71,11 +76,17 @@ void BM_Md5(benchmark::State& state) {
     const size_t count = state.range(0);
     Md5BenchmarkData data(count, state.range(1));
     for (auto _ : state) {
+        bool success;
         if constexpr (BATCH) {
-            md5_hex_batch(data.inputs.data(), data.lengths.data(), data.output.data(), count);
+            success = md5_hex_batch(data.inputs.data(), data.lengths.data(), data.output.data(),
+                                    count);
         } else {
-            md5_serial_hex_batch(data.inputs.data(), data.lengths.data(), data.output.data(),
-                                 count);
+            success = md5_serial_hex_batch(data.inputs.data(), data.lengths.data(),
+                                           data.output.data(), count);
+        }
+        if (!success) {
+            state.SkipWithError("MD5 calculation failed");
+            return;
         }
         benchmark::DoNotOptimize(data.output.data());
         benchmark::ClobberMemory();

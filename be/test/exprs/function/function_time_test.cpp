@@ -2449,6 +2449,47 @@ TEST(WeekdayParserTest, binary_bytes_in_aliases) {
     }
 }
 
+TEST(VTimestampFunctionsTest, periods_skip_null_before_validation) {
+    const InputTypeSet types = {TYPE_BIGINT, TYPE_BIGINT};
+    check_function_all_arg_comb<DataTypeInt64, true>("period_add", types,
+                                                     {{{BIGINT(202412), BIGINT(1)}, BIGINT(202501)},
+                                                      {{BIGINT(7001), BIGINT(-1)}, BIGINT(196912)},
+                                                      {{BIGINT(202413), Null()}, Null()},
+                                                      {{Null(), BIGINT(1)}, Null()}});
+    check_function_all_arg_comb<DataTypeInt64, true>(
+            "period_diff", types,
+            {{{BIGINT(202501), BIGINT(2412)}, BIGINT(1)},
+             {{BIGINT(202312), BIGINT(202402)}, BIGINT(-2)},
+             {{BIGINT(202413), Null()}, Null()},
+             {{Null(), BIGINT(202400)}, Null()}});
+    const auto status = check_function<DataTypeInt64, true>(
+            "period_diff", {TYPE_BIGINT, Consted {TYPE_BIGINT}},
+            {{{BIGINT(202401), BIGINT(202400)}, Null()}}, -1, -1, true);
+    EXPECT_NE(status.to_string().find("Period function got invalid period: 202400"),
+              std::string::npos);
+}
+
+TEST(VTimestampFunctionsTest, str_to_date_format_and_result_type) {
+    const InputTypeSet types = {TYPE_STRING, TYPE_STRING};
+    check_function_all_arg_comb<DataTypeDateV2, true>(
+            "str_to_date", types,
+            {{{VARCHAR("20240229"), VARCHAR("yyyyMMdd")}, VARCHAR("2024-02-29")},
+             {{VARCHAR("2023-09-01"), VARCHAR("%Y-%m-%d")}, VARCHAR("2023-09-01")},
+             {{VARCHAR("bad"), VARCHAR("yyyy-MM-dd")}, Null()},
+             {{Null(), VARCHAR("yyyyMMdd")}, Null()},
+             {{VARCHAR("20240101"), Null()}, Null()}});
+    ASSERT_TRUE((check_function<DataTypeDateTimeV2, true>(
+                         "str_to_date", types,
+                         {{{VARCHAR("2024-02-29 01:02:03.123456"), VARCHAR("%Y-%m-%d %H:%i:%s.%f")},
+                           VARCHAR("2024-02-29 01:02:03.123456")}},
+                         6)
+                         .ok()));
+    ASSERT_TRUE((check_function<DataTypeDateV2>(
+                         "str_to_date", {Notnull {TYPE_STRING}, ConstedNotnull {TYPE_STRING}},
+                         {{{VARCHAR("2024-02-29"), VARCHAR("yyyy-MM-dd")}, VARCHAR("2024-02-29")}})
+                         .ok()));
+}
+
 TEST(VTimestampFunctionsTest, next_day_test) {
     std::string func_name = "next_day";
     InputTypeSet input_types = {PrimitiveType::TYPE_DATEV2, PrimitiveType::TYPE_VARCHAR};

@@ -41,7 +41,7 @@ suite("stream_load_2pc") {
     println("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -109,6 +109,7 @@ suite("stream_load_2pc") {
 
     long txnId = -1;
     // 2pc precommit
+    def checkWrites1 = captureMultiClusterWrites([tableName3], ipList, httpPortList)
     streamLoad {
         table "${tableName3}"
 
@@ -169,8 +170,7 @@ suite("stream_load_2pc") {
     def after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_load_rows == after_cluster0_load_rows)
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites1(1)
 
     assertTrue(before_cluster1_load_rows < after_cluster1_load_rows)
     assertTrue(before_cluster1_flush < after_cluster1_flush)
@@ -329,6 +329,7 @@ suite("stream_load_2pc") {
 
     txnId = -1;
     // 2pc precommit
+    def checkWrites3 = captureMultiClusterWrites([tableName3], ipList, httpPortList)
     streamLoad {
         table "${tableName3}"
 
@@ -391,8 +392,7 @@ suite("stream_load_2pc") {
     assertTrue(before_cluster0_load_rows < after_cluster0_load_rows)
     assertTrue(before_cluster0_flush < after_cluster0_flush)
 
-    assertTrue(before_cluster1_load_rows == after_cluster1_load_rows)
-    assertTrue(before_cluster1_flush == after_cluster1_flush)
+    checkWrites3(0)
     sql """ drop table if exists ${tableName3} """
     }
 }

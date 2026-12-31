@@ -311,6 +311,10 @@ public:
 
     virtual DataTypePtr get_serialized_type() const { return std::make_shared<DataTypeString>(); }
 
+    // COMBINE and UNION use this for native states that track skipped inputs themselves.
+    // A single REGR_SLOPE sample is nonempty even though its final slope is NULL.
+    virtual bool is_empty_state(ConstAggregateDataPtr /*place*/) const { return false; }
+
     // AGG_STATE persists the historical nullable flag + nested byte stream, independently
     // of the native intermediate column used by query execution.
     virtual bool has_legacy_nullable_state_format() const { return false; }

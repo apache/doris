@@ -28,6 +28,16 @@ class StorageConfigTest {
     File configDirectory
 
     @Test
+    void publicObjectStoresRequireVirtualHostedStyle() {
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle("OBS"))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle(" obs "))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle("OSS"))
+        assertEquals(false, StorageConfig.requiresVirtualHostedStyle("S3"))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle("COS"))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle(" cos "))
+    }
+
+    @Test
     void storageEndpointsPreserveExplicitSchemes() {
         assertEquals("https://s3.example.test", StorageConfig.endpointUrl("s3.example.test"))
         assertEquals("https://s3.example.test", StorageConfig.endpointUrl("https://s3.example.test/"))

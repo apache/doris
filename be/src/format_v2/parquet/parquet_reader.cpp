@@ -542,8 +542,9 @@ DataTypePtr apply_projection_timestamp_semantics(ParquetColumnSchema* column_sch
             auto target = TYPE_DATETIMEV2;
             if (*projection.timestamp_is_adjusted_to_utc) {
                 target = TYPE_TIMESTAMPTZ;
-            } else if (column_schema->type != nullptr &&
-                       column_schema->type->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+            } else if (projection.timestamp_ns ||
+                       (column_schema->type != nullptr &&
+                        column_schema->type->get_primitive_type() == TYPE_TIMESTAMP_NS)) {
                 target = TYPE_TIMESTAMP_NS;
             }
             column_schema->type = DataTypeFactory::instance().create_data_type(

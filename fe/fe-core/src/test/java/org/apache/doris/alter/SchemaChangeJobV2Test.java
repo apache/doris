@@ -39,6 +39,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Partition.PartitionState;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
@@ -765,6 +766,55 @@ public class SchemaChangeJobV2Test {
         Assertions.assertNull(rollupTaskIndexes);
         Assertions.assertNull(baseTaskBfColumns);
         Assertions.assertNull(rollupTaskBfColumns);
+    }
+
+    @Test
+    public void testShadowStoreRowColumnRespectsRowStoreColumnPresence() {
+        Column keyCol = new Column("k1", PrimitiveType.INT);
+        keyCol.setUniqueId(1);
+        Column valCol = new Column("v1", PrimitiveType.INT);
+        valCol.setUniqueId(2);
+        Column unprefixedRowStoreCol = new Column(Column.ROW_STORE_COL, PrimitiveType.STRING);
+        unprefixedRowStoreCol.setIsVisible(false);
+        unprefixedRowStoreCol.setUniqueId(3);
+        Column shadowRowStoreCol = new Column(
+                SchemaChangeHandler.SHADOW_NAME_PREFIX + Column.ROW_STORE_COL, PrimitiveType.STRING);
+        shadowRowStoreCol.setIsVisible(false);
+        shadowRowStoreCol.setUniqueId(3);
+
+        List<Column> baseSchemaUnprefixed = Lists.newArrayList(keyCol, valCol, unprefixedRowStoreCol);
+        List<Column> baseSchemaPrefixed = Lists.newArrayList(keyCol, valCol, shadowRowStoreCol);
+        List<Column> rollupSchemaWithoutRowStore = Lists.newArrayList(keyCol, valCol);
+
+        OlapTable olapTable = new OlapTable(100L, "t_row_store", Lists.newArrayList(keyCol, valCol),
+                KeysType.UNIQUE_KEYS, new PartitionInfo(), null);
+        olapTable.setStoreRowColumn(false);
+
+        SchemaChangeJobV2 job = new SchemaChangeJobV2("raw", 1L, 2L, 100L, "t_row_store", 1000L);
+        // Online ALTER TABLE ... SET ('store_row_column' = 'true')
+        job.setStoreRowColumnInfo(true, true, null);
+        Assertions.assertTrue(job.shadowStoreRowColumn(olapTable, baseSchemaUnprefixed));
+        Assertions.assertTrue(job.shadowStoreRowColumn(olapTable, baseSchemaPrefixed));
+        Assertions.assertTrue(job.shadowRowStoreColumnUniqueIds(olapTable, true).isEmpty());
+        // Non-base rollup shadow schema lacks ROW_STORE_COL and must stay false.
+        Assertions.assertFalse(job.shadowStoreRowColumn(olapTable, rollupSchemaWithoutRowStore));
+        Assertions.assertTrue(job.shadowRowStoreColumnUniqueIds(olapTable, false).isEmpty());
+
+        // Online ALTER TABLE ... SET ('row_store_columns' = 'k1')
+        job.setStoreRowColumnInfo(true, false, Lists.newArrayList("k1"));
+        Assertions.assertTrue(job.shadowStoreRowColumn(olapTable, baseSchemaUnprefixed));
+        Assertions.assertEquals(Lists.newArrayList(1), job.shadowRowStoreColumnUniqueIds(olapTable, true));
+        Assertions.assertFalse(job.shadowStoreRowColumn(olapTable, rollupSchemaWithoutRowStore));
+        Assertions.assertTrue(job.shadowRowStoreColumnUniqueIds(olapTable, false).isEmpty());
+
+        // Unrelated heavy schema change (!hasRowStoreChange) follows tbl.storeRowColumn() and
+        // passes null rowStoreColumns (matching pre-PR behavior).
+        job.setStoreRowColumnInfo(false, false, null);
+        Assertions.assertFalse(job.shadowStoreRowColumn(olapTable, baseSchemaUnprefixed));
+        olapTable.setStoreRowColumn(true);
+        Assertions.assertTrue(job.shadowStoreRowColumn(olapTable, baseSchemaUnprefixed));
+        Assertions.assertTrue(job.shadowRowStoreColumnUniqueIds(olapTable, true).isEmpty());
+        Assertions.assertFalse(job.shadowStoreRowColumn(olapTable, rollupSchemaWithoutRowStore));
     }
 
     private MaterializedIndex createLocalIndex(long indexId, long tabletId, long replicaId, long backendId,

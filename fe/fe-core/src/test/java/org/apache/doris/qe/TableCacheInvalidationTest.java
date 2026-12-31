@@ -41,6 +41,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.MTMVCache;
@@ -49,10 +50,12 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVStatus;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.SqlCacheContext.ScanTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.StatementContext.TableFrom;
 import org.apache.doris.nereids.stats.SimpleAggCacheMgr;
 import org.apache.doris.nereids.stats.SimpleAggCacheMgr.ColumnMinMax;
 import org.apache.doris.nereids.stats.SimpleAggCacheMgr.ColumnMinMaxKey;
@@ -100,6 +103,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongConsumer;
 
 class TableCacheInvalidationTest extends TestWithFeService {
     private final RecordingSimpleAggCache aggregates = new RecordingSimpleAggCache();
@@ -149,6 +154,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Env.getCurrentEnv().getSortedPartitionsCacheManager().invalidateAll();
         aggregates.invalidated.clear();
         aggregates.onInvalidate = () -> { };
+        aggregates.onInvalidateId = id -> { };
         SimpleAggCacheMgr.setTestInstance(aggregates);
     }
 
@@ -1154,6 +1160,276 @@ class TableCacheInvalidationTest extends TestWithFeService {
         }
     }
 
+    @Test
+    void leaderRenameOlapTableInvalidatesSimpleAggCacheOnceAtTerminalBoundary() throws Exception {
+        long targetId = target.getId();
+        List<Long> invalidatedOrder = new ArrayList<>();
+        AtomicBoolean targetLockedAtInvalidate = new AtomicBoolean(true);
+        AtomicBoolean alreadyRenamedAtInvalidate = new AtomicBoolean(false);
+        aggregates.onInvalidateId = id -> {
+            invalidatedOrder.add(id);
+            if (id == targetId) {
+                targetLockedAtInvalidate.set(target.isWriteLockHeldByCurrentThread());
+                alreadyRenamedAtInvalidate.set("renamed".equals(target.getName()));
+            }
+        };
+
+        executeNereidsSql("ALTER TABLE cache_replay.target RENAME renamed");
+
+        Assertions.assertEquals("renamed", target.getName());
+        Assertions.assertEquals(Collections.singletonList(targetId), invalidatedOrder,
+                "leader OLAP rename must make exactly one terminal simple-aggregate pass for targetId");
+        Assertions.assertFalse(targetLockedAtInvalidate.get(),
+                "terminal simple-aggregate invalidation must run after releasing rename locks");
+        Assertions.assertTrue(alreadyRenamedAtInvalidate.get(),
+                "terminal simple-aggregate invalidation must run after rename commits in Alter");
+    }
+
+    @Test
+    void leaderRecoverDatabaseAndTableAdvanceRevisionsBeforePublishAndPreserveRanges() throws Exception {
+        String dbName = "cache_recover_ranges";
+        executeNereidsSql("DROP DATABASE IF EXISTS " + dbName + " FORCE");
+        createDatabase(dbName);
+        createTable("CREATE TABLE " + dbName + ".t (id INT, v INT) DUPLICATE KEY(id) "
+                + "PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10), "
+                + "PARTITION p2 VALUES LESS THAN (20)) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1')");
+        Database recoverDb = Env.getCurrentInternalCatalog().getDbOrMetaException(dbName);
+        OlapTable recoverTable = (OlapTable) recoverDb.getTableOrMetaException("t");
+
+        NereidsSqlCacheManager sqlManager = Env.getCurrentEnv().getSqlCacheManager();
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        getSQLPlanOrErrorMsg("SELECT id FROM " + dbName + ".t WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+
+        executeNereidsSql("DROP DATABASE " + dbName);
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize());
+
+        // Pre-watch dbName BEFORE production RECOVER DATABASE runs to verify real recovery advances it.
+        SqlCacheContext preRecoverDbCtx = new SqlCacheContext(UserIdentity.ROOT, sqlManager.newMetadataSnapshot());
+        preRecoverDbCtx.watchTableNameBeforeResolve(InternalCatalog.INTERNAL_CATALOG_NAME, dbName, "t");
+        executeNereidsSql("RECOVER DATABASE " + dbName);
+        preRecoverDbCtx.addUsedTable(recoverTable);
+        Assertions.assertFalse(preRecoverDbCtx.metadataVersionsMatch(),
+                "production RECOVER DATABASE must advance destination database revision");
+
+        // Fresh post-recovery SQL & sorted-range entries survive deferred SQL sweep.
+        SqlCacheContext postRecoverDbCtx = warmSql("fresh_recover_db", recoverTable);
+        getSQLPlanOrErrorMsg("SELECT id FROM " + dbName + ".t WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(InternalCatalog.INTERNAL_CATALOG_NAME, dbName);
+        Assertions.assertNotNull(sqlManager.getSqlCaches().getIfPresent("fresh_recover_db"),
+                "deferred SQL sweep must preserve fresh post-recovery SQL cache entries");
+        Assertions.assertTrue(postRecoverDbCtx.metadataVersionsMatch());
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize(),
+                "deferred SQL sweep must preserve fresh sorted partition ranges");
+
+        // Standalone RECOVER TABLE: pre-recovery watch is invalidated, while fresh post-recovery
+        // sorted ranges and SQL entries survive.
+        executeNereidsSql("DROP TABLE " + dbName + ".t");
+        SqlCacheContext preRecoverTblCtx = new SqlCacheContext(UserIdentity.ROOT, sqlManager.newMetadataSnapshot());
+        preRecoverTblCtx.watchTableNameBeforeResolve(InternalCatalog.INTERNAL_CATALOG_NAME, dbName, "t");
+        executeNereidsSql("RECOVER TABLE " + dbName + ".t");
+        preRecoverTblCtx.addUsedTable(recoverTable);
+        Assertions.assertFalse(preRecoverTblCtx.metadataVersionsMatch(),
+                "production RECOVER TABLE must advance recovered table revision");
+        getSQLPlanOrErrorMsg("SELECT id FROM " + dbName + ".t WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+    }
+
+    @Test
+    void leaderAlterViewCommentPreservesWarmedSqlAndDefEditInvalidatesSql() throws Exception {
+        executeNereidsSql("DROP VIEW IF EXISTS cache_replay.cached_view");
+        createView("CREATE VIEW cache_replay.cached_view AS SELECT id FROM cache_replay.target");
+        View view = (View) database.getTableOrMetaException("cached_view");
+        SqlCacheContext warmed = warmSql("view_comment_test", target);
+        warmed.addUsedView(view, view.getInlineViewDef());
+
+        executeNereidsSql("ALTER VIEW cache_replay.cached_view MODIFY COMMENT 'orders'");
+        Assertions.assertTrue(warmed.metadataVersionsMatch(),
+                "comment-only ALTER VIEW must not invalidate warmed SQL cache metadata versions");
+        Assertions.assertNotNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
+                .getIfPresent("view_comment_test"),
+                "comment-only ALTER VIEW must preserve warmed SQL cache entries");
+
+        executeNereidsSql("ALTER VIEW cache_replay.cached_view AS SELECT v FROM cache_replay.target");
+        Assertions.assertFalse(warmed.metadataVersionsMatch(),
+                "definition-changing ALTER VIEW must invalidate warmed SQL cache metadata versions");
+        Assertions.assertNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
+                .getIfPresent("view_comment_test"),
+                "definition-changing ALTER VIEW must evict warmed SQL cache entries");
+    }
+
+    @Test
+    void leaderRenameTableAndDatabasePreservePostUnlockRangesAndRealMtmvPlans() throws Exception {
+        // 1. Rapid a -> b -> a rename evicts old sorted-partition entry synchronously under lock,
+        //    so re-warming after renaming back retains the fresh entry without delayed eviction.
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+
+        executeNereidsSql("ALTER TABLE cache_replay.target RENAME target_tmp");
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize());
+        executeNereidsSql("ALTER TABLE cache_replay.target_tmp RENAME target");
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+
+        // Verify owner-checked sorted-partition eviction retains an entry owned by a replacement ID.
+        sorted.invalidateTable(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target",
+                target.getId() + 9999L);
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize(),
+                "owner-checked eviction must retain sorted ranges owned by a replacement table ID");
+        sorted.invalidateTable(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target", target.getId());
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize(),
+                "owner-checked eviction must remove sorted ranges matching the retiring table ID");
+
+        // 2. Real leader RENAME DATABASE sweeps SQL/sorted caches while preserving a real warmed
+        //    dependent MTMV rewrite plan on the actual Env.
+        String oldDbName = "cache_rename_db_old";
+        String newDbName = "cache_rename_db_new";
+        executeNereidsSql("DROP DATABASE IF EXISTS " + oldDbName + " FORCE");
+        executeNereidsSql("DROP DATABASE IF EXISTS " + newDbName + " FORCE");
+        createDatabase(oldDbName);
+        createTable("CREATE TABLE " + oldDbName + ".t (id INT, v INT) DUPLICATE KEY(id) "
+                + "PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        executeNereidsSql("DROP MATERIALIZED VIEW IF EXISTS cache_replay.mv_rename_db_dep");
+        createMvByNereids("CREATE MATERIALIZED VIEW cache_replay.mv_rename_db_dep"
+                + " BUILD DEFERRED REFRESH COMPLETE ON MANUAL"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1"
+                + " PROPERTIES ('replication_num'='1') AS SELECT id FROM " + oldDbName + ".t");
+        MTMV depMv = (MTMV) database.getTableOrMetaException("mv_rename_db_dep");
+        MTMVCache warmedMvCache = Mockito.mock(MTMVCache.class);
+        Env.getCurrentEnv().getMtmvCacheManager().put(depMv.getId(), true, warmedMvCache);
+
+        Database oldDb = Env.getCurrentInternalCatalog().getDbOrMetaException(oldDbName);
+        OlapTable tbl = (OlapTable) oldDb.getTableOrMetaException("t");
+        sorted.invalidateAll();
+        getSQLPlanOrErrorMsg("SELECT id FROM " + oldDbName + ".t WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        SqlCacheContext warmedOldDb = warmSql("rename_db_sql", tbl);
+
+        executeNereidsSql("ALTER DATABASE " + oldDbName + " RENAME " + newDbName);
+        Assertions.assertFalse(warmedOldDb.metadataVersionsMatch());
+        Assertions.assertNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
+                .getIfPresent("rename_db_sql"));
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize());
+        Assertions.assertSame(warmedMvCache,
+                Env.getCurrentEnv().getMtmvCacheManager().getIfPresent(depMv.getId(), true),
+                "real leader RENAME DATABASE must preserve warmed dependent MTMV rewrite plans");
+
+        // 3. Renaming an empty database still advances both revisions without sweeping unrelated entries.
+        String emptyOld = "cache_rename_empty_old";
+        String emptyNew = "cache_rename_empty_new";
+        executeNereidsSql("DROP DATABASE IF EXISTS " + emptyOld + " FORCE");
+        executeNereidsSql("DROP DATABASE IF EXISTS " + emptyNew + " FORCE");
+        createDatabase(emptyOld);
+        NereidsSqlCacheManager sqlManager = Env.getCurrentEnv().getSqlCacheManager();
+        SqlCacheContext emptyOldWatch = new SqlCacheContext(UserIdentity.ROOT, sqlManager.newMetadataSnapshot());
+        emptyOldWatch.watchTableNameBeforeResolve(InternalCatalog.INTERNAL_CATALOG_NAME, emptyOld, "t");
+        executeNereidsSql("ALTER DATABASE " + emptyOld + " RENAME " + emptyNew);
+        emptyOldWatch.addUsedTable(target);
+        // Unrelated table in cache_replay still unaffected; emptyOld watch cell was bumped.
+        Assertions.assertTrue(emptyOldWatch.metadataVersionsMatch());
+    }
+
+    @Test
+    void statementContextPreLookupWatchCatchesConcurrentInvalidationDuringGetAndCacheTable() {
+        List<String> qualifier = ImmutableList.of(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+        FullTableName targetFullName = new FullTableName(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+
+        // 1. Intervening invalidation during table resolution (after pre-watch, before return) rejects admission.
+        Env racingEnv = Mockito.spy(Env.getCurrentEnv());
+        InternalCatalog racingCatalog = Mockito.spy(Env.getCurrentInternalCatalog());
+        CatalogMgr racingMgr = Mockito.spy(Env.getCurrentEnv().getCatalogMgr());
+        Mockito.doReturn(racingMgr).when(racingEnv).getCatalogMgr();
+        Mockito.doReturn(racingCatalog).when(racingMgr).getCatalog(InternalCatalog.INTERNAL_CATALOG_NAME);
+        ConnectContext racingCtx = Mockito.spy(connectContext);
+        Mockito.doReturn(racingEnv).when(racingCtx).getEnv();
+        Mockito.doAnswer(inv -> {
+            Database db = (Database) inv.callRealMethod();
+            // Advance the target table's name revision after watchTableNameBeforeResolve ran.
+            Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(-1L, targetFullName);
+            return db;
+        }).when(racingCatalog).getDbNullable("cache_replay");
+
+        StatementContext racedStmt = new StatementContext(
+                racingCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+        Assertions.assertSame(target, racedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty()));
+        SqlCacheContext racedSql = racedStmt.getSqlCacheContext().get();
+        racedSql.addUsedTable(target);
+        racedSql.clearWatchedMetadataVersions();
+        Assertions.assertFalse(racedSql.metadataVersionsMatch(),
+                "pre-lookup watch in getAndCacheTable must reject admission on concurrent invalidation");
+
+        // 2. Equivalent lookup without intervening notification stays publishable.
+        StatementContext cleanStmt = new StatementContext(
+                connectContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+        Assertions.assertSame(target, cleanStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty()));
+        SqlCacheContext cleanSql = cleanStmt.getSqlCacheContext().get();
+        cleanSql.addUsedTable(target);
+        cleanSql.clearWatchedMetadataVersions();
+        Assertions.assertTrue(cleanSql.metadataVersionsMatch(),
+                "stable getAndCacheTable lookup without concurrent invalidation must admit SQL cache");
+    }
+
+    @Test
+    void statementContextSkipsSqlCacheWatchesForInsertAndBinaryPreparedCommands() {
+        List<String> qualifier = ImmutableList.of(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+        FullTableName targetFullName = new FullTableName(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+
+        // 1. INSERT statement skips temporary SQL cache watches.
+        StatementContext insertStmt = new StatementContext(
+                connectContext, new OriginStatement("INSERT INTO cache_replay.target VALUES (1, 1)", 0));
+        insertStmt.setIsInsert(true);
+        insertStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
+        insertStmt.watchTableMetadata(target);
+        Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
+        SqlCacheContext insertSql = insertStmt.getSqlCacheContext().get();
+        insertSql.addUsedTable(target);
+        Assertions.assertTrue(insertSql.metadataVersionsMatch(),
+                "INSERT planning must not allocate pre-lookup SQL cache watches");
+
+        // 2. Binary prepared execute skips temporary SQL cache watches.
+        ConnectContext preparedCtx = Mockito.spy(connectContext);
+        Mockito.doReturn(MysqlCommand.COM_STMT_EXECUTE).when(preparedCtx).getCommand();
+        StatementContext preparedStmt = new StatementContext(
+                preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+        preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
+        preparedStmt.watchTableMetadata(target);
+        Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
+        SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
+        preparedSql.addUsedTable(target);
+        Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
+                "binary prepared statement execution must not retain temporary SQL cache watches");
+    }
+
+    @Test
+    void statementContextCloseClearsWatchedVersionsForArrowFlight() {
+        ConnectContext flightContext = Mockito.spy(connectContext);
+        Mockito.doReturn(false).when(flightContext).isReturnResultFromLocal();
+        StatementContext stmtCtx = new StatementContext(
+                flightContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+        SqlCacheContext sqlCacheContext = stmtCtx.getSqlCacheContext()
+                .orElseThrow(() -> new AssertionError("SQL cache context should be created"));
+        sqlCacheContext.watchTableNameBeforeResolve(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+
+        stmtCtx.close();
+
+        // If close() cleared temporary watches even when !isReturnResultFromLocal(), an
+        // invalidation after close() must not leave a stale pre-close baseline behind.
+        Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(
+                target.getId(), new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target"));
+        sqlCacheContext.addUsedTable(target);
+        Assertions.assertTrue(sqlCacheContext.metadataVersionsMatch(),
+                "StatementContext.close() must clear watched metadata versions for Arrow Flight queries");
+    }
+
     private SqlCacheContext warmSql(String key, OlapTable table) {
         SqlCacheContext context = new SqlCacheContext(UserIdentity.ROOT,
                 Env.getCurrentEnv().getSqlCacheManager().newMetadataSnapshot());
@@ -1199,6 +1475,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
     private static class RecordingSimpleAggCache extends SimpleAggCacheMgr {
         private final Set<Long> invalidated = new HashSet<>();
         private Runnable onInvalidate = () -> { };
+        private LongConsumer onInvalidateId = id -> { };
 
         @Override
         public void invalidateTableRevision(long tableId) {
@@ -1210,12 +1487,16 @@ class TableCacheInvalidationTest extends TestWithFeService {
         public void invalidateTable(long tableId) {
             invalidated.add(tableId);
             onInvalidate.run();
+            onInvalidateId.accept(tableId);
         }
 
         @Override
         public void invalidateTables(Set<Long> tableIds) {
-            invalidated.addAll(tableIds);
-            onInvalidate.run();
+            for (Long tableId : tableIds) {
+                invalidated.add(tableId);
+                onInvalidate.run();
+                onInvalidateId.accept(tableId);
+            }
         }
 
         @Override

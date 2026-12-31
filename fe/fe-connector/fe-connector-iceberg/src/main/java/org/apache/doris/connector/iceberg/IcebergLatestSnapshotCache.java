@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 
 import org.apache.iceberg.catalog.TableIdentifier;
 
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -34,11 +35,10 @@ import java.util.function.Supplier;
  *
  * <p>Mirrors the paimon connector's {@code PaimonLatestSnapshotCache}: restores the legacy
  * {@code IcebergExternalMetaCache} table-cache semantics that the SPI cutover dropped.
- * Within the TTL an iceberg catalog serves a STABLE (possibly stale) latest snapshot across queries, so a
- * query-begin pin ({@link IcebergConnectorMetadata#beginQuerySnapshot}) reads the SAME snapshot until the
- * entry expires or is invalidated by {@code REFRESH TABLE}/{@code REFRESH CATALOG}.
+ * Queries share the last complete snapshot until replacement, eviction or explicit invalidation. A due hit
+ * starts a background reload with the catalog loader and still returns the current snapshot.
  *
- * <p><b>Value carries snapshotId, schemaId and the resolved-empty partition style.</b>
+ * <p><b>The pin keeps snapshot and schema IDs, statistics and the empty partition style together.</b>
  * {@code beginQuerySnapshot} pins the snapshot id <i>and</i> the LATEST schema id
  * ({@code table.schema().schemaId()} — not {@code currentSnapshot().schemaId()}, mirroring legacy
  * {@code IcebergUtils.getLatestIcebergSnapshot}). A schema-only {@code ALTER} bumps the latest schema id
@@ -49,7 +49,7 @@ import java.util.function.Supplier;
  * <p>Backed by the shared {@link MetaCache} framework (independent-copy meta-cache migration): a
  * contextual, access-TTL entry whose per-query loader is supplied at {@link #getOrLoad}. The connector builds it
  * with the table entry's {@code meta.cache.iceberg.table.(enable|ttl-second|capacity)}: {@code enable=false},
- * {@code ttl-second <= 0} or {@code capacity=0} disables caching (every read goes live, matching the legacy
+ * {@code ttl-second = 0} or {@code capacity=0} disables caching (every read goes live, matching the legacy
  * "no-cache" catalog); otherwise the TTL is Caffeine {@code expireAfterAccess} with the capacity as its
  * {@code maxSize} (real LRU eviction, replacing the former clear-on-overflow). Manual miss-load is
  * on so the loader runs OUTSIDE Caffeine's compute lock (single-flight per key). Lives on the long-lived
@@ -82,17 +82,28 @@ final class IcebergLatestSnapshotCache {
     private final MetaCache<TableIdentifier, CachedSnapshot> entry;
 
     IcebergLatestSnapshotCache(long ttlSeconds, int maxSize) {
-        // "<= 0 disables" connector TTL contract, folded to CacheSpec's disable sentinel (CacheSpec.ofConnectorTtl).
-        this(CatalogMetaCache.unmanaged(), CacheSpec.ofConnectorTtl(ttlSeconds, maxSize));
+        this(CatalogMetaCache.unmanaged(), CacheSpec.of(true, ttlSeconds, maxSize));
     }
 
     IcebergLatestSnapshotCache(CatalogMetaCache owner, CacheSpec spec) {
+        this(owner, spec, null);
+    }
+
+    /**
+     * {@code refreshLoader}, when not null, reads a table's latest snapshot from its identifier alone, at catalog
+     * level: a pin that is read again after FE's refresh interval is reloaded with it in the background.
+     */
+    IcebergLatestSnapshotCache(CatalogMetaCache owner, CacheSpec spec,
+            Function<TableIdentifier, CachedSnapshot> refreshLoader) {
         this.owner = owner;
-        this.entry = owner.create(MetaCacheDefinition
+        MetaCacheDefinition.Builder<TableIdentifier, CachedSnapshot> definition = MetaCacheDefinition
                 .<TableIdentifier, CachedSnapshot>builder(
                         "iceberg-latest-snapshot", spec, IcebergLatestSnapshotCache::scope)
-                .sizeEstimator(IcebergCacheSizeEstimator::estimateLatestSnapshot)
-                .build());
+                .sizeEstimator(IcebergCacheSizeEstimator::estimateLatestSnapshot);
+        if (refreshLoader != null) {
+            definition.loader(refreshLoader).autoRefresh();
+        }
+        this.entry = owner.create(definition.build());
     }
 
     /** Caching is on unless the spec disables it; a disabled cache means "always read live". */

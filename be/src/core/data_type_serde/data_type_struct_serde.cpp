@@ -299,6 +299,11 @@ Status DataTypeStructSerDe::deserialize_one_cell_from_json(IColumn& column, Slic
 
     // check stuff:
     if (field_pos < elem_size) {
+        // Roll back subcolumns 0..field_pos - 1 before an outer Nullable inserts defaults.
+        const auto rollback_cols = static_cast<size_t>(field_pos);
+        for (size_t j = 0; j < rollback_cols; j++) {
+            struct_column.get_column(j).pop_back(1);
+        }
         return Status::InvalidArgument(
                 "Actual struct field number {} is less than schema field number {}.", field_pos,
                 elem_size);

@@ -17,13 +17,33 @@
 
 package org.apache.doris.nereids;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Table;
+import org.apache.doris.connector.ConnectorSessionBuilder;
+import org.apache.doris.connector.jdbc.JdbcCatalogProperties;
+import org.apache.doris.connector.jdbc.JdbcConnectorMetadata;
+import org.apache.doris.connector.jdbc.client.JdbcConnectorClient;
+import org.apache.doris.connector.jdbc.client.JdbcFieldInfo;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.tablefunction.QueryTableValueFunction;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /** {@link NereidsPlanner#plan} ends the planning of the statement's connector scope. */
 public class NereidsPlannerConnectorPlanningTest extends TestWithFeService {
@@ -41,6 +61,49 @@ public class NereidsPlannerConnectorPlanningTest extends TestWithFeService {
         // both statements.
         assertPlanEndsConnectorPlanning("select 1", true);
         assertPlanEndsConnectorPlanning("select * from no_such_table", false);
+    }
+
+    @Test
+    public void querySchemaIsResolvedBeforeLockingInsertTarget() throws Exception {
+        createTable("CREATE TABLE sink (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1')");
+        Table sink = Env.getCurrentInternalCatalog().getDbOrMetaException("connector_planning")
+                .getTableOrMetaException("sink");
+        List<Boolean> writableDuringLookup = new ArrayList<>();
+        JdbcConnectorClient client = Mockito.mock(JdbcConnectorClient.class);
+        JdbcFieldInfo field = Mockito.mock(JdbcFieldInfo.class);
+        Mockito.when(field.getColumnName()).thenReturn("k");
+        Mockito.when(client.jdbcTypeToConnectorType(field)).thenReturn(ConnectorType.of("INT"));
+        Mockito.when(client.getColumnsFromQuery(Mockito.anyString())).thenAnswer(invocation -> {
+            boolean writable = sink.tryWriteLock(0, TimeUnit.MILLISECONDS);
+            if (writable) {
+                sink.writeUnlock();
+            }
+            writableDuringLookup.add(writable);
+            return List.of(field);
+        });
+        JdbcConnectorMetadata metadata = new JdbcConnectorMetadata(client, Mockito.mock(JdbcCatalogProperties.class));
+        String sql = "INSERT INTO sink SELECT k FROM query('catalog'='remote', 'query'='SELECT 1 AS k')"
+                + " UNION ALL SELECT k FROM QUERY('catalog'='remote', 'query'='SELECT 2 AS k')";
+        try (MockedStatic<QueryTableValueFunction> factory = Mockito.mockStatic(QueryTableValueFunction.class);
+                StatementContext statement = createStatementCtx(sql)) {
+            // Preload and binding construct distinct TVFs. Only the connector's statement cache is shared.
+            factory.when(() -> QueryTableValueFunction.createQueryTableValueFunction(Mockito.anyMap()))
+                    .thenAnswer(invocation -> queryFunction(metadata, invocation.getArgument(0)));
+            InsertIntoTableCommand insert = (InsertIntoTableCommand) new NereidsParser().parseSingle(sql);
+            new NereidsPlanner(statement).planWithLock(insert.getLogicalQuery(), PhysicalProperties.ANY,
+                    ExplainLevel.ANALYZED_PLAN);
+            Assertions.assertEquals(List.of(true, true), writableDuringLookup);
+        }
+    }
+
+    private QueryTableValueFunction queryFunction(JdbcConnectorMetadata metadata, Map<String, String> properties)
+            throws Exception {
+        QueryTableValueFunction tvf = Mockito.mock(QueryTableValueFunction.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doAnswer(invocation -> ConnectorColumnConverter.convertColumns(metadata.getColumnsFromQuery(
+                ConnectorSessionBuilder.from(connectContext).withCatalogId(1L).build(),
+                properties.get("query")).getColumns())).when(tvf).getTableColumns();
+        return tvf;
     }
 
     private void assertPlanEndsConnectorPlanning(String sql, boolean planned) {

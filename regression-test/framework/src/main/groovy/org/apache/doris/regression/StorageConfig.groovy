@@ -29,6 +29,12 @@ final class StorageConfig {
         oss: "OSS", cos: "COS", obs: "OBS", aws: "S3", gcs: "GCP", azure: "Azure"
     ]
 
+    // Use virtual-hosted requests for these fixtures. Older COS buckets may also accept path style.
+    static boolean requiresVirtualHostedStyle(String provider) {
+        String name = provider.trim()
+        return name.equalsIgnoreCase("OSS") || name.equalsIgnoreCase("OBS") || name.equalsIgnoreCase("COS")
+    }
+
     static String endpointUrl(String endpoint, String defaultScheme = "https") {
         String url = endpoint.replaceFirst('/+$', '')
         return url.contains("://") ? url : "${defaultScheme}://${url}".toString()

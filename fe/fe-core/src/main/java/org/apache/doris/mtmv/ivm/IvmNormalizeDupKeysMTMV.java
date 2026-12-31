@@ -17,8 +17,10 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -33,6 +35,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 
+import com.google.common.collect.ImmutableList;
+
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -57,12 +62,23 @@ import java.util.Set;
  * trigger tables, which is also all the scan check below reads, so they are the rewriter's context.
  */
 public class IvmNormalizeDupKeysMTMV extends DefaultPlanRewriter<Set<TableNameInfo>> {
+    private MTMV mtmv;
+
     /**
      * Checks that {@code plan} is a query a DUP detail MV can maintain.
      *
      * @return {@code plan} itself, which is what such an MV's normalized plan is
      */
     public Plan normalize(Plan plan, Set<TableNameInfo> excludedTriggerTables) {
+        return normalize(plan, excludedTriggerTables, null);
+    }
+
+    /**
+     * Checks that {@code plan} is a query a DUP detail MV can maintain, aligning result-sink
+     * outputs to {@code mtmv}'s visible schema when normalizing against an existing MV.
+     */
+    public Plan normalize(Plan plan, Set<TableNameInfo> excludedTriggerTables, MTMV mtmv) {
+        this.mtmv = mtmv;
         return plan.accept(this, excludedTriggerTables);
     }
 
@@ -133,11 +149,17 @@ public class IvmNormalizeDupKeysMTMV extends DefaultPlanRewriter<Set<TableNameIn
     @Override
     public Plan visitLogicalResultSink(LogicalResultSink<? extends Plan> sink,
             Set<TableNameInfo> excludedTriggerTables) {
+        List<NamedExpression> sinkOutputs =
+                IvmNormalizeCommonChecker.alignResultSinkOutputsWithMtmv(mtmv, sink.getOutputExprs());
         // The MV is built with the query's own columns, so a column name Doris reserves for a hidden one
         // would leave the MV holding fewer columns than the query produced; the unique-key normalize
         // rejects the same names, and both models lay hidden columns on the MV they build.
-        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
-        return visitChildren(this, sink, excludedTriggerTables);
+        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sinkOutputs);
+        Plan newChild = sink.child().accept(this, excludedTriggerTables);
+        if (newChild == sink.child() && sinkOutputs == sink.getOutputExprs()) {
+            return sink;
+        }
+        return sink.withOutputExprs(sinkOutputs).withChildren(ImmutableList.of(newChild));
     }
 
     @Override
