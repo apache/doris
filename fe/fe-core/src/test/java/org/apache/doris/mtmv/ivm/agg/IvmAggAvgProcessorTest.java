@@ -26,7 +26,6 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
@@ -92,14 +91,72 @@ class IvmAggAvgProcessorTest extends IvmAggProcessorTestBase {
         Assertions.assertFalse(avgValue instanceof If);
         Assertions.assertEquals(1, divides.size());
         Assertions.assertTrue(divides.get(0).right() instanceof If);
-        Assertions.assertEquals(1, truncates.size());
-        Assertions.assertTrue(truncates.get(0).getDataType() instanceof DecimalV3Type);
-        Assertions.assertEquals(visibleType.getScale(),
-                ((DecimalV3Type) truncates.get(0).getDataType()).getScale());
-        Assertions.assertEquals(4, ((IntegerLiteral) truncates.get(0).child(1)).getValue());
+        Assertions.assertTrue(truncates.isEmpty());
+        Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(28, 4), divides.get(0).left().getDataType());
+        Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(28, 4), divides.get(0).getDataType());
+        Assertions.assertEquals(visibleType, avgValue.getDataType());
 
         If guardedCount = (If) divides.get(0).right();
         Assertions.assertEquals(guardedCount.getTrueValue().getDataType(),
                 guardedCount.getFalseValue().getDataType());
+        Assertions.assertEquals(DecimalV3Type.forType(BigIntType.INSTANCE), guardedCount.getDataType());
+    }
+
+    @Test
+    void testAvgDecimalV3DoesNotInflateScaleOrShrinkIntegralDigits() {
+        IvmAggAvgProcessor processor = new IvmAggAvgProcessor();
+        // AVG(DECIMAL(35, 6)): both visible AVG and hidden SUM are DECIMAL(38, 6).
+        // Dividend must stay DECIMAL(38, 6) without pre-casting to DECIMAL(38, 10).
+        DecimalV3Type dec38Scale6 = DecimalV3Type.createDecimalV3Type(38, 6);
+        IvmAggTarget target = target(1, IvmAggFunctionKind.AVG, "avg_v", dec38Scale6,
+                ImmutableMap.of(
+                        IvmAggStateKey.SUM, slot("__ivm_sum", dec38Scale6),
+                        IvmAggStateKey.COUNT, slot("__ivm_count", BigIntType.INSTANCE)),
+                ImmutableList.of(slot("v", DecimalV3Type.createDecimalV3Type(35, 6))));
+
+        Map<String, Expression> finalByName = apply(processor, target,
+                ImmutableList.of(
+                        slot("avg_v", dec38Scale6),
+                        slot("__ivm_sum", dec38Scale6),
+                        slot("__ivm_count", BigIntType.INSTANCE)),
+                mappedDeltaSlots(processor, target, deltaOutputs(processor, target)),
+                slot("delta_group_count", BigIntType.INSTANCE));
+
+        Expression avgValue = finalByName.get("avg_v");
+        Assertions.assertTrue(avgValue instanceof Divide, "expected direct Divide without extra cast/truncate");
+        Divide divide = (Divide) avgValue;
+        Assertions.assertEquals(dec38Scale6, divide.left().getDataType());
+        Assertions.assertTrue(divide.left() instanceof Add,
+                "newSum is already DECIMAL(38, 6) and must not be cast to DECIMAL(38, 10)");
+        Assertions.assertEquals(DecimalV3Type.forType(BigIntType.INSTANCE), divide.right().getDataType());
+        Assertions.assertEquals(dec38Scale6, divide.getDataType());
+    }
+
+    @Test
+    void testAvgDecimalV3LowScaleWidensOnlyToVisibleAvgScale() {
+        IvmAggAvgProcessor processor = new IvmAggAvgProcessor();
+        // AVG(DECIMAL(35, 2)): hidden SUM is DECIMAL(38, 2), visible AVG is DECIMAL(38, 4).
+        // Dividend should cast to DECIMAL(38, 4) (matching AggregateFunctionAvg), not DECIMAL(38, 8).
+        DecimalV3Type sumType = DecimalV3Type.createDecimalV3Type(38, 2);
+        DecimalV3Type visibleType = DecimalV3Type.createDecimalV3Type(38, 4);
+        IvmAggTarget target = target(1, IvmAggFunctionKind.AVG, "avg_v", visibleType,
+                ImmutableMap.of(
+                        IvmAggStateKey.SUM, slot("__ivm_sum", sumType),
+                        IvmAggStateKey.COUNT, slot("__ivm_count", BigIntType.INSTANCE)),
+                ImmutableList.of(slot("v", DecimalV3Type.createDecimalV3Type(35, 2))));
+
+        Map<String, Expression> finalByName = apply(processor, target,
+                ImmutableList.of(
+                        slot("avg_v", visibleType),
+                        slot("__ivm_sum", sumType),
+                        slot("__ivm_count", BigIntType.INSTANCE)),
+                mappedDeltaSlots(processor, target, deltaOutputs(processor, target)),
+                slot("delta_group_count", BigIntType.INSTANCE));
+
+        Expression avgValue = finalByName.get("avg_v");
+        Assertions.assertTrue(avgValue instanceof Divide);
+        Divide divide = (Divide) avgValue;
+        Assertions.assertEquals(visibleType, divide.left().getDataType());
+        Assertions.assertEquals(visibleType, divide.getDataType());
     }
 }

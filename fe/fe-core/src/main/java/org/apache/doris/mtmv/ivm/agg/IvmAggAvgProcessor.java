@@ -23,8 +23,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -65,14 +63,30 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
         Expression newCount = applyContext.buildNewHiddenCount(target);
         applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.SUM).getName(), newSum);
         applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName(), newCount);
-        Divide coercedDivide = (Divide) TypeCoercionUtils.processDivide(new Divide(newSum, newCount));
-        Expression guardedCount = new If(ctx.isPositive(newCount), coercedDivide.right(),
-                new NullLiteral(coercedDivide.right().getDataType()));
-        Expression average = coercedDivide.withChildren(coercedDivide.left(), guardedCount);
+        Expression average;
         if (target.getVisibleSlot().getDataType() instanceof DecimalV3Type) {
+            // Match AggregateFunctionAvg directly: scale the hidden SUM to the visible AVG scale
+            // (max(4, input_scale)) and divide by COUNT as DECIMAL(20, 0) (scale 0). Using
+            // TypeCoercionUtils.processDivide() would add div_precision_increment (+4) to the
+            // scale, pre-casting newSum to DECIMAL(38, s+4) and shrinking its integral digits by 4,
+            // which silently overflows valid large sums to NULL before Truncate discards those 4
+            // extra fractional digits.
             DecimalV3Type visibleType = (DecimalV3Type) target.getVisibleSlot().getDataType();
-            average = TypeCoercionUtils.processBoundFunction(
-                    new Truncate(average, new IntegerLiteral(visibleType.getScale())));
+            DecimalV3Type sumType = DecimalV3Type.forType(newSum.getDataType());
+            DecimalV3Type dividendType = DecimalV3Type.createDecimalV3TypeNotCheck256(
+                    Math.max(sumType.getPrecision(), visibleType.getPrecision()),
+                    visibleType.getScale());
+            DecimalV3Type divisorType = DecimalV3Type.forType(newCount.getDataType());
+            Expression dividend = TypeCoercionUtils.castIfNotSameType(newSum, dividendType);
+            Expression coercedCount = TypeCoercionUtils.castIfNotSameType(newCount, divisorType);
+            Expression guardedCount = new If(ctx.isPositive(newCount), coercedCount,
+                    new NullLiteral(divisorType));
+            average = new Divide(dividend, guardedCount);
+        } else {
+            Divide coercedDivide = (Divide) TypeCoercionUtils.processDivide(new Divide(newSum, newCount));
+            Expression guardedCount = new If(ctx.isPositive(newCount), coercedDivide.right(),
+                    new NullLiteral(coercedDivide.right().getDataType()));
+            average = coercedDivide.withChildren(coercedDivide.left(), guardedCount);
         }
         Expression visibleValue = TypeCoercionUtils.castIfNotMatchType(average,
                 target.getVisibleSlot().getDataType());
