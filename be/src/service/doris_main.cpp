@@ -23,6 +23,7 @@
 #include <butil/macros.h>
 // IWYU pragma: no_include <bthread/errno.h>
 #include <errno.h> // IWYU pragma: keep
+#include <faiss/utils/utils.h>
 #include <fcntl.h>
 #include <fmt/core.h>
 #if !defined(__SANITIZE_ADDRESS__) && !defined(ADDRESS_SANITIZER) && !defined(LEAK_SANITIZER) && \
@@ -455,6 +456,9 @@ int main(int argc, char** argv) {
     LOG(INFO) << doris::get_version_string(false);
 
     doris::init_thrift_logging();
+
+    // Doris records ANN search metrics separately. Avoid Faiss's global atomic counters.
+    faiss::set_search_stats_enabled(false);
 
     if (doris::config::enable_fuzzy_mode) {
         Status status = doris::config::set_fuzzy_configs();
