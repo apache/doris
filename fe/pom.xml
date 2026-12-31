@@ -432,7 +432,6 @@ under the License.
         <aliyun-java-auth.version>0.4.2</aliyun-java-auth.version>
         <ofs-sdk-definition.version>1.0.5</ofs-sdk-definition.version>
         <commons-daemon.version>1.6.1</commons-daemon.version>
-        <jjwt.version>0.13.0</jjwt.version>
         <opentelemetry-semconv.version>1.45.0</opentelemetry-semconv.version>
         <kotlin.version>2.4.21</kotlin.version>
         <hk2.version>4.0.3</hk2.version>
@@ -670,21 +669,6 @@ under the License.
                 <groupId>commons-daemon</groupId>
                 <artifactId>commons-daemon</artifactId>
                 <version>${commons-daemon.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>io.jsonwebtoken</groupId>
-                <artifactId>jjwt-api</artifactId>
-                <version>${jjwt.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>io.jsonwebtoken</groupId>
-                <artifactId>jjwt-impl</artifactId>
-                <version>${jjwt.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>io.jsonwebtoken</groupId>
-                <artifactId>jjwt-jackson</artifactId>
-                <version>${jjwt.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.opentelemetry.semconv</groupId>
@@ -2214,6 +2198,20 @@ under the License.
                     <exclusion>
                         <artifactId>http-server</artifactId>
                         <groupId>io.airlift</groupId>
+                    </exclusion>
+                    <!-- Only the login code of a Trino server uses jjwt, and FE never starts one. jjwt-impl
+                         has no release that fixes CVE-2026-142242. The BE plugin excludes it too. -->
+                    <exclusion>
+                        <groupId>io.jsonwebtoken</groupId>
+                        <artifactId>jjwt-api</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>io.jsonwebtoken</groupId>
+                        <artifactId>jjwt-impl</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>io.jsonwebtoken</groupId>
+                        <artifactId>jjwt-jackson</artifactId>
                     </exclusion>
                     <exclusion>
                         <artifactId>re2j</artifactId>
