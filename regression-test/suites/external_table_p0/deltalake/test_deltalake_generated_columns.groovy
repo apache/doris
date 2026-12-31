@@ -24,6 +24,39 @@ suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker
     def support = this.evaluate(new File(context.file.parentFile, "fixtures/delete_support.groovy")).newInstance(delegate)
     support.filesystem("delta_generated", "m7_generated")
     support.withSpark("m7_generated") { reference, actions ->
+        // Bind Spark's CHECK against the final target row after default expansion and partition normalization.
+        sql "drop table if exists checked_generation"
+        sql """create table checked_generation (id int, x int default '3',
+               g bigint generated always as (cast(x as bigint) * 2), region string)
+               partition by list(region) () properties ('delta.columnMapping.mode'='name')"""
+        String checked = "delta.`${support.warehouse}/m7_generated/checked_generation`"
+        reference("alter table ${checked} add constraint valid check (g > 0 AND region is not null)")
+        sql "refresh table checked_generation"
+        sql "insert into checked_generation (id, region) values (1, 'a')"
+        sql "insert into checked_generation values (2, default, default, 'b')"
+        def checkedVersion = sql('select max(version) from `checked_generation$history`')
+        [
+            "insert into checked_generation (id, region) values (3, '')",
+            "insert into checked_generation (id, x, region) values (3, null, 'c')",
+            "insert overwrite table checked_generation partition(region='b') values (3, -1, default)",
+            "update checked_generation set x = -1 where id = 1",
+            """merge into checked_generation t using (select 2 as id) s on t.id=s.id
+               when matched then update set x=0"""
+        ].each { stmt ->
+            test {
+                sql stmt
+                exception "Check constraint failed: valid"
+            }
+            assertEquals(checkedVersion, sql('select max(version) from `checked_generation$history`'))
+        }
+        sql "update checked_generation set x=5 where id=1"
+        sql """merge into checked_generation t using (select 3 as id) s on t.id=s.id
+               when not matched then insert (id, region) values (s.id, 'c')"""
+        assertSparkDorisResultEquals(reference("""select * from values (1,5,10L,'a'),(2,3,6L,'b'),(3,3,6L,'c')
+                as t(id,x,g,r) order by id"""), sql("select * from checked_generation order by id"))
+        assertSparkDorisResultEquals(reference("select * from ${checked} order by id"),
+                sql("select * from checked_generation order by id"))
+
         sql "drop table if exists generated_by_doris"
         sql """create table generated_by_doris (id int, x int, doubled int generated always as (x * 2))"""
         sql "insert into generated_by_doris (id, x) values (1, 9)"

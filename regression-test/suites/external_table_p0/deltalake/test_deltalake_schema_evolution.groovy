@@ -52,6 +52,58 @@ suite("test_deltalake_schema_evolution", "p0,external,deltalake,external_docker"
             }
         }
 
+        ["none", "name", "id"].each { mode ->
+            String name = "checked_" + mode
+            String remote = "delta.`${root}/${name}`"
+            sql "drop table if exists ${name}"
+            sql """create table ${name} (id int, `Value.With.Dot` int)
+                   properties ('delta.columnMapping.mode'='${mode}', 'delta.enableTypeWidening'='true')"""
+            sql "insert into ${name} values (1, 10)"
+            reference("alter table ${remote} add constraint valid check (`Value.With.Dot` > 0)")
+            sql "refresh table ${name}"
+            def head = { reference("describe history ${remote} limit 1")[0][0] as long }
+            def original = actions(name, head()).find { it.metaData }.metaData
+            String key = "delta.constraints.valid"
+            assertNotNull(original.configuration[key])
+            sql "alter table ${name} add column spare int null"
+            sql "alter table ${name} modify column `Value.With.Dot` comment 'constrained'"
+            sql "alter table ${name} set ('delta.checkpointInterval'='5')"
+            long version = head()
+            def current = actions(name, version).find { it.metaData }.metaData
+            assertEquals(original.configuration[key], current.configuration[key])
+            assertEquals("5", current.configuration["delta.checkpointInterval"])
+            if (mode != "none") {
+                def attributes = { metadata ->
+                    new JsonSlurper().parseText(metadata.schemaString).fields.find {
+                        it.name == "Value.With.Dot"
+                    }.metadata
+                }
+                ["delta.columnMapping.id", "delta.columnMapping.physicalName"].each { attr ->
+                    assertNotNull(attributes(original)[attr])
+                    assertEquals(attributes(original)[attr], attributes(current)[attr])
+                }
+                for (String op in ["drop column `Value.With.Dot`", "rename column `value.with.dot` other"]) {
+                    test {
+                        sql "alter table ${name} ${op}"
+                        exception "referenced by delta.constraints.valid"
+                    }
+                }
+            }
+            test {
+                sql "alter table ${name} modify column `Value.With.Dot` bigint"
+                exception "referenced by delta.constraints.valid"
+            }
+            test {
+                sql "insert into ${name} values (2, -1, 10)"
+                exception "Check constraint failed: valid"
+            }
+            assertEquals(version, head())
+            reference("insert into ${remote} values (2, 20, 7)")
+            sql "refresh table ${name}"
+            assertSparkDorisResultEquals(reference("select * from ${remote} order by id"),
+                    sql("select * from ${name} order by id"))
+        }
+
         sql "drop table if exists evolving_generated"
         sql """create table evolving_generated (id int, `A.B` int, spare int,
                g bigint generated always as (cast(`a.b` as bigint) * 2))"""
