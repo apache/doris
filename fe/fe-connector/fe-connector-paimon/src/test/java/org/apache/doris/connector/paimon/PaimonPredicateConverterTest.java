@@ -219,7 +219,7 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
-    public void nanosecondTimestampComparisonsRemainResidual() {
+    public void nanosecondTimestampComparisonsRetainEveryDigit() {
         ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
         ConnectorColumnRef ts = new ConnectorColumnRef("ts", type);
         ConnectorLiteral first = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456789");
@@ -232,15 +232,23 @@ public class PaimonPredicateConverterTest {
             PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
             ConnectorLiteral typed = new ConnectorLiteral(type, LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123456789));
             for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
-                Assertions.assertTrue(converter.convert(new ConnectorComparison(operator, ts, typed)).isEmpty());
+                LeafPredicate leaf = (LeafPredicate) single(converter.convert(
+                        new ConnectorComparison(operator, ts, typed)));
+                Assertions.assertEquals(Timestamp.fromLocalDateTime((LocalDateTime) typed.getValue()),
+                        leaf.literals().get(0));
             }
             for (boolean negated : new boolean[] {false, true}) {
                 ConnectorIn in = new ConnectorIn(ts, Arrays.asList(first, second), negated);
-                Assertions.assertTrue(converter.convert(in).isEmpty());
-                Predicate pushed = single(converter.convert(new ConnectorAnd(Arrays.asList(partition, in))));
+                Predicate exact = single(converter.convert(in));
+                Assertions.assertEquals(!negated, exact.test(GenericRow.of(1, Timestamp.fromLocalDateTime(
+                        (LocalDateTime) typed.getValue()))));
+                Assertions.assertEquals(negated, exact.test(GenericRow.of(1, Timestamp.fromEpochMillis(0, 1))));
+                PaimonPredicateConverter repair = new PaimonPredicateConverter(rowType, true);
+                Assertions.assertTrue(repair.convert(in).isEmpty());
+                Predicate pushed = single(repair.convert(new ConnectorAnd(Arrays.asList(partition, in))));
                 Assertions.assertTrue(pushed.test(GenericRow.of(1, null)));
                 Assertions.assertFalse(pushed.test(GenericRow.of(0, null)));
-                Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(partition, in))).isEmpty());
+                Assertions.assertTrue(repair.convert(new ConnectorOr(Arrays.asList(partition, in))).isEmpty());
             }
         }
     }

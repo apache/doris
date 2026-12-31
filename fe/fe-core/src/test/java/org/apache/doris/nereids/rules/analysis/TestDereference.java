@@ -174,6 +174,12 @@ public class TestDereference extends TestWithFeService {
     }
 
     @Test
+    public void testLambdaSubqueryPrefersLocalStructFieldOverOuterAlias() {
+        assertBoundToNestedField("select array_map(x -> (select s.v from shadow_table q), s.arr)"
+                + " from shadow_table s");
+    }
+
+    @Test
     public void testOuterNestedFieldRegistersCorrelationSlot() {
         Plan plan = PlanChecker.from(connectContext)
                 .analyze("select outer_alias.id from outer_table outer_alias where exists ("

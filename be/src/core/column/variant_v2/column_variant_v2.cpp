@@ -2249,7 +2249,10 @@ size_t ColumnVariantV2::filter(const Filter& filter) {
         return size();
     }
     if (_typed) {
-        ColumnPtr filtered = static_cast<const IColumn::Ptr&>(_typed)->filter(filter, -1);
+        // A negative hint reserves five times the input string bytes. After dropping a large
+        // row, a STRING cast can retain that buffer for just a few short values.
+        const ssize_t hint = is_string_type(_typed_type->get_primitive_type()) ? 0 : -1;
+        ColumnPtr filtered = static_cast<const IColumn::Ptr&>(_typed)->filter(filter, hint);
         const size_t filtered_size = filtered->size();
         static_cast<IColumn::Ptr&>(_typed) = std::move(filtered);
         _check_invariants();

@@ -2181,6 +2181,9 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
             projection->children.push_back(LocalColumnIndex::local(file_child.local_id));
             child_it = std::prev(projection->children.end());
         }
+        child_it->timestamp_ns = file_child.timestamp_is_adjusted_to_utc == false &&
+                                 file_child.type &&
+                                 file_child.type->get_primitive_type() == TYPE_TIMESTAMP_NS;
         attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
                                    &*child_it);
     }
@@ -2375,6 +2378,9 @@ static Status build_scan_projection(ColumnMapping* mapping, bool enable_variant_
         RETURN_IF_ERROR(
                 build_complex_projection(*mapping, projection, enable_variant_leaf_projection));
     }
+    projection->timestamp_ns =
+            mapping->timestamp_is_adjusted_to_utc == false && mapping->original_file_type &&
+            mapping->original_file_type->get_primitive_type() == TYPE_TIMESTAMP_NS;
     attach_timestamp_semantics(mapping->timestamp_is_adjusted_to_utc,
                                mapping->original_file_children, projection);
     return Status::OK();

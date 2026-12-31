@@ -52,7 +52,7 @@ suite("test_routine_load") {
     println("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -147,6 +147,7 @@ suite("test_routine_load") {
 
     sleep(1000);
 
+    def checkWrites = captureMultiClusterWrites([tableName], ipList, httpPortList)
     long timestamp = System.currentTimeMillis()
     String job_name = "routine_load_test_" + String.valueOf(timestamp);
     sql """
@@ -180,8 +181,7 @@ suite("test_routine_load") {
     def after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     log.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_load_rows == after_cluster0_load_rows)
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites(1)
 
     assertTrue(before_cluster1_load_rows != after_cluster1_load_rows)
     assertTrue(before_cluster1_flush != after_cluster1_flush)

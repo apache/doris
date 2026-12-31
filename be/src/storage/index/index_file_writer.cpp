@@ -529,7 +529,7 @@ Status IndexFileWriter::add_into_searcher_cache() {
         dir->list(&file_names);
         // Skip ANN indexes – they use FAISS files (ann.faiss, ann.ivfdata) instead of
         // CLucene segments, so building an inverted-index searcher would fail.
-        // HNSW/IVF produces 1 file (ann.faiss); IVF_ON_DISK produces 2 (ann.faiss + ann.ivfdata).
+        // ann.faiss is present even if the index also has ann.ivfdata or ann.ivfmap.
         bool is_ann_index =
                 std::any_of(file_names.begin(), file_names.end(), [](const std::string& f) {
                     return f == faiss_index_fila_name || f == faiss_ivfdata_file_name;

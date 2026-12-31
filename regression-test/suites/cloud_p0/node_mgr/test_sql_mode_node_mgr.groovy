@@ -41,7 +41,6 @@ suite('test_sql_mode_node_mgr', 'multi_cluster,docker,p1') {
         options.cloudMode = true
         options.sqlModeNodeMgr = true
         options.connectToFollower = true
-        options.waitTimeout = 0
         options.feNum = 3
         options.useFollowersMode = true
         options.feConfigs += ["resource_not_ready_sleep_seconds=1",

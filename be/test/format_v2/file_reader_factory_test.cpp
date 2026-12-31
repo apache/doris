@@ -22,6 +22,7 @@
 #include <type_traits>
 
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -42,6 +43,60 @@ static_assert(std::is_base_of_v<ITableReader, JniTableReader>);
 static_assert(!std::is_base_of_v<NativeTableReader, JniTableReader>);
 static_assert(!std::is_base_of_v<NativeTableReader, hudi::HudiHybridReader>);
 static_assert(!std::is_base_of_v<NativeTableReader, paimon::PaimonHybridReader>);
+
+TEST(FileReaderFactoryTest, BindTimestampHintsAccordingToEachFile) {
+    const auto paimon = FileReadSemantics::paimon();
+    const auto micros = make_nullable(std::make_shared<DataTypeDateTimeV2>(3));
+    ColumnDefinition instant;
+    instant.type = micros;
+    instant.timestamp_is_adjusted_to_utc = true;
+    ColumnDefinition wall;
+    wall.type = micros;
+    wall.timestamp_is_adjusted_to_utc = false;
+    wall.timestamp_ns = true;
+    ColumnDefinition unmarked;
+    unmarked.type = micros;
+    // Reuse one table reader's semantics across files. ORC owns its instant annotation,
+    // whereas Parquet INT96 needs the split marker. Avro already has a logical type.
+    for (const auto format :
+         {FileFormat::ORC, FileFormat::PARQUET, FileFormat::AVRO, FileFormat::ORC}) {
+        std::vector<ColumnDefinition> columns {instant, wall, unmarked};
+        ASSERT_TRUE(paimon.bind_history_timestamps(format, columns).ok());
+        EXPECT_EQ(columns[0].type->get_primitive_type(),
+                  format == FileFormat::PARQUET ? TYPE_TIMESTAMPTZ : TYPE_DATETIMEV2);
+        EXPECT_EQ(columns[0].type->get_scale(), 3);
+        EXPECT_EQ(columns[1].type->get_primitive_type(),
+                  format == FileFormat::AVRO ? TYPE_DATETIMEV2 : TYPE_TIMESTAMP_NS);
+        EXPECT_TRUE(columns[1].type->is_nullable());
+        EXPECT_EQ(columns[2].type, micros);
+    }
+    std::vector<ColumnDefinition> hudi {wall};
+    ASSERT_TRUE(FileReadSemantics::hudi().bind_history_timestamps(FileFormat::PARQUET, hudi).ok());
+    EXPECT_EQ(hudi.front().type, micros);
+}
+
+TEST(FileReaderFactoryTest, TimestampBindingRebuildsOnlyChangedBranches) {
+    ColumnDefinition clock;
+    clock.type = make_nullable(std::make_shared<DataTypeDateTimeV2>(6));
+    clock.timestamp_is_adjusted_to_utc = false;
+    ColumnDefinition times;
+    times.type = make_nullable(std::make_shared<DataTypeArray>(clock.type));
+    times.children = {clock};
+    std::vector<ColumnDefinition> columns {times, times};
+    columns[1].children.front().timestamp_ns = true;
+    const auto semantics = FileReadSemantics::paimon();
+    ASSERT_TRUE(semantics.bind_history_timestamps(FileFormat::ORC, columns).ok());
+    EXPECT_EQ(columns.front().type, times.type);
+    EXPECT_NE(columns.back().type, times.type);
+    const auto result = columns.back().type;
+    EXPECT_TRUE(result->is_nullable());
+    EXPECT_EQ(assert_cast<const DataTypeArray&>(*remove_nullable(result))
+                      .get_nested_type()
+                      ->get_primitive_type(),
+              TYPE_TIMESTAMP_NS);
+    ASSERT_TRUE(semantics.bind_history_timestamps(FileFormat::ORC, columns).ok());
+    EXPECT_EQ(columns.back().type, result);
+}
 
 TEST(FileReaderFactoryTest, DialectsAndResourceOwnershipStayIndependent) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};

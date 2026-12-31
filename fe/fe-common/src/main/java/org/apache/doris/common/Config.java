@@ -486,9 +486,6 @@ public class Config extends ConfigBase {
     @ConfField(description = "The maximum HTTP header size of Jetty, in bytes, the default value is 1MB.")
     public static int jetty_server_max_http_header_size = 1048576;
 
-    @ConfField(description = "Whether to disable mini load, disabled by default")
-    public static boolean disable_mini_load = true;
-
     @ConfField(description = "The backlog number of the MySQL NIO server. If you increase this value, you should also "
             + "increase the value in `/proc/sys/net/core/somaxconn` at the same time")
     public static int mysql_nio_backlog_num = 1024;

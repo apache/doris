@@ -61,7 +61,10 @@ inline Status parquet_timestamp_nanos(ParquetTimeUnit unit, int64_t value, int64
 
 inline Status parquet_int96_timestamp_nanos(const ParquetInt96Timestamp& value, int64_t* result) {
     static constexpr int64_t NANOS_IN_DAY = 86400000000000LL;
-    if (value.nanos_of_day < 0 || value.nanos_of_day >= NANOS_IN_DAY) {
+    // Paimon Java splits negative epoch milliseconds with truncating division. Its
+    // signed remainder belongs to the preceding day and is already added below.
+    if (value.nanos_of_day <= -NANOS_IN_DAY || value.nanos_of_day >= NANOS_IN_DAY ||
+        (value.nanos_of_day < 0 && value.julian_day > 2440588)) {
         return Status::DataQualityError("Invalid Parquet INT96 nanos-of-day: {}",
                                         value.nanos_of_day);
     }

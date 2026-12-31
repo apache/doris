@@ -116,7 +116,7 @@ final class PaimonRustReaderExpansion {
                 && compatibleOptions(schema, reducers);
     }
 
-    private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
+    static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
         // Include hidden ordering and key fields in the physical read. Partial updates validate all groups.
         if (readFieldIds.isEmpty() || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             return schema.fields();
