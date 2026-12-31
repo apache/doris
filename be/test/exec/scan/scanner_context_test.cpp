@@ -915,6 +915,11 @@ void ScannerContextTest::verify_exhausted_limit_drain(ScanTask::State first_resu
     // Both schedulers resubmit through schedule_scan_task(); an exhausted LIMIT must not reach it.
     std::unique_ptr<MockSimplifiedScanScheduler> scheduler =
             std::make_unique<MockSimplifiedScanScheduler>(cgroup_cpu_ctl);
+    // The BE_TEST threshold of zero treats even an idle pool as busy and admits only one task.
+    // Allow both tasks to enter I/O before the peer exhausts the LIMIT.
+    scanner_context->_min_scan_concurrency_of_scan_scheduler = parallel_tasks;
+    EXPECT_CALL(*scheduler, get_active_threads()).WillRepeatedly(testing::Return(0));
+    EXPECT_CALL(*scheduler, get_queue_size()).WillRepeatedly(testing::Return(0));
     EXPECT_CALL(*scheduler, schedule_scan_task(testing::_, testing::_, testing::_)).Times(0);
     scanner_context->_scanner_scheduler = scheduler.get();
 
