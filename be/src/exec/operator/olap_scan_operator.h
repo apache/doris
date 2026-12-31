@@ -41,6 +41,9 @@ struct QueryCacheInstanceDecision;
 
 namespace doris {
 
+class CountTopKPrefilter;
+struct CountTopKScan;
+class TPipelineFragmentParams;
 class OlapScanOperatorX;
 class OlapScanLocalState final : public ScanLocalState<OlapScanLocalState> {
 public:
@@ -70,8 +73,14 @@ public:
     }
 
     Status open(RuntimeState* state) override;
+    std::vector<Dependency*> dependencies() const override;
 
 private:
+    friend class OlapScanOperatorX;
+    void _init_count_topk_prefilter();
+    Status _get_count_topk_block(Block* block, bool* eos);
+    std::shared_ptr<CountTopKScan> _count_topk;
+
     friend class OlapScanner;
 
     Status _sync_cloud_tablets(RuntimeState* state);
@@ -404,9 +413,15 @@ public:
                       std::shared_ptr<QueryCacheRuntime> query_cache_runtime = nullptr);
 
     Status prepare(RuntimeState* state) override;
+    void try_enable_count_topk_prefilter(const TPipelineFragmentParams& params,
+                                         const DescriptorTbl& descs, RuntimeState& state,
+                                         uint32_t bound);
+    Status get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
+    size_t get_reserve_mem_size(RuntimeState* state) override;
 
 private:
     friend class OlapScanLocalState;
+    std::shared_ptr<CountTopKPrefilter> _count_topk;
     TOlapScanNode _olap_scan_node;
     TQueryCacheParam _cache_param;
     // Shared with the cache source operator of the same fragment so both

@@ -43,14 +43,17 @@ public class BucketedAggregationNode extends PlanNode {
     private final int numBuckets;
     private final boolean enableAdaptive;
     private final int freezeThreshold;
+    private final boolean enableCountTopkPrefilter;
 
     public BucketedAggregationNode(PlanNodeId id, PlanNode input, AggregateInfo aggInfo,
-            boolean needsFinalize, int numBuckets, boolean enableAdaptive, int freezeThreshold) {
+            boolean needsFinalize, int numBuckets, boolean enableAdaptive, int freezeThreshold,
+            boolean enableCountTopkPrefilter) {
         super(id, aggInfo.getOutputTupleId().asList(), "BUCKETED AGGREGATE");
         this.aggInfo = aggInfo;
         this.needsFinalize = needsFinalize;
         this.numBuckets = numBuckets;
         this.enableAdaptive = enableAdaptive;
+        this.enableCountTopkPrefilter = enableCountTopkPrefilter;
         this.freezeThreshold = enableAdaptive ? freezeThreshold : 0;
         this.children.add(input);
     }
@@ -76,6 +79,9 @@ public class BucketedAggregationNode extends PlanNode {
         bucketedAggNode.setNeedFinalize(needsFinalize);
         bucketedAggNode.setNumBuckets(numBuckets);
         bucketedAggNode.setEnableAdaptive(enableAdaptive);
+        if (enableCountTopkPrefilter) {
+            bucketedAggNode.setEnableCountTopkPrefilter(true);
+        }
         if (freezeThreshold > 0) {
             bucketedAggNode.setFreezeThreshold(freezeThreshold);
         }

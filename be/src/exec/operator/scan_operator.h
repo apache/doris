@@ -319,10 +319,11 @@ protected:
                                 VExprSPtr& output_expr);
     bool _is_predicate_acting_on_slot(const VExprSPtrs& children, SlotDescriptor** slot_desc,
                                       ColumnValueRangeType** range);
-    Status _prepare_scanners();
+    Status _prepare_scanners(const DependencySPtr& dependency);
 
     // Submit the scanner to the thread pool and start execution
-    Status _start_scanners(const std::list<std::shared_ptr<ScannerDelegate>>& scanners);
+    Status _start_scanners(const std::list<std::shared_ptr<ScannerDelegate>>& scanners,
+                           const DependencySPtr& dependency);
 
     // For some conjunct there is chance to elimate cast operator
     // Eg. Variant's sub column could eliminate cast in storage layer if

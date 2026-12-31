@@ -348,6 +348,35 @@ Status PipelineFragmentContext::_build_and_prepare_full_pipeline(ThreadPool* thr
         RETURN_IF_ERROR(pipeline->prepare(_runtime_state.get()));
     }
 
+    // Reuse the bucket Top-K matcher (including the projection and optional
+    // passthrough exchange checks). Every scan task must join the same barrier.
+    const auto& nodes = _params.fragment.plan.nodes;
+    if ((nodes.size() == 3 ||
+         (nodes.size() == 4 && nodes[1].node_type == TPlanNodeType::LOCAL_EXCHANGE_NODE)) &&
+        nodes.front().node_type == TPlanNodeType::SORT_NODE &&
+        nodes.back().node_type == TPlanNodeType::OLAP_SCAN_NODE &&
+        nodes[nodes.size() - 2].node_type == TPlanNodeType::BUCKETED_AGGREGATION_NODE &&
+        nodes[nodes.size() - 2].bucketed_agg_node.enable_count_topk_prefilter &&
+        _params.__isset.total_instances && _total_instances == _num_instances &&
+        _num_instances > 0 && _num_instances <= 128 && !config::is_cloud_mode()) {
+        uint32_t bound = 0;
+        OlapScanOperatorX* scan = nullptr;
+        for (const auto& pipeline : _pipelines) {
+            for (const auto& op : pipeline->operators()) {
+                if (auto* agg = dynamic_cast<BucketedAggSourceOperatorX*>(op.get())) {
+                    bound = agg->count_topk_bound();
+                }
+            }
+            if (pipeline->operators().size() == 1 && pipeline->num_tasks() == _num_instances &&
+                dynamic_cast<BucketedAggSinkOperatorX*>(pipeline->sink())) {
+                scan = dynamic_cast<OlapScanOperatorX*>(pipeline->operators().front().get());
+            }
+        }
+        if (scan && bound > 0 && bound <= 128) {
+            scan->try_enable_count_topk_prefilter(_params, *_desc_tbl, *_runtime_state, bound);
+        }
+    }
+
     {
         SCOPED_TIMER(_build_tasks_timer);
         // 6. Build pipeline tasks and initialize local state.
