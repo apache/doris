@@ -44,6 +44,7 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_variant.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
@@ -1031,6 +1032,7 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
         for (const auto& c : *this) {
             PColumnMeta* pcm = pblock->add_column_metas();
             c.to_pb_column_meta(pcm);
+            DataTypeVariant::adjust_column_meta(pcm, be_exec_version);
             DCHECK(pcm->type() != PGenericType::UNKNOWN) << " forget to set pb type";
             // get serialized size
             content_uncompressed_size += c.type->get_uncompressed_serialized_bytes(
