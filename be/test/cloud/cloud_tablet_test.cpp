@@ -22,6 +22,7 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -1571,6 +1572,29 @@ protected:
     std::shared_ptr<CloudTablet> _tablet;
     CloudStorageEngine _engine;
 };
+
+TEST_F(CloudTabletApplyVisiblePendingTest, TestConcurrentMaxVersionAccess) {
+    auto rs = create_rowset(Version(0, 1));
+    ASSERT_NE(rs, nullptr);
+    ASSERT_EQ(_tablet->max_version_unlocked(), -1);
+
+    // Mirror the delete bitmap task and rowset sync: different locks leave the
+    // read and write unordered so TSan can detect a non-atomic max version.
+    std::barrier start(2);
+    auto writer = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        add_initial_rowsets({rs});
+    });
+    start.arrive_and_wait();
+    int64_t observed;
+    {
+        std::unique_lock lock(_tablet->get_rowset_update_lock());
+        observed = _tablet->max_version_unlocked();
+    }
+    writer.get();
+    EXPECT_TRUE(observed == -1 || observed == 1);
+    EXPECT_EQ(_tablet->max_version_unlocked(), 1);
+}
 
 // Test apply with no pending rowsets does nothing
 TEST_F(CloudTabletApplyVisiblePendingTest, TestApplyNoPendingRowsets) {
