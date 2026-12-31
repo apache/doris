@@ -198,6 +198,22 @@ public class Index implements Writable {
                 || (indexType == IndexType.INVERTED) || (indexType == IndexType.ANN);
     }
 
+    // Whether BUILD INDEX can index the existing data of this index. sniiTable tells whether the table stores
+    // inverted indexes in the SNII format: cloud mode builds a tokenized inverted index only in that format,
+    // because SNII backfills historical rowsets through the index change flow.
+    public boolean isBuildIndexSupported(boolean sniiTable) {
+        switch (indexType) {
+            case INVERTED:
+                return Config.isNotCloudMode() || isInvertedIndexParserNone() || sniiTable;
+            case NGRAM_BF:
+                return Config.isCloudMode();
+            case ANN:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public String getComment() {
         return getComment(false);
     }
