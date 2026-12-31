@@ -1032,7 +1032,7 @@ Status Segment::get_column_reader(const TabletColumn& col,
     if (col.has_path_info()) {
         PathInData relative_path = col.path_info_ptr()->copy_pop_front();
         return _column_reader_cache->get_path_column_reader(col_uid, relative_path, column_reader,
-                                                            stats, nullptr, source_io_ctx);
+                                                            stats, std::nullopt, source_io_ctx);
     }
     return _column_reader_cache->get_column_reader(col_uid, column_reader, stats, source_io_ctx);
 }
