@@ -15,10 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
-import org.apache.doris.regression.util.NodeType
-import groovy.json.JsonSlurper
+import org.apache.doris.regression.util.WarmupMetricsUtils
 
 suite('test_immediate_warmup_basic', 'docker') {
     def options = new ClusterOptions()
@@ -34,45 +32,6 @@ suite('test_immediate_warmup_basic', 'docker') {
     options.enableDebugPoints()
     options.cloudMode = true
 
-    def clearFileCacheOnAllBackends = {
-        WarmupMetricsUtils.clearFileCacheOnAllBackends({ q -> sql(q) }, 5000)
-    }
-
-    def updateBeConf = {cluster, key, value ->
-        def backends = sql """SHOW BACKENDS"""
-        def cluster_bes = backends.findAll { it[19].contains("""\"compute_group_name\" : \"${cluster}\"""") }
-        for (be in cluster_bes) {
-            def ip = be[1]
-            def port = be[4]
-            def (code, out, err) = update_be_config(ip, port, key, value)
-            logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
-        }
-    }
-
-    def getBrpcMetrics = {ip, port, name ->
-        def url = "http://${ip}:${port}/brpc_metrics"
-        if ((context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false) {
-            url = url.replace("http://", "https://") + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey")
-        }
-        def metrics = new URL(url).text
-        def matcher = metrics =~ ~"${name}\\s+(\\d+)"
-        if (matcher.find()) {
-            return matcher[0][1] as long
-        } else {
-            throw new RuntimeException("${name} not found for ${ip}:${port}")
-        }
-    }
-
-    def getBrpcMetricsByCluster = {cluster, name->
-        def backends = sql """SHOW BACKENDS"""
-        def cluster_bes = backends.findAll { it[19].contains("""\"compute_group_name\" : \"${cluster}\"""") }
-        assert cluster_bes.size() > 0, "No backend found for cluster ${cluster}"
-        def be = cluster_bes[0]
-        def ip = be[1]
-        def port = be[5]
-        return getBrpcMetrics(ip, port, name)
-    }
-
     docker(options) {
         def clusterName1 = "warmup_source"
         def clusterName2 = "warmup_target"
@@ -81,13 +40,27 @@ suite('test_immediate_warmup_basic', 'docker') {
         cluster.addBackend(1, clusterName1)
         cluster.addBackend(1, clusterName2)
 
-        def tag1 = getCloudBeTagByName(clusterName1)
-        def tag2 = getCloudBeTagByName(clusterName2)
+        def sqlRunner = { q -> sql(q) }
+        def targets = WarmupMetricsUtils.getClusterBackends(sqlRunner, clusterName2)
+        assertEquals(1, targets.size())
+        def target = targets[0]
+        def (code, out, err) = update_be_config(target[1], target[4], "enable_warmup_immediately_on_new_rowset", "true")
+        assertEquals(0, code, err)
+        assertEquals("OK", parseJson(out)[0].status, out)
 
-        logger.info("Cluster tag1: {}", tag1)
-        logger.info("Cluster tag2: {}", tag2)
-
-        updateBeConf(clusterName2, "enable_warmup_immediately_on_new_rowset", "true")
+        def metric = { name -> WarmupMetricsUtils.getBackendMetricSum(targets, name) }
+        // The target BE is dedicated to this suite. Each check includes all preceding loads.
+        def checkWarmup = { long rowsets, long segments ->
+            // A query can finish before the last background download callback.
+            def completed = WarmupMetricsUtils.waitForBackendMetricSum(targets,
+                    "file_cache_warm_up_rowset_complete_num", { it >= rowsets }, 30000)
+            assertEquals(rowsets, completed)
+            assertEquals(rowsets, metric("file_cache_warm_up_rowset_triggered_by_sync_rowset_num"))
+            assertEquals(0L, metric("file_cache_warm_up_rowset_triggered_by_job_num"))
+            assertEquals(segments, metric("file_cache_download_submitted_num"))
+            assertEquals(segments, metric("file_cache_warm_up_segment_complete_num"))
+            assertEquals(0L, metric("file_cache_warm_up_segment_failed_num"))
+        }
 
         // Ensure we are in source cluster
         sql """use @${clusterName1}"""
@@ -101,38 +74,62 @@ suite('test_immediate_warmup_basic', 'docker') {
             PROPERTIES ("file_cache_ttl_seconds" = "3600", "disable_auto_compaction" = "true");
         """
 
-        clearFileCacheOnAllBackends()
+        WarmupMetricsUtils.clearFileCacheOnAllBackends(sqlRunner)
         sleep(15000)
 
-        sql """insert into test values (1, '{"a" : 1.0}')"""
-        sql """insert into test values (2, '{"a" : 111.1111}')"""
-        sql """insert into test values (3, '{"a" : "11111"}')"""
-        sql """insert into test values (4, '{"a" : 1111111111}')"""
-        sql """insert into test values (5, '{"a" : 1111.11111}')"""
+        sql """insert into test values (1, '{"a":1}')"""
+        sql """insert into test values (2, '{"a":111.1111}')"""
+        sql """insert into test values (3, '{"a":"11111"}')"""
+        sql """insert into test values (4, '{"a":1111111111}')"""
+        sql """insert into test values (5, '{"a":1111.11111}')"""
 
         // switch to read cluster, trigger a sync rowset
         sql """use @${clusterName2}"""
-        qt_sql """select * from test"""
-        assertEquals(5, getBrpcMetricsByCluster(clusterName2, "file_cache_download_submitted_num"))
-        assertEquals(5, getBrpcMetricsByCluster(clusterName2, "file_cache_warm_up_rowset_triggered_by_sync_rowset_num"))
-        assertEquals(0, getBrpcMetricsByCluster(clusterName2, "file_cache_warm_up_rowset_triggered_by_job_num"))
+        qt_sql """select * from test order by col0"""
+        checkWarmup(5, 5)
 
         // switch to source cluster and trigger compaction
         sql """use @${clusterName1}"""
         trigger_and_wait_compaction("test", "cumulative")
-        sql """insert into test values (6, '{"a" : 1111.11111}')"""
+        sql """insert into test values (6, '{"a":1111.11111}')"""
         sleep(2000)
 
         // switch to read cluster, trigger a sync rowset
         sql """use @${clusterName2}"""
-        qt_sql """select * from test"""
-        // wait until the injection complete
-        sleep(1000)
+        qt_sql """select * from test order by col0"""
+        checkWarmup(7, 7)
 
-        assertEquals(7, getBrpcMetricsByCluster(clusterName2, "file_cache_download_submitted_num"))
-        assertEquals(7, getBrpcMetricsByCluster(clusterName2, "file_cache_warm_up_rowset_triggered_by_sync_rowset_num"))
-        assertEquals(0, getBrpcMetricsByCluster(clusterName2, "file_cache_warm_up_rowset_triggered_by_job_num"))
-        sleep(5000)
-        assertEquals(7, getBrpcMetricsByCluster(clusterName2, "file_cache_warm_up_rowset_complete_num"))
+        // Flush each input block into a separate segment of one new rowset.
+        sql "use @${clusterName1}"
+        sql "DROP TABLE IF EXISTS test_multi_segments"
+        sql """
+            CREATE TABLE test_multi_segments (k INT, v INT)
+            UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
+        """
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
+            sql "SET batch_size = 8192"
+            sql "SET parallel_pipeline_task_num = 1"
+            sql """
+                INSERT INTO test_multi_segments
+                SELECT number, number FROM numbers("number" = "32768")
+            """
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("MemTable.need_flush")
+        }
+
+        def tablets = sql_return_maparray("SHOW TABLETS FROM test_multi_segments")
+        assertEquals(1, tablets.size())
+        def (metaCode, meta, metaErr) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
+        assertEquals(0, metaCode, metaErr)
+        def dataRowsets = parseJson(meta).rs_metas.findAll { it.num_segments > 0 }
+        assertEquals(1, dataRowsets.size())
+        def segmentCount = dataRowsets[0].num_segments as long
+        assertTrue(segmentCount > 1, "Expected multiple segments, got ${segmentCount}")
+
+        sql "use @${clusterName2}"
+        sql "SELECT SUM(v) FROM test_multi_segments"
+        checkWarmup(8, 7 + segmentCount)
     }
 }
