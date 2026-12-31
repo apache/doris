@@ -99,6 +99,21 @@ suite("test_error_data_handling", "p0") {
         PROPERTIES("replication_num" = "1")
     """
 
+    def waitForLoad = { loadLabel, expectedState ->
+        for (int attempt = 0; attempt < 1200; attempt++) {
+            def result = sql """SHOW LOAD WHERE label="${loadLabel}" ORDER BY createtime DESC LIMIT 1"""
+            if (!result.isEmpty()) {
+                def state = result[0][2]
+                if (state in ["FINISHED", "CANCELLED"]) {
+                    assertEquals(expectedState, state, "Unexpected load state for ${loadLabel}: ${result}")
+                    return
+                }
+            }
+            Thread.sleep(1000)
+        }
+        assertTrue(false, "Timed out waiting for load ${loadLabel} to reach ${expectedState}")
+    }
+
     String ak = getS3AK()
     String sk = getS3SK()
     def s3BucketName = getS3BucketName()
@@ -122,24 +137,7 @@ suite("test_error_data_handling", "p0") {
             "strict_mode" = "false"
         )
     """
-    def max_try_milli_secs = 1200000
-    while (max_try_milli_secs > 0) {
-        String[][] result = sql """ show load where label="${label}" order by createtime desc limit 1; """
-
-        if (result[0][2].equals("FINISHED")) {
-            logger.info("Load FINISHED ${label}: $result")
-            break
-        }
-        if (result[0][2].equals("CANCELLED")) {
-            assertTrue(false, "load failed: $result")
-            break
-        }
-        Thread.sleep(1000)
-        max_try_milli_secs -= 1000
-        if (max_try_milli_secs <= 0) {
-            assertTrue(false, "load Timeout: $label")
-        }
-    }
+    waitForLoad(label, "FINISHED")
 
     label = "test_error_data_handling" + UUID.randomUUID().toString().replace("-", "_") 
     sql """
@@ -159,25 +157,7 @@ suite("test_error_data_handling", "p0") {
             "strict_mode" = "true"
         )
     """
-    max_try_milli_secs = 1200000
-    while (max_try_milli_secs > 0) {
-        String[][] result = sql """ show load where label="${label}" order by createtime desc limit 1; """
-
-        if (result[0][2].equals("FINISHED")) {
-            logger.info("Load FINISHED ${label}: $result")
-            assertTrue(false, "load should be failed but was success: $result")
-            break
-        }
-        if (result[0][2].equals("CANCELLED")) {
-            logger.info("Load FINISHED ${label}: $result")
-            break
-        }
-        Thread.sleep(1000)
-        max_try_milli_secs -= 1000
-        if (max_try_milli_secs <= 0) {
-            assertTrue(false, "load Timeout: $label")
-        }
-    }
+    waitForLoad(label, "CANCELLED")
 
     label = "test_error_data_handling" + UUID.randomUUID().toString().replace("-", "_") 
     sql """
@@ -198,24 +178,7 @@ suite("test_error_data_handling", "p0") {
             "strict_mode" = "true"
         )
     """
-    max_try_milli_secs = 1200000
-    while (max_try_milli_secs > 0) {
-        String[][] result = sql """ show load where label="${label}" order by createtime desc limit 1; """
-
-        if (result[0][2].equals("FINISHED")) {
-            logger.info("Load FINISHED ${label}: $result")
-            break
-        }
-        if (result[0][2].equals("CANCELLED")) {
-            assertTrue(false, "load failed: $result")
-            break
-        }
-        Thread.sleep(1000)
-        max_try_milli_secs -= 1000
-        if (max_try_milli_secs <= 0) {
-            assertTrue(false, "load Timeout: $label")
-        }
-    }
+    waitForLoad(label, "FINISHED")
     qt_select "SELECT * FROM ${tableName} ORDER BY id"
 
     sql """ DROP TABLE IF EXISTS ${tableName} """
