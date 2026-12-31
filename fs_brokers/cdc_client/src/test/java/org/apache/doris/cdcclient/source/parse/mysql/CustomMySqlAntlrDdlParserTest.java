@@ -20,6 +20,7 @@ package org.apache.doris.cdcclient.source.parse.mysql;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableEditor;
@@ -30,6 +31,8 @@ import java.sql.Types;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CustomMySqlAntlrDdlParserTest {
     private static final TableId TABLE = new TableId("db1", null, "t1");
@@ -78,6 +81,19 @@ class CustomMySqlAntlrDdlParserTest {
         assertEquals("created_at", column.name());
         assertEquals("DATETIME", column.typeName());
         assertEquals(6, column.length());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"utf8_general_ci", "utf8mb3_general_ci", "utf8_bin", "utf8mb3_bin"})
+    void parseAddColumnWithOnlyCollation(String collation) {
+        CustomMySqlAntlrDdlParser parser = parser();
+
+        parser.parse(
+                "ALTER TABLE t1 ADD COLUMN city VARCHAR(30) COLLATE " + collation,
+                tables(table("id")));
+
+        Column column = parser.getAndClearParsedChanges().get(0).getColumn();
+        assertEquals("UTF-8", MySqlConnection.getJavaEncodingForMysqlCharSet(column.charsetName()));
     }
 
     @Test
