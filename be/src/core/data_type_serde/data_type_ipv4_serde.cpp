@@ -21,6 +21,7 @@
 
 #include "common/config.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type_serde/arrow_validation.h"
 #include "core/types.h"
 #include "exprs/function/cast/cast_to_ip.h"
@@ -127,9 +128,10 @@ Status DataTypeIPv4SerDe::read_column_from_arrow(IColumn& column, const arrow::A
     return Status::OK();
 }
 
-Status DataTypeIPv4SerDe::from_string_batch(const ColumnString& str, ColumnNullable& column,
+Status DataTypeIPv4SerDe::from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                             const FormatOptions& options) const {
-    const auto size = str.size();
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
@@ -139,15 +141,23 @@ Status DataTypeIPv4SerDe::from_string_batch(const ColumnString& str, ColumnNulla
     CastParameters params;
     params.is_strict = false;
     for (size_t i = 0; i < size; ++i) {
-        null_map[i] = !CastToIPv4::from_string(str.get_data_at(i), vec_to[i], params);
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
+            null_map[i] = 1;
+            continue;
+        }
+        auto val = ColumnType::default_value();
+        const bool ok = CastToIPv4::from_string(str_view.value_at(i), val, params);
+        vec_to[i] = ok ? val : ColumnType::default_value();
+        null_map[i] = !ok;
     }
     return Status::OK();
 }
 
-Status DataTypeIPv4SerDe::from_string_strict_mode_batch(const ColumnString& str, IColumn& column,
-                                                        const FormatOptions& options,
-                                                        const NullMap::value_type* null_map) const {
-    const auto size = str.size();
+Status DataTypeIPv4SerDe::from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                        const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column);
@@ -155,12 +165,13 @@ Status DataTypeIPv4SerDe::from_string_strict_mode_batch(const ColumnString& str,
     CastParameters params;
     params.is_strict = true;
     for (size_t i = 0; i < size; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
             continue;
         }
-        if (!CastToIPv4::from_string(str.get_data_at(i), vec_to[i], params)) {
-            return Status::InvalidArgument("parse ipv4 fail, string: '{}'",
-                                           str.get_data_at(i).to_string());
+        const auto str_ref = str_view.value_at(i);
+        if (!CastToIPv4::from_string(str_ref, vec_to[i], params)) {
+            return Status::InvalidArgument("parse ipv4 fail, string: '{}'", str_ref.to_string());
         }
     }
     return Status::OK();

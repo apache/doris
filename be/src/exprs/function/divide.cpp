@@ -20,6 +20,8 @@
 
 #include <string.h>
 
+#include <algorithm>
+
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/number_traits.h"
@@ -344,6 +346,8 @@ struct DivideFloatingImpl {
             for (size_t i = 0; i < size; i++) {
                 c[i] = (double)a[i] / (double)b;
             }
+        } else {
+            std::ranges::fill(c, 0);
         }
     }
 

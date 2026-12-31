@@ -45,10 +45,8 @@ WrapperType create_boolean_wrapper(const CastOptions& options, const DataTypePtr
     }
 
     return [cast_to_bool](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                          ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                          const NullMap::value_type* null_map = nullptr) {
-        return cast_to_bool->execute_impl(state, source_column, target_column, input_rows_count,
-                                          null_map);
+                          ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+        return cast_to_bool->execute_impl(state, source_column, target_column, input_rows_count);
     };
 }
 

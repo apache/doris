@@ -357,7 +357,7 @@ Status execute_non_strict_scalar_cast(RuntimeState* state, const ColumnPtr& sour
     ColumnWithTypeAndName target_column {nullable_target->create_column(), nullable_target,
                                          "variant-v2-result"};
     WrapperType wrapper = bind_cast_executor(CastOptions {}, source_type, nullable_target);
-    Status status = wrapper(state, source_column, target_column, rows, nullptr);
+    Status status = wrapper(state, source_column, target_column, rows);
     if (!status.ok()) {
         if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
             *output = make_all_null_column(target_type, rows);

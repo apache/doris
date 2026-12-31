@@ -688,11 +688,8 @@ template <CastModeType Mode, typename ToDataType>
 class CastToImpl<Mode, DataTypeString, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto* col_from =
-                assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
-
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
         auto to_type = target_column.type;
         auto nested_to_type = remove_nullable(to_type);
         auto serde = nested_to_type->get_serde();
@@ -700,13 +697,13 @@ public:
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
             // may write nulls to nullable_col_to
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, {}));
+            RETURN_IF_ERROR(serde->from_string_batch(source_column.column, *nullable_col_to, {}));
             target_column.column = std::move(nullable_col_to);
         } else if constexpr (Mode == CastModeType::StrictMode) {
             MutableColumnPtr column_to = nested_to_type->create_column();
-            // WON'T write nulls to the result column, just raise errors. null_map is only used to skip invalid rows
-            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(*col_from, *column_to, {},
-                                                                 parent_null_map));
+            // WON'T write nulls to the result column, just raise errors. Nullable source skips masked rows
+            RETURN_IF_ERROR(
+                    serde->from_string_strict_mode_batch(source_column.column, *column_to, {}));
             target_column.column = std::move(column_to);
         } else {
             return Status::InternalError("Unsupported cast mode");
@@ -723,16 +720,17 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         using FromFieldType = typename FromDataType::FieldType;
         using ToFieldType = typename ToDataType::FieldType;
-        const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::RuntimeError("Illegal column {} of first argument of function cast",
-                                        named_from.column->get_name());
+                                        unwrapped_col.get_name());
         }
 
         UInt32 from_precision = NumberTraits::max_ascii_len<FromFieldType>();
@@ -786,9 +784,20 @@ public:
 
         if constexpr (IsDataTypeDecimalV3<ToDataType>) {
             if (to_scale == 0 && !narrow_integral) {
-                for (size_t i = 0; i < size; i++) {
-                    vec_to_data[i].value =
-                            static_cast<typename ToFieldType::NativeType>(vec_from_data[i]);
+                if (null_map == nullptr) {
+                    for (size_t i = 0; i < size; i++) {
+                        vec_to_data[i].value =
+                                static_cast<typename ToFieldType::NativeType>(vec_from_data[i]);
+                    }
+                } else {
+                    for (size_t i = 0; i < size; i++) {
+                        if (null_map[i]) {
+                            vec_to_data[i] = ToFieldType {};
+                        } else {
+                            vec_to_data[i].value =
+                                    static_cast<typename ToFieldType::NativeType>(vec_from_data[i]);
+                        }
+                    }
                 }
                 target_column.column = std::move(col_to);
                 return Status::OK();
@@ -799,7 +808,11 @@ public:
                 [&](auto multiply_may_overflow, auto narrow_integral) {
                     for (size_t i = 0; i < size; i++) {
                         // Skip hidden payload of rows marked as null by the input null map.
-                        if (parent_null_map && parent_null_map[i]) {
+                        if (null_map && null_map[i]) {
+                            vec_to_data[i] = ToFieldType {};
+                            if (null_map_data) {
+                                null_map_data[i] = 1;
+                            }
                             continue;
                         }
                         if (!CastToDecimal::_from_int<typename FromDataType::FieldType,
@@ -808,6 +821,7 @@ public:
                                     vec_from_data[i], vec_to_data[i], to_precision, to_scale,
                                     scale_multiplier, min_result, max_result, params)) {
                             if (set_nullable) {
+                                vec_to_data[i] = ToFieldType {};
                                 null_map_data[i] = 1;
                             } else {
                                 return params.status;
@@ -834,16 +848,17 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         using FromFieldType = typename FromDataType::FieldType;
         using ToFieldType = typename ToDataType::FieldType;
-        const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::RuntimeError("Illegal column {} of first argument of function cast",
-                                        named_from.column->get_name());
+                                        unwrapped_col.get_name());
         }
 
         UInt32 from_precision = NumberTraits::max_ascii_len<FromFieldType>();
@@ -884,7 +899,9 @@ public:
         typename ToFieldType::NativeType min_result = -max_result;
         for (size_t i = 0; i < size; i++) {
             // Skip hidden payload of rows marked as null by the input null map.
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                vec_to_data[i] = ToFieldType {};
+                null_map_data[i] = 1;
                 continue;
             }
             if (!CastToDecimal::_from_float<typename FromDataType::FieldType,
@@ -892,6 +909,7 @@ public:
                         vec_from_data[i], vec_to_data[i], to_precision, to_scale, scale_multiplier,
                         min_result, max_result, params)) {
                 if (set_nullable) {
+                    vec_to_data[i] = ToFieldType {};
                     null_map_data[i] = 1;
                 } else {
                     return params.status;
@@ -911,8 +929,8 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* /*parent_null_map*/ = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
         return Status::RuntimeError(
                 "not support {} ",
                 cast_mode_type_to_string(CastMode, source_column.type, target_column.type));
@@ -925,19 +943,22 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         using FromFieldType = typename FromDataType::FieldType;
         using ToFieldType = typename ToDataType::FieldType;
         const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::RuntimeError("Illegal column {} of first argument of function cast",
-                                        named_from.column->get_name());
+                                        unwrapped_col.get_name());
         }
 
-        const auto& from_decimal_type = assert_cast<const FromDataType&>(*named_from.type);
+        const auto from_type = remove_nullable(named_from.type);
+        const auto& from_decimal_type = assert_cast<const FromDataType&>(*from_type);
         UInt32 from_precision = from_decimal_type.get_precision();
         UInt32 from_scale = from_decimal_type.get_scale();
         UInt32 from_original_precision = from_decimal_type.get_original_precision();
@@ -1005,7 +1026,11 @@ public:
                 [&](auto multiply_may_overflow, auto narrow_integral) {
                     for (size_t i = 0; i < size; i++) {
                         // Skip hidden payload of rows marked as null by the input null map.
-                        if (parent_null_map && parent_null_map[i]) {
+                        if (null_map && null_map[i]) {
+                            vec_to_data[i] = ToFieldType {};
+                            if (null_map_data) {
+                                null_map_data[i] = 1;
+                            }
                             continue;
                         }
                         if (!CastToDecimal::_from_decimal<FromFieldType, ToFieldType,
@@ -1014,6 +1039,7 @@ public:
                                     to_precision, to_scale, min_result, max_result, multiplier,
                                     params)) {
                             if (set_nullable) {
+                                vec_to_data[i] = ToFieldType {};
                                 null_map_data[i] = 1;
                             } else {
                                 return params.status;
@@ -1039,19 +1065,22 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         using FromFieldType = typename FromDataType::FieldType;
         using ToFieldType = typename ToDataType::FieldType;
         const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::RuntimeError("Illegal column {} of first argument of function cast",
-                                        named_from.column->get_name());
+                                        unwrapped_col.get_name());
         }
 
-        const auto& from_decimal_type = assert_cast<const FromDataType&>(*named_from.type);
+        const auto from_type = remove_nullable(named_from.type);
+        const auto& from_decimal_type = assert_cast<const FromDataType&>(*from_type);
         UInt32 from_precision = from_decimal_type.get_precision();
         UInt32 from_scale = from_decimal_type.get_scale();
 
@@ -1116,7 +1145,11 @@ public:
                 [&](auto multiply_may_overflow, auto narrow_integral) {
                     for (size_t i = 0; i < size; i++) {
                         // Skip hidden payload of rows marked as null by the input null map.
-                        if (parent_null_map && parent_null_map[i]) {
+                        if (null_map && null_map[i]) {
+                            vec_to_data[i] = ToFieldType {};
+                            if (null_map_data) {
+                                null_map_data[i] = 1;
+                            }
                             continue;
                         }
                         if (!CastToDecimal::_from_decimal<FromFieldType, ToFieldType,
@@ -1125,6 +1158,7 @@ public:
                                     to_precision, to_scale, min_result, max_result, multiplier,
                                     params)) {
                             if (set_nullable) {
+                                vec_to_data[i] = ToFieldType {};
                                 null_map_data[i] = 1;
                             } else {
                                 return params.status;

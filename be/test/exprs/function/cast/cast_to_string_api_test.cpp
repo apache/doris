@@ -43,16 +43,18 @@ TEST(CastToStringTest, NullableTimestampSkipsInvalidPayload) {
     input->insert_value(invalid);
     input->insert_value(valid);
     input->insert_value(invalid);
-    const NullMap null_map {0, 1, 0, 1};
-    ColumnPtr input_column = std::move(input);
+    const std::vector<UInt8> null_map = {0, 1, 0, 1};
+    auto null_col = ColumnUInt8::create();
+    null_col->get_data().assign(null_map.begin(), null_map.end());
+    ColumnPtr input_column = ColumnNullable::create(std::move(input), std::move(null_col));
 
     for (size_t rows : {0, 1, 2, 3, 4}) {
-        Block block {{input_column, std::make_shared<DataTypeTimeStampTz>(6), "input"},
-                     {nullptr, std::make_shared<DataTypeString>(), "result"}};
+        Block block {
+                {input_column, make_nullable(std::make_shared<DataTypeTimeStampTz>(6)), "input"},
+                {nullptr, std::make_shared<DataTypeString>(), "result"}};
         ASSERT_NO_THROW({
             ASSERT_TRUE(CastToStringFunction::execute_impl(nullptr, block.get_by_position(0),
-                                                           block.get_by_position(1), rows,
-                                                           null_map.data())
+                                                           block.get_by_position(1), rows)
                                 .ok());
         });
         const auto& result = assert_cast<const ColumnString&>(*block.get_by_position(1).column);
@@ -69,12 +71,14 @@ TEST(CastToStringTest, NonNullInvalidTimestampIsStillRejected) {
     invalid.unchecked_set_time(64251, 1, 1, 0, 0, 0);
     auto input = ColumnTimeStampTz::create();
     input->insert_value(invalid);
-    Block block {{std::move(input), std::make_shared<DataTypeTimeStampTz>(6), "input"},
+    auto null_col = ColumnUInt8::create();
+    null_col->get_data() = {0};
+    ColumnPtr nullable_input = ColumnNullable::create(std::move(input), std::move(null_col));
+    Block block {{std::move(nullable_input),
+                  make_nullable(std::make_shared<DataTypeTimeStampTz>(6)), "input"},
                  {nullptr, std::make_shared<DataTypeString>(), "result"}};
-    const NullMap null_map {0};
     EXPECT_THROW(static_cast<void>(CastToStringFunction::execute_impl(
-                         nullptr, block.get_by_position(0), block.get_by_position(1), 1,
-                         null_map.data())),
+                         nullptr, block.get_by_position(0), block.get_by_position(1), 1)),
                  Exception);
 }
 

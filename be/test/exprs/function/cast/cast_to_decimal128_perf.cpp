@@ -68,7 +68,7 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         {
             SCOPED_RAW_TIMER(&duration_ns);
             EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
-                           block.rows(), nullptr));
+                           block.rows()));
         }
         auto result = block.get_by_position(1).column;
         EXPECT_EQ(result->size(), orig_line_count * 10);
@@ -110,7 +110,7 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         {
             SCOPED_RAW_TIMER(&duration_ns);
             EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
-                           block.rows(), nullptr));
+                           block.rows()));
         }
 
         auto result = block.get_by_position(1).column;
@@ -167,7 +167,7 @@ struct FunctionCastToDecimalPerfTest : public FunctionCastTest {
         {
             SCOPED_RAW_TIMER(&duration_ns);
             EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
-                           block.rows(), nullptr));
+                           block.rows()));
         }
 
         auto result = block.get_by_position(1).column;

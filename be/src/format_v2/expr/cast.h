@@ -71,9 +71,8 @@ protected:
 private:
     Status _do_execute(VExprContext* context, const Block* block, const Selector* selector,
                        size_t count, ColumnPtr& result_column) const;
-    using CastExecutor =
-            std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
-                                 ColumnWithTypeAndName&, size_t, const NullMap::value_type*)>;
+    using CastExecutor = std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
+                                              ColumnWithTypeAndName&, size_t)>;
     std::string _expr_name;
     CastExecutor _cast_executor;
     RuntimeState* _runtime_state = nullptr;
