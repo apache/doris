@@ -21,10 +21,13 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.types.DataType;
 
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -51,6 +54,46 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
     /** Transient output-name suffix of the insert/delete polarity column for one side. */
     String polaritySlotName(boolean insertSide) {
         return insertSide ? INS_SLOT : DEL_SLOT;
+    }
+
+    /**
+     * Validates that the element type of an array-valued aggregate ({@code ARRAY_AGG} /
+     * {@code COLLECT_LIST}) can be persisted in the MV and merged by {@link ArrayExceptAll} during
+     * incremental apply.
+     *
+     * <p>Throw with the precise reason instead of returning {@code false}: returning {@code false}
+     * would surface only the registry's generic "unsupported aggregate for IVM" error, which
+     * misleadingly blames the aggregate function itself. This check also runs while
+     * {@code CREATE MATERIALIZED VIEW} analyzes the query, so {@code REFRESH INCREMENTAL} reports
+     * the exact cause at create time and {@code REFRESH AUTO} falls back to a regular async MV.
+     */
+    protected void validateSupportedElementType(AggregateFunction function, boolean allowLegacyTypes) {
+        DataType elemType = function.child(0).getDataType();
+        // Reject element types that cannot be persisted or merged in the IVM apply stage:
+        // 1. Types unsupported by array_except_all (e.g., complex types, JSON, VARIANT, BITMAP, HLL).
+        // 2. NullType: ArrayFunctionUtils accepts NullType pre-coercion, but IVM cannot persist
+        //    untyped ARRAY<NULL> (MTMVPlanUtil rewrites NullType on visible columns).
+        // 3. TimeV2Type: OLAP storage does not support persisting ARRAY<TIME>.
+        // 4. Legacy v1/v2 types (DATEV1, DATETIMEV1, DECIMALV2): MTMVPlanUtil converts persisted MV
+        //    columns to v2/v3 via DataType.conversion() while appendApplyExpressions merges delta
+        //    arrays without casts, and explicit NOT_CONVERSION legacy types are not supported.
+        //    During COMPLETE/PARTITIONS/NORMALIZE rebuilds of an existing IVM, legacy types are
+        //    allowed so toggling enable_date_conversion / enable_decimal_conversion does not break
+        //    full rebuilds where BindSink and rewriteIvmHiddenOutput coerce visible and hidden
+        //    columns to the stored MV column types.
+        boolean isLegacyType = elemType.isDateType()
+                || elemType.isDateTimeType()
+                || elemType.isDecimalV2Type();
+        if (!ArrayExceptAll.supportsElementType(elemType)
+                || elemType.isNullType()
+                || elemType.isTimeType()
+                || (!allowLegacyTypes && isLegacyType)) {
+            throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
+                    "IVM: " + function.getName().toUpperCase(Locale.ROOT)
+                            + " over element type " + elemType.toSql()
+                            + " is not incrementally maintainable: "
+                            + function.toSql());
+        }
     }
 
     @Override

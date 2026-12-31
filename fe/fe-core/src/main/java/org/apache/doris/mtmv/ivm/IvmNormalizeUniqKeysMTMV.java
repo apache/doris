@@ -883,6 +883,13 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // skips them, which only stays aligned when they trail every other column.
         List<NamedExpression> internalAggOutputs = new ArrayList<>();
 
+        // Legacy v1/v2 element types (DATE/DATETIME/DECIMALV2) are rejected at CREATE and
+        // INCREMENTAL time, but allowed during COMPLETE/PARTITIONS/NORMALIZE rebuilds of an
+        // existing IVM so toggling enable_date_conversion / enable_decimal_conversion does not
+        // block full rebuilds where BindSink and rewriteIvmHiddenOutput coerce visible and hidden
+        // columns to the stored MV types.
+        boolean allowLegacyTypes = !ivmRewriteContext.isCreate() && !ivmRewriteContext.isIncrementalRefresh();
+
         // Pass 1: register every visible aggregate output into the unified column pool, so a later
         // target can reuse an existing visible column as its hidden state (e.g. AVG(x) reuses the
         // visible SUM(x) column) instead of creating a duplicate hidden column.
@@ -892,7 +899,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             Expression arg = (func instanceof Count && ((Count) func).isCountStar())
                     ? null : func.child(0);
             aggColumnPool.putIfAbsent(
-                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func), arg),
+                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func, allowLegacyTypes), arg),
                     aggAliases.get(i).toSlot());
         }
 
@@ -907,7 +914,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // function, so adding a new aggregate function should only require a new processor registration.
             IvmAggTargetSpec aggTargetSpec = aggFunctionRegistry.buildTargetSpec(
                     i, aggFunc, origAlias, aggColumnPool, hiddenAggOutputs, internalAggOutputs,
-                    minMaxTopK);
+                    minMaxTopK, allowLegacyTypes);
             aggTargetSpecs.add(aggTargetSpec);
             aggTargets.add(aggTargetSpec.toPlaceholderTarget());
         }
@@ -1319,6 +1326,15 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // projects through, or a carrier another target needed for this same state.
             return projected.toSlot();
         }
+        // When rewriteIvmHiddenOutput wraps a hidden carrier in a Cast (e.g., legacy ARRAY<DATE> ->
+        // stored ARRAY<DATEV2> on COMPLETE rebuild), findProjectedKey misses the Cast alias; reuse
+        // findProjectedStateThroughCast before materializing another carrier.
+        if (IvmUtil.isIvmHiddenColumn(stateSlot.getName())) {
+            projected = findProjectedStateThroughCast(outputs, stateSlot);
+            if (projected != null) {
+                return projected.toSlot();
+            }
+        }
         return materializeStateCarrier(outputs, stateSlot, aggMeta);
     }
 
@@ -1413,8 +1429,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
             rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), ivmHiddenSlot.getExprId());
-            return new Alias(alias.getExprId(), ImmutableList.of(ivmHiddenSlot), alias.getName(),
-                    alias.getQualifier(), alias.isNameFromChild());
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
+                alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                 "IVM normalization error: unsupported hidden output expression: "
