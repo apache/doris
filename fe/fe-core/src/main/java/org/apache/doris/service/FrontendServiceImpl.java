@@ -4893,15 +4893,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             long expectedPartitionNum = (long) partitionNum + newPartitionNum;
             int autoPartitionLimit = Config.max_auto_partition_num;
             if (expectedPartitionNum > autoPartitionLimit) {
-                // At the limit, a legacy name for the same range does not count as a new partition.
-                for (Map.Entry<String, Range<PartitionKey>> entry : requestedRanges.entrySet()) {
-                    if (!olapTable.checkPartitionNameExist(entry.getKey())
-                            && findAutoPartitionByRange(olapTable, partitionInfo, entry.getValue()) != null) {
-                        expectedPartitionNum--;
-                    }
-                }
-            }
-            if (expectedPartitionNum > autoPartitionLimit) {
                 String errorMessage = String.format(
                         "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
                         expectedPartitionNum, autoPartitionLimit);
@@ -4915,28 +4906,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             olapTable.readUnlock();
         }
 
-        Map<String, String> legacyPartitionNames = new HashMap<>();
-        for (Map.Entry<String, AddPartitionOp> entry : addPartitionClauseMap.entrySet()) {
+        for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
             try {
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), entry.getValue(),
-                        false, 0, true, null, true);
+                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
             } catch (DdlException e) {
-                Range<PartitionKey> requestedRange = requestedRanges.get(entry.getKey());
-                if (requestedRange != null) {
-                    olapTable.readLock();
-                    try {
-                        // A stale writer may still request a range published under a legacy or manual name.
-                        if (olapTable.getPartition(entry.getKey()) == null) {
-                            Partition existing = findAutoPartitionByRange(olapTable, partitionInfo, requestedRange);
-                            if (existing != null) {
-                                legacyPartitionNames.put(entry.getKey(), existing.getName());
-                                continue;
-                            }
-                        }
-                    } finally {
-                        olapTable.readUnlock();
-                    }
-                }
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(
                         Lists.newArrayList(String.format("create partition failed. error:%s", e.getMessage())));
@@ -4983,14 +4956,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable, addPartitionClauseMap.keySet(),
                             loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
                 } else {
-                    Set<Long> partitionIds = Sets.newHashSet();
                     for (Map.Entry<String, Range<PartitionKey>> entry : requestedRanges.entrySet()) {
                         String partitionName = entry.getKey();
                         Partition partition = olapTable.getPartition(partitionName);
-                        if (partition == null && legacyPartitionNames.containsKey(partitionName)) {
-                            partitionName = legacyPartitionNames.get(partitionName);
-                            partition = olapTable.getPartition(partitionName);
-                        }
                         if (partition == null) {
                             throw new DdlException(String.format("partition %s was dropped concurrently "
                                     + "while building auto partition result, please retry", partitionName));
@@ -4999,11 +4967,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         if (item != null && !entry.getValue().equals(item.getItems())) {
                             throw new DdlException("Partition " + partitionName + " exists with a different range");
                         }
-                        if (partitionIds.add(partition.getId())) {
-                            partitionSnapshots.add(snapshotPartitionResult(partitionInfo,
-                                    partitionInfo.getPartitionColumns().size(), partition, partitionName,
-                                    loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
-                        }
+                        partitionSnapshots.add(snapshotPartitionResult(partitionInfo,
+                                partitionInfo.getPartitionColumns().size(), partition, partitionName,
+                                loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
                     }
                 }
             } catch (UserException ex) {
@@ -5520,17 +5486,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             return location;
         }
-    }
-
-    // Caller holds the table read lock. Only visible partitions with both boundaries equal can be reused.
-    private static Partition findAutoPartitionByRange(OlapTable table, PartitionInfo partitionInfo,
-            Range<PartitionKey> requestedRange) {
-        for (Map.Entry<Long, PartitionItem> entry : partitionInfo.getIdToItem(false).entrySet()) {
-            if (requestedRange.equals(entry.getValue().getItems())) {
-                return table.getPartition(entry.getKey());
-            }
-        }
-        return null;
     }
 
     private static List<PartitionResultSnapshot> snapshotPartitionResultsByName(OlapTable olapTable,

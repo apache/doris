@@ -107,7 +107,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -634,15 +633,19 @@ public class FrontendServiceImplTest extends TestWithFeService {
         Assertions.assertNotNull(p20230807);
         Assertions.assertEquals(p20230807.getId(), partition.getPartitions().get(0).getId());
 
+        for (String startTime : List.of("2023-08-09 00:00:00", "2023-08-08 00:00:00")) {
+            TCreatePartitionResult conflict = impl.createPartition(createPartitionRequest(db, table, startTime));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, conflict.getStatus().getStatusCode(), startTime);
+            Assertions.assertTrue(conflict.getStatus().getErrorMsgs().get(0).contains("is intersected with range"));
+        }
+
         int oldLimit = Config.max_auto_partition_num;
         try {
             Config.max_auto_partition_num = table.getPartitionNum();
-            TCreatePartitionResult legacyResult = impl.createPartition(
+            TCreatePartitionResult atLimit = impl.createPartition(
                     createPartitionRequest(db, table, "2023-08-08 00:00:00", "2023-08-09 00:00:00"));
-            Assertions.assertEquals(TStatusCode.OK, legacyResult.getStatus().getStatusCode());
-            Assertions.assertEquals(Set.of(table.getPartition("p20230808000000").getId(),
-                            table.getPartition("manual_partition").getId()),
-                    legacyResult.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, atLimit.getStatus().getStatusCode());
+            Assertions.assertTrue(atLimit.getStatus().getErrorMsgs().get(0).contains("max_auto_partition_num"));
             Assertions.assertEquals(Config.max_auto_partition_num, table.getPartitionNum());
         } finally {
             Config.max_auto_partition_num = oldLimit;

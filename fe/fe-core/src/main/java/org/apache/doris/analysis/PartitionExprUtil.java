@@ -317,10 +317,29 @@ public class PartitionExprUtil {
                     break;
             }
         }
-        // Keep second precision for other expressions, and for week and quarter where the
-        // scalar auto_partition_name function does not support naming those units.
+        return formatLegacyRangePartitionName(start);
+    }
+
+    private static String formatLegacyRangePartitionName(LocalDateTime start) {
         return String.format(DATETIME_NAME_FORMATTER, start.getYear(), start.getMonthValue(),
                 start.getDayOfMonth(), start.getHour(), start.getMinute(), start.getSecond());
+    }
+
+    public static String getShortRangePartitionNameForLegacyName(String legacyName, LiteralExpr lowerBound,
+            FunctionIntervalInfo intervalInfo) {
+        LocalDateTime start;
+        if (lowerBound instanceof DateLiteral) {
+            start = ((DateLiteral) lowerBound).getTimeFormatter();
+        } else if (lowerBound instanceof TimeStampNsLiteral) {
+            start = ((TimeStampNsLiteral) lowerBound).toLocalDateTime();
+        } else {
+            return null;
+        }
+        if (!legacyName.equals("p" + formatLegacyRangePartitionName(start))) {
+            return null;
+        }
+        String shortName = "p" + formatRangePartitionName(start, intervalInfo);
+        return shortName.equals(legacyName) ? null : shortName;
     }
 
     private static LocalDateTime dateTrunc(LocalDateTime value, String timeUnit) throws AnalysisException {
