@@ -17,6 +17,8 @@
 
 package org.apache.doris.common;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.TextFormat;
 import org.apache.logging.log4j.core.Layout;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.config.Node;
@@ -44,75 +46,81 @@ public class LogUtils {
         return (cloudUniqueId == null || cloudUniqueId.isEmpty()) ? cloudUniqueId : CLOUD_UNIQUE_ID_MASK;
     }
 
-    public static String maskCloudUniqueIdInLog(Object obj) {
+    // Render MetaService protobufs and collections for logging without changing the RPC objects.
+    public static String maskMetaServiceLog(Object obj) {
         if (obj == null) {
             return null;
         }
         String text = obj.toString();
-        int pos = findNextCloudUniqueIdKey(text, 0);
-        if (pos < 0) {
-            return text;
-        }
-
         int len = text.length();
         StringBuilder sb = null;
         int copied = 0;
-        while (pos >= 0) {
-            int keyEnd = pos + (text.startsWith("cloud_unique_id", pos) ? 15 : 13);
-            if (keyEnd < len && text.charAt(keyEnd) == 's') {
+        for (int pos = 0; pos < len; pos++) {
+            boolean credential = text.startsWith("ak", pos) || text.startsWith("sk", pos);
+            int keyEnd;
+            if (credential) {
+                // Match whole field names, not suffixes such as "task".
+                if (pos > 0 && Character.isJavaIdentifierPart(text.charAt(pos - 1))) {
+                    continue;
+                }
+                keyEnd = pos + 2;
+            } else if (text.startsWith("cloud_unique_id", pos)) {
+                keyEnd = pos + "cloud_unique_id".length();
+            } else if (text.startsWith("cloudUniqueId", pos)) {
+                keyEnd = pos + "cloudUniqueId".length();
+            } else {
+                continue;
+            }
+            if (!credential && keyEnd < len && text.charAt(keyEnd) == 's') {
                 keyEnd++;
             }
 
-            int valueQuoteStart = -1;
-            int p = skipWhitespace(text, keyEnd);
-            if (p < len && text.charAt(p) == ':') {
-                p = skipWhitespace(text, p + 1);
-                if (p < len && text.charAt(p) == '"') {
-                    valueQuoteStart = p;
+            // Protobuf maps render as key: "field" value: "...".
+            if (pos > 0 && text.charAt(pos - 1) == '"' && keyEnd < len && text.charAt(keyEnd) == '"') {
+                int value = skipWhitespace(text, keyEnd + 1);
+                if (!text.startsWith("value", value)) {
+                    continue;
                 }
-            } else if (pos > 0 && text.charAt(pos - 1) == '"'
-                    && keyEnd < len && text.charAt(keyEnd) == '"') {
-                p = skipWhitespace(text, keyEnd + 1);
-                if (text.startsWith("value", p)) {
-                    p = skipWhitespace(text, p + 5);
-                    if (p < len && text.charAt(p) == ':') {
-                        p = skipWhitespace(text, p + 1);
-                        if (p < len && text.charAt(p) == '"') {
-                            valueQuoteStart = p;
-                        }
-                    }
-                }
+                keyEnd = value + 5;
             }
-
-            if (valueQuoteStart >= 0) {
-                int endQuote = findClosingQuote(text, valueQuoteStart + 1);
-                if (endQuote > valueQuoteStart + 1) {
-                    if (sb == null) {
-                        sb = new StringBuilder(len);
-                    }
-                    sb.append(text, copied, valueQuoteStart + 1).append(CLOUD_UNIQUE_ID_MASK);
-                    copied = endQuote;
-                }
-                pos = findNextCloudUniqueIdKey(text, endQuote >= 0 ? endQuote + 1 : valueQuoteStart + 1);
-            } else {
-                pos = findNextCloudUniqueIdKey(text, keyEnd);
+            int colon = skipWhitespace(text, keyEnd);
+            if (colon >= len || text.charAt(colon) != ':') {
+                continue;
             }
+            int quote = skipWhitespace(text, colon + 1);
+            if (quote >= len || text.charAt(quote) != '"') {
+                continue;
+            }
+            int end = findClosingQuote(text, quote + 1);
+            if (end <= quote + 1) {
+                continue;
+            }
+            if (sb == null) {
+                sb = new StringBuilder(len);
+            }
+            sb.append(text, copied, quote + 1);
+            sb.append(credential ? maskAkSk(text.substring(quote + 1, end)) : CLOUD_UNIQUE_ID_MASK);
+            copied = end;
+            pos = end;
         }
-
-        if (sb == null) {
-            return text;
-        }
-        sb.append(text, copied, len);
-        return sb.toString();
+        return sb == null ? text : sb.append(text, copied, len).toString();
     }
 
-    private static int findNextCloudUniqueIdKey(String text, int from) {
-        for (int pos = text.indexOf("cloud", from); pos >= 0; pos = text.indexOf("cloud", pos + 1)) {
-            if (text.startsWith("cloud_unique_id", pos) || text.startsWith("cloudUniqueId", pos)) {
-                return pos;
+    private static String maskAkSk(String value) {
+        // Apply the storage vault mask to the original characters, not their protobuf escapes.
+        boolean escaped = value.indexOf('\\') >= 0;
+        if (escaped) {
+            try {
+                value = TextFormat.unescapeBytes(value).toStringUtf8();
+            } catch (TextFormat.InvalidEscapeSequenceException e) {
+                return CLOUD_UNIQUE_ID_MASK;
             }
         }
-        return -1;
+        int len = value.length();
+        int keep = len > 6 ? 6 : Math.max(0, len - 2);
+        int left = (len - keep) / 2;
+        String masked = "x".repeat(left) + value.substring(left, left + keep) + "x".repeat(len - keep - left);
+        return escaped ? TextFormat.escapeBytes(ByteString.copyFromUtf8(masked)) : masked;
     }
 
     private static int skipWhitespace(String text, int index) {

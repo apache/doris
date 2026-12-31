@@ -234,12 +234,12 @@ public class CloudEnv extends Env {
                 LOG.warn("failed to get cloud cluster due to incomplete response, "
                         + "cloud_unique_id={}, clusterId={}, response={}",
                         LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                        LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskMetaServiceLog(response));
             }
             return null;
         }
         if (LOG.isInfoEnabled()) {
-            LOG.info("get cluster response from meta service {}", LogUtils.maskCloudUniqueIdInLog(response));
+            LOG.info("get cluster response from meta service {}", LogUtils.maskMetaServiceLog(response));
         }
         // Note: get_cluster interface cluster(option -> repeated), so it has at least one cluster.
         if (response.getClusterCount() == 0) {
@@ -247,7 +247,7 @@ public class CloudEnv extends Env {
                 LOG.warn("meta service error , return cluster zero, plz check it, "
                         + "cloud_unique_id={}, clusterId={}, response={}",
                         LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                        LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskMetaServiceLog(response));
             }
             return null;
         }

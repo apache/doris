@@ -1089,7 +1089,7 @@ public class CloudInternalCatalog extends InternalCatalog {
         Preconditions.checkState(createTabletsReq.hasDbId(), "createTabletsReq must set dbId");
         if (LOG.isDebugEnabled()) {
             LOG.debug("send create tablets rpc, createTabletsReq: {}",
-                    LogUtils.maskCloudUniqueIdInLog(createTabletsReq));
+                    LogUtils.maskMetaServiceLog(createTabletsReq));
         }
         Cloud.CreateTabletsResponse response = null;
         int tryTimes = 0;

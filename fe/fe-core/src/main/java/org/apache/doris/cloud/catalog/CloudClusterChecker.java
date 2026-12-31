@@ -111,7 +111,7 @@ public class CloudClusterChecker extends MasterDaemon {
                     String addr = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                     if (Strings.isNullOrEmpty(addr)) {
                         if (LOG.isWarnEnabled()) {
-                            LOG.warn("cant get valid add from ms {}", LogUtils.maskCloudUniqueIdInLog(node));
+                            LOG.warn("cant get valid add from ms {}", LogUtils.maskMetaServiceLog(node));
                         }
                         continue;
                     }
@@ -179,7 +179,7 @@ public class CloudClusterChecker extends MasterDaemon {
             String addr = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
             if (Strings.isNullOrEmpty(addr)) {
                 if (LOG.isWarnEnabled()) {
-                    LOG.warn("cant get valid add from ms {}", LogUtils.maskCloudUniqueIdInLog(node));
+                    LOG.warn("cant get valid add from ms {}", LogUtils.maskMetaServiceLog(node));
                 }
                 continue;
             }
@@ -307,7 +307,7 @@ public class CloudClusterChecker extends MasterDaemon {
             if (cp == null) {
                 if (LOG.isWarnEnabled()) {
                     LOG.warn("can't get cid {} info, and local cluster info {}, remote cluster info {}",
-                            cid, clusterIdToBackend, LogUtils.maskCloudUniqueIdInLog(remoteClusterIdToPB));
+                            cid, clusterIdToBackend, LogUtils.maskMetaServiceLog(remoteClusterIdToPB));
                 }
                 continue;
             }
@@ -370,7 +370,7 @@ public class CloudClusterChecker extends MasterDaemon {
                         String addr = Config.enable_fqdn_mode ? pb.getHost() : pb.getIp();
                         if (Strings.isNullOrEmpty(addr)) {
                             if (LOG.isWarnEnabled()) {
-                                LOG.warn("cant get valid add from ms {}", LogUtils.maskCloudUniqueIdInLog(pb));
+                                LOG.warn("cant get valid add from ms {}", LogUtils.maskMetaServiceLog(pb));
                             }
                             return "";
                         }
@@ -395,7 +395,7 @@ public class CloudClusterChecker extends MasterDaemon {
                     String host = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                     if (Strings.isNullOrEmpty(host)) {
                         if (LOG.isWarnEnabled()) {
-                            LOG.warn("cant get valid add from ms {}", LogUtils.maskCloudUniqueIdInLog(node));
+                            LOG.warn("cant get valid add from ms {}", LogUtils.maskMetaServiceLog(node));
                         }
                         continue;
                     }
@@ -426,7 +426,7 @@ public class CloudClusterChecker extends MasterDaemon {
 
             if (LOG.isDebugEnabled()) {
                 LOG.debug("cluster_id: {}, diffBackends nodes: {}, current: {}, toAdd: {}, toDel: {}",
-                        cid, LogUtils.maskCloudUniqueIdInLog(expectedBes), currentBes, toAdd, toDel);
+                        cid, LogUtils.maskMetaServiceLog(expectedBes), currentBes, toAdd, toDel);
             }
             if (toAdd.isEmpty() && toDel.isEmpty()) {
                 if (LOG.isDebugEnabled()) {
@@ -497,7 +497,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 LOG.warn("failed to get cloud cluster due to incomplete response, "
                         + "cloud_unique_id={}, clusterId={}, response={}",
                         LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                        LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskMetaServiceLog(response));
             }
             return;
         }
@@ -507,7 +507,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 LOG.warn("meta service error , return cluster zero, plz check it, "
                         + "cloud_unique_id={}, clusterId={}, response={}",
                         LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                        LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskMetaServiceLog(response));
             }
             return;
         }
@@ -515,7 +515,7 @@ public class CloudClusterChecker extends MasterDaemon {
         ClusterPB cpb = response.getCluster(0);
         if (LOG.isDebugEnabled()) {
             LOG.debug("get cloud cluster, clusterId={} nodes={}",
-                    Config.cloud_sql_server_cluster_id, LogUtils.maskCloudUniqueIdInLog(cpb.getNodesList()));
+                    Config.cloud_sql_server_cluster_id, LogUtils.maskMetaServiceLog(cpb.getNodesList()));
         }
         List<Frontend> currentFollowers = Env.getCurrentEnv().getFrontends(FrontendNodeType.FOLLOWER);
         List<Frontend> currentObservers = Env.getCurrentEnv().getFrontends(FrontendNodeType.OBSERVER);
@@ -554,7 +554,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 String host = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                 if (Strings.isNullOrEmpty(host)) {
                     if (LOG.isWarnEnabled()) {
-                        LOG.warn("cant get valid add from ms {}", LogUtils.maskCloudUniqueIdInLog(node));
+                        LOG.warn("cant get valid add from ms {}", LogUtils.maskMetaServiceLog(node));
                     }
                     continue;
                 }
@@ -576,7 +576,7 @@ public class CloudClusterChecker extends MasterDaemon {
         });
         if (LOG.isInfoEnabled()) {
             LOG.info("diffFrontends nodes: {}, current: {}, toAdd: {}, toDel: {}, enable auto start: {}",
-                    LogUtils.maskCloudUniqueIdInLog(expectedFes), currentFes, toAdd, toDel,
+                    LogUtils.maskMetaServiceLog(expectedFes), currentFes, toAdd, toDel,
                     Config.enable_auto_start_for_cloud_cluster);
         }
         if (toAdd.isEmpty() && toDel.isEmpty()) {
@@ -608,7 +608,7 @@ public class CloudClusterChecker extends MasterDaemon {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("failed to get cloud cluster due to incomplete response, "
                         + "cloud_unique_id={}, response={}",
-                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), LogUtils.maskMetaServiceLog(response));
             }
             return;
         }
@@ -632,7 +632,7 @@ public class CloudClusterChecker extends MasterDaemon {
             if (remoteClusterIdToPB.keySet().size() != clusterIdToBackend.keySet().size()) {
                 if (LOG.isWarnEnabled()) {
                     LOG.warn("impossible cluster id size not match, check it local {}, remote {}",
-                            clusterIdToBackend, LogUtils.maskCloudUniqueIdInLog(remoteClusterIdToPB));
+                            clusterIdToBackend, LogUtils.maskMetaServiceLog(remoteClusterIdToPB));
                 }
             }
             // clusterID local == remote, diff nodes

@@ -101,7 +101,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("failed to get cloud instance due to incomplete response, "
                         + "cloud_unique_id={}, response={}",
-                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), LogUtils.maskCloudUniqueIdInLog(response));
+                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), LogUtils.maskMetaServiceLog(response));
             }
             return false;
         }
@@ -148,7 +148,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                 if (LOG.isInfoEnabled()) {
                     LOG.info("found compute cluster {} in ms, but not in fe mem, "
                             + "it may be wait cluster checker to sync, ignore it",
-                            LogUtils.maskCloudUniqueIdInLog(computeClusterInMs));
+                            LogUtils.maskMetaServiceLog(computeClusterInMs));
                 }
             } else {
                 // exist compute group, resync properties from the authoritative MS snapshot
@@ -162,7 +162,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         for (Cloud.ClusterPB cluster : clusters) {
             if (!cluster.hasType()) {
                 if (LOG.isWarnEnabled()) {
-                    LOG.warn("found a cluster {} which has no type", LogUtils.maskCloudUniqueIdInLog(cluster));
+                    LOG.warn("found a cluster {} which has no type", LogUtils.maskMetaServiceLog(cluster));
                 }
                 continue;
             }
@@ -203,7 +203,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                 if (virtualGroupInFe == null) {
                     if (LOG.isInfoEnabled()) {
                         LOG.info("virtual compute can not find virtual group {} after handle, may be a empty vcg",
-                                LogUtils.maskCloudUniqueIdInLog(virtualGroupInMs));
+                                LogUtils.maskMetaServiceLog(virtualGroupInMs));
                     }
                     continue;
                 }
@@ -287,7 +287,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         if (!virtualGroupInMs.hasClusterPolicy()) {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("virtual compute err, clusterName {}, no cluster policy {}",
-                        virtualGroupInFe.getName(), LogUtils.maskCloudUniqueIdInLog(virtualGroupInMs));
+                        virtualGroupInFe.getName(), LogUtils.maskMetaServiceLog(virtualGroupInMs));
             }
             return;
         }
@@ -396,7 +396,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
     private boolean isClusterPolicyValid(Cloud.ClusterPB cluster) {
         if (!cluster.hasClusterPolicy()) {
             if (LOG.isWarnEnabled()) {
-                LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskCloudUniqueIdInLog(cluster));
+                LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskMetaServiceLog(cluster));
             }
         }
         if (!cluster.getClusterPolicy().hasType()
@@ -407,7 +407,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         if (cluster.getClusterPolicy().getStandbyClusterNamesList().size() != 1) {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("virtual compute err, current just support one Standby compute group policy ActiveStandby,"
-                        + " verbose {}", LogUtils.maskCloudUniqueIdInLog(cluster));
+                        + " verbose {}", LogUtils.maskMetaServiceLog(cluster));
             }
             return false;
         }
@@ -506,7 +506,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         if (subComputeGroups.isEmpty()) {
             if (LOG.isInfoEnabled()) {
                 LOG.info("found virtual cluster {} which has no sub clusters, skip empty virtual cluster",
-                        LogUtils.maskCloudUniqueIdInLog(cluster));
+                        LogUtils.maskMetaServiceLog(cluster));
             }
             return false;
         }
@@ -516,21 +516,21 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         }
         if (!cluster.hasClusterPolicy()) {
             if (LOG.isWarnEnabled()) {
-                LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskCloudUniqueIdInLog(cluster));
+                LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskMetaServiceLog(cluster));
             }
             return false;
         }
         if (!cluster.getClusterPolicy().hasActiveClusterName()) {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("virtual compute err, active cluster empty in ms {}",
-                        LogUtils.maskCloudUniqueIdInLog(cluster));
+                        LogUtils.maskMetaServiceLog(cluster));
             }
             return false;
         }
         if (cluster.getClusterPolicy().getStandbyClusterNamesList().size() != 1) {
             if (LOG.isWarnEnabled()) {
                 LOG.warn("virtual compute err, standby cluster size not eq 1 in ms {}",
-                        LogUtils.maskCloudUniqueIdInLog(cluster));
+                        LogUtils.maskMetaServiceLog(cluster));
             }
             return false;
         }

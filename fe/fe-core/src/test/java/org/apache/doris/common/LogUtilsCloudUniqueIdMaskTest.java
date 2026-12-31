@@ -74,10 +74,10 @@ public class LogUtilsCloudUniqueIdMaskTest {
 
     @Test
     public void testMaskCloudUniqueIdInProtoLogs() {
-        Assertions.assertNull(LogUtils.maskCloudUniqueIdInLog(null));
+        Assertions.assertNull(LogUtils.maskMetaServiceLog(null));
 
         Cloud.NodeInfoPB node = buildNode();
-        String maskedNode = LogUtils.maskCloudUniqueIdInLog(node);
+        String maskedNode = LogUtils.maskMetaServiceLog(node);
         Assertions.assertFalse(maskedNode.contains(SECRET_UID));
         Assertions.assertFalse(maskedNode.contains(PREV_SECRET_UID));
         Assertions.assertTrue(maskedNode.contains("cloud_unique_id: \"******\""));
@@ -92,34 +92,34 @@ public class LogUtilsCloudUniqueIdMaskTest {
                 .setCloudUniqueId("")
                 .setIp("10.0.0.9")
                 .build();
-        String maskedEmptyNode = LogUtils.maskCloudUniqueIdInLog(emptyUidNode);
+        String maskedEmptyNode = LogUtils.maskMetaServiceLog(emptyUidNode);
         Assertions.assertTrue(maskedEmptyNode.contains("cloud_unique_id: \"\""));
         Assertions.assertFalse(maskedEmptyNode.contains("******"));
 
         String plain = "cluster_id: \"cid-1\"";
-        Assertions.assertSame(plain, LogUtils.maskCloudUniqueIdInLog(plain));
+        Assertions.assertSame(plain, LogUtils.maskMetaServiceLog(plain));
 
         String escaped = "cloud_unique_id: \"1:inst:\\\"quoted\\\"\\end\" ip: \"1.2.3.4\"";
         Assertions.assertEquals("cloud_unique_id: \"******\" ip: \"1.2.3.4\"",
-                LogUtils.maskCloudUniqueIdInLog(escaped));
+                LogUtils.maskMetaServiceLog(escaped));
 
         // A field label at the end of the description must not hide the next node's ID from the scanner.
         Cloud.ClusterPB cluster = buildCluster().toBuilder().setDesc("Node attribute: cloud_unique_id:").build();
-        String maskedCluster = LogUtils.maskCloudUniqueIdInLog(cluster);
+        String maskedCluster = LogUtils.maskMetaServiceLog(cluster);
         Assertions.assertTrue(maskedCluster.contains(cluster.getDesc()));
         Assertions.assertFalse(maskedCluster.contains(SECRET_UID));
         Assertions.assertFalse(maskedCluster.contains(PREV_SECRET_UID));
         Assertions.assertTrue(maskedCluster.contains("keep_val"));
         Assertions.assertTrue(maskedCluster.contains("value: \"******\""));
 
-        String maskedClusterMap = LogUtils.maskCloudUniqueIdInLog(Collections.singletonMap("cid-1", cluster));
+        String maskedClusterMap = LogUtils.maskMetaServiceLog(Collections.singletonMap("cid-1", cluster));
         Assertions.assertFalse(maskedClusterMap.contains(SECRET_UID));
         Assertions.assertTrue(maskedClusterMap.contains("******"));
 
         Cloud.GetClusterResponse clusterResp = Cloud.GetClusterResponse.newBuilder()
                 .addCluster(cluster)
                 .build();
-        String maskedClusterResp = LogUtils.maskCloudUniqueIdInLog(clusterResp);
+        String maskedClusterResp = LogUtils.maskMetaServiceLog(clusterResp);
         Assertions.assertFalse(maskedClusterResp.contains(SECRET_UID));
         Assertions.assertTrue(maskedClusterResp.contains("cloud_unique_id: \"******\""));
 
@@ -127,7 +127,7 @@ public class LogUtilsCloudUniqueIdMaskTest {
                 .setCloudUniqueId(SECRET_UID)
                 .setRequestIp("10.0.0.2")
                 .build();
-        String maskedInstReq = LogUtils.maskCloudUniqueIdInLog(instReq);
+        String maskedInstReq = LogUtils.maskMetaServiceLog(instReq);
         Assertions.assertFalse(maskedInstReq.contains(SECRET_UID));
         Assertions.assertTrue(maskedInstReq.contains("cloud_unique_id: \"******\""));
 
@@ -137,7 +137,7 @@ public class LogUtilsCloudUniqueIdMaskTest {
                         .addClusters(cluster)
                         .build())
                 .build();
-        String maskedInstResp = LogUtils.maskCloudUniqueIdInLog(instResp);
+        String maskedInstResp = LogUtils.maskMetaServiceLog(instResp);
         Assertions.assertFalse(maskedInstResp.contains(SECRET_UID));
         Assertions.assertTrue(maskedInstResp.contains("inst-123"));
 
@@ -145,18 +145,36 @@ public class LogUtilsCloudUniqueIdMaskTest {
                 .setCloudUniqueId(SECRET_UID)
                 .setCluster(cluster)
                 .build();
-        String maskedAlterReq = LogUtils.maskCloudUniqueIdInLog(alterReq);
+        String maskedAlterReq = LogUtils.maskMetaServiceLog(alterReq);
         Assertions.assertFalse(maskedAlterReq.contains(SECRET_UID));
         Assertions.assertTrue(maskedAlterReq.contains("cloud_unique_id: \"******\""));
+    }
+
+    @Test
+    public void testMaskMetaServiceCredentials() {
+        Cloud.ObjectStoreInfoPB info = Cloud.ObjectStoreInfoPB.newBuilder()
+                .setAk("abcdefg").setSk("a\"bc\\defg").build();
+        Cloud.ObjectStoreInfoPB expected = info.toBuilder().setAk("abcdefx").setSk("x\"bc\\dexx").build();
+        Assertions.assertEquals(expected.toString(), LogUtils.maskMetaServiceLog(info));
+        Assertions.assertEquals("abcdefg", info.getAk());
+        Assertions.assertEquals("a\"bc\\defg", info.getSk());
+
+        String shortKeys = "ak: \"\" sk: \"a\" ak: \"ab\" sk: \"abcdef\"";
+        Assertions.assertEquals("ak: \"\" sk: \"x\" ak: \"xx\" sk: \"xbcdex\"",
+                LogUtils.maskMetaServiceLog(shortKeys));
+        Assertions.assertEquals("key: \"ak\" value: \"x2x\"",
+                LogUtils.maskMetaServiceLog("key: \"ak\" value: \"123\""));
+        String unrelated = "task: \"keep\" mask: \"keep\" ak_id: \"keep\"";
+        Assertions.assertSame(unrelated, LogUtils.maskMetaServiceLog(unrelated));
     }
 
     @Test
     public void testRepeatedCloudUniqueIds() {
         String nodes = "nodes { cloud_unique_id: \"uid\" }\n".repeat(4096);
         String masked = "nodes { cloud_unique_id: \"******\" }\n".repeat(4096);
-        Assertions.assertEquals(masked, LogUtils.maskCloudUniqueIdInLog(nodes));
+        Assertions.assertEquals(masked, LogUtils.maskMetaServiceLog(nodes));
         Assertions.assertEquals(masked + "cloudUniqueIds: \"******\"\ncloud_unique_ids: \"\"",
-                LogUtils.maskCloudUniqueIdInLog(nodes + "cloudUniqueIds: \"other\"\ncloud_unique_ids: \"\""));
+                LogUtils.maskMetaServiceLog(nodes + "cloudUniqueIds: \"other\"\ncloud_unique_ids: \"\""));
     }
 
     @Test
@@ -202,6 +220,7 @@ public class LogUtilsCloudUniqueIdMaskTest {
                                 .build())
                         .setInstance(Cloud.InstanceInfoPB.newBuilder()
                                 .setInstanceId("inst-123")
+                                .addObjInfo(Cloud.ObjectStoreInfoPB.newBuilder().setAk("abcdefgh").setSk("ABCDEFGHI"))
                                 .addClusters(buildCluster())
                                 .build())
                         .build());
@@ -244,6 +263,10 @@ public class LogUtilsCloudUniqueIdMaskTest {
                 Assertions.assertEquals(SECRET_UID, captor.getValue().getCloudUniqueId());
                 Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "get instance info"));
                 Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "cloud_unique_id: \"******\""));
+                Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "ak: \"xbcdefgx\""));
+                Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "sk: \"xBCDEFGxx\""));
+                Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, "abcdefgh"));
+                Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, "ABCDEFGHI"));
                 Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, SECRET_UID));
                 Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, PREV_SECRET_UID));
             }
@@ -268,10 +291,10 @@ public class LogUtilsCloudUniqueIdMaskTest {
             rpc.when(MetaServiceProxy::getInstance).thenReturn(proxy);
             try (TestLogAppender appender = TestLogAppender.attach(CloudSystemInfoService.class, Level.WARN)) {
                 Assertions.assertEquals("inst-123", service.getInstanceId(SECRET_UID));
-                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()), Mockito.never());
+                logs.verify(() -> LogUtils.maskMetaServiceLog(Mockito.any()), Mockito.never());
 
                 Assertions.assertThrows(IOException.class, () -> service.getInstanceId(SECRET_UID));
-                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()));
+                logs.verify(() -> LogUtils.maskMetaServiceLog(Mockito.any()));
                 Assertions.assertTrue(appender.contains(Level.WARN, "Failed to get instance info"));
                 Assertions.assertTrue(appender.contains(Level.WARN, "cloud_unique_id: \"******\""));
                 Assertions.assertFalse(appender.contains(Level.WARN, SECRET_UID));
@@ -280,7 +303,7 @@ public class LogUtilsCloudUniqueIdMaskTest {
             logs.clearInvocations();
             try (TestLogAppender ignored = TestLogAppender.attach(CloudSystemInfoService.class, Level.OFF)) {
                 Assertions.assertThrows(IOException.class, () -> service.getInstanceId(SECRET_UID));
-                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()), Mockito.never());
+                logs.verify(() -> LogUtils.maskMetaServiceLog(Mockito.any()), Mockito.never());
             }
         }
     }
