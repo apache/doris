@@ -34,39 +34,175 @@ namespace doris {
 class Dependency;
 class RuntimeState;
 
-// Shared by the scanners of one scan local state. Generation runs outside the
-// queue lock so a scanner can publish children while a remote fetch is in flight.
+// Distributes work among the scanners of one scan local state. Each split has one
+// consumer. A ready split can be read immediately. A source split (is_source_split)
+// lets its consumer decide whether to replace it with smaller splits before reading.
+//
+// Consider two scanners sharing one Parquet file.
+//   1. A claims the file as a source split and reads its footer.
+//   2. B finds no more input. It waits because A may still publish work.
+//   3. A calls finish_source_split(file, {group0, group1}). A and B can now
+//      each claim a row group through get_next_split().
+//   4. Once both groups are claimed, the source can report end of input even
+//      while they are being read. The scanners count the file as finished only
+//      after both reads complete.
 class SplitSource {
 public:
     virtual ~SplitSource() = default;
 
-    // File sources are ready on construction. A source with asynchronous
-    // preparation exposes its dependency and publishes open_status before
-    // making the dependency ready.
+    /// Start preparing this source once for all scanners that share it.
+    ///
+    /// @param[in] state Borrowed execution state of the scan. An asynchronous
+    ///     implementation must finish using it before the state is destroyed.
+    /// @return OK if preparation completed synchronously or was successfully
+    ///     scheduled. Propagate an immediate error without waiting on a dependency.
+    ///
+    /// For example, file sources are ready at construction and use this no-op.
+    /// A tablet source could schedule metadata reads here and return OK as soon
+    /// as the work is accepted, before any RPC completes.
     virtual Status open(RuntimeState* /*state*/) { return Status::OK(); }
+
+    /// Tell the pipeline whether it must wait for preparation after open() succeeds.
+    ///
+    /// @return A borrowed dependency to wait on, or nullptr if no wait is needed.
+    ///     Readiness means preparation finished, including when it failed.
+    ///
+    /// For example, while tablet metadata is loading, the pipeline can yield the
+    /// task on this dependency and use the worker for another task.
     virtual Dependency* open_dependency() const { return nullptr; }
+
+    /// Check the result of preparation before requesting the first split. Call
+    /// after open() succeeds and any dependency returned by open_dependency() is
+    /// ready. An asynchronous implementation must publish the result before
+    /// signaling the dependency on both success and failure.
+    ///
+    /// @return OK if scanning may begin, or the preparation error to propagate.
+    ///     For example, open() may return OK but open_status() may report that
+    ///     a metadata RPC timed out. In that case do not call get_next_split().
     virtual Status open_status() const { return Status::OK(); }
+
+    /// Release resources owned by the source after background work and readers
+    /// have finished using them. For example, a tablet source could release read
+    /// snapshots here even if a LIMIT stopped the scan before all tablets were read.
+    ///
+    /// @return OK on successful cleanup, or the cleanup error. File sources use
+    ///     the default no-op. Calling stop() alone does not perform this cleanup.
     virtual Status close() { return Status::OK(); }
 
+    /// @return The initial range count used to size the scan. Local file sources
+    ///     count ranges after grouping. Remote sources use the frontend's estimate.
+    ///     FileScanLocalState treats zero as no input.
+    ///
+    /// For example, one input range may yield eight row-group splits. The count
+    /// stays at one as scanners claim those splits. Use get_next_split() to
+    /// determine when no more work is available.
     virtual int num_scan_ranges() const = 0;
 
-    // On success has_next=true transfers one split to the caller. Normal EOS
-    // requires an empty queue and no possible producers. stop() wakes all waiters.
+    /// Claim one split. Concurrent callers consume queued work first. When the
+    /// queue is empty, a caller may generate a batch or wait for another producer.
+    ///
+    /// @param[out] split Required output pointer. The previous value is reset on
+    ///     entry. A successful claim gives one scanner responsibility for this
+    ///     split even though the descriptor is shared. Null if no split was claimed.
+    /// @param[out] has_next Required output pointer. On OK, true means *split is
+    ///     ready to process. False means this caller stopped, the source stopped,
+    ///     or input is exhausted with no queued work or possible producers left.
+    /// @param[in] scanner_stop Optional stop flag for this scanner, borrowed for
+    ///     the duration of the call. nullptr disables the per-scanner check.
+    ///     Setting this flag alone does not wake waiters. Use stop() to wake all.
+    /// @return OK for both a claim and normal termination. A generation failure
+    ///     returns the stored error with *has_next=false and *split=nullptr.
+    ///     Check the status first so a failed remote fetch cannot look like EOF.
+    ///
+    /// Keep a claimed source split until finish_source_split() releases it.
+    /// For example, a scanner that always reads the original range can do this:
+    /// @code
+    /// ScanSplitSPtr split;
+    /// bool has_next = false;
+    /// RETURN_IF_ERROR(source->get_next_split(&split, &has_next, &scanner_stop));
+    /// if (!has_next) {
+    ///     return Status::OK();
+    /// }
+    /// if (split->is_source_split) {
+    ///     RETURN_IF_ERROR(source->finish_source_split(split, {}));
+    /// }
+    /// return read_split(split);
+    /// @endcode
     Status get_next_split(ScanSplitSPtr* split, bool* has_next,
                           const std::atomic_bool* scanner_stop = nullptr);
 
-    // Retire a claimed source exactly once. An empty list means the caller
-    // kept its reader or pruned the range. Children cannot be refined again.
+    /// Finish deciding whether to subdivide a source split. Call exactly once for
+    /// each claimed source split, even after stop(). Reading can continue after
+    /// this call. File completion is tracked separately by the scanner.
+    ///
+    /// @param[in] source_split The same object claimed from this source with
+    ///     is_source_split=true. A copy with the same numeric ID is insufficient.
+    /// @param[in] generated_splits Replacement work, or an empty vector if the
+    ///     caller keeps or skips the original range. Each child must be a distinct,
+    ///     non-null object. Initialize shared progress before publishing. The queue
+    ///     assigns the parent's ID and clears is_source_split on each child, so
+    ///     another scanner can read it immediately without a further finish call.
+    /// @return OK when the claim is released. After stop(), the claim is still
+    ///     released but children are discarded. InvalidArgument if the parent is
+    ///     missing, foreign, already finished or not a source split, or if a
+    ///     child is null or aliases the parent.
+    ///
+    /// For example, finish_source_split(file, {}) lets the caller read the whole
+    /// file or skip it after pruning. With finish_source_split(file, {a, b}),
+    /// the caller must skip the parent and claim new work to avoid reading twice.
     Status finish_source_split(const ScanSplitSPtr& source_split,
                                std::vector<ScanSplitSPtr> generated_splits);
 
+    /// Stop distributing work to all scanners sharing this source. Repeated calls
+    /// are safe. On return, queued work has been discarded and late publications
+    /// will be ignored. Wakes waiters without waiting for I/O or closing readers.
+    ///
+    /// For example, once the scan operator satisfies LIMIT 10, stop() lets a
+    /// scanner waiting for more work exit while another finishes a footer read.
+    /// A scanner finishing just its own split should instead request another one.
     void stop();
+
+    /// @return True once stop() has been requested for this source. Normal
+    ///     exhaustion and a per-scanner stop flag alone leave this false.
+    ///
+    /// For example, check is_stopped() before retrying a frontend request so
+    /// a scan stopped by LIMIT can exit even if the query is still running.
     bool is_stopped() const { return _stopped.load(std::memory_order_acquire); }
 
+#ifdef BE_TEST
+    /// Synchronize a test with callers parked in get_next_split(). For example,
+    /// wait for three consumers before stopping a source with one fetch in flight.
+    /// @param[in] count Minimum number of callers waiting on the queue.
+    /// @return True once count callers are waiting, false on timeout.
+    bool TEST_wait_for_waiters(int count);
+#endif
+
 protected:
-    // An empty batch with eos=false skips a pruned range. A final batch may
-    // contain work. Mark only splits that need a scanner's refinement decision
-    // as is_source_split, so ordinary batches need no finish_source_split call.
+    /// Produce one batch for get_next_split(). Only one scanner calls this hook
+    /// at a time, outside the queue lock. Other scanners can publish and claim
+    /// children during a remote fetch.
+    ///
+    /// @param[out] splits Initially empty vector. Append non-null descriptors.
+    ///     Set is_source_split only when a scanner must decide whether to split
+    ///     further, e.g. after reading a footer. Preplanned row ranges can be
+    ///     returned directly with is_source_split=false.
+    /// @param[out] eos Set true when this hook has no more input after this batch.
+    ///     Even then, an earlier source split may still produce children.
+    /// @param[in] scanner_stop Non-null flag borrowed for this call. It points to
+    ///     the caller's flag when supplied, otherwise to the source's stop flag.
+    ///     Check both *scanner_stop and is_stopped() in retry loops. If only this
+    ///     scanner stops early, leave *eos=false so another can resume fetching.
+    /// @return OK for any valid batch below. On error the queue discards this
+    ///     batch and remembers the failure for other scanners. Handle retryable
+    ///     responses such as a frontend INCOMPLETE inside this hook.
+    ///
+    /// The following examples show all four successful outcomes.
+    /// @verbatim
+    ///   *splits = {}      *eos = false   A range was pruned. Try the next range.
+    ///   *splits = {a, b}  *eos = false   More input remains after this batch.
+    ///   *splits = {a, b}  *eos = true    Serve both splits without fetching again.
+    ///   *splits = {}      *eos = true    Input ended. Check for pending children.
+    /// @endverbatim
     virtual Status _generate_splits(std::vector<ScanSplitSPtr>* splits, bool* eos,
                                     const std::atomic_bool* scanner_stop) = 0;
 
@@ -74,6 +210,10 @@ private:
     // Protects the queue, reservations and generation state. Never held across I/O.
     std::mutex _split_lock;
     std::condition_variable _split_ready;
+#ifdef BE_TEST
+    std::condition_variable _test_waiter_entered;
+    int _test_waiters = 0;
+#endif
     std::deque<ScanSplitSPtr> _generated_splits;
     // IDs are local to this source. Check object identity on retirement so
     // split 1 from a different scan cannot retire this scan's split 1.

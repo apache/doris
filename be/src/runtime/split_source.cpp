@@ -17,12 +17,21 @@
 
 #include "runtime/split_source.h"
 
+#include <chrono>
 #include <utility>
 
 #include "common/check.h"
 #include "util/defer_op.h"
 
 namespace doris {
+
+#ifdef BE_TEST
+bool SplitSource::TEST_wait_for_waiters(int count) {
+    std::unique_lock lock(_split_lock);
+    return _test_waiter_entered.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return _test_waiters >= count; });
+}
+#endif
 
 Status SplitSource::get_next_split(ScanSplitSPtr* split, bool* has_next,
                                    const std::atomic_bool* scanner_stop) {
@@ -50,6 +59,11 @@ Status SplitSource::get_next_split(ScanSplitSPtr* split, bool* has_next,
             return Status::OK();
         }
         if (_source_exhausted || _generating) {
+#ifdef BE_TEST
+            ++_test_waiters;
+            _test_waiter_entered.notify_all();
+            Defer leave_wait([&] { --_test_waiters; });
+#endif
             _split_ready.wait(lock);
             continue;
         }

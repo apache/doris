@@ -3492,14 +3492,16 @@ public:
         }
         _fetch_started = true;
         _fetch_cv.notify_all();
-        _fetch_cv.wait(lock, [&]() { return _release_fetch; });
+        if (!_fetch_cv.wait_for(lock, std::chrono::seconds(10), [&] { return _release_fetch; })) {
+            return Status::InternalError("Test did not release the remote fetch");
+        }
         *has_next = false;
         return Status::OK();
     }
 
-    void wait_for_fetch() {
+    bool wait_for_fetch() {
         std::unique_lock lock(_lock);
-        _fetch_cv.wait(lock, [&]() { return _fetch_started; });
+        return _fetch_cv.wait_for(lock, std::chrono::seconds(5), [&] { return _fetch_started; });
     }
 
     void release_fetch() {
@@ -3537,7 +3539,8 @@ void expect_generated_splits_keep_source_alive(SplitSource* connector) {
         auto status = connector->get_next_split(&split, &waiter_has_next);
         return std::make_tuple(status, waiter_has_next, std::move(split));
     });
-    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    Defer stop_waiter([&] { connector->stop(); });
+    ASSERT_TRUE(connector->TEST_wait_for_waiters(1));
 
     auto child = std::make_shared<FileScanSplit>();
     child->range = std::static_pointer_cast<FileScanSplit>(source)->range;
@@ -3587,14 +3590,20 @@ TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
         auto status = connector.get_next_split(&split, &fetch_has_next);
         return std::make_pair(status, fetch_has_next);
     });
-    connector.wait_for_fetch();
+    Defer cleanup([&] {
+        connector.release_fetch();
+        connector.stop();
+    });
+    ASSERT_TRUE(connector.wait_for_fetch());
     auto child_waiter = std::async(std::launch::async, [&]() {
         ScanSplitSPtr split;
         bool child_available = false;
         auto status = connector.get_next_split(&split, &child_available);
         return std::make_tuple(status, child_available, std::move(split));
     });
-    EXPECT_EQ(child_waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    // This guard must run before the child future is destroyed on assertion failure.
+    Defer stop_child_waiter([&] { connector.stop(); });
+    ASSERT_TRUE(connector.TEST_wait_for_waiters(1));
 
     auto child = std::make_shared<FileScanSplit>();
     child->range = std::static_pointer_cast<FileScanSplit>(source)->range;
@@ -3607,6 +3616,7 @@ TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
             child_waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     connector.release_fetch();
 
+    ASSERT_EQ(publish.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     const auto publish_status = publish.get();
     ASSERT_TRUE(publish_status.ok()) << publish_status;
     ASSERT_TRUE(publish_completed_while_fetch_blocked);
@@ -3615,6 +3625,7 @@ TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
     ASSERT_TRUE(child_status.ok()) << child_status;
     ASSERT_TRUE(child_available);
     EXPECT_EQ(std::static_pointer_cast<FileScanSplit>(generated)->range.start_offset, 101);
+    ASSERT_EQ(remote_fetch.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     auto [fetch_status, fetch_has_next] = remote_fetch.get();
     ASSERT_TRUE(fetch_status.ok()) << fetch_status;
     EXPECT_FALSE(fetch_has_next);
@@ -3635,7 +3646,11 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
         auto status = connector.get_next_split(&split, &fetch_has_next);
         return std::make_tuple(status, fetch_has_next, std::move(split));
     });
-    connector.wait_for_fetch();
+    Defer cleanup([&] {
+        connector.release_fetch();
+        connector.stop();
+    });
+    ASSERT_TRUE(connector.wait_for_fetch());
 
     auto child = std::make_shared<FileScanSplit>();
     child->range = std::static_pointer_cast<FileScanSplit>(source)->range;

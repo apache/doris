@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
@@ -366,7 +367,19 @@ public:
             first_calls.fetch_add(1);
             // Hold a consumed batch until the first caller times out. Its response must never
             // become the next query's batch, even though the FE process has not restarted.
-            _released.wait();
+            ASSERT_EQ(_released.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        } else if (request.split_source_id == 9) {
+            // Stop only the first scanner while its RPC is in flight. The next scanner
+            // should retry its own INCOMPLETE response and receive the file.
+            const int call = retry_calls.fetch_add(1);
+            if (call < 2) {
+                if (call == 0) {
+                    scanner_stop.store(true);
+                }
+                result.__set_status(TStatus());
+                result.status.__set_status_code(TStatusCode::INCOMPLETE);
+                return;
+            }
         } else {
             EXPECT_EQ(8, request.split_source_id);
             second_calls.fetch_add(1);
@@ -389,6 +402,8 @@ public:
 
     std::atomic_int first_calls {0};
     std::atomic_int second_calls {0};
+    std::atomic_int retry_calls {0};
+    std::atomic_bool scanner_stop {false};
 
 private:
     std::promise<void> _release;
@@ -396,8 +411,8 @@ private:
     std::once_flag _release_once;
 };
 
-Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool* has_next,
-                         TFileRangeDesc* range) {
+void with_remote_split_source(const TNetworkAddress& address, int64_t source_id,
+                              const std::function<void(LakehouseRemoteFileSplitSource&)>& check) {
     TQueryOptions options;
     options.__set_query_type(TQueryType::SELECT);
     options.__set_mem_limit(128L * 1024 * 1024);
@@ -412,29 +427,7 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
                                              QuerySource::INTERNAL_FRONTEND);
     RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
     LakehouseRemoteFileSplitSource source(&state, nullptr, source_id, 1, 1);
-    ScanSplitSPtr split;
-    RETURN_IF_ERROR(source.get_next_split(&split, has_next));
-    if (*has_next) {
-        *range = std::static_pointer_cast<FileScanSplit>(split)->materialize_range();
-        RETURN_IF_ERROR(source.finish_source_split(split, {}));
-    }
-    return Status::OK();
-}
-
-void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {
-    bool has_next = true;
-    TFileRangeDesc range;
-    auto first = fetch_test_source(address, 7, &has_next, &range);
-    ASSERT_TRUE(first.is<ErrorCode::IO_ERROR>()) << first;
-    EXPECT_FALSE(has_next);
-    ASSERT_EQ(1, handler->first_calls.load());
-    handler->release_first();
-    auto second = fetch_test_source(address, 8, &has_next, &range);
-    ASSERT_TRUE(second.ok()) << second;
-    EXPECT_TRUE(has_next);
-    EXPECT_EQ("second-query.parquet", range.path);
-    EXPECT_EQ(1, handler->first_calls.load());
-    EXPECT_EQ(1, handler->second_calls.load());
+    check(source);
 }
 
 class PlainBrokerService final : public TPaloBrokerServiceNull {
@@ -874,18 +867,8 @@ TEST_F(InternalRpcTlsTest, FrontendCacheSeparatesIncarnationsAndPreservesLateRet
     }
 }
 
-TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
-    struct sigaction previous_pipe_action {};
-    ASSERT_EQ(sigaction(SIGPIPE, nullptr, &previous_pipe_action), 0);
-    struct sigaction ignored_pipe_action {};
-    ignored_pipe_action.sa_handler = SIG_IGN;
-    sigemptyset(&ignored_pipe_action.sa_mask);
-    ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
-    Defer restore_signal {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
-    const auto previous_timeout = config::thrift_rpc_timeout_ms;
-    test::set_config(config::thrift_rpc_timeout_ms, 500);
-    Defer restore_timeout {
-            [&] { test::set_config(config::thrift_rpc_timeout_ms, previous_timeout); }};
+void with_split_server(
+        const std::function<void(const TNetworkAddress&, DelayedSplitService&)>& check) {
     auto handler = std::make_shared<DelayedSplitService>();
     auto processor = std::make_shared<FrontendServiceProcessor>(handler);
     ThriftServer server("private-tls-late-split-test", processor, 0);
@@ -909,7 +892,68 @@ TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     TNetworkAddress address;
     address.__set_hostname("127.0.0.1");
     address.__set_port(server._server_socket->getPort());
-    expect_late_response_isolation(address, handler.get());
+    check(address, *handler);
+}
+
+TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
+    struct sigaction previous_pipe_action {};
+    ASSERT_EQ(sigaction(SIGPIPE, nullptr, &previous_pipe_action), 0);
+    struct sigaction ignored_pipe_action {};
+    ignored_pipe_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignored_pipe_action.sa_mask);
+    ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
+    Defer restore_signal {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
+    const auto previous_timeout = config::thrift_rpc_timeout_ms;
+    test::set_config(config::thrift_rpc_timeout_ms, 500);
+    Defer restore_timeout {
+            [&] { test::set_config(config::thrift_rpc_timeout_ms, previous_timeout); }};
+    with_split_server([](const TNetworkAddress& address, DelayedSplitService& handler) {
+        ASSERT_NO_FATAL_FAILURE(
+                with_remote_split_source(address, 7, [](LakehouseRemoteFileSplitSource& source) {
+                    ScanSplitSPtr split;
+                    bool has_next = true;
+                    auto status = source.get_next_split(&split, &has_next);
+                    ASSERT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+                    EXPECT_FALSE(has_next);
+                    EXPECT_EQ(split, nullptr);
+                }));
+        ASSERT_EQ(1, handler.first_calls.load());
+        handler.release_first();
+        ASSERT_NO_FATAL_FAILURE(
+                with_remote_split_source(address, 8, [](LakehouseRemoteFileSplitSource& source) {
+                    ScanSplitSPtr split;
+                    bool has_next = false;
+                    ASSERT_TRUE(source.get_next_split(&split, &has_next).ok());
+                    ASSERT_TRUE(has_next);
+                    EXPECT_EQ("second-query.parquet",
+                              std::static_pointer_cast<FileScanSplit>(split)->range.path);
+                    ASSERT_TRUE(source.finish_source_split(split, {}).ok());
+                }));
+        EXPECT_EQ(1, handler.first_calls.load());
+        EXPECT_EQ(1, handler.second_calls.load());
+    });
+}
+
+TEST_F(InternalRpcTlsTest, LocalStopDuringIncompleteFetchLetsAnotherScannerRetry) {
+    with_split_server([](const TNetworkAddress& address, DelayedSplitService& handler) {
+        with_remote_split_source(address, 9, [&](LakehouseRemoteFileSplitSource& source) {
+            ScanSplitSPtr split;
+            bool has_next = true;
+            ASSERT_FALSE(handler.scanner_stop.load());
+            ASSERT_TRUE(source.get_next_split(&split, &has_next, &handler.scanner_stop).ok());
+            EXPECT_FALSE(has_next);
+            EXPECT_EQ(split, nullptr);
+            EXPECT_FALSE(source.is_stopped());
+            ASSERT_EQ(handler.retry_calls.load(), 1);
+
+            ASSERT_TRUE(source.get_next_split(&split, &has_next).ok());
+            ASSERT_TRUE(has_next);
+            EXPECT_EQ(handler.retry_calls.load(), 3);
+            EXPECT_EQ("second-query.parquet",
+                      std::static_pointer_cast<FileScanSplit>(split)->range.path);
+            ASSERT_TRUE(source.finish_source_split(split, {}).ok());
+        });
+    });
 }
 
 // Gtest assertion/exception macros inflate the complexity of this acquire/reopen fault matrix.
