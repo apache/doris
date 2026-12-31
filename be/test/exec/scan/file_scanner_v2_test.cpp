@@ -1526,8 +1526,8 @@ TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
     source->get_params()->__set_src_tuple_id(-1);
     FileScannerV2 first(&state, &local, -1, source, &profile, nullptr, nullptr);
     FileScannerV2 second(&state, &local, -1, source, &profile, nullptr, nullptr);
-    ASSERT_TRUE(first.init(&state, {}).ok());
-    ASSERT_TRUE(second.init(&state, {}).ok());
+    ASSERT_TRUE(first.init(&state).ok());
+    ASSERT_TRUE(second.init(&state).ok());
     auto& stats = *first._file_cache_statistics;
     stats.num_local_io_total = 3;
     stats.num_remote_io_total = 5;
