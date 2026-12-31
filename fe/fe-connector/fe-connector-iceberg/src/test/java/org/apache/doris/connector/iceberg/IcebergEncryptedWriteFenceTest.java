@@ -211,6 +211,7 @@ class IcebergEncryptedWriteFenceTest {
 
     private static final class Fixture implements AutoCloseable {
         private final InMemoryCatalog catalog = new InMemoryCatalog();
+        private final TestStatementScope driverScope = new TestStatementScope();
         private final AtomicBoolean encrypted = new AtomicBoolean();
         private final AtomicBoolean encryptOnRefresh = new AtomicBoolean();
         private final AtomicInteger commits = new AtomicInteger();
@@ -303,7 +304,7 @@ class IcebergEncryptedWriteFenceTest {
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
             IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(1, ops,
-                    context, null, catalogFlavor);
+                    context, null, catalogFlavor, operation == WriteOperation.REWRITE ? rewriteRead() : null);
             try {
                 transaction.beginWrite(new IcebergStatementScopeTest.ScopeSession(1L, "write", ConnectorStatementScope.NONE),
                         "db", "tbl", new IcebergWriteContext(
@@ -313,6 +314,13 @@ class IcebergEncryptedWriteFenceTest {
             }
         }
 
+        private IcebergStatementScope.RewriteRead rewriteRead() {
+            IcebergStatementScopeTest.ScopeSession driver =
+                    new IcebergStatementScopeTest.ScopeSession(1L, "driver", driverScope);
+            IcebergStatementScope.sharedTable(driver, "db", "tbl", () -> table);
+            return IcebergStatementScope.rewriteRead(driver, new IcebergTableHandle("db", "tbl"));
+        }
+
         private Transaction open() {
             return IcebergConnectorTransaction.openTransaction(table, EncryptedManifestFixture.verifiedContext(),
                     null, false, null, null);
@@ -320,6 +328,7 @@ class IcebergEncryptedWriteFenceTest {
 
         @Override
         public void close() throws IOException {
+            driverScope.closeAll();
             catalog.close();
         }
     }
