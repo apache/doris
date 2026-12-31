@@ -35,6 +35,7 @@ import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -872,8 +873,7 @@ public class IcebergManifestCacheTest {
         }
     }
 
-    @Test
-    public void pinnedRangeReusesTheManifestListWhenRestLoadsHistory() {
+    private static Table restHistoryTable(int days) {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
@@ -881,22 +881,63 @@ public class IcebergManifestCacheTest {
         Table table = catalog.createTable(TableIdentifier.of("db1", "history"), schema);
         // The retained unpartitioned spec makes the range builder check the live manifest list first.
         table.updateSpec().addField(Expressions.day("ts")).commit();
-        for (int day : List.of(1, 2)) {
+        for (int day = 1; day <= days; day++) {
             table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath(day + ".parquet")
                     .withFileSizeInBytes(100).withRecordCount(day)
                     .withPartitionPath("ts_day=2024-01-0" + day).build()).commit();
         }
+        return table;
+    }
+
+    private static TableMetadata restRefs(Table table, AtomicInteger loads) {
         TableMetadata published = ((HasTableOperations) table).operations().current();
-        var history = TableMetadataParser.fromJson(TableMetadataParser.toJson(published)).snapshots();
-        CountingFileIO io = new CountingFileIO(table.io());
-        AtomicInteger loads = new AtomicInteger();
-        TableMetadata refs = TableMetadata.buildFrom(
-                        TableMetadata.buildFrom(published).suppressHistoricalSnapshots().build())
+        String json = TableMetadataParser.toJson(published);
+        var history = TableMetadataParser.fromJson(json).snapshots();
+        TableMetadata cold = TableMetadataParser.fromJson(published.metadataFileLocation(), json);
+        return TableMetadata.buildFrom(TableMetadata.buildFrom(cold).suppressHistoricalSnapshots().build())
                 .withMetadataLocation(published.metadataFileLocation())
                 .setSnapshotsSupplier(() -> {
                     loads.incrementAndGet();
                     return history;
                 }).discardChanges().build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void showReusesTheManifestListWhenRestLoadsHistoryBeforePlanning(boolean warm) {
+        Table table = restHistoryTable(3);
+        table.expireSnapshots().expireSnapshotId(table.history().get(0).snapshotId())
+                .cleanExpiredFiles(false).cleanExpiredMetadata(true).commit();
+        Assertions.assertEquals(Set.of(1), table.specs().keySet());
+        if (warm) {
+            table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        }
+        CountingFileIO io = new CountingFileIO(table.io());
+        TableMetadata refs = restRefs(table, new AtomicInteger());
+        Snapshot pin = refs.currentSnapshot();
+        Table read = new BaseTable(new StaticTableOperations(refs, io), table.name()) {
+            @Override
+            public Snapshot currentSnapshot() {
+                Snapshot selected = super.currentSnapshot();
+                // Another statement resolves the parent after SHOW selected its snapshot.
+                refs.snapshot(selected.parentId());
+                if (warm) {
+                    refs.currentSnapshot().allManifests(io);
+                }
+                return selected;
+            }
+        };
+        Assertions.assertEquals(3, IcebergPartitionUtils.listPartitions(read).size());
+        Assertions.assertNotSame(pin, refs.currentSnapshot());
+        Assertions.assertEquals(4, io.opens.get(), "one manifest list and three data manifests including warmup");
+    }
+
+    @Test
+    public void pinnedRangeReusesTheManifestListWhenRestLoadsHistory() {
+        Table table = restHistoryTable(2);
+        CountingFileIO io = new CountingFileIO(table.io());
+        AtomicInteger loads = new AtomicInteger();
+        TableMetadata refs = restRefs(table, loads);
         var pin = refs.currentSnapshot();
         Table read = new BaseTable(new StaticTableOperations(refs, io), table.name());
         var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin.snapshotId()).getPartitions();

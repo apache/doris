@@ -27,8 +27,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
+import com.google.common.collect.Lists;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
@@ -714,6 +717,11 @@ final class IcebergPartitionUtils {
     private static final String HOUR = "hour";
     private static final Set<String> TIME_TRANSFORMS = Set.of(YEAR, MONTH, DAY, HOUR);
 
+    // BaseTable exposes one immutable spec map per metadata generation. Weak keys compare by identity,
+    // so a warm lookup neither hashes the specs nor keeps the table alive after eviction.
+    private static final Cache<Map<Integer, PartitionSpec>, Boolean> DISTINCT_TIME_NAMES =
+            Caffeine.newBuilder().weakKeys().build();
+
     // Master IcebergUtils.UNKNOWN_SNAPSHOT_ID: an empty table / a null last_updated_snapshot_id row.
     private static final long UNKNOWN_SNAPSHOT_ID = -1;
 
@@ -761,6 +769,12 @@ final class IcebergPartitionUtils {
      */
     static ConnectorMvccPartitionView buildMvccPartitionView(Table table, long pinnedSnapshotId,
             TableIdentifier id, IcebergPartitionCache cache) {
+        return applyEstimatePolicy(table, buildRangeView(table, pinnedSnapshotId, id, cache));
+    }
+
+    // The cached result depends on the same snapshot/schema/spec key as the ranges themselves.
+    static ConnectorMvccPartitionView buildRangeView(Table table, long pinnedSnapshotId,
+            TableIdentifier id, IcebergPartitionCache cache) {
         if (!isValidRelatedTable(table)) {
             return ConnectorMvccPartitionView.unpartitioned();
         }
@@ -781,18 +795,21 @@ final class IcebergPartitionUtils {
         Snapshot floor = checkLiveSpecs ? refreshFloor(table, snapshot) : null;
         // Cache only physical names. After creator expiry a NULL tuple no longer identifies
         // its original transform, but SHOW PARTITIONS can still use the original name.
-        List<IcebergRawPartition> rows = loadRawPartitions(id, table, snapshot, cache);
+        Table scanTable = checkLiveSpecs ? partitionScanTable(table, snapshot) : table;
+        List<IcebergRawPartition> rows = loadRawPartitions(id, scanTable, tableSnapshotId, cache);
 
         // Deduplicate by partition name (last-wins) BEFORE the merge, exactly like master, which keys both
         // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo).
         // Merging identical ranges under one name would make the name enclose itself and disappear.
         boolean evolved = table.specs().size() > 1 || table.spec().specId() != 0;
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
-        boolean estimateRows = pinnedSnapshotId >= 0 && snapshot.sequenceNumber() > 0
-                && supportsRangeRowCount(table);
+        boolean estimateRows = pinnedSnapshotId >= 0 && snapshot.sequenceNumber() > 0;
         for (IcebergRawPartition raw : rows) {
+            // A NULL sentinel or a last-wins name is ambiguous only for its own merge group.
+            long count = raw.values.get(0) == null || allByName.containsKey(raw.name)
+                    ? ConnectorPartitionInfo.UNKNOWN : raw.rowCount;
             RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
-                    raw.lastUpdateTime, raw.lastSnapshotId, raw.rowCount);
+                    raw.lastUpdateTime, raw.lastSnapshotId, count);
             // The DATE pruner can expand the NULL sentinel into a non-null day and
             // discard it for IS NULL. Ordinary ranges must avoid the sentinel year.
             boolean unsafeRange = raw.values.get(0) == null ? sourceType.typeId() == TypeID.DATE
@@ -803,10 +820,6 @@ final class IcebergPartitionUtils {
             // A renamed field can free its old name for another transform. After expiry the
             // same rendered name can then refer to different dates, so last-wins would lose rows.
             RangeBuild previous = allByName.put(rb.name, rb);
-            // NULL sentinels and last-wins names do not give a unique assignment of rows to ranges.
-            if (raw.values.get(0) == null || previous != null) {
-                estimateRows = false;
-            }
             if (evolved && previous != null
                     && (!previous.lower.equals(rb.lower) || !previous.upper.equals(rb.upper))) {
                 return ConnectorMvccPartitionView.unpartitioned();
@@ -891,7 +904,7 @@ final class IcebergPartitionUtils {
         if (current == null) {
             return Collections.emptyList();
         }
-        List<IcebergRawPartition> raws = loadRawPartitions(id, table, current, cache);
+        List<IcebergRawPartition> raws = loadRawPartitions(id, table, current.snapshotId(), cache);
         List<String> names = new ArrayList<>(raws.size());
         for (IcebergRawPartition raw : raws) {
             names.add(raw.name);
@@ -931,7 +944,7 @@ final class IcebergPartitionUtils {
         }
         List<IcebergRawPartition> raws;
         try {
-            raws = loadRawPartitions(id, table, current, cache);
+            raws = loadRawPartitions(id, table, current.snapshotId(), cache);
         } catch (ValidationException e) {
             if (!isDroppedPartitionSourceColumn(e)) {
                 // A different iceberg validation error (not the dropped-partition-source-column case) — fail loud.
@@ -1031,23 +1044,42 @@ final class IcebergPartitionUtils {
                 && TIME_TRANSFORMS.contains(field.transform().toString());
     }
 
-    // No manifest lookups: this predicate is also used for the derived RANGE cache generation.
-    static boolean supportsRangeRowCount(Table table) {
-        int version = IcebergWriterHelper.getFormatVersion(table);
-        if (version != 2 && version != 3) {
-            return false;
+    // A metadata-only change can affect eligibility for a cached snapshot. Project the estimates
+    // after lookup so a format upgrade never causes another PARTITIONS scan or changes the cache key.
+    static ConnectorMvccPartitionView applyEstimatePolicy(Table table, ConnectorMvccPartitionView view) {
+        if (view.getPartitions().isEmpty() || supportsRangeRowCount(table)) {
+            return view;
         }
-        if (table.specs().size() == 1) {
+        return new ConnectorMvccPartitionView(view.getStyle(), view.getFreshness(),
+                Lists.transform(view.getPartitions(), p -> new ConnectorMvccPartition(
+                        p.getName(), p.getLowerBound(), p.getUpperBound(), p.getFreshnessValue())),
+                view.getNewestUpdateMonotonicMarker(), view.getNewestUpdateWallClockMillis());
+    }
+
+    private static boolean supportsRangeRowCount(Table table) {
+        int version = IcebergWriterHelper.getFormatVersion(table);
+        // Sequence zero already excludes every v1 snapshot, including after an upgrade.
+        if (version == 1) {
             return true;
         }
-        if (!isValidRelatedTable(table)) {
+        if (version >= 4) {
             return false;
         }
+        Map<Integer, PartitionSpec> specs = table.specs();
+        if (specs.size() == 1) {
+            return true;
+        }
+        return table instanceof BaseTable
+                ? DISTINCT_TIME_NAMES.get(specs, IcebergPartitionUtils::distinctTimeNames)
+                : distinctTimeNames(specs);
+    }
+
+    private static boolean distinctTimeNames(Map<Integer, PartitionSpec> specs) {
         // PARTITIONS groups by field ID, whereas the range merge uses displayed names. Renames
         // and reused names can make their correspondence depend on which file supplied the name.
         Map<Integer, String> namesById = new HashMap<>();
         Set<String> names = new HashSet<>();
-        for (PartitionSpec spec : table.specs().values()) {
+        for (PartitionSpec spec : specs.values()) {
             if (spec.fields().size() != 1) {
                 continue;
             }
@@ -1095,36 +1127,11 @@ final class IcebergPartitionUtils {
         return matchesTimeSpec(initial, sourceId) ? initial : table.spec();
     }
 
-    /**
-     * Port of master {@code IcebergUtils.loadIcebergPartition} + {@code generateIcebergPartition}: scan the
-     * PARTITIONS metadata table at {@code snapshotId} and reduce each row to an {@link IcebergRawPartition}.
-     * {@code last_updated_at} (row 9) / {@code last_updated_snapshot_id} (row 10) are optional, so a missing
-     * value (NPE on the typed getter) degrades to {@code 0} / {@code UNKNOWN_SNAPSHOT_ID}, exactly like master.
-     */
-    /**
-     * The cross-query PARTITIONS-scan de-duplication seam (PERF-02): when {@code cache} is non-null the raw
-     * partition list is served from / populated into the per-catalog {@link IcebergPartitionCache} keyed by
-     * {@code (id, snapshotId, schemaId, specId)}. The schema/spec generation is required because metadata-only
-     * evolution can change the unified partition projection without creating a snapshot.
-     * A {@code null} cache (offline unit tests / the no-cache catalog) reads live every call. The cached list is
-     * unmodifiable so a shared entry cannot be mutated by a concurrent reader; loader exceptions propagate
-     * verbatim so callers keep their own degradation, and a failed scan is not cached.
-     */
-    private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, Snapshot snapshot,
-            IcebergPartitionCache cache) {
-        if (cache == null) {
-            return loadRawPartitionsUncached(table, snapshot);
-        }
-        return cache.getOrLoad(new IcebergPartitionCache.Key(
-                        id, snapshot.snapshotId(), table.schema().schemaId(), table.spec().specId()),
-                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshot)));
-    }
-
     // REST REFS can replace the snapshot objects while refreshFloor loads parent snapshots.
     // Keep the manifest list already opened by hasOnlyTimeFiles. Other lookups, including
     // those for the file origins, still use the original table.
     private static Table partitionScanTable(Table table, Snapshot selected) {
-        if (!(table instanceof BaseTable) || table.specs().size() == 1) {
+        if (!(table instanceof BaseTable)) {
             return table;
         }
         BaseTable base = (BaseTable) table;
@@ -1141,19 +1148,42 @@ final class IcebergPartitionUtils {
         };
     }
 
-    private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, Snapshot snapshot) {
+    /**
+     * Port of master {@code IcebergUtils.loadIcebergPartition} + {@code generateIcebergPartition}: scan the
+     * PARTITIONS metadata table at {@code snapshotId} and reduce each row to an {@link IcebergRawPartition}.
+     * {@code last_updated_at} (row 9) / {@code last_updated_snapshot_id} (row 10) are optional, so a missing
+     * value (NPE on the typed getter) degrades to {@code 0} / {@code UNKNOWN_SNAPSHOT_ID}, exactly like master.
+     */
+    /**
+     * The cross-query PARTITIONS-scan de-duplication seam (PERF-02): when {@code cache} is non-null the raw
+     * partition list is served from / populated into the per-catalog {@link IcebergPartitionCache} keyed by
+     * {@code (id, snapshotId, schemaId, specId)}. The schema/spec generation is required because metadata-only
+     * evolution can change the unified partition projection without creating a snapshot.
+     * A {@code null} cache (offline unit tests / the no-cache catalog) reads live every call. The cached list is
+     * unmodifiable so a shared entry cannot be mutated by a concurrent reader; loader exceptions propagate
+     * verbatim so callers keep their own degradation, and a failed scan is not cached.
+     */
+    private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
+            IcebergPartitionCache cache) {
+        if (cache == null) {
+            return loadRawPartitionsUncached(table, snapshotId);
+        }
+        return cache.getOrLoad(new IcebergPartitionCache.Key(
+                        id, snapshotId, table.schema().schemaId(), table.spec().specId()),
+                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshotId)));
+    }
+
+    private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, long snapshotId) {
         StructType unifiedPartitionType = Partitioning.partitionType(table);
         Map<Integer, Integer> partitionFieldOrdinals = new HashMap<>();
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
-        Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(
-                partitionScanTable(table, snapshot), MetadataTableType.PARTITIONS);
+        Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS);
         List<IcebergRawPartition> partitions = new ArrayList<>();
         var timeOnly = Suppliers.memoize(() -> isValidRelatedTable(table)
-                && hasOnlyTimeFiles(table, snapshot, table.spec().fields().get(0).sourceId()));
-        try (CloseableIterable<FileScanTask> tasks = partitionsTable.newScan()
-                .useSnapshot(snapshot.snapshotId()).planFiles()) {
+                && hasOnlyTimeFiles(table, table.snapshot(snapshotId), table.spec().fields().get(0).sourceId()));
+        try (CloseableIterable<FileScanTask> tasks = partitionsTable.newScan().useSnapshot(snapshotId).planFiles()) {
             for (FileScanTask task : tasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {

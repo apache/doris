@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
@@ -29,6 +30,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.collect.ForwardingMap;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
@@ -50,10 +52,12 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -325,6 +329,65 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void warmRangeDoesNotWalkRetainedSpecsAgain() {
+        TwoSnap f = twoSnapshotTable();
+        f.table.updateSpec().addField("id").commit();
+        f.table.updateSpec().removeField("id").commit();
+        AtomicInteger visits = new AtomicInteger();
+        Map<Integer, PartitionSpec> specs = new ForwardingMap<>() {
+            @Override
+            protected Map<Integer, PartitionSpec> delegate() {
+                return f.table.specs();
+            }
+
+            @Override
+            public Collection<PartitionSpec> values() {
+                visits.incrementAndGet();
+                return super.values();
+            }
+        };
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new BaseTable(((HasTableOperations) f.table).operations(), f.table.name()) {
+            @Override
+            public Map<Integer, PartitionSpec> specs() {
+                return specs;
+            }
+        };
+        IcebergConnectorMetadata md = metadataWithMvccCache(ops, mvccCache());
+        IcebergTableHandle pin = handle().withSnapshot(f.s2, null, f.schemaId);
+        // Preload the statement so the normal freeze step does not replace the instrumented table.
+        var session = new IcebergStatementScopeTest.ScopeSession(1L, "warm-range", new TestStatementScope());
+        ConnectorStatementScopes.resolveInStatement(session, IcebergStatementScope.TABLE_NAMESPACE,
+                "db1", "t1", () -> ops.table);
+        var first = md.getMvccPartitionView(session, pin).orElseThrow();
+        Assertions.assertEquals(List.of(1L, 1L), rowCounts(first));
+        int coldVisits = visits.get();
+        Assertions.assertTrue(coldVisits > 0);
+        Assertions.assertSame(first, md.getMvccPartitionView(session, pin).orElseThrow());
+        Assertions.assertEquals(coldVisits, visits.get());
+    }
+
+    @Test
+    public void upgradingLegacySnapshotKeepsWarmRangeWithoutRawCache() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t1"), PARTITIONED_SCHEMA, day,
+                Map.of(TableProperties.FORMAT_VERSION, "1"));
+        table.newFastAppend().appendFile(dayFile(day, "s3://b/f1.parquet", "ts_day=1970-04-11")).commit();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergConnectorMetadata md = metadataWithMvccCache(ops, mvccCache());
+        IcebergTableHandle pin = handle().withSnapshot(table.currentSnapshot().snapshotId(), null,
+                table.schema().schemaId());
+        var legacy = md.getMvccPartitionView(null, pin).orElseThrow();
+        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN), rowCounts(legacy));
+        table.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
+        Assertions.assertSame(legacy, md.getMvccPartitionView(null, pin).orElseThrow());
+    }
+
+    @Test
     public void metadataOnlyUpgradeSuppressesCachedRangeEstimates() {
         TwoSnap f = twoSnapshotTable();
         f.table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
@@ -342,6 +405,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         String v3Version = md.getPartitionViewVersion(oldV3, pin).orElseThrow();
         Assertions.assertEquals(List.of(1L, 1L), rowCounts(md.getMvccPartitionView(null, pin).orElseThrow()));
 
+        raw.invalidate(id);
         f.table.updateProperties().set(TableProperties.FORMAT_VERSION, "4").commit();
         Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
         Assertions.assertEquals(f.schemaId, f.table.schema().schemaId());
@@ -351,7 +415,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         List<Long> unknown = List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN);
         ConnectorMvccPartitionView v4 = md.getMvccPartitionView(newV4, pin).orElseThrow();
         Assertions.assertEquals(unknown, rowCounts(v4), "v4 must not reuse the cached v3 count");
-        Assertions.assertSame(v4, md.getMvccPartitionView(newV4, pin).orElseThrow());
+        Assertions.assertEquals(v4, md.getMvccPartitionView(newV4, pin).orElseThrow());
         Assertions.assertEquals(1, raw.loadCountForTest(), "format eligibility does not require another manifest scan");
 
         raw.invalidate(id);

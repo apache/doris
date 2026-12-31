@@ -2911,15 +2911,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                // A format upgrade can change estimate eligibility without changing the snapshot,
-                // schema or spec ID. Keep the extra bit local to the derived RANGE cache.
-                boolean estimates = iceHandle.getSnapshotId() >= 0
-                        && IcebergPartitionUtils.supportsRangeRowCount(table);
-                long generation = 2L * table.spec().specId() + (estimates ? 1 : 0);
+                // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
+                // cache generation; omitting it can retain a stale derived view for the full cache TTL.
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(), generation);
-                return Optional.of(mvccPartitionViewCache.get(key,
-                        () -> buildMvccPartitionView(table, iceHandle)));
+                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
+                        table.spec().specId());
+                ConnectorMvccPartitionView view = mvccPartitionViewCache.get(key,
+                        () -> buildRangeView(table, iceHandle));
+                return Optional.of(IcebergPartitionUtils.applyEstimatePolicy(table, view));
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,
@@ -2942,11 +2941,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     iceHandle.getResolvedEmptyPartitionStyle());
         }
         Table table = resolveTableForRead(session, iceHandle);
-        return buildMvccPartitionView(table, iceHandle);
+        return IcebergPartitionUtils.applyEstimatePolicy(table, buildRangeView(table, iceHandle));
     }
 
-    private ConnectorMvccPartitionView buildMvccPartitionView(Table table, IcebergTableHandle iceHandle) {
-        return IcebergPartitionUtils.buildMvccPartitionView(table, iceHandle.getSnapshotId(),
+    private ConnectorMvccPartitionView buildRangeView(Table table, IcebergTableHandle iceHandle) {
+        return IcebergPartitionUtils.buildRangeView(table, iceHandle.getSnapshotId(),
                 TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()), partitionCache);
     }
 
