@@ -227,8 +227,10 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
     resolved.inverted_reader = inverted_reader;
     resolved.binding_key = binding_key;
     resolved.state = SearchFieldBindingState::BOUND;
-    if (fb_it != _field_binding_map.end() && fb_it->second->__isset.index_properties &&
-        !fb_it->second->index_properties.empty()) {
+    // Split the query text like the terms of the selected index. An older segment can have fewer
+    // indexes than the table, so the settings from the frontend can belong to another index.
+    if (is_variant_sub && fb_it != _field_binding_map.end() &&
+        fb_it->second->__isset.index_properties && !fb_it->second->index_properties.empty()) {
         resolved.index_properties = fb_it->second->index_properties;
     } else {
         resolved.index_properties = inverted_reader->get_index_properties();
