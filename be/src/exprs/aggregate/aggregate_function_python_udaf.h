@@ -28,63 +28,36 @@
 
 namespace doris {
 class PythonFunctionRuntime;
-
 class RuntimeState;
 struct UserFunctionCacheEntry;
 
 /**
  * Aggregate state data for Python UDAF
- * 
+ *
  * Python UDAF state is managed remotely (in Python server).
  * We cache serialized state for shuffle/merge operations (similar to Java UDAF).
  */
 struct AggregatePythonUDAFData {
     std::string serialize_data;
-    PythonUDAFClientPtr client;
 
     AggregatePythonUDAFData() = default;
-
-    AggregatePythonUDAFData(const AggregatePythonUDAFData& other)
-            : serialize_data(other.serialize_data), client(other.client) {}
-
     ~AggregatePythonUDAFData() = default;
 
-    Status create(int64_t place);
-
-    Status add(int64_t place_id, const IColumn** columns, int64_t row_num_start,
-               int64_t row_num_end, const DataTypes& argument_types, bool datetime_naive,
-               const std::string& timezone, const cctz::time_zone& timezone_obj);
-
-    Status add_batch(AggregateDataPtr* places, size_t place_offset, size_t num_rows,
-                     const IColumn** columns, const DataTypes& argument_types, size_t start,
-                     size_t end, bool datetime_naive, const std::string& timezone,
-                     const cctz::time_zone& timezone_obj);
-
-    Status merge(const AggregatePythonUDAFData& rhs, int64_t place);
-
-    Status write(BufferWritable& buf, int64_t place) const;
-
     void read(BufferReadable& buf);
-
-    Status reset(int64_t place);
-
-    Status destroy(int64_t place);
-
-    Status get(IColumn& to, const DataTypePtr& result_type, int64_t place,
-               const cctz::time_zone& timezone_obj) const;
 };
 
 /**
  * Python UDAF Aggregate Function
- * 
+ *
  * Implements Snowflake-style UDAF pattern:
  * - __init__(): Initialize aggregate state
  * - aggregate_state: Property returning serializable state
  * - accumulate(*args): Add input to state
  * - merge(other_state): Combine two states
  * - finish(): Get final result
- * 
+ *
  * Communication with Python server via PythonUDAFClient using Arrow Flight.
+ * Each cloned task instance owns a single PythonUDAFClient shared by all groups in that task.
  */
 class AggregatePythonUDAF final
         : public IAggregateFunctionDataHelper<AggregatePythonUDAFData, AggregatePythonUDAF>,
@@ -109,9 +82,18 @@ public:
     DataTypePtr get_return_type() const override { return _return_type; }
 
     /**
-     * Initialize function metadata
+     * Initialize function metadata, runtime handle, and Arrow Flight schema on the template instance.
      */
     Status open(RuntimeState* state);
+
+    /**
+     * Clone an opened template instance for a pipeline task and acquire its dedicated client.
+     *
+     * Each cloned task instance acquires its own PythonUDAFClient from _runtime so concurrent
+     * pipeline tasks can spread across different workers in the process pool instead of
+     * serializing on a single client's gRPC stream and mutex.
+     */
+    Status clone(AggregateFunctionPtr* out) const;
 
     /**
      * Create aggregate state in Python server
@@ -175,6 +157,12 @@ public:
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override;
 
 private:
+    Status _init_schema();
+
+    Status _accumulate(int64_t place_id, const IColumn** columns, int64_t row_num_start,
+                       int64_t row_num_end, AggregateDataPtr* places = nullptr,
+                       size_t place_offset = 0) const;
+
     TFunction _fn;
     DataTypePtr _return_type;
     PythonUDFMeta _func_meta;
@@ -185,8 +173,8 @@ private:
     // Used for all UDAF RPC operations
     // - places column is always present (NULL in single-place mode, actual place_id values in GROUP BY mode)
     // - binary_data column contains serialized data for MERGE operations (NULL for ACCUMULATE)
-    mutable std::shared_ptr<arrow::Schema> _schema;
-    mutable std::once_flag _schema_init_flag;
+    std::shared_ptr<arrow::Schema> _schema;
+    PythonUDAFClientPtr _client;
 };
 
 } // namespace doris

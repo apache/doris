@@ -137,7 +137,6 @@ Status PythonUDAFClient::create(int64_t place_id) {
         return make_udaf_failure_status(response_batch, "CREATE", place_id);
     }
 
-    _created_place_id = place_id;
     return Status::OK();
 }
 
@@ -388,9 +387,6 @@ Status PythonUDAFClient::destroy(int64_t place_id) {
     std::shared_ptr<arrow::RecordBatch> response;
     Status st = _send_request(metadata, request_batch, &response);
 
-    // Always clear tracking, even if RPC failed
-    _created_place_id.reset();
-
     if (!st.ok()) {
         LOG(WARNING) << "Failed to destroy place_id=" << place_id << ": " << st.to_string();
         return st;
@@ -409,26 +405,6 @@ Status PythonUDAFClient::destroy(int64_t place_id) {
     }
 
     return Status::OK();
-}
-
-Status PythonUDAFClient::close() {
-    if (!_inited || !_writer) {
-        return PythonClient::close();
-    }
-
-    // Destroy the place if it exists (cleanup on client destruction)
-    if (_created_place_id.has_value()) {
-        int64_t place_id = _created_place_id.value();
-        Status st = destroy(place_id);
-        if (!st.ok()) {
-            LOG(WARNING) << "Failed to destroy place_id=" << place_id
-                         << " during close: " << st.to_string();
-            // Clear tracking even on failure to prevent issues in base class close
-            _created_place_id.reset();
-        }
-    }
-
-    return PythonClient::close();
 }
 
 Status PythonUDAFClient::_send_request(const UDAFMetadata& metadata,

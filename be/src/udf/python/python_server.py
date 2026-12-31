@@ -1642,10 +1642,10 @@ class FlightServer(flight.FlightServerBase):
             location: Unix socket path for the server
         """
         super().__init__(location)
-        # Use a dictionary to maintain separate state managers for each UDAF function.
+        # Cache loaded UDAF classes by function signature.
         # Key includes function_id so DROP/CREATE with the same name and signature
         # cannot reuse a class loaded from old inline code.
-        self.udaf_state_managers: Dict[str, UDAFStateManager] = {}
+        self.udaf_classes: Dict[str, type] = {}
         self.udaf_managers_lock = threading.Lock()
         self._binding_lock = threading.Lock()
         self._bound_runtime_version: Optional[str] = None
@@ -1655,14 +1655,14 @@ class FlightServer(flight.FlightServerBase):
         self, python_udaf_meta: PythonUDFMeta
     ) -> UDAFStateManager:
         """
-        Get or create a state manager for the given UDAF function.
-        Each UDAF function gets its own independent state manager.
+        Create a stream-scoped state manager for the given UDAF function,
+        reusing the cached UDAF class loaded for this function.
 
         Args:
             python_udaf_meta: Metadata for the UDAF function
 
         Returns:
-            UDAFStateManager instance for this specific UDAF
+            UDAFStateManager instance for this DoExchange stream
         """
         type_names = [str(field.type) for field in python_udaf_meta.input_types]
         func_key = (
@@ -1670,17 +1670,15 @@ class FlightServer(flight.FlightServerBase):
         )
 
         with self.udaf_managers_lock:
-            manager = self.udaf_state_managers.get(func_key)
-            if manager is None:
-                manager = UDAFStateManager()
-                # Load and set the UDAF class for this manager using UDAFClassLoader
+            udaf_class = self.udaf_classes.get(func_key)
+            if udaf_class is None:
+                # Load the UDAF class using UDAFClassLoader
                 udaf_class = UDAFClassLoader.load_udaf_class(python_udaf_meta)
-                manager.set_udaf_class(udaf_class)
-                self.udaf_state_managers[func_key] = manager
+                self.udaf_classes[func_key] = udaf_class
 
-            # Return the manager while holding the lock so a concurrent DROP cleanup
-            # cannot pop the key between lookup and return.
-            return manager
+        manager = UDAFStateManager()
+        manager.set_udaf_class(udaf_class)
+        return manager
 
     @staticmethod
     def parse_python_udf_meta(

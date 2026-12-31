@@ -77,13 +77,7 @@ public:
 
     PythonUDAFClient() = default;
 
-    ~PythonUDAFClient() override {
-        // Clean up all remaining states on destruction
-        auto st = close();
-        if (!st.ok()) {
-            LOG(WARNING) << "Failed to close PythonUDAFClient in destructor: " << st.to_string();
-        }
-    }
+    ~PythonUDAFClient() override = default;
 
     static Status create(const PythonUDFMeta& func_meta, ProcessPtr process,
                          const std::shared_ptr<arrow::Schema>& data_schema,
@@ -167,13 +161,6 @@ public:
      */
     Status destroy(int64_t place_id);
 
-    /**
-     * Close client connection and cleanup
-     * Overrides base class to destroy the tracked place first
-     * @return Status
-     */
-    Status close() override;
-
 #ifdef BE_TEST
     static Status make_udaf_failure_status_for_test(
             const std::shared_ptr<arrow::RecordBatch>& response, const char* operation,
@@ -220,8 +207,6 @@ private:
     // Arrow Flight schema: [argument_types..., places: int64, binary_data: binary]
     std::shared_ptr<arrow::Schema> _schema;
     std::shared_ptr<arrow::RecordBatch> _empty_request_batch;
-    // Track created state for cleanup
-    std::optional<int64_t> _created_place_id;
     // Thread safety: protect gRPC stream operations
     // CRITICAL: gRPC ClientReaderWriter does NOT support concurrent Write() calls
     // Even within same thread, multiple pipeline tasks may trigger concurrent operations
