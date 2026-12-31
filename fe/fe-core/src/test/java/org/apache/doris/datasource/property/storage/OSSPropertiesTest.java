@@ -19,12 +19,12 @@ package org.apache.doris.datasource.property.storage;
 
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.property.storage.auth.OssEnvironmentCredentialsProvider;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 import java.util.HashMap;
@@ -281,16 +281,46 @@ public class OSSPropertiesTest {
         Map<String, String> ossProps = new HashMap<>();
         ossProps.put("fs.oss.support", "true");
         ossProps.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        ossProps.put("oss.session_token", "orphan-token");
         OSSProperties ossStorageProperties = (OSSProperties) StorageProperties.createPrimary(ossProps);
-        Assertions.assertEquals(AnonymousCredentialsProvider.class, ossStorageProperties.getAwsCredentialsProvider().getClass());
+        Assertions.assertEquals(OssEnvironmentCredentialsProvider.class,
+                ossStorageProperties.getAwsCredentialsProvider().getClass());
         Map<String, String> backendProps = ossStorageProperties.getBackendConfigProperties();
-        Assertions.assertEquals("ANONYMOUS", backendProps.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("OSS", backendProps.get("provider"));
+        Assertions.assertNull(backendProps.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertNull(backendProps.get("AWS_TOKEN"));
+
         ossProps.put("oss.access_key", "myAccessKey");
         ossProps.put("oss.secret_key", "mySecretKey");
+        ossProps.put("oss.session_token", "mySessionToken");
         ossStorageProperties = (OSSProperties) StorageProperties.createPrimary(ossProps);
-        Assertions.assertEquals(StaticCredentialsProvider.class, ossStorageProperties.getAwsCredentialsProvider().getClass());
+        Assertions.assertEquals(StaticCredentialsProvider.class,
+                ossStorageProperties.getAwsCredentialsProvider().getClass());
         backendProps = ossStorageProperties.getBackendConfigProperties();
+        Assertions.assertEquals("OSS", backendProps.get("provider"));
         Assertions.assertNull(backendProps.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("myAccessKey", backendProps.get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("mySecretKey", backendProps.get("AWS_SECRET_KEY"));
+        Assertions.assertEquals("mySessionToken", backendProps.get("AWS_TOKEN"));
+    }
+
+    @Test
+    public void testExplicitFsOssSupportWithCustomEndpointBackendProperties() {
+        Map<String, String> props = new HashMap<>();
+        props.put("fs.oss.support", "true");
+        props.put("s3.endpoint", "https://oss-gateway.example.com");
+        props.put("s3.region", "cn-beijing");
+        props.put("uri", "s3://customer-import-demo/incoming/orders.csv");
+        Map<String, String> originalProps = new HashMap<>(props);
+
+        StorageProperties primary = StorageProperties.createPrimary(props);
+        Assertions.assertInstanceOf(OSSProperties.class, primary);
+        Map<String, String> backend = primary.getBackendConfigProperties();
+        Assertions.assertEquals("OSS", backend.get("provider"));
+        Assertions.assertEquals("https://oss-gateway.example.com", backend.get("AWS_ENDPOINT"));
+        Assertions.assertEquals("cn-beijing", backend.get("AWS_REGION"));
+        Assertions.assertNull(backend.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals(originalProps, props);
     }
 
     @Test
