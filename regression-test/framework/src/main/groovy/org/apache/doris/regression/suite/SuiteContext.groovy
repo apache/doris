@@ -72,6 +72,7 @@ class SuiteContext implements Closeable {
     private long startTime
     private long finishTime
     private volatile Throwable throwable
+    public volatile Boolean isMultiDockerClusterRunning = false
 
     SuiteContext(File file, String suiteName, String group, ScriptContext scriptContext, SuiteCluster cluster,
                  ExecutorService suiteExecutors, ExecutorService actionExecutors, Config config) {
@@ -184,7 +185,26 @@ class SuiteContext implements Closeable {
         return DriverManager.getConnection(dbUrl, config.jdbcUser, config.jdbcPassword)
     }
 
+    void withMultiDockerContext(Closure action) {
+        ConnectionInfo original = threadLocalConn.get()
+        threadLocalConn.remove()
+        isMultiDockerClusterRunning = true
+        try {
+            action.call()
+        } finally {
+            isMultiDockerClusterRunning = false
+            if (original == null) {
+                threadLocalConn.remove()
+            } else {
+                threadLocalConn.set(original)
+            }
+        }
+    }
+
     String getJdbcUrl() {
+        if (isMultiDockerClusterRunning) {
+            throw new IllegalStateException("In dockers() context, please use connectWithDockerCluster() to setup connection")
+        }
         if (cluster.isRunning()) {
             return cluster.jdbcUrl
         } else {
