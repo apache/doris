@@ -13,9 +13,9 @@ SPM 把创建时选出的 JOIN 顺序和分发方式写入可重新绑定的 SQL
 
 ## 阅读与复现
 
-**验证范围。** 52 个主例中，50 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。[第 35 项的常量 IN 子查询](#r35)创建失败，第 2 项只验证表流和规则名。24 个补例中，22 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
+**验证范围。** 52 个主例中，50 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。[第 35 项的常量 IN 子查询](#r35)创建失败，第 2 项只验证表流和规则名。25 个补例中，23 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
 
-**怎样看对照。** “如果不处理”依据代码推演省略保护或优化的影响。“对照 SQL”是在同一环境关闭 SPM 后执行的手工改写，用于单独验证某个语义差别。它不代表旧版本一定生成过该 SQL。没有运行旧版二进制。对于只影响估算、改写机会或代码组织的改动，单独说明影响范围。最终计划能显示保留了什么，不能单凭它判断中间每条规则是否触发。
+**怎样看对照。** “如果不处理”依据代码推演省略保护或优化的影响。“对照 SQL”是在同一环境关闭 SPM 后执行的手工改写，用于单独验证某个语义差别。它不代表旧版本一定生成过该 SQL。固定日期转整数的补例使用修改前后的 FE 分别执行，其他示例未运行旧版二进制。对于只影响估算、改写机会或代码组织的改动，单独说明影响范围。最终计划能显示保留了什么，不能单凭它判断中间每条规则是否触发。
 
 **怎样看结果。** `[]` 表示零行，`[(NULL)]` 表示一行一列且值为空。字符串带单引号，布尔结果显示为 1、0 或 NULL。每个成功示例的折叠区给出实际 `PLAN_SQL`，只调整空白方便换行。`_spm_const_var` 和 `_spm_const_list` 的第一个参数是占位符 ID。可选的第二个参数是无损转换检查的目标，替换时仍代入调用值。冻结文本中的辅助表名、列名和摘要以本次环境为准。
 
@@ -595,6 +595,26 @@ SELECT round(_spm_const_var(1), CAST(1 AS INT)) AS v;
 ```
 
 第一个参数可以换值。第二个参数决定结果的小数位，整棵表达式固定。捕获时 `1.0` 转成整数 1，反编译用 `CAST(1 AS INT)` 保留类型。匹配仍按基线 SQL 的第二个参数检查，改成 `2.0` 就要执行调用方原 SQL。
+
+#### 固定日期转整数
+
+**处理策略。** [原生 CAST 检查](fe/fe-core/src/main/java/org/apache/doris/nereids/trees/expressions/Cast.java#L416)与 [BE 的日期转换](be/src/exprs/function/cast/cast_to_basic_number_common.h#L264)使用相同的类型范围。DATE、DATEV2 的年月日编码最多 8 位，能放进 INT、BIGINT、LARGEINT。DATETIME、DATETIMEV2、TIMESTAMP_NS 的编码到秒为止，最多 14 位，能放进 BIGINT、LARGEINT。SPM 可以让普通规则计算这些转换，仍会检查输入是否依赖时区。
+
+**解决的问题。** ELEMENT_AT 的第二个参数固定，日期不会变成占位符。修改前，DATE 转 LARGEINT 被归入可能失败的转换，下面的 CREATE 报 `capture resolved a session-dependent expression`。这里用日期的日部分做下标，便于看出换参数组和改变下标的区别。
+
+```sql
+CREATE SESSION BASELINE PLAN
+  "SELECT element_at([11,22],CAST(DATE '2024-01-01' AS LARGEINT) % 100) AS v";
+-- 创建成功，冻结成功。实际 PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */
+SELECT element_at(_spm_const_var(1), CAST((CAST(20240101 AS LARGEINT) % 100) AS LARGEINT)) AS v;
+
+SELECT element_at([11,22],CAST(DATE '2024-01-01' AS LARGEINT) % 100) AS v; -- HIT，11
+SELECT element_at([33,44],CAST(DATE '2024-01-01' AS LARGEINT) % 100) AS v; -- HIT，33
+SELECT element_at([11,22],CAST(DATE '2024-01-02' AS LARGEINT) % 100) AS v; -- MISS，22
+```
+
+日期已求值为 20240101，冻结 SQL 保留其 LARGEINT 类型和取余运算。换数组时下标仍为 1。修改固定日期后执行原 SQL，下标为 2。这里允许普通折叠，不改变显式 CAST 的类型语义、占位符的无损检查或对时区转换的保护。
 
 #### IF、COALESCE 与 NVL 的共同类型
 

@@ -23,6 +23,7 @@ import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.CharType;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
@@ -782,6 +783,24 @@ public class CastTest {
         TryCast failingTryCast = new TryCast(new SlotReference("slot", StringType.INSTANCE, false),
                 IntegerType.INSTANCE);
         Assertions.assertTrue(failingTryCast.mayFailOnNonNullInput());
+    }
+
+    @Test
+    public void testCalendarCastsToIntegers() {
+        for (DataType date : ImmutableList.of(DateType.INSTANCE, DateV2Type.INSTANCE)) {
+            Assertions.assertTrue(Cast.mayFailOnNonNullInput(date, SmallIntType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(date, IntegerType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(date, BigIntType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(date, LargeIntType.INSTANCE));
+        }
+        for (DataType timestamp : ImmutableList.of(
+                DateTimeType.INSTANCE, DateTimeV2Type.MAX, TimeStampNsType.INSTANCE)) {
+            Assertions.assertTrue(Cast.mayFailOnNonNullInput(timestamp, IntegerType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(timestamp, BigIntType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(timestamp, LargeIntType.INSTANCE));
+        }
+        Assertions.assertTrue(Cast.mayFailOnNonNullInput(TimeStampTzType.MAX, BigIntType.INSTANCE));
+        Assertions.assertTrue(Cast.mayFailOnNonNullInput(TimeV2Type.SYSTEM_DEFAULT, IntegerType.INSTANCE));
     }
 
     @Test

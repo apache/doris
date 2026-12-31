@@ -174,6 +174,20 @@ public class SPMRound91GuardTest {
     }
 
     @Test
+    public void testFixedCalendarCastsNeedNoDeferredConversion() {
+        for (String input : List.of("DATE '2024-01-01' AS INT", "DATE '2024-01-01' AS BIGINT",
+                "DATE '2024-01-01' AS LARGEINT", "TIMESTAMP '2024-01-01 00:00:01' AS BIGINT",
+                "TIMESTAMP '2024-01-01 00:00:01' AS LARGEINT")) {
+            LogicalPlan query = parse("SELECT CAST(" + input + ")");
+            Assertions.assertTrue(SPMContextFunctions.counts(query).isEmpty(), input);
+            Assertions.assertFalse(SPMPlanTreeSupport.containsConcreteSessionSensitiveExpression(query), input);
+        }
+        // The outer conversion is safe. Its input still has to interpret the offset in the session zone.
+        Cast datetime = new Cast(new StringLiteral("2024-01-01 01:00:00+00:00"), DateTimeV2Type.SYSTEM_DEFAULT, true);
+        Assertions.assertTrue(containsAnalyzedSensitiveExpression(new Cast(datetime, BigIntType.INSTANCE, true)));
+    }
+
+    @Test
     public void testAnalyzedZoneSensitiveCastUsesBoundTypes() {
         Expression formatted = new Concat(new StringLiteral("2020-01-01"),
                 new StringLiteral(" 00:00:00+00:00"));

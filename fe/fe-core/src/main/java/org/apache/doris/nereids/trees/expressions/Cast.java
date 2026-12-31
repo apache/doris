@@ -413,6 +413,14 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         if (sourceType.isBooleanType() && targetType.isIntegralType() && targetType.width() > 0) {
             return false;
         }
+        // CastToInt::from_datetime encodes DATE as YYYYMMDD (at most 99991231) and
+        // local timestamps as YYYYMMDDhhmmss, dropping fractional seconds.
+        if (sourceType.isDateType() || sourceType.isDateV2Type()) {
+            return !targetType.isIntegerType() && !targetType.isBigIntType() && !targetType.isLargeIntType();
+        }
+        if (sourceType.isDateTimeType() || sourceType.isDateTimeV2Type() || sourceType.isTimeStampNsType()) {
+            return !targetType.isBigIntType() && !targetType.isLargeIntType();
+        }
         return true;
     }
 

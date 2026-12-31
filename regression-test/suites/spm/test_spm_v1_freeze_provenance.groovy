@@ -78,6 +78,30 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         String lookup = "SELECT element_at([11,22],${index}) AS v"
         verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace(index, "2")])
     }
+    // Keep the selector fixed but exercise in-bounds indexes 1 and 2, so a stale result is visible.
+    for (String target : ["INT", "BIGINT", "LARGEINT"]) {
+        String index = "CAST(DATE '2024-01-01' AS ${target}) % 100"
+        String lookup = "SELECT element_at([11,22],${index}) AS v"
+        verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace("2024-01-01", "2024-01-02")])
+        String scale = "SELECT ROUND(1.258,${index}) AS v"
+        verify(scale, [scale.replace("1.258", "2.456")], [scale.replace("2024-01-01", "2024-01-02")])
+        String projection = "SELECT CAST(DATE '2024-01-01' AS ${target}) AS v"
+        verify(projection, [projection.replace("2024-01-01", "2024-01-02")], [])
+    }
+    for (String target : ["BIGINT", "LARGEINT"]) {
+        String selector = "CAST(TIMESTAMP '2024-02-29 13:14:01.987654' AS ${target}) % 100"
+        String lookup = "SELECT element_at([11,22],${selector}) AS v"
+        verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace("13:14:01", "13:14:02")])
+    }
+    // A fixed JSON NULL still needs its deferred conversion.
+    String typedNull = "SELECT element_at([11,22],CAST(CAST(NULL AS JSON) AS BIGINT)) AS v"
+    verify(typedNull, [typedNull.replace("11,22", "33,44")], [])
+    // A safe final BIGINT conversion cannot make an offset-dependent input safe to capture.
+    test {
+        sql """CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],
+                CAST(CAST('2024-01-01 00:00:01+00:00' AS DATETIME) AS BIGINT) % 1000000) AS v" """
+        exception "capture resolved a session-dependent expression"
+    }
     String overflowPlan = verify("SELECT CAST(EXP(PI()+PI()) AS TINYINT) AS v", [], [])
     assertTrue(overflowPlan.contains("CAST(NULL AS TINYINT)"), overflowPlan)
     test {

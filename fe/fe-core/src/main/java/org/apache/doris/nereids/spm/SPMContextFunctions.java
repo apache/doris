@@ -319,7 +319,7 @@ public final class SPMContextFunctions {
                     && isFixedCompoundZoneCast(input);
     }
 
-    /** Keep zone conversions and concrete casts such as CAST(DATE '2024-01-01' AS INT) for replay. */
+    /** Keep zone conversions and unresolved integer conversions such as CAST(CAST(NULL AS JSON) AS BIGINT). */
     static boolean isDeferredCast(Expression expression) {
         if (isFixedCompoundZoneCast(expression)) {
             return true;
