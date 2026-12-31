@@ -18,7 +18,6 @@
 package org.apache.doris.mtmv;
 
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.job.exception.JobException;
@@ -28,6 +27,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
 
+import java.util.Collection;
 import java.util.Optional;
 
 /**
@@ -78,9 +78,16 @@ public interface MTMVHookService {
     /**
      * Triggered when baseTable is dropped
      *
-     * @param table
+     * @param baseTableInfo info of the dropped base table
      */
-    void dropTable(Table table);
+    void dropTable(BaseTableInfo baseTableInfo);
+
+    /**
+     * Triggered when multiple base tables are dropped (for example during DROP DATABASE).
+     *
+     * @param baseTableInfos infos of the dropped base tables
+     */
+    void dropTables(Collection<BaseTableInfo> baseTableInfos);
 
     /**
      * Triggered when baseTable is altered

@@ -17,7 +17,11 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.info.TableNameInfo;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 
 import com.google.common.collect.Sets;
 import mockit.Expectations;
@@ -26,7 +30,11 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Set;
 
 public class MTMVRelationManagerTest {
@@ -164,5 +172,59 @@ public class MTMVRelationManagerTest {
         // should return mv1
         t4All = manager.getMtmvsByBaseTableOneLevelAndFromView(t4);
         Assert.assertTrue(CollectionUtils.isEqualCollection(Sets.newHashSet(mv1), t4All));
+    }
+
+    @Test
+    public void testDropTableInvalidatesDependentMtmv() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        manager.refreshMTMVCache(new MTMVRelation(Sets.newHashSet(t3), Sets.newHashSet(t3),
+                Sets.newHashSet(t3), Sets.newHashSet(), Sets.newHashSet()), mv1);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getQualifiedDbName()).thenReturn("db1");
+        Mockito.when(mtmv.getName()).thenReturn("mv1");
+        Env env = Mockito.mock(Env.class);
+        try (MockedStatic<MTMVUtil> util = Mockito.mockStatic(MTMVUtil.class);
+                MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            util.when(() -> MTMVUtil.getTable(mv1)).thenReturn(mtmv);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            manager.dropTable(t3);
+        }
+
+        ArgumentCaptor<TableNameInfo> nameCaptor = ArgumentCaptor.forClass(TableNameInfo.class);
+        ArgumentCaptor<MTMVStatus> statusCaptor = ArgumentCaptor.forClass(MTMVStatus.class);
+        Mockito.verify(env, Mockito.times(1)).alterMTMVStatus(nameCaptor.capture(), statusCaptor.capture());
+        Assert.assertEquals("db1", nameCaptor.getValue().getDb());
+        Assert.assertEquals("mv1", nameCaptor.getValue().getTbl());
+        Assert.assertEquals(MTMVState.SCHEMA_CHANGE, statusCaptor.getValue().getState());
+        Assert.assertTrue(statusCaptor.getValue().getSchemaChangeDetail(),
+                statusCaptor.getValue().getSchemaChangeDetail().startsWith("The base table has been deleted:"));
+    }
+
+    @Test
+    public void testDropTablesDeduplicatesDependentMtmv() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        manager.refreshMTMVCache(new MTMVRelation(Sets.newHashSet(t3, t4), Sets.newHashSet(t3, t4),
+                Sets.newHashSet(t3, t4), Sets.newHashSet(), Sets.newHashSet()), mv2);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getQualifiedDbName()).thenReturn("db1");
+        Mockito.when(mtmv.getName()).thenReturn("mv2");
+        Env env = Mockito.mock(Env.class);
+        try (MockedStatic<MTMVUtil> util = Mockito.mockStatic(MTMVUtil.class);
+                MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            util.when(() -> MTMVUtil.getTable(mv2)).thenReturn(mtmv);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            manager.dropTables(Arrays.asList(t3, t4));
+        }
+
+        ArgumentCaptor<TableNameInfo> nameCaptor = ArgumentCaptor.forClass(TableNameInfo.class);
+        ArgumentCaptor<MTMVStatus> statusCaptor = ArgumentCaptor.forClass(MTMVStatus.class);
+        Mockito.verify(env, Mockito.times(1)).alterMTMVStatus(nameCaptor.capture(), statusCaptor.capture());
+        Assert.assertEquals("db1", nameCaptor.getValue().getDb());
+        Assert.assertEquals("mv2", nameCaptor.getValue().getTbl());
+        Assert.assertEquals(MTMVState.SCHEMA_CHANGE, statusCaptor.getValue().getState());
+        Assert.assertTrue(statusCaptor.getValue().getSchemaChangeDetail(),
+                statusCaptor.getValue().getSchemaChangeDetail().startsWith("The base table has been deleted:"));
     }
 }
