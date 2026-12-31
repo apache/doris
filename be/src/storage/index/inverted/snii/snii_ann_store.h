@@ -54,6 +54,7 @@ public:
 
     // Each input owns its buffer and shares the reader, whose reads are positional: inputs keep no
     // cursor in common, unlike the compound inputs of V1 and V2 over one file stream.
+    Result<bool> has_file(std::string_view name) const override;
     Result<std::unique_ptr<AnnIndexInput>> open_input(std::string_view name) override;
     std::string debug_string() const override;
 

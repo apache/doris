@@ -137,7 +137,6 @@ struct AnnRangeSearchParams {
     const float* query_value = nullptr;
     float radius = -1;
     roaring::Roaring* roaring; // roaring from segment_iterator
-    size_t rows_of_segment = 0;
     std::string to_string() const {
         DCHECK(roaring != nullptr);
         return fmt::format("is_le_or_lt: {}, include_boundary: {}, radius: {}, input rows {}",
