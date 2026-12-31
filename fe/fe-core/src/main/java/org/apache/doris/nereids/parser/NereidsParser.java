@@ -322,7 +322,8 @@ public class NereidsParser {
     }
 
     public Expression parseExpression(String expression) {
-        if (isValidUnquotedIdentifier(expression)) {
+        // A non-reserved keyword such as CURRENT_DATE can name a field but is a function here.
+        if (isIdentifier(expression, false)) {
             return new UnboundSlot(expression);
         }
         return parse(expression, DorisParser::expressionWithEof);
@@ -330,6 +331,10 @@ public class NereidsParser {
 
     /** Return whether the text can be emitted as an unquoted Nereids identifier. */
     public static boolean isValidUnquotedIdentifier(String expression) {
+        return isIdentifier(expression, true);
+    }
+
+    private static boolean isIdentifier(String expression, boolean inIdentifierContext) {
         if (expression == null || expression.isEmpty()) {
             return false;
         }
@@ -346,8 +351,13 @@ public class NereidsParser {
         if (!hasLetter) {
             return false;
         }
+        // Let the lexer distinguish names like 123abc from numbers (1e3, 1L) and dollar-quoted text.
+        if (Character.isDigit(expression.charAt(0)) || expression.startsWith("$$")) {
+            return inIdentifierContext && scan(expression).nextToken().getType() == DorisLexer.IDENTIFIER;
+        }
         String upperCase = expression.toUpperCase(Locale.ROOT);
-        return (NON_RESERVED_KEYWORDS.contains(upperCase) || !LITERAL_TOKENS.containsKey(upperCase));
+        return !LITERAL_TOKENS.containsKey(upperCase)
+                || (inIdentifierContext && NON_RESERVED_KEYWORDS.contains(upperCase));
     }
 
     public DataType parseDataType(String dataType) {
