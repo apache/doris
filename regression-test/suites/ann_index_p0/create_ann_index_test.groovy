@@ -39,16 +39,17 @@ suite("create_ann_index_test") {
     );
     """
 
+    def ann = """(embedding) USING ANN PROPERTIES (
+        "index_type"="hnsw", "metric_type"="l2_distance", "dim"="128"
+    )"""
+    def mixedAlter = "DROP INDEX idx_missing, ADD INDEX IF NOT EXISTS idx_test_ann ${ann}"
+
     // CloudPropertyAnalyzer forces light_schema_change=true in cloud mode.
     if (!isCloudMode()) {
-        def table = "tbl_ann_no_light_schema_change"
-        def ann = """(embedding) USING ANN PROPERTIES (
-            "index_type"="hnsw", "metric_type"="l2_distance", "dim"="3"
-        )"""
-        sql "DROP TABLE IF EXISTS ${table}"
+        sql "DROP TABLE IF EXISTS tbl_ann_no_light_schema_change"
         test {
             sql """
-                CREATE TABLE ${table} (
+                CREATE TABLE tbl_ann_no_light_schema_change (
                     id INT NOT NULL,
                     embedding ARRAY<FLOAT> NOT NULL,
                     INDEX idx_ann ${ann}
@@ -61,35 +62,41 @@ suite("create_ann_index_test") {
         }
 
         sql """
-            CREATE TABLE ${table} (
+            CREATE TABLE tbl_ann_no_light_schema_change (
                 id INT NOT NULL,
                 bf INT,
                 embedding ARRAY<FLOAT> NOT NULL,
-                INDEX idx_existing (id) USING INVERTED
+                INDEX idx_test_ann (id) USING INVERTED
             ) DUPLICATE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES ("replication_num"="1", "light_schema_change"="false", "bloom_filter_columns"="bf")
         """
         test {
-            sql "CREATE INDEX idx_ann ON ${table} ${ann}"
+            sql "CREATE INDEX idx_ann ON tbl_ann_no_light_schema_change ${ann}"
             exception "ANN indexes require light_schema_change = true"
         }
         test {
-            sql "ALTER TABLE ${table} ADD INDEX IF NOT EXISTS idx_ann ${ann}"
+            sql "ALTER TABLE tbl_ann_no_light_schema_change ADD INDEX IF NOT EXISTS idx_ann ${ann}"
             exception "ANN indexes require light_schema_change = true"
         }
 
-        def originalDdl = sql("SHOW CREATE TABLE ${table}")[0][1]
-        sql "CREATE INDEX IF NOT EXISTS IDX_EXISTING ON ${table} ${ann}"
-        assertEquals(originalDdl, sql("SHOW CREATE TABLE ${table}")[0][1])
+        // The table prerequisite takes precedence over both duplicate and missing index checks.
+        test {
+            sql "CREATE INDEX IF NOT EXISTS idx_test_ann ON tbl_ann_no_light_schema_change ${ann}"
+            exception "ANN indexes require light_schema_change = true"
+        }
+        test {
+            sql "ALTER TABLE tbl_ann_no_light_schema_change ${mixedAlter}"
+            exception "ANN indexes require light_schema_change = true"
+        }
 
         // A rejected ADD INDEX must leave the bloom filter on bf intact.
+        def originalDdl = master_sql("SHOW CREATE TABLE tbl_ann_no_light_schema_change")[0][1]
         test {
-            sql "ALTER TABLE ${table} DROP COLUMN bf, ADD INDEX idx_ann ${ann}"
+            sql "ALTER TABLE tbl_ann_no_light_schema_change DROP COLUMN bf, ADD INDEX idx_ann ${ann}"
             exception "ANN indexes require light_schema_change = true"
         }
-        assertEquals(originalDdl, sql("SHOW CREATE TABLE ${table}")[0][1])
-        sql "DROP TABLE ${table}"
+        assertEquals(originalDdl, master_sql("SHOW CREATE TABLE tbl_ann_no_light_schema_change")[0][1])
     }
 
     sql "drop table if exists tbl_mor_without_ann"
@@ -357,6 +364,13 @@ suite("create_ann_index_test") {
             "replication_num" = "1"
         );
     """
+
+    // With light schema change enabled, the original clause order and IF NOT EXISTS apply.
+    sql "CREATE INDEX IF NOT EXISTS idx_test_ann ON tbl_ann_valid_l2 ${ann}"
+    test {
+        sql "ALTER TABLE tbl_ann_valid_l2 ${mixedAlter}"
+        exception "index idx_missing does not exist"
+    }
 
     // 4. Valid CREATE TABLE with ANN index (inner_product)
     sql "drop table if exists tbl_ann_valid_inner_product"
