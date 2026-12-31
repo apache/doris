@@ -65,6 +65,27 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         }
     }
 
+    // The scale and array index stay fixed. Converting them in non-strict mode
+    // must not prevent substitution of the separate value or array.
+    for (String scale : ["CAST('1' AS INT)", "CAST(1.0 AS INT)", "CAST('1' AS LARGEINT)"]) {
+        String roundedValue = "SELECT ROUND(1.258,${scale}) AS v"
+        String scalePlan = verify(roundedValue, [roundedValue.replace("1.258", "2.456")],
+                [roundedValue.replace(scale, scale.replace("1", "2"))])
+        assertTrue(scalePlan.contains("round(_spm_const_var(1), CAST(1 AS INT))"), scalePlan)
+    }
+    for (String index : ["CAST(1.0 AS INT)", "CAST('1' AS LARGEINT)", "CAST('bad' AS INT)",
+                         "CAST('2147483648' AS INT)", "CAST(DATE '2024-01-01' AS INT)"]) {
+        String lookup = "SELECT element_at([11,22],${index}) AS v"
+        verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace(index, "2")])
+    }
+    String overflowPlan = verify("SELECT CAST(EXP(PI()+PI()) AS TINYINT) AS v", [], [])
+    assertTrue(overflowPlan.contains("CAST(NULL AS TINYINT)"), overflowPlan)
+    test {
+        sql """CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],
+                HOUR(CAST('2024-01-01 01:00:00+00:00' AS DATETIME))) AS v" """
+        exception "capture resolved a session-dependent expression"
+    }
+
     // A stable output type (SIGN, COUNT or an outer CAST) can hide a loss of
     // precision inside the expression. Require a hit and compare actual values.
     sql "SET enable_decimal256=false"
@@ -312,6 +333,10 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         // PARSE reads the offset literal in the initial session zone. FROM_UNIXTIME
         // uses the caller's effective zone when the substituted argument is folded.
         sql "SET time_zone='+00:00'"
+        String withSeconds = "SELECT FROM_UNIXTIME(CAST(PI() AS INT)) AS v"
+        String secondsPlan = verify(withSeconds,
+                [withSeconds.replace("SELECT ", "SELECT /*+ SET_VAR(time_zone='+08:00') */ ")], [])
+        assertTrue(secondsPlan.contains("from_unixtime(CAST(3 AS INT))"), secondsPlan)
         String plainZone = "SELECT TIMESTAMP '2024-01-01 00:00:00+00:00' AS v, " +
                 "from_unixtime(0) AS f FROM spm_v1_provenance WHERE k=1"
         String east = plainZone.replace("SELECT ", "SELECT /*+ SET_VAR(time_zone='+08:00') */ ")

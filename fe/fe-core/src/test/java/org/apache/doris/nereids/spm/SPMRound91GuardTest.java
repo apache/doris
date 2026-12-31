@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Hour;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -36,6 +37,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -149,6 +152,25 @@ public class SPMRound91GuardTest {
         Assertions.assertFalse(SPMPlanTreeSupport.containsConcreteSessionSensitiveExpression(parameterized));
         Assertions.assertFalse(SPMPlanTreeSupport.containsConcreteSessionSensitiveExpression(
                 parse("SELECT CAST(1 AS BIGINT)")));
+    }
+
+    @Test
+    public void testFixedIntegerCastsDoNotDependOnStrictModeDuringCapture() {
+        for (String target : List.of("TINYINT", "SMALLINT", "INT", "BIGINT", "LARGEINT")) {
+            for (String value : List.of("'bad'", "'2147483648'", "1.0", "TRUE", "CAST(1 AS LARGEINT)")) {
+                String sql = "SELECT CAST(" + value + " AS " + target + ")";
+                LogicalPlan query = parse(sql);
+                Assertions.assertTrue(SPMContextFunctions.counts(query).isEmpty(), sql);
+                Assertions.assertFalse(SPMPlanTreeSupport.containsConcreteSessionSensitiveExpression(query), sql);
+            }
+        }
+        // The implicit narrowing of an array index is also independent of the session.
+        Assertions.assertFalse(containsAnalyzedSensitiveExpression(new Cast(
+                new Cast(new StringLiteral("1"), LargeIntType.INSTANCE, true), BigIntType.INSTANCE, false)));
+        // A fixed string-to-DATETIME conversion still depends on the caller's time zone.
+        Cast datetime = new Cast(new StringLiteral("2024-01-01 01:00:00+00:00"), DateTimeV2Type.SYSTEM_DEFAULT, true);
+        Assertions.assertTrue(containsAnalyzedSensitiveExpression(
+                new Cast(new Hour(datetime), IntegerType.INSTANCE, true)));
     }
 
     @Test

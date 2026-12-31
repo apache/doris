@@ -20,12 +20,8 @@ package org.apache.doris.nereids.spm;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.spm.matcher.SPMFrozenTreeReplacer;
 import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
-import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Cast;
-import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.Multiply;
-import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DayName;
@@ -36,7 +32,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 
 /** Shared context-call and CAST shape helpers used by capture, matching and parameterization. */
@@ -137,45 +132,4 @@ public final class SPMPayloads {
         }
         return expression.getClass() == type;
     }
-
-    static boolean isLiteralCast(Expression expression) {
-        if (expression.getClass() != Cast.class || !((Cast) expression).isExplicitType()) {
-            return false;
-        }
-        DataType target = expression.getDataType();
-        if (!isSupportedScalarType(target) || target instanceof TimeStampTzType) {
-            return false;
-        }
-        Expression child = expression.child(0);
-        if (child instanceof Literal) {
-            return isSupportedScalarType(child.getDataType()) && !(child.getDataType() instanceof TimeStampTzType);
-        }
-        return target.isDecimalLikeType() && isNumericExpression(child);
-    }
-
-    static boolean isSensitiveLiteralCast(Expression expression) {
-        return isLiteralCast(expression) && SPMPlanTreeSupport.castMayDependOnSession((Cast) expression,
-                expression.child(0) instanceof Literal ? expression.child(0).getDataType() : null);
-    }
-
-    private static boolean isArithmetic(Expression expression) {
-        return expression instanceof Add || expression instanceof Subtract
-                || expression instanceof Multiply || expression instanceof Divide;
-    }
-
-    private static boolean isNumericExpression(Expression expression) {
-        if (expression instanceof Literal) {
-            return expression.getDataType().isIntegerLikeType() || expression.getDataType().isDecimalLikeType()
-                    || expression.getDataType().isFloatLikeType();
-        }
-        return isArithmetic(expression)
-                && expression.children().stream().allMatch(child -> isNumericExpression(child));
-    }
-
-    private static boolean isSupportedScalarType(DataType type) {
-        return type.isNumericType() || type.isBooleanType() || type.isStringLikeType()
-                || type.isDateLikeType() || type.isTimeType() || type.isNullType()
-                || type.isUuidType() || type.isIPv4Type() || type.isIPv6Type();
-    }
-
 }

@@ -28,7 +28,6 @@ import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
-import org.apache.doris.nereids.spm.matcher.SPMFrozenTreeReplacer;
 import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -320,7 +319,7 @@ public final class SPMContextFunctions {
                     && isFixedCompoundZoneCast(input);
     }
 
-    /** Explicit concrete time-zone or potentially failing integral conversion. */
+    /** Keep zone conversions and concrete casts such as CAST(DATE '2024-01-01' AS INT) for replay. */
     static boolean isDeferredCast(Expression expression) {
         if (isFixedCompoundZoneCast(expression)) {
             return true;
@@ -333,11 +332,9 @@ public final class SPMContextFunctions {
         if (!(input instanceof Literal || input instanceof Cast)) {
             return false;
         }
-        DataType source = input.getDataType();
         DataType target = expression.getDataType();
-        return (source instanceof TimeStampTzType) != (target instanceof TimeStampTzType)
-                || target.isIntegerLikeType() && !source.isDecimalLikeType()
-                    && SPMPlanTreeSupport.castMayDependOnSession((Cast) expression, source);
+        return (input.getDataType() instanceof TimeStampTzType) != (target instanceof TimeStampTzType)
+                || target.isIntegerLikeType() && SPMPlanTreeSupport.castMayDependOnSession((Cast) expression);
     }
 
     private static String functionName(Expression expression, Map<Class<?>, String> builtins) {
@@ -685,47 +682,6 @@ public final class SPMContextFunctions {
                     + "/" + function.getDataType());
         }
         return signatures;
-    }
-
-    /** Verify a strict caller's concrete conversion is present in the stored SQL. */
-    static boolean preservesConcreteCasts(Plan original, String frozenSql, Map<Long, Expression> values) {
-        try {
-            Map<String, Long> expected = concreteCastIdentities(original);
-            SPMFrozenTreeReplacer replacer = new SPMFrozenTreeReplacer();
-            Plan substituted = SPMPlanTreeSupport.transform(
-                    SPMPlanTreeSupport.parseFrozenSqlWithoutSetVarSideEffects(frozenSql),
-                    expr -> expr.accept(replacer, values));
-            return !expected.isEmpty() && expected.equals(concreteCastIdentities(substituted));
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
-
-    private static Map<String, Long> concreteCastIdentities(Plan plan) {
-        Map<String, Long> identities = new HashMap<>();
-        SPMPlanTreeSupport.<RuntimeException>walkPlans(plan, node -> {
-            for (Expression expression : node.getExpressions()) {
-                collectConcreteCastIdentities(expression, identities);
-            }
-        });
-        return identities;
-    }
-
-    private static void collectConcreteCastIdentities(Expression expression, Map<String, Long> identities) {
-        if (isDeferredCast(expression) || SPMPayloads.isSensitiveLiteralCast(expression)) {
-            String identity = isDeferredCast(expression) ? argumentIdentity(expression)
-                    : "literal-cast:" + expression.getDataType().toSql()
-                        + "(" + argumentIdentity(expression.child(0)) + ")";
-            identities.merge(identity, 1L, Long::sum);
-        }
-        if (expression instanceof UnboundStar) {
-            for (Expression replacement : ((UnboundStar) expression).getReplacedAlias()) {
-                collectConcreteCastIdentities(replacement, identities);
-            }
-        }
-        for (Expression child : expression.children()) {
-            collectConcreteCastIdentities(child, identities);
-        }
     }
 
     private static String argumentIdentity(Expression expression) {

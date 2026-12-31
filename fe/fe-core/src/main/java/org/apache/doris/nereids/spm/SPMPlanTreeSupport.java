@@ -8535,8 +8535,7 @@ public final class SPMPlanTreeSupport {
             return isZoneSensitiveFunction((Function) expression) && isLiteralOnly(expression)
                     && !SPMContextFunctions.isDeferredSessionValue(expression);
         }
-        if (!(expression instanceof Cast) || !isLiteralOnly(expression)
-                || SPMContextFunctions.isDeferredCast(expression)) {
+        if (!(expression instanceof Cast) || !isLiteralOnly(expression)) {
             return false;
         }
         Cast cast = (Cast) expression;
@@ -8553,16 +8552,17 @@ public final class SPMPlanTreeSupport {
                 && isLiteralOnly(expression) && !SPMContextFunctions.isDeferredSessionValue(expression);
     }
 
-    private static boolean isFoldableSessionCast(Expression expression) {
-        return expression instanceof Cast && !((Cast) expression).isStrict()
-                && isLiteralOnly(((Cast) expression).child());
-    }
-
-    static boolean castMayDependOnSession(Cast cast, DataType sourceType) {
-        DataType targetType = cast.getDataType();
-        return sourceType == null || (!sourceType.isNullType()
-                && (!CheckCast.check(sourceType, targetType, true)
-                        || Cast.mayFailOnNonNullInput(sourceType, targetType)));
+    static boolean castMayDependOnSession(Cast cast) {
+        DataType source = cast.child().getDataType();
+        DataType target = cast.getDataType();
+        // SPM excludes strict mode at creation and replay. A fixed scale such as ROUND(x, CAST(1.0 AS INT))
+        // can fold normally, as can CAST('bad' AS INT) to a typed NULL. The analyzed tree walk still
+        // visits the input for nested time zone and decimal dependencies.
+        if (source.isNullType() || (target.isIntegralType()
+                && (source.isNumericType() || source.isBooleanType() || source.isStringLikeType()))) {
+            return false;
+        }
+        return !CheckCast.check(source, target, true) || Cast.mayFailOnNonNullInput(source, target);
     }
 
     /**
@@ -8588,11 +8588,12 @@ public final class SPMPlanTreeSupport {
             return isLocaleSensitiveCall(expression)
                     || isConcreteDecimalArrayFunction(expression);
         }
-        return isConcreteDecimalArithmetic(expression)
-                || isFoldableSessionCast(expression)
-                && !SPMContextFunctions.isDeferredCast(expression)
-                && !SPMContextFunctions.isDecimalArrayWidening(expression)
-                && castMayDependOnSession((Cast) expression, expression.child(0).getDataType());
+        if (expression instanceof Cast) {
+            Cast cast = (Cast) expression;
+            return !cast.isStrict() && isLiteralOnly(cast)
+                    && !SPMContextFunctions.isDecimalArrayWidening(cast) && castMayDependOnSession(cast);
+        }
+        return isConcreteDecimalArithmetic(expression);
     }
 
     /** Decimal arithmetic can fold under the creator's precision and overflow scale settings. */
