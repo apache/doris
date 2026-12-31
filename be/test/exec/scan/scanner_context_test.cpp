@@ -184,6 +184,9 @@ public:
         output_tuple_desc = descs->get_tuple_descriptor(0);
     }
 
+protected:
+    void verify_exhausted_limit_drain(ScanTask::State first_result);
+
 private:
     class MockBlock : public Block {
         MockBlock() = default;
@@ -807,7 +810,7 @@ TEST_F(ScannerContextTest, peer_exhausts_shared_limit_after_last_result_snapshot
     auto op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 2,
                                                   TQueryCacheParam {});
     auto local = OlapScanLocalState::create_unique(state.get(), op.get());
-    OlapScanner::Params params;
+    OlapScanner::Params params {};
     params.state = state.get();
     params.profile = profile.get();
     params.limit = tnode.limit;
@@ -878,26 +881,35 @@ TEST_F(ScannerContextTest, peer_exhausts_shared_limit_after_last_result_snapshot
 }
 
 TEST_F(ScannerContextTest, exhausted_shared_limit_drains_without_resubmitting) {
+    ASSERT_NO_FATAL_FAILURE(verify_exhausted_limit_drain(ScanTask::State::COMPLETED));
+}
+
+TEST_F(ScannerContextTest, exhausted_shared_limit_skips_eos_submission_with_task_in_flight) {
+    ASSERT_NO_FATAL_FAILURE(verify_exhausted_limit_drain(ScanTask::State::EOS));
+}
+
+void ScannerContextTest::verify_exhausted_limit_drain(ScanTask::State first_result) {
     const int parallel_tasks = 2;
-    const int64_t limit = 10;
+    tnode.__set_limit(10);
     auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
                                                              parallel_tasks, TQueryCacheParam {});
     auto olap_scan_local_state =
             OlapScanLocalState::create_unique(state.get(), scan_operator.get());
 
-    OlapScanner::Params scanner_params;
-    scanner_params.state = state.get();
-    scanner_params.profile = profile.get();
-    scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
-    std::shared_ptr<Scanner> scanner =
-            OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
-    std::list<std::shared_ptr<ScannerDelegate>> scanners {
-            std::make_shared<ScannerDelegate>(scanner), std::make_shared<ScannerDelegate>(scanner)};
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    for (int i = 0; i < parallel_tasks; ++i) {
+        OlapScanner::Params params {};
+        params.state = state.get();
+        params.profile = profile.get();
+        params.limit = tnode.limit;
+        std::shared_ptr<Scanner> scanner =
+                OlapScanner::create_shared(olap_scan_local_state.get(), std::move(params));
+        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+    }
     auto scanner_context = ScannerContext::create_shared(
-            state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, limit,
-            scan_dependency, &shared_limit, nullptr, nullptr, 0, false, parallel_tasks);
-    scanner_context->_newly_create_free_blocks_num = newly_create_free_blocks_num.get();
+            state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners,
+            tnode.limit, scan_dependency, &scan_operator->_shared_scan_limit, nullptr, nullptr, 0,
+            false, parallel_tasks);
     scanner_context->_scanner_memory_used_counter = scanner_memory_used_counter.get();
 
     // Both schedulers resubmit through schedule_scan_task(); an exhausted LIMIT must not reach it.
@@ -906,25 +918,23 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_drains_without_resubmitting) {
     EXPECT_CALL(*scheduler, schedule_scan_task(testing::_, testing::_, testing::_)).Times(0);
     scanner_context->_scanner_scheduler = scheduler.get();
 
-    // Scanners of a parallel peer instance produced the whole operator-wide LIMIT while this
-    // context has scanner B blocked in I/O. Scanner A returned fewer rows than this instance's
-    // LIMIT and now completes with an empty block but without EOS, as the LIMIT is not EOS.
-    auto task_a = std::make_shared<ScanTask>(scanners.front());
-    auto task_b = std::make_shared<ScanTask>(scanners.back());
+    std::shared_ptr<ScanTask> task_a;
+    std::shared_ptr<ScanTask> task_b;
     {
         std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
-        scanner_context->_pending_tasks = std::deque<std::shared_ptr<ScanTask>>();
-        shared_limit.store(0);
-        task_a->set_state(ScanTask::State::IN_FLIGHT);
-        task_b->set_state(ScanTask::State::IN_FLIGHT);
-        scanner_context->_in_flight_tasks_num = 2;
+        task_a = scanner_context->try_get_next_scan_task(transfer_lock);
+        task_b = scanner_context->try_get_next_scan_task(transfer_lock);
     }
+    ASSERT_NE(task_a, nullptr);
+    ASSERT_NE(task_b, nullptr);
+    // A peer exhausts the LIMIT while B is still in I/O. A can finish its range (EOS)
+    // or return an empty non-EOS block after observing the exhausted LIMIT.
+    scan_operator->_shared_scan_limit.store(0);
     task_a->cached_block = Block::create_unique();
-    task_a->set_state(ScanTask::State::COMPLETED);
+    task_a->set_state(first_result);
     scanner_context->push_completed_scan_task(task_a);
 
-    // A would only complete empty again for as long as B's I/O lasts. B's completion
-    // is what wakes the operator next.
+    // Even EOS must skip schedule_scan_task(nullptr). Only B should wake the consumer.
     Block block;
     bool eos = false;
     Status st = scanner_context->get_block_from_queue(state.get(), &block, &eos, 0);
@@ -934,6 +944,8 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_drains_without_resubmitting) {
     {
         std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
         EXPECT_FALSE(scanner_context->done());
+        EXPECT_EQ(scanner_context->_num_finished_scanners,
+                  first_result == ScanTask::State::EOS ? 1 : 0);
         EXPECT_EQ(scanner_context->_in_flight_tasks_num, 1);
         EXPECT_TRUE(scanner_context->_pending_tasks.empty());
         EXPECT_FALSE(scan_dependency->ready());
@@ -944,6 +956,7 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_drains_without_resubmitting) {
     task_b->cached_block = Block::create_unique();
     task_b->set_state(ScanTask::State::COMPLETED);
     scanner_context->push_completed_scan_task(task_b);
+    EXPECT_TRUE(scan_dependency->ready());
     st = scanner_context->get_block_from_queue(state.get(), &block, &eos, 0);
     ASSERT_TRUE(st.ok()) << st.to_string();
     EXPECT_TRUE(eos);
