@@ -20,16 +20,15 @@ package org.apache.doris.common;
 import org.apache.doris.common.util.NetUtils;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Throwables;
 import org.apache.commons.validator.routines.InetAddressValidator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.net.spi.InetAddressResolver;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -39,6 +38,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 /**
  * DNSCache is a class that caches DNS lookups and periodically refreshes them.
@@ -171,32 +171,33 @@ public class DNSCache {
     }
 
     /**
-     * The JVM's name service and its lookup cache, members of java.net.InetAddress in JDK 17, the version start_fe.sh
-     * requires. A lookup here neither reads nor fills the cache, so its failure does not become the cached answer
-     * of other code that resolves the host, as InetAddress.getByName would make it for 10 seconds.
+     * The JDK 21 resolver and InetAddress lookup cache. Resolving directly avoids caching
+     * a failed refresh as the answer for other callers of InetAddress.getByName.
      */
     private static final class JvmNameService {
-        private final Object nameService;
-        private final Method lookupAllHostAddr;
+        private final InetAddressResolver resolver;
+        private final InetAddressResolver.LookupPolicy policy;
         private final Map<String, ?> lookupCache;
 
-        private JvmNameService(Object nameService, Method lookupAllHostAddr, Map<String, ?> lookupCache) {
-            this.nameService = nameService;
-            this.lookupAllHostAddr = lookupAllHostAddr;
+        private JvmNameService(InetAddressResolver resolver, InetAddressResolver.LookupPolicy policy,
+                Map<String, ?> lookupCache) {
+            this.resolver = resolver;
+            this.policy = policy;
             this.lookupCache = lookupCache;
         }
 
         @SuppressWarnings("unchecked")
         static JvmNameService open() {
             try {
-                Field nameServiceField = InetAddress.class.getDeclaredField("nameService");
-                nameServiceField.setAccessible(true);
-                Method lookup = Class.forName("java.net.InetAddress$NameService")
-                        .getDeclaredMethod("lookupAllHostAddr", String.class);
-                lookup.setAccessible(true);
+                Method resolverMethod = InetAddress.class.getDeclaredMethod("resolver");
+                resolverMethod.setAccessible(true);
+                Field policyField = InetAddress.class.getDeclaredField("PLATFORM_LOOKUP_POLICY");
+                policyField.setAccessible(true);
                 Field cacheField = InetAddress.class.getDeclaredField("cache");
                 cacheField.setAccessible(true);
-                return new JvmNameService(nameServiceField.get(null), lookup, (Map<String, ?>) cacheField.get(null));
+                return new JvmNameService((InetAddressResolver) resolverMethod.invoke(null),
+                        (InetAddressResolver.LookupPolicy) policyField.get(null),
+                        (Map<String, ?>) cacheField.get(null));
             } catch (ReflectiveOperationException | RuntimeException e) {
                 LOG.warn("DNSCache cannot bypass the JVM's own DNS cache; a host's new IP can be seen up to 30 seconds "
                         + "late. Start FE with --add-opens=java.base/java.net=ALL-UNNAMED, as start_fe.sh does", e);
@@ -204,17 +205,10 @@ public class DNSCache {
             }
         }
 
-        // The first address, as InetAddress.getByName picks it from the same name service.
+        // Pick the first result with the same lookup policy as InetAddress.getByName.
         String lookUp(String hostname) throws UnknownHostException {
-            try {
-                return ((InetAddress[]) lookupAllHostAddr.invoke(nameService, hostname))[0].getHostAddress();
-            } catch (InvocationTargetException e) {
-                Throwables.throwIfInstanceOf(e.getCause(), UnknownHostException.class);
-                Throwables.throwIfUnchecked(e.getCause());
-                throw new IllegalStateException(e.getCause());
-            } catch (IllegalAccessException e) {
-                // open() made the method accessible.
-                throw new IllegalStateException(e);
+            try (Stream<InetAddress> addresses = resolver.lookupByName(hostname, policy)) {
+                return addresses.findFirst().orElseThrow(() -> new UnknownHostException(hostname)).getHostAddress();
             }
         }
 

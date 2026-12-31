@@ -16,6 +16,12 @@
 // under the License.
 
 suite("test_round") {
+    testFoldConst("""
+        SELECT CAST(CEIL(CAST(20000000000000032 AS DOUBLE), -1) AS BIGINT),
+               CAST(FLOOR(CAST(20000000000000032 AS DOUBLE), -1) AS BIGINT),
+               CAST(ROUND(CAST(-15 AS DOUBLE), -1) AS BIGINT)
+    """)
+
     sql "set enable_fold_constant_by_be=false;"
 
     qt_select "SELECT round(123.123, 1.123);"
