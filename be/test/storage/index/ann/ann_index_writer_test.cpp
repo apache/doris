@@ -60,7 +60,7 @@ public:
                  const segment_v2::IndexSearchParameters& params,
                  segment_v2::IndexSearchResult& result),
                 (override));
-    MOCK_METHOD(doris::Status, save, (AnnIndexSink * sink), (override));
+    MOCK_METHOD(doris::Status, save, (AnnIndexSink * sink, size_t rows_of_segment), (override));
     MOCK_METHOD(doris::Status, load, (AnnIndexSource * source, const io::IOContext* io_ctx),
                 (override));
     MOCK_METHOD(Int64, get_min_train_rows, (), (const, override));
@@ -442,7 +442,7 @@ TEST_F(AnnIndexWriterTest, FinishUsesSparseLabelsIncludingAllEmptySegments) {
                     }
                     return Status::OK();
                 }));
-        EXPECT_CALL(*index, save(testing::_)).WillOnce(testing::Return(Status::OK()));
+        EXPECT_CALL(*index, save(testing::_, 2)).WillOnce(testing::Return(Status::OK()));
         ASSERT_TRUE(writer.finish().ok());
     }
 }
@@ -670,7 +670,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexAddsAtFinish) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(0));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     constexpr size_t batch_rows = 6;
@@ -700,7 +700,9 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexAddsAtFinish) {
         EXPECT_CALL(*mock_index, add(12, testing::_))
                 .Times(1)
                 .WillOnce(testing::Return(Status::OK()));
-        EXPECT_CALL(*mock_index, save(testing::_)).Times(1).WillOnce(testing::Return(Status::OK()));
+        EXPECT_CALL(*mock_index, save(testing::_, 12))
+                .Times(1)
+                .WillOnce(testing::Return(Status::OK()));
     }
 
     Status status = writer->finish();
@@ -728,7 +730,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexSkipsWhenRowsLessThanMinSegmentRows) 
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(0));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     const size_t num_rows = 3;
@@ -772,7 +774,7 @@ TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexUsesEffectiveMinSegmentRows) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(2));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     const size_t num_rows = 6;
@@ -908,7 +910,7 @@ TEST_F(AnnIndexWriterTest, TestSmallTrainRequiredIndexUsesMemoryBuffer) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(2));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     const size_t num_rows = 4;
@@ -937,7 +939,9 @@ TEST_F(AnnIndexWriterTest, TestSmallTrainRequiredIndexUsesMemoryBuffer) {
         EXPECT_CALL(*mock_index, add(4, testing::_))
                 .Times(1)
                 .WillOnce(testing::Return(Status::OK()));
-        EXPECT_CALL(*mock_index, save(testing::_)).Times(1).WillOnce(testing::Return(Status::OK()));
+        EXPECT_CALL(*mock_index, save(testing::_, 4))
+                .Times(1)
+                .WillOnce(testing::Return(Status::OK()));
     }
 
     status = writer->finish();
@@ -969,7 +973,7 @@ TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexTrainsOnceAndAddsAllRows) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(2));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
 
@@ -1021,7 +1025,9 @@ TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexTrainsOnceAndAddsAllRows) {
         EXPECT_CALL(*mock_index, add(12, testing::_))
                 .Times(1)
                 .WillOnce(testing::Return(Status::OK()));
-        EXPECT_CALL(*mock_index, save(testing::_)).Times(1).WillOnce(testing::Return(Status::OK()));
+        EXPECT_CALL(*mock_index, save(testing::_, 12))
+                .Times(1)
+                .WillOnce(testing::Return(Status::OK()));
     }
 
     Status status = writer->finish();
@@ -1043,7 +1049,7 @@ TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexTrainsWithAllBufferedRows) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(2));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     const size_t num_rows = 20;
@@ -1081,7 +1087,9 @@ TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexTrainsWithAllBufferedRows) {
         EXPECT_CALL(*mock_index, add(20, testing::_))
                 .Times(1)
                 .WillOnce(testing::Return(Status::OK()));
-        EXPECT_CALL(*mock_index, save(testing::_)).Times(1).WillOnce(testing::Return(Status::OK()));
+        EXPECT_CALL(*mock_index, save(testing::_, 20))
+                .Times(1)
+                .WillOnce(testing::Return(Status::OK()));
     }
 
     status = writer->finish();
@@ -1103,7 +1111,7 @@ TEST_F(AnnIndexWriterTest, TestSkipIndexWhenTotalRowsLessThanMinTrainRows) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(5));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     const size_t dim = 4;
     const size_t num_rows = 3;
@@ -1126,7 +1134,7 @@ TEST_F(AnnIndexWriterTest, TestSkipIndexWhenTotalRowsLessThanMinTrainRows) {
     EXPECT_CALL(*mock_index, get_min_train_rows()).WillRepeatedly(testing::Return(5));
     EXPECT_CALL(*mock_index, train(testing::_, testing::_)).Times(0);
     EXPECT_CALL(*mock_index, add(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(*mock_index, save(testing::_)).Times(0);
+    EXPECT_CALL(*mock_index, save(testing::_, testing::_)).Times(0);
 
     status = writer->finish();
     EXPECT_TRUE(status.ok());

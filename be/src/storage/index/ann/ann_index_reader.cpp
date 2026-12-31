@@ -38,8 +38,11 @@
 
 namespace doris::segment_v2 {
 AnnIndexReader::AnnIndexReader(const TabletIndex* index_meta,
-                               std::shared_ptr<IndexFileReader> index_file_reader)
-        : _index_meta(*index_meta), _index_file_reader(index_file_reader) {
+                               std::shared_ptr<IndexFileReader> index_file_reader,
+                               size_t rows_of_segment)
+        : _index_meta(*index_meta),
+          _index_file_reader(index_file_reader),
+          _rows_of_segment(rows_of_segment) {
     const auto index_properties = _index_meta.properties();
     auto it = index_properties.find("index_type");
     DCHECK(it != index_properties.end());
@@ -221,7 +224,7 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
 
         search_param->is_le_or_lt = params.is_le_or_lt;
         search_param->include_boundary = params.include_boundary;
-        search_param->rows_of_segment = params.rows_of_segment;
+        search_param->rows_of_segment = _rows_of_segment;
         search_param->roaring = params.roaring;
         search_param->io_ctx = io_ctx;
         DCHECK(search_param->roaring != nullptr);
