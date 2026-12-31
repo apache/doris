@@ -19,7 +19,6 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
@@ -223,20 +222,6 @@ public interface CatalogIf<T extends DatabaseIf> {
     static String engineMismatchError(String engineName, String catalogName) {
         return "Engine '" + engineName + "' does not match catalog '" + catalogName + "'.";
     }
-
-    /**
-     * @return if org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo.ifNotExists is true,
-     * return true if table exists,
-     * return false otherwise
-     */
-    boolean createTable(CreateTableInfo createTableInfo) throws UserException;
-
-    void dropTable(String dbName, String tableName, boolean isView, boolean isMtmv, boolean isStream, boolean ifExists,
-            boolean mustTemporary, boolean force) throws DdlException;
-
-    void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo, boolean forceDrop,
-                       String rawTruncateSql)
-            throws DdlException;
 
     int getLowerCaseTableNames();
 

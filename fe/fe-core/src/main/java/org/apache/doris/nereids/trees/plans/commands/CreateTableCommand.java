@@ -114,8 +114,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         LogicalPlan sinkQuery = null;
         if (!createTableInfo.isIfNotExists()) {
             validateCreateTableProperties(ctx);
-            // An existence probe is used only to preserve the catalog diagnostic; creation still
-            // goes through the atomic catalog API and is the sole proof of ownership.
+            // The probe preserves the diagnostic. Only the CREATE result establishes CTAS ownership.
             if (targetTableExists(ctx)) {
                 throw new AnalysisException(ErrorCode.ERR_TABLE_EXISTS_ERROR.formatErrorMsg(
                         createTableInfo.getTableName()));
@@ -135,8 +134,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
 
         try {
             if (sinkQuery == null) {
-                // IF NOT EXISTS must honor the catalog's atomic existing-table result before sink
-                // validation, otherwise an unsupported connector turns the required no-op into an error.
+                // Defer sink validation so IF NOT EXISTS can skip an existing target even on a read-only connector.
                 sinkQuery = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
                         ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
             }

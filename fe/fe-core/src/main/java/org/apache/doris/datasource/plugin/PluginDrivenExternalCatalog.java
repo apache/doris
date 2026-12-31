@@ -18,12 +18,10 @@
 package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.FileFormatUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -724,19 +722,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    /**
-     * Routes CREATE TABLE through the connector SPI. Returning {@code true} for an existing table preserves
-     * the caller's CTAS short-circuit contract. A newly created table persists canonical local names; every
-     * successful path invalidates connector, metadata, and row-count caches in that order.
-     */
-    @Override
-    public boolean createTable(CreateTableInfo createTableInfo) throws UserException {
-        if (!createTableInfo.isIfNotExists()) {
-            validateCreateTableProperties(createTableInfo);
-        }
-        return getDbForDdl(createTableInfo.getDbName()).createTable(createTableInfo);
-    }
-
     @Override
     public void validateCreateTableProperties(CreateTableInfo createTableInfo) throws DdlException {
         try {
@@ -821,19 +806,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             unregisterDatabase(db.getFullName());
         }
         LOG.info("finished to drop database {}.{}", getName(), dbName);
-    }
-
-    @Override
-    public void dropTable(String dbName, String tableName, boolean isView, boolean isMtmv, boolean isStream,
-            boolean ifExists, boolean mustTemporary, boolean force) throws DdlException {
-        getDbForDdl(dbName).dropTable(dbName, tableName, ifExists, mustTemporary);
-    }
-
-    @Override
-    public void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo,
-            boolean forceDrop, String rawTruncateSql) throws DdlException {
-        ExternalTable table = getDbForDdl(dbName).getTableForDdl(dbName, tableName);
-        table.truncateTable(partitionNamesInfo == null ? null : partitionNamesInfo.getPartitionNames());
     }
 
     /**

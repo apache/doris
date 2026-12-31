@@ -108,6 +108,7 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalMetaIdMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.MetastoreEventSyncDriver;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
 import org.apache.doris.datasource.split.SplitSourceManager;
@@ -3842,31 +3843,28 @@ public class Env {
         getInternalCatalog().replayRenameDatabase(dbName, newDbName);
     }
 
-    /**
-     * Following is the step to create an olap table:
-     * 1. create columns
-     * 2. create partition info
-     * 3. create distribution info
-     * 4. set table id and base index id
-     * 5. set bloom filter columns
-     * 6. set and build TableProperty includes:
-     * 6.1. dynamicProperty
-     * 6.2. replicationNum
-     * 6.3. inMemory
-     * 6.4. storageFormat
-     * 6.5. compressionType
-     * 7. set index meta
-     * 8. check colocation properties
-     * 9. create tablet in BE
-     * 10. add this table to FE's meta
-     * 11. add this table to ColocateGroup if necessary
-     * @return if CreateTableStmt.isIfNotExists is true, return true if table already exists
-     * otherwise return false
-     */
-    public boolean createTable(CreateTableInfo createTableInfo) throws UserException {
-        CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(createTableInfo.getCtlName(),
-                catalog -> new DdlException(("Unknown catalog " + catalog)));
-        return catalogIf.createTable(createTableInfo);
+    private CatalogIf<?> getTableDdlCatalog(String name, String operation) throws DdlException {
+        CatalogIf<?> catalog = getCatalogMgr().getCatalogOrException(name,
+                missing -> new DdlException("Unknown catalog " + missing));
+        // Non-plugin catalogs reject external table DDL before any database lookup.
+        if (catalog instanceof ExternalCatalog external && !(external instanceof PluginDrivenExternalCatalog)) {
+            external.makeSureInitialized();
+            throw new DdlException(operation + " table is not supported for catalog: " + external.getName());
+        }
+        return catalog;
+    }
+
+    /** Returns true when IF NOT EXISTS skipped creation, so CTAS must also skip the insert. */
+    public boolean createTable(CreateTableInfo info) throws UserException {
+        CatalogIf<?> catalog = getTableDdlCatalog(info.getCtlName(), "Create");
+        if (catalog instanceof InternalCatalog internal) {
+            return internal.createTable(info);
+        }
+        // IF NOT EXISTS defers validation until the database has checked for an existing table.
+        if (!info.isIfNotExists()) {
+            catalog.validateCreateTableProperties(info);
+        }
+        return ((ExternalCatalog) catalog).getDbForDdl(info.getDbName()).createTable(info);
     }
 
     /**
@@ -5217,15 +5215,16 @@ public class Env {
     public void dropTable(String catalogName, String dbName, String tableName, boolean isView, boolean isMtmv,
                           boolean isStream, boolean ifExists, boolean mustTemporary, boolean force)
             throws DdlException {
-        CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(catalogName,
-                catalog -> new DdlException(("Unknown catalog " + catalog)));
-        catalogIf.dropTable(dbName, tableName, isView, isMtmv, isStream, ifExists, mustTemporary, force);
+        CatalogIf<?> catalog = getTableDdlCatalog(catalogName, "Drop");
+        if (catalog instanceof InternalCatalog internal) {
+            internal.dropTable(dbName, tableName, isView, isMtmv, isStream, ifExists, mustTemporary, force);
+        } else {
+            ((ExternalCatalog) catalog).getDbForDdl(dbName).dropTable(dbName, tableName, ifExists, mustTemporary);
+        }
     }
 
     public void dropView(String catalogName, String dbName, String tableName, boolean ifExists) throws DdlException {
-        CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(catalogName,
-                catalog -> new DdlException(("Unknown catalog " + catalog)));
-        catalogIf.dropTable(dbName, tableName, true, false, false, ifExists,  false, false);
+        dropTable(catalogName, dbName, tableName, true, false, false, ifExists, false, false);
     }
 
     public void dropStream(String catalogName, String dbName, String tableName, boolean ifExists,
@@ -5234,9 +5233,7 @@ public class Env {
             throw new DdlException("Table Stream is experimental."
                     + " Please set enable_table_stream=true to enable it.");
         }
-        CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(catalogName,
-                catalog -> new DdlException(("Unknown catalog " + catalog)));
-        catalogIf.dropTable(dbName, tableName, false, false, true, ifExists,  false, force);
+        dropTable(catalogName, dbName, tableName, false, false, true, ifExists, false, force);
     }
 
     public boolean unprotectDropTable(Database db, Table table, boolean isForceDrop, boolean isReplay,
@@ -6967,24 +6964,17 @@ public class Env {
         return dumpFilePath;
     }
 
-    /*
-     * Truncate specified table or partitions.
-     * The main idea is:
-     *
-     * 1. using the same schema to create new table(partitions)
-     * 2. use the new created table(partitions) to replace the old ones.
-     *
-     * if no partition specified, it will truncate all partitions of this table, including all temp partitions,
-     * otherwise, it will only truncate those specified partitions.
-     *
-     */
     public void truncateTable(TruncateTableCommand command) throws DdlException {
-        CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(command.getTableNameInfo().getCtl(),
-                catalog -> new DdlException(("Unknown catalog " + catalog)));
-        TableNameInfo nameInfo = command.getTableNameInfo();
-        PartitionNamesInfo partitionNamesInfo = command.getPartitionNamesInfo().orElse(null);
-        catalogIf.truncateTable(nameInfo.getDb(), nameInfo.getTbl(), partitionNamesInfo,
-                command.isForceDrop(), command.toSqlWithoutTable());
+        TableNameInfo name = command.getTableNameInfo();
+        CatalogIf<?> catalog = getTableDdlCatalog(name.getCtl(), "Truncate");
+        PartitionNamesInfo partitions = command.getPartitionNamesInfo().orElse(null);
+        if (catalog instanceof InternalCatalog internal) {
+            internal.truncateTable(name.getDb(), name.getTbl(), partitions,
+                    command.isForceDrop(), command.toSqlWithoutTable());
+        } else {
+            ((ExternalCatalog) catalog).getDbForDdl(name.getDb()).getTableForDdl(name.getDb(), name.getTbl())
+                    .truncateTable(partitions == null ? null : partitions.getPartitionNames());
+        }
     }
 
     public void replayTruncateTable(TruncateTableInfo info) throws MetaNotFoundException {

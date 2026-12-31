@@ -22,12 +22,10 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.MysqlDb;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.UserException;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
 import org.apache.doris.common.util.Util;
@@ -45,7 +43,6 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.datasource.test.TestExternalDatabase;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
-import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.TruncateTableInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.qe.GlobalVariable;
@@ -1302,12 +1299,6 @@ public abstract class ExternalCatalog
                 name -> new DdlException("Failed to get database: '" + name + "' in catalog: " + getName()));
     }
 
-    @Override
-    public boolean createTable(CreateTableInfo createTableInfo) throws UserException {
-        makeSureInitialized();
-        throw new DdlException("Create table is not supported for catalog: " + getName());
-    }
-
     public void replayCreateTable(String dbName, String tblName) {
         invalidateCreatedTable(dbName, tblName);
     }
@@ -1359,13 +1350,6 @@ public abstract class ExternalCatalog
         Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTable(
                 getId(), Util.genIdByName(getName(), dbName), dbName,
                 Util.genIdByName(getName(), dbName, tableName), tableName);
-    }
-
-    @Override
-    public void dropTable(String dbName, String tableName, boolean isView, boolean isMtmv, boolean isStream,
-                          boolean ifExists, boolean mustTemporary, boolean force) throws DdlException {
-        makeSureInitialized();
-        throw new DdlException("Drop table is not supported for catalog: " + getName());
     }
 
     public void replayDropTable(String dbName, String tblName) {
@@ -1719,13 +1703,6 @@ public abstract class ExternalCatalog
             ret = true;
         }
         return ret;
-    }
-
-    @Override
-    public void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo, boolean forceDrop,
-                              String rawTruncateSql) throws DdlException {
-        makeSureInitialized();
-        throw new DdlException("Truncate table is not supported for catalog: " + getName());
     }
 
     public void replayTruncateTable(TruncateTableInfo info) {
