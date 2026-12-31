@@ -22,6 +22,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.spm.SPMContextFunctions;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
@@ -36,10 +37,13 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.SecondFromUni
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.util.DateUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
+import java.time.Instant;
+import java.time.zone.ZoneRules;
 import java.util.List;
 
 /**
@@ -93,10 +97,10 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteMinute(ExpressionMatchingContext<Minute> ctx) {
         Minute minute = ctx.expr;
         Expression nestedChild = removeCast(minute.child());
-        // SELECT MINUTE(FROM_UNIXTIME(0)) changes from 0 to 30 at +05:30 relative to UTC.
-        // Keep the protected inner call through capture.
+        // MINUTE(FROM_UNIXTIME(0)) is 30 at +05:30. The shortcut computes UTC minutes.
+        // A baseline captured at UTC can be replayed in any zone, even for a column or a parameter.
         if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
-                || SPMContextFunctions.shouldPreserve(nestedChild)) {
+                || SPMOptimizer.isCaptureInProgress() || !hasWholeHourOffsets(DateUtils.getTimeZone().getRules())) {
             return minute;
         }
 
@@ -108,6 +112,16 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
         Expression bigintArg = TypeCoercionUtils.castIfNotSameType(tsArg, BigIntType.INSTANCE);
         Expression rewritten = new MinuteFromUnixtime(bigintArg);
         return TypeCoercionUtils.ensureSameResultType(minute, rewritten, ctx.rewriteContext);
+    }
+
+    // FROM_UNIXTIME accepts nonnegative epochs. Check historical and recurring offsets since
+    // 1970: e.g. Australia/Lord_Howe alternates between +10:30 and +11:00.
+    private static boolean hasWholeHourOffsets(ZoneRules rules) {
+        return rules.getOffset(Instant.EPOCH).getTotalSeconds() % 3600 == 0
+                && (rules.isFixedOffset() || (rules.getTransitions().stream()
+                    .noneMatch(t -> t.toEpochSecond() >= 0 && t.getOffsetAfter().getTotalSeconds() % 3600 != 0)
+                    && rules.getTransitionRules().stream()
+                        .allMatch(t -> t.getOffsetAfter().getTotalSeconds() % 3600 == 0)));
     }
 
     private static Expression rewriteSecond(ExpressionMatchingContext<Second> ctx) {

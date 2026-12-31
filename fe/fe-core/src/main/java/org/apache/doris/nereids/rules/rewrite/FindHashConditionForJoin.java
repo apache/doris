@@ -27,7 +27,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
-import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.JoinUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -110,10 +109,10 @@ public class FindHashConditionForJoin extends OneRewriteRuleFactory {
     /** IN-to-MARK can generate constant keys on either or both sides of the equality. */
     private static boolean isConstantMarkKey(EqualPredicate equality, Set<Slot> leftSlots, Set<Slot> rightSlots) {
         // SELECT 1 IN (SELECT k FROM b) FROM a can produce b.k=1 after propagation.
-        // Orient it as probe 1 and build b.k before checking the slots of each input.
+        // A parameterized probe or build key is still constant across rows. Keep it in MARK_CONDITION.
         EqualPredicate ordered = JoinUtils.swapEqualToForChildrenOrder(equality, leftSlots);
-        boolean constantProbe = ExpressionUtils.isUnparameterizedConstant(ordered.left());
-        boolean constantBuild = ExpressionUtils.isUnparameterizedConstant(ordered.right());
+        boolean constantProbe = ordered.left().isConstant();
+        boolean constantBuild = ordered.right().isConstant();
         return (constantProbe || constantBuild) && !ordered.containsVolatileExpression()
                 && (constantProbe || (!ordered.left().getInputSlots().isEmpty()
                         && leftSlots.containsAll(ordered.left().getInputSlots())))

@@ -26,7 +26,6 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
@@ -56,9 +55,9 @@ public class CountLiteralRewrite extends OneRewriteRuleFactory {
                     Builder<NamedExpression> aggFuncsBuilder
                             = ImmutableList.builderWithExpectedSize(newExprs.size());
                     for (NamedExpression newExpr : newExprs) {
-                        // In SELECT COUNT(NULL),1,SUM(v) FROM t, a rewritten count can move up as 0.
-                        // Keep the separate parameter for 1 in the aggregate output during capture.
-                        if (ExpressionUtils.isUnparameterizedConstant(newExpr)) {
+                        // In SELECT COUNT(NULL),ABS(1),SUM(v) FROM t, move both 0 and ABS(1)
+                        // to the project. Moving a parameterized expression does not evaluate it.
+                        if (newExpr.isConstant()) {
                             projectFuncs.add(newExpr);
                         } else {
                             aggFuncsBuilder.add(newExpr);

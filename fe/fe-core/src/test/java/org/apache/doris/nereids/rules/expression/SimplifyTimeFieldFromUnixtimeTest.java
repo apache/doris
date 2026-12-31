@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.expression;
 
 import org.apache.doris.nereids.rules.expression.rules.SimplifyTimeFieldFromUnixtime;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
@@ -54,6 +55,30 @@ public class SimplifyTimeFieldFromUnixtimeTest extends ExpressionRewriteTestHelp
                 "second_from_unixtime(IA)");
         assertRewriteAfterTypeCoercion("microsecond(cast(from_unixtime(DECIMAL_V3_A) as datetimev2(6)))",
                 "microsecond_from_unixtime(cast(DECIMAL_V3_A as DECIMALV3(18, 6)))");
+    }
+
+    @Test
+    public void testMinuteRequiresWholeHourOffsetsThroughoutEpochRange() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext session = new ConnectContext();
+        session.setThreadLocalInfo();
+        try {
+            String minute = "minute(from_unixtime(IA))";
+            for (String zone : new String[] {"+05:45", "-03:30", "Australia/Lord_Howe", "Asia/Singapore"}) {
+                session.getSessionVariable().setTimeZone(zone);
+                assertRewriteAfterTypeCoercion(minute, minute);
+            }
+            for (String zone : new String[] {"+00:00", "-08:00", "Asia/Shanghai"}) {
+                session.getSessionVariable().setTimeZone(zone);
+                assertRewriteAfterTypeCoercion(minute, "minute_from_unixtime(IA)");
+            }
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

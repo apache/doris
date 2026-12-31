@@ -19,6 +19,7 @@ package org.apache.doris.nereids.spm;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -26,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Stack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmapWithCheck;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.WidthBucket;
@@ -41,6 +43,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import org.junit.jupiter.api.Assertions;
@@ -110,6 +114,22 @@ class SPMUnifiedPayloadTest {
             Assertions.assertTrue(matches(fixed, fixed), fixed);
             Assertions.assertFalse(matches(fixed, fixed.replace("$.v", "$.x")), fixed);
         }
+    }
+
+    @Test
+    void foldingHelpersRequireAnActualLiteral() {
+        IntegerLiteral one = new IntegerLiteral(1);
+        Expression parameter = new Abs(SpmConstVar.of(1, one));
+        Optional<ExpressionRewriteContext> context = Optional.of(
+                new ExpressionRewriteContext(MemoTestUtils.createCascadesContext("SELECT 1")));
+        Assertions.assertTrue(parameter.isConstant());
+        Assertions.assertFalse(parameter.foldable());
+        Assertions.assertSame(parameter, ExpressionUtils.foldConstantArgument(parameter));
+        Assertions.assertTrue(ExpressionUtils.checkConstantExpr(parameter, context).isEmpty());
+
+        Expression ordinary = new Abs(one);
+        Assertions.assertTrue(ExpressionUtils.foldConstantArgument(ordinary).isLiteral());
+        Assertions.assertTrue(ExpressionUtils.checkConstantExpr(ordinary, context).isPresent());
     }
 
     @Test

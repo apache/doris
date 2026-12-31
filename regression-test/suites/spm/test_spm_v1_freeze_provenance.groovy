@@ -65,6 +65,47 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         }
     }
 
+    // Capture at UTC, then check both a rebound epoch and a column in a fractional-offset zone.
+    String minuteZone = sql("SELECT @@time_zone")[0][0]
+    try {
+        sql "SET time_zone='+00:00'"
+        String minute = "SELECT MINUTE(FROM_UNIXTIME(0)) AS m"
+        String east = "SELECT /*+ SET_VAR(time_zone='+05:30') */ "
+        String west = "SELECT /*+ SET_VAR(time_zone='-03:30') */ "
+        String shifted = minute.replace("SELECT ", east)
+        String storedMinute = verify(minute, [shifted, shifted.replace("(0)", "(1860)"),
+                minute.replace("SELECT ", west)], [])
+        assertTrue(storedMinute.contains("from_unixtime(_spm_const_var("), storedMinute)
+        assertFalse(storedMinute.contains("minute_from_unixtime("), storedMinute)
+        String column = "SELECT k,MINUTE(FROM_UNIXTIME(k)) AS m FROM spm_v1_provenance ORDER BY k"
+        String columnPlan = verify(column, [column.replace("SELECT ", east)], [])
+        assertFalse(columnPlan.contains("minute_from_unixtime("), columnPlan)
+        sql "SET time_zone='+05:45'"
+        qt_epoch_minutes "SELECT k,MINUTE(FROM_UNIXTIME(k)),MINUTE(FROM_UNIXTIME(1860)) FROM spm_v1_provenance ORDER BY k"
+    } finally {
+        sql "SET time_zone='${minuteZone}'"
+    }
+
+    // Both sides of a MARK equality can be row-independent. Keep the key in the frozen predicate.
+    for (String op : ["IN", "NOT IN"]) {
+        String mark = "SELECT k,1 ${op} (SELECT k FROM spm_v1_provenance UNION ALL SELECT NULL) AS m " +
+                "FROM spm_v1_provenance ORDER BY k"
+        String storedMark = verify(mark, [mark.replace(",1 ", ",4 ")], [])
+        assertTrue(storedMark.contains("MARK_CONDITION("), storedMark)
+        String list = "SELECT k,k ${op} (1,2,3) AS m FROM spm_v1_provenance ORDER BY k"
+        verify(list, [list.replace("1,2,3", "2,3,NULL")], [])
+    }
+    String markBuild = "SELECT a.k,m FROM spm_v1_provenance a LEFT SEMI MARK JOIN spm_v1_provenance b " +
+            "MARK_CONDITION(a.k=1) MARK_SLOT m ON TRUE ORDER BY a.k"
+    verify(markBuild, [markBuild.replace("a.k=1", "a.k=2")], [])
+    String scalar = "SELECT k FROM spm_v1_provenance WHERE k=(SELECT 1)"
+    String scalarPlan = verify(scalar, [scalar.replace("SELECT 1", "SELECT 2")], [])
+    assertFalse(scalarPlan.contains(" JOIN"), scalarPlan)
+    String count = "SELECT COUNT(NULL) AS n,ABS(1) AS x,SUM(v) AS total FROM spm_v1_provenance"
+    for (String suffix : ["", " WHERE k>3", " GROUP BY k ORDER BY k"]) {
+        verify(count + suffix, [count.replace("ABS(1)", "ABS(2)") + suffix], [])
+    }
+
     // The scale and array index stay fixed. Converting them in non-strict mode
     // must not prevent substitution of the separate value or array.
     for (String scale : ["CAST('1' AS INT)", "CAST(1.0 AS INT)", "CAST('1' AS LARGEINT)"]) {

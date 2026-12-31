@@ -116,6 +116,32 @@ class SPMContextFunctionsTest extends TestWithFeService {
     }
 
     @Test
+    void testMinuteKeepsLocalTimeAcrossCaptureAndReplay() throws Exception {
+        SessionVariable previous = connectContext.getSessionVariable();
+        try {
+            connectContext.setSessionVariable(VariableMgr.cloneSessionVariable(previous));
+            for (String query : List.of("SELECT minute(from_unixtime(0)) AS m",
+                    "SELECT minute(from_unixtime(k)) AS m FROM t WHERE k > 0")) {
+                connectContext.getSessionVariable().setTimeZone("+00:00");
+                BaselinePlan baseline = create(query);
+                String frozen = baseline.getPlanSql();
+                Assertions.assertTrue(frozen.contains("from_unixtime("), frozen);
+                Assertions.assertFalse(frozen.contains("minute_from_unixtime("), frozen);
+                long id = connectContext.getSessionBaselineStore().createBaseline(baseline);
+                try {
+                    connectContext.getSessionVariable().setTimeZone("+05:30");
+                    LogicalPlan plan = replay(query.replace("0", "60"), id);
+                    Assertions.assertNotNull(SpmPlannerTestAccess.planReplay(connectContext, plan));
+                } finally {
+                    connectContext.getSessionBaselineStore().dropBaseline(id);
+                }
+            }
+        } finally {
+            connectContext.setSessionVariable(previous);
+        }
+    }
+
+    @Test
     void testConcreteSessionValueCallsFreeze() throws Exception {
         for (String query : List.of(
                 "SELECT * FROM (VALUES (from_unixtime(0))) d",

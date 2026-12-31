@@ -247,7 +247,7 @@ public class LogicalLoadProject<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             if (!(proj instanceof Alias)) {
                 continue;
             }
-            if (ExpressionUtils.isUnparameterizedConstant(proj.child(0))) {
+            if (proj.child(0).isConstant()) {
                 builder.addUniformSlotAndLiteral(proj.toSlot(), proj.child(0));
             } else if (proj.child(0) instanceof Slot) {
                 Slot slot = (Slot) proj.child(0);

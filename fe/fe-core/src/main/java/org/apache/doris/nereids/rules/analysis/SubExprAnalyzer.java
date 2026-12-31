@@ -185,10 +185,10 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
         if (analyzedResult.getLogicalPlan() instanceof LogicalOneRowRelation) {
             LogicalOneRowRelation oneRowRelation = (LogicalOneRowRelation) analyzedResult.getLogicalPlan();
             if (oneRowRelation.getProjects().size() == 1 && oneRowRelation.getProjects().get(0) instanceof Alias) {
-                // For SELECT k FROM t WHERE k=(SELECT 1), inline a fixed value only.
-                // Keep the scalar subquery when its projection carries a replay parameter.
+                // Inline (SELECT 1) in WHERE k=(SELECT 1). Returning the expression also
+                // preserves a parameterized 1 without introducing a join against a single row.
                 Alias alias = (Alias) oneRowRelation.getProjects().get(0);
-                if (ExpressionUtils.isUnparameterizedConstant(alias)) {
+                if (alias.isConstant()) {
                     return alias.child();
                 }
             }
@@ -197,10 +197,10 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
             if (project.child() instanceof LogicalOneRowRelation
                     && project.getProjects().size() == 1
                     && project.getProjects().get(0) instanceof Alias) {
-                // SELECT (SELECT 1 FROM (SELECT 2) s) has a project over one row.
-                // Apply the same parameter check before replacing the subquery by its projection.
+                // SELECT (SELECT ABS(1) FROM (SELECT 2) s) also has exactly one input row.
+                // Only inline projections independent of that input.
                 Alias alias = (Alias) project.getProjects().get(0);
-                if (ExpressionUtils.isUnparameterizedConstant(alias)) {
+                if (alias.isConstant()) {
                     return alias.child();
                 }
             } else if (isCorrelated) {

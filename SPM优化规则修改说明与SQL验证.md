@@ -11,9 +11,18 @@ SPM 把创建时选出的 JOIN 顺序和分发方式写入可重新绑定的 SQL
 | 统计估算 | 创建值会筛掉多少行 | 在临时表达式上做常量折叠、移项和范围合并 |
 | 反编译与回放 | 需要交给调用方重新决定什么 | 保存计划 SQL，代入原值后重新绑定，恢复调用方的类型与会话语义 |
 
+### 哪些规则可以直接使用 `isConstant()`
+
+| 动作 | 判断依据 | 例子 |
+|---|---|---|
+| 原样移动表达式，或确定表达式是否依赖输入行 | `isConstant()`。移动后保留占位符 | [单行子查询内联](#r08)、[COUNT 改写后的投影拆分](#r23)、[MARK JOIN 两端的键](#r35) |
+| 获取可供绑定或检查的值 | [先判断恒定再尝试求值](fe/fe-core/src/main/java/org/apache/doris/nereids/util/ExpressionUtils.java#L1609)。折叠器遵循 `foldable()`，只采纳字面量结果 | `ABS(1)` 可以计算，`ABS(_spm_const_var(1))` 保留原表达式 |
+| 判断执行时的列表或导入投影是否恒定 | [IN 和 NOT IN 翻译](fe/fe-core/src/main/java/org/apache/doris/nereids/glue/translator/ExpressionTranslator.java#L319)使用已代入的实参。[导入投影](fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/logical/LogicalLoadProject.java#L250)不参与 SELECT 基线捕获 | `k IN (1,2)` 的选项都恒定，`k NOT IN (g,2)` 有一项依赖列 |
+| 删除参数位置、登记已知值或对未还原的表达式估算 | 仍用 [isUnparameterizedConstant](fe/fe-core/src/main/java/org/apache/doris/nereids/util/ExpressionUtils.java#L1605) 区分普通常量和含占位符的表达式 | `ORDER BY ABS(1),k` 在捕获时保留首个键，避免丢失占位符。普通 SQL 中 `ELEMENT_AT(MAP(1,2),NULL)` 虽不能在 FE 折叠，仍然是可以消除的恒定排序键 |
+
 ## 阅读与复现
 
-**验证范围。** 52 个主例中，50 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。[第 35 项的常量 IN 子查询](#r35)创建失败，第 2 项只验证表流和规则名。28 个补例中，26 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
+**验证范围。** 52 个主例中，51 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。其中包括[第 35 项的常量 IN 子查询](#r35)。第 2 项只验证表流和规则名。28 个补例中，26 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
 
 **怎样看对照。** “如果不处理”依据代码推演省略保护或优化的影响。“对照 SQL”是在同一环境关闭 SPM 后执行的手工改写，用于单独验证某个语义差别。它不代表旧版本一定生成过该 SQL。日期转整数、TIME 转整数、CONCAT 换参和固定下标跨日的补例均在修改前后的 FE 执行过。对于只影响估算、改写机会或代码组织的改动，单独说明影响范围。最终计划能显示保留了什么，不能单凭它判断中间每条规则是否触发。
 
@@ -382,9 +391,9 @@ SELECT k, x, n FROM (SELECT k, x, count(*) AS n FROM (SELECT k, abs(_spm_const_v
 
 源码 [SubExprAnalyzer.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/SubExprAnalyzer.java#L188)
 
-**如果不处理。** 单行子查询通常可以直接内联。若把带占位符的单行输出当成固定值取出，原有的子查询边界和参数来源就可能一起丢失。外层 k 要和调用值比较，不能一直和创建值 1 比较。
+**如果不处理。** 对 `k=(SELECT 1)`，如果要求子查询投影完全不含占位符，捕获就要把单行投影变成 `INNER JOIN[BROADCAST]` 的右输入。这个 JOIN 只为提供一个常量。
 
-**当前处理。** 对直接单行关系和单行关系上再套 Project 的形态，内联前都检查是否为未参数化的常量。主例冻结为 t 与带 INT 目标的单行投影连接，调用改为 2 后选中 k=2。补例的内层 SELECT 2 没被外层使用，最终缺少必需的占位符 1，创建校验拒绝保存。保留子查询不会自动保住所有未使用的投影。
+**当前处理。** 对只有一个别名投影的单行关系，以及单行关系之上的单列投影，检查 `alias.isConstant()`。返回别名下的原表达式，保留占位符，省去上述 JOIN。换参时 `k` 仍与本次调用值比较。一般子查询仍需检查行数，未使用的内层参数也仍需通过占位符完整性校验。
 
 ```sql
 CREATE SESSION BASELINE PLAN
@@ -397,13 +406,11 @@ SELECT k FROM t WHERE k=(SELECT 2);
 **创建成功，冻结成功。** 原值 HIT，返回 `[(1)]`。调用 HIT，返回 `[(2)]`。
 
 <details>
-<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387910）</summary>
+<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387913）</summary>
 
 ```sql
 /* SPM_FREEZE_V1 */ /* roles:66b2384e04f85029 semantics:e44d30cfbb127b45 */
-SELECT k FROM (SELECT * FROM (SELECT k FROM internal.spm_rule_examples_1230.t) __spm_t_0
-  INNER JOIN[BROADCAST] (SELECT _spm_const_var(1, 'INT') AS `expr_cast(1 as INT)`) __spm_t_1
-  ON (k = `expr_cast(1 as INT)`)) __spm_t_2;
+SELECT k FROM (SELECT * FROM internal.spm_rule_examples_1230.t WHERE (k = _spm_const_var(1, 'INT'))) __spm_t_0;
 ```
 
 </details>
@@ -784,13 +791,13 @@ SELECT CAST(_spm_const_var(1) AS TINYINT) AS n;
 
 <a id="r14"></a>
 
-### 14. 按输入形态保护 FROM_UNIXTIME
+### 14. 保留 FROM_UNIXTIME 的时区语义
 
 源码 [SimplifyTimeFieldFromUnixtime.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyTimeFieldFromUnixtime.java#L76)
 
-**如果不处理。** 0 秒对应的小时和分钟取决于时区。若创建时直接写成 0、0，切到 +05:30 就会得到错误时间。对已成为具体常量的输入，过早把两层调用合成专用函数还会使内层函数脱离会话依赖识别。
+**如果不处理。** 将 `MINUTE(FROM_UNIXTIME(0))` 写成 `minute_from_unixtime(0)`，会直接从 UTC 秒数求分钟。在 `+05:30`，本地时间是 05:30:00，直接使用专用函数会返回 0，正确值为 30。占位符能阻止常量折叠，仍可能发生函数替换。
 
-**当前处理。** 主例的秒数仍是占位符，可以合并成 hour_from_unixtime 和 minute_from_unixtime，换时区后分别得到 5、30。补例将长度折叠成固定 INT 17，保留 hour(from_unixtime(...))，切到 +08:00 后得到 8。SECOND 和 MICROSECOND 也检查受保护的内层调用，后者还涉及专用函数引入的小数转换。
+**当前处理。** 冻结阶段始终保留取分钟的两层调用。普通规划和回放时，时区从 1970 年起的所有偏移都必须是整小时，才能使用专用函数。这项检查覆盖历史切换和周期性切换。`hour_from_unixtime` 自身按时区取小时，可以保留。补例中固定的秒数仍按调用时区求值。
 
 ```sql
 SET time_zone='+00:00';
@@ -803,20 +810,20 @@ SELECT HOUR(FROM_UNIXTIME(0)) AS h,MINUTE(FROM_UNIXTIME(0)) AS m;
 
 **创建成功，冻结成功。** 创建环境直跑 `[(0, 0)]`。更改 SESSION 后同一 SQL 命中，返回 `[(5, 30)]`。
 
-**对照 SQL**
+**对照 SQL** 保持同一个 `+05:30` 时区，直接比较两种分钟计算。
 
 ```sql
 SET enable_spm_rewrite=false;
-SELECT 0 AS h,0 AS m;
--- 返回 [(0, 0)]
+SELECT MINUTE(FROM_UNIXTIME(0)), minute_from_unixtime(0);
+-- 返回 [(30, 0)]
 ```
 
 <details>
-<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387916）</summary>
+<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387923）</summary>
 
 ```sql
 /* SPM_FREEZE_V1 */ /* roles:9aebf5415b0305c2 semantics:e44d30cfbb127b45 */
-SELECT hour_from_unixtime(_spm_const_var(1, 'BIGINT')) AS h, minute_from_unixtime(_spm_const_var(2, 'BIGINT')) AS m;
+SELECT hour_from_unixtime(_spm_const_var(1, 'BIGINT')) AS h, minute(from_unixtime(_spm_const_var(2, 'BIGINT'))) AS m;
 ```
 
 </details>
@@ -1245,9 +1252,9 @@ SELECT k FROM (SELECT * FROM internal.spm_rule_examples_1230.t
 
 源码 [CountLiteralRewrite.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CountLiteralRewrite.java#L59)
 
-**如果不处理。** 普通 COUNT(NULL) 的结果是固定的 0，和 SUM(v) 共存时可以把 0 放进上层投影。同一 SELECT 里的 1 虽也不依赖行，却来自用户，是另一个可替换的位置。仅按行间不变划分输出，会把两者归入同一类。
+**如果不处理。** `COUNT(NULL)` 可以返回 0，`COUNT(非空字面量)` 可以计行。若将可换参的实参直接视为非空，调用改为 NULL 后仍会计入所有行。
 
-**当前处理。** 该规则实际改写 COUNT 后，只将不含参数的常量移出聚合。主例里裸 NULL 已有固定占位符，冻结 SQL 仍是 COUNT(占位符)，另一项 x 单独接收 2。此例说明最后保留的两个位置，不能从上层出现 x 反推这条规则执行了拆分。补例 COUNT(2) 计入所有三行，COUNT(NULL) 则为 0。
+**当前处理。** 决定是否改写 COUNT 时仍检查实参是否已经是字面量。改写成功后，按 `isConstant()` 将不依赖行的表达式放到上层投影，原样移动即可，无须读出实参。主例中裸 NULL 是固定占位符，COUNT 仍保留，另一项 x 可以从 1 改成 2。不能仅凭最终投影位置判断 COUNT 发生了改写。
 
 ```sql
 CREATE SESSION BASELINE PLAN
@@ -1260,12 +1267,11 @@ SELECT COUNT(NULL) AS n,2 AS x,SUM(v) AS total FROM t;
 **创建成功，冻结成功。** 原值 HIT，返回 `[(0, 1, 5)]`。调用 HIT，返回 `[(0, 2, 5)]`。
 
 <details>
-<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387925）</summary>
+<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387917）</summary>
 
 ```sql
 /* SPM_FREEZE_V1 */ /* roles:fceb3babb7213d71 semantics:e44d30cfbb127b45 */
-SELECT n, _spm_const_var(2) AS x, total FROM (SELECT count(_spm_const_var(1)) AS n, sum(v) AS total
-  FROM (SELECT v FROM internal.spm_rule_examples_1230.t) __spm_t_0) __spm_t_1;
+SELECT n, _spm_const_var(2) AS x, total FROM (SELECT count(_spm_const_var(1)) AS n, sum(v) AS total FROM (SELECT v FROM internal.spm_rule_examples_1230.t) __spm_t_0) __spm_t_1;
 ```
 
 </details>
@@ -1796,18 +1802,36 @@ SELECT __spm_c_2 AS k FROM (SELECT __spm_t_0.k AS __spm_c_2 FROM (SELECT k
 
 **如果不处理。** 投影中的 IN 即使没有普通 ON 等值键，也要能决定用什么表达式探测、用什么表达式建表。如果只在新增普通哈希条件时检查，就可能放过不满足执行要求的标记键。NULL-aware 反连接也要求恰好一个哈希比较。
 
-**当前处理。** 主例左侧 1 在普通 SQL 中是固定常量。捕获后它是无输入列的占位符，既不能当成来自左表的键，也不满足未参数化常量的例外，故创建失败。直接执行 1 能命中右表，3 匹配不到但遇到 NULL，所以返回 UNKNOWN。补例改用 a.k，等号两端分属两个输入，能够冻结。识别固定常量时先按输入方向整理等号，并排除非确定性表达式。
+**当前处理。** [按输入方向整理等号](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/FindHashConditionForJoin.java#L110)，检查探测端和构建端是否分别依赖合法的输入列。两端都可以是 `isConstant()` 的表达式，继续排除非确定性表达式。要求无参数常量会让下例在创建时被拒绝。现在冻结 SQL 把参数留在 MARK_CONDITION 中，换参后按调用值探测，右表的 NULL 参与三值判断。
 
 ```sql
 CREATE SESSION BASELINE PLAN
   "SELECT a.k,1 IN (SELECT k FROM b) AS m FROM a ORDER BY a.k";
 
-SET enable_spm_rewrite=false;
 SELECT a.k,1 IN (SELECT k FROM b) AS m FROM a ORDER BY a.k;
 SELECT a.k,3 IN (SELECT k FROM b) AS m FROM a ORDER BY a.k;
 ```
 
-**创建失败，没有基线 ID。** 1105 错误为 `SPM cannot freeze baseline: MARK-only hash join supports only one cross-input equality`。两条普通查询依次返回 `[(NULL, 1), (1, 1), (2, 1)]` 和 `[(NULL, NULL), (1, NULL), (2, NULL)]`。
+**创建成功，冻结成功。** 原值 HIT，返回 `[(NULL, 1), (1, 1), (2, 1)]`。换为 3 后仍然 HIT，右表没有 3 但含 NULL，返回 `[(NULL, NULL), (1, NULL), (2, NULL)]`。
+
+<details>
+<summary>查看实际 PLAN_SQL（基线 ID 4611686018427387915）</summary>
+
+```sql
+/* SPM_FREEZE_V1 */ /* roles:66b2384e04f85029 semantics:e44d30cfbb127b45 */
+SELECT __spm_c_3 AS k, __spm_c_1 AS m
+FROM (SELECT __spm_c_3, __spm_c_1
+      FROM (SELECT __spm_c_1 AS __spm_c_1, __spm_t_0.k AS __spm_c_3
+            FROM (SELECT k FROM internal.spm_rule_examples_1230.a) __spm_t_0
+            LEFT SEMI MARK JOIN[BROADCAST]
+                 (SELECT k FROM internal.spm_rule_examples_1230.b) __spm_t_1
+            MARK_CONDITION((__spm_t_1.k = _spm_const_var(1, 'INT')))
+            MARK_SLOT __spm_c_1 ON true) __spm_t_2
+      ORDER BY __spm_c_3 ASC NULLS FIRST) __spm_t_3
+ORDER BY __spm_c_3 ASC NULLS FIRST;
+```
+
+</details>
 
 #### 探测键来自左表
 

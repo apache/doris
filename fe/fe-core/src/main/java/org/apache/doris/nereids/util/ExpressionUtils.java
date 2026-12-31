@@ -1612,7 +1612,7 @@ public class ExpressionUtils {
             return Optional.of((Literal) expr);
         } else if (expr instanceof Alias) {
             return checkConstantExpr(((Alias) expr).child(), context);
-        } else if (isUnparameterizedConstant(expr) && context.isPresent()) {
+        } else if (expr.isConstant() && context.isPresent()) {
             Expression evalExpr = FoldConstantRule.evaluate(expr, context.get());
             if (evalExpr instanceof Literal) {
                 return Optional.of((Literal) evalExpr);
@@ -1629,7 +1629,7 @@ public class ExpressionUtils {
      * An argument that is not constant, or that FE cannot fold, is returned unchanged.
      */
     public static Expression foldConstantArgument(Expression argument) {
-        if (argument instanceof Literal || !isUnparameterizedConstant(argument)) {
+        if (argument instanceof Literal || !argument.isConstant()) {
             return argument;
         }
         Expression folded = FoldConstantRuleOnFE.evaluateWithoutContext(argument);
