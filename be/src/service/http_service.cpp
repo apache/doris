@@ -136,8 +136,6 @@ Status HttpService::start() {
 
     // register load
     StreamLoadAction* streamload_action = _pool.add(new StreamLoadAction(_env));
-    _ev_http_server->register_handler(HttpMethod::PUT, "/api/{db}/{table}/_load",
-                                      streamload_action);
     _ev_http_server->register_handler(HttpMethod::PUT, "/api/{db}/{table}/_stream_load",
                                       streamload_action);
     StreamLoad2PCAction* streamload_2pc_action = _pool.add(new StreamLoad2PCAction(_env));
