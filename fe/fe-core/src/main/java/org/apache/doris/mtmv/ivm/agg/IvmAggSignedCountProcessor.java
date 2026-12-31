@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.BoolAnd;
 import org.apache.doris.nereids.trees.expressions.functions.agg.BoolOr;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -139,9 +140,11 @@ abstract class IvmAggSignedCountProcessor extends IvmAggFunctionProcessor {
             Expression trueCount = applyContext.buildNewHiddenCount(target, IvmAggStateKey.TRUE_COUNT);
             applyContext.putFinalExpression(target, target.stateColumnName(IvmAggStateKey.COUNT), count);
             applyContext.putFinalExpression(target, target.stateColumnName(IvmAggStateKey.TRUE_COUNT), trueCount);
+            // A group retraction still has to satisfy the visible column's NOT NULL constraint.
+            Expression emptyValue = target.getVisibleSlot().nullable()
+                    ? new NullLiteral(BooleanType.INSTANCE) : BooleanLiteral.FALSE;
             applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
-                    new If(ctx.isPositive(count), buildBooleanResult(count, trueCount, ctx),
-                            new NullLiteral(BooleanType.INSTANCE)));
+                    new If(ctx.isPositive(count), buildBooleanResult(count, trueCount, ctx), emptyValue));
         }
 
         abstract Expression buildBooleanResult(Expression count, Expression trueCount, IvmAggExpressionBuilder ctx);
