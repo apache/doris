@@ -66,6 +66,28 @@ class ProfileAction implements SuiteAction {
         this.check = check
     }
 
+    static List parseProfileRows(String body) {
+        // The FE also returns HTTP 200 for errors. Its data field can contain sensitive text.
+        def response
+        try {
+            response = new JsonSlurper().parseText(body)
+        } catch (groovy.json.JsonException | IllegalArgumentException ignored) {
+            throw new IllegalStateException("Invalid JSON from /rest/v1/query_profile")
+        }
+        if (!(response instanceof Map) || !(response.code instanceof Number)) {
+            throw new IllegalStateException("Missing numeric code from /rest/v1/query_profile")
+        }
+        if (response.code != 0) {
+            def reason = [1: "common error", 401: "unauthorized", 403: "bad request",
+                          404: "not found", 500: "internal error", 503: "unavailable"][response.code]
+            throw new IllegalStateException("Get profile list failed, FE code ${response.code} (${reason ?: 'unknown error'})")
+        }
+        if (!(response.data instanceof Map) || !(response.data.rows instanceof List)) {
+            throw new IllegalStateException("Expected data.rows list from /rest/v1/query_profile")
+        }
+        return response.data.rows
+    }
+
     List getProfileList() {
         def httpCli = new HttpCliAction(context)
         def addr = profileAddress ?: context.getFeHttpAddress()
@@ -78,11 +100,10 @@ class ProfileAction implements SuiteAction {
         List profileData = []
         httpCli.check { code, body ->
             if (code != 200) {
-                throw new IllegalStateException("Get profile list failed, code: ${code}, body:\n${body}")
+                throw new IllegalStateException("Get profile list failed, HTTP status: ${code}")
             }
 
-            def jsonSlurper = new JsonSlurper()
-            profileData = jsonSlurper.parseText(body).data.rows
+            profileData = ProfileAction.parseProfileRows(body)
         }
         httpCli.run()
         return profileData
@@ -252,11 +273,10 @@ class ProfileAction implements SuiteAction {
             httpCli.basicAuthorization(context.config.feHttpUser, context.config.feHttpPassword)
             httpCli.check { code, body ->
                 if (code != 200) {
-                    throw new IllegalStateException("Get profile list failed, code: ${code}, body:\n${body}")
+                    throw new IllegalStateException("Get profile list failed, HTTP status: ${code}")
                 }
 
-                def jsonSlurper = new JsonSlurper()
-                List profileData = jsonSlurper.parseText(body).data.rows
+                List profileData = ProfileAction.parseProfileRows(body)
                 def canFindProfile = false;
                 for (final def profileItem in profileData) {
                     if (profileItem["Sql Statement"].toString().contains(tag)) {
