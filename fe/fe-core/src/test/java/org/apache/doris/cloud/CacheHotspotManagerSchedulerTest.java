@@ -17,19 +17,33 @@
 
 package org.apache.doris.cloud;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudEnv;
+import org.apache.doris.cloud.catalog.CloudTablet;
+import org.apache.doris.cloud.catalog.CloudTabletRebalancer;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.system.Backend;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -56,6 +70,41 @@ public class CacheHotspotManagerSchedulerTest {
     public void tearDown() {
         FeConstants.runningUnitTest = originalRunningUnitTest;
         Config.max_active_cloud_warm_up_job = originalMaxActiveCloudWarmUpJob;
+    }
+
+    @Test
+    public void testClusterWarmUpSkipsDroppedTableAndHonorsCapacity() {
+        CloudEnv env = Mockito.mock(CloudEnv.class);
+        CloudSystemInfoService groups = Mockito.mock(CloudSystemInfoService.class);
+        CloudTabletRebalancer rebalancer = Mockito.mock(CloudTabletRebalancer.class);
+        Mockito.when(env.getCloudTabletRebalancer()).thenReturn(rebalancer);
+        Mockito.when(groups.getBackendsByClusterName("dst")).thenReturn(List.of(new Backend(1L, "be", 9050)));
+        Mockito.when(rebalancer.getSnapshotTabletsInPrimaryByBeId(1L)).thenReturn(Set.of(101L, 102L));
+
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Partition partition = Mockito.mock(Partition.class);
+        MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(catalog.getDbNullable("db1")).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(table.getPartition(20L)).thenReturn(partition);
+        Mockito.when(partition.getIndex(200L)).thenReturn(index);
+        Tablet first = Mockito.spy(new CloudTablet(101L));
+        Mockito.doReturn(100L).when(first).getDataSize(true, false);
+        Mockito.when(index.getTablets()).thenReturn(List.of(first, new CloudTablet(102L)));
+
+        // The hotspot collector can still report a table dropped since the last snapshot.
+        CacheHotspotManager scheduler = Mockito.spy(manager);
+        Mockito.doReturn(100L).when(scheduler).getFileCacheCapacity("dst");
+        Mockito.doReturn(List.of(List.of("1", "db1.dropped", "10", "100"),
+                List.of("2", "db1.live", "20", "200"))).when(scheduler).getClusterTopNHotPartitions("src");
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            envStatic.when(Env::getCurrentSystemInfo).thenReturn(groups);
+            envStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            Assertions.assertEquals(Map.of(1L, List.of(first)), scheduler.warmUpNewClusterByCluster("dst", "src"));
+        }
     }
 
     @Test
