@@ -6834,6 +6834,7 @@ public class Env {
                 ErrorReport.reportDdlException(ErrorCode.ERR_TABLE_EXISTS_ERROR, tableName);
             }
         }
+        createViewInfo.checkNewDefinition();
 
         if (replace) {
             String comment = createViewInfo.getComment();

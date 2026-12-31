@@ -177,6 +177,16 @@ class MatchConstantQueryTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> createTable(String.format(table, "docs", "q")));
     }
 
+    @Test
+    void testChecksViewUnlessItExists() {
+        String query = " AS SELECT id, IF(txt MATCH_ANY %s, 1, 0) AS hit FROM docs";
+        assertRejected(() -> createView("CREATE VIEW varying_view" + String.format(query, "q")));
+        assertRejected(() -> createView("CREATE VIEW IF NOT EXISTS varying_view" + String.format(query, "q")));
+        assertRejected(() -> createView("CREATE OR REPLACE VIEW docs_view" + String.format(query, "q")));
+        Assertions.assertDoesNotThrow(
+                () -> createView("CREATE VIEW IF NOT EXISTS docs_view" + String.format(query, "q")));
+    }
+
     // Another session can drop the table after this statement was analyzed and before it creates anything.
     @Test
     void testChecksDefinitionWhenExistingTableIsDroppedMeanwhile() throws Exception {

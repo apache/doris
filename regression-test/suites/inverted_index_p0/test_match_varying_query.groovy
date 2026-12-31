@@ -72,6 +72,15 @@ suite("test_match_varying_query") {
         exception "MATCH requires a constant query"
     }
 
+    sql "DROP VIEW IF EXISTS test_match_varying_query_view"
+    test {
+        sql """
+            CREATE VIEW IF NOT EXISTS test_match_varying_query_view AS
+            SELECT id, IF(txt MATCH q, 1, 0) AS hit FROM test_match_varying_query
+        """
+        exception "MATCH requires a constant query"
+    }
+
     order_qt_literal "SELECT id, txt MATCH 'apple', plain MATCH 'apple' FROM test_match_varying_query"
     order_qt_constant_expression """
         SELECT id, IF(txt MATCH CONCAT('app', 'le'), 1, 0) FROM test_match_varying_query
@@ -116,6 +125,15 @@ suite("test_match_varying_query") {
     order_qt_mv "SELECT * FROM test_match_varying_query_generated INDEX mv_match_constant_query"
 
     // IF NOT EXISTS keeps an existing object, so the new definition is not checked.
+    sql """
+        CREATE VIEW test_match_varying_query_view AS
+        SELECT id, IF(txt MATCH 'banana', 1, 0) AS hit FROM test_match_varying_query
+    """
+    sql """
+        CREATE VIEW IF NOT EXISTS test_match_varying_query_view AS
+        SELECT id, IF(txt MATCH q, 1, 0) AS hit FROM test_match_varying_query
+    """
+    order_qt_view "SELECT * FROM test_match_varying_query_view"
     sql """
         CREATE MATERIALIZED VIEW IF NOT EXISTS mv_match_constant_query AS
         SELECT id AS mv_id, IF(txt MATCH q, 1, 0) AS mv_hit FROM test_match_varying_query_generated

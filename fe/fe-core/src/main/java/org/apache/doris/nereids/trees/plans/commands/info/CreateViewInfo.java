@@ -27,6 +27,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -44,6 +45,7 @@ public class CreateViewInfo extends BaseViewInfo {
     private final boolean orReplace;
     private final String comment;
     private String inlineViewDef;
+    private AnalysisException definitionError;
 
     /** constructor*/
     public CreateViewInfo(boolean ifNotExists, boolean orReplace, TableNameInfo viewName, String comment,
@@ -86,6 +88,23 @@ public class CreateViewInfo extends BaseViewInfo {
         }
         checkViewSql(rewrittenSql);
         this.inlineViewDef = rewrittenSql;
+    }
+
+    @Override
+    public void validate(ConnectContext ctx) throws UserException {
+        ctx.getStatementContext().setDeferStoredQueryError(ifNotExists);
+        try {
+            super.validate(ctx);
+        } finally {
+            definitionError = ctx.getStatementContext().takeStoredQueryError();
+        }
+    }
+
+    /** Throws the error kept by validate(). The catalog calls this once it knows that the view does not exist. */
+    public void checkNewDefinition() {
+        if (definitionError != null) {
+            throw definitionError;
+        }
     }
 
     public boolean isIfNotExists() {
