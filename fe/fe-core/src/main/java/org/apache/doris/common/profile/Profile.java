@@ -77,9 +77,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -111,6 +115,12 @@ public class Profile {
     // profile file name format: time_id
     private static final String SEPERATOR = "_";
     private static final String PROFILE_ENTRY_SUFFIX = ".profile";
+    // Only match the contiguous diagnostic from BE allocation_failure(). Status wrappers
+    // can precede it, and older BEs may omit the instance or the entire diagnostic.
+    private static final Pattern OOM_ALLOCATION = Pattern.compile(
+            "\\brequested_bytes=(?<bytes>\\d+)(?:, previous_bytes=\\d+)?"
+                    + "(?:, operator=(?<operator>[^,]+), node_id=(?<node>-?\\d+)"
+                    + "(?:, instance_id=(?<instance>[0-9a-f]+-[0-9a-f]+))?)?");
 
     // summaryProfile will be serialized to storage as JSON, and we can recover it from storage
     // recover of SummaryProfile is important, because it contains the meta information of the profile
@@ -290,7 +300,22 @@ public class Profile {
             // Even a short query can exhaust memory before the duration threshold.
             autoProfileDurationMs = -1;
             summaryProfile.getExecutionSummary().addInfoString("MemoryFailure", reason);
+            summaryProfile.getSummary().addChild(oomProfile(reason), true);
         }
+    }
+
+    // Peers receive the same cancellation. Attribute the failure once, from the
+    // original status, independently of which BE sends its counters first.
+    private static RuntimeProfile oomProfile(String reason) {
+        Matcher allocation = OOM_ALLOCATION.matcher(reason);
+        boolean found = allocation.find();
+        Function<String, String> field = key -> found ? Objects.toString(allocation.group(key), "N/A") : "N/A";
+        RuntimeProfile oom = new RuntimeProfile("OOM");
+        oom.addInfoString("Instance ID", field.apply("instance"));
+        oom.addInfoString("Plan Node ID", field.apply("node"));
+        oom.addInfoString("Operator", field.apply("operator"));
+        oom.addInfoString("Requested Bytes", field.apply("bytes"));
+        return oom;
     }
 
     // For load task, the profile contains many execution profiles

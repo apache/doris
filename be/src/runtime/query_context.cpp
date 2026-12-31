@@ -493,13 +493,9 @@ Status QueryContext::set_workload_group(WorkloadGroupPtr& wg) {
 }
 
 bool QueryContext::should_report_profile() const {
-    if (enable_profile()) {
-        return true;
-    }
     // A peer receives the original memory status in the FE cancel RPC. Only the
     // first terminal error counts, since a failed reservation may spill and resume.
-    return _query_options.enable_profile_on_oom && is_cancelled() &&
-           is_memory_failure(_exec_status.status());
+    return enable_profile() || (is_cancelled() && is_memory_failure(_exec_status.status()));
 }
 
 void QueryContext::add_fragment_profile(

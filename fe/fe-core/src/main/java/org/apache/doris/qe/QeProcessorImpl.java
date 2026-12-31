@@ -87,7 +87,7 @@ public final class QeProcessorImpl implements QeProcessor {
         // The same execution is registered in ProfileManager before unregisterQuery
         // removes its coordinator, so look up the active owner first.
         Coordinator coordinator = getCoordinator(queryId);
-        if (coordinator != null && coordinator.getQueryOptions().isEnableProfileOnOom()) {
+        if (coordinator != null && !coordinator.getQueryOptions().isEnableProfile()) {
             return coordinator.getExecutionProfile();
         }
         return ProfileManager.getInstance().getExecutionProfile(queryId);

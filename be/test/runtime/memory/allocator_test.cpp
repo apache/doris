@@ -61,6 +61,10 @@ void test_normal() {
 
 TEST(AllocatorTest, RejectRequestInInnermostOperator) {
     RuntimeState state;
+    TUniqueId instance_id;
+    instance_id.hi = 0xabc;
+    instance_id.lo = 0x123;
+    ASSERT_TRUE(state.init(instance_id, TQueryOptions {}, TQueryGlobals {}, state.exec_env()).ok());
     state.set_pipeline_id(3);
     state.set_task_id(7);
     const std::string parent = "SELECT_OPERATOR";
@@ -82,7 +86,8 @@ TEST(AllocatorTest, RejectRequestInInnermostOperator) {
         ASSERT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
         const auto message = status.to_string();
         EXPECT_NE(message.find("requested_bytes=12345, previous_bytes=32"), std::string::npos);
-        EXPECT_NE(message.find("operator=HASH_JOIN_OPERATOR, node_id=2, operator_id=5"),
+        EXPECT_NE(message.find("operator=HASH_JOIN_OPERATOR, node_id=2, instance_id=abc-123, "
+                               "operator_id=5"),
                   std::string::npos);
         EXPECT_NE(message.find("pipeline_id=3, task_id=7"), std::string::npos);
 

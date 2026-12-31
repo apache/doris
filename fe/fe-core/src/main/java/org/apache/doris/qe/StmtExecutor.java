@@ -1559,13 +1559,7 @@ public class StmtExecutor {
     }
 
     public void prepareExecutionProfile(Coordinator coordinator) {
-        boolean safe = isProfileSafeStmt();
-        coordinator.setIsProfileSafeStmt(safe);
-        // Deferred Flight queries may finish in another session state.
-        if (safe && !coordinator.getQueryOptions().isEnableProfile() && context.isReturnResultFromLocal()
-                && context.getSessionVariable().enableProfileOnOom) {
-            coordinator.getQueryOptions().setEnableProfileOnOom(true);
-        }
+        coordinator.setIsProfileSafeStmt(isProfileSafeStmt());
         profile.addExecutionProfile(coordinator.getExecutionProfile());
     }
 
@@ -1574,17 +1568,13 @@ public class StmtExecutor {
     public void recordMemoryFailure(Coordinator coordinator) {
         try {
             Status status = coordinator.getExecStatus();
-            if (!Status.isMemoryError(status.getErrorCode())) {
-                return;
-            }
-            boolean automatic = coordinator.getQueryOptions().isEnableProfileOnOom();
-            if (!automatic && !reportsProfile()) {
+            if (!Status.isMemoryError(status.getErrorCode()) || !isProfileSafeStmt()) {
                 return;
             }
             // The first line carries the allocator context. Stacks and memory dumps can span many lines.
             String reason = StringUtils.substringBefore(StringUtils.defaultString(status.getErrorMsg()), "\n");
             profile.retainForOom(StringUtils.left(reason, 1024));
-            if (automatic) {
+            if (!coordinator.getQueryOptions().isEnableProfile()) {
                 // Keep the execution reachable for late reports. The usual unregister
                 // path only marks explicitly enabled profiles finished.
                 ProfileManager manager = ProfileManager.getInstance();

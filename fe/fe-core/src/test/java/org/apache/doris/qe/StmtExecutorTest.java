@@ -594,11 +594,10 @@ public class StmtExecutorTest extends TestWithFeService {
         Mockito.when(coordinator.getQueryOptions()).thenReturn(options);
         Mockito.when(coordinator.getExecutionProfile()).thenReturn(execution);
         Mockito.when(coordinator.getBeToInstancesNum()).thenReturn(Collections.emptyMap());
-        String message = "requested_bytes=12345, operator=AGGREGATION_OPERATOR, node_id=2";
+        String message = "requested_bytes=12345, operator=AGGREGATION_OPERATOR, node_id=2, instance_id=abc-123";
         Mockito.when(coordinator.getExecStatus()).thenReturn(new Status(code, message + "\nstack trace"));
         executor.setCoord(coordinator);
         executor.prepareExecutionProfile(coordinator);
-        Assertions.assertEquals(!enabled, options.isEnableProfileOnOom());
         processor.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coordinator));
         try {
             executor.updateProfile(false);
@@ -623,6 +622,11 @@ public class StmtExecutorTest extends TestWithFeService {
                     .getInfoString(SummaryProfile.TASK_STATE));
             String profile = executor.getProfile().getProfileByLevel();
             Assertions.assertTrue(profile.contains(message), profile);
+            Assertions.assertTrue(profile.contains("OOM:\n"), profile);
+            Assertions.assertTrue(profile.contains("Instance ID: abc-123"), profile);
+            Assertions.assertTrue(profile.contains("Plan Node ID: 2"), profile);
+            Assertions.assertTrue(profile.contains("Requested Bytes: 12345"), profile);
+            Assertions.assertEquals(profile.indexOf("OOM:\n"), profile.lastIndexOf("OOM:\n"));
             Assertions.assertFalse(profile.contains("stack trace"), profile);
             Assertions.assertTrue(profile.contains("127.0.0.1"), profile);
             Assertions.assertTrue(profile.contains("127.0.0.2"), profile);

@@ -322,11 +322,6 @@ TEST(PipelineOomProfileTest, OnlyReportOnAcceptedMemoryError) {
                                     QuerySource::INTERNAL_FRONTEND);
     };
     auto options = TQueryOptionsBuilder().build();
-    auto legacy = create(options);
-    legacy->cancel(Status::MemoryLimitExceeded("limit"));
-    EXPECT_FALSE(legacy->should_report_profile());
-
-    options.__set_enable_profile_on_oom(true);
     auto normal = create(options);
     EXPECT_FALSE(normal->should_report_profile());
     normal->cancel(Status::Cancelled("cancelled first"));
@@ -350,7 +345,6 @@ TEST(PipelineOomProfileTest, OnlyReportOnAcceptedMemoryError) {
     EXPECT_TRUE(peer->should_report_profile());
     EXPECT_FALSE(peer->enable_profile());
 
-    options.__set_enable_profile_on_oom(false);
     options.__set_enable_profile(true);
     auto full = create(options);
     EXPECT_TRUE(full->should_report_profile());

@@ -46,8 +46,12 @@ suite('test_profile_on_oom') {
                 return false
             }
             def text = profiles.getProfile(entry["Profile ID"].toString())
-            text.contains("MemoryFailure") && text.contains("operator=") &&
-                    text.contains("requested_bytes=") && text.contains("MemoryUsagePeak") &&
+            def failure = text =~ /requested_bytes=(\d+), (?:previous_bytes=\d+, )?operator=([^,]+), node_id=(\d+), instance_id=([0-9a-f]+-[0-9a-f]+)/
+            text.contains("MemoryFailure") && failure.find() && text.contains("OOM:") &&
+                    text.contains("Instance ID: " + failure.group(4)) &&
+                    text.contains("Plan Node ID: " + failure.group(3)) &&
+                    text.contains("Operator: " + failure.group(2)) &&
+                    text.contains("Requested Bytes: " + failure.group(1)) && text.contains("MemoryUsagePeak") &&
                     text.contains("TaskCpuTime")
         }
     }
@@ -57,13 +61,6 @@ suite('test_profile_on_oom') {
     sql '''create table profile_on_oom_target (n bigint) duplicate key(n)
            distributed by hash(n) buckets 1 properties("replication_num"="1")'''
     checkOom('_insert', 'insert into profile_on_oom_target ')
-
-    sql 'set enable_profile_on_oom = false'
-    test {
-        sql query('_disabled')
-        exception 'requested_bytes='
-    }
-    assertNull(findProfile('_disabled'))
 
     // A short OOM query must survive the duration filter for explicit profiles.
     sql 'set enable_profile = true'
