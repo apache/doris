@@ -1064,6 +1064,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String AGG_PHASE = "agg_phase";
     public static final String ENABLE_BUCKETED_HASH_AGG = "enable_bucketed_hash_agg";
     public static final String BUCKETED_AGG_FREEZE_THRESHOLD = "bucketed_agg_freeze_threshold";
+    public static final String ENABLE_COUNT_TOPK_PREFILTER = "enable_count_topk_prefilter";
     public static final String ENABLE_ADAPTIVE_BUCKETED_AGG = "enable_adaptive_bucketed_agg";
     public static final String BUCKETED_AGG_NUM_BUCKETS = "bucketed_agg_num_buckets";
     public static final String BUCKETED_AGG_MIN_INPUT_ROWS = "bucketed_agg_min_input_rows";
@@ -3316,6 +3317,11 @@ public class SessionVariable implements Serializable, Writable {
             description = "Allow eligible bucketed plans to defer local aggregation to the bucket merge. "
                     + "Default true.")
     public boolean enableAdaptiveBucketedAgg = true;
+
+    @VarAttrDef.VarAttr(name = ENABLE_COUNT_TOPK_PREFILTER, needForward = true,
+            description = "Use compact in-memory replay to prune groups for exact bucketed COUNT(*) Top-K "
+                    + "on skewed, high-cardinality strings. Disabled by default.")
+    public boolean enableCountTopkPrefilter = false;
 
     @VarAttrDef.VarAttr(name = BUCKETED_AGG_FREEZE_THRESHOLD, needForward = true,
             checker = "checkBucketedAggFreezeThreshold",

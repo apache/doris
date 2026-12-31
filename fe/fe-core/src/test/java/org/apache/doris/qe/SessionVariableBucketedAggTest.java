@@ -30,6 +30,20 @@ import org.junit.jupiter.params.provider.ValueSource;
 class SessionVariableBucketedAggTest {
 
     @Test
+    void testCountTopkPrefilterIsOptInAndForwarded() throws Exception {
+        SessionVariable session = new SessionVariable();
+        Assertions.assertFalse(session.enableCountTopkPrefilter);
+        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_COUNT_TOPK_PREFILTER, new StringLiteral("true")));
+        Assertions.assertTrue(session.enableCountTopkPrefilter);
+        Assertions.assertFalse(new SessionVariable().enableCountTopkPrefilter);
+
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(session.getForwardVariables());
+        Assertions.assertTrue(forwarded.enableCountTopkPrefilter);
+    }
+
+    @Test
     void testAdaptiveBucketedAggIsSessionScopedAndForwarded() throws Exception {
         SessionVariable session = new SessionVariable();
         SessionVariable other = new SessionVariable();

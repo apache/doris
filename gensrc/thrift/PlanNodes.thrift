@@ -1669,6 +1669,8 @@ struct TBucketedAggregationNode {
   7: optional bool enable_adaptive = false
   // Positive values bound the number of local groups per sink and bucket. Zero uses sampling.
   8: optional i32 freeze_threshold = 0
+  // Missing on older plans. Enable compact replay for eligible exact COUNT(*) Top-K queries.
+  9: optional bool enable_count_topk_prefilter = false
 }
 
 struct TRepeatNode {

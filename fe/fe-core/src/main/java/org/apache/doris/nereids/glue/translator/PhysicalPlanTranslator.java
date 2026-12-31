@@ -3503,7 +3503,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 context.nextPlanNodeId(), inputPlanFragment.getPlanRoot(), aggInfo, true,
                 context.getSessionVariable().bucketedAggNumBuckets,
                 context.getSessionVariable().enableAdaptiveBucketedAgg,
-                context.getSessionVariable().bucketedAggFreezeThreshold);
+                context.getSessionVariable().bucketedAggFreezeThreshold,
+                context.getSessionVariable().enableCountTopkPrefilter);
 
         bucketedAggNode.setNereidsId(aggregate.getId());
         context.getNereidsIdToPlanNodeIdMap().put(aggregate.getId(), bucketedAggNode.getId());

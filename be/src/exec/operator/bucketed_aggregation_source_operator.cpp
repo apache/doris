@@ -27,6 +27,7 @@
 #include "exec/common/hash_table/hash.h"
 #include "exec/common/util.hpp"
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
+#include "exec/operator/compact_count_replay.h"
 #include "exec/operator/operator.h"
 #include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -427,10 +428,20 @@ static void replay_deferred_chunk(Method& method, const BucketedAggSharedState& 
 
 void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
     auto& ss = *_shared_state;
+    const auto& sink = _parent->template cast<BucketedAggSourceOperatorX>()._sink_operator;
+    if (sink && sink->compact_replay()) {
+        SCOPED_TIMER(_replay_timer);
+        auto& dst = *ss.per_instance_data[merge_target].bucket_agg_data[bucket];
+        auto& method = std::get<MethodStringNoCache<BucketedStringHashMap>>(dst.method_variant);
+        const auto replayed = sink->compact_replay()->replay(bucket, *method.hash_table);
+        COUNTER_UPDATE(_replayed_rows, replayed.rows);
+        COUNTER_UPDATE(ADD_COUNTER(custom_profile(), "CompactPrunedRows", TUnit::UNIT),
+                       static_cast<int64_t>(replayed.rows - replayed.kept));
+        return;
+    }
     size_t total = 0;
     for (auto& inst : ss.per_instance_data) {
-        const auto& buffer = inst.bucket_agg_data[bucket]->deferred;
-        if (buffer) {
+        if (const auto& buffer = inst.bucket_agg_data[bucket]->deferred) {
             total += buffer->records;
         }
     }
@@ -499,6 +510,14 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
 
 void BucketedAggLocalState::_release_replayed_bucket(int bucket, int merge_target) {
     auto& dst = *_shared_state->per_instance_data[merge_target].bucket_agg_data[bucket];
+    auto& parent = _parent->template cast<BucketedAggSourceOperatorX>();
+    if (parent._sink_operator && parent._sink_operator->compact_replay()) {
+        SCOPED_TIMER(_recycle_timer);
+        // Table keys borrow page bytes until the winners have been materialized.
+        dst.method_variant.emplace<std::monostate>();
+        parent._sink_operator->compact_replay()->release(bucket);
+        return;
+    }
     if (dst.replay_arena) {
         SCOPED_TIMER(_recycle_timer);
         // This bucket is fully materialized. Only fixed keys and trivial
@@ -1119,6 +1138,17 @@ void BucketedAggSourceOperatorX::try_enable_bucket_topk(const TPlanNode& agg, co
     }
     _topk_agg_index = static_cast<size_t>(column) - keys;
     _topk_limit = static_cast<uint32_t>(sort.limit + sort.sort_node.offset);
+    const auto& node = agg.bucketed_agg_node;
+    if (_sink_operator && node.enable_count_topk_prefilter && _topk_agg_index == 0 &&
+        _topk_limit <= 128 && keys == 1 && node.aggregate_functions.size() == 1) {
+        const auto& fn = node.aggregate_functions.front().nodes;
+        if (fn.size() == 1 && fn.front().num_children == 0 &&
+            fn.front().fn.name.function_name == "count" &&
+            fn.front().fn.binary_type == TFunctionBinaryType::BUILTIN &&
+            !fn.front().agg_expr.is_merge_agg) {
+            _sink_operator->set_compact_topk(_topk_limit);
+        }
+    }
 }
 
 bool BucketedAggSourceOperatorX::is_blockable(RuntimeState* state) const {

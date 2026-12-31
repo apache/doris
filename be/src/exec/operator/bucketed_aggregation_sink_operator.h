@@ -27,6 +27,7 @@
 
 namespace doris {
 
+class CompactCountReplay;
 class BucketedAggSinkOperatorX;
 
 /// Sink-side local state for bucketed hash aggregation.
@@ -159,6 +160,9 @@ public:
     // after prepare(), so it is safe to call before the local states are opened.
     bool has_blockable_aggregate() const;
 
+    void set_compact_topk(uint32_t k) { _compact_topk = k; }
+    CompactCountReplay* compact_replay() const { return _compact_replay.get(); }
+
     using DataSinkOperatorX<BucketedAggSinkLocalState>::node_id;
     using DataSinkOperatorX<BucketedAggSinkLocalState>::operator_id;
     using DataSinkOperatorX<BucketedAggSinkLocalState>::get_local_state;
@@ -168,6 +172,8 @@ private:
 
     // Missing Thrift field preserves the behavior of an older FE. Zero selects auto.
     int _num_buckets = BUCKETED_AGG_NUM_BUCKETS;
+    uint32_t _compact_topk = 0;
+    std::shared_ptr<CompactCountReplay> _compact_replay;
     const bool _enable_adaptive;
     const int _freeze_threshold;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
