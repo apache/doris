@@ -17,7 +17,7 @@
 
 # Build context: the repository root. For an external release directory use
 # --build-context doris-output=<directory> --build-arg ARTIFACT_SOURCE=dir.
-ARG JDK_IMAGE=eclipse-temurin:17.0.21.1_2-jdk-resolute@sha256:7737c8b6d29a94aaf7ae446eb5cb778a6ed324b6214415571c7e61d5b9b3e785
+ARG JDK_IMAGE=eclipse-temurin:21.0.13.1_2-jdk-resolute@sha256:bafa85c7fec16609937ed516e7d9218ff5b9a1f09eb8d61fb58be9ecbcf37b67
 ARG OUTPUT_PATH=./output
 ARG ARTIFACT_SOURCE=context
 ARG JACOCO_VERSION=0.8.16

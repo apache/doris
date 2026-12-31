@@ -746,9 +746,15 @@ class UpCommand(Command):
             if not add_num:
                 return
             for i in range(add_num):
-                node = cluster.add(node_type)
+                node = cluster.add(node_type, image=None if node_type == CLUSTER.Node.TYPE_FDB else args.IMAGE)
                 related_nodes.append(node)
                 add_ids.append(node.id)
+
+        if args.IMAGE:
+            fe_nodes = (cluster.get_all_nodes(CLUSTER.Node.TYPE_FE) if for_all else
+                        [node for node in related_nodes if node.is_fe()])
+            for node in fe_nodes:
+                node.validate_image_config(args.IMAGE)
 
         # If --be-disks is explicitly provided for an existing cluster,
         # temporarily override cluster.be_disks so newly added BEs use

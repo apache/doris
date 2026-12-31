@@ -21,7 +21,6 @@ import org.apache.doris.analysis.FloatLiteral;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.CharType;
@@ -101,11 +100,7 @@ public class DoubleLiteral extends FractionalLiteral {
             String desc = castToString();
             return new VarcharLiteral(desc, ((VarcharType) targetType).getLen());
         } else if (targetType.isDecimalV2Type() || targetType.isDecimalV3Type()) {
-            if (Double.isInfinite(value) || Double.isNaN(value)) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
-            }
-            BigDecimal bigDecimal = new BigDecimal(Double.toString(value));
-            return getDecimalLiteral(bigDecimal, targetType);
+            return castFloatingPointToDecimal(value, targetType);
         }
         return super.uncheckedCastTo(targetType);
     }
