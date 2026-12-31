@@ -369,7 +369,8 @@ public class NereidsParser {
 
     private <T> T parse(CommonTokenStream tokenStream, @Nullable LogicalPlanBuilder logicalPlanBuilder,
             Function<DorisParser, ParserRuleContext> parseFunction) {
-        ParserRuleContext tree = toAst(tokenStream, parseFunction);
+        // Custom visitors can depend on every rowConstructorItem being present.
+        ParserRuleContext tree = toAst(tokenStream, parseFunction, logicalPlanBuilder == null);
         LogicalPlanBuilder realLogicalPlanBuilder = logicalPlanBuilder == null
                     ? new LogicalPlanBuilder(getHintMap(tokenStream, DorisParser::selectHint))
                     : logicalPlanBuilder;
@@ -541,7 +542,13 @@ public class NereidsParser {
     /** toAst */
     public static ParserRuleContext toAst(
             CommonTokenStream tokenStream, Function<DorisParser, ParserRuleContext> parseFunction) {
+        return toAst(tokenStream, parseFunction, false);
+    }
+
+    static ParserRuleContext toAst(CommonTokenStream tokenStream,
+            Function<DorisParser, ParserRuleContext> parseFunction, boolean compactInsertValues) {
         DorisParser parser = new DorisParser(tokenStream);
+        parser.compactInsertValues = compactInsertValues;
         parser.ansiSQLSyntax = GlobalVariable.enable_ansi_query_organization_behavior;
         parser.removeErrorListeners();
         parser.addErrorListener(PARSE_ERROR_LISTENER);

@@ -23,6 +23,43 @@ options { tokenVocab = DorisLexer; }
 
 @members {
     public boolean ansiSQLSyntax = false;
+    public boolean compactInsertValues = false;
+
+    // Only the FE plan builder opts in. Keep the token stream untouched until the
+    // whole row is known to consist of single-token constants separated by commas.
+    private void tryCompactInsertRow(RowConstructorContext row) {
+        if (!compactInsertValues) {
+            return;
+        }
+        // MERGE also uses rowConstructor. Nested VALUES belongs to its own query.
+        ParserRuleContext query = getInvokingContext(RULE_query);
+        if (query == null || !(query.getParent() instanceof InsertTableContext)) {
+            return;
+        }
+        for (int i = row.start.getTokenIndex() + 1; i + 1 < _input.size(); i += 2) {
+            switch (_input.get(i).getType()) {
+                case STRING_LITERAL:
+                case INTEGER_VALUE:
+                case DECIMAL_VALUE:
+                case EXPONENT_VALUE:
+                case NULL:
+                case TRUE:
+                case FALSE:
+                    break;
+                default:
+                    return;
+            }
+            int separator = _input.get(i + 1).getType();
+            if (separator == RIGHT_PAREN) {
+                row.literalTokens = _input;
+                _input.seek(i + 1);
+                return;
+            }
+            if (separator != COMMA) {
+                return;
+            }
+        }
+    }
 
     private void replaceTokenByIdentifier(ParserRuleContext ctx, int stripMargins,
             boolean unescapeBackticks) {
@@ -1956,7 +1993,8 @@ booleanExpression
     ;
 
 rowConstructor
-    : LEFT_PAREN (rowConstructorItem (COMMA rowConstructorItem)*)? RIGHT_PAREN
+locals [TokenStream literalTokens]
+    : LEFT_PAREN {tryCompactInsertRow($ctx);} (rowConstructorItem (COMMA rowConstructorItem)*)? RIGHT_PAREN
     ;
 
 rowConstructorItem
