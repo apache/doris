@@ -144,17 +144,14 @@ bool RuntimeFilterTimer::should_be_check_timeout() {
 }
 
 void RuntimeFilterTimerQueue::start() {
-    while (!_stop) {
-        std::unique_lock<std::mutex> lk(cv_m);
-
-        while (_que.empty() && !_stop) {
-            cv.wait_for(lk, std::chrono::seconds(3), [this] { return !_que.empty() || _stop; });
-        }
-        if (_stop) {
-            break;
-        }
+    while (true) {
         {
-            std::unique_lock<std::mutex> lc(_que_lock);
+            std::unique_lock lock(_que_lock);
+            cv.wait(lock, [this] { return _stop || !_que.empty(); });
+            if (_stop) {
+                break;
+            }
+
             std::list<std::shared_ptr<RuntimeFilterTimer>> new_que;
             for (auto& it : _que) {
                 if (it.use_count() == 1) {

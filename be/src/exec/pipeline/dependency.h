@@ -253,7 +253,10 @@ struct RuntimeFilterTimerQueue {
     void start();
 
     void stop() {
-        _stop = true;
+        {
+            std::lock_guard lock(_que_lock);
+            _stop = true;
+        }
         cv.notify_all();
         wait_for_shutdown();
     }
@@ -267,16 +270,18 @@ struct RuntimeFilterTimerQueue {
     ~RuntimeFilterTimerQueue() = default;
     RuntimeFilterTimerQueue() { _thread = std::thread(&RuntimeFilterTimerQueue::start, this); }
     void push_filter_timer(std::vector<std::shared_ptr<RuntimeFilterTimer>>&& filter) {
-        std::unique_lock<std::mutex> lc(_que_lock);
-        _que.insert(_que.end(), filter.begin(), filter.end());
+        {
+            std::lock_guard lock(_que_lock);
+            _que.insert(_que.end(), filter.begin(), filter.end());
+        }
         cv.notify_all();
     }
 
     std::thread _thread;
     std::condition_variable cv;
-    std::mutex cv_m;
+    // Protect both parts of the wait predicate so enqueue and stop cannot race with entering wait.
     std::mutex _que_lock;
-    std::atomic_bool _stop = false;
+    bool _stop = false;
     std::atomic_bool _shutdown = false;
     std::list<std::shared_ptr<RuntimeFilterTimer>> _que;
 };
