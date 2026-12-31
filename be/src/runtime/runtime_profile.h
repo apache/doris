@@ -686,7 +686,9 @@ public:
     // Serializes profile to thrift.
     // Does not hold locks when it makes any function calls.
     void to_thrift(TRuntimeProfileTree* tree, int64_t profile_level = 2);
-    void to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t profile_level = 2);
+    // Automatic OOM reports share a node budget and omit unbounded detail strings.
+    void to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t profile_level = 2,
+                   std::atomic<int>* oom_nodes_left = nullptr);
 
     // Similar to `to_thrift`.
     void to_proto(PRuntimeProfileTree* tree, int64_t profile_level = 2);

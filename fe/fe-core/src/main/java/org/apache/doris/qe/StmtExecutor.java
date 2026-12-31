@@ -53,6 +53,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.profile.Profile;
+import org.apache.doris.common.profile.ProfileManager;
 import org.apache.doris.common.profile.ProfileManager.ProfileType;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.profile.SummaryProfile.SummaryBuilder;
@@ -1557,6 +1558,47 @@ public class StmtExecutor {
         }
     }
 
+    public void prepareExecutionProfile(Coordinator coordinator) {
+        boolean safe = isProfileSafeStmt();
+        coordinator.setIsProfileSafeStmt(safe);
+        // Deferred Flight queries may finish in another session state.
+        if (safe && !coordinator.getQueryOptions().isEnableProfile() && context.isReturnResultFromLocal()
+                && context.getSessionVariable().enableProfileOnOom) {
+            coordinator.getQueryOptions().setEnableProfileOnOom(true);
+        }
+        profile.addExecutionProfile(coordinator.getExecutionProfile());
+    }
+
+    // Called before the failed coordinator is cleared. Do not register successful
+    // queries or wait for a BE report on the statement thread.
+    public void recordMemoryFailure(Coordinator coordinator) {
+        try {
+            Status status = coordinator.getExecStatus();
+            if (!Status.isMemoryError(status.getErrorCode())) {
+                return;
+            }
+            boolean automatic = coordinator.getQueryOptions().isEnableProfileOnOom();
+            if (!automatic && !reportsProfile()) {
+                return;
+            }
+            // The first line carries the allocator context. Stacks and memory dumps can span many lines.
+            String reason = StringUtils.substringBefore(StringUtils.defaultString(status.getErrorMsg()), "\n");
+            profile.retainForOom(StringUtils.left(reason, 1024));
+            if (automatic) {
+                // Keep the execution reachable for late reports. The usual unregister
+                // path only marks explicitly enabled profiles finished.
+                ProfileManager manager = ProfileManager.getInstance();
+                manager.addExecutionProfile(coordinator.getExecutionProfile());
+                manager.markExecutionProfileFinished(queryId());
+            }
+            // Capture the terminal status and backend list before setCoord(null).
+            profile.getSummaryProfile().recordFailedAttempt(queryId());
+            profile.updateSummary(getSummaryInfo(true), true, planner);
+        } catch (Throwable t) {
+            LOG.warn("Failed to record memory failure in profile", t);
+        }
+    }
+
     /**
      * Whether this statement's profile is reported, decided the first time it is asked and the
      * same ever after (see {@link #profileEnabled}): the update that publishes the profile as
@@ -1904,13 +1946,12 @@ public class StmtExecutor {
         } else {
             setCoord(EnvFactory.getInstance().createCoordinator(
                     context, planner, context.getStatsErrorEstimator()));
-            profile.addExecutionProfile(coord.getExecutionProfile());
+            prepareExecutionProfile(coord);
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
             coordBase = coord;
         }
 
-        coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
         try {
             // Cleanup, writers and the success marker must use the same resource snapshot,
             // even if ALTER RESOURCE runs after planning.
@@ -2061,6 +2102,9 @@ public class StmtExecutor {
                     DebugUtil.printId(context.queryId()), e.getMessage());
             LOG.warn(internalErrorSt.getErrorMsg());
             coordBase.cancel(internalErrorSt);
+            if (coordBase instanceof Coordinator) {
+                recordMemoryFailure((Coordinator) coordBase);
+            }
             // set to null so that the retry logic will generate a new coordinator
             setCoord(null);
             throw e;

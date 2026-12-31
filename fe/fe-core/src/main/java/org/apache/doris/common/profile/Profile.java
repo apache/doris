@@ -279,6 +279,20 @@ public class Profile {
         }
     }
 
+    // Called before finalization. Disabled profiles start finished and have no
+    // summary headers. An explicitly enabled profile already has a running summary.
+    public void retainForOom(String reason) {
+        synchronized (profileLock) {
+            if (isQueryFinished) {
+                summaryProfile.init();
+                isQueryFinished = false;
+            }
+            // Even a short query can exhaust memory before the duration threshold.
+            autoProfileDurationMs = -1;
+            summaryProfile.getExecutionSummary().addInfoString("MemoryFailure", reason);
+        }
+    }
+
     // For load task, the profile contains many execution profiles
     public void addExecutionProfile(ExecutionProfile executionProfile) {
         if (executionProfile == null) {

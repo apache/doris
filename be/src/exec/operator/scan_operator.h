@@ -369,6 +369,7 @@ public:
     Status prepare(RuntimeState* state) override;
     Status get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
     Status get_block_after_projects(RuntimeState* state, Block* block, bool* eos) override {
+        auto scope = this->scoped_context(state);
         Status status = OperatorX<LocalStateType>::get_block(state, block, eos);
         if (status.ok()) {
             state->get_local_state(operator_id())->update_output_block_counters(*block);

@@ -82,8 +82,19 @@ public final class QeProcessorImpl implements QeProcessor {
                 "profile-write-pool", true);
     }
 
+    ExecutionProfile executionProfileForReport(TUniqueId queryId) {
+        // The BE can send a snapshot before the error reaches the result receiver.
+        // The same execution is registered in ProfileManager before unregisterQuery
+        // removes its coordinator, so look up the active owner first.
+        Coordinator coordinator = getCoordinator(queryId);
+        if (coordinator != null && coordinator.getQueryOptions().isEnableProfileOnOom()) {
+            return coordinator.getExecutionProfile();
+        }
+        return ProfileManager.getInstance().getExecutionProfile(queryId);
+    }
+
     private Status processQueryProfile(TQueryProfile profile, TNetworkAddress address, boolean isDone) {
-        ExecutionProfile executionProfile = ProfileManager.getInstance().getExecutionProfile(profile.query_id);
+        ExecutionProfile executionProfile = executionProfileForReport(profile.query_id);
         if (executionProfile == null) {
             // When auto_profile_threshold_ms is not -1, this branch will be very common.
             // So this log is set to debug level.

@@ -250,7 +250,10 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                 if (exception != null && errMsg == null) {
                     errMsg = operation + " failed. " + exception.getMessage();
                 }
-                Status cancelStatus = new Status(TStatusCode.INTERNAL_ERROR, errMsg);
+                // A BE can exhaust memory during prepare while its peers already have
+                // fragments. Preserve the code so those peers can report their counters.
+                Status cancelStatus = new Status(
+                        Status.isMemoryError(code) ? code : TStatusCode.INTERNAL_ERROR, errMsg);
                 coordinatorContext.updateStatusIfOk(cancelStatus);
                 coordinatorContext.cancelSchedule(cancelStatus);
                 switch (code) {

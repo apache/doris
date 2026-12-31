@@ -16,6 +16,7 @@
 // under the License.
 
 #include <gen_cpp/BackendService_types.h>
+#include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
@@ -311,6 +312,51 @@ private:
     int _checks = 0;
     std::promise<std::string>* _close_status;
 };
+
+TEST(PipelineOomProfileTest, OnlyReportOnAcceptedMemoryError) {
+    auto create = [](const TQueryOptions& options) {
+        TNetworkAddress fe;
+        fe.hostname = BackendOptions::get_localhost();
+        fe.port = config::brpc_port;
+        return QueryContext::create(TUniqueId {}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                    QuerySource::INTERNAL_FRONTEND);
+    };
+    auto options = TQueryOptionsBuilder().build();
+    auto legacy = create(options);
+    legacy->cancel(Status::MemoryLimitExceeded("limit"));
+    EXPECT_FALSE(legacy->should_report_profile());
+
+    options.__set_enable_profile_on_oom(true);
+    auto normal = create(options);
+    EXPECT_FALSE(normal->should_report_profile());
+    normal->cancel(Status::Cancelled("cancelled first"));
+    normal->cancel(Status::MemoryAllocFailed("late allocation"));
+    EXPECT_FALSE(normal->should_report_profile());
+
+    auto failed = create(options);
+    failed->cancel(Status::MemoryLimitExceeded("limit"));
+    EXPECT_TRUE(failed->should_report_profile());
+    EXPECT_FALSE(failed->enable_profile());
+
+    auto allocation = create(options);
+    allocation->cancel(Status::MemoryAllocFailed("allocation"));
+    EXPECT_TRUE(allocation->should_report_profile());
+
+    // A remote cancellation decodes the same status from cancel_status.
+    PStatus cancel_status;
+    allocation->exec_status().to_protobuf(&cancel_status);
+    auto peer = create(options);
+    peer->cancel(Status::create<false>(cancel_status));
+    EXPECT_TRUE(peer->should_report_profile());
+    EXPECT_FALSE(peer->enable_profile());
+
+    options.__set_enable_profile_on_oom(false);
+    options.__set_enable_profile(true);
+    auto full = create(options);
+    EXPECT_TRUE(full->should_report_profile());
+    full->cancel(Status::MemoryLimitExceeded("limit"));
+    EXPECT_TRUE(full->should_report_profile());
+}
 
 TEST_F(PipelineTaskTest, TEST_CONSTRUCTOR) {
     auto num_instances = 1;

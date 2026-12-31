@@ -246,12 +246,12 @@ protected:
     static constexpr bool clear_memory = clear_memory_;
 
 private:
-    void sys_memory_check(size_t size) const;
-    void memory_tracker_check(size_t size) const;
+    void sys_memory_check(size_t size, size_t old_size) const;
+    void memory_tracker_check(size_t size, size_t old_size) const;
     // If sys memory or tracker exceeds the limit, but there is no external catch bad_alloc,
     // alloc will continue to execute, so the consume memtracker is forced.
-    void memory_check(size_t size) const;
-    void alloc_fault_probability() const;
+    void memory_check(size_t size, size_t old_size) const;
+    void alloc_fault_probability(size_t size, size_t old_size) const;
 
     // Increases consumption of this tracker by 'bytes'.
     // some special cases:

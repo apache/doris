@@ -639,7 +639,7 @@ public class SummaryProfile {
         return null;
     }
 
-    private void init() {
+    void init() {
         for (String key : SUMMARY_KEYS) {
             summaryProfile.addInfoString(key, "N/A");
         }

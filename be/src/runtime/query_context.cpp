@@ -338,6 +338,10 @@ void QueryContext::set_memory_sufficient(bool sufficient) {
     }
 }
 
+static bool is_memory_failure(const Status& status) {
+    return status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() || status.is<ErrorCode::MEM_ALLOC_FAILED>();
+}
+
 void QueryContext::cancel(Status new_status) {
     if (!_exec_status.update(new_status)) {
         return;
@@ -348,8 +352,7 @@ void QueryContext::cancel(Status new_status) {
     // Tasks should be always runnable.
     _execution_dependency->set_always_ready();
     _memory_sufficient_dependency->set_always_ready();
-    if ((new_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
-         new_status.is<ErrorCode::MEM_ALLOC_FAILED>()) &&
+    if (is_memory_failure(new_status) &&
         _query_options.__isset.dump_heap_profile_when_mem_limit_exceeded &&
         _query_options.dump_heap_profile_when_mem_limit_exceeded) {
         // if query is cancelled because of query mem limit exceeded, dump heap profile
@@ -489,6 +492,16 @@ Status QueryContext::set_workload_group(WorkloadGroupPtr& wg) {
     return Status::OK();
 }
 
+bool QueryContext::should_report_profile() const {
+    if (enable_profile()) {
+        return true;
+    }
+    // A peer receives the original memory status in the FE cancel RPC. Only the
+    // first terminal error counts, since a failed reservation may spill and resume.
+    return _query_options.enable_profile_on_oom && is_cancelled() &&
+           is_memory_failure(_exec_status.status());
+}
+
 void QueryContext::add_fragment_profile(
         int fragment_id, const std::vector<std::shared_ptr<TRuntimeProfileTree>>& pipeline_profiles,
         std::shared_ptr<TRuntimeProfileTree> load_channel_profile) {
@@ -507,39 +520,50 @@ void QueryContext::add_fragment_profile(
     }
 #endif
 
-    std::lock_guard<std::mutex> l(_profile_mutex);
     VLOG_ROW << fmt::format(
             "Query add fragment profile, query {}, fragment {}, pipeline profile count {} ",
             print_id(this->_query_id), fragment_id, pipeline_profiles.size());
-
-    _profile_map.insert(std::make_pair(fragment_id, pipeline_profiles));
-
-    if (load_channel_profile != nullptr) {
-        _load_channel_profile_map.insert(std::make_pair(fragment_id, load_channel_profile));
+    {
+        std::scoped_lock lock(_profile_mutex);
+        _profile_map.emplace(fragment_id, pipeline_profiles);
+        if (load_channel_profile != nullptr) {
+            _load_channel_profile_map.emplace(fragment_id, std::move(load_channel_profile));
+        }
+    }
+    // A cancelled scanner can outlive FE profile storage. Flush this fragment
+    // and any previously collected full profiles before QueryContext destruction.
+    if (is_cancelled() && is_memory_failure(_exec_status.status())) {
+        _report_query_profile();
     }
 }
 
 void QueryContext::_report_query_profile() {
-    std::lock_guard<std::mutex> lg(_profile_mutex);
+    // Transfer ownership exactly once. Fragments can close concurrently, and
+    // the reporting worker moves the contents of each tree into the RPC.
+    decltype(_profile_map) profiles;
+    decltype(_load_channel_profile_map) load_profiles;
+    {
+        std::scoped_lock lock(_profile_mutex);
+        profiles.swap(_profile_map);
+        load_profiles.swap(_load_channel_profile_map);
+    }
+    if (profiles.empty()) {
+        return;
+    }
 
-    for (auto& [fragment_id, fragment_profile] : _profile_map) {
+    for (auto& [fragment_id, fragment_profile] : profiles) {
         // Recursive CTE stages reuse fragment IDs, but the saved profile is the first stage's
         // detached snapshot. Refresh only AI counters from their owner, which accumulates all stages.
-        if (auto statistics = find_ai_statistics(fragment_id)) {
+        if (auto statistics = enable_profile() ? find_ai_statistics(fragment_id) : nullptr) {
             const int profile_level =
                     _query_options.__isset.profile_level ? _query_options.profile_level : 2;
             statistics->update_profile_snapshot(*fragment_profile.front(), profile_level);
         }
-        std::shared_ptr<TRuntimeProfileTree> load_channel_profile = nullptr;
-
-        if (_load_channel_profile_map.contains(fragment_id)) {
-            load_channel_profile = _load_channel_profile_map[fragment_id];
-        }
-
+        auto load = load_profiles.find(fragment_id);
         ExecEnv::GetInstance()->runtime_query_statistics_mgr()->register_fragment_profile(
-                _query_id, this->coord_addr, fragment_id, fragment_profile, load_channel_profile);
+                _query_id, coord_addr, fragment_id, std::move(fragment_profile),
+                load == load_profiles.end() ? nullptr : std::move(load->second));
     }
-
     ExecEnv::GetInstance()->runtime_query_statistics_mgr()->trigger_profile_reporting();
 }
 
@@ -582,9 +606,12 @@ TReportExecStatusParams QueryContext::get_realtime_exec_status() {
     auto realtime_query_profile = _collect_realtime_query_profile();
     std::vector<std::shared_ptr<TRuntimeProfileTree>> load_channel_profiles;
 
-    for (auto load_channel_profile : _load_channel_profile_map) {
-        if (load_channel_profile.second != nullptr) {
-            load_channel_profiles.push_back(load_channel_profile.second);
+    {
+        // Thrift serialization moves the trees. A concurrent final OOM report
+        // must retain its own copy of each load channel.
+        std::scoped_lock lock(_profile_mutex);
+        for (const auto& [_, profile] : _load_channel_profile_map) {
+            load_channel_profiles.push_back(std::make_shared<TRuntimeProfileTree>(*profile));
         }
     }
 

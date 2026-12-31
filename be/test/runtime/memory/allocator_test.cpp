@@ -22,8 +22,12 @@
 
 #include <memory>
 
+#include "common/exception.h"
 #include "core/allocator_fwd.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 
 namespace doris {
 
@@ -53,6 +57,40 @@ void test_normal() {
         test_allocator(Allocator<true, true, false>());
         test_allocator(Allocator<true, true, true>());
     }
+}
+
+TEST(AllocatorTest, RejectRequestInInnermostOperator) {
+    RuntimeState state;
+    state.set_pipeline_id(3);
+    state.set_task_id(7);
+    const std::string parent = "SELECT_OPERATOR";
+    const std::string child = "HASH_JOIN_OPERATOR";
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "AllocatorTest", 4096);
+    SCOPED_ATTACH_TASK(tracker);
+    Allocator<false, false, false> allocator;
+    Status status;
+    {
+        ScopedOperatorContext outer(&state, parent, 1, 4);
+        void* data = allocator.alloc(32);
+        auto grow = [&] {
+            ScopedOperatorContext inner(&state, child, 2, 5);
+            data = allocator.realloc(data, 32, 12345);
+        };
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(grow(), status);
+        allocator.free(data, 32);
+        ASSERT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+        const auto message = status.to_string();
+        EXPECT_NE(message.find("requested_bytes=12345, previous_bytes=32"), std::string::npos);
+        EXPECT_NE(message.find("operator=HASH_JOIN_OPERATOR, node_id=2, operator_id=5"),
+                  std::string::npos);
+        EXPECT_NE(message.find("pipeline_id=3, task_id=7"), std::string::npos);
+
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(allocator.alloc(6789), status);
+        EXPECT_NE(status.to_string().find("requested_bytes=6789, operator=SELECT_OPERATOR"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(thread_context()->current_operator, nullptr);
 }
 
 TEST(AllocatorTest, TestNormal) {

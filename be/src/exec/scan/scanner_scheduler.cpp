@@ -144,6 +144,7 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         return;
     }
     SCOPED_ATTACH_TASK(ctx->state());
+    auto scope = ctx->local_state()->parent()->scoped_context(ctx->state());
 
     ctx->update_peak_running_scanner(1);
     Defer defer([&] { ctx->update_peak_running_scanner(-1); });

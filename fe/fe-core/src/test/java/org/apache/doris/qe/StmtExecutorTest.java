@@ -568,6 +568,74 @@ public class StmtExecutorTest extends TestWithFeService {
         Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(queryId));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, MEM_LIMIT_EXCEEDED", "false, MEM_ALLOC_FAILED", "false, INTERNAL_ERROR",
+            "true, MEM_LIMIT_EXCEEDED", "true, MEM_ALLOC_FAILED", "true, INTERNAL_ERROR"})
+    @ResourceLock("global")
+    public void testOomProfileAcrossCoordinatorRemoval(boolean enabled, TStatusCode code) throws Exception {
+        ProfileManager manager = ProfileManager.getInstance();
+        QeProcessorImpl processor = (QeProcessorImpl) QeProcessorImpl.INSTANCE;
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean previousEnabled = session.enableProfile;
+        int previousThreshold = session.autoProfileThresholdMs;
+        session.enableProfile = enabled;
+        session.autoProfileThresholdMs = Integer.MAX_VALUE;
+        TUniqueId queryId = new TUniqueId(0x22041L, code.getValue());
+        connectContext.setQueryId(queryId);
+        connectContext.setStartTime();
+        StmtExecutor executor = new StmtExecutor(connectContext,
+                analyzeAndGetStmtByNereids("select 1", connectContext));
+        executor.getSummaryProfile().setQueryBeginTime(connectContext.getStartTime());
+        ExecutionProfile execution = new ExecutionProfile(queryId, Collections.singletonList(0));
+        execution.addFragmentBackend(0, 1L);
+        execution.addFragmentBackend(0, 2L);
+        TQueryOptions options = new TQueryOptions().setEnableProfile(enabled);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(options);
+        Mockito.when(coordinator.getExecutionProfile()).thenReturn(execution);
+        Mockito.when(coordinator.getBeToInstancesNum()).thenReturn(Collections.emptyMap());
+        String message = "requested_bytes=12345, operator=AGGREGATION_OPERATOR, node_id=2";
+        Mockito.when(coordinator.getExecStatus()).thenReturn(new Status(code, message + "\nstack trace"));
+        executor.setCoord(coordinator);
+        executor.prepareExecutionProfile(coordinator);
+        Assertions.assertEquals(!enabled, options.isEnableProfileOnOom());
+        processor.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coordinator));
+        try {
+            executor.updateProfile(false);
+            Assertions.assertSame(enabled ? execution : null, manager.getExecutionProfile(queryId));
+            Assertions.assertTrue(processor.executionProfileForReport(queryId).updateProfile(
+                    createBackendRowsProfile(queryId, 2, 11), new TNetworkAddress("127.0.0.1", 9060), true).ok());
+            executor.recordMemoryFailure(coordinator);
+            executor.setCoord(null);
+            executor.finalizeQuery();
+            Assertions.assertNull(processor.getCoordinator(queryId));
+            if (code == TStatusCode.INTERNAL_ERROR) {
+                Assertions.assertNull(processor.executionProfileForReport(queryId));
+                Assertions.assertNull(manager.findProfileElementObject(DebugUtil.printId(queryId)));
+                return;
+            }
+            Assertions.assertSame(execution, processor.executionProfileForReport(queryId));
+            Assertions.assertTrue(execution.getQueryFinishTime() > 0);
+            Assertions.assertTrue(execution.updateProfile(createBackendRowsProfile(queryId, 2, 13),
+                    new TNetworkAddress("127.0.0.2", 9060), true).ok());
+            Assertions.assertNotNull(manager.findProfileElementObject(DebugUtil.printId(queryId)));
+            Assertions.assertEquals(code.name(), executor.getSummaryProfile().getSummary()
+                    .getInfoString(SummaryProfile.TASK_STATE));
+            String profile = executor.getProfile().getProfileByLevel();
+            Assertions.assertTrue(profile.contains(message), profile);
+            Assertions.assertFalse(profile.contains("stack trace"), profile);
+            Assertions.assertTrue(profile.contains("127.0.0.1"), profile);
+            Assertions.assertTrue(profile.contains("127.0.0.2"), profile);
+            Assertions.assertEquals(enabled, session.enableProfile);
+            Assertions.assertEquals(Integer.MAX_VALUE, session.autoProfileThresholdMs);
+        } finally {
+            session.enableProfile = previousEnabled;
+            session.autoProfileThresholdMs = previousThreshold;
+            processor.unregisterQuery(queryId);
+            manager.cleanProfile();
+        }
+    }
+
     @Test
     @ResourceLock("global")
     public void testFailedDispatchRetryFinalizesProfileAfterLastAttempt() throws Exception {

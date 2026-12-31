@@ -145,6 +145,7 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
         LocalSinkStateInfo info {_task_idx,         _task_profile.get(),
                                  sender_id,         get_sink_shared_state().get(),
                                  _shared_state_map, tsink};
+        auto scope = _sink->scoped_context(_state);
         RETURN_IF_ERROR(_sink->setup_local_state(_state, info));
     }
 
@@ -155,6 +156,7 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
         auto& op = _operators[op_idx];
         LocalStateInfo info {parent_profile, _scan_ranges, get_op_shared_state(op->operator_id()),
                              _shared_state_map, _task_idx};
+        auto scope = op->scoped_context(_state);
         RETURN_IF_ERROR(op->setup_local_state(_state, info));
         parent_profile = _state->get_local_state(op->operator_id())->operator_profile();
     }
@@ -262,9 +264,13 @@ Status PipelineTask::_open() {
     SCOPED_TIMER(_open_timer);
     _dry_run = _sink->should_dry_run(_state);
     for (auto& o : _operators) {
+        auto scope = o->scoped_context(_state);
         RETURN_IF_ERROR(_state->get_local_state(o->operator_id())->open(_state));
     }
-    RETURN_IF_ERROR(_state->get_sink_local_state()->open(_state));
+    {
+        auto scope = _sink->scoped_context(_state);
+        RETURN_IF_ERROR(_state->get_sink_local_state()->open(_state));
+    }
     DBUG_EXECUTE_IF("fault_inject::PipelineXTask::open", {
         Status status = Status::Error<INTERNAL_ERROR>("fault_inject pipeline_task open failed");
         return status;
@@ -277,9 +283,13 @@ Status PipelineTask::_prepare() {
     SCOPED_TIMER(_task_profile->total_time_counter());
     SCOPED_CPU_TIMER(_task_cpu_timer);
     for (auto& o : _operators) {
+        auto scope = o->scoped_context(_state);
         RETURN_IF_ERROR(_state->get_local_state(o->operator_id())->prepare(_state));
     }
-    RETURN_IF_ERROR(_state->get_sink_local_state()->prepare(_state));
+    {
+        auto scope = _sink->scoped_context(_state);
+        RETURN_IF_ERROR(_state->get_sink_local_state()->prepare(_state));
+    }
     return Status::OK();
 }
 
@@ -833,11 +843,13 @@ Status PipelineTask::do_revoke_memory() {
     // then revoke from the sink.
     for (auto& op : _operators) {
         if (op->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
+            auto scope = op->scoped_context(_state);
             RETURN_IF_ERROR(op->revoke_memory(_state));
         }
     }
 
     if (_sink->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
+        auto scope = _sink->scoped_context(_state);
         RETURN_IF_ERROR(_sink->revoke_memory(_state));
     }
     _update_revocable_size();
@@ -970,9 +982,11 @@ Status PipelineTask::close(Status exec_status, bool close_sink) {
     {
         SCOPED_RAW_TIMER(&close_ns);
         if (close_sink) {
+            auto scope = _sink->scoped_context(_state);
             s = _sink->close(_state, exec_status);
         }
         for (auto& op : _operators) {
+            auto scope = op->scoped_context(_state);
             auto tem = op->close(_state);
             if (!tem.ok() && s.ok()) {
                 s = std::move(tem);

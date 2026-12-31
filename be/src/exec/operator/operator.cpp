@@ -412,6 +412,7 @@ Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
 }
 
 Status OperatorXBase::get_block_after_projects(RuntimeState* state, Block* block, bool* eos) {
+    auto scope = scoped_context(state);
     DBUG_EXECUTE_IF("Pipeline::return_empty_block", {
         if (this->_op_name == "AGGREGATION_OPERATOR" || this->_op_name == "HASH_JOIN_OPERATOR" ||
             this->_op_name == "PARTITIONED_AGGREGATION_OPERATOR" ||

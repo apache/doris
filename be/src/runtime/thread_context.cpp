@@ -38,6 +38,13 @@ void thread_context_deleter(void* data) {
 
 } // namespace
 
+std::string ScopedOperatorContext::description() const {
+    return fmt::format(
+            "operator={}, node_id={}, operator_id={}, fragment_id={}, pipeline_id={}, task_id={}",
+            _name, _node_id, _operator_id, _state->fragment_id(), _state->pipeline_id(),
+            _state->task_id());
+}
+
 void init_thread_context_btls_key() {
     static std::once_flag btls_key_once;
     std::call_once(btls_key_once,
