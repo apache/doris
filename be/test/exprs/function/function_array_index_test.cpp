@@ -24,6 +24,23 @@
 
 namespace doris {
 
+TEST(function_array_index_test, array_contains_all_overlapping_prefixes) {
+    const InputTypeSet input_types = {TYPE_ARRAY, TYPE_INT, TYPE_ARRAY, TYPE_INT};
+    const TestArray pattern = {1, Null(), 1, Null(), 2};
+    const TestArray hit = {1, Null(), 1, Null(), 1, Null(), 1, Null(), 2};
+    const TestArray miss = {1, Null(), 1, Null(), 1, Null(), 1, Null(), 3};
+    const TestArray repeated = {1, 1, 1, 1, 2};
+    const TestArray periodic = {1, 1, 2, 1, 1, 2, 3};
+    const DataSet data = {{{hit, pattern}, UInt8(1)},
+                          {{miss, pattern}, UInt8(0)},
+                          {{TestArray {1, 1, 1, 1, 1, 2}, repeated}, UInt8(1)},
+                          {{TestArray {1, 1, 1, 2, 1, 1, 2, 1, 1, 2, 3}, periodic}, UInt8(1)},
+                          {{hit, TestArray {}}, UInt8(1)},
+                          {{TestArray {}, pattern}, UInt8(0)}};
+    ASSERT_TRUE(
+            (check_function<DataTypeUInt8, true>("array_contains_all", input_types, data)).ok());
+}
+
 TEST(function_array_index_test, array_contains) {
     std::string func_name = "array_contains";
     TestArray empty_arr;

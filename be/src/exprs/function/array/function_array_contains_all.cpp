@@ -27,6 +27,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
+#include "core/pod_array.h"
 #include "exprs/function/array/function_array_utils.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
@@ -78,21 +79,16 @@ public:
         }
         // prepare return column
         auto dst_nested_col = ColumnUInt8::create(input_rows_count, 0);
-        auto dst_null_map = ColumnUInt8::create(input_rows_count, 0);
-        UInt8* dst_null_map_data = dst_null_map->get_data().data();
-
         // execute check of contains all
         auto array_type = remove_nullable(block.get_by_position(arguments[0]).type);
         auto left_element_type = remove_nullable(
                 assert_cast<const DataTypeArray*>(array_type.get())->get_nested_type());
 
-        Status status = Status::OK();
         auto call = [&](const auto& type) -> bool {
             using DataType = std::decay_t<decltype(type)>;
-            status = _execute_internal<typename DataType::ColumnType>(
-                    left_exec_data, right_exec_data, dst_null_map_data,
-                    dst_nested_col->get_data().data(), input_rows_count, left_is_const,
-                    right_is_const);
+            _execute_internal<typename DataType::ColumnType>(
+                    left_exec_data, right_exec_data, dst_nested_col->get_data().data(),
+                    input_rows_count, left_is_const, right_is_const);
             return true;
         };
 
@@ -103,89 +99,88 @@ public:
                     block.get_by_position(arguments[1]).type->get_name());
         }
 
-        RETURN_IF_ERROR(status);
-
         block.replace_by_position(result, std::move(dst_nested_col));
 
         return Status::OK();
     }
 
 private:
+    template <typename Equal>
+    static void extend_prefix_lengths(PODArray<size_t>& prefix, size_t size, Equal equal) {
+        if (prefix.empty()) {
+            prefix.push_back(0);
+        }
+        size_t i = prefix.size();
+        size_t matched = prefix[i - 1];
+        prefix.resize(size);
+        while (i < size) {
+            if (equal(i, matched)) {
+                prefix[i++] = ++matched;
+            } else if (matched > 0) {
+                matched = prefix[matched - 1];
+            } else {
+                prefix[i++] = 0;
+            }
+        }
+    }
+
     template <typename T>
-    Status _execute_internal(const ColumnArrayExecutionData& left_data,
-                             const ColumnArrayExecutionData& right_data,
-                             const UInt8* dst_nullmap_data, UInt8* dst_data,
-                             size_t input_rows_count, bool left_is_const,
-                             bool right_is_const) const {
-        for (ssize_t row = 0; row < input_rows_count; ++row) {
-            auto left_index = index_check_const(row, left_is_const);
-            auto right_index = index_check_const(row, right_is_const);
-            size_t left_start = (*left_data.offsets_ptr)[left_index - 1];
-            size_t left_end = (*left_data.offsets_ptr)[left_index];
-            size_t left_size = left_end - left_start;
-            size_t right_start = (*right_data.offsets_ptr)[right_index - 1];
-            size_t right_end = (*right_data.offsets_ptr)[right_index];
-            size_t right_size = right_end - right_start;
-            // case: [1,2,3] : []
+    static void _execute_internal(const ColumnArrayExecutionData& left_data,
+                                  const ColumnArrayExecutionData& right_data, UInt8* dst_data,
+                                  size_t input_rows_count, bool left_is_const,
+                                  bool right_is_const) {
+        const auto& left_column = assert_cast<const T&>(*left_data.nested_col);
+        const auto& right_column = assert_cast<const T&>(*right_data.nested_col);
+        auto equal = [&](const T& column, const UInt8* null_map, size_t pos, size_t right_pos) {
+            const bool left_null = null_map[pos];
+            const bool right_null = right_data.nested_nullmap_data[right_pos];
+            if (left_null || right_null) {
+                return left_null == right_null;
+            }
+            return column.compare_at(pos, right_pos, right_column, -1) == 0;
+        };
+
+        PODArray<size_t> prefix;
+        for (size_t row = 0; row < input_rows_count; ++row) {
+            const size_t left_index = index_check_const(row, left_is_const);
+            const size_t right_index = index_check_const(row, right_is_const);
+            const size_t left_start = (*left_data.offsets_ptr)[left_index - 1];
+            const size_t left_end = (*left_data.offsets_ptr)[left_index];
+            const size_t right_start = (*right_data.offsets_ptr)[right_index - 1];
+            const size_t right_size = (*right_data.offsets_ptr)[right_index] - right_start;
             if (right_size == 0) {
                 dst_data[row] = 1;
                 continue;
             }
-            // case: [1,2,3] : [1,2,3,4,5]
-            // case: [] : [1,2,3]
-            if ((left_size < right_size) || (left_size == 0)) {
-                dst_data[row] = 0;
-                continue;
+            if (!right_is_const) {
+                prefix.clear();
             }
-
-            bool is_equal_value = false;
-            auto left_pos = left_start;
-            auto right_pos = right_start;
-            while (left_pos < left_end) {
-                // case: left elements size is smaller than right
-                if (left_end - left_pos < right_size) {
-                    is_equal_value = false;
-                    break;
-                }
-                size_t left_nested_loop_pos = left_pos;
-                right_pos = right_start;
-                while (right_pos < right_end) {
-                    bool left_nested_data_is_null =
-                            left_data.nested_nullmap_data[left_nested_loop_pos];
-                    bool right_nested_data_is_null = right_data.nested_nullmap_data[right_pos];
-                    if (left_nested_data_is_null && right_nested_data_is_null) {
-                        // null == null
-                        is_equal_value = true;
-                    } else if (left_nested_data_is_null || right_nested_data_is_null) {
-                        // one is null, another is not null
-                        is_equal_value = false;
-                    } else {
-                        // all is not null, check the data is equal
-                        const auto* left_column = assert_cast<const T*>(left_data.nested_col.get());
-                        const auto* right_column =
-                                assert_cast<const T*>(right_data.nested_col.get());
-                        auto res = left_column->compare_at(left_nested_loop_pos, right_pos,
-                                                           *right_column, -1);
-                        is_equal_value = (res == 0);
-                    }
-                    if (is_equal_value) {
-                        left_nested_loop_pos++;
-                        right_pos++;
-                    } else {
+            size_t matched = 0;
+            size_t pos = left_start;
+            while (left_end - pos >= right_size - matched) {
+                if (equal(left_column, left_data.nested_nullmap_data, pos, right_start + matched)) {
+                    ++pos;
+                    if (++matched == right_size) {
                         break;
                     }
+                } else if (matched == 0) {
+                    ++pos;
+                } else if (matched == 1) {
+                    matched = 0;
+                } else {
+                    // KMP fallback: after matching [a,b,a,b], keep [a,b] and retry the
+                    // same input element. First-position hits never need a prefix table.
+                    if (prefix.size() < matched) {
+                        extend_prefix_lengths(prefix, matched, [&](size_t i, size_t j) {
+                            return equal(right_column, right_data.nested_nullmap_data,
+                                         right_start + i, right_start + j);
+                        });
+                    }
+                    matched = prefix[matched - 1];
                 }
-                if (right_pos == right_end) {
-                    // have check all of value in right
-                    is_equal_value = true;
-                    break;
-                }
-                // move the left pos to check again
-                left_pos++;
             }
-            dst_data[row] = is_equal_value;
+            dst_data[row] = matched == right_size;
         }
-        return Status::OK();
     }
 };
 
