@@ -168,7 +168,7 @@ suite("prune_predicates_mv_test") {
     """)
 
     def query_3 = """
-        SELECT top_asset as mv_ta, tag_key as mv_tk, SUM(frame_count) AS mv_sum
+        SELECT /*+ USE_MV(base_t3.mv_3) */ top_asset as mv_ta, tag_key as mv_tk, SUM(frame_count) AS mv_sum
         FROM base_t3
         where tag_key in (1,2,3)
         GROUP BY top_asset, tag_key;
