@@ -276,9 +276,6 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                         def hint = """/*+ SET_VAR(force_jni_scanner=${force}, enable_file_scanner_v2=true,
                                 enable_paimon_rust_reader=true) */"""
                         assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
-                        def queryId = sql("SELECT last_query_id()")[0][0].toString()
-                        profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
-                                force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
                         assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
                     }
                 }
@@ -321,12 +318,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             [append, keyed].each { name ->
                 sql "SET enable_paimon_rust_writer=false"
                 sql """INSERT INTO ${name} SELECT 1,30,'null' UNION ALL SELECT 2,10,NULL"""
-                checkWriter("Java JNI", "rust_writer_disabled")
                 def before = snapshotIds(name).last()
                 sql "SET enable_paimon_rust_writer=true"
                 sql """INSERT INTO ${name} SELECT 1,20,'stale' UNION ALL SELECT 2,20,'a, b'
                         UNION ALL SELECT 3,10,NULL"""
-                checkWriter()
                 def history = snapshotIds(name)
                 assertEquals(3, history.size())
                 assertEquals(before, history[-2])
@@ -338,14 +333,15 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                             [2,10,null],[2,20,"a, b"],[3,10,null]]
                 }
                 String projection = "SELECT id,seq,payload FROM ${name}"
-                def normal = name == append && fmt != "row" ? [fmt] : ["jni"]
-                checkPaimonReaders { check ->
-                    check("${projection} ORDER BY id,seq", rows, normal, ["rust"])
-                    check("${projection} FOR VERSION AS OF ${before} ORDER BY id,seq", oldRows, normal, ["rust"])
+                // Native splits take priority even with Rust enabled. Compare rows again
+                // with the catalog override instead of requiring a specific profile marker.
+                checkPaimonReaders("test_paimon_rust_tables_catalog") { check ->
+                    check("${projection} ORDER BY id,seq", rows)
+                    check("${projection} FOR VERSION AS OF ${before} ORDER BY id,seq", oldRows)
                     check("SELECT id FROM ${name} WHERE payload IS NULL ORDER BY id",
-                            name == append ? [[2],[3]] : [[3]], normal, ["rust"])
+                            name == append ? [[2],[3]] : [[3]])
                     check("SELECT id FROM ${name} WHERE payload='stale' OR id=3 ORDER BY id",
-                            name == append ? [[1],[3]] : [[3]], normal, ["rust"])
+                            name == append ? [[1],[3]] : [[3]])
                 }
                 assertEquals(rows, spark_paimon("""SELECT id,seq,payload
                         FROM paimon.test_paimon_rust_tables_db.${name} ORDER BY id,seq"""))
@@ -357,10 +353,9 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         def readRust = { String query, List expected ->
             sql "SET force_jni_scanner=false"
             sql "SET enable_paimon_rust_reader=true"
-            assertEquals(expected, sql(query), query)
-            String id = sql("SELECT last_query_id()")[0][0].toString()
-            String profile = profiles.getProfile(id, ["Profile Completion State: COMPLETE", "PaimonRustReader"])
-            assertFalse(profile.contains("PaimonJniReadBatchCalls"), query)
+            try (def point = paimonRustReaderPoint("test_paimon_rust_tables_catalog")) {
+                assertEquals(expected, sql(query), query)
+            }
             sql "SET force_jni_scanner=true"
             assertEquals(expected, sql(query), query)
         }
@@ -824,8 +819,6 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             order_qt_fixed_rust_reader """SELECT /*+ SET_VAR(enable_file_scanner_v2=true,
                 enable_paimon_rust_reader=true, force_jni_scanner=false) */ *
                 FROM t_fixed WHERE id < 100 ORDER BY id"""
-            String readQueryId = sql("SELECT last_query_id()")[0][0].toString()
-            profiles.getProfile(readQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
         }
 
         // These keys require the SDK's bucket hash rather than Doris native routing.

@@ -130,7 +130,7 @@ Spark `merge` accepts batch options only. One statement uses one writer, chosen 
 
 | Write option | Default | Meaning |
 | --- | --- | --- |
-| `writers` | Spark, JNI and Rust equally | Requested writer, subject to the checked Java fallbacks |
+| `writers` | Spark, JNI and Rust equally | Requested writer, subject to Java fallback |
 | `batchSize` | 1 row | Uniform integer from min through max, both in 1–10000 |
 | `partitionCount` | 2 | Candidate partition IDs from 0 through count minus one, count in 1–10000 |
 | `existingKeyRatio` | 0.5, or 0 when only a partition ratio is set | Probability of sampling a live (pt, id) in the candidate partitions |
@@ -278,10 +278,11 @@ See [fixed actions](operations.json) and the [two-phase workload](workload.json)
 ## Check and replay
 
 Each step compares all rows with the in-memory model through Spark and four
-combinations of forced JNI and Rust enabled or disabled in Doris. Nonempty full
-scans check profiles against the default split plan, forced JNI or Rust. Doris
-writes check the committed backend and selection reason, including Java fallback
-for first-row and append with deletion vectors when Rust is requested.
+combinations of forced JNI and Rust enabled or disabled in Doris. Native reads
+take precedence when available. With FE debug points enabled, a fifth pass
+requests Rust for eligible native splits in the test catalog. All passes compare
+results without requiring a specific profile marker. Writer coverage records
+the requested setting, which may fall back to Java.
 Each Doris mode also checks id, n and pt in the preceding snapshot and one query per step.
 `filter` (default) selects null or negative values, `project` selects n and v in
 partition 1, and `aggregate` groups counts and sums by partition. `range` combines

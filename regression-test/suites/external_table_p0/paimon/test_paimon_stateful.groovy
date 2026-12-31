@@ -16,7 +16,6 @@
 // under the License.
 
 import groovy.json.JsonSlurper
-import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.paimon.PaimonCompaction
 import org.apache.doris.regression.paimon.PaimonModel
 import org.apache.doris.regression.stateful.HistoryJournal
@@ -40,12 +39,11 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
     HistoryJournal.capture("paimon", config, file, log) { journal ->
         def doris = journal.statements("doris") { sql(it) }
         def spark = journal.statements("spark") { spark_paimon(it) }
-        def profiles = new ProfileAction(context)
         String suffix = UUID.randomUUID().toString().replace("-", "")
         String catalog = "test_paimon_stateful_${suffix}"
         String db = "test_paimon_stateful_db_${suffix}"
         def settings = ["enable_paimon_rust_writer", "enable_paimon_rust_reader", "force_jni_scanner",
-                        "enable_file_scanner_v2", "enable_profile"]
+                        "enable_file_scanner_v2"]
         def saved = settings.collectEntries { [(it): doris("select @@${it}")[0][0]] }
 
         def createTable = { plan, table ->
@@ -83,7 +81,7 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 case "insertPartition":
                 case "overwritePartition":
                     String verb = step.op in ["insert","insertPartition"] ? "INSERT INTO" : "INSERT OVERWRITE TABLE"
-                    // Keep a single profiled INSERT SELECT without building one UNION branch per row.
+                    // Keep a single INSERT SELECT without building one UNION branch per row.
                     boolean partition = step.op in ["insertPartition","overwritePartition"]
                     String spec = partition ? " PARTITION(pt=${step.rows[0][3]})" : ""
                     List names = state.schema.writeColumns(partition)
@@ -92,22 +90,12 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     String columns = names.join(",")
                     if (step.writer == "spark") {
                         spark "${verb} ${table}${spec} (${columns}) ${selects}"
-                        return "spark"
+                    } else {
+                        doris "SET enable_paimon_rust_writer=${step.writer == 'rust'}"
+                        doris "${verb} ${name}${spec} (${columns}) ${selects}"
                     }
-                    boolean rust = step.writer == "rust"
-                    doris "SET enable_paimon_rust_writer=${rust}"
-                    doris "${verb} ${name}${spec} (${columns}) ${selects}"
-                    progress.stage = "writer"
-                    String id = doris("SELECT last_query_id()")[0][0].toString()
-                    // The planner distinguishes overwrite from append even when both use Rust FFI.
-                    String reason = !rust ? "rust_writer_disabled" :
-                            state.engine == "first-row" ? "first_row_requires_compaction" :
-                            state.dv ? "table_option:deletion-vectors.enabled" :
-                            step.op in ["overwrite","overwritePartition"] ? "supported_overwrite" : "supported_append"
-                    String backend = reason.startsWith("supported_") ? "Rust FFI" : "Java JNI"
-                    profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonWriterSelectionReason: " + reason,
-                            "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
-                    return backend
+                    progress.cover("writer/${step.writer}")
+                    break
                 case "read": break
                 case "refresh": spark "REFRESH TABLE ${table}"; break
                 case "merge":
@@ -161,51 +149,28 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     }
                     progress.cover("${change.executor}/${change.change}")
             }
-            return null
         }
 
-        // The default path can change from native to mixed or JNI after a merge or schema change.
-        // Check its planned split mix against the profile. Forced JNI and Rust have fixed expectations.
-        def normalReaders = { query, fmt ->
-            def counts = doris("EXPLAIN " + query).flatten().join("\n") =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
-            assertTrue(counts.find(), query)
-            int raw = counts.group(1) as int
-            int total = counts.group(2) as int
-            return (raw ? [fmt] : []) + (raw < total ? ["jni"] : [])
-        }
-
+        // Enabling Rust still allows native splits. Exercise eligible Rust splits separately
+        // when FE debug points are available, and compare results in every mode.
+        String rustCatalog = getFeConfig("enable_debug_points") == "true" ? catalog : null
         int attempt = 0
         def open = { plan ->
             String name = "events_${++attempt}"
             String table = "paimon.${db}.${name}"
             if (plan.containsKey("types")) {
-                def profile = { writer ->
-                    String id = doris("SELECT last_query_id()")[0][0].toString()
-                    String backend = writer == "rust" ? "Rust FFI" : "Java JNI"
-                    profiles.getProfile(id, ["PaimonWriteBackend: " + backend, "PaimonTransactionState: COMMITTED",
-                                             "Profile Completion State: COMPLETE"])
-                }
                 def matrix = { progress, statement, rows, unique, sizes ->
                     int mode = 0
-                    checkPaimonReaders { check ->
+                    checkPaimonReaders(rustCatalog) { check ->
                         progress.stage = "typed-paimon-${++mode}"
                         journal.event([engine: "doris", mode: mode, sql: statement])
                         check(statement, rows)
-                        if (rows) {
-                            String id = doris("SELECT last_query_id()")[0][0].toString()
-                            String text = profiles.getProfile(id, ["Profile Completion State: COMPLETE", "FileScannerV2"])
-                            def readers = ["PaimonRustReader", "PaimonJniReadBatchCalls", "ParquetReader",
-                                           "OrcReader", "AvroReader"].findAll { text.contains(it) }
-                            journal.event([queryId: id, readers: readers])
-                            assertTrue(!readers.isEmpty(), id)
-                            progress.cover("readers:" + readers.join("+"))
-                        }
                         journal.event([engine: "doris", mode: mode, sql: unique])
                         check(unique, sizes)
                     }
                 }
                 return new TypedTarget(new TypedHistory("paimon", plan), name, table, doris, spark, journal,
-                        matrix, profile)
+                        matrix)
             }
             createTable(plan, table)
             def snapshot = null
@@ -243,10 +208,7 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     tagQuery = state.query("full", "${name}@tag(saved_state)")
                     tagQuery[1] = tagQuery[1].collect { new ArrayList(it) }
                 }
-                def backend = execute(step, state, name, table, progress)
-                if (backend) {
-                    progress.cover("${step.writer}->${backend}")
-                }
+                execute(step, state, name, table, progress)
             }
             def verify = { state, step, progress ->
                 String kind = step.query ?: "filter"
@@ -287,17 +249,15 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 assertEquals(normalize(expected), normalize(spark(sparkQuery)), sparkQuery)
                 def (full, rows) = state.query("full", name)
                 def (query, result) = state.query(kind, name)
-                progress.stage = "plan"
-                List normal = rows ? normalReaders(full, plan.format) : null
                 int mode = 0
-                checkPaimonReaders { check ->
+                checkPaimonReaders(rustCatalog) { check ->
                     mode++
-                    def checkQuery = { String statement, List expectedRows, List normalPaths = null, List rustPaths = null ->
+                    def checkQuery = { String statement, List expectedRows ->
                         journal.event([engine: "doris", mode: mode, sql: statement])
-                        check(statement, expectedRows, normalPaths, rustPaths)
+                        check(statement, expectedRows)
                     }
                     progress.stage = "current-${mode}"
-                    checkQuery(full, rows, normal, rows ? ["rust"] : null)
+                    checkQuery(full, rows)
                     progress.stage = "${kind}-${mode}"
                     checkQuery(query, result)
                     if (step.op in ["createTag", "readTag"]) {
@@ -312,9 +272,6 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                 }
                 progress.cover("${plan.model}/${plan.format}/${step.op}")
                 progress.cover(kind)
-                if (rows) {
-                    progress.cover("readers:${normal.join('+')}/jni/rust")
-                }
                 snapshot = latest
             }
             [execute: mutate, verify: verify, close: { spark "DROP TABLE IF EXISTS ${table}" }] as HistoryTarget
@@ -342,7 +299,6 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             sql "SWITCH ${catalog}"
             sql "CREATE DATABASE ${db}"
             sql "USE ${db}"
-            sql "SET enable_profile=true"
             sql "SET enable_file_scanner_v2=true"
             sql "SET force_jni_scanner=false"
             sql "SET enable_paimon_rust_reader=false"

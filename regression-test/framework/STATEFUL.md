@@ -152,7 +152,7 @@ model with lazy materialization disabled and enabled. The switch tests both
 settings even when the plan cannot use lazy materialization. Iceberg and Lance
 also check all four base columns at the previous snapshot or version when one
 exists. Hive has no equivalent snapshot check here. Paimon uses its own reader
-matrix, writer profiles and physical file checks.
+matrix and physical file checks.
 
 ## Large batches and typed columns
 
@@ -211,10 +211,8 @@ the old batch, then samples six more operations.
 - Start with `insert` or `overwrite`. Specify a writer, `count` (1–10,000,000),
   `batch` (0–1,000,000) and `offset` (0–7). Live batches have distinct IDs.
   Overwrite replaces all batches. For Hive it must cover every partition.
-  Paimon checks the actual writer in the profile. Enabling Rust can select
-  JNI for unsupported types in ORC or Avro. In generated batches,
-  `writer/rust` counts requests with Rust enabled. The suite checks
-  `PaimonWriteBackend` against the expected backend for each Doris write.
+  Paimon records the requested writer. Enabling Rust allows JNI fallback
+  for unsupported combinations such as complex columns in ORC or Avro.
 - All suites accept `read` and `refresh`. Except on Hive, `add` appends a
   nullable BIGINT extra column, populated with the batch ID on subsequent
   writes. `drop` removes it. `update` sets n to NULL for a given live batch
@@ -231,8 +229,9 @@ the old batch, then samples six more operations.
   patterns rotate by offset. Checks include parent nullability, collection
   sizes, key presence, element order and leaf values. This bounds JDBC
   results by the number of batches and partitions.
-- Paimon reads with all four scanner settings and records reader markers
-  in the failure journal. The other suites read with lazy materialization
+- Paimon compares results across four scanner settings. With FE debug points
+  enabled, it also requests Rust for eligible native splits in this catalog.
+  The other suites read with lazy materialization
   off and on. These checks cover the current table state. Use the
   explicit-row histories for snapshot comparisons and tags.
 

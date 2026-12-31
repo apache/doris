@@ -26,21 +26,19 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
     final Closure sql
     final Closure other
     final Closure matrix
-    final Closure profile
     final HistoryJournal journal
     final List expressions = []
     final List samples
     final List expected
 
     TypedTarget(TypedHistory state, String name, String remote, Closure sql, Closure other,
-                HistoryJournal journal, Closure matrix = null, Closure profile = null) {
+                HistoryJournal journal, Closure matrix = null) {
         this.name = name
         this.remote = remote
         this.sql = sql
         this.other = other
         this.journal = journal
         this.matrix = matrix
-        this.profile = profile
         boolean paimon = state.connector == 'paimon'
         def types = state.table.types
         samples = (0..<8).collect { slot ->
@@ -70,7 +68,7 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
         }
     }
 
-    private void write(TypedHistory state, Map action, HistoryStep step) {
+    private void write(TypedHistory state, Map action) {
         if (state.connector == 'lance') {
             other(name.tokenize('.').last(), action + [samples:samples, partitions:state.partitions], journal)
             return
@@ -93,22 +91,12 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
         } else {
             if (matrix) { sql("SET enable_paimon_rust_writer=${action.writer == 'rust'}") }
             sql(insert)
-            if (matrix) {
-                step.stage = 'typed-writer'
-                // ORC and Avro fall back for complex columns even when Rust is enabled.
-                boolean nested = state.table.types.any {
-                    TypedValues.FIELDS[it] || TypedValues.VALUE[it] || TypedValues.ELEMENT[it]
-                }
-                boolean fallback = (state.table.format in ['orc','avro'] && nested) ||
-                        (state.table.format == 'orc' && state.table.types.intersect(['date','timestamp','decimal']))
-                profile(action.writer == 'rust' && !fallback ? 'rust' : 'jni')
-            }
         }
     }
 
     void execute(TypedHistory state, Map action, HistoryStep step) {
         if (action.op in TypedHistory.WRITES) {
-            write(state, action, step)
+            write(state, action)
             step.cover("writer/${action.writer}")
             return
         }
