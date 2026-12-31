@@ -396,7 +396,13 @@ public class MTMV extends OlapTable {
     }
 
     public long getNextSequencePrefix() {
-        return Config.isCloudMode() ? getNextVersion() : getIvmInfo().getSequencePrefix() + 1;
+        if (Config.isCloudMode()) {
+            // Bypass local table version cache so a missed async push or FE failover cannot
+            // produce a stale prefix smaller than previously committed MoW sequence values.
+            invalidateCachedTableVersion();
+            return getNextVersion();
+        }
+        return getIvmInfo().getSequencePrefix() + 1;
     }
 
     public boolean addTaskResult(AlterMTMV alterMTMV, boolean isReplay) {
