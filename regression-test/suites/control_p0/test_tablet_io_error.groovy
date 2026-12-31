@@ -74,11 +74,11 @@ suite('test_tablet_io_error', 'docker') {
         }
         assertTrue(hasExcept)
 
-        sleep 8000
-
-        // be will report tablet as bad, then fe will drop it
-        tabletOnInjectBe = sql_return_maparray("SHOW TABLETS FROM ${tbl}").find { it.BackendId.toLong() == injectBe.backendId }
-        assertNull(tabletOnInjectBe)
+        // Reporting the bad replica and repairing the tablet run asynchronously.
+        awaitUntil(60) {
+            def replicas = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
+            !replicas.isEmpty() && !replicas.any { it.BackendId.toLong() == injectBe.backendId }
+        }
         sql "insert into ${tbl} values (1)"
         sql "select * from ${tbl}"
 
