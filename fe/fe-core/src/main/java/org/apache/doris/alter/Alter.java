@@ -461,20 +461,16 @@ public class Alter {
                 if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)) {
                     setExternalTableAutoAnalyzePolicy(table, alterOps);
                 } else {
-                    table.getCatalog().updateTableProperties(table, properties);
+                    table.updateTableProperties(properties);
                 }
             } else if (alterOp instanceof CreateOrReplaceBranchOp) {
-                table.getCatalog().createOrReplaceBranch(
-                        table, ((CreateOrReplaceBranchOp) alterOp).getBranchInfo());
+                table.createOrReplaceBranch(((CreateOrReplaceBranchOp) alterOp).getBranchInfo());
             } else if (alterOp instanceof CreateOrReplaceTagOp) {
-                table.getCatalog().createOrReplaceTag(
-                        table, ((CreateOrReplaceTagOp) alterOp).getTagInfo());
+                table.createOrReplaceTag(((CreateOrReplaceTagOp) alterOp).getTagInfo());
             } else if (alterOp instanceof DropBranchOp) {
-                table.getCatalog().dropBranch(
-                        table, ((DropBranchOp) alterOp).getDropBranchInfo());
+                table.dropBranch(((DropBranchOp) alterOp).getDropBranchInfo());
             } else if (alterOp instanceof DropTagOp) {
-                table.getCatalog().dropTag(
-                        table, ((DropTagOp) alterOp).getDropTagInfo());
+                table.dropTag(((DropTagOp) alterOp).getDropTagInfo());
             } else if (alterOp instanceof RenameTableOp) {
                 RenameTableOp renameTableOp = (RenameTableOp) alterOp;
                 table.getCatalog().renameTable(
@@ -503,11 +499,11 @@ public class Alter {
                 ReorderColumnsOp reorderColumns = (ReorderColumnsOp) alterOp;
                 table.reorderColumns(reorderColumns.getColumnsByPos());
             } else if (alterOp instanceof AddPartitionFieldOp) {
-                table.getCatalog().addPartitionField(table, (AddPartitionFieldOp) alterOp);
+                table.addPartitionField((AddPartitionFieldOp) alterOp);
             } else if (alterOp instanceof DropPartitionFieldOp) {
-                table.getCatalog().dropPartitionField(table, (DropPartitionFieldOp) alterOp);
+                table.dropPartitionField((DropPartitionFieldOp) alterOp);
             } else if (alterOp instanceof ReplacePartitionFieldOp) {
-                table.getCatalog().replacePartitionField(table, (ReplacePartitionFieldOp) alterOp);
+                table.replacePartitionField((ReplacePartitionFieldOp) alterOp);
             } else {
                 throw new UserException("Invalid alter operations for external table: " + alterOps);
             }

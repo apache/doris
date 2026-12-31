@@ -20,6 +20,10 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.info.ColumnPosition;
+import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
+import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
+import org.apache.doris.catalog.info.DropBranchInfo;
+import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -29,21 +33,27 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.datasource.connector.converter.ConnectorBranchTagConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
+import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldConverter;
+import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 
 import java.util.List;
+import java.util.Map;
 
-/** Routes ALTER TABLE column changes through the connector for the current statement. */
+/** Routes ALTER TABLE changes through the connector for the current statement. */
 final class PluginTableOperations {
     private PluginTableOperations() {
     }
 
     @FunctionalInterface
-    private interface ColumnChange {
+    private interface AlterAction {
         void apply(ConnectorSession session, ConnectorMetadata metadata, ConnectorTableHandle handle);
     }
 
-    private static void executeAlter(PluginDrivenExternalTable table, ColumnChange change) throws DdlException {
+    private static void executeAlter(PluginDrivenExternalTable table, AlterAction change) throws DdlException {
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
         Connector connector = catalog.getConnector();
         ConnectorSession session = catalog.buildConnectorSession();
@@ -117,6 +127,51 @@ final class PluginTableOperations {
 
     static void reorderColumns(PluginDrivenExternalTable table, List<String> newOrder) throws DdlException {
         executeAlter(table, (session, metadata, handle) -> metadata.reorderColumns(session, handle, newOrder));
+    }
+
+    static void createOrReplaceBranch(PluginDrivenExternalTable table, CreateOrReplaceBranchInfo branchInfo)
+            throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.createOrReplaceBranch(session, handle,
+                        ConnectorBranchTagConverter.toBranchChange(branchInfo)));
+    }
+
+    static void createOrReplaceTag(PluginDrivenExternalTable table, CreateOrReplaceTagInfo tagInfo)
+            throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.createOrReplaceTag(session, handle, ConnectorBranchTagConverter.toTagChange(tagInfo)));
+    }
+
+    static void dropBranch(PluginDrivenExternalTable table, DropBranchInfo branchInfo) throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.dropBranch(session, handle, ConnectorBranchTagConverter.toDropRefChange(branchInfo)));
+    }
+
+    static void dropTag(PluginDrivenExternalTable table, DropTagInfo tagInfo) throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.dropTag(session, handle, ConnectorBranchTagConverter.toDropRefChange(tagInfo)));
+    }
+
+    static void addPartitionField(PluginDrivenExternalTable table, AddPartitionFieldOp op) throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.addPartitionField(session, handle, ConnectorPartitionFieldConverter.toAddChange(op)));
+    }
+
+    static void dropPartitionField(PluginDrivenExternalTable table, DropPartitionFieldOp op) throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.dropPartitionField(session, handle, ConnectorPartitionFieldConverter.toDropChange(op)));
+    }
+
+    static void replacePartitionField(PluginDrivenExternalTable table, ReplacePartitionFieldOp op)
+            throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.replacePartitionField(session, handle, ConnectorPartitionFieldConverter.toReplaceChange(op)));
+    }
+
+    static void updateTableProperties(PluginDrivenExternalTable table, Map<String, String> properties)
+            throws DdlException {
+        executeAlter(table, (session, metadata, handle) ->
+                metadata.setTableProperties(session, handle, properties));
     }
 
     private static ConnectorColumnPosition toConnectorPosition(ColumnPosition position) {

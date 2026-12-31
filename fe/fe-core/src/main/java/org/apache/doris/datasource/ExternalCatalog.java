@@ -22,10 +22,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.MysqlDb;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -1810,38 +1806,8 @@ public abstract class ExternalCatalog
     }
 
     @Override
-    public void createOrReplaceBranch(TableIf dorisTable, CreateOrReplaceBranchInfo branchInfo)
-            throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("branching operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void createOrReplaceTag(TableIf dorisTable, CreateOrReplaceTagInfo tagInfo)
-            throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Tagging operation is not supported for catalog: " + getName());
-    }
-
-    @Override
     public void replayOperateOnBranchOrTag(String dbName, String tblName) {
         // External branch/tag replay is a cache no-op; the table is re-read from remote on access.
-    }
-
-    @Override
-    public void dropBranch(TableIf dorisTable, DropBranchInfo branchInfo) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("DropBranch operation is not supported for catalog: " + getName());
-    }
-
-    @Override
-    public void dropTag(TableIf dorisTable, DropTagInfo tagInfo) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("DropTag operation is not supported for catalog: " + getName());
     }
 
     /**
@@ -1850,12 +1816,5 @@ public abstract class ExternalCatalog
      */
     public void resetMetaCacheNames() {
         invalidateDatabaseNamesOnly();
-    }
-
-    @Override
-    public void updateTableProperties(TableIf dorisTable, Map<String, String> properties) throws UserException {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        throw new DdlException("Update table properties operation is not supported for catalog: " + getName());
     }
 }

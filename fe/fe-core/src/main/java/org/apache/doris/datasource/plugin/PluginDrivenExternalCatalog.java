@@ -18,11 +18,6 @@
 package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.security.SecurityChecker;
@@ -52,7 +47,6 @@ import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
-import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
@@ -64,16 +58,11 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalResourceReclaimer;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.datasource.connector.converter.ConnectorBranchTagConverter;
-import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldConverter;
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.fs.FileSystemFactory;
-import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
-import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.persist.CreateDbInfo;
 import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropInfo;
@@ -81,7 +70,6 @@ import org.apache.doris.persist.TruncateTableInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.transaction.PluginDrivenTransactionManager;
 
-import com.google.common.base.Preconditions;
 import com.google.common.net.HostAndPort;
 import okhttp3.HttpUrl;
 import org.apache.logging.log4j.LogManager;
@@ -1183,168 +1171,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         } else {
             replayConnector.invalidateDb(db.get().getRemoteName());
         }
-    }
-
-    /**
-     * Routes {@code ALTER TABLE ... CREATE/REPLACE/DROP BRANCH/TAG} through the SPI's {@code ConnectorTableOps}
-     * branch/tag methods instead of the legacy {@code metadataOps} path (which PluginDriven never sets, so the
-     * base ops throw {@code metadataOps == null}).
-     *
-     * <p>Each override resolves the connector handle (by REMOTE names, like {@link #dropTable}), neutralizes the
-     * nereids info type to the SPI carrier ({@link ConnectorBranchTagConverter}), dispatches, wraps a
-     * {@link DorisConnectorException} as a {@link DdlException}, and runs {@link #afterExternalDdl} for the
-     * editlog + cache invalidation the base op delegated to {@code metadataOps}. A branch/tag op is a
-     * table-level change whose cache effect ({@code refreshTableInternal}) is identical to a column evolution, so
-     * the column-op bookkeeping helper is reused (the base {@code OP_BRANCH_OR_TAG} editlog's replay is
-     * {@code metadataOps}-gated and would be a no-op for PluginDriven; the replay-neutral
-     * {@code OP_REFRESH_EXTERNAL_TABLE} that {@code afterExternalDdl} emits yields the same refresh on
-     * followers).</p>
-     */
-    @Override
-    public void createOrReplaceBranch(TableIf dorisTable, CreateOrReplaceBranchInfo branchInfo)
-            throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.createOrReplaceBranch(session, handle,
-                    ConnectorBranchTagConverter.toBranchChange(branchInfo));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void createOrReplaceTag(TableIf dorisTable, CreateOrReplaceTagInfo tagInfo) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.createOrReplaceTag(session, handle,
-                    ConnectorBranchTagConverter.toTagChange(tagInfo));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void dropBranch(TableIf dorisTable, DropBranchInfo branchInfo) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.dropBranch(session, handle,
-                    ConnectorBranchTagConverter.toDropRefChange(branchInfo));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void dropTag(TableIf dorisTable, DropTagInfo tagInfo) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.dropTag(session, handle,
-                    ConnectorBranchTagConverter.toDropRefChange(tagInfo));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    /**
-     * Routes {@code ALTER TABLE ... ADD/DROP/REPLACE PARTITION KEY} (Iceberg partition evolution) through the
-     * SPI's {@code ConnectorTableOps} partition-field methods, replacing the legacy {@code Alter.java}
-     * {@code instanceof IcebergExternalTable} dispatch. Each override resolves the connector handle (by REMOTE
-     * names, like {@link #dropTable}), neutralizes the nereids op to {@link PartitionFieldChange} via
-     * {@link ConnectorPartitionFieldConverter}, dispatches, wraps a {@link DorisConnectorException} as a
-     * {@link DdlException}, and runs {@link #afterExternalDdl} for the editlog + cache invalidation (a partition
-     * spec change is a table-level change whose {@code refreshTableInternal} effect matches a column evolution).
-     */
-    @Override
-    public void addPartitionField(TableIf dorisTable, AddPartitionFieldOp op) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.addPartitionField(session, handle, ConnectorPartitionFieldConverter.toAddChange(op));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void dropPartitionField(TableIf dorisTable, DropPartitionFieldOp op) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.dropPartitionField(session, handle, ConnectorPartitionFieldConverter.toDropChange(op));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    @Override
-    public void replacePartitionField(TableIf dorisTable, ReplacePartitionFieldOp op) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.replacePartitionField(session, handle, ConnectorPartitionFieldConverter.toReplaceChange(op));
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    /**
-     * Routes {@code ALTER TABLE ... SET ("key" = "value", ...)} with connector-native properties through the
-     * SPI's {@code ConnectorTableOps#setTableProperties}. The whole map goes to the connector in one call, which
-     * commits all of it or none of it, and {@link #afterExternalDdl} runs only after that call returns, so a
-     * rejected update neither writes the refresh editlog nor refreshes the cached table.
-     */
-    @Override
-    public void updateTableProperties(TableIf dorisTable, Map<String, String> properties) throws UserException {
-        ExternalTable externalTable = checkExternalTable(dorisTable);
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(externalTable, session, metadata);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.setTableProperties(session, handle, properties);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(externalTable, updateTime);
-    }
-
-    /** Initializes + checks the table is an {@link ExternalTable}, mirroring the base {@link ExternalCatalog}. */
-    private ExternalTable checkExternalTable(TableIf dorisTable) {
-        makeSureInitialized();
-        Preconditions.checkState(dorisTable instanceof ExternalTable, dorisTable.getName());
-        return (ExternalTable) dorisTable;
     }
 
     /**

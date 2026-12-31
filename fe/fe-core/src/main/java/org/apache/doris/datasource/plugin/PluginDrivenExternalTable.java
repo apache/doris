@@ -27,6 +27,10 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.ColumnPosition;
+import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
+import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
+import org.apache.doris.catalog.info.DropBranchInfo;
+import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
@@ -66,6 +70,9 @@ import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -564,6 +571,46 @@ public class PluginDrivenExternalTable extends ExternalTable {
     @Override
     public void reorderColumns(List<String> newOrder) throws DdlException {
         PluginTableOperations.reorderColumns(this, newOrder);
+    }
+
+    @Override
+    public void createOrReplaceBranch(CreateOrReplaceBranchInfo branchInfo) throws DdlException {
+        PluginTableOperations.createOrReplaceBranch(this, branchInfo);
+    }
+
+    @Override
+    public void createOrReplaceTag(CreateOrReplaceTagInfo tagInfo) throws DdlException {
+        PluginTableOperations.createOrReplaceTag(this, tagInfo);
+    }
+
+    @Override
+    public void dropBranch(DropBranchInfo branchInfo) throws DdlException {
+        PluginTableOperations.dropBranch(this, branchInfo);
+    }
+
+    @Override
+    public void dropTag(DropTagInfo tagInfo) throws DdlException {
+        PluginTableOperations.dropTag(this, tagInfo);
+    }
+
+    @Override
+    public void addPartitionField(AddPartitionFieldOp op) throws DdlException {
+        PluginTableOperations.addPartitionField(this, op);
+    }
+
+    @Override
+    public void dropPartitionField(DropPartitionFieldOp op) throws DdlException {
+        PluginTableOperations.dropPartitionField(this, op);
+    }
+
+    @Override
+    public void replacePartitionField(ReplacePartitionFieldOp op) throws DdlException {
+        PluginTableOperations.replacePartitionField(this, op);
+    }
+
+    @Override
+    public void updateTableProperties(Map<String, String> properties) throws DdlException {
+        PluginTableOperations.updateTableProperties(this, properties);
     }
 
     /**

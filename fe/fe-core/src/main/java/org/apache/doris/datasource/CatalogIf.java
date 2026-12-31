@@ -19,10 +19,6 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
@@ -31,10 +27,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
 import org.apache.doris.datasource.log.CatalogLog;
-import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
-import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
@@ -266,46 +259,7 @@ public interface CatalogIf<T extends DatabaseIf> {
         return remoteTableName;
     }
 
-    // Create or replace branch operations, overridden by subclass if necessary
-    default void createOrReplaceBranch(TableIf dorisTable, CreateOrReplaceBranchInfo branchInfo)
-            throws UserException {
-        throw new UserException("Not support create or replace branch operation");
-    }
-
-    // Create or replace tag operation, overridden by subclass if necessary
-    default void createOrReplaceTag(TableIf dorisTable, CreateOrReplaceTagInfo tagInfo) throws UserException {
-        throw new UserException("Not support create or replace tag operation");
-    }
-
     default void replayOperateOnBranchOrTag(String dbName, String tblName) {
 
-    }
-
-    default void dropBranch(TableIf dorisTable, DropBranchInfo branchInfo) throws UserException {
-        throw new UserException("Not support drop branch operation");
-    }
-
-    default void dropTag(TableIf dorisTable, DropTagInfo tagInfo) throws UserException {
-        throw new UserException("Not support drop tag operation");
-    }
-
-    // ALTER TABLE ... SET (...) with connector-native properties; auto_analyze_policy is handled by Doris itself
-
-    default void updateTableProperties(TableIf table, Map<String, String> properties) throws UserException {
-        throw new UserException("Not support update table properties operation");
-    }
-
-    // partition evolution operations (Iceberg): add / drop / replace a partition field
-
-    default void addPartitionField(TableIf table, AddPartitionFieldOp op) throws UserException {
-        throw new UserException("Not support add partition field operation");
-    }
-
-    default void dropPartitionField(TableIf table, DropPartitionFieldOp op) throws UserException {
-        throw new UserException("Not support drop partition field operation");
-    }
-
-    default void replacePartitionField(TableIf table, ReplacePartitionFieldOp op) throws UserException {
-        throw new UserException("Not support replace partition field operation");
     }
 }
