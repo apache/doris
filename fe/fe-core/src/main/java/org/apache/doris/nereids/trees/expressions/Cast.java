@@ -418,7 +418,9 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         if (sourceType.isDateType() || sourceType.isDateV2Type()) {
             return !targetType.isIntegerType() && !targetType.isBigIntType() && !targetType.isLargeIntType();
         }
-        if (sourceType.isDateTimeType() || sourceType.isDateTimeV2Type() || sourceType.isTimeStampNsType()) {
+        // TIME uses signed microseconds. Even 838:59:59.999999 fits BIGINT, but 01:00:00 overflows INT.
+        if (sourceType.isDateTimeType() || sourceType.isDateTimeV2Type() || sourceType.isTimeStampNsType()
+                || sourceType.isTimeType()) {
             return !targetType.isBigIntType() && !targetType.isLargeIntType();
         }
         return true;

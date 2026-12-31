@@ -100,7 +100,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -8538,9 +8537,7 @@ public final class SPMPlanTreeSupport {
         if (!(expression instanceof Cast) || !isLiteralOnly(expression)) {
             return false;
         }
-        Cast cast = (Cast) expression;
-        return (cast.child().getDataType() instanceof TimeStampTzType)
-                != (cast.getDataType() instanceof TimeStampTzType);
+        return SPMContextFunctions.crossesTimeZoneBoundary((Cast) expression);
     }
 
     private static boolean isLocaleSensitiveCall(Expression expression) {
@@ -8552,14 +8549,18 @@ public final class SPMPlanTreeSupport {
                 && isLiteralOnly(expression) && !SPMContextFunctions.isDeferredSessionValue(expression);
     }
 
-    static boolean castMayDependOnSession(Cast cast) {
+    private static boolean castMayDependOnSession(Cast cast) {
         DataType source = cast.child().getDataType();
         DataType target = cast.getDataType();
-        // SPM excludes strict mode at creation and replay. A fixed scale such as ROUND(x, CAST(1.0 AS INT))
-        // can fold normally, as can CAST('bad' AS INT) to a typed NULL. The analyzed tree walk still
-        // visits the input for nested time zone and decimal dependencies.
+        // SPM excludes strict mode. In CAST(CAST('100000' AS JSON) AS TINYINT), overflow
+        // yields NULL in every admitted session. Check each conversion independently so that
+        // a safe outer integer cast cannot hide a time-zone-dependent string to DATETIME cast.
         if (source.isNullType() || (target.isIntegralType()
-                && (source.isNumericType() || source.isBooleanType() || source.isStringLikeType()))) {
+                && (source.isNumericType() || source.isBooleanType() || source.isStringLikeType()
+                    || source.isJsonType() || source.isVariantType() || source.isTimeType()))) {
+            return false;
+        }
+        if (source.isStringLikeType() && (target.isJsonType() || target.isVariantType() || target.isTimeType())) {
             return false;
         }
         return !CheckCast.check(source, target, true) || Cast.mayFailOnNonNullInput(source, target);
@@ -8683,7 +8684,7 @@ public final class SPMPlanTreeSupport {
         if (expression instanceof SpmConstVar || expression instanceof SpmConstList
                 || SPMContextFunctions.isCandidate(expression)
                 || SPMContextFunctions.isDeferredSessionValue(expression)
-                || SPMContextFunctions.isDeferredCast(expression) || expression.children().isEmpty()) {
+                || SPMContextFunctions.isDeferredZoneCast(expression) || expression.children().isEmpty()) {
             return false;
         }
         for (Expression child : expression.children()) {

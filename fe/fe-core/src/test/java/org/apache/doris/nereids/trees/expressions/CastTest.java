@@ -800,7 +800,17 @@ public class CastTest {
             Assertions.assertFalse(Cast.mayFailOnNonNullInput(timestamp, LargeIntType.INSTANCE));
         }
         Assertions.assertTrue(Cast.mayFailOnNonNullInput(TimeStampTzType.MAX, BigIntType.INSTANCE));
-        Assertions.assertTrue(Cast.mayFailOnNonNullInput(TimeV2Type.SYSTEM_DEFAULT, IntegerType.INSTANCE));
+    }
+
+    @Test
+    public void testTimeMicrosecondsFitOnlyWideIntegers() {
+        for (TimeV2Type time : ImmutableList.of(TimeV2Type.SYSTEM_DEFAULT, TimeV2Type.MAX)) {
+            Assertions.assertTrue(Cast.mayFailOnNonNullInput(time, TinyIntType.INSTANCE));
+            Assertions.assertTrue(Cast.mayFailOnNonNullInput(time, SmallIntType.INSTANCE));
+            Assertions.assertTrue(Cast.mayFailOnNonNullInput(time, IntegerType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(time, BigIntType.INSTANCE));
+            Assertions.assertFalse(Cast.mayFailOnNonNullInput(time, LargeIntType.INSTANCE));
+        }
     }
 
     @Test

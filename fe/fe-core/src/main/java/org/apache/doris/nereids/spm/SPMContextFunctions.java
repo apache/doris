@@ -319,22 +319,21 @@ public final class SPMContextFunctions {
                     && isFixedCompoundZoneCast(input);
     }
 
-    /** Keep zone conversions and unresolved integer conversions such as CAST(CAST(NULL AS JSON) AS BIGINT). */
-    static boolean isDeferredCast(Expression expression) {
+    static boolean crossesTimeZoneBoundary(Cast cast) {
+        return cast.child().getDataType().isTimeStampTzType() != cast.getDataType().isTimeStampTzType();
+    }
+
+    /** Fixed conversions to or from TIMESTAMPTZ must run in the caller's time zone. */
+    static boolean isDeferredZoneCast(Expression expression) {
         if (isFixedCompoundZoneCast(expression)) {
             return true;
         }
-        if (expression.getClass() != Cast.class || !((Cast) expression).isExplicitType()
-                || !isConcreteArgument(expression.child(0))) {
+        if (expression.getClass() != Cast.class || !((Cast) expression).isExplicitType()) {
             return false;
         }
         Expression input = expression.child(0);
-        if (!(input instanceof Literal || input instanceof Cast)) {
-            return false;
-        }
-        DataType target = expression.getDataType();
-        return (input.getDataType() instanceof TimeStampTzType) != (target instanceof TimeStampTzType)
-                || target.isIntegerLikeType() && SPMPlanTreeSupport.castMayDependOnSession((Cast) expression);
+        return (input instanceof Literal || input instanceof Cast) && isConcreteArgument(input)
+                && crossesTimeZoneBoundary((Cast) expression);
     }
 
     private static String functionName(Expression expression, Map<Class<?>, String> builtins) {
@@ -454,7 +453,7 @@ public final class SPMContextFunctions {
         if (statement != null) {
             return statement;
         }
-        if (isDeferredCast(expression)) {
+        if (isDeferredZoneCast(expression)) {
             return "cast:" + expression.getDataType().toSql();
         }
         String implicit = defaultKind(expression);
@@ -474,7 +473,7 @@ public final class SPMContextFunctions {
     public static boolean shouldPreserve(Expression expression) {
         return SPMOptimizer.isCaptureInProgress()
                 && (expression instanceof BoundFunction && kind(expression) != null
-                        || isDeferredCast(expression)
+                        || isDeferredZoneCast(expression)
                         || isDecimalArrayWidening(expression)
                         || expression instanceof Concat && isConcreteStringConcat(expression)
                         || expression instanceof ToUuidOrZero && isConcreteArgument(expression));
@@ -688,7 +687,7 @@ public final class SPMContextFunctions {
         if (isDecimalArrayWidening(expression)) {
             return argumentIdentity(expression.child(0));
         }
-        if (isDeferredCast(expression)) {
+        if (isDeferredZoneCast(expression)) {
             return kind(expression) + "(" + argumentIdentity(expression.child(0)) + ")";
         }
         if (isConcreteStringConcat(expression)) {

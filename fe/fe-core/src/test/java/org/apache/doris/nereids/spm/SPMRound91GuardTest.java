@@ -174,6 +174,22 @@ public class SPMRound91GuardTest {
     }
 
     @Test
+    public void testFixedIntegerCastsDoNotRequireDeferredCalls() {
+        for (String source : List.of("JSON", "VARIANT", "TIME(6)")) {
+            for (String target : List.of("TINYINT", "SMALLINT", "INT", "BIGINT", "LARGEINT")) {
+                for (String input : List.of("NULL", "'100000'", "'bad'")) {
+                    String sql = "SELECT CAST(CAST(" + input + " AS " + source + ") AS " + target + ")";
+                    LogicalPlan query = parse(sql);
+                    Assertions.assertTrue(SPMContextFunctions.counts(query).isEmpty(), sql);
+                    Assertions.assertFalse(SPMPlanTreeSupport.containsConcreteSessionSensitiveExpression(query), sql);
+                }
+            }
+        }
+        LogicalPlan zone = parse("SELECT CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATETIME)");
+        Assertions.assertEquals(2, SPMContextFunctions.counts(zone).values().stream().mapToInt(i -> i).sum());
+    }
+
+    @Test
     public void testFixedCalendarCastsNeedNoDeferredConversion() {
         for (String input : List.of("DATE '2024-01-01' AS INT", "DATE '2024-01-01' AS BIGINT",
                 "DATE '2024-01-01' AS LARGEINT", "TIMESTAMP '2024-01-01 00:00:01' AS BIGINT",

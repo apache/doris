@@ -93,9 +93,28 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         String lookup = "SELECT element_at([11,22],${selector}) AS v"
         verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace("13:14:01", "13:14:02")])
     }
-    // A fixed JSON NULL still needs its deferred conversion.
-    String typedNull = "SELECT element_at([11,22],CAST(CAST(NULL AS JSON) AS BIGINT)) AS v"
-    verify(typedNull, [typedNull.replace("11,22", "33,44")], [])
+    // TIME(p) must round-trip through the frozen SQL, including subsecond precision.
+    for (String op : ["CAST", "TRY_CAST"]) {
+        String time = "SELECT CAST(${op}('00:00:01.123456' AS TIME(6)) AS BIGINT) AS v"
+        String stored = verify(time, [time.replace("01.123456", "02.123456")], [])
+        assertTrue(stored.contains(" AS TIME(6)"), stored)
+    }
+    for (String source : ["JSON", "VARIANT", "TIME(6)"]) {
+        for (String target : ["BIGINT", "LARGEINT"]) {
+            String typedNull = "SELECT element_at([11,22],CAST(CAST(NULL AS ${source}) AS ${target})) AS v"
+            verify(typedNull, [typedNull.replace("11,22", "33,44")], [])
+        }
+        // One microsecond or the number 1 selects the second item. The selector itself must stay fixed.
+        String input = source == "TIME(6)" ? "00:00:00.000001" : "1"
+        String index = "CAST(CAST('${input}' AS ${source}) AS BIGINT) % 2 + 1"
+        String lookup = "SELECT element_at([11,22],${index}) AS v"
+        verify(lookup, [lookup.replace("11,22", "33,44")],
+                [lookup.replace("'${input}'", source == "TIME(6)" ? "'00:00:00.000002'" : "'2'")])
+        // Non-strict overflow produces NULL, independently of the caller's time zone.
+        String large = source == "TIME(6)" ? "01:00:00" : "100000"
+        String overflow = "SELECT element_at([11,22],CAST(CAST('${large}' AS ${source}) AS TINYINT)) AS v"
+        verify(overflow, [overflow.replace("11,22", "33,44")], [])
+    }
     // A safe final BIGINT conversion cannot make an offset-dependent input safe to capture.
     test {
         sql """CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],

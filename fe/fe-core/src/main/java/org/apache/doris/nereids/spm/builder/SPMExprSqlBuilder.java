@@ -109,6 +109,7 @@ import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -190,7 +191,7 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
         if (aggregate && argument instanceof Cast && preservesLoweredAccumulator((Cast) argument)) {
             Cast cast = (Cast) argument;
             return "CAST(" + cast.child().accept(this, context) + " AS "
-                    + cast.getDataType().toSql() + ")";
+                    + castTypeSql(cast.getDataType()) + ")";
         }
         return argument.accept(this, context);
     }
@@ -791,7 +792,7 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
             }
             return cast.child().accept(this, context);
         }
-        return "CAST(" + cast.child().accept(this, context) + " AS " + cast.getDataType().toSql() + ")";
+        return "CAST(" + cast.child().accept(this, context) + " AS " + castTypeSql(cast.getDataType()) + ")";
     }
 
     /**
@@ -928,7 +929,7 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
         // toString emits a diagnostic form (STRUCT<StructField[...]>) that cannot be
         // re-parsed by the frozen SQL after a reload.
         return "TRY_CAST(" + tryCast.child().accept(this, context) + " AS "
-                + tryCast.getDataType().toSql() + ")";
+                + castTypeSql(tryCast.getDataType()) + ")";
     }
 
     @Override
@@ -1010,8 +1011,13 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
         throw new UnsupportedOperationException("SPM decompile: unsupported scalar literal type " + type.toSql());
     }
 
+    // TIMEV2(p) is an internal name. CAST, TRY_CAST and typed literals need the SQL spelling TIME(p).
+    private static String castTypeSql(DataType type) {
+        return type instanceof TimeV2Type ? "TIME(" + ((TimeV2Type) type).getScale() + ")" : type.toSql();
+    }
+
     private static String typedLiteralSql(String value, DataType type) {
-        String typeSql = type.toSql();
+        String typeSql = castTypeSql(type);
         if (type instanceof DecimalV2Type) {
             DecimalV2Type decimal = (DecimalV2Type) type;
             typeSql = "DECIMALV2(" + decimal.getPrecision() + ", " + decimal.getScale() + ")";

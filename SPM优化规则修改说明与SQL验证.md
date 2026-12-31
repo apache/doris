@@ -13,9 +13,9 @@ SPM 把创建时选出的 JOIN 顺序和分发方式写入可重新绑定的 SQL
 
 ## 阅读与复现
 
-**验证范围。** 52 个主例中，50 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。[第 35 项的常量 IN 子查询](#r35)创建失败，第 2 项只验证表流和规则名。25 个补例中，23 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
+**验证范围。** 52 个主例中，50 个创建成功、冻结成功，原 SQL 和调用 SQL 的 EXPLAIN 都命中各自创建的 ID。[第 35 项的常量 IN 子查询](#r35)创建失败，第 2 项只验证表流和规则名。26 个补例中，24 个冻结并命中。另两个在创建时被拒绝，见[第 4 项的 VARIANT 检索](#r04)和[第 8 项的嵌套单行投影](#r08)。成功示例中，调用 SQL 关闭 SPM 直接执行与开启 SPM 执行的行值、列名和客户端列类型信息一致。相同 SQL 只展示一次调用。
 
-**怎样看对照。** “如果不处理”依据代码推演省略保护或优化的影响。“对照 SQL”是在同一环境关闭 SPM 后执行的手工改写，用于单独验证某个语义差别。它不代表旧版本一定生成过该 SQL。固定日期转整数的补例使用修改前后的 FE 分别执行，其他示例未运行旧版二进制。对于只影响估算、改写机会或代码组织的改动，单独说明影响范围。最终计划能显示保留了什么，不能单凭它判断中间每条规则是否触发。
+**怎样看对照。** “如果不处理”依据代码推演省略保护或优化的影响。“对照 SQL”是在同一环境关闭 SPM 后执行的手工改写，用于单独验证某个语义差别。它不代表旧版本一定生成过该 SQL。固定日期转整数和 TIME 转整数的补例使用修改前后的 FE 分别执行，其他示例未运行旧版二进制。对于只影响估算、改写机会或代码组织的改动，单独说明影响范围。最终计划能显示保留了什么，不能单凭它判断中间每条规则是否触发。
 
 **怎样看结果。** `[]` 表示零行，`[(NULL)]` 表示一行一列且值为空。字符串带单引号，布尔结果显示为 1、0 或 NULL。每个成功示例的折叠区给出实际 `PLAN_SQL`，只调整空白方便换行。`_spm_const_var` 和 `_spm_const_list` 的第一个参数是占位符 ID。可选的第二个参数是无损转换检查的目标，替换时仍代入调用值。冻结文本中的辅助表名、列名和摘要以本次环境为准。
 
@@ -576,7 +576,7 @@ SELECT (_spm_const_var(1) < CAST(17 AS INT)) AS ok;
 
 #### 固定小数位中的整数转换
 
-SPM 在创建和命中时都排除严格转换模式。固定的数值、布尔值或字符串转整数时，转换可能失败这一点本身不会阻止冻结。没有其他类型保护时，FE 可以直接求值，包括把溢出转换成带目标类型的 NULL。输入中的时区依赖仍逐层检查。
+SPM 在创建和命中时都排除严格转换模式。固定的数值、布尔值、字符串、JSON、VARIANT 或 TIME 转整数时，转换可能失败这一点本身不会阻止冻结。没有其他类型保护时，FE 可以直接求值，包括把溢出转换成带目标类型的 NULL。输入中的时区依赖仍逐层检查。
 
 ```sql
 CREATE SESSION BASELINE PLAN
@@ -615,6 +615,23 @@ SELECT element_at([11,22],CAST(DATE '2024-01-02' AS LARGEINT) % 100) AS v; -- MI
 ```
 
 日期已求值为 20240101，冻结 SQL 保留其 LARGEINT 类型和取余运算。换数组时下标仍为 1。修改固定日期后执行原 SQL，下标为 2。这里允许普通折叠，不改变显式 CAST 的类型语义、占位符的无损检查或对时区转换的保护。
+
+#### TIME 转整数与冻结 SQL 的精度
+
+**处理策略。** [BE 将 TIME 转为微秒数](be/src/exprs/function/cast/cast_to_basic_number_common.h#L272)。[FE 的 CAST 判定](fe/fe-core/src/main/java/org/apache/doris/nereids/trees/expressions/Cast.java#L421)允许非空 TIME 安全地转 BIGINT 或 LARGEINT。INT 仍可能溢出，例如一小时有 3,600,000,000 微秒。SPM 只为跨 TIMESTAMPTZ 边界的固定转换保留专门的 CAST 延迟处理。这里输入是占位符，两个显式 CAST 都留在冻结文本中。
+
+**解决的问题。** 修改前，直接执行得到 1123456，但冻结 SQL 中的内部类型名 `TIMEV2(6)` 无法重新解析，CREATE 失败。[反编译输出 TIME(6)](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/builder/SPMExprSqlBuilder.java#L1015) 后，换参能命中同一基线，六位小数秒仍参与计算。
+
+```sql
+CREATE SESSION BASELINE PLAN
+  "SELECT CAST(CAST('00:00:01.123456' AS TIME(6)) AS BIGINT) AS v";
+-- 创建成功，冻结成功。实际 PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:4c23f439bfb25bdd semantics:e44d30cfbb127b45 */
+SELECT CAST(CAST(_spm_const_var(1) AS TIME(6)) AS BIGINT) AS v;
+
+SELECT CAST(CAST('00:00:01.123456' AS TIME(6)) AS BIGINT) AS v; -- HIT，1123456
+SELECT CAST(CAST('00:00:02.123456' AS TIME(6)) AS BIGINT) AS v; -- HIT，2123456
+```
 
 #### IF、COALESCE 与 NVL 的共同类型
 

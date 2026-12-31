@@ -145,6 +145,7 @@ import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.qe.SqlModeHelper;
 
 import org.junit.jupiter.api.Assertions;
@@ -2980,6 +2981,7 @@ public class SPMPlan2SQLBuilderTest {
         Assertions.assertEquals("CAST('9.007199254740992E15' AS DOUBLE)",
                 builder.print(new DoubleLiteral(9007199254740992.0), relation));
         Assertions.assertEquals("CAST(NULL AS BIGINT)", builder.print(new NullLiteral(BigIntType.INSTANCE), relation));
+        Assertions.assertEquals("CAST(NULL AS TIME(3))", builder.print(new NullLiteral(TimeV2Type.of(3)), relation));
         Assertions.assertEquals("CAST(-128 AS INT)", builder.print(new IntegerLiteral(-128), relation));
         Assertions.assertEquals("CAST(1 AS BIGINT)", builder.print(new BigIntLiteral(1), relation));
         Assertions.assertEquals("2147483648", builder.print(new BigIntLiteral(2147483648L), relation));
