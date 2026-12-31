@@ -161,7 +161,8 @@ Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
     return finish_with_payload(slice, nullptr);
 }
 
-Status BinaryDictPageBuilder::finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) {
+Status BinaryDictPageBuilder::finish_with_payload(OwnedSlice* slice,
+                                                  DorisVector<OwnedSlice>* payloads) {
     if (VLOG_DEBUG_IS_ON && _encoding_type == DICT_ENCODING) {
         VLOG_DEBUG << "dict page size:" << _dict_builder->size();
     }
@@ -189,11 +190,10 @@ Status BinaryDictPageBuilder::finish_with_payload(OwnedSlice* slice, OwnedSlice*
     }
 
     OwnedSlice data_slice;
-    RETURN_IF_ERROR(_plain_builder->finish_with_payload(&data_slice, payload));
+    RETURN_IF_ERROR(_plain_builder->finish_with_payload(&data_slice, payloads));
     // An old reader must reject a lengths-only fallback, even if the column
     // started with ordinary dictionary IDs.
-    const auto encoding =
-            payload && !payload->slice().empty() ? SPLIT_BINARY_ENCODING : _encoding_type;
+    const auto encoding = payloads && !payloads->empty() ? SPLIT_BINARY_ENCODING : _encoding_type;
     // The outer page is assembled only once, after the encoded length is known.
     // Allocate it directly rather than retaining a full data_page_size per queued page.
     RETURN_IF_CATCH_EXCEPTION({
@@ -241,7 +241,14 @@ uint64_t BinaryDictPageBuilder::size() const {
 
 Status BinaryDictPageBuilder::get_dictionary_page(OwnedSlice* dictionary_page,
                                                   OwnedSlice* payload) {
-    return _dict_builder->finish_with_payload(dictionary_page, payload);
+    DorisVector<OwnedSlice> pages;
+    RETURN_IF_ERROR(
+            _dict_builder->finish_with_payload(dictionary_page, payload ? &pages : nullptr));
+    if (!pages.empty()) {
+        DORIS_CHECK_EQ(pages.size(), 1);
+        *payload = std::move(pages.front());
+    }
+    return Status::OK();
 }
 
 Status BinaryDictPageBuilder::get_dictionary_page_encoding(EncodingTypePB* encoding) const {
@@ -259,6 +266,79 @@ BinaryDictPageDecoder::BinaryDictPageDecoder(Slice data, const PageDecoderOption
           _plain_decoder(nullptr),
           _parsed(false),
           _encoding_type(UNKNOWN_ENCODING) {}
+
+// The pre-decoder produces the same cumulative offsets as a single payload.
+// Rebase each run to its pinned character page before appending it to the result.
+class MultiPayloadPageDecoder final
+        : public BinaryPlainPageDecoder<FieldType::OLAP_FIELD_TYPE_VARCHAR> {
+public:
+    using BinaryPlainPageDecoder::BinaryPlainPageDecoder;
+
+    Status init() override { return init_split(); }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst) override {
+        *n = std::min(*n, static_cast<size_t>(_num_elems - _cur_idx));
+        const size_t stop = _cur_idx + *n;
+        _offsets.resize(*n + 1);
+        while (_cur_idx < stop) {
+            const auto begin = offset(_cur_idx);
+            if (begin == offset(stop)) {
+                dst->insert_many_defaults(stop - _cur_idx);
+                _cur_idx = stop;
+                break;
+            }
+            uint32_t base;
+            Slice chars;
+            RETURN_IF_ERROR(_options.payload_reader->seek(begin, _offsets_pos, &base, &chars));
+            size_t rows = 0;
+            _offsets[0] = begin - base;
+            while (_cur_idx < stop && offset(_cur_idx + 1) - base <= chars.size) {
+                _offsets[++rows] = offset(++_cur_idx) - base;
+            }
+            if (rows == 0) {
+                return Status::Corruption("String crosses payload boundary at byte {}", begin);
+            }
+            dst->insert_many_continuous_binary_data(chars.data, _offsets.data(), rows);
+        }
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, ordinal_t first, size_t* n,
+                          MutableColumnPtr& dst) override {
+        PageGatherScratch<StringRef> scratch;
+        auto* strings = scratch.prepare(rowids, *n, first, _num_elems, _binary_data);
+        Slice chars;
+        uint32_t base = 0;
+        size_t buffered = 0;
+        size_t i = 0;
+        for (; i < *n && rowids[i] - first < _num_elems; ++i) {
+            const auto pos = rowids[i] - first;
+            const auto begin = offset(pos);
+            const auto end = offset(pos + 1);
+            if (begin == end) {
+                strings[buffered++] = StringRef("", 0);
+                continue;
+            }
+            if (begin < base || begin - base >= chars.size) {
+                // The next seek can release the page backing the buffered StringRefs.
+                if (buffered) {
+                    dst->insert_many_strings(strings, buffered);
+                    buffered = 0;
+                }
+                RETURN_IF_ERROR(_options.payload_reader->seek(begin, _offsets_pos, &base, &chars));
+            }
+            if (end - base > chars.size) {
+                return Status::Corruption("String crosses payload boundary at byte {}", begin);
+            }
+            strings[buffered++] = StringRef(chars.data + (begin - base), end - begin);
+        }
+        if (buffered) {
+            dst->insert_many_strings(strings, buffered);
+        }
+        *n = i;
+        return Status::OK();
+    }
+};
 
 Status BinaryDictPageDecoder::init() {
     CHECK(!_parsed);
@@ -292,7 +372,11 @@ Status BinaryDictPageDecoder::init() {
                 std::make_unique<BinaryPlainPageV2Decoder<FieldType::OLAP_FIELD_TYPE_VARCHAR>>(
                         _data, _options);
     } else if (_encoding_type == SPLIT_BINARY_ENCODING) {
-        _plain_decoder = std::make_unique<SplitBinaryPageDecoder>(_data, _options);
+        if (_options.payload_reader) {
+            _plain_decoder = std::make_unique<MultiPayloadPageDecoder>(_data, _options);
+        } else {
+            _plain_decoder = std::make_unique<SplitBinaryPageDecoder>(_data, _options);
+        }
     } else if (_encoding_type == PLAIN_ENCODING_V3) {
         // The V3 pre-decoder has already rewritten the inner page into the V1 layout, so the
         // V3 decoder (a BinaryPlainPageDecoder subclass) reads it like V1.

@@ -50,6 +50,7 @@
 #include "storage/predicate/column_predicate.h"
 #include "storage/segment/column_iterator_options.h"
 #include "storage/segment/common.h"
+#include "storage/segment/options.h"
 #include "storage/segment/page_handle.h" // for PageHandle
 #include "storage/segment/page_pointer.h"
 #include "storage/segment/parsed_page.h" // for ParsedPage
@@ -173,6 +174,7 @@ public:
     struct StringPayload {
         PageHandle handle;
         Slice body;
+        std::unique_ptr<StringPayloadReader> pages;
     };
 
     // Without a payload destination, return only the indexed page.

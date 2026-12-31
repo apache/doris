@@ -495,6 +495,9 @@ DEFINE_mBool(enable_rle_batch_put_optimization, "true");
 DEFINE_mBool(enable_experimental_dense_nullmap, "true");
 
 DEFINE_mBool(enable_split_string_pages, "true");
+DEFINE_mInt32(split_string_page_target_rows, "0");
+DEFINE_Validator(split_string_page_target_rows,
+                 [](int32_t rows) { return rows >= 0 && rows <= 16384; });
 
 // Enable PDEP-based bit unpacking. Disable it on CPUs where PDEP is microcoded and slower than
 // the scalar implementation, such as AMD Zen+ and Zen 2.

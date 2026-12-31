@@ -367,7 +367,7 @@ protected:
         }
         _offsets_pos = guarded_offset(_num_elems);
         _data = _options.string_payload;
-        if (!_options.only_read_offsets && _data.size != _offsets_pos) {
+        if (!_options.only_read_offsets && !_options.payload_reader && _data.size != _offsets_pos) {
             return Status::Corruption("Expected {} string bytes, got {}", _offsets_pos, _data.size);
         }
         _parsed = true;
@@ -401,6 +401,7 @@ private:
 
     // Index of the currently seeked element in the page.
     size_t _cur_idx;
+    friend class MultiPayloadPageDecoder;
     friend class BinaryDictPageDecoder;
     friend class FileColumnIterator;
 };

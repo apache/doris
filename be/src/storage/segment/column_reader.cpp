@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -728,6 +729,82 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
     return Status::OK();
 }
 
+namespace {
+
+Status read_string_payload(const PageReadOptions& opts, PageHandle* handle, Slice* body) {
+    PageFooterPB footer;
+    RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, handle, body, &footer));
+    if (footer.type() != STRING_PAYLOAD_PAGE || footer.has_string_payload() ||
+        footer.string_payloads_size() != 0) {
+        return Status::Corruption("Unexpected string payload page at {}", opts.page_pointer.offset);
+    }
+    return Status::OK();
+}
+
+class MultiPageStringPayload final : public StringPayloadReader {
+public:
+    explicit MultiPageStringPayload(const PageReadOptions& opts) : _opts(opts) {}
+
+    Status init(const PageFooterPB& footer) {
+        // The decoder outlives the temporary footer. Retain only the lookup keys and pointers.
+        _entries.reserve(cast_set<size_t>(footer.string_payloads_size()));
+        uint64_t previous_end = 0;
+        for (const auto& entry : footer.string_payloads()) {
+            const auto start = entry.start_offset();
+            const PagePointer pp(entry.page_pointer());
+            if (!entry.has_start_offset() ||
+                (_entries.empty() ? start != 0 : start <= _entries.back().start) ||
+                pp.offset < previous_end || pp.offset >= _opts.page_pointer.offset ||
+                pp.size > _opts.page_pointer.offset - pp.offset || pp.size < 2 * sizeof(uint32_t)) {
+                return Status::Corruption("Invalid string payload at byte {} for page {}", start,
+                                          _opts.page_pointer.offset);
+            }
+            _entries.push_back({start, pp});
+            previous_end = pp.offset + pp.size;
+        }
+        return Status::OK();
+    }
+
+    Status seek(uint32_t offset, uint32_t total_bytes, uint32_t* start, Slice* data) override {
+        if (_entries.back().start >= total_bytes || offset >= total_bytes) {
+            return Status::Corruption("Invalid string payload offset for {} bytes", total_bytes);
+        }
+        if (offset < _start || offset - _start >= _body.size) {
+            auto next =
+                    std::upper_bound(_entries.begin(), _entries.end(), offset,
+                                     [](uint32_t pos, const Entry& e) { return pos < e.start; });
+            const auto& entry = *std::prev(next);
+            const auto end = next == _entries.end() ? total_bytes : next->start;
+            _opts.page_pointer = entry.page;
+            PageHandle handle;
+            Slice body;
+            RETURN_IF_ERROR(read_string_payload(_opts, &handle, &body));
+            if (body.size != end - entry.start) {
+                return Status::Corruption("Invalid string payload page at {}", entry.page.offset);
+            }
+            _handle = std::move(handle);
+            _body = body;
+            _start = entry.start;
+        }
+        *start = _start;
+        *data = _body;
+        return Status::OK();
+    }
+
+private:
+    struct Entry {
+        uint32_t start;
+        PagePointer page;
+    };
+    DorisVector<Entry> _entries;
+    PageReadOptions _opts;
+    PageHandle _handle;
+    Slice _body;
+    uint32_t _start = 0;
+};
+
+} // namespace
+
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
                                BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead,
@@ -749,7 +826,15 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.read_ahead = read_ahead;
 
     RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, handle, page_body, footer));
-    // The encoding marker and footer link must agree even for length-only reads.
+    const bool multiple = footer->string_payloads_size() != 0;
+    const bool has_payload = footer->has_string_payload() || multiple;
+    // A dictionary or a single companion always uses the original direct pointer.
+    if (multiple &&
+        (footer->type() != DATA_PAGE || footer->has_string_payload() ||
+         footer->string_payloads_size() < 2 || _encoding_info->encoding() != DICT_ENCODING)) {
+        return Status::Corruption("Invalid split string footer at {}", pp.offset);
+    }
+    // The encoding marker and footer links must agree even for length-only reads.
     // The dictionary pre-decoder preserves the inner encoding header.
     if (_encoding_info->encoding() == DICT_ENCODING) {
         const bool split = footer->type() == DICTIONARY_PAGE
@@ -757,16 +842,28 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
                                    : page_body->size >= BINARY_DICT_PAGE_HEADER_SIZE &&
                                              decode_fixed32_le(reinterpret_cast<const uint8_t*>(
                                                      page_body->data)) == SPLIT_BINARY_ENCODING;
-        if (split != footer->has_string_payload()) {
+        if (split != has_payload) {
             return Status::Corruption("Inconsistent split string metadata at {}", pp.offset);
         }
     }
-    if (!footer->has_string_payload()) {
+    if (!has_payload) {
         return Status::OK();
     }
 
-    // A link always points backwards to an independent, opaque page. Check
-    // the range before issuing a read so a bad link cannot allocate past EOF.
+    // Read-ahead and dictionary pre-decoding apply only to the length page.
+    opts.pre_decode = false;
+    opts.read_ahead = nullptr;
+    opts.allow_dense_nulls = false;
+    opts.dense_null_view = nullptr;
+    if (multiple) {
+        if (payload && !iter_opts.only_read_offsets) {
+            auto pages = std::make_unique<MultiPageStringPayload>(opts);
+            RETURN_IF_ERROR(pages->init(*footer));
+            payload->pages = std::move(pages);
+        }
+        return Status::OK();
+    }
+
     const PagePointer chars(footer->string_payload());
     if (chars.offset >= pp.offset || chars.size > pp.offset - chars.offset ||
         chars.size < 2 * sizeof(uint32_t)) {
@@ -776,21 +873,8 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     if (!payload || iter_opts.only_read_offsets) {
         return Status::OK();
     }
-
-    // The ordinal read-ahead buffer covers lengths, not the character stream.
-    // Do not run the column's dictionary pre-decoder on raw characters.
     opts.page_pointer = chars;
-    opts.pre_decode = false;
-    opts.read_ahead = nullptr;
-    opts.allow_dense_nulls = false;
-    opts.dense_null_view = nullptr;
-    PageFooterPB payload_footer;
-    RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, &payload->handle, &payload->body,
-                                                     &payload_footer));
-    if (payload_footer.type() != STRING_PAYLOAD_PAGE || payload_footer.has_string_payload()) {
-        return Status::Corruption("Unexpected string payload page at {}", chars.offset);
-    }
-    return Status::OK();
+    return read_string_payload(opts, &payload->handle, &payload->body);
 }
 
 Status ColumnReader::get_row_ranges_by_zone_map(
@@ -3137,6 +3221,7 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
         RETURN_IF_ERROR(_reader->read_page(options, iter.page(), &handle, &page_body, &footer,
                                            _compress_codec, source, prepared, &_string_payload));
         decoder_opts.string_payload = _string_payload.body;
+        decoder_opts.payload_reader = _string_payload.pages.get();
         return Status::OK();
     };
     auto retry_original = [&](const Status& status) {

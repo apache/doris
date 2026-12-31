@@ -61,7 +61,7 @@ public:
     Status add(const uint8_t* vals, size_t* count) override;
 
     Status finish(OwnedSlice* slice) override;
-    Status finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) override;
+    Status finish_with_payload(OwnedSlice* slice, DorisVector<OwnedSlice>* payloads) override;
 
     Status reset() override;
 
