@@ -20,7 +20,7 @@
 // FileScannerV2::is_supported and the reader was only reachable with v2 disabled).
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_v2", "p0,external") {
+suite("test_paimon_rust_reader_v2", "p0,external,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
@@ -146,31 +146,40 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         assertFalse(profileTextOf(testQueries[0]).contains("PaimonRustReader"))
         assertFalse(profileTextOf(legacyQuery).contains("PaimonRustReader"))
 
-        // Rust is preferred over the native raw-file reader only when explicitly enabled.
+        // Enabling Rust keeps ordinary Parquet reads on the native reader by default.
         sql """set force_jni_scanner=false"""
         sql """set enable_paimon_rust_reader=true"""
-        def rustResults = testQueries.collect { query -> sql(query) }
-        // Equal rows are insufficient: an eligibility fallback can run JNI in both legs.
-        assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
-                "enabled leg must reach the FileScannerV2 Rust reader")
-
-        // The SDK restores historical defaults when the schema omits its version.
-        assertTrue(profileTextOf(legacyQuery).contains("PaimonRustReader"),
-                "the legacy schema must exercise the Rust reader")
-        assertEquals([[1,11], [2,22], [3,null]].toString(), rustResults[0].toString())
-        for (int i = 0; i < testQueries.size(); i++) {
-            assertEquals(jniResults[i].toString(), rustResults[i].toString())
+        explain {
+            sql(testQueries[0])
+            contains "paimonNativeReadSplits="
+            notContains "paimonNativeReadSplits=0/"
         }
+        assertTrue(profileTextOf(testQueries[0]).contains("ParquetReader"),
+                "the default Rust-enabled scan must open native Parquet")
+        try (def point = paimonRustReaderPoint(catalogName)) {
+            def rustResults = testQueries.collect { query -> sql(query) }
+            // Equal rows are insufficient: an eligibility fallback can run JNI in both legs.
+            assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
+                    "enabled leg must reach the FileScannerV2 Rust reader")
 
-        // The deprecated scanner option must not disable a selected Rust reader.
-        sql """set enable_file_scanner_v2=false"""
-        sql """set force_jni_scanner=false"""
-        def compatibilityResults = testQueries.collect { query -> sql(query) }
-        for (int i = 0; i < testQueries.size(); i++) {
-            assertEquals(rustResults[i].toString(), compatibilityResults[i].toString())
+            // The SDK restores historical defaults when the schema omits its version.
+            assertTrue(profileTextOf(legacyQuery).contains("PaimonRustReader"),
+                    "the legacy schema must exercise the Rust reader")
+            assertEquals([[1,11], [2,22], [3,null]].toString(), rustResults[0].toString())
+            for (int i = 0; i < testQueries.size(); i++) {
+                assertEquals(jniResults[i].toString(), rustResults[i].toString())
+            }
+
+            // The deprecated scanner option must not disable a selected Rust reader.
+            sql """set enable_file_scanner_v2=false"""
+            sql """set force_jni_scanner=false"""
+            def compatibilityResults = testQueries.collect { query -> sql(query) }
+            for (int i = 0; i < testQueries.size(); i++) {
+                assertEquals(rustResults[i].toString(), compatibilityResults[i].toString())
+            }
+            assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
+                    "the deprecated scanner option must not disable Rust reads")
         }
-        assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
-                "the deprecated scanner option must not disable Rust reads")
     } finally {
         sql "set enable_profile=${originalEnableProfile}"
         sql """set enable_paimon_rust_reader=${originalRust}"""

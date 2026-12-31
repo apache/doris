@@ -356,7 +356,7 @@ final class PaimonRustReaderExpansion {
                 // ORC decodes even millisecond timestamps into i64 nanoseconds before casting.
                 // Match physical inputs by ID so renames and hidden sequence fields stay covered.
                 if (readInputs.contains(field.id()) && (orc || avro)
-                        && ((orc && PaimonScanPlanProvider.containsTimestampType(field.type()))
+                        && ((orc && PaimonScanTableResolver.containsTimestampType(field.type()))
                                 || mayDecodeNullKey(field.type(), avro))) {
                     return FileSupport.INCOMPATIBLE;
                 }

@@ -691,7 +691,7 @@ public final class PaimonScanParams {
         return OPTIONS_SYSTEM_TABLES.contains(systemTableType.toLowerCase());
     }
 
-    public static boolean requiresPaimonReader(String systemTableType) {
+    public static boolean requiresPaimonSdkReader(String systemTableType) {
         // Range support and reader requirements are independent capabilities. File-backed system
         // tables can honor INCR while still using Doris' native reader.
         return PAIMON_READER_SYSTEM_TABLES.contains(systemTableType.toLowerCase());

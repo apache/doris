@@ -223,6 +223,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         'use_path_style'='true')"""
     sql "SWITCH test_paimon_rust_tables_catalog"
     sql "USE test_paimon_rust_tables_db"
+    def savedReader = sql("SELECT @@enable_paimon_rust_reader")[0][0]
     def originalRust = sql "SELECT @@enable_paimon_rust_writer"
     def originalScanner = sql "SELECT @@force_jni_scanner"
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
@@ -269,14 +270,17 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
 
             def pk = "t_pk_${fmt}"
             def checkValues = { expected ->
-                [true, false].each { force ->
-                    def hint = """/*+ SET_VAR(force_jni_scanner=${force}, enable_file_scanner_v2=true,
-                            enable_paimon_rust_reader=true) */"""
-                    assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
-                    def queryId = sql("SELECT last_query_id()")[0][0].toString()
-                    profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
-                            force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
-                    assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
+                // Compaction can make a primary-key split eligible for native reads.
+                try (def point = paimonRustReaderPoint("test_paimon_rust_tables_catalog")) {
+                    [true, false].each { force ->
+                        def hint = """/*+ SET_VAR(force_jni_scanner=${force}, enable_file_scanner_v2=true,
+                                enable_paimon_rust_reader=true) */"""
+                        assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
+                        def queryId = sql("SELECT last_query_id()")[0][0].toString()
+                        profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
+                                force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
+                        assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
+                    }
                 }
             }
             sql "INSERT INTO ${pk} SELECT 1,101 UNION ALL SELECT 2,NULL"
@@ -298,6 +302,244 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         def snapshotIds = { name ->
             sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id").collect { it[0] }
         }
+        // Keep separate runs so scanning each writer's own files cannot hide a merge error.
+        dataOptions.each { fmt, options ->
+            def append = "cross_append_" + fmt
+            def keyed = "cross_pk_" + fmt
+            def properties = """'file.format'='${fmt}', 'metadata.stats-mode'='none',
+                    'write-only'='true', 'orc.create.index'='false', ${options}"""
+            spark_paimon_multi """
+                DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.${append};
+                CREATE TABLE paimon.test_paimon_rust_tables_db.${append}
+                    (id INT, seq INT, payload STRING) USING paimon
+                    TBLPROPERTIES ('bucket'='-1', ${properties});
+                ${createPk(keyed, "seq INT, payload STRING",
+                        "'bucket'='1', 'sequence.field'='seq', " + properties)}
+                INSERT INTO paimon.test_paimon_rust_tables_db.${append} VALUES (1,10,'spark');
+                INSERT INTO paimon.test_paimon_rust_tables_db.${keyed} VALUES (1,10,'spark');
+            """
+            [append, keyed].each { name ->
+                sql "SET enable_paimon_rust_writer=false"
+                sql """INSERT INTO ${name} SELECT 1,30,'null' UNION ALL SELECT 2,10,NULL"""
+                checkWriter("Java JNI", "rust_writer_disabled")
+                def before = snapshotIds(name).last()
+                sql "SET enable_paimon_rust_writer=true"
+                sql """INSERT INTO ${name} SELECT 1,20,'stale' UNION ALL SELECT 2,20,'a, b'
+                        UNION ALL SELECT 3,10,NULL"""
+                checkWriter()
+                def history = snapshotIds(name)
+                assertEquals(3, history.size())
+                assertEquals(before, history[-2])
+                def oldRows = [[1,30,"null"],[2,10,null]]
+                def rows = [[1,30,"null"],[2,20,"a, b"],[3,10,null]]
+                if (name == append) {
+                    oldRows = [[1,10,"spark"],[1,30,"null"],[2,10,null]]
+                    rows = [[1,10,"spark"],[1,20,"stale"],[1,30,"null"],
+                            [2,10,null],[2,20,"a, b"],[3,10,null]]
+                }
+                String projection = "SELECT id,seq,payload FROM ${name}"
+                def normal = name == append && fmt != "row" ? [fmt] : ["jni"]
+                checkPaimonReaders { check ->
+                    check("${projection} ORDER BY id,seq", rows, normal, ["rust"])
+                    check("${projection} FOR VERSION AS OF ${before} ORDER BY id,seq", oldRows, normal, ["rust"])
+                    check("SELECT id FROM ${name} WHERE payload IS NULL ORDER BY id",
+                            name == append ? [[2],[3]] : [[3]], normal, ["rust"])
+                    check("SELECT id FROM ${name} WHERE payload='stale' OR id=3 ORDER BY id",
+                            name == append ? [[1],[3]] : [[3]], normal, ["rust"])
+                }
+                assertEquals(rows, spark_paimon("""SELECT id,seq,payload
+                        FROM paimon.test_paimon_rust_tables_db.${name} ORDER BY id,seq"""))
+            }
+        }
+
+        // Keep one partition untouched and update the other across two buckets.
+        def db = "paimon.test_paimon_rust_tables_db"
+        def readRust = { String query, List expected ->
+            sql "SET force_jni_scanner=false"
+            sql "SET enable_paimon_rust_reader=true"
+            assertEquals(expected, sql(query), query)
+            String id = sql("SELECT last_query_id()")[0][0].toString()
+            String profile = profiles.getProfile(id, ["Profile Completion State: COMPLETE", "PaimonRustReader"])
+            assertFalse(profile.contains("PaimonJniReadBatchCalls"), query)
+            sql "SET force_jni_scanner=true"
+            assertEquals(expected, sql(query), query)
+        }
+        dataOptions.each { fmt, options ->
+            ["deduplicate", "partial-update", "aggregation", "first-row"].each { engine ->
+                String name = "runs_${fmt}_${engine.replace('-', '_')}"
+                boolean first = engine == "first-row"
+                boolean sum = engine == "aggregation"
+                String extra = sum ? ", 'fields.v.aggregate-function'='sum', 'fields.n.aggregate-function'='max'" : ""
+                spark_paimon_multi """
+                    DROP TABLE IF EXISTS ${db}.${name};
+                    CREATE TABLE ${db}.${name} (id INT, v INT, n INT, pt STRING)
+                    USING paimon PARTITIONED BY (pt)
+                    TBLPROPERTIES ('primary-key'='pt,id', 'bucket'='2', 'write-only'='${!first}',
+                        'merge-engine'='${engine}', 'file.format'='${fmt}', 'orc.create.index'='false',
+                        'metadata.stats-mode'='none', ${options} ${extra});
+                    INSERT INTO ${db}.${name} VALUES (1,10,6,'a'), (2,20,4,'a'), (1,99,9,'b');
+                """
+                sql "SET enable_paimon_rust_writer=false"
+                sql """INSERT INTO ${name} SELECT 1,3,7,'a' UNION ALL SELECT 2,CAST(NULL AS INT),5,'a'"""
+                checkWriter("Java JNI", "rust_writer_disabled")
+                def before = snapshotIds(name).last()
+                sql "SET enable_paimon_rust_writer=true"
+                sql """INSERT INTO ${name} SELECT 1,4,CAST(NULL AS INT),'a' UNION ALL SELECT 3,-5,2,'a'"""
+                if (first) {
+                    checkWriter("Java JNI", "first_row_requires_compaction")
+                } else {
+                    checkWriter()
+                }
+                def retained = engine == "deduplicate" ? null : 20
+                def previous = [[1,first ? 10 : (sum ? 13 : 3),first ? 6 : 7],[2,retained,first ? 4 : 5]]
+                def latest = [[1,first ? 10 : (sum ? 17 : 4),engine == "deduplicate" ? null : previous[0][2]],
+                              previous[1],[3,-5,2]]
+                def query = "SELECT id,v,n FROM ${name}"
+                def where = "WHERE pt='a' ORDER BY id"
+                readRust("${query} ${where}", latest)
+                readRust("${query} FOR VERSION AS OF ${before} ${where}", previous)
+                // Neither the partition key nor the primary key is projected.
+                readRust("SELECT n FROM ${name} WHERE pt='a' AND v=${latest[0][1]}", [[latest[0][2]]])
+                assertEquals([[1,99,9]], sql("${query} WHERE pt='b'"))
+                // Spark's raw ROW projection can return zeros even on Spark-only files.
+                // The audit table reads the same snapshot through the key/value decoder.
+                String reference = fmt == "row" ? "`${name}\$audit_log`" : name
+                assertEquals(latest, spark_paimon("SELECT id,v,n FROM ${db}.${reference} ${where}"))
+                if (!first) {
+                    spark_paimon """CALL paimon.sys.compact(table => 'test_paimon_rust_tables_db.${name}',
+                            compact_strategy => 'full')"""
+                    sql "REFRESH TABLE ${name}"
+                    assertTrue((sql("SELECT MIN(level) FROM ${name}\$files")[0][0] as int) > 0, name)
+                    readRust("${query} ${where}", latest)
+                    readRust("${query} FOR VERSION AS OF ${before} ${where}", previous)
+                }
+            }
+        }
+
+        // Each commit uses a different schema. Keep an untouched key from each epoch
+        // so that reading only the newest file cannot satisfy the final projection.
+        dataOptions.each { fmt, options ->
+            [false, true].each { keyed ->
+                String name = "evolution_${fmt}_${keyed ? 'pk' : 'append'}"
+                String table = "${db}.${name}"
+                String keys = keyed ? "'primary-key'='id', 'bucket'='1'" : "'bucket'='-1'"
+                spark_paimon_multi """
+                    DROP TABLE IF EXISTS ${table};
+                    CREATE TABLE ${table} (id INT, amount INT, label STRING, note STRING)
+                    USING paimon TBLPROPERTIES (${keys}, 'file.format'='${fmt}', ${options},
+                        'orc.create.index'='false', 'metadata.stats-mode'='none', 'write-only'='true');
+                    INSERT INTO ${table} VALUES (1,-7,'α','removed'),(2,0,NULL,'removed');
+                """
+                sql "SET enable_paimon_rust_writer=true"
+                sql "INSERT INTO ${name} SELECT 3,2147483647,'null','old'"
+                checkWriter()
+                def initial = snapshotIds(name).last()
+                spark_paimon_multi """
+                    ALTER TABLE ${table} ADD COLUMN active BOOLEAN;
+                    ALTER TABLE ${table} ALTER COLUMN amount TYPE BIGINT;
+                """
+                sql "REFRESH TABLE ${name}"
+                sql "SET enable_paimon_rust_writer=false"
+                sql """INSERT INTO ${name} (active,note,id,label,amount)
+                    SELECT true,'gone',4,'',4294967297"""
+                checkWriter("Java JNI", "rust_writer_disabled")
+                def widened = snapshotIds(name).last()
+                spark_paimon_multi """
+                    ALTER TABLE ${table} RENAME COLUMN label TO title;
+                    ALTER TABLE ${table} DROP COLUMN note;
+                    ALTER TABLE ${table} ADD COLUMN note INT;
+                """
+                sql "REFRESH TABLE ${name}"
+                sql "SET enable_paimon_rust_writer=true"
+                sql """INSERT INTO ${name} (note,title,id,amount,active)
+                    SELECT 8,'新',2,-4294967297,false UNION ALL SELECT 9,'a, b',5,NULL,true"""
+                checkWriter()
+                def current = snapshotIds(name)
+                assertEquals(4, current.size())
+                def expected = [[1,-7L,"α",null,null],[2,-4294967297L,"新",false,8],
+                                [3,2147483647L,"null",null,null],[4,4294967297L,"",true,null],
+                                [5,null,"a, b",true,9]]
+                if (!keyed) {
+                    expected.add(2, [2,0L,null,null,null])
+                }
+                String columns = "id,amount,title,active,note"
+                String order = "ORDER BY id,amount"
+                readRust("SELECT ${columns} FROM ${name} ${order}", expected)
+                readRust("SELECT id FROM ${name} WHERE note IS NULL ${order}",
+                        keyed ? [[1],[3],[4]] : [[1],[2],[3],[4]])
+                readRust("SELECT title FROM ${name} WHERE amount > 2147483647 OR note=8 ORDER BY id",
+                        [["新"],[""]])
+                readRust("SELECT id,amount FROM ${name} FOR VERSION AS OF ${initial} ORDER BY id",
+                        [[1,-7],[2,0],[3,2147483647]])
+                readRust("SELECT id,amount FROM ${name} FOR VERSION AS OF ${widened} WHERE active=true",
+                        [[4,4294967297L]])
+                assertEquals(expected, spark_paimon("SELECT ${columns} FROM ${table} ${order}"))
+            }
+        }
+
+        dataOptions.each { fmt, options ->
+            String props = """'bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none',
+                    'orc.create.index'='false', 'write-only'='true', ${options}"""
+            String nested = "containers_${fmt}"
+            String scalar = "scalars_${fmt}"
+            spark_paimon_multi """
+                DROP TABLE IF EXISTS ${db}.${nested};
+                DROP TABLE IF EXISTS ${db}.${scalar};
+                CREATE TABLE ${db}.${nested} (id INT, items ARRAY<STRUCT<k:STRING,v:ARRAY<INT>>>,
+                    labels MAP<STRING,ARRAY<STRING>>) USING paimon TBLPROPERTIES (${props});
+                INSERT INTO ${db}.${nested} VALUES
+                    (1,NULL,NULL),(2,array(),map()),(3,array(NULL),map('k',NULL));
+                CREATE TABLE ${db}.${scalar} (id INT, price DECIMAL(38,9), d DATE, ts TIMESTAMP_NTZ,
+                    amount DOUBLE, label STRING) USING paimon TBLPROPERTIES (${props});
+                INSERT INTO ${db}.${scalar} VALUES
+                    (1,NULL,NULL,NULL,CAST('NaN' AS DOUBLE),NULL),
+                    (2,0,DATE '1970-01-01',TIMESTAMP_NTZ '1970-01-01 00:00:00',CAST('Infinity' AS DOUBLE),''),
+                    (3,-0.000000001,DATE '2000-02-29',NULL,CAST('-Infinity' AS DOUBLE),'null');
+            """
+            sql "SET enable_paimon_rust_writer=true"
+            sql """INSERT INTO ${nested} SELECT 4,
+                    array(named_struct('k','雪','v',array(1,CAST(NULL AS INT),-7))),
+                    map('k',array('','null',CAST(NULL AS STRING)))"""
+            if (fmt in ["avro","orc"]) {
+                checkWriter("Java JNI", "column_type:ARRAY")
+            } else {
+                checkWriter()
+            }
+            // Null containers, empty containers, null children and missing map entries
+            // all yield NULL on lookup. Their cardinalities still differ.
+            String sizes = """SELECT id,cast(size(items) as int),cast(map_size(labels) as int),
+                    cast(size(labels['k']) as int) FROM ${nested} ORDER BY id"""
+            def counts = [[1,null,null,null],[2,0,0,null],[3,1,1,null],[4,1,1,3]]
+            readRust(sizes, counts)
+            readRust("""SELECT id,struct_element(items[1],'k'),struct_element(items[1],'v')[3],
+                    labels['k'][1],labels['k'][2],labels['k'][3] FROM ${nested} WHERE id>=3 ORDER BY id""",
+                    [[3,null,null,null,null,null],[4,"雪",-7,"","null",null]])
+            readRust("SELECT id FROM ${nested} WHERE items IS NULL OR map_size(labels)=0 ORDER BY id", [[1],[2]])
+            assertEquals([[4,"雪",-7,"","null",null]], spark_paimon("""SELECT id,items[0].k,items[0].v[2],
+                    labels['k'][0],labels['k'][1],labels['k'][2] FROM ${db}.${nested} WHERE id=4"""))
+
+            String maxPrice = "99999999999999999999999999999.999999999"
+            sql """INSERT INTO ${scalar}
+                    SELECT 4,CAST('${maxPrice}' AS DECIMAL(38,9)),DATE '1969-12-31',
+                        CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)),CAST('-0.0' AS DOUBLE),'雪😀'
+                    UNION ALL SELECT 5,CAST('-${maxPrice}' AS DECIMAL(38,9)),DATE '2024-02-29',
+                        CAST('2024-02-29 23:59:59.000001' AS DATETIMEV2(6)),CAST('0.0' AS DOUBLE),'a, b'"""
+            if (fmt == "orc") {
+                checkWriter("Java JNI", "column_type:DECIMAL")
+            } else {
+                checkWriter()
+            }
+            readRust("""SELECT id,CAST(price AS STRING),CAST(d AS STRING),CAST(ts AS STRING),label
+                    FROM ${scalar} WHERE amount=0 ORDER BY id""",
+                    [[4,maxPrice,"1969-12-31","1969-12-31 23:59:59.999999","雪😀"],
+                     [5,"-${maxPrice}".toString(),"2024-02-29","2024-02-29 23:59:59.000001","a, b"]])
+            readRust("SELECT id,label FROM ${scalar} WHERE isnan(amount) OR abs(amount)>1 ORDER BY id",
+                    [[1,null],[2,""],[3,"null"]])
+            readRust("SELECT id FROM ${scalar} WHERE price<0 OR ts<'1970-01-01' ORDER BY id", [[3],[4],[5]])
+            readRust("SELECT id FROM ${scalar} WHERE label <=> NULL OR label='' ORDER BY id", [[1],[2]])
+        }
+
+        sql "SET enable_paimon_rust_reader=${savedReader}"
         // A snapshot keeps the greatest sequence per key. The input log must also contain
         // superseded rows, including a sequence older than the previous commit.
         dataOptions.keySet().each { data ->
@@ -578,11 +820,13 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         checkWriter()
         qt_fixed_summary "SELECT COUNT(*), MIN(id), MAX(id) FROM t_fixed"
         compareWithSpark("t_fixed")
-        order_qt_fixed_rust_reader """SELECT /*+ SET_VAR(enable_file_scanner_v2=true,
-            enable_paimon_rust_reader=true, force_jni_scanner=false) */ *
-            FROM t_fixed WHERE id < 100 ORDER BY id"""
-        String readQueryId = sql("SELECT last_query_id()")[0][0].toString()
-        profiles.getProfile(readQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+        try (def point = paimonRustReaderPoint("test_paimon_rust_tables_catalog")) {
+            order_qt_fixed_rust_reader """SELECT /*+ SET_VAR(enable_file_scanner_v2=true,
+                enable_paimon_rust_reader=true, force_jni_scanner=false) */ *
+                FROM t_fixed WHERE id < 100 ORDER BY id"""
+            String readQueryId = sql("SELECT last_query_id()")[0][0].toString()
+            profiles.getProfile(readQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+        }
 
         // These keys require the SDK's bucket hash rather than Doris native routing.
         // Updating the Java key must stay in the same bucket and leave exactly one row.
@@ -687,6 +931,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         compareWithSpark("t_dynamic")
     } finally {
         client.shutdown()
+        sql "SET enable_paimon_rust_reader=${savedReader}"
         sql "SET enable_paimon_rust_writer=${originalRust[0][0]}"
         sql "SET force_jni_scanner=${originalScanner[0][0]}"
         sql "SET parallel_pipeline_task_num=${originalParallelism[0][0]}"

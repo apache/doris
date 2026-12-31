@@ -52,15 +52,17 @@ TEST(FileScanRangeUtilsTest, AvroCanUseNativeReads) {
     EXPECT_TRUE(validate_file_scan_support(params, &range).ok());
 }
 
-TEST(FileScanRangeUtilsTest, IcebergFilesCannotBeIgnored) {
+TEST(FileScanRangeUtilsTest, SnapshotFilesCannotBeIgnored) {
     TFileRangeDesc range;
-    range.table_format_params.__set_table_format_type("iceberg");
-    range.__isset.table_format_params = true;
-    for (auto format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC,
-                        TFileFormatType::FORMAT_JNI}) {
-        range.__set_format_type(format);
-        EXPECT_FALSE(can_ignore_not_found_file(range, true));
-        EXPECT_FALSE(can_ignore_not_found_file(range, false));
+    for (const auto* table : {"iceberg", "paimon"}) {
+        range.table_format_params.__set_table_format_type(table);
+        range.__isset.table_format_params = true;
+        for (auto format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC,
+                            TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_JNI}) {
+            range.__set_format_type(format);
+            EXPECT_FALSE(can_ignore_not_found_file(range, true));
+            EXPECT_FALSE(can_ignore_not_found_file(range, false));
+        }
     }
 }
 
@@ -68,7 +70,7 @@ TEST(FileScanRangeUtilsTest, OtherFilesRespectIgnoreSetting) {
     TFileRangeDesc range;
     EXPECT_TRUE(can_ignore_not_found_file(range, true));
     EXPECT_FALSE(can_ignore_not_found_file(range, false));
-    for (const auto* format : {"hive", "hudi", "paimon"}) {
+    for (const auto* format : {"hive", "hudi"}) {
         range.table_format_params.__set_table_format_type(format);
         range.__isset.table_format_params = true;
         EXPECT_TRUE(can_ignore_not_found_file(range, true));

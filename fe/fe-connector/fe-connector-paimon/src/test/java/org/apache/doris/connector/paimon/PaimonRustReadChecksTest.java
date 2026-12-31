@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.paimon;
 
-import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
 import org.apache.paimon.CoreOptions;
@@ -33,13 +32,11 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
-import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -47,12 +44,10 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,32 +55,31 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-public class PaimonRustReaderSelectorTest {
-    @TempDir
-    java.nio.file.Path tempDir;
+public class PaimonRustReadChecksTest extends PaimonReaderTestBase {
 
     @Test
-    public void compatibleSplitUsesRustOnlyWhenEveryPlanGateIsEnabled() throws Exception {
+    public void rustRequiresSessionAndBackendSupport() {
+        Assertions.assertTrue(PaimonRustReadChecks.isEnabled(enabledSession(), true));
+        Assertions.assertFalse(PaimonRustReadChecks.isEnabled(session(false, true), true));
+        Assertions.assertTrue(PaimonRustReadChecks.isEnabled(session(true, false), true));
+        Assertions.assertFalse(PaimonRustReadChecks.isEnabled(session(true, true, true), true));
+        Assertions.assertFalse(PaimonRustReadChecks.isEnabled(enabledSession(), false));
+    }
+
+    @Test
+    public void splitEligibilityDependsOnReadModeAndProjectedTypes() throws Exception {
         FileStoreTable table = table(fileLocation("compatible"), Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertTrue(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, false).canRead(split));
-        Assertions.assertFalse(selector(session(false, true), true, table, Collections.emptyMap(),
-                false, false, false).canRead(split));
-        Assertions.assertTrue(selector(session(true, false), true, table, Collections.emptyMap(),
-                false, false, false).canRead(split));
-        Assertions.assertFalse(selector(session(true, true, true), true, table, Collections.emptyMap(),
-                false, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), false, table, Collections.emptyMap(),
-                false, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 true, false, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, true, false).canRead(split));
-        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertTrue(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, true).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, true).canRead(split(file("data.orc", table.schema().id(), null))));
     }
 
@@ -95,33 +89,33 @@ public class PaimonRustReaderSelectorTest {
                 Collections.singletonMap(CoreOptions.SCAN_MODE.key(), "latest-full"), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertTrue(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, false).canRead(split));
     }
 
     @Test
     public void locationSchemeAndCredentialsStayOnTheVerifiedAllowlist() {
-        Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedLocationScheme("file:///warehouse/t"));
-        Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedLocationScheme("s3://bucket/t"));
-        Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedLocationScheme("relative/path"));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedLocationScheme("gs://bucket/t"));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedLocationScheme(null));
+        Assertions.assertTrue(PaimonRustReadChecks.isRustVerifiedLocationScheme("file:///warehouse/t"));
+        Assertions.assertTrue(PaimonRustReadChecks.isRustVerifiedLocationScheme("s3://bucket/t"));
+        Assertions.assertTrue(PaimonRustReadChecks.isRustVerifiedLocationScheme("relative/path"));
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedLocationScheme("gs://bucket/t"));
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedLocationScheme(null));
     }
 
     @Test
     public void ossHdfsCannotUseTheObjectStoreReader() throws Exception {
         FileStoreTable table = table("oss://bucket/table", Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
-        for (Map<String, String> properties : Arrays.asList(
+        for (Map<String, String> properties : List.of(
                 Map.of("fs.oss-hdfs.support", "true"), Map.of("oss.hdfs.enabled", "TRUE"),
                 Map.of("fs.oss.endpoint", "https://region.oss-dls.aliyuncs.com:443"),
                 Map.of("AWS_ENDPOINT", "region.oss-dls.aliyuncs.com"))) {
-            PaimonRustReaderSelector selector = selector(enabledSession(), true, table, properties,
+            PaimonRustReadChecks selector = new PaimonRustReadChecks(table, properties,
                     false, false, false);
             Assertions.assertFalse(selector.canRead(split), properties.toString());
             Assertions.assertFalse(selector.canPlanVectorSearch());
         }
-        Assertions.assertTrue(selector(enabledSession(), true, table,
+        Assertions.assertTrue(new PaimonRustReadChecks(table,
                 Map.of("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem",
                         "fs.oss.endpoint", "oss-region.aliyuncs.com"), false, false, false).canRead(split));
     }
@@ -131,47 +125,47 @@ public class PaimonRustReaderSelectorTest {
         FileStoreTable table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, false).canRead(split));
 
         Map<String, String> staticKeys = new HashMap<>();
         staticKeys.put("AWS_ACCESS_KEY", "access");
         staticKeys.put("AWS_SECRET_KEY", "secret");
-        Assertions.assertTrue(selector(enabledSession(), true, table, staticKeys,
+        Assertions.assertTrue(new PaimonRustReadChecks(table, staticKeys,
                 false, false, false).canRead(split));
 
         Map<String, String> anonymous = Collections.singletonMap("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        Assertions.assertTrue(selector(enabledSession(), true, table, anonymous,
+        Assertions.assertTrue(new PaimonRustReadChecks(table, anonymous,
                 false, false, false).canRead(split));
 
         Map<String, String> conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
+        Assertions.assertFalse(new PaimonRustReadChecks(table, conflicting,
                 false, false, false).canRead(split));
 
         conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/example");
-        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
+        Assertions.assertFalse(new PaimonRustReadChecks(table, conflicting,
                 false, false, false).canRead(split));
 
         conflicting = new HashMap<>(staticKeys);
         conflicting.put("AWS_TOKEN", "session-token");
-        Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
+        Assertions.assertFalse(new PaimonRustReadChecks(table, conflicting,
                 false, false, false).canRead(split));
     }
 
     @Test
     public void hdfsRejectsAuthenticationHaAndUnknownFilesystemOptions() {
-        Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(Collections.emptyMap()));
-        Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
+        Assertions.assertTrue(PaimonRustReadChecks.isRustVerifiedHdfsBackend(Collections.emptyMap()));
+        Assertions.assertTrue(PaimonRustReadChecks.isRustVerifiedHdfsBackend(
                 Collections.singletonMap("fs.defaultFS", "hdfs://namenode")));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedHdfsBackend(
                 Collections.singletonMap("hadoop.security.authentication", "kerberos")));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedHdfsBackend(
                 Collections.singletonMap("dfs.nameservices", "cluster")));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedHdfsBackend(
                 Collections.singletonMap("dfs.client.failover.proxy.provider.cluster", "provider")));
-        Assertions.assertFalse(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
+        Assertions.assertFalse(PaimonRustReadChecks.isRustVerifiedHdfsBackend(
                 Collections.singletonMap("hadoop.username", "alice")));
     }
 
@@ -179,7 +173,7 @@ public class PaimonRustReaderSelectorTest {
     public void orcTimestampLtzAndCrossFilesystemFilesUseJni() throws Exception {
         FileStoreTable table = table(fileLocation("timestamp-ltz"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
-        PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
+        PaimonRustReadChecks selector = new PaimonRustReadChecks(table,
                 Collections.emptyMap(), false, false, false);
 
         Assertions.assertFalse(selector.canRead(split(file("data.orc", table.schema().id(), null))));
@@ -191,7 +185,7 @@ public class PaimonRustReaderSelectorTest {
     @Test
     public void externalPathsMustShareTheTableFileSystem() throws Exception {
         FileStoreTable table = table(fileLocation("external"), Collections.emptyMap(), DataTypes.INT());
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, false);
         long id = table.schema().id();
         DataFileMeta external = file("a.parquet", id, fileLocation("other") + "a.parquet");
@@ -206,11 +200,11 @@ public class PaimonRustReaderSelectorTest {
     public void unsupportedMergeOptionsAreRejectedByEngine() {
         Map<String, String> options = new HashMap<>();
         options.put("fields.v.ignore-delete", "true");
-        Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
+        Assertions.assertTrue(PaimonRustReadChecks.hasRustUnsupportedMergeOption(
                 options, CoreOptions.MergeEngine.PARTIAL_UPDATE));
-        Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
+        Assertions.assertTrue(PaimonRustReadChecks.hasRustUnsupportedMergeOption(
                 Collections.singletonMap("fields.v.sequence-group", "v"), CoreOptions.MergeEngine.AGGREGATE));
-        Assertions.assertFalse(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
+        Assertions.assertFalse(PaimonRustReadChecks.hasRustUnsupportedMergeOption(
                 Collections.singletonMap("partial-update.ignore-delete", "true"),
                 CoreOptions.MergeEngine.PARTIAL_UPDATE));
     }
@@ -219,8 +213,8 @@ public class PaimonRustReaderSelectorTest {
     public void timestampLtzDetectionTraversesNestedTypes() {
         DataType nested = DataTypes.ARRAY(DataTypes.MAP(DataTypes.STRING(),
                 DataTypes.ROW(DataTypes.FIELD(1, "ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)))));
-        Assertions.assertTrue(PaimonRustReaderSelector.containsTimestampLtz(nested));
-        Assertions.assertFalse(PaimonRustReaderSelector.containsTimestampLtz(
+        Assertions.assertTrue(PaimonScanUtils.containsTimestampLtz(nested));
+        Assertions.assertFalse(PaimonScanUtils.containsTimestampLtz(
                 DataTypes.ROW(DataTypes.FIELD(1, "ts", DataTypes.TIMESTAMP(3)))));
     }
 
@@ -230,18 +224,18 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertEquals(year3000, Timestamp.fromLocalDateTime(year3000).toLocalDateTime());
         FileStoreTable timestamp9 = table(fileLocation("timestamp-9"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP(9));
-        Assertions.assertFalse(selector(enabledSession(), true, timestamp9, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(timestamp9, Collections.emptyMap(),
                 false, false, false).canRead(split(file("data.parquet", timestamp9.schema().id(), null))));
 
         FileStoreTable nestedTimestamp9 = table(fileLocation("nested-timestamp-9"), Collections.emptyMap(),
                 DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(1, "ts", DataTypes.TIMESTAMP(9)))));
-        Assertions.assertFalse(selector(enabledSession(), true, nestedTimestamp9, Collections.emptyMap(),
+        Assertions.assertFalse(new PaimonRustReadChecks(nestedTimestamp9, Collections.emptyMap(),
                 false, false, false)
                 .canRead(split(file("data.parquet", nestedTimestamp9.schema().id(), null))));
 
         FileStoreTable timestamp6 = table(fileLocation("timestamp-6"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP(6));
-        Assertions.assertTrue(selector(enabledSession(), true, timestamp6, Collections.emptyMap(),
+        Assertions.assertTrue(new PaimonRustReadChecks(timestamp6, Collections.emptyMap(),
                 false, false, false).canRead(split(file("data.parquet", timestamp6.schema().id(), null))));
     }
 
@@ -255,7 +249,7 @@ public class PaimonRustReaderSelectorTest {
                 .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
                 .option("merge-engine", engine).option(engine + ".ignore-delete", "true").build());
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, false, false);
         long id = table.schema().id();
         DataFileMeta clean = keyedFile("clean.parquet", id, 0L);
@@ -278,7 +272,7 @@ public class PaimonRustReaderSelectorTest {
                 .option("merge-engine", engine)
                 .option("changelog-producer", "lookup").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         DataSplit split = expandedSplit(keyedFile("b.parquet", 0, 0L));
         Assertions.assertTrue(reader.canRead(split));
         // Even level-zero inputs can turn a singleton UPDATE_AFTER into INSERT in Rust audit.
@@ -295,7 +289,7 @@ public class PaimonRustReaderSelectorTest {
                 .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
                 .option("merge-engine", engine).build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
         Assertions.assertTrue(reader.canReadAudit(split(false, false, clean)));
         Assertions.assertFalse(reader.canReadAudit(split(true, clean)));
@@ -311,7 +305,7 @@ public class PaimonRustReaderSelectorTest {
         for (boolean fallback : List.of(false, true)) {
             DataSplit raw = split(keyedFile("legacy.parquet", 0, null));
             DataSplit wrapped = (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(raw, fallback);
-            DataSplit normalized = PaimonScanPlanProvider.normalizePrimaryKeySplit(wrapped);
+            DataSplit normalized = PaimonRowScan.normalizePrimaryKeySplit(wrapped);
             DataSplit decoded = InstantiationUtil.deserializeObject(InstantiationUtil.serializeObject(normalized),
                     getClass().getClassLoader());
             Assertions.assertFalse(decoded.rawConvertible());
@@ -429,7 +423,7 @@ public class PaimonRustReaderSelectorTest {
         }
         new FileSystemSchemaManager(io, location).createTable(schema.build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         DataFileMeta[] files = new DataFileMeta[5];
         String suffix = orc ? ".orc" : ".parquet";
         Arrays.setAll(files, i -> keyedFile("data-" + i + suffix, 0, 0L));
@@ -448,7 +442,7 @@ public class PaimonRustReaderSelectorTest {
                 .primaryKey("id").option("bucket", "1").option("sequence.field", "seq")
                 .option("deletion-vectors.enabled", "false").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         DataFileMeta[] files = new DataFileMeta[5];
         Arrays.setAll(files, i -> keyedFile("data-" + i + ".parquet", 0, 0L));
         DataSplit small = split(false, false, Arrays.copyOf(files, 4));
@@ -458,13 +452,14 @@ public class PaimonRustReaderSelectorTest {
                 keyedFile("rows.parquet", 0, 0L, 1024, 1))));
         Assertions.assertFalse(reader.canRead(split(false, false, files[0],
                 keyedFile("bytes.parquet", 0, 0L, 1, 1024 * 1024))));
-        Assertions.assertFalse(selector(session(true, true, true), true, table, Map.of(), false, false, false)
-                .canRead(small));
+        PaimonTableHandle handle = new PaimonTableHandle("db", "nested-sequence", List.of(), List.of());
+        PaimonReaderSelector forced = PaimonReaderSelectorTest.readers(session(true, true, true), handle, table);
+        Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(small, small.convertToRawFiles()));
 
         // A cast admitted by the expanded path still needs compatible sequence ordering.
         manager.commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
         FileStoreTable evolved = FileStoreTableFactory.create(io, location);
-        reader = selector(enabledSession(), true, evolved, Map.of(), false, false, false);
+        reader = new PaimonRustReadChecks(evolved, Map.of(), false, false, false);
         Assertions.assertFalse(reader.canRead(small));
         Assertions.assertTrue(reader.canRead(split(false, false, keyedFile("current.parquet", 1, 0L))));
     }
@@ -533,14 +528,14 @@ public class PaimonRustReaderSelectorTest {
         DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
         DataFileMeta other = keyedFile("other.parquet", 0, deletes);
         for (DataSplit unchanged : List.of(split(clean), split(true, other), split(false, false, other))) {
-            Assertions.assertSame(unchanged, PaimonScanPlanProvider.normalizePrimaryKeySplit(unchanged));
+            Assertions.assertSame(unchanged, PaimonRowScan.normalizePrimaryKeySplit(unchanged));
         }
         for (DataSplit raw : List.of(split(other), split(clean, other), split(other, clean))) {
-            DataSplit planned = PaimonScanPlanProvider.normalizePrimaryKeySplit(raw);
+            DataSplit planned = PaimonRowScan.normalizePrimaryKeySplit(raw);
             Assertions.assertTrue(raw.rawConvertible());
             Assertions.assertFalse(planned.rawConvertible());
             Assertions.assertEquals(raw.dataFiles(), planned.dataFiles());
-            Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+            Assertions.assertSame(planned, PaimonRowScan.normalizePrimaryKeySplit(planned));
         }
     }
 
@@ -554,13 +549,13 @@ public class PaimonRustReaderSelectorTest {
                 .primaryKey("id").option("bucket", "1").option("merge-engine", engine)
                 .option("deletion-vectors.enabled", "false").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         // Only reducers already merged these raw splits. A new ORC merge must check timestamp range.
         boolean reducer = "aggregation".equals(engine) || "partial-update".equals(engine);
         for (Long deletes : Arrays.asList(null, 1L)) {
             DataSplit original = split(keyedFile("data.orc", 0, deletes));
             IndexedSplit indexed = new IndexedSplit(original, List.of(new Range(0, 0)), new float[] {0.5f});
-            IndexedSplit normalized = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+            IndexedSplit normalized = (IndexedSplit) PaimonRowScan.normalizePrimaryKeySplit(indexed);
             Assertions.assertEquals(reducer, reader.canRead(original, normalized.dataSplit()));
             Assertions.assertTrue(reader.canRead(normalized.dataSplit()));
         }
@@ -574,7 +569,7 @@ public class PaimonRustReaderSelectorTest {
                 .withDataDeletionFiles(Arrays.asList(null, new DeletionFile("deletes.bin", 10L, 16L, 1L)))
                 .rawConvertible(true).build();
         IndexedSplit indexed = new IndexedSplit(raw, List.of(new Range(3, 4)), new float[] {0.5f, 0.25f});
-        IndexedSplit planned = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+        IndexedSplit planned = (IndexedSplit) PaimonRowScan.normalizePrimaryKeySplit(indexed);
         Assertions.assertEquals(indexed.rowRanges(), planned.rowRanges());
         Assertions.assertArrayEquals(indexed.scores(), planned.scores());
         DataSplit data = planned.dataSplit();
@@ -586,7 +581,7 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertEquals(raw.totalBuckets(), data.totalBuckets());
         Assertions.assertEquals(raw.dataFiles(), data.dataFiles());
         Assertions.assertEquals(raw.deletionFiles(), data.deletionFiles());
-        Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+        Assertions.assertSame(planned, PaimonRowScan.normalizePrimaryKeySplit(planned));
     }
 
     @ParameterizedTest
@@ -598,7 +593,7 @@ public class PaimonRustReaderSelectorTest {
         new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
                 .column("id", DataTypes.INT().notNull()).primaryKey("id").option("bucket", "1").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Map.of(), false, false, false);
         DataFileMeta change = keyedFile("change.parquet", 0, deletes);
         DataFileMeta boundary = keyedFile("boundary.parquet", 0, 0L, 1023, 1023 * 1024);
         Assertions.assertTrue(reader.canRead(split(false, false, change, boundary)));
@@ -623,7 +618,7 @@ public class PaimonRustReaderSelectorTest {
                 .option("deletion-vectors.enabled", "true")
                 .option("deletion-vectors.merge-on-read", "true").build());
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
-        PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
+        PaimonRustReadChecks selector = new PaimonRustReadChecks(table,
                 Collections.emptyMap(),
                 false, false, false);
         DataFileMeta data = file("data.parquet", table.schema().id(), null);
@@ -665,7 +660,7 @@ public class PaimonRustReaderSelectorTest {
         TPaimonTableDesc original =
                 PaimonTableDescriptor.describeForScan(table, "db", "t", Collections.emptyMap());
         TPaimonTableDesc exact =
-                PaimonScanPlanProvider.vectorTableDescriptor(original, false);
+                PaimonVectorScanPlanner.vectorTableDescriptor(original, false);
         TableSchema schema = JsonSerdeUtil.fromJson(exact.getSchemaJson(), TableSchema.class);
         Assertions.assertEquals("full", schema.options().get("vector-index.search-mode"));
         Assertions.assertEquals("audit", exact.getBranch());
@@ -675,21 +670,8 @@ public class PaimonRustReaderSelectorTest {
         TableSchema ordinary = JsonSerdeUtil.fromJson(
                 original.getSchemaJson(), TableSchema.class);
         Assertions.assertEquals("fast", ordinary.options().get("vector-index.search-mode"));
-        Assertions.assertSame(original, PaimonScanPlanProvider.vectorTableDescriptor(original, true));
+        Assertions.assertSame(original, PaimonVectorScanPlanner.vectorTableDescriptor(original, true));
         Assertions.assertEquals(original.getStorageOptions(), exact.getStorageOptions());
-    }
-
-    private String fileLocation(String name) throws Exception {
-        java.nio.file.Path path = Files.createDirectories(tempDir.resolve(name));
-        return path.toUri().toString();
-    }
-
-    private static FileStoreTable table(String location, Map<String, String> options, DataType valueType) {
-        List<DataField> fields = Collections.singletonList(new DataField(0, "v", valueType));
-        TableSchema schema = new TableSchema(0, fields, 0, Collections.emptyList(),
-                Collections.emptyList(), options, null);
-        return FileStoreTableFactory.create(LocalFileIO.create(), new Path(location), schema,
-                CatalogEnvironment.empty());
     }
 
     private static DataFileMeta keyedFile(String name, long schemaId, Long deletes) {
@@ -702,19 +684,13 @@ public class PaimonRustReaderSelectorTest {
                 FileSource.APPEND, Collections.emptyList(), null, Collections.emptyList());
     }
 
-    private static DataFileMeta file(String name, long schemaId, String externalPath) {
-        return DataFileMeta.forAppend(name, 1024, 1, SimpleStats.EMPTY_STATS,
-                1, 1, schemaId, Collections.emptyList(), null, FileSource.APPEND,
-                Collections.emptyList(), externalPath, null, Collections.emptyList());
-    }
-
     @Test
     public void incrementalReadsUseOnlyStreamingDataSplits() throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put("incremental-between", "1,2");
         options.put("incremental-between-scan-mode", "delta");
         FileStoreTable table = table(fileLocation("delta"), options, DataTypes.INT());
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+        PaimonRustReadChecks reader = new PaimonRustReadChecks(table, Collections.emptyMap(),
                 false, true, false);
         DataFileMeta file = file("data.parquet", table.schema().id(), null);
         Assertions.assertTrue(reader.canRead(split(true, file)));
@@ -724,94 +700,5 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertFalse(schema.options().containsKey("incremental-between"));
         Assertions.assertFalse(schema.options().containsKey("incremental-between-scan-mode"));
         Assertions.assertEquals("1,2", table.schema().options().get("incremental-between"));
-    }
-
-    private static DataSplit split(DataFileMeta... files) {
-        return split(false, files);
-    }
-
-    private static DataSplit split(boolean streaming, DataFileMeta... files) {
-        return split(streaming, true, files);
-    }
-
-    private static DataSplit split(boolean streaming, boolean rawConvertible, DataFileMeta... files) {
-        return DataSplit.builder()
-                .withSnapshot(1)
-                .withPartition(BinaryRow.EMPTY_ROW)
-                .withBucket(0)
-                .withBucketPath("bucket-0")
-                .withDataFiles(Arrays.asList(files))
-                .isStreaming(streaming)
-                .rawConvertible(rawConvertible)
-                .build();
-    }
-
-    private static PaimonRustReaderSelector selector(ConnectorSession session,
-            boolean backendsSupportRust, FileStoreTable table,
-            Map<String, String> storageProperties, boolean usesFallbackRead,
-            boolean incrementalRead, boolean projectedVariant) {
-        return new PaimonRustReaderSelector(session, backendsSupportRust, table,
-                storageProperties, usesFallbackRead, incrementalRead, projectedVariant);
-    }
-
-    private static ConnectorSession enabledSession() {
-        return session(true, true);
-    }
-
-    private static ConnectorSession session(boolean rustReader, boolean fileScannerV2) {
-        return session(rustReader, fileScannerV2, false);
-    }
-
-    private static ConnectorSession session(boolean rustReader, boolean fileScannerV2, boolean forceJniScanner) {
-        Map<String, String> properties = new HashMap<>();
-        properties.put("enable_paimon_rust_reader", Boolean.toString(rustReader));
-        properties.put("enable_file_scanner_v2", Boolean.toString(fileScannerV2));
-        properties.put("force_jni_scanner", Boolean.toString(forceJniScanner));
-        return new ConnectorSession() {
-            @Override
-            public String getQueryId() {
-                return "query";
-            }
-
-            @Override
-            public String getUser() {
-                return "user";
-            }
-
-            @Override
-            public String getTimeZone() {
-                return "UTC";
-            }
-
-            @Override
-            public String getLocale() {
-                return "en_US";
-            }
-
-            @Override
-            public long getCatalogId() {
-                return 1;
-            }
-
-            @Override
-            public String getCatalogName() {
-                return "catalog";
-            }
-
-            @Override
-            public <T> T getProperty(String name, Class<T> type) {
-                return null;
-            }
-
-            @Override
-            public Map<String, String> getCatalogProperties() {
-                return Collections.emptyMap();
-            }
-
-            @Override
-            public Map<String, String> getSessionProperties() {
-                return properties;
-            }
-        };
     }
 }
