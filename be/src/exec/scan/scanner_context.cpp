@@ -414,8 +414,21 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         }
     }
 
-    // A peer can exhaust the LIMIT without taking our transfer lock. Use one snapshot:
-    // if the last result sees rows remaining, it must reschedule or nobody can wake us.
+    // Use one LIMIT snapshot for both decisions. Each context has its own _transfer_lock
+    // and dependency, but all instances of the operator share the atomic row count.
+    // Suppose A just consumed its last non-EOS block, with no other completed result,
+    // in-flight task or queued runnable. Two separate loads allowed this interleaving:
+    //
+    //      Context A (consumer holding A's lock)      Context B (scanner)
+    // T1   Finish check reads 100, so A stays open.
+    // T2                                              fetch_sub(100) takes LIMIT to 0.
+    // T3   Retry check reads 0. A parks its only task.
+    // T4   A blocks its dependency.
+    // T5                                              Publishes to B and wakes only B.
+    //
+    // A pending task alone cannot wake A. In this example, observing LIMIT <= 0 at T1
+    // finishes A immediately. Observing 100 commits A to retry even if B exhausts the
+    // LIMIT at T2. The retry sees 0, publishes an empty block and wakes A to finish.
     const bool limit_exhausted = _is_shared_scan_limit_exhausted();
     TEST_SYNC_POINT("ScannerContext::get_block_from_queue:after_limit_snapshot");
     if (_completed_tasks.empty() && (_num_finished_scanners == _all_scanners.size() ||
