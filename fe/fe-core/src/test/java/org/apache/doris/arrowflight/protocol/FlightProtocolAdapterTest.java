@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
@@ -88,8 +89,14 @@ public class FlightProtocolAdapterTest {
     private static ConnectContext flightSession() {
         // Registrable in the one pool: the pool files a session under its user and asks its Env
         // for the user's connection limit.
-        return ConnectPoolTestSupport.flightSession(ConnectPoolTestSupport.envAllowing(100), UserIdentity.ROOT,
-                "test-peer-identity");
+        ConnectContext ctx = ConnectPoolTestSupport.flightSession(ConnectPoolTestSupport.envAllowing(100),
+                UserIdentity.ROOT, "test-peer-identity");
+        Mockito.when(ctx.getEnv().getTokenManager()).thenReturn(new TokenManager());
+        return ctx;
+    }
+
+    private static void replaySigningToken(ConnectContext ctx) {
+        ctx.getEnv().getTokenManager().replay(List.of(new TokenManager.TokenEntry("T1", "active")), "T1");
     }
 
     // A command that blocks on a latch, run from a plain thread.
@@ -312,8 +319,26 @@ public class FlightProtocolAdapterTest {
     }
 
     @Test
+    public void testBeforeQueryRejectsMissingTokenUntilReplay() {
+        ConnectContext ctx = flightSession();
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
+        adapter.beforeStatement(ctx);
+
+        IllegalStateException error = Assertions.assertThrows(IllegalStateException.class,
+                () -> adapter.beforeQuery(ctx));
+        Assertions.assertEquals("Flight signing token is not ready", error.getMessage());
+        Assertions.assertTrue(ctx.isReturnResultFromLocal());
+        Assertions.assertTrue(ctx.getFlightSqlEndpointsLocations().isEmpty());
+
+        replaySigningToken(ctx);
+        adapter.beforeQuery(ctx);
+        Assertions.assertFalse(ctx.isReturnResultFromLocal());
+    }
+
+    @Test
     public void testWhereTheResultIsFollowsTheStatementLifecycle() throws Exception {
         ConnectContext ctx = flightSession();
+        replaySigningToken(ctx);
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
         ShowResultSet resultSet = new ShowResultSet(
                 ShowResultSetMetaData.builder().addColumn(new Column("c", ScalarType.createVarchar(20))).build(),
@@ -361,6 +386,7 @@ public class FlightProtocolAdapterTest {
     @Test
     public void testAnAttemptStartsWhereTheStatementDid() {
         ConnectContext ctx = flightSession();
+        replaySigningToken(ctx);
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
 
         adapter.beforeStatement(ctx);
@@ -414,6 +440,7 @@ public class FlightProtocolAdapterTest {
     @Test
     public void testOnlyTheLastStatementOfARequestMayReturnAResult() throws Exception {
         ConnectContext ctx = flightSession();
+        replaySigningToken(ctx);
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         ShowResultSet resultSet = new ShowResultSet(

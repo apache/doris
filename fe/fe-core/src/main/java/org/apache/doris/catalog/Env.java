@@ -29,6 +29,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.arrowflight.DorisFlightSqlService;
 import org.apache.doris.authentication.AuthenticationIntegrationMgr;
 import org.apache.doris.authentication.AuthenticationIntegrationRuntime;
 import org.apache.doris.authentication.RoleMappingMgr;
@@ -7086,6 +7087,9 @@ public class Env {
         ConfigBase.setMutableConfig(key, value);
         if ("ldap_default_roles".equals(key)) {
             getAuth().getLdapManager().refresh(true, null);
+        }
+        if ("arrow_flight_ticket_lifetime_seconds".equals(key) && Config.arrow_flight_sql_port != -1) {
+            DorisFlightSqlService.warnIfTicketLifetimeExceedsTokenRetention();
         }
         Field field = ConfigBase.getField(key);
         if (field != null && "enable_changelog_monitor".equals(field.getName())

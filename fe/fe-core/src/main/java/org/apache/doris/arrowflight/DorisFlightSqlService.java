@@ -53,6 +53,8 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -189,6 +191,26 @@ public class DorisFlightSqlService {
         return ignored;
     }
 
+    @VisibleForTesting
+    static Optional<String> ticketRetentionWarning(int lifetimeSeconds, int periodHours, int queueSize) {
+        // A ticket can be signed just before rotation. Reserve one slot for the new active token
+        // and one per rotation period covered by the ticket, without relying on propagation delays.
+        long periodSeconds = TimeUnit.HOURS.toSeconds(Math.max(1, periodHours));
+        long required = 1 + (lifetimeSeconds + periodSeconds - 1) / periodSeconds;
+        if (queueSize >= required) {
+            return Optional.empty();
+        }
+        return Optional.of("Token rotation may invalidate Arrow Flight tickets before they expire. "
+                + "This FE has arrow_flight_ticket_lifetime_seconds=" + lifetimeSeconds
+                + ", token_generate_period_hour=" + periodHours + " and token_queue_size=" + queueSize
+                + ". For this rotation period, set token_queue_size to at least " + required + " on the master FE.");
+    }
+
+    public static void warnIfTicketLifetimeExceedsTokenRetention() {
+        ticketRetentionWarning(Config.arrow_flight_ticket_lifetime_seconds, Config.token_generate_period_hour,
+                Config.token_queue_size).ifPresent(LOG::warn);
+    }
+
     public DorisFlightSqlService(int port) {
         ExtensionTypeRegistry.register(UuidType.INSTANCE);
         BufferAllocator allocator = inboundAllocator();
@@ -205,6 +227,7 @@ public class DorisFlightSqlService {
                             + " the default before the pools were merged) or set it below qe_max_connection",
                     Config.arrow_flight_max_connections, Config.qe_max_connection, flightMaxConnections);
         }
+        warnIfTicketLifetimeExceedsTokenRetention();
         List<String> ignoredTokenSettings = ignoredTokenSettings(Config.arrow_flight_token_cache_size,
                 Config.arrow_flight_token_alive_time_second);
         if (!ignoredTokenSettings.isEmpty()) {
