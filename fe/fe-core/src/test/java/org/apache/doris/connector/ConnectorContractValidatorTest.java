@@ -116,7 +116,7 @@ public class ConnectorContractValidatorTest {
     @Test
     void validatorRejectsBothPartitionDistributionArms() {
         // Invariant #5: the two hash arms are mutually exclusive. PhysicalConnectorTableSink checks
-        // requirePartitionLocalSortOnWrite() BEFORE requirePartitionHashOnWrite(), so a connector declaring
+        // requiresPartitionLocalSort() BEFORE requiresPartitionHashWrite(), so a connector declaring
         // both would silently get the local-sort arm and never the hash-without-sort it asked for. That is a
         // misconfiguration, so it must fail loud at registration. Both are otherwise internally consistent
         // (parallel + full-schema) to isolate the mutual-exclusion check as the sole reason for the throw.

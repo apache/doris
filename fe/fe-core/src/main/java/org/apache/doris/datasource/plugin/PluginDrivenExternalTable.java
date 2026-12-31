@@ -285,33 +285,6 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return metadata.getSyntheticScanPredicates(session, handleOpt.get(), connectorSnapshot);
     }
 
-    /**
-     * Returns whether the underlying connector supports multiple concurrent writers.
-     * Used by the planner to decide GATHER (single writer) vs parallel distribution.
-     */
-    public boolean supportsParallelWrite() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        ConnectorWritePlanProvider provider = writePlanProvider();
-        // requiresParallelWrite is byte-inert for a heterogeneous gateway (hive and iceberg both true), so the
-        // connector-level answer needs no per-handle resolution here.
-        return provider != null && withPluginContextClassLoader(provider, provider::requiresParallelWrite);
-    }
-
-    /**
-     * The CONNECTOR-LEVEL write plan provider, or null when this catalog's connector is absent or declares no
-     * write support. Callers must have already checked that the catalog is plugin-driven. Used by the write
-     * traits whose answer is the same for every table of a heterogeneous gateway, so paying for a per-handle
-     * resolution would buy nothing; the per-table ones go through
-     * {@link #resolveWriteCapabilityHandle(Connector)} and {@code getWritePlanProvider(handle)} instead.
-     */
-    private ConnectorWritePlanProvider writePlanProvider() {
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        return connector == null ? null
-                : withPluginContextClassLoader(connector, connector::getWritePlanProvider);
-    }
-
     private Optional<ConnectorTableHandle> resolveWriteCapabilityHandle(Connector connector) {
         return withPluginContextClassLoader(connector, () -> {
             ConnectorSession session = ((PluginDrivenExternalCatalog) catalog).buildConnectorSession();
@@ -724,44 +697,6 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW);
     }
 
-    /**
-     * Returns whether the underlying connector requires dynamic-partition writes to be
-     * hash-distributed by partition columns and locally sorted by them (e.g. MaxCompute Storage
-     * API). Used by {@code PhysicalConnectorTableSink} to require that distribution + sort for
-     * dynamic-partition writes; defaults to false so non-partitioned connectors are unaffected.
-     */
-    public boolean requirePartitionLocalSortOnWrite() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        ConnectorWritePlanProvider provider = writePlanProvider();
-        return provider != null
-                && withPluginContextClassLoader(provider, provider::requiresPartitionLocalSort);
-    }
-
-    /**
-     * Returns whether the underlying connector requires dynamic-partition writes to be hash-distributed by
-     * partition columns but <b>not</b> locally sorted (e.g. Hive: the file writer buffers a per-partition
-     * writer, so the hash alone keeps each partition on one instance without a sort). Used by
-     * {@code PhysicalConnectorTableSink} to require that hash distribution (no {@code MustLocalSortOrderSpec}) for
-     * dynamic-partition writes; a connector sets at most one of this and {@link #requirePartitionLocalSortOnWrite()}.
-     * Defaults to false so non-partitioned connectors are unaffected.
-     */
-    public boolean requirePartitionHashOnWrite() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        if (connector == null) {
-            return false;
-        }
-        // Per-table: hive requires partition-hash writes but iceberg does not, so resolve the handle.
-        return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider,
-                        provider::requiresPartitionHashWrite))
-                .orElse(false);
-    }
-
     /** Resolves all objects and traits used to plan one physical connector write in one metadata view. */
     public ConnectorWritePlanContext resolveWritePlanContext() {
         if (!(catalog instanceof PluginDrivenExternalCatalog)) {
@@ -803,7 +738,9 @@ public class PluginDrivenExternalTable extends ExternalTable {
         if (!(catalog instanceof PluginDrivenExternalCatalog)) {
             return false;
         }
-        ConnectorWritePlanProvider provider = writePlanProvider();
+        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
+        ConnectorWritePlanProvider provider = connector == null ? null
+                : withPluginContextClassLoader(connector, connector::getWritePlanProvider);
         return provider != null
                 && withPluginContextClassLoader(provider, provider::requiresFullSchemaWriteOrder);
     }

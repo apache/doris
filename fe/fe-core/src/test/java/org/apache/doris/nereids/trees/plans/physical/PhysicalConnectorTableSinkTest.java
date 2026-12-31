@@ -303,7 +303,7 @@ public class PhysicalConnectorTableSinkTest {
      * columns with NO mandatory local sort — byte-exact to legacy {@code PhysicalHiveTableSink}, which
      * hashed by the partition columns and never attached an order spec (the hive file writer buffers a
      * per-partition writer, so grouping the rows by a sort is unnecessary). The MaxCompute arm is skipped
-     * because {@code requirePartitionLocalSortOnWrite()} is false, so this reaches the new no-sort arm.
+     * because {@code requiresPartitionLocalSort()} is false, so this reaches the new no-sort arm.
      */
     @Test
     public void partitionHashWriteHashesByPartitionWithoutLocalSort() {

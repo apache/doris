@@ -135,11 +135,13 @@ public class PluginDrivenExternalTableTest {
         Mockito.when(provider.supportedOperations()).thenReturn(ops);
         Mockito.when(provider.getRowChangeStyle()).thenReturn(style);
         Mockito.when(provider.supportsWriteBranch()).thenReturn(branch);
+        Mockito.when(provider.requiresParallelWrite()).thenReturn(true);
         Mockito.when(provider.requiresPartitionHashWrite()).thenReturn(true);
+        Mockito.when(provider.requiresFullSchemaWriteOrder()).thenReturn(true);
         Mockito.when(provider.requiresMaterializeStaticPartitionValues()).thenReturn(true);
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
-        Mockito.when(connector.getWritePlanProvider(Mockito.any())).thenReturn(provider);
+        Mockito.when(connector.getWritePlanProvider(handle)).thenReturn(provider);
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         ConnectorSession session = noneScopedSession();
@@ -159,10 +161,29 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, table.getConnectorRowChangeStyle());
         Assertions.assertTrue(table.connectorSupportsWriteBranch(),
                 "the branch capability must come from the connector's per-handle overload");
-        Assertions.assertTrue(table.requirePartitionHashOnWrite(),
-                "partition-hash-write must come from the connector's per-handle overload");
         Assertions.assertTrue(table.materializeStaticPartitionValues(),
                 "materialize-static-partition must come from the connector's per-handle overload");
+    }
+
+    @Test
+    public void writePlanUsesDistributionTraitsFromTheResolvedHandle() {
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        statement.initializeBeExecVersion(17);
+        context.setStatementContext(statement);
+        context.setThreadLocalInfo();
+
+        PluginDrivenExternalTable table = capabilityTable(true, EnumSet.of(WriteOperation.INSERT), false);
+        ConnectorWritePlanContext plan = table.resolveWritePlanContext();
+        Assertions.assertTrue(plan.requiresParallelWrite());
+        Assertions.assertTrue(plan.requiresPartitionHashWrite());
+        Assertions.assertFalse(plan.requiresPartitionLocalSort());
+        Assertions.assertTrue(plan.requiresFullSchemaWriteOrder());
+
+        PluginDrivenExternalTable missing = capabilityTable(false, EnumSet.of(WriteOperation.INSERT), false);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                missing::resolveWritePlanContext);
+        Assertions.assertTrue(error.getMessage().contains("Cannot resolve connector table handle"));
     }
 
     @Test
@@ -175,8 +196,6 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals(ConnectorRowChangeStyle.NONE, table.getConnectorRowChangeStyle());
         Assertions.assertFalse(table.connectorSupportsWriteBranch(),
                 "an unresolvable handle degrades branch support to false");
-        Assertions.assertFalse(table.requirePartitionHashOnWrite(),
-                "an unresolvable handle degrades partition-hash-write to false");
         Assertions.assertFalse(table.materializeStaticPartitionValues(),
                 "an unresolvable handle degrades materialize-static-partition to false");
     }

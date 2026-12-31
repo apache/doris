@@ -216,18 +216,6 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         return new DdlException(operation + " operation is not supported for catalog: " + catalog.getName());
     }
 
-    public void setCatalog(ExternalCatalog catalog) {
-        this.catalog = catalog;
-    }
-
-    public void setDb(ExternalDatabase db) {
-        this.db = db;
-    }
-
-    public void setRemoteName(String remoteName) {
-        this.remoteName = remoteName;
-    }
-
     public boolean isView() {
         return false;
     }

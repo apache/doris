@@ -159,7 +159,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             if (oldConnector != null && oldConnector != newConnector) {
                 DefaultConnectorContext contextToClose = oldContext != connectorContext ? oldContext : null;
                 ExternalResourceReclaimer.getInstance().submit("replaced connector for catalog " + id,
-                        detachedResourceCleanup(() -> { }, oldConnector, contextToClose, name));
+                        detachedResourceCleanup(oldConnector, contextToClose, name));
             }
         }
         if (connector == null) {
@@ -1206,24 +1206,18 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     @Override
     protected Runnable detachResources() {
-        Runnable commonCleanup = super.detachResources();
         Connector connectorToClose = connector;
         DefaultConnectorContext contextToClose = connectorContext;
         connector = null;
         connectorContext = null;
         // Capture all stages together. A new runtime may be published before this action starts.
-        return detachedResourceCleanup(commonCleanup, connectorToClose, contextToClose, name);
+        return detachedResourceCleanup(connectorToClose, contextToClose, name);
     }
 
-    private static Runnable detachedResourceCleanup(Runnable commonCleanup, Connector connectorToClose,
+    private static Runnable detachedResourceCleanup(Connector connectorToClose,
             DefaultConnectorContext contextToClose, String catalogName) {
         return () -> {
             Throwable failure = null;
-            try {
-                commonCleanup.run();
-            } catch (Throwable e) {
-                failure = e;
-            }
             if (connectorToClose != null) {
                 Thread thread = Thread.currentThread();
                 ClassLoader previous = thread.getContextClassLoader();
@@ -1237,11 +1231,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                         }
                     });
                 } catch (Throwable e) {
-                    if (failure == null) {
-                        failure = e;
-                    } else if (failure != e) {
-                        failure.addSuppressed(e);
-                    }
+                    failure = e;
                 } finally {
                     thread.setContextClassLoader(previous);
                 }

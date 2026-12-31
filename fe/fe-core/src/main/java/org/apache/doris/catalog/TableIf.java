@@ -164,16 +164,7 @@ public interface TableIf {
         return ret;
     }
 
-    default List<Column> getBaseSchemaOrEmpty() {
-        try {
-            return getBaseSchema();
-        } catch (Exception e) {
-            LOG.warn("failed to get base schema for table {}", getName(), e);
-            return Lists.newArrayList();
-        }
-    }
-
-    /** {@link #getBaseSchemaOrEmpty()} over the metadata view; see {@link #getBaseSchemaForDisplay()}. */
+    /** Returns the display schema or an empty list when metadata cannot be loaded. */
     default List<Column> getBaseSchemaForDisplayOrEmpty() {
         try {
             return getBaseSchemaForDisplay();

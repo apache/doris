@@ -27,7 +27,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
@@ -76,7 +75,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -103,8 +101,6 @@ public abstract class ExternalCatalog
     public static final String LOWER_CASE_TABLE_NAMES = "lower_case_table_names";
     public static final String LOWER_CASE_DATABASE_NAMES = "lower_case_database_names";
 
-    // https://help.aliyun.com/zh/emr/emr-on-ecs/user-guide/use-rootpolicy-to-access-oss-hdfs?spm=a2c4g.11186623.help-menu-search-28066.d_0
-    public static final String OOS_ROOT_POLICY = "oss.root_policy";
     public static final String SCHEMA_CACHE_TTL_SECOND = "schema.cache.ttl-second";
     // -1 means cache with no ttl
     public static final int CACHE_NO_TTL = -1;
@@ -117,8 +113,6 @@ public abstract class ExternalCatalog
             USE_META_CACHE,
             CatalogProperty.ENABLE_MAPPING_VARBINARY,
             CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ);
-
-    protected static final int ICEBERG_CATALOG_EXECUTOR_THREAD_NUM = Runtime.getRuntime().availableProcessors();
 
     public static final String TEST_CONNECTION = "test_connection";
 
@@ -174,9 +168,6 @@ public abstract class ExternalCatalog
     private transient int activeTableLookupRefreshes;
 
     protected ExecutionAuthenticator executionAuthenticator;
-    protected ThreadPoolExecutor threadPoolWithPreAuth;
-
-    private volatile boolean isInitializing = false;
 
     public ExternalCatalog() {
     }
@@ -337,12 +328,6 @@ public abstract class ExternalCatalog
         if (LOG.isDebugEnabled()) {
             LOG.debug("start to init catalog {}:{}", name, id);
         }
-        if (isInitializing) {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("catalog {}:{} is initializing, skip make sure initialized.", name, id, new Exception());
-            }
-            return;
-        }
         try {
             initLocalObjects();
             if (!initialized) {
@@ -360,8 +345,6 @@ public abstract class ExternalCatalog
                 LOG.warn("failed to init catalog {}:{}", name, id, e);
             }
             throw new RuntimeException("Failed to init catalog: " + name + ", error: " + this.errorMsg, e);
-        } finally {
-            isInitializing = false;
         }
     }
 
@@ -955,7 +938,7 @@ public abstract class ExternalCatalog
     private Runnable detachRuntimeAndRetireCaches(Runnable updateProperties) {
         Runnable accessControllerCleanup = detachAccessController();
         Runnable retireConnectorCaches = captureConnectorCacheRetirement();
-        Runnable detachedResources = detachResources();
+        Runnable detachedResources = detachRuntime();
         List<Runnable> cleanupStages = new ArrayList<>();
         Runnable cleanup = () -> {
             Throwable failure = null;
@@ -1010,23 +993,21 @@ public abstract class ExternalCatalog
         return () -> { };
     }
 
-    /** Detach under this catalog's monitor; the returned action must only touch the captured old instances. */
-    protected Runnable detachResources() {
-        ThreadPoolExecutor oldThreadPool = threadPoolWithPreAuth;
-        threadPoolWithPreAuth = null;
+    private Runnable detachRuntime() {
         executionAuthenticator = null;
         transactionManager = null;
-        return () -> {
-            if (oldThreadPool != null) {
-                ThreadPoolManager.shutdownExecutorService(oldThreadPool);
-            }
-        };
+        return detachResources();
+    }
+
+    /** Detach under this catalog's monitor; the returned action must only touch the captured old instances. */
+    protected Runnable detachResources() {
+        return () -> { };
     }
 
     protected void closeResources() {
         Runnable cleanup;
         synchronized (this) {
-            cleanup = detachResources();
+            cleanup = detachRuntime();
         }
         cleanup.run();
     }
@@ -1800,10 +1781,6 @@ public abstract class ExternalCatalog
 
     public TransactionManager getTransactionManager() {
         return transactionManager;
-    }
-
-    public ThreadPoolExecutor getThreadPoolWithPreAuth() {
-        return threadPoolWithPreAuth;
     }
 
     /**

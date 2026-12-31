@@ -136,10 +136,6 @@ public abstract class ExternalDatabase
         this.extCatalog = extCatalog;
     }
 
-    public void setRemoteName(String remoteName) {
-        this.remoteName = remoteName;
-    }
-
     public void resetMetaToUninitialized() {
         if (LOG.isDebugEnabled()) {
             LOG.debug("resetToUninitialized db name {}, id {}, isInitializing: {}, initialized: {}",
