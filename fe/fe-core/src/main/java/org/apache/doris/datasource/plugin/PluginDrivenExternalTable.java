@@ -1790,22 +1790,19 @@ public class PluginDrivenExternalTable extends ExternalTable {
         if (connector == null) {
             return Optional.empty();
         }
-        ConnectorSession session = pluginCatalog.buildCrossStatementSession();
-        try {
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-            Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
-            if (!handleOpt.isPresent()) {
-                return Optional.empty();
-            }
-            Optional<ConnectorColumnStatistics> statsOpt =
-                    metadata.getColumnStatistics(session, handleOpt.get(), colName);
-            if (!statsOpt.isPresent()) {
-                return Optional.empty();
-            }
-            return toColumnStatistic(statsOpt.get(), getColumn(colName));
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(pluginCatalog.buildCrossStatementSession(), connector,
+                (session, metadata) -> {
+                    Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
+                    if (!handleOpt.isPresent()) {
+                        return Optional.empty();
+                    }
+                    Optional<ConnectorColumnStatistics> statsOpt =
+                            metadata.getColumnStatistics(session, handleOpt.get(), colName);
+                    if (!statsOpt.isPresent()) {
+                        return Optional.empty();
+                    }
+                    return toColumnStatistic(statsOpt.get(), getColumn(colName));
+                });
     }
 
     /**
@@ -1829,18 +1826,15 @@ public class PluginDrivenExternalTable extends ExternalTable {
         if (connector == null) {
             return Collections.emptyList();
         }
-        ConnectorSession session = pluginCatalog.buildCrossStatementSession();
-        try {
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-            MetadataRead read = observeConnectorMetadata(session, metadata);
-            Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
-            if (!handleOpt.isPresent()) {
-                return Collections.emptyList();
-            }
-            return read.execute(() -> metadata.listFileSizes(session, handleOpt.get()));
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(pluginCatalog.buildCrossStatementSession(), connector,
+                (session, metadata) -> {
+                    MetadataRead read = observeConnectorMetadata(session, metadata);
+                    Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
+                    if (!handleOpt.isPresent()) {
+                        return Collections.emptyList();
+                    }
+                    return read.execute(() -> metadata.listFileSizes(session, handleOpt.get()));
+                });
     }
 
     /**
@@ -1900,12 +1894,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
-        ConnectorSession session = pluginCatalog.buildCrossStatementSession();
-        try {
-            return fetchRowCount(session, PluginDrivenMetadata.get(session, connector));
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(pluginCatalog.buildCrossStatementSession(), connector,
+                this::fetchRowCount);
     }
 
     private long fetchRowCount(ConnectorSession session, ConnectorMetadata metadata) {
@@ -2006,23 +1996,20 @@ public class PluginDrivenExternalTable extends ExternalTable {
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
-        ConnectorSession session = pluginCatalog.buildCrossStatementSession();
-        try {
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-            MetadataRead read = observeConnectorMetadata(session, metadata);
-            Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
-            if (!handleOpt.isPresent()) {
-                return UNKNOWN_ROW_COUNT;
-            }
-            Optional<ConnectorTableStatistics> statsOpt =
-                    read.execute(() -> metadata.getTableStatistics(session, handleOpt.get(), snapshot));
-            if (statsOpt.isPresent() && statsOpt.get().getRowCount() >= 0) {
-                return statsOpt.get().getRowCount();
-            }
-            return UNKNOWN_ROW_COUNT;
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(pluginCatalog.buildCrossStatementSession(), connector,
+                (session, metadata) -> {
+                    MetadataRead read = observeConnectorMetadata(session, metadata);
+                    Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
+                    if (!handleOpt.isPresent()) {
+                        return UNKNOWN_ROW_COUNT;
+                    }
+                    Optional<ConnectorTableStatistics> statsOpt =
+                            read.execute(() -> metadata.getTableStatistics(session, handleOpt.get(), snapshot));
+                    if (statsOpt.isPresent() && statsOpt.get().getRowCount() >= 0) {
+                        return statsOpt.get().getRowCount();
+                    }
+                    return UNKNOWN_ROW_COUNT;
+                });
     }
 
     /**

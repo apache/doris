@@ -17,12 +17,17 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.datasource.ExternalTable;
 
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 /**
  * The single engine-side funnel through which every metadata acquisition in a statement flows, so that a
@@ -42,7 +47,43 @@ import java.util.Objects;
  */
 public final class PluginDrivenMetadata {
 
-    private PluginDrivenMetadata() {
+    final ConnectorSession session;
+    final ConnectorMetadata metadata;
+
+    private PluginDrivenMetadata(ConnectorSession session, Connector connector) {
+        this.session = session;
+        this.metadata = get(session, connector);
+    }
+
+    /** Borrow statement metadata for one call. Only the statement may close its scope. */
+    static PluginDrivenMetadata forStatement(PluginDrivenExternalCatalog catalog) {
+        Connector connector = catalog.getConnector();
+        return new PluginDrivenMetadata(catalog.buildConnectorSession(), connector);
+    }
+
+    /** For cache loaders with their own scope, including when metadata acquisition fails. */
+    static <T> T withOwnedSession(ConnectorSession session, Connector connector,
+            BiFunction<ConnectorSession, ConnectorMetadata, T> load) {
+        try {
+            return load.apply(session, get(session, connector));
+        } finally {
+            session.getStatementScope().closeAll();
+        }
+    }
+
+    ConnectorTableHandle resolveAlterHandle(ExternalTable table) throws DdlException {
+        return metadata.getTableHandleForDdl(session, table.getRemoteDbName(), table.getRemoteName())
+                .orElseThrow(() -> new DdlException("Failed to get table: '" + table.getName()
+                        + "' in database: " + table.getDbName()));
+    }
+
+    /** Translate only the connector call. Probes and post-commit bookkeeping have their own failure semantics. */
+    static void executeDdl(Runnable mutation) throws DdlException {
+        try {
+            mutation.run();
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
     }
 
     /**

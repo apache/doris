@@ -24,12 +24,10 @@ import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
-import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorViewDialectChange;
-import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -154,16 +152,10 @@ final class PluginTableOperations {
 
     private static void executeAlter(PluginDrivenExternalTable table, AlterAction change) throws DdlException {
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = catalog.resolveAlterHandle(table, session, metadata);
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
+        ConnectorTableHandle handle = ddl.resolveAlterHandle(table);
         long updateTime = System.currentTimeMillis();
-        try {
-            change.apply(session, metadata, handle);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata.executeDdl(() -> change.apply(ddl.session, ddl.metadata, handle));
         afterExternalDdl(catalog, table, updateTime);
     }
 
@@ -171,15 +163,10 @@ final class PluginTableOperations {
     static void alterViewDialect(PluginDrivenExternalTable view, ConnectorViewDialectChange change)
             throws DdlException {
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) view.getCatalog();
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
         long updateTime = System.currentTimeMillis();
-        try {
-            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata.executeDdl(
+                () -> ddl.metadata.alterViewDialect(ddl.session, view.getRemoteDbName(), view.getRemoteName(), change));
         afterExternalDdl(catalog, view, updateTime);
         LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
                 catalog.getName(), view.getDbName(), view.getName(), change.base().versionId());
@@ -189,15 +176,9 @@ final class PluginTableOperations {
     static void truncateTable(PluginDrivenExternalTable table, List<String> partitions) throws DdlException {
         ExternalDatabase db = table.getDb();
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = catalog.resolveAlterHandle(table, session, metadata);
-        try {
-            metadata.truncateTable(session, handle, partitions);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
+        ConnectorTableHandle handle = ddl.resolveAlterHandle(table);
+        PluginDrivenMetadata.executeDdl(() -> ddl.metadata.truncateTable(ddl.session, handle, partitions));
         long updateTime = System.currentTimeMillis();
         Env.getCurrentEnv().getEditLog().logTruncateTable(
                 new TruncateTableInfo(catalog.getName(), db.getFullName(), table.getName(), partitions, updateTime));

@@ -33,6 +33,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -333,6 +334,19 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         DdlException ex = Assertions.assertThrows(DdlException.class,
                 () -> catalog.dropDb("db1", false, false));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
+    }
+
+    @Test
+    public void testMetadataAcquisitionFailureKeepsDdlErrorBoundary() {
+        catalog.dbNullableResult = mockExternalDatabase();
+        DorisConnectorException failure = new DorisConnectorException("metadata unavailable");
+        Mockito.when(connector.getMetadata(session)).thenThrow(failure);
+
+        DdlException drop = Assertions.assertThrows(DdlException.class, () -> catalog.dropDb("db1", false, false));
+        Assertions.assertSame(failure, drop.getCause());
+        Assertions.assertSame(failure, Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddlTable().alterTable(List.of(new DropColumnOp("age", null, null)))));
+        Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
     @Test
@@ -1492,12 +1506,13 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testColumnOpWrapsConnectorException() {
         PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
-        Mockito.doThrow(new DorisConnectorException("boom"))
-                .when(metadata).dropColumn(session, handle, "age");
+        DorisConnectorException failure = new DorisConnectorException("boom");
+        Mockito.doThrow(failure).when(metadata).dropColumn(session, handle, "age");
 
         DdlException ex = Assertions.assertThrows(DdlException.class,
                 () -> table.alterTable(List.of(new DropColumnOp("age", null, null))));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
+        Assertions.assertSame(failure, ex.getCause());
         Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
@@ -1788,6 +1803,21 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
                         Collections.singletonMap("snapshot.num-retained.max", "5")))));
         Mockito.verify(metadata, Mockito.never())
                 .setTableProperties(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testAlterBorrowsStatementMetadataUntilStatementEnd() throws Exception {
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        Mockito.when(session.getStatementScope()).thenReturn(scope);
+        PluginDrivenExternalTable table = ddlTable();
+        stubAlterHandle();
+
+        table.alterTable(List.of(new DropColumnOp("a", null, null), new DropColumnOp("b", null, null)));
+
+        Mockito.verify(connector).getMetadata(session);
+        Mockito.verify(metadata, Mockito.never()).close();
+        scope.closeAll();
+        Mockito.verify(metadata).close();
     }
 
     @Test

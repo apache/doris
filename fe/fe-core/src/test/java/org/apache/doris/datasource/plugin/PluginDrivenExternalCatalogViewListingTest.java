@@ -20,7 +20,8 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
-import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.qe.ConnectContext;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,9 +53,8 @@ public class PluginDrivenExternalCatalogViewListingTest {
         connector = Mockito.mock(Connector.class);
         metadata = Mockito.mock(ConnectorMetadata.class);
         Mockito.when(metadata.listRelationNames(Mockito.any(), Mockito.anyString())).thenCallRealMethod();
-        ConnectorSession session = Mockito.mock(ConnectorSession.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
-        catalog = new TestableCatalog(connector, session);
+        catalog = new TestableCatalog(connector);
     }
 
     @Test
@@ -90,6 +90,32 @@ public class PluginDrivenExternalCatalogViewListingTest {
     }
 
     @Test
+    public void failedListingClosesOnlyOperationMetadata() throws Exception {
+        Mockito.when(connector.getCapabilities()).thenReturn(EnumSet.noneOf(ConnectorCapability.class));
+        RuntimeException failure = new RuntimeException("listing failed");
+        Mockito.when(metadata.listTableNames(Mockito.any(), Mockito.eq("db1"))).thenThrow(failure);
+
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext();
+        context.setStatementContext(statement);
+        context.setThreadLocalInfo();
+        ConnectorMetadata live = Mockito.mock(ConnectorMetadata.class);
+        try {
+            Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(live, metadata);
+            Assertions.assertSame(live, PluginDrivenMetadata.get(catalog.buildConnectorSession(), connector));
+            Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class,
+                    () -> catalog.listTableNamesFromRemote(null, "db1")));
+            Mockito.verify(metadata).close();
+            Assertions.assertSame(live, PluginDrivenMetadata.get(catalog.buildConnectorSession(), connector));
+            Mockito.verify(live, Mockito.never()).close();
+        } finally {
+            statement.closeConnectorStatementScope();
+            ConnectContext.remove();
+        }
+        Mockito.verify(live).close();
+    }
+
+    @Test
     public void returnsTableListWhenViewCapableButNoViews() {
         Mockito.when(connector.getCapabilities())
                 .thenReturn(EnumSet.of(ConnectorCapability.SUPPORTS_VIEW));
@@ -106,22 +132,14 @@ public class PluginDrivenExternalCatalogViewListingTest {
 
     /** A PluginDrivenExternalCatalog wired to a mock connector, skipping the real local-object/auth setup. */
     private static final class TestableCatalog extends PluginDrivenExternalCatalog {
-        private final ConnectorSession sessionMock;
-
-        TestableCatalog(Connector initial, ConnectorSession session) {
+        TestableCatalog(Connector initial) {
             super(1L, "test-catalog", null, testProps(), "", initial);
-            this.sessionMock = session;
             this.initialized = true;
         }
 
         @Override
         protected void initLocalObjectsImpl() {
             // no-op: connector is injected via the constructor.
-        }
-
-        @Override
-        public ConnectorSession buildConnectorSession() {
-            return sessionMock;
         }
 
         private static Map<String, String> testProps() {

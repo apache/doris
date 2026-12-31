@@ -22,9 +22,6 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
-import org.apache.doris.connector.spi.Connector;
-import org.apache.doris.connector.spi.ConnectorMetadata;
-import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -46,11 +43,9 @@ final class PluginDatabaseOperations {
     static boolean createTable(PluginDrivenExternalDatabase db, CreateTableInfo createTableInfo) throws DdlException {
         String localTableName = db.canonicalLocalTableNameFromRemote(createTableInfo.getTableName());
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) db.getCatalog();
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
         // Both views matter: name folding can expose a local conflict that the remote lookup does not see.
-        boolean remoteExists = metadata.tableExists(session, db.getRemoteName(),
+        boolean remoteExists = ddl.metadata.tableExists(ddl.session, db.getRemoteName(),
                 createTableInfo.getTableName());
         boolean localExists = db.getTableNullable(localTableName) != null;
         if (remoteExists || localExists) {
@@ -71,12 +66,12 @@ final class PluginDatabaseOperations {
         ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter
                 .convert(createTableInfo, db.getRemoteName());
         try {
-            metadata.createTable(session, request);
+            ddl.metadata.createTable(ddl.session, request);
         } catch (DorisConnectorException e) {
             // The probe and create are not atomic. A successful re-probe turns a lost IF NOT EXISTS race into
             // the same CTAS-short-circuit result as an initially existing table.
             if (createTableInfo.isIfNotExists()
-                    && metadata.tableExists(session, db.getRemoteName(),
+                    && ddl.metadata.tableExists(ddl.session, db.getRemoteName(),
                             createTableInfo.getTableName())) {
                 LOG.info("create table[{}.{}.{}] lost the race to a concurrent creator; "
                                 + "treating as an IF NOT EXISTS no-op", catalog.getName(),
@@ -114,25 +109,20 @@ final class PluginDatabaseOperations {
             }
             ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
         }
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
         // Views have no table handle. Resolve them in the connector's view namespace first.
-        if (metadata.viewExists(session, table.getRemoteDbName(), table.getRemoteName())) {
-            try {
-                metadata.dropView(session, table.getRemoteDbName(), table.getRemoteName());
-            } catch (DorisConnectorException e) {
-                throw new DdlException(e.getMessage(), e);
-            }
+        if (ddl.metadata.viewExists(ddl.session, table.getRemoteDbName(), table.getRemoteName())) {
+            PluginDrivenMetadata.executeDdl(
+                    () -> ddl.metadata.dropView(ddl.session, table.getRemoteDbName(), table.getRemoteName()));
             catalog.finishDropTable(db, table);
             LOG.info("finished to drop view {}.{}.{}", catalog.getName(), dbName, tableName);
             return;
         }
         // A query handle may refer to cached read metadata after an out-of-band drop. DDL must
         // first check current existence so IF EXISTS still performs local cleanup in that case.
-        Optional<ConnectorTableHandle> handle = metadata.tableExists(
-                session, table.getRemoteDbName(), table.getRemoteName())
-                ? metadata.getTableHandleForDdl(session, table.getRemoteDbName(), table.getRemoteName())
+        Optional<ConnectorTableHandle> handle = ddl.metadata.tableExists(
+                ddl.session, table.getRemoteDbName(), table.getRemoteName())
+                ? ddl.metadata.getTableHandleForDdl(ddl.session, table.getRemoteDbName(), table.getRemoteName())
                 : Optional.empty();
         // The table is present in the FE cache but may have been dropped out-of-band on the remote
         // side; preserve the existing IF EXISTS handling for that case.
@@ -143,11 +133,7 @@ final class PluginDatabaseOperations {
             }
             throw new DdlException("Failed to get table: '" + tableName + "' in database: " + dbName);
         }
-        try {
-            metadata.dropTable(session, handle.get());
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata.executeDdl(() -> ddl.metadata.dropTable(ddl.session, handle.get()));
         catalog.finishDropTable(db, table);
         LOG.info("finished to drop table {}.{}.{}", catalog.getName(), dbName, tableName);
     }
@@ -156,16 +142,10 @@ final class PluginDatabaseOperations {
             throws DdlException {
         ExternalTable table = db.getTableForDdl(db.getFullName(), oldTableName);
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) db.getCatalog();
-        Connector connector = catalog.getConnector();
-        ConnectorSession session = catalog.buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = catalog.resolveAlterHandle(table, session, metadata);
+        PluginDrivenMetadata ddl = PluginDrivenMetadata.forStatement(catalog);
+        ConnectorTableHandle handle = ddl.resolveAlterHandle(table);
         String localNewTableName = db.canonicalLocalTableNameFromRemote(newTableName);
-        try {
-            metadata.renameTable(session, handle, newTableName);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata.executeDdl(() -> ddl.metadata.renameTable(ddl.session, handle, newTableName));
         catalog.afterExternalRename(db, table, newTableName, localNewTableName);
     }
 }

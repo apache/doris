@@ -42,7 +42,6 @@ import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.CatalogProperty;
@@ -570,16 +569,12 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     @Override
     protected List<String> listTableNamesFromRemote(SessionContext ctx, String dbName) {
-        ConnectorSession session = buildCrossStatementSession();
-        try {
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        return PluginDrivenMetadata.withOwnedSession(buildCrossStatementSession(), connector, (session, metadata) -> {
             if (connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW)) {
                 return metadata.listRelationNames(session, dbName);
             }
             return metadata.listTableNames(session, dbName);
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        });
     }
 
     @Override
@@ -817,11 +812,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
         }
         ConnectorSession session = buildConnectorSession();
-        try {
-            PluginDrivenMetadata.get(session, connector).dropDatabase(session, db.getRemoteName(), ifExists, force);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
+        PluginDrivenMetadata.executeDdl(() -> PluginDrivenMetadata.get(session, connector)
+                .dropDatabase(session, db.getRemoteName(), ifExists, force));
         Env.getCurrentEnv().getEditLog().logDropDb(new DropDbInfo(getName(), db.getFullName()));
         try {
             connector.invalidateDb(db.getRemoteName());
@@ -947,21 +939,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    /**
-     * Resolves the connector handle for an ALTER by the table's REMOTE names (mirroring {@link #dropTable}),
-     * failing loud as a {@link DdlException} when the table no longer exists remotely.
-     */
-    ConnectorTableHandle resolveAlterHandle(ExternalTable externalTable, ConnectorSession session,
-            ConnectorMetadata metadata) throws DdlException {
-        Optional<ConnectorTableHandle> handle = metadata.getTableHandleForDdl(
-                session, externalTable.getRemoteDbName(), externalTable.getRemoteName());
-        if (!handle.isPresent()) {
-            throw new DdlException("Failed to get table: '" + externalTable.getName()
-                    + "' in database: " + externalTable.getDbName());
-        }
-        return handle.get();
-    }
-
     private void invalidateCreatedDatabaseCaches(String remoteDbName, String localDbName) {
         try {
             connector.invalidateDb(remoteDbName);
@@ -1023,47 +1000,30 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     @Override
     public String fromRemoteDatabaseName(String remoteDatabaseName) {
-        ConnectorSession session = buildCrossStatementSession();
-        try {
-            return PluginDrivenMetadata.get(session, connector).fromRemoteDatabaseName(session, remoteDatabaseName);
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(buildCrossStatementSession(), connector,
+                (session, metadata) -> metadata.fromRemoteDatabaseName(session, remoteDatabaseName));
     }
 
     @Override
     public String fromRemoteTableName(String remoteDatabaseName, String remoteTableName) {
-        ConnectorSession session = buildCrossStatementSession();
-        try {
-            return PluginDrivenMetadata.get(session, connector)
-                    .fromRemoteTableName(session, remoteDatabaseName, remoteTableName);
-        } finally {
-            session.getStatementScope().closeAll();
-        }
+        return PluginDrivenMetadata.withOwnedSession(buildCrossStatementSession(), connector,
+                (session, metadata) -> metadata.fromRemoteTableName(session, remoteDatabaseName, remoteTableName));
     }
 
-    /**
-     * Builds a {@link ConnectorSession} from the current thread's {@link ConnectContext}.
-     */
-    public ConnectorSession buildConnectorSession() {
+    private ConnectorSessionBuilder sessionBuilder() {
         ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            // Interactive path: inject the user's delegated credential when the connector opts in
-            // (SUPPORTS_USER_SESSION). The credential rides the session and is consumed connector-side.
-            return ConnectorSessionBuilder.from(ctx)
-                    .withCatalogId(getId())
-                    .withCatalogName(getName())
-                    .withCatalogProperties(catalogProperty.getProperties())
-                    .withUserSessionCapability(supportsUserSession())
-                    .build();
-        }
-        // Background/internal path (no ConnectContext): never carries a delegated credential — a
-        // session=user connector then fails closed on interactive callers and gets no borrowed identity here.
-        return ConnectorSessionBuilder.create()
-                .withCatalogId(getId())
+        ConnectorSessionBuilder builder = ctx == null
+                ? ConnectorSessionBuilder.create() : ConnectorSessionBuilder.from(ctx);
+        return builder.withCatalogId(getId())
                 .withCatalogName(getName())
                 .withCatalogProperties(catalogProperty.getProperties())
-                .build();
+                // Background calls without a connection never borrow a user's delegated credential.
+                .withUserSessionCapability(ctx != null && supportsUserSession());
+    }
+
+    /** Builds a session borrowing the current statement scope, if any. */
+    public ConnectorSession buildConnectorSession() {
+        return sessionBuilder().build();
     }
 
     /**
@@ -1075,22 +1035,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * isolation while giving connector metadata and table borrowers a deterministic release boundary.
      */
     public ConnectorSession buildCrossStatementSession() {
-        ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            return ConnectorSessionBuilder.from(ctx)
-                    .withCatalogId(getId())
-                    .withCatalogName(getName())
-                    .withCatalogProperties(catalogProperty.getProperties())
-                    .withUserSessionCapability(supportsUserSession())
-                    .withStatementScope(new ConnectorStatementScopeImpl())
-                    .build();
-        }
-        return ConnectorSessionBuilder.create()
-                .withCatalogId(getId())
-                .withCatalogName(getName())
-                .withCatalogProperties(catalogProperty.getProperties())
-                .withStatementScope(new ConnectorStatementScopeImpl())
-                .build();
+        return sessionBuilder().withStatementScope(new ConnectorStatementScopeImpl()).build();
     }
 
     /** Builds an operation-scoped session for a BE metadata call after the FE has checked the relayed user. */
