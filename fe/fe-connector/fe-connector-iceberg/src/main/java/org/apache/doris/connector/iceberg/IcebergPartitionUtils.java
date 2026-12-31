@@ -793,7 +793,7 @@ final class IcebergPartitionUtils {
         boolean estimateRows = pinnedSnapshotId >= 0 && snapshot.sequenceNumber() > 0;
         List<IcebergRawPartition> hidden = new ArrayList<>();
         for (IcebergRawPartition raw : rows) {
-            RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
+            RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.firstTransform, sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId);
             // The DATE pruner can expand the NULL sentinel into a non-null day and
             // discard it for IS NULL. Ordinary ranges must avoid the sentinel year.
@@ -1145,7 +1145,8 @@ final class IcebergPartitionUtils {
                                 + "reporting an empty partition display.", table.name());
                         return Collections.emptyList();
                     }
-                    partitions.add(generateRawPartition(table, row, liveSpec, partitionFieldOrdinals));
+                    partitions.add(generateRawPartition(
+                            table, row, liveSpec, partitionFieldOrdinals, unifiedPartitionType));
                 }
             }
         } catch (IOException e) {
@@ -1158,8 +1159,8 @@ final class IcebergPartitionUtils {
         return partitions;
     }
 
-    private static IcebergRawPartition generateRawPartition(
-            Table table, StructLike row, PartitionSpec partitionSpec, Map<Integer, Integer> partitionFieldOrdinals) {
+    static IcebergRawPartition generateRawPartition(Table table, StructLike row, PartitionSpec partitionSpec,
+            Map<Integer, Integer> partitionFieldOrdinals, StructType unifiedPartitionType) {
         // PARTITIONS row layout: 0 partitionData, 1 spec_id, 2 record_count, 3 file_count,
         // 4 total_data_file_size_in_bytes, 5..8 position/equality delete stats, 9 last_updated_at,
         // 10 last_updated_snapshot_id.
@@ -1168,7 +1169,7 @@ final class IcebergPartitionUtils {
         StringBuilder sb = new StringBuilder();
         List<String> partitionColumnNames = new ArrayList<>();
         List<String> partitionValues = new ArrayList<>();
-        List<String> transforms = new ArrayList<>();
+        String firstTransform = null;
         List<ConnectorType> valueTypes = new ArrayList<>();
         for (int i = 0; i < partitionSpec.fields().size(); ++i) {
             PartitionField partitionField = partitionSpec.fields().get(i);
@@ -1198,7 +1199,10 @@ final class IcebergPartitionUtils {
             NestedField source = table.schema().findField(partitionField.sourceId());
             partitionColumnNames.add(source != null ? source.name() : partitionField.name());
             partitionValues.add(fieldValue);
-            transforms.add(partitionField.transform().toString());
+            // RANGE uses only the first transform. SHOW and LIST still need all values and types.
+            if (i == 0) {
+                firstTransform = partitionField.transform().toString();
+            }
         }
         if (sb.length() > 0) {
             sb.delete(sb.length() - 1, sb.length());
@@ -1227,15 +1231,20 @@ final class IcebergPartitionUtils {
         int hiddenValue = 0;
         if (lastSnapshotId == UNKNOWN_SNAPSHOT_ID && !partitionValues.isEmpty() && partitionValues.get(0) == null) {
             for (Map.Entry<Integer, Integer> field : partitionFieldOrdinals.entrySet()) {
-                Object value = partitionData.get(field.getValue(), Object.class);
-                if (value instanceof Integer) {
+                int ordinal = field.getValue();
+                // DAY uses DATE, also backed by Integer. Reading BINARY would copy the entire value.
+                if (unifiedPartitionType.fields().get(ordinal).type().typeId().javaClass() != Integer.class) {
+                    continue;
+                }
+                Integer value = partitionData.get(ordinal, Integer.class);
+                if (value != null) {
                     hiddenFieldId = field.getKey();
-                    hiddenValue = (Integer) value;
+                    hiddenValue = value;
                     break;
                 }
             }
         }
-        return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
+        return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, firstTransform,
                 valueTypes, lastUpdateTime, lastSnapshotId, rowCount, hiddenFieldId, hiddenValue);
     }
 
@@ -1427,7 +1436,7 @@ final class IcebergPartitionUtils {
         // buildTableSchema's "partition_columns" derivation).
         private final List<String> columnNames;
         private final List<String> values;
-        private final List<String> transforms;
+        private final String firstTransform;
         private final List<ConnectorType> types;
         private final long lastUpdateTime;
         private final long lastSnapshotId;
@@ -1435,20 +1444,20 @@ final class IcebergPartitionUtils {
         private final int hiddenFieldId;
         private final int hiddenValue;
 
-        IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
+        IcebergRawPartition(String name, List<String> columnNames, List<String> values, String firstTransform,
                 long lastUpdateTime, long lastSnapshotId) {
-            this(name, columnNames, values, transforms, Collections.emptyList(), lastUpdateTime, lastSnapshotId,
+            this(name, columnNames, values, firstTransform, Collections.emptyList(), lastUpdateTime, lastSnapshotId,
                     ConnectorPartitionInfo.UNKNOWN, -1, 0);
         }
 
-        IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
+        IcebergRawPartition(String name, List<String> columnNames, List<String> values, String firstTransform,
                 List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId, long rowCount,
                 int hiddenFieldId, int hiddenValue) {
             this.types = types;
             this.name = name;
             this.columnNames = columnNames;
             this.values = values;
-            this.transforms = transforms;
+            this.firstTransform = firstTransform;
             this.lastUpdateTime = lastUpdateTime;
             this.lastSnapshotId = lastSnapshotId;
             this.rowCount = rowCount;
@@ -1468,8 +1477,8 @@ final class IcebergPartitionUtils {
             return values;
         }
 
-        List<String> transformsForWeight() {
-            return transforms;
+        String firstTransformForWeight() {
+            return firstTransform;
         }
     }
 

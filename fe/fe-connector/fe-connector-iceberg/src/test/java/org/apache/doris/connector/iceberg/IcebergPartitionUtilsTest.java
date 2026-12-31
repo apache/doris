@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
@@ -32,15 +33,18 @@ import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.StructProjection;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -333,26 +337,60 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
-    public void reusedSpecIdKeepsEnclosingYearEstimateAcrossRawCacheEviction() {
-        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
-        Table table = tableWith(RELATED_SCHEMA, day);
-        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
-        appendRangeFile(table, table.spec(), "ts_month=649", 100);
+    public void expiredPartitionDoesNotReadHiddenBinaryValue() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "a", Types.StringType.get()),
+                Types.NestedField.optional(2, "b", Types.BinaryType.get()));
+        PartitionSpec initial = PartitionSpec.builderFor(schema).identity("a").build();
+        Table table = tableWith(schema, initial);
+        table.updateSpec().removeField("a").addField("b").commit();
+        Types.StructType type = Partitioning.partitionType(table);
+        PartitionData data = new PartitionData(type) {
+            @Override
+            public Object get(int pos) {
+                // PartitionData copies the entire byte array before returning a BINARY value.
+                Assertions.assertNotEquals(Type.TypeID.BINARY, getType(pos).typeId());
+                return super.get(pos);
+            }
+        };
+        data.set(1, ByteBuffer.wrap(new byte[] {1}));
+        Schema metadata = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS).schema();
+        GenericRecord row = GenericRecord.create(metadata);
+        row.setField("partition", data);
+        row.setField("spec_id", 0);
+        row.setField("record_count", 1L);
+        row.setField("file_count", 1);
+        // The creator expired. Iceberg reports spec 0, so SHOW projects a=NULL and leaves b hidden.
+        StructProjection projected = StructProjection.create(metadata, metadata).wrap(row);
+        var raw = IcebergPartitionUtils.generateRawPartition(table, projected, initial,
+                Map.of(type.fields().get(0).fieldId(), 0, type.fields().get(1).fieldId(), 1), type);
+        Assertions.assertEquals("a=null", raw.nameForWeight());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void reusedSpecIdKeepsEnclosingYearEstimateAcrossRawCacheEviction(boolean hiddenDay) {
+        PartitionSpec initial = hiddenDay ? PartitionSpec.builderFor(RELATED_SCHEMA).month("ts").build()
+                : PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        String first = initial.fields().get(0).name();
+        Table table = tableWith(RELATED_SCHEMA, initial);
+        table.updateSpec().removeField(first)
+                .addField(hiddenDay ? Expressions.day("ts") : Expressions.month("ts")).commit();
+        appendRangeFile(table, table.spec(), hiddenDay ? "ts_day=2024-02-01" : "ts_month=649", 100);
         long february = table.currentSnapshot().snapshotId();
-        table.updateSpec().removeField("ts_month").addField(Expressions.year("ts")).commit();
-        DataFile nullDay = DataFiles.builder(day).withPath("s3://b/null.parquet").withFileSizeInBytes(100)
-                .withRecordCount(10).withPartition(new PartitionData(day.partitionType())).build();
-        table.newFastAppend().appendFile(rangeFile(table.spec(), "ts_year=54", 7)).appendFile(nullDay).commit();
+        table.updateSpec().removeField(table.spec().fields().get(0).name()).addField(Expressions.year("ts")).commit();
+        DataFile nullFile = DataFiles.builder(initial).withPath("s3://b/null.parquet").withFileSizeInBytes(100)
+                .withRecordCount(10).withPartition(new PartitionData(initial.partitionType())).build();
+        table.newFastAppend().appendFile(rangeFile(table.spec(), "ts_year=54", 7)).appendFile(nullFile).commit();
         long pin = table.currentSnapshot().snapshotId();
         table.expireSnapshots().expireSnapshotId(february).cleanExpiredFiles(false).commit();
 
-        // SHOW projects the expired month and the real NULL onto the same display name.
+        // SHOW projects the expired partition and the real NULL onto the same display name.
         table.updateSpec().removeField("ts_year").addField("ts").commit();
         int identityId = table.spec().specId();
         TableIdentifier id = TableIdentifier.of("db1", "t");
         IcebergPartitionCache cache = new IcebergPartitionCache(100, 1000);
         Assertions.assertEquals(2, Collections.frequency(
-                IcebergPartitionUtils.listPartitionNames(table, id, cache), "ts_day=null"));
+                IcebergPartitionUtils.listPartitionNames(table, id, cache), first + "=null"));
         table.updateSpec().removeField("ts").addField(Expressions.year("ts")).commit();
         table.expireSnapshots().cleanExpiredFiles(false).cleanExpiredMetadata(true).commit();
         table.updateSpec().removeField("ts_year").addField(Expressions.hour("ts")).commit();
@@ -364,7 +402,7 @@ public class IcebergPartitionUtilsTest {
         cache.invalidate(id);
         var cold = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache);
         Assertions.assertEquals(2, cache.loadCountForTest());
-        Assertions.assertEquals(List.of("ts_day=null", "ts_year=54"),
+        Assertions.assertEquals(List.of(first + "=null", "ts_year=54"),
                 cold.getPartitions().stream().map(ConnectorMvccPartition::getName).toList());
         Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, 107L),
                 cold.getPartitions().stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
@@ -2187,10 +2225,15 @@ public class IcebergPartitionUtilsTest {
                 .withFormat(FileFormat.PARQUET)
                 .build()).commit();
 
-        List<ConnectorPartitionInfo> parts =
-                IcebergPartitionUtils.listPartitions(catalog.loadTable(id), id, null);
-
+        IcebergPartitionCache cache = new IcebergPartitionCache(100, 10);
+        String name = "id_bucket=1/region=east";
+        Assertions.assertEquals(List.of(name), IcebergPartitionUtils.listPartitionNames(table, id, cache));
+        List<ConnectorPartitionInfo> parts = IcebergPartitionUtils.listPartitions(catalog.loadTable(id), id, cache);
+        Assertions.assertEquals(1, cache.loadCountForTest());
         Assertions.assertEquals(1, parts.size());
+        Assertions.assertEquals(name, parts.get(0).getPartitionName());
+        Assertions.assertEquals(List.of(ConnectorType.of("INT"), ConnectorType.of("STRING")),
+                parts.get(0).getPartitionValueTypes());
         Assertions.assertEquals(Arrays.asList("1", "east"), parts.get(0).getOrderedPartitionValues(),
                 "distinct source columns keep one value each, in spec order");
     }

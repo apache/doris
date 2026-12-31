@@ -46,7 +46,7 @@ public class IcebergPartitionCacheTest {
         List<IcebergRawPartition> list = new java.util.ArrayList<>();
         for (int i = 0; i < n; i++) {
             list.add(new IcebergRawPartition("p" + i, Collections.singletonList("c"),
-                    Collections.singletonList("v" + i), Collections.singletonList("identity"), 0L, 0L));
+                    Collections.singletonList("v" + i), "identity", 0L, 0L));
         }
         return list;
     }

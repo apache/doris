@@ -17,7 +17,10 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.ReflectiveObjectSizeEstimator;
+import org.apache.doris.connector.spi.ConnectorType;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
@@ -987,6 +990,42 @@ public class IcebergManifestCacheTest {
             Assertions.assertEquals(parts,
                     IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions());
             Assertions.assertEquals(listing.opens.get(), io.opens.get(), "the warm read must not open manifests");
+        }
+    }
+
+    // The pre-estimate raw row. Derive the previous admission boundary for the running JVM.
+    private record LegacyPartition(String name, List<String> columns, List<String> values, List<String> transforms,
+            List<ConnectorType> types, long updateTime, long snapshotId) {
+    }
+
+    @Test
+    public void repeatedShowFitsOriginalIdentityPartitionBudget() {
+        Schema schema = new Schema(Types.NestedField.required(1, "p", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = tableWithPartitionValue(schema, spec, 7);
+        for (int i = 1; i < 64; i++) {
+            table.newFastAppend().appendFile(DataFiles.builder(spec).withPath("/data/" + i + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).withPartitionPath("p=7").build()).commit();
+        }
+        TableIdentifier id = TableIdentifier.of("d", "t");
+        long snapshot = table.currentSnapshot().snapshotId();
+        var key = new IcebergPartitionCache.Key(id, snapshot, table.schema().schemaId(), spec.specId());
+        var legacy = new LegacyPartition("p=7", List.of("p"), List.of("7"), List.of("identity"),
+                List.of(ConnectorType.of("INT")), 0, snapshot);
+        // The reflective estimate dominates for this single row. ScopedMetaCache adds 512 bytes per entry.
+        var rows = Collections.unmodifiableList(new ArrayList<>(List.of(legacy)));
+        long budget = 512L + IcebergCacheSizeEstimator.estimatePartitionKey(key)
+                + ReflectiveObjectSizeEstimator.estimate(rows);
+        CountingFileIO io = new CountingFileIO(table.io());
+        Table read = coldTable(((HasTableOperations) table).operations().current(), io);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergPartitionCache cache = new IcebergPartitionCache(owner, CacheSpec.ofWeight(true, 100, 10, budget));
+            Assertions.assertEquals(List.of("p=7"), IcebergPartitionUtils.listPartitionNames(read, id, cache));
+            Assertions.assertEquals(65, io.opens.get(), "one manifest list and 64 data manifests");
+            Assertions.assertEquals(List.of("p=7"), IcebergPartitionUtils.listPartitionNames(read, id, cache));
+            Assertions.assertEquals(65, io.opens.get(), "warm SHOW must fit the original budget of " + budget);
+            Assertions.assertEquals(1, cache.loadCountForTest());
+            Assertions.assertEquals(1, cache.size());
         }
     }
 
