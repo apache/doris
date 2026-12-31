@@ -705,8 +705,9 @@ void StorageEngine::_compaction_tasks_producer_callback() {
                     (compaction_type == CompactionType::CUMULATIVE_COMPACTION)
                             ? g_cumu_compaction_task_num_per_round
                             : g_base_compaction_task_num_per_round;
-            if (config::compaction_num_per_round != -1) {
-                _compaction_num_per_round = config::compaction_num_per_round;
+            const int32_t configured_num_per_round = config::compaction_num_per_round.load();
+            if (configured_num_per_round != -1) {
+                _compaction_num_per_round = configured_num_per_round;
             } else if (thread_pool->get_queue_size() == 0) {
                 // If all tasks in the thread pool queue are executed,
                 // double the number of tasks generated each time,

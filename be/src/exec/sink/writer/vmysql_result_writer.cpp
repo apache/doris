@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <limits>
 #include <ostream>
 #include <string>
 
@@ -303,11 +304,13 @@ Status VMysqlResultWriter::write(RuntimeState* state, Block& input_block) {
     }
 
     const auto total_bytes = block.bytes();
+    const int32_t raw_max_size = config::thrift_max_message_size.load();
+    const auto max_message_bytes = raw_max_size > 0 ? static_cast<size_t>(raw_max_size)
+                                                    : std::numeric_limits<size_t>::max();
 
-    if (total_bytes > config::thrift_max_message_size) [[unlikely]] {
+    if (total_bytes > max_message_bytes) [[unlikely]] {
         const auto total_rows = block.rows();
-        const auto sub_block_count = (total_bytes + config::thrift_max_message_size - 1) /
-                                     config::thrift_max_message_size;
+        const auto sub_block_count = (total_bytes + max_message_bytes - 1) / max_message_bytes;
         const auto sub_block_rows = (total_rows + sub_block_count - 1) / sub_block_count;
 
         size_t offset = 0;

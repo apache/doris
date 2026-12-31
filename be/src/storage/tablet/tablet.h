@@ -482,7 +482,8 @@ public:
     inline int64_t get_io_error_times() const { return _io_error_times; }
 
     inline bool is_io_error_too_times() const {
-        return config::max_tablet_io_errors > 0 && _io_error_times >= config::max_tablet_io_errors;
+        const int64_t max_io_errors = config::max_tablet_io_errors.load();
+        return max_io_errors > 0 && _io_error_times >= max_io_errors;
     }
 
     int64_t get_table_id() { return _tablet_meta->table_id(); }
