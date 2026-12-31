@@ -44,6 +44,30 @@
 1	10	8
 1	20	3
 
+-- !using_disjoint --
+0	0	0
+1	20	7
+
+-- !using_overlap --
+0	0	0
+1	10	0
+1	10	1
+1	20	7
+
+-- !decimal_disjoint --
+1	20.25
+
+-- !partition_source --
+0	0	0
+1	10	0
+1	20	1
+
+-- !independent_partitions --
+0	0	0
+1	10	2
+1	20	1
+1	30	1
+
 -- !delete_conflict --
 2
 3
@@ -53,4 +77,9 @@
 
 -- !independent_deletes --
 3
+
+-- !update_before_delete --
+1	9
+2	0
+3	0
 

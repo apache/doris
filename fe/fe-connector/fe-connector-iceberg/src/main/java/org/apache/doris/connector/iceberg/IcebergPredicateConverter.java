@@ -995,7 +995,7 @@ public class IcebergPredicateConverter {
                 continue;
             }
             Object value = extractIcebergLiteral(type, literal);
-            if (value == null || unsafePromotedEquality(field, value)) {
+            if (value == null || unsafeTruncateEquality(field, value)) {
                 // a single unconvertible element drops the whole IN (legacy parity)
                 return null;
             }
@@ -1075,7 +1075,7 @@ public class IcebergPredicateConverter {
         }
         switch (cmp.getOperator()) {
             case EQ:
-                return unsafePromotedEquality(field, value) ? null
+                return unsafeTruncateEquality(field, value) ? null
                         : buildLeafComparison(type, colName, cmp.getOperator(), value);
             case GT:
             case GE:
@@ -1098,15 +1098,16 @@ public class IcebergPredicateConverter {
                 && (table == null || truncateWidths.containsKey(field.fieldId()));
     }
 
-    private boolean unsafePromotedEquality(Types.NestedField field, Object value) {
-        if (field.type().typeId() != TypeID.LONG || !truncateWidths.containsKey(field.fieldId())) {
+    private boolean unsafeTruncateEquality(Types.NestedField field, Object value) {
+        TypeID type = field.type().typeId();
+        if ((type != TypeID.INTEGER && type != TypeID.LONG) || !truncateWidths.containsKey(field.fieldId())) {
             return false;
         }
-        // An INT writer may publish after promotion to LONG. Keep equality only when both
-        // projections agree, including when schema history has already been expired.
+        // Iceberg's INT transform can overflow both when normalizing the remainder and at MIN_VALUE.
+        // An INT writer may still publish after promotion to LONG, even after schema history expires.
         long id = ((Number) value).longValue();
         return id == (int) id && truncateWidths.get(field.fieldId()).stream().anyMatch(width ->
-                TruncateUtil.truncateInt(width, (int) id) != TruncateUtil.truncateLong(width, id));
+                TruncateUtil.truncateInt(width, (int) id) != id - Math.floorMod(id, width));
     }
 
     // Resolve the single iceberg field a sub-expression references (legacy resolveSingleField). Returns null

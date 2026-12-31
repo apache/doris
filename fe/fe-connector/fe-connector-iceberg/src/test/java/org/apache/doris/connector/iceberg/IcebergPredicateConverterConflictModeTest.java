@@ -136,6 +136,21 @@ public class IcebergPredicateConverterConflictModeTest {
     }
 
     @Test
+    public void largeIntTruncateDropsOnlyLiteralsWithOverflowingProjection() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of());
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("c_int", 1_800_000_000).build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t"), SCHEMA, spec);
+        IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                table, table.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.CONFLICT);
+        dropped(converter, cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(500_000_000)));
+        dropped(converter, new ConnectorIn(col("c_int"), Arrays.asList(intLit(1), intLit(500_000_000)), false));
+        pushed(converter, cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(1)));
+        pushed(converter, new ConnectorIn(col("c_int"), Arrays.asList(intLit(1), intLit(2)), false));
+    }
+
+    @Test
     public void truncateOnlyWidensAffectedConflictPredicates() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Map.of());

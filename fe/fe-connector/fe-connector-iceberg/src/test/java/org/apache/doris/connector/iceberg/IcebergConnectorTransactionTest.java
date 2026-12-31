@@ -46,12 +46,15 @@ import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.IsolationLevel;
+import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
@@ -2232,9 +2235,11 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"serializable,true", "snapshot,true", "serializable,false", "snapshot,false"})
-    public void concurrentV2DeletesOnOneFileRequireIndependentSelection(String isolation, boolean rowLocal)
-            throws Exception {
+    @CsvSource({"serializable,true,delete", "snapshot,true,delete", "serializable,false,delete",
+            "snapshot,false,delete", "snapshot,true,update", "snapshot,true,equality",
+            "serializable,true,equality"})
+    public void concurrentV2DeletesOnOneFileRequireIndependentSelection(String isolation, boolean rowLocal,
+            String concurrent) throws Exception {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "positions");
         Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
@@ -2254,10 +2259,20 @@ public class IcebergConnectorTransactionTest {
             txn.applyWriteConstraint(rowLocal
                     ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
             txn.addCommitData(commitBytes(positionDeleteItem(ours, 1L, data)));
-            catalog.loadTable(id).newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec())
-                    .ofPositionDeletes().withPath(other).withFormat(FileFormat.PARQUET)
-                    .withFileSizeInBytes(128L).withRecordCount(1L).withReferencedDataFile(data).build()).commit();
-            if (rowLocal) {
+            RowDelta delta = catalog.loadTable(id).newRowDelta();
+            FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(table.spec()).withPath(other)
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(128L).withRecordCount(1L);
+            if ("equality".equals(concurrent)) {
+                builder.ofEqualityDeletes(1);
+            } else {
+                builder.ofPositionDeletes().withReferencedDataFile(data);
+            }
+            if ("update".equals(concurrent)) {
+                delta.addRows(dataFile(table.spec(), location + "replacement.parquet", 1L));
+            }
+            delta.addDeletes(builder.build()).commit();
+            boolean independent = rowLocal && "delete".equals(concurrent);
+            if (independent) {
                 txn.commit();
             } else {
                 DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
@@ -2266,14 +2281,63 @@ public class IcebergConnectorTransactionTest {
             Set<String> deletes = new HashSet<>();
             try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
                 for (FileScanTask task : tasks) {
-                    Assertions.assertEquals(data, task.file().location());
+                    if (!data.equals(task.file().location())) {
+                        Assertions.assertEquals(location + "replacement.parquet", task.file().location());
+                        Assertions.assertEquals("update", concurrent);
+                    }
                     task.deletes().forEach(file -> deletes.add(file.location()));
                 }
             }
-            Assertions.assertEquals(rowLocal ? Set.of(ours, other) : Set.of(other), deletes);
+            Assertions.assertEquals(independent ? Set.of(ours, other) : Set.of(other), deletes);
         } finally {
             txn.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void independentPositionAndConcurrentUpdateAreCheckedSeparately(boolean overlap) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "mixed");
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("id").build();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "2", "write.delete.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        Type type = Types.IntegerType.get();
+        DataFile seed = integralDataFile(spec, type, 1, location + "seed.parquet");
+        DataFile other = integralDataFile(spec, type, 2, location + "other.parquet");
+        table.newFastAppend().appendFile(seed).appendFile(other).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "mixed", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                    ConnectorLiteral.ofInt(1))));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("1"));
+            txn.addCommitData(commitBytes(delete));
+            Table concurrent = catalog.loadTable(id);
+            concurrent.newRowDelta().addDeletes(positionDelete(spec, seed, location + "pure.parquet")).commit();
+            concurrent.newRowDelta().addDeletes(positionDelete(
+                    spec, overlap ? seed : other, location + "update.parquet"))
+                    .addRows(integralDataFile(spec, type, overlap ? 1 : 2, location + "new.parquet")).commit();
+            if (overlap) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+                Assertions.assertEquals("3", reloadCurrentSnapshot(catalog, id).summary().get("total-delete-files"));
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static DeleteFile positionDelete(PartitionSpec spec, DataFile data, String path) {
+        return FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPath(path)
+                .withPartition(data.partition()).withFileSizeInBytes(128L).withRecordCount(1L)
+                .withReferencedDataFile(data.location()).build();
     }
 
     @ParameterizedTest
@@ -2302,6 +2366,109 @@ public class IcebergConnectorTransactionTest {
             DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
             Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
             Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void intTruncateRecognizesMatchingPartitionFromWideArithmetic(boolean useIn) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).truncate("id", 1_800_000_000).build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "wide");
+        Table table = catalog.createTable(id, schema, spec, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        // floor(500000000 / 1800000000) * 1800000000 = 0. Do not use the SDK INT transform here.
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, 0);
+        DataFile seed = DataFiles.builder(spec).withPath(location + "seed.parquet").withPartition(partition)
+                .withFileSizeInBytes(1024L).withRecordCount(1L).build();
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "wide", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            ConnectorColumnRef column = new ConnectorColumnRef("id", ConnectorType.of("INT"));
+            ConnectorLiteral match = ConnectorLiteral.ofInt(500_000_000);
+            txn.applyWriteConstraint(new ConnectorPredicate(useIn
+                    ? new ConnectorIn(column, Arrays.asList(match, ConnectorLiteral.ofInt(1_800_000_001)), false)
+                    : new ConnectorComparison(ConnectorComparison.Operator.EQ, column, match)));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("0"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newFastAppend().appendFile(DataFiles.builder(spec).copy(seed)
+                    .withPath(location + "concurrent.parquet").build()).commit();
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void failedPublicationRechecksNewAndReusedSpecIds(boolean reuse) throws Exception {
+        Type type = Types.IntegerType.get();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", type));
+        PartitionSpec initial = PartitionSpec.builderFor(schema).identity("id").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "retry");
+        Table table = catalog.createTable(id, schema, initial, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        DataFile seed = integralDataFile(initial, type, -1, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        if (reuse) {
+            ops.commit(ops.current(), ops.current().addPartitionSpec(
+                    PartitionSpec.builderFor(schema).bucket("id", 8).build()));
+            table.refresh();
+            Assertions.assertEquals(Set.of(0, 1), table.specs().keySet());
+        }
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicReference<Snapshot> competing = new AtomicReference<>();
+        TableOperations racing = (TableOperations) Proxy.newProxyInstance(
+                TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName()) && attempts.incrementAndGet() == 1) {
+                        Table other = catalog.loadTable(id);
+                        TableOperations writer = ((HasTableOperations) other).operations();
+                        if (reuse) {
+                            TableMetadata.Builder builder = TableMetadata.buildFrom(writer.current());
+                            new MetadataUpdate.RemovePartitionSpecs(Set.of(1)).applyTo(builder);
+                            writer.commit(writer.current(), builder.build());
+                        }
+                        writer.commit(writer.current(), writer.current().addPartitionSpec(
+                                PartitionSpec.builderFor(schema).truncate("id", 10).build()));
+                        other.refresh();
+                        Assertions.assertEquals(0, other.spec().specId());
+                        PartitionSpec added = other.specs().get(1);
+                        Assertions.assertEquals("truncate[10]", added.fields().get(0).transform().toString());
+                        other.newFastAppend().appendFile(integralDataFile(
+                                added, type, Integer.MIN_VALUE, location + "matching.parquet")).commit();
+                        competing.set(other.currentSnapshot());
+                    }
+                    // The real catalog rejects the stale first CAS, then Iceberg replays the staged RowDelta.
+                    return invokeUnwrapped(ops, method, args);
+                });
+        IcebergConnectorTransaction txn = txnFor(opsReturning(new BaseTable(racing, table.name())),
+                new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "retry", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.LT,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(0))));
+            String path = location + "del.parquet";
+            createReportedFile(table, path);
+            TIcebergCommitData delete = positionDeleteItem(path, 1L, seed.location());
+            delete.setPartitionSpecId(initial.specId());
+            delete.setPartitionValues(Collections.singletonList("-1"));
+            txn.addCommitData(commitBytes(delete));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+            Assertions.assertEquals(1, attempts.get(), "retry must fail validation before a second CAS");
+            Assertions.assertEquals(competing.get().snapshotId(), reloadCurrentSnapshot(catalog, id).snapshotId());
+            Assertions.assertTrue(table.io().newInputFile(path).exists(), "publication was attempted");
         } finally {
             txn.close();
         }

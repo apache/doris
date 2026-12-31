@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 
 suite("test_iceberg_write_merge_conflict_scope",
@@ -170,24 +169,58 @@ suite("test_iceberg_write_merge_conflict_scope",
     // A different physical source still permits disjoint target writes across catalogs.
     String independent = "${aliasCatalog}.${dbName}.independent_source"
     sql """drop table if exists ${independent}"""
-    sql """create table ${independent} (id int, part int, v int)"""
+    sql """create table ${independent} (id int, part int, v int) partition by list (part) ()"""
     sql """insert into ${independent} values (1, 20, 7)"""
     interleave(updateFrom(guardedRead(independent), 10), updateB, null)
     qt_independent_source rows
 
+    // A source that does not read the target leaves the DELETE WHERE partition restriction intact.
+    String usingDelete = """delete from ${target} t using ${source} g where t.id = g.id and t.part = 10"""
+    resetTarget("serializable")
+    sql """insert into ${target} values (1, 10, 0)"""
+    interleave(usingDelete, "insert into ${target} values (1, 20, 7)", null)
+    qt_using_disjoint rows
+    sql """insert into ${target} values (1, 10, 0)"""
+    interleave(usingDelete, "insert into ${target} values (1, 10, 1)", "Found conflicting files")
+    qt_using_overlap """select id, part, v from ${target} order by id, part, v"""
+
+    String decimals = "${catalogName}.${dbName}.decimal_target"
+    sql """drop table if exists ${decimals}"""
+    sql """create table ${decimals} (id int, part decimal(9, 2))
+           partition by list (part) () properties ("format-version" = "2", "write.delete.mode" = "merge-on-read")"""
+    sql """insert into ${decimals} values (1, 10.25)"""
+    String decimalDelete = """delete from ${decimals} t using ${source} g where t.id = g.id and t.part = 10.25"""
+    interleave(decimalDelete, "insert into ${decimals} values (1, 20.25)", null)
+    qt_decimal_disjoint """select id, part from ${decimals} order by id, part"""
+
+    // Reading partitions through the alias also depends on rows outside the target condition.
+    resetTarget("serializable")
+    sql """insert into ${target} values (1, 10, 0)"""
+    def partitions = { String table ->
+        """select g.id, p.v from ${source} g cross join (
+        select cast(count(*) as int) v from partition_values(
+            "catalog" = "${aliasCatalog}", "database" = "${dbName}", "table" = "${table}")
+        where part = 20) p"""
+    }
+    interleave(updateFrom(partitions("merge_target"), 10), "insert into ${target} values (1, 20, 1)",
+            "Found conflicting files")
+    qt_partition_source rows
+    interleave(updateFrom(partitions("independent_source"), 10), "insert into ${target} values (1, 30, 1)", null)
+    qt_independent_partitions rows
+
     // A and B choose the first live row. A must re-evaluate the LIMIT after B removes it.
     String deletes = "${catalogName}.${dbName}.delete_target"
-    def resetDeletes = {
+    def resetDeletes = { String isolation ->
         sql """drop table if exists ${deletes}"""
         sql """
-            create table ${deletes} (id int not null) properties (
+            create table ${deletes} (id int not null, v int) properties (
                 "format-version" = "2", "write.delete.mode" = "merge-on-read",
-                "write.delete.isolation-level" = "serializable"
+                "write.delete.isolation-level" = "${isolation}", "write.update.mode" = "merge-on-read"
             )
         """
-        sql """insert into ${deletes} values (1), (2), (3)"""
+        sql """insert into ${deletes} values (1, 0), (2, 0), (3, 0)"""
     }
-    resetDeletes()
+    resetDeletes("serializable")
     String limited = """delete from ${deletes} a using ${source} g
                         where a.id >= g.id order by a.id limit 1"""
     interleave(limited, "delete from ${deletes} order by id limit 1", "Found new conflicting delete files")
@@ -195,15 +228,57 @@ suite("test_iceberg_write_merge_conflict_scope",
     sql limited
     qt_delete_retry """select id from ${deletes} order by id"""
 
-    // Both positions reference the same V2 data file. Both deletes must survive.
-    resetDeletes()
-    def start = new CyclicBarrier(2)
-    def writers = [1, 2].collect { id ->
-        thread("iceberg-delete-${id}") {
-            start.await(30, TimeUnit.SECONDS)
-            sql """delete from ${deletes} where id = ${id}"""
+    // The FE registers a query after binding the snapshot. Hold DELETE before commit so the
+    // second statement cannot accidentally start from a newer snapshot.
+    def pauseDeletes = { List<Integer> ids, String conflict, Closure whilePaused ->
+        String point = "RowLevelDmlCommand.delete_before_commit"
+        def writers = []
+        try {
+            GetDebugPoint().enableDebugPointForAllFEs(point, [value: "delete_target", timeout: "90"])
+            def statements = ids.collect { "delete from ${deletes} where id = ${it}".toString() }
+            statements.eachWithIndex { statement, index ->
+                writers << thread("iceberg-delete-${index}") {
+                    if (conflict) {
+                        test {
+                            sql statement
+                            exception conflict
+                        }
+                    } else {
+                        sql statement
+                    }
+                }
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (true) {
+                def active = sql_return_maparray("show proc '/current_queries'")*.Statement
+                if (statements.every { statement -> active.any { it.contains(statement) } }) {
+                    break
+                }
+                writers.findAll { it.isDone() }.each {
+                    it.get()
+                    throw new AssertionError("DELETE completed before the commit barrier")
+                }
+                if (System.nanoTime() >= deadline) {
+                    throw new AssertionError("DELETE did not reach execution")
+                }
+                sleep(100)
+            }
+            whilePaused()
+        } finally {
+            GetDebugPoint().disableDebugPointForAllFEs(point)
         }
+        writers.each { it.get(60, TimeUnit.SECONDS) }
     }
-    writers.each { it.get(60, TimeUnit.SECONDS) }
+
+    // Both positions reference the same V2 data file. Both deletes must survive.
+    resetDeletes("serializable")
+    pauseDeletes([1, 2], null) {}
     qt_independent_deletes """select id from ${deletes} order by id"""
+
+    // Under snapshot isolation the replacement data file is not checked. Its position delete must be.
+    resetDeletes("snapshot")
+    pauseDeletes([1], "Found new conflicting delete files") {
+        sql """update ${deletes} set v = 9 where id = 1"""
+    }
+    qt_update_before_delete """select id, v from ${deletes} order by id"""
 }

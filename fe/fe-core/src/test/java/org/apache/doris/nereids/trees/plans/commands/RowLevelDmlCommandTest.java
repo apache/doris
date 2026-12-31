@@ -254,6 +254,7 @@ public class RowLevelDmlCommandTest {
             } else {
                 ArgumentCaptor<ConnectorPredicate> constraint = ArgumentCaptor.forClass(ConnectorPredicate.class);
                 Mockito.verify(transaction).applyWriteConstraint(constraint.capture());
+                Assertions.assertEquals(op == RowLevelDmlOp.DELETE, constraint.getValue().isRowLocalDelete());
                 Assertions.assertEquals(ConnectorComparison.Operator.EQ,
                         ((ConnectorComparison) constraint.getValue().getExpression()).getOperator());
             }

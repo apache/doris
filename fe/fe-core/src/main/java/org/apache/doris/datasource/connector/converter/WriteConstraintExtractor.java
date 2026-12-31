@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -34,7 +35,17 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.table.File;
+import org.apache.doris.nereids.trees.expressions.functions.table.Hdfs;
+import org.apache.doris.nereids.trees.expressions.functions.table.Http;
+import org.apache.doris.nereids.trees.expressions.functions.table.Local;
+import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
+import org.apache.doris.nereids.trees.expressions.functions.table.PartitionValues;
+import org.apache.doris.nereids.trees.expressions.functions.table.Partitions;
+import org.apache.doris.nereids.trees.expressions.functions.table.S3;
+import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -49,9 +60,13 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.tablefunction.PartitionValuesTableValuedFunction;
+import org.apache.doris.tablefunction.PartitionsTableValuedFunction;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -105,18 +120,25 @@ public final class WriteConstraintExtractor {
                 return Optional.empty();
             }
             if (plan instanceof LogicalJoin) {
-                // MergeUtils places the target on the left. A preserved target row need not match ON.
                 LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
                 JoinType type = join.getJoinType();
-                if (source != null || join.isMarkJoin()
-                        || (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN)) {
+                if (source != null || join.isMarkJoin()) {
                     return Optional.empty();
+                }
+                // DELETE USING puts the target on the left and its WHERE above the cross join.
+                boolean deleteUsing = analyzedPlan instanceof LogicalExternalRowLevelDeleteSink
+                        && type == JoinType.CROSS_JOIN;
+                if (!deleteUsing) {
+                    if (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN) {
+                        return Optional.empty();
+                    }
+                    // MERGE filters above the join select actions after matching, not the match scope.
+                    candidates.clear();
+                    join.getOnClauseCondition().ifPresent(on ->
+                            candidates.addAll(ExpressionUtils.extractConjunction(on)));
                 }
                 source = join.right();
                 rowLocalDelete = false;
-                // A filter above the join selects actions after matching. It cannot restrict the read.
-                candidates.clear();
-                join.getOnClauseCondition().ifPresent(on -> candidates.addAll(ExpressionUtils.extractConjunction(on)));
             } else if (plan instanceof LogicalFilter) {
                 candidates.addAll(((LogicalFilter<?>) plan).getConjuncts());
             } else if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
@@ -152,19 +174,34 @@ public final class WriteConstraintExtractor {
             if (node instanceof LogicalCTEConsumer || hasSubquery((Plan) node)) {
                 return true;
             }
-            if (!(node instanceof LogicalCatalogRelation)) {
-                return false;
+            if (node instanceof LogicalTVFRelation) {
+                TableValuedFunction function = ((LogicalTVFRelation) node).getFunction();
+                TableIf table;
+                if (function instanceof PartitionValues) {
+                    table = ((PartitionValuesTableValuedFunction) function.getCatalogFunction()).getSourceTable();
+                } else if (function instanceof Partitions) {
+                    table = ((PartitionsTableValuedFunction) function.getCatalogFunction()).getSourceTable();
+                } else {
+                    // Generated rows and direct file reads have no catalog table dependency. Never
+                    // materialize a remote file listing just to classify a source. Opaque TVFs may read it.
+                    return !(function instanceof Numbers || function instanceof File || function instanceof Hdfs
+                            || function instanceof Http || function instanceof Local || function instanceof S3);
+                }
+                return mayReadTarget(table, target, targetUuid, tableUuid(
+                        MvccUtil.getSnapshotFromContext(table, Optional.empty(), Optional.empty())));
             }
-            LogicalCatalogRelation relation = (LogicalCatalogRelation) node;
-            if (relation.getTable().getId() == target.getTable().getId()) {
-                return true;
+            if (node instanceof LogicalCatalogRelation) {
+                LogicalCatalogRelation relation = (LogicalCatalogRelation) node;
+                return mayReadTarget(relation.getTable(), target, targetUuid, tableUuid(relation));
             }
-            if (!(relation.getTable() instanceof ExternalTable)) {
-                return false;
-            }
-            Optional<UUID> sourceUuid = tableUuid(relation);
-            return !targetUuid.isPresent() || !sourceUuid.isPresent() || targetUuid.equals(sourceUuid);
+            return false;
         });
+    }
+
+    private static boolean mayReadTarget(TableIf source, LogicalCatalogRelation target,
+            Optional<UUID> targetUuid, Optional<UUID> sourceUuid) {
+        return source.getId() == target.getTable().getId() || (source instanceof ExternalTable
+                && (targetUuid.isEmpty() || sourceUuid.isEmpty() || targetUuid.equals(sourceUuid)));
     }
 
     private static Optional<UUID> tableUuid(LogicalCatalogRelation relation) {
@@ -172,8 +209,12 @@ public final class WriteConstraintExtractor {
             return Optional.empty();
         }
         LogicalFileScan scan = (LogicalFileScan) relation;
-        return MvccUtil.getSnapshotFromContext(scan.getTable(), scan.getTableSnapshot(), scan.getScanParams())
-                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+        return tableUuid(MvccUtil.getSnapshotFromContext(
+                scan.getTable(), scan.getTableSnapshot(), scan.getScanParams()));
+    }
+
+    private static Optional<UUID> tableUuid(Optional<MvccSnapshot> snapshot) {
+        return snapshot.filter(PluginDrivenMvccSnapshot.class::isInstance)
                 .map(PluginDrivenMvccSnapshot.class::cast)
                 .flatMap(pin -> pin.getConnectorSnapshot().getTableUuid());
     }
@@ -189,7 +230,7 @@ public final class WriteConstraintExtractor {
                 continue;
             }
             ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(
-                    conjunct.rewriteUp(WriteConstraintExtractor::normalizeTimestampLiteralCast));
+                    conjunct.rewriteUp(WriteConstraintExtractor::normalizeLiteralCast));
             if (neutral != null) {
                 converted.add(neutral);
             }
@@ -200,13 +241,14 @@ public final class WriteConstraintExtractor {
         return Optional.of(converted.size() == 1 ? converted.get(0) : new ConnectorAnd(converted));
     }
 
-    private static Expression normalizeTimestampLiteralCast(Expression expression) {
+    private static Expression normalizeLiteralCast(Expression expression) {
         if (!(expression instanceof Cast)) {
             return expression;
         }
         Expression child = expression.child(0);
         boolean sameFamily = child instanceof DateTimeV2Literal && expression.getDataType() instanceof DateTimeV2Type
-                || child instanceof TimestampTzLiteral && expression.getDataType() instanceof TimeStampTzType;
+                || child instanceof TimestampTzLiteral && expression.getDataType() instanceof TimeStampTzType
+                || child instanceof DecimalV3Literal && expression.getDataType() instanceof DecimalV3Type;
         if (sameFamily && child.getDataType().isInjectiveCastTo(expression.getDataType())) {
             // Capture precedes literal folding. Preserve the bound value and, for TIMESTAMPTZ, its UTC carrier.
             return ((Literal) child).checkedCastTo(expression.getDataType());

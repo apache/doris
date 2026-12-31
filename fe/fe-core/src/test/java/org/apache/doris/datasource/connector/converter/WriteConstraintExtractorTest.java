@@ -46,8 +46,12 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
+import org.apache.doris.nereids.trees.expressions.functions.table.Partitions;
+import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
@@ -64,11 +68,14 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.tablefunction.PartitionsTableValuedFunction;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -79,6 +86,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -131,6 +139,45 @@ public class WriteConstraintExtractorTest {
         }
         return new LogicalFilter<>(conjuncts,
                 new TargetScan(output.getOriginalTable().get(), slots));
+    }
+
+    @Test
+    public void decimalLiteralWideningOnlyAppliesToConflictFilters() {
+        SlotReference part = slot(targetTable, "part", ScalarType.createDecimalV3Type(9, 2));
+        BigDecimal value = new BigDecimal("10.25");
+        Expression comparison = TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(part, new DecimalV3Literal(value)));
+        Assertions.assertTrue(comparison.child(1) instanceof Cast);
+        Plan plan = filterOver(ImmutableSet.of(comparison), part);
+        ConnectorComparison result = (ConnectorComparison) WriteConstraintExtractor.extract(
+                plan, TARGET_ID, NO_EXCLUSION).orElseThrow().getExpression();
+        Assertions.assertEquals(value, ((ConnectorLiteral) result.getRight()).getValue());
+        Assertions.assertTrue(WriteConstraintExtractor.extractCompletePredicate(plan, TARGET_ID, NO_EXCLUSION)
+                .isEmpty());
+
+        Cast lossy = new Cast(new DecimalV3Literal(new BigDecimal("10.255")), DecimalV3Type.createDecimalV3Type(9, 2));
+        Assertions.assertTrue(WriteConstraintExtractor.extract(
+                filterOver(ImmutableSet.of(new EqualTo(part, lossy)), part), TARGET_ID, NO_EXCLUSION).isEmpty());
+    }
+
+    @Test
+    public void deleteUsingKeepsTargetWhereButRequiresDeleteValidation() {
+        ExternalTable table = targetTableWithId();
+        SlotReference part = externalSlot(table, "part");
+        TableIf other = Mockito.mock(TableIf.class);
+        Mockito.when(other.getId()).thenReturn(2L);
+        SlotReference source = slot(other, "part", ScalarType.INT);
+        Plan join = new LogicalJoin<>(JoinType.CROSS_JOIN, ImmutableList.of(), ImmutableList.of(),
+                new TargetScan(table, ImmutableList.of(part)), new TargetScan(other, ImmutableList.of(source)), null);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new EqualTo(part, new IntegerLiteral(10)),
+                new EqualTo(part, source)), join);
+        Plan sink = new LogicalExternalRowLevelDeleteSink<>(Mockito.mock(ExternalDatabase.class), table,
+                ImmutableList.of(), ImmutableList.of(part), Optional.empty(), Optional.empty(), where);
+        ConnectorPredicate predicate = WriteConstraintExtractor.extract(sink, TARGET_ID, NO_EXCLUSION).orElseThrow();
+        Assertions.assertFalse(predicate.isRowLocalDelete());
+        ConnectorComparison targetOnly = (ConnectorComparison) predicate.getExpression();
+        Assertions.assertEquals(10L, ((ConnectorLiteral) targetOnly.getRight()).getValue());
+        Assertions.assertTrue(WriteConstraintExtractor.extract(where, TARGET_ID, NO_EXCLUSION).isEmpty());
     }
 
     @Test
@@ -425,6 +472,33 @@ public class WriteConstraintExtractorTest {
         Assertions.assertEquals(7L, ((ConnectorLiteral) predicate.getRight()).getValue());
         Assertions.assertFalse(WriteConstraintExtractor.extractCompletePredicate(
                 project, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void partitionSourcesRequireTableIdentityButGeneratedRowsAreIndependent() {
+        ExternalTable target = targetTableWithId();
+        ExternalTable alias = Mockito.mock(ExternalTable.class);
+        Mockito.when(alias.getId()).thenReturn(2L);
+        SlotReference id = externalSlot(target, "id");
+        Partitions partitions = Mockito.mock(Partitions.class);
+        PartitionsTableValuedFunction catalog = Mockito.mock(PartitionsTableValuedFunction.class);
+        Mockito.when(partitions.getCatalogFunction()).thenReturn(catalog);
+        Mockito.when(catalog.getSourceTable()).thenReturn(alias);
+        Assertions.assertTrue(extractWithFunction(target, id, partitions).isEmpty(),
+                "a different catalog id does not prove the metadata source independent");
+        Mockito.when(catalog.getSourceTable()).thenReturn(target);
+        Assertions.assertTrue(extractWithFunction(target, id, partitions).isEmpty());
+        Assertions.assertTrue(extractWithFunction(target, id, Mockito.mock(Numbers.class)).isPresent());
+        Assertions.assertTrue(extractWithFunction(target, id, Mockito.mock(TableValuedFunction.class)).isEmpty());
+    }
+
+    private Optional<ConnectorPredicate> extractWithFunction(ExternalTable target, SlotReference id,
+            TableValuedFunction function) {
+        Mockito.when(function.getName()).thenReturn("source");
+        LogicalTVFRelation source = new LogicalTVFRelation(new RelationId(3), function, ImmutableList.of());
+        Plan join = new LogicalJoin<>(JoinType.INNER_JOIN, ImmutableList.of(),
+                ImmutableList.of(new EqualTo(id, new IntegerLiteral(7))), fileScan(target, id), source, null);
+        return WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION);
     }
 
     @Test

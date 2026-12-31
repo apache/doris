@@ -23,10 +23,15 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
@@ -37,6 +42,7 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 public class IcebergPredicateConverterCoverageTest {
     private static final List<ConnectorComparison.Operator> OPERATORS = Arrays.asList(
@@ -53,7 +59,14 @@ public class IcebergPredicateConverterCoverageTest {
                     : Arrays.asList(Long.MIN_VALUE, (long) Integer.MIN_VALUE, -1L, 0L, 1L,
                             (long) Integer.MAX_VALUE, 9007199254740993L, Long.MAX_VALUE);
             Schema schema = schema(type);
+            InMemoryCatalog catalog = new InMemoryCatalog();
+            catalog.initialize("test", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            Table table = catalog.createTable(TableIdentifier.of("db", "integral"), schema,
+                    PartitionSpec.unpartitioned());
             for (IcebergPredicateConverter.Mode mode : IcebergPredicateConverter.Mode.values()) {
+                IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                        table, schema, ZoneOffset.UTC, mode);
                 for (long literal : literals) {
                     for (ConnectorComparison.Operator operator : OPERATORS) {
                         ConnectorLiteral operand = new ConnectorLiteral(ConnectorType.of("BIGINT"), literal);
@@ -63,10 +76,8 @@ public class IcebergPredicateConverterCoverageTest {
                                     new ConnectorColumnRef("value", ConnectorType.of("UNKNOWN")), operand);
                             Assertions.assertTrue(new IcebergPredicateConverter(schema, ZoneOffset.UTC, mode)
                                     .convert(range).isEmpty(), "integral conflict ranges must remain conservative");
-                            continue;
                         }
-                        Evaluator evaluator = evaluator(schema, mode, operator,
-                                operand);
+                        Evaluator evaluator = evaluator(schema, converter, operator, operand);
                         for (Number row : rows) {
                             Assertions.assertEquals(matches(operator, Long.compare(row.longValue(), literal)),
                                     evaluator.eval(new SingleValueRow(row)),
@@ -91,7 +102,8 @@ public class IcebergPredicateConverterCoverageTest {
             for (BigDecimal value : values) {
                 for (BigDecimal literal : Arrays.asList(value, value.setScale(20))) {
                     for (ConnectorComparison.Operator operator : OPERATORS) {
-                        Evaluator evaluator = evaluator(schema, mode, operator,
+                        Evaluator evaluator = evaluator(schema, new IcebergPredicateConverter(schema,
+                                ZoneOffset.UTC, mode), operator,
                                 new ConnectorLiteral(ConnectorType.of("DECIMAL256", 40, literal.scale()), literal));
                         for (BigDecimal row : values) {
                             Assertions.assertEquals(matches(operator, row.compareTo(literal)),
@@ -138,12 +150,12 @@ public class IcebergPredicateConverterCoverageTest {
         return new Schema(Types.NestedField.optional(1, "value", type));
     }
 
-    private static Evaluator evaluator(Schema schema, IcebergPredicateConverter.Mode mode,
+    private static Evaluator evaluator(Schema schema, IcebergPredicateConverter converter,
             ConnectorComparison.Operator operator, ConnectorLiteral literal) {
         ConnectorComparison comparison = new ConnectorComparison(operator,
                 new ConnectorColumnRef("value", ConnectorType.of("UNKNOWN")), literal);
-        List<Expression> converted = new IcebergPredicateConverter(schema, ZoneOffset.UTC, mode).convert(comparison);
-        Assertions.assertEquals(1, converted.size(), mode + " " + comparison);
+        List<Expression> converted = converter.convert(comparison);
+        Assertions.assertEquals(1, converted.size(), comparison.toString());
         return new Evaluator(schema.asStruct(), converted.get(0));
     }
 

@@ -21,12 +21,14 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
@@ -133,6 +135,20 @@ public class RowLevelDmlCommand {
                     return null;
                 }
 
+                String point = "RowLevelDmlCommand.delete_before_commit";
+                if (op == RowLevelDmlOp.DELETE && table.getName().equals(
+                        DebugPointUtil.getDebugParamOrDefault(point, ""))) {
+                    insertExecutor.registerListener(new AbstractInsertExecutor.InsertExecutorListener() {
+                        @Override
+                        public void beforeComplete(AbstractInsertExecutor executor, StmtExecutor stmt, long jobId)
+                                throws InterruptedException {
+                            // Keep the coordinator visible after snapshot binding and before publication.
+                            while (DebugPointUtil.isEnable(point)) {
+                                Thread.sleep(50);
+                            }
+                        }
+                    });
+                }
                 beginTransactionAndFinalizeSink(transform, op, insertExecutor, stmtExecutor,
                         analyzedPlan.get(), table, fragment, dataSink, physicalSink);
                 insertExecutor.executeSingleInsert(stmtExecutor);

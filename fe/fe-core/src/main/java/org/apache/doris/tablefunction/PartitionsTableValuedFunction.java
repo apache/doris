@@ -127,6 +127,7 @@ public class PartitionsTableValuedFunction extends MetadataTableValuedFunction {
     private final String catalogName;
     private final String databaseName;
     private final String tableName;
+    private final TableIf sourceTable;
 
     public PartitionsTableValuedFunction(Map<String, String> params) throws AnalysisException {
         if (LOG.isDebugEnabled()) {
@@ -146,7 +147,7 @@ public class PartitionsTableValuedFunction extends MetadataTableValuedFunction {
         if (StringUtils.isEmpty(catalogName) || StringUtils.isEmpty(dbName) || StringUtils.isEmpty(tableName)) {
             throw new AnalysisException("Invalid partitions metadata query");
         }
-        analyze(catalogName, dbName, tableName);
+        this.sourceTable = analyze(catalogName, dbName, tableName);
         this.catalogName = catalogName;
         this.databaseName = dbName;
         this.tableName = tableName;
@@ -155,7 +156,7 @@ public class PartitionsTableValuedFunction extends MetadataTableValuedFunction {
         }
     }
 
-    private void analyze(String catalogName, String dbName, String tableName) {
+    private TableIf analyze(String catalogName, String dbName, String tableName) {
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
         if (catalog == null) {
             throw new AnalysisException("can not find catalog: " + catalogName);
@@ -178,7 +179,7 @@ public class PartitionsTableValuedFunction extends MetadataTableValuedFunction {
         if (!db.isPresent()) {
             throw new AnalysisException("can not find database: " + dbName);
         }
-        TableIf table = null;
+        TableIf table;
         try {
             table = db.get().getTableOrMetaException(tableName, TableType.OLAP,
                     TableType.PLUGIN_EXTERNAL_TABLE);
@@ -195,6 +196,11 @@ public class PartitionsTableValuedFunction extends MetadataTableValuedFunction {
                 throw new AnalysisException("Table " + tableName + " is not a partitioned table");
             }
         }
+        return table;
+    }
+
+    public TableIf getSourceTable() {
+        return sourceTable;
     }
 
     @Override
