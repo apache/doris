@@ -947,14 +947,16 @@ public class IcebergManifestCacheTest {
         Assertions.assertEquals(3, io.opens.get(), "one manifest list and two data manifests");
     }
 
-    @Test
-    public void pinnedRangeEstimatesUseOnlyThePartitionsScan() {
+    @ParameterizedTest
+    @ValueSource(ints = {2, 4})
+    public void pinnedRangeEstimatesUseOnlyThePartitionsScan(int version) {
         InMemoryCatalog catalog = new InMemoryCatalog();
-        catalog.initialize("test", Collections.emptyMap());
+        catalog.initialize("test", Map.of(CatalogProperties.WAREHOUSE_LOCATION, "file:///warehouse"));
         catalog.createNamespace(Namespace.of("db1"));
         TableIdentifier id = TableIdentifier.of("db1", "counts");
         Schema schema = new Schema(Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()));
-        Table table = catalog.createTable(id, schema, PartitionSpec.builderFor(schema).day("ts").build());
+        Table table = catalog.createTable(id, schema, PartitionSpec.builderFor(schema).day("ts").build(),
+                Map.of(TableProperties.FORMAT_VERSION, Integer.toString(version)));
         table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("day.parquet")
                 .withFileSizeInBytes(100).withRecordCount(100).withPartitionPath("ts_day=2024-01-02").build()).commit();
         long day = table.currentSnapshot().snapshotId();
@@ -969,20 +971,30 @@ public class IcebergManifestCacheTest {
                 raw.invalidate(id);
             }
             TableMetadata metadata = ((HasTableOperations) table).operations().current();
+            // Separate cold readers. Parquet and Avro may open different numbers of streams.
+            CountingFileIO listing = new CountingFileIO(table.io());
+            Assertions.assertEquals(2, IcebergPartitionUtils.listPartitionNames(coldTable(metadata, listing)).size());
+            if (version == 2) {
+                Assertions.assertEquals(3, listing.opens.get(), "one manifest list and two data manifests");
+            }
             CountingFileIO io = new CountingFileIO(table.io());
-            // Start with fresh snapshot objects and disable SDK manifest caching to count physical reads.
-            TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(),
-                    TableMetadataParser.toJson(metadata));
-            Table read = new BaseTable(new StaticTableOperations(copy, io), table.name());
+            Table read = coldTable(metadata, io);
             var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions();
             Assertions.assertEquals(1, parts.size());
             Assertions.assertEquals("ts_month=648", parts.get(0).getName());
             Assertions.assertEquals(110, parts.get(0).getEstimatedRowCount());
-            Assertions.assertEquals(3, io.opens.get(), "one manifest list and two data manifests");
+            Assertions.assertEquals(listing.opens.get(), io.opens.get(), "match a single PARTITIONS scan");
             Assertions.assertEquals(parts,
                     IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions());
-            Assertions.assertEquals(3, io.opens.get(), "the warm read must not open any manifests");
+            Assertions.assertEquals(listing.opens.get(), io.opens.get(), "the warm read must not open manifests");
         }
+    }
+
+    private static Table coldTable(TableMetadata metadata, FileIO io) {
+        TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(),
+                TableMetadataParser.toJson(metadata));
+        Table table = new BaseTable(new StaticTableOperations(copy, io), "counts");
+        return IcebergSnapshotTableOperations.v4ReadTable(table);
     }
 
     @Test

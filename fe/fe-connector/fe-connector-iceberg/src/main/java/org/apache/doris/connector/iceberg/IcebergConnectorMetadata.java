@@ -2916,9 +2916,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
                         table.spec().specId());
-                ConnectorMvccPartitionView view = mvccPartitionViewCache.get(key,
-                        () -> buildRangeView(table, iceHandle));
-                return Optional.of(IcebergPartitionUtils.applyEstimatePolicy(table, view));
+                return Optional.of(mvccPartitionViewCache.get(key,
+                        () -> buildMvccPartitionView(table, iceHandle)));
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,
@@ -2941,11 +2940,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     iceHandle.getResolvedEmptyPartitionStyle());
         }
         Table table = resolveTableForRead(session, iceHandle);
-        return IcebergPartitionUtils.applyEstimatePolicy(table, buildRangeView(table, iceHandle));
+        return buildMvccPartitionView(table, iceHandle);
     }
 
-    private ConnectorMvccPartitionView buildRangeView(Table table, IcebergTableHandle iceHandle) {
-        return IcebergPartitionUtils.buildRangeView(table, iceHandle.getSnapshotId(),
+    private ConnectorMvccPartitionView buildMvccPartitionView(Table table, IcebergTableHandle iceHandle) {
+        return IcebergPartitionUtils.buildMvccPartitionView(table, iceHandle.getSnapshotId(),
                 TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()), partitionCache);
     }
 

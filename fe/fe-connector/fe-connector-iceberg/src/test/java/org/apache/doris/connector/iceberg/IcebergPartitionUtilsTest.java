@@ -21,16 +21,20 @@ import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
@@ -239,22 +243,56 @@ public class IcebergPartitionUtilsTest {
                 parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    public void v4PartitionsCountDataAtThePinnedSnapshot(int initialVersion) throws Exception {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of(CatalogProperties.WAREHOUSE_LOCATION, "file:///warehouse"));
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "counts"), RELATED_SCHEMA, day,
+                Map.of(TableProperties.FORMAT_VERSION, Integer.toString(initialVersion)));
+        String path = "ts_day=2024-01-02";
+        appendRangeFile(table, day, path, 100);
+        if (initialVersion == 3) {
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "4").commit();
+        }
+        appendRangeFile(table, day, path, 10);
+        long pin = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, day, path, 1);
+        Table read = IcebergSnapshotTableOperations.v4ReadTable(table);
+        var manifests = read.snapshot(pin).dataManifests(read.io());
+        Assertions.assertEquals(2, manifests.size());
+        Assertions.assertEquals(initialVersion == 3 ? 1 : 2, manifests.stream()
+                .filter(m -> FileFormat.fromFileName(m.path()) == FileFormat.PARQUET).count());
+        Table partitions = MetadataTableUtils.createMetadataTableInstance(read, MetadataTableType.PARTITIONS);
+        try (var tasks = partitions.newScan().useSnapshot(pin).select("record_count").planFiles();
+                var rows = tasks.iterator().next().asDataTask().rows()) {
+            var records = rows.iterator();
+            Assertions.assertEquals(110L, records.next().get(0, Long.class));
+            Assertions.assertFalse(records.hasNext());
+        }
+        Assertions.assertEquals(110, IcebergPartitionUtils.buildMvccPartitionView(read, pin)
+                .getPartitions().get(0).getEstimatedRowCount());
+        assertSingleRangeRowCount(read, 111);
+    }
+
     @Test
-    public void activeAliasesForOneFieldDisableEstimates() {
+    public void renamedTimeFieldCountsThePhysicalTupleOnce() {
         PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, day);
         appendRangeFile(table, day, "ts_day=2024-01-02", 100);
         table.updateSpec().renameField("ts_day", "renamed_day").commit();
         appendRangeFile(table, table.spec(), "renamed_day=2024-01-02", 10);
-        assertSingleRangeRowCount(table, ConnectorPartitionInfo.UNKNOWN);
+        assertSingleRangeRowCount(table, 110);
     }
 
     @Test
-    public void distinctFieldsReusingOneNameDisableEstimates() {
+    public void distinctFieldsReusingOneNameKeepDisjointEstimates() {
         PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts", "p").build();
         Table table = tableWith(RELATED_SCHEMA, day);
         appendRangeFile(table, day, "p=2024-01-31", 100);
-        // Free the name without introducing another single-field alias for the same field ID.
+        // The intermediate spec has no files. The two live fields share a name but have different IDs.
         table.updateSpec().renameField("p", "q").addField("id").commit();
         table.updateSpec().removeField("q").removeField("id").addField("p", Expressions.month("ts")).commit();
         appendRangeFile(table, table.spec(), "p=649", 7);
@@ -262,7 +300,7 @@ public class IcebergPartitionUtilsTest {
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
         Assertions.assertEquals(List.of("p=19753@time", "p=649@time"),
                 parts.stream().map(ConnectorMvccPartition::getName).toList());
-        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+        Assertions.assertEquals(List.of(100L, 7L),
                 parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
     }
 
@@ -292,6 +330,46 @@ public class IcebergPartitionUtilsTest {
         cache.invalidate(id);
         assertMarchEstimate(table, pin, id, cache);
         Assertions.assertEquals(2, cache.loadCountForTest());
+    }
+
+    @Test
+    public void reusedSpecIdKeepsEnclosingYearEstimateAcrossRawCacheEviction() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        appendRangeFile(table, table.spec(), "ts_month=649", 100);
+        long february = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_month").addField(Expressions.year("ts")).commit();
+        DataFile nullDay = DataFiles.builder(day).withPath("s3://b/null.parquet").withFileSizeInBytes(100)
+                .withRecordCount(10).withPartition(new PartitionData(day.partitionType())).build();
+        table.newFastAppend().appendFile(rangeFile(table.spec(), "ts_year=54", 7)).appendFile(nullDay).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        table.expireSnapshots().expireSnapshotId(february).cleanExpiredFiles(false).commit();
+
+        // SHOW projects the expired month and the real NULL onto the same display name.
+        table.updateSpec().removeField("ts_year").addField("ts").commit();
+        int identityId = table.spec().specId();
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        IcebergPartitionCache cache = new IcebergPartitionCache(100, 1000);
+        Assertions.assertEquals(2, Collections.frequency(
+                IcebergPartitionUtils.listPartitionNames(table, id, cache), "ts_day=null"));
+        table.updateSpec().removeField("ts").addField(Expressions.year("ts")).commit();
+        table.expireSnapshots().cleanExpiredFiles(false).cleanExpiredMetadata(true).commit();
+        table.updateSpec().removeField("ts_year").addField(Expressions.hour("ts")).commit();
+        Assertions.assertEquals(identityId, table.spec().specId());
+        Assertions.assertEquals(pin, table.currentSnapshot().snapshotId());
+
+        var warm = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache);
+        Assertions.assertEquals(1, cache.loadCountForTest());
+        cache.invalidate(id);
+        var cold = IcebergPartitionUtils.buildMvccPartitionView(table, pin, id, cache);
+        Assertions.assertEquals(2, cache.loadCountForTest());
+        Assertions.assertEquals(List.of("ts_day=null", "ts_year=54"),
+                cold.getPartitions().stream().map(ConnectorMvccPartition::getName).toList());
+        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, 107L),
+                cold.getPartitions().stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
+        Assertions.assertEquals(107L, warm.getPartitions().get(1).getEstimatedRowCount());
+        Assertions.assertEquals(cold, warm);
     }
 
     private static void assertMarchEstimate(Table table, long pin, TableIdentifier id, IcebergPartitionCache cache) {
