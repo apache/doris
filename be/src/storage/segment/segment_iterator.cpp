@@ -32,6 +32,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -121,8 +122,6 @@
 #include "storage/utils.h"
 #include "util/concurrency_stats.h"
 #include "util/defer_op.h"
-#include "util/simd/bits.h"
-#include "util/simd/selection.h"
 
 namespace doris {
 using namespace ErrorCode;
@@ -612,6 +611,18 @@ Status SegmentIterator::_lazy_init(Block* block) {
                             _storage_name_and_type[i].second, _opts.io_ctx.reader_type));
             _current_columns[i]->set_rowset_segment_id({_segment->rowset_id(), _segment->id()});
             _current_columns[i]->reserve(nrows_reserve_limit);
+        } else if (_is_need_vec_eval || _is_need_short_eval || _is_need_expr_eval) {
+            // Resolve column capabilities once. Only the row distribution changes by batch.
+            auto& policy = _column_states[i].deferred_read_policy;
+            policy = AdaptiveRowSelection::policy_for(
+                    _storage_name_and_type[i].second->get_primitive_type(),
+                    _column_iterators[i].get());
+            if (policy == AdaptiveRowSelection::ReadPolicy::ADAPTIVE) {
+                DBUG_EXECUTE_IF("segment_iterator.force_deferred_rowids",
+                                { policy = AdaptiveRowSelection::ReadPolicy::ROWIDS_ONLY; })
+                DBUG_EXECUTE_IF("segment_iterator.prefer_deferred_range",
+                                { policy = AdaptiveRowSelection::ReadPolicy::PREFER_RANGE; })
+            }
         }
     }
 
@@ -2891,98 +2902,47 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
     return Status::OK();
 }
 
-uint16_t SegmentIterator::_evaluate_vectorization_predicate(uint16_t* sel_rowid_idx,
-                                                            uint16_t selected_size) {
+void SegmentIterator::_evaluate_vectorization_predicate() {
+    const auto original_size = _selection.size();
     SCOPED_RAW_TIMER(&_opts.stats->vec_cond_ns);
     bool all_pred_always_true = true;
     for (const auto& pred : _pre_eval_block_predicate) {
         if (!pred->always_true()) {
             all_pred_always_true = false;
         } else {
-            pred->update_filter_info(0, 0, selected_size);
+            pred->update_filter_info(0, 0, original_size);
         }
     }
 
-    const uint16_t original_size = selected_size;
-    //If all predicates are always_true, then return directly.
     if (all_pred_always_true || !_is_need_vec_eval) {
-        for (uint16_t i = 0; i < original_size; ++i) {
-            sel_rowid_idx[i] = i;
-        }
-        // All preds are always_true, so return immediately and update the profile statistics here.
         _opts.stats->vec_cond_input_rows += original_size;
-        return original_size;
+        return;
     }
 
-    _ret_flags.resize(original_size);
-    DCHECK(!_pre_eval_block_predicate.empty());
-    bool is_first = true;
-    for (auto& pred : _pre_eval_block_predicate) {
-        if (pred->always_true()) {
-            continue;
-        }
-        auto column_id = pred->column_id();
-        auto& column = _current_columns[column_id];
-        if (is_first) {
-            pred->evaluate_vec(*column, original_size, (bool*)_ret_flags.data());
-            is_first = false;
-        } else {
-            pred->evaluate_and_vec(*column, original_size, (bool*)_ret_flags.data());
-        }
-    }
-
-    uint16_t new_size = 0;
-
-    uint16_t sel_pos = 0;
-    const uint16_t sel_end = sel_pos + selected_size;
-    static constexpr size_t SIMD_BYTES = simd::bits_mask_length();
-    const uint16_t sel_end_simd = sel_pos + selected_size / SIMD_BYTES * SIMD_BYTES;
-
-    while (sel_pos < sel_end_simd) {
-        auto mask = simd::bytes_mask_to_bits_mask(_ret_flags.data() + sel_pos);
-        if (0 == mask) {
-            //pass
-        } else if (simd::bits_mask_all() == mask) {
-            for (uint16_t i = 0; i < SIMD_BYTES; i++) {
-                sel_rowid_idx[new_size++] = sel_pos + i;
+    _selection.evaluate_vector_predicates([&](bool* flags) {
+        DCHECK(!_pre_eval_block_predicate.empty());
+        bool is_first = true;
+        for (auto& pred : _pre_eval_block_predicate) {
+            if (pred->always_true()) {
+                continue;
             }
-        } else {
-#if defined(__x86_64__)
-            // Sparse masks need fewer stores with the original bit iteration.
-            if (__builtin_popcount(mask) > 2) {
-                // Fixed-width stores fit: new_size <= sel_pos and a complete SIMD block remains.
-                new_size += simd::append_selected_indices(mask, sel_pos, sel_rowid_idx + new_size);
-            } else
-#endif
-            {
-                simd::iterate_through_bits_mask(
-                        [&](const int bit_pos) {
-                            sel_rowid_idx[new_size++] = sel_pos + static_cast<uint16_t>(bit_pos);
-                        },
-                        mask);
+            auto column_id = pred->column_id();
+            auto& column = _current_columns[column_id];
+            if (is_first) {
+                pred->evaluate_vec(*column, original_size, flags);
+                is_first = false;
+            } else {
+                pred->evaluate_and_vec(*column, original_size, flags);
             }
         }
-        sel_pos += SIMD_BYTES;
-    }
-
-    for (; sel_pos < sel_end; sel_pos++) {
-        if (_ret_flags[sel_pos]) {
-            sel_rowid_idx[new_size++] = sel_pos;
-        }
-    }
-
+    });
     _opts.stats->vec_cond_input_rows += original_size;
-    _opts.stats->rows_vec_cond_filtered += original_size - new_size;
-    return new_size;
+    _opts.stats->rows_vec_cond_filtered += original_size - _selection.size();
 }
 
 uint16_t SegmentIterator::_evaluate_short_circuit_predicate(uint16_t* vec_sel_rowid_idx,
                                                             uint16_t selected_size) {
     SCOPED_RAW_TIMER(&_opts.stats->short_cond_ns);
-    if (!_is_need_short_eval) {
-        return selected_size;
-    }
-
     uint16_t original_size = selected_size;
     for (auto predicate : _short_cir_eval_predicate) {
         auto column_id = predicate->column_id();
@@ -3020,62 +2980,37 @@ static void slice_materialized_block_columns(Block* block, size_t offset, size_t
     }
 }
 
-Status SegmentIterator::_apply_read_limit_to_selected_rows(Block* block, uint16_t& selected_size) {
+Status SegmentIterator::_apply_read_limit_to_selected_rows(Block* block) {
     if (_opts.read_limit == 0) {
         return Status::OK();
     }
     DORIS_CHECK(_rows_returned <= _opts.read_limit);
-    size_t remaining = _opts.read_limit - _rows_returned;
-    if (remaining == 0) {
-        selected_size = 0;
-        shrink_materialized_block_columns(block, 0);
-        return Status::OK();
-    }
-    if (selected_size > remaining) {
-        if (_opts.read_orderby_key_reverse) {
-            const auto original_size = selected_size;
-            const auto offset = original_size - remaining;
-            for (size_t i = 0; i < remaining; ++i) {
-                _sel_rowid_idx[i] = _sel_rowid_idx[offset + i];
-            }
-            selected_size = cast_set<uint16_t>(remaining);
-            slice_materialized_block_columns(block, offset, remaining, original_size);
-            return Status::OK();
+    const size_t remaining = _opts.read_limit - _rows_returned;
+    const size_t selected = _selection.size();
+    if (selected > remaining) {
+        // A reverse scan still emits an ascending batch until next_batch reverses it.
+        const size_t offset = _opts.read_orderby_key_reverse ? selected - remaining : 0;
+        _selection.keep_slice(offset, remaining);
+        if (offset && remaining) {
+            slice_materialized_block_columns(block, offset, remaining, selected);
+        } else {
+            shrink_materialized_block_columns(block, remaining);
         }
-        selected_size = cast_set<uint16_t>(remaining);
-        shrink_materialized_block_columns(block, selected_size);
     }
     return Status::OK();
 }
 
-Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& read_ordinals,
-                                                std::vector<rowid_t>& rowid_vector,
-                                                uint16_t* sel_rowid_idx, size_t select_size,
-                                                MutableColumns* mutable_columns,
-                                                bool init_condition_cache,
-                                                bool read_for_predicate) {
+Status SegmentIterator::_read_deferred_columns(const std::vector<ColumnId>& read_ordinals,
+                                               bool read_for_predicate) {
     SCOPED_RAW_TIMER(&_opts.stats->lazy_read_ns);
-    std::vector<rowid_t> rowids(select_size);
-
-    if (init_condition_cache) {
-        DCHECK(_condition_cache);
-        auto& condition_cache = *_condition_cache;
-        for (size_t i = 0; i < select_size; ++i) {
-            rowids[i] = rowid_vector[sel_rowid_idx[i]];
-            condition_cache[rowids[i] / SegmentIterator::CONDITION_CACHE_OFFSET] = true;
-        }
-    } else {
-        for (size_t i = 0; i < select_size; ++i) {
-            rowids[i] = rowid_vector[sel_rowid_idx[i]];
-        }
-    }
-
+    const size_t select_size = _selection.size();
+    DCHECK_GT(select_size, 0);
     for (auto cid : read_ordinals) {
-        auto& colunm = (*mutable_columns)[cid];
-        if (_no_need_read_key_data(cid, colunm, select_size)) {
+        auto& column = _current_columns[cid];
+        if (_no_need_read_key_data(cid, column, select_size)) {
             continue;
         }
-        if (_prune_column(cid, colunm, select_size)) {
+        if (_prune_column(cid, column, select_size)) {
             continue;
         }
 
@@ -3104,8 +3039,28 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                      ? ColumnIterator::ReadPhase::PREDICATE
                                      : ColumnIterator::ReadPhase::NORMAL};
 
-        RETURN_IF_ERROR(
-                column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        const auto plan = _selection.plan(_column_states[cid].deferred_read_policy);
+        TEST_SYNC_POINT_CALLBACK("SegmentIterator::deferred_read", plan.mode);
+        VLOG_DEBUG << fmt::format("Deferred column {} mode {} rows {} selected {}", cid,
+                                  static_cast<int>(plan.mode), plan.count, select_size);
+        if (plan.mode == AdaptiveRowSelection::Mode::ROWIDS) {
+            RETURN_IF_ERROR(column_iter->read_by_rowids(plan.rowids.data(), select_size, column));
+            continue;
+        }
+
+        // Reuse this batch's physical range. _read_columns_by_index would advance
+        // the bitmap iterator and read the next batch instead.
+        RETURN_IF_ERROR(column_iter->seek_to_ordinal(plan.first));
+        size_t read = plan.count;
+        RETURN_IF_ERROR(column_iter->next_batch(&read, column));
+        if (read != plan.count) {
+            return Status::InternalError("Expected {} deferred rows at {}, got {}", plan.count,
+                                         plan.first, read);
+        }
+        if (plan.filter) {
+            const size_t written = column->filter(*plan.filter);
+            DORIS_CHECK(written == select_size);
+        }
     }
 
     return Status::OK();
@@ -3117,10 +3072,7 @@ Status SegmentIterator::_read_lazy_pruned_columns(Block* block) {
     }
 
     SCOPED_RAW_TIMER(&_opts.stats->lazy_read_pruned_ns);
-    DorisVector<rowid_t> rowids(_selected_size);
-    for (size_t i = 0; i < _selected_size; ++i) {
-        rowids[i] = _block_rowids[_sel_rowid_idx[i]];
-    }
+    const auto rowids = _selection.rowids();
 
     for (auto cid : _lazy_pruned_ordinals) {
         DCHECK_LT(cid, _schema->num_block_columns());
@@ -3128,8 +3080,8 @@ Status SegmentIterator::_read_lazy_pruned_columns(Block* block) {
         auto* column_iter = _column_iterators[cid].get();
         ScopedColumnIteratorReadPhase scoped_read_phase {column_iter,
                                                          ColumnIterator::ReadPhase::LAZY};
-        if (_selected_size > 0) {
-            RETURN_IF_ERROR(column_iter->read_by_rowids(rowids.data(), _selected_size, column));
+        if (!rowids.empty()) {
+            RETURN_IF_ERROR(column_iter->read_by_rowids(rowids.data(), rowids.size(), column));
         }
         column_iter->finalize_lazy_phase(column);
         block->get_by_position(cid).column = std::move(column);
@@ -3259,8 +3211,8 @@ Status SegmentIterator::_convert_to_expected_type(const std::vector<ColumnId>& o
 
 Status SegmentIterator::copy_column_data_by_selector(IColumn* input_col_ptr,
                                                      MutableColumnPtr& output_col,
-                                                     uint16_t* sel_rowid_idx, uint16_t select_size,
-                                                     size_t batch_size) {
+                                                     const uint16_t* sel_rowid_idx,
+                                                     uint16_t select_size, size_t batch_size) {
     if (is_column_nullable(*output_col) != is_column_nullable(*input_col_ptr)) {
         LOG(WARNING) << "nullable mismatch for output_column: " << output_col->dump_structure()
                      << " input_column: " << input_col_ptr->dump_structure()
@@ -3322,54 +3274,43 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
             need_predicate_eval ? _predicate_ordinals
                                 : (_is_need_expr_eval ? _common_expr_ordinals : _output_ordinals);
 
-    _selected_size = 0;
-    RETURN_IF_ERROR(
-            _read_columns_by_index(initial_read_ordinals, nrows_read_limit, _selected_size));
-
+    uint16_t raw_rows = 0;
+    RETURN_IF_ERROR(_read_columns_by_index(initial_read_ordinals, nrows_read_limit, raw_rows));
     _opts.stats->blocks_load += 1;
-    _opts.stats->raw_rows_read += _selected_size;
-    _topn_rows_read += _selected_size;
+    _opts.stats->raw_rows_read += raw_rows;
+    _topn_rows_read += raw_rows;
 
-    if (_selected_size == 0) {
+    if (raw_rows == 0) {
         return _process_eof(block);
     }
 
-    if (_is_need_vec_eval || _is_need_short_eval || _is_need_expr_eval) {
-        _sel_rowid_idx.resize(_selected_size);
-
+    _selection.reset(std::span(_block_rowids).first(raw_rows));
+    if (need_predicate_eval || _is_need_expr_eval) {
         if (need_predicate_eval) {
             _convert_dict_code_for_predicate_if_necessary();
-
-            // step 1: evaluate vectorization predicate
-            _selected_size =
-                    _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
-
-            // step 2: evaluate short circuit predicate
-            // todo(wb) research whether need to read short predicate after vectorization evaluation
-            //          to reduce cost of read short circuit columns.
-            //          In SSB test, it make no difference; So need more scenarios to test
-            _selected_size =
-                    _evaluate_short_circuit_predicate(_sel_rowid_idx.data(), _selected_size);
+            _evaluate_vectorization_predicate();
+            if (_is_need_short_eval) {
+                _selection.refine_selector([&](uint16_t* sel, uint16_t count) {
+                    return _evaluate_short_circuit_predicate(sel, count);
+                });
+            }
             VLOG_DEBUG << fmt::format("After evaluate predicates, selected size: {} ",
-                                      _selected_size);
-            if (_selected_size > 0) {
+                                      _selection.size());
+            if (_selection.size() > 0) {
                 // step 3.1: output short circuit and predicate column
-                RETURN_IF_ERROR(_output_column_by_sel_idx(block, _predicate_ordinals,
-                                                          _sel_rowid_idx.data(), _selected_size));
+                RETURN_IF_ERROR(_output_column_by_sel_idx(
+                        block, _predicate_ordinals, _selection.selector(), _selection.size()));
 
                 // step 3.2: read remaining expr column and evaluate it.
                 if (_is_need_expr_eval) {
                     // The predicate column contains the remaining expr column, no need second read.
                     if (!_common_expr_ordinals.empty()) {
                         SCOPED_RAW_TIMER(&_opts.stats->non_predicate_read_ns);
-                        RETURN_IF_ERROR(_read_columns_by_rowids(
-                                _common_expr_ordinals, _block_rowids, _sel_rowid_idx.data(),
-                                _selected_size, &_current_columns, false, true));
+                        RETURN_IF_ERROR(_read_deferred_columns(_common_expr_ordinals, true));
                         RETURN_IF_ERROR(_process_columns(_common_expr_ordinals, block));
                     }
 
-                    RETURN_IF_ERROR(
-                            _process_common_expr(_sel_rowid_idx.data(), _selected_size, block));
+                    RETURN_IF_ERROR(_execute_common_expr(block));
                 }
             } else {
                 _fill_column_nothing();
@@ -3379,33 +3320,20 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
             }
         } else if (_is_need_expr_eval) {
             RETURN_IF_ERROR(_process_columns(_common_expr_ordinals, block));
-            // first read all rows are insert block, initialize sel_rowid_idx to all rows.
-            for (uint16_t i = 0; i < _selected_size; ++i) {
-                _sel_rowid_idx[i] = i;
-            }
-            RETURN_IF_ERROR(_process_common_expr(_sel_rowid_idx.data(), _selected_size, block));
+            RETURN_IF_ERROR(_execute_common_expr(block));
         }
 
-        RETURN_IF_ERROR(_apply_read_limit_to_selected_rows(block, _selected_size));
-
-        // step4: read deferred output columns
-        if (_selected_size > 0) {
+        RETURN_IF_ERROR(_apply_read_limit_to_selected_rows(block));
+        if (_selection.size() > 0) {
+            if (_opts.condition_cache_digest && !_find_condition_cache) {
+                auto& cache = *_condition_cache;
+                _selection.for_each_rowid(
+                        [&](rowid_t rowid) { cache[rowid / CONDITION_CACHE_OFFSET] = true; });
+            }
             if (!_output_ordinals.empty()) {
-                RETURN_IF_ERROR(_read_columns_by_rowids(
-                        _output_ordinals, _block_rowids, _sel_rowid_idx.data(), _selected_size,
-                        &_current_columns, _opts.condition_cache_digest && !_find_condition_cache,
-                        false));
-            } else {
-                if (_opts.condition_cache_digest && !_find_condition_cache) {
-                    auto& condition_cache = *_condition_cache;
-                    for (size_t i = 0; i < _selected_size; ++i) {
-                        auto rowid = _block_rowids[_sel_rowid_idx[i]];
-                        condition_cache[rowid / SegmentIterator::CONDITION_CACHE_OFFSET] = true;
-                    }
-                }
+                RETURN_IF_ERROR(_read_deferred_columns(_output_ordinals, false));
             }
         }
-
         RETURN_IF_ERROR(_read_lazy_pruned_columns(block));
     }
 
@@ -3415,14 +3343,12 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
     // (e.g., MATCH projections). This must run before _materialization_of_virtual_column
     // so that fast_execute() can find the pre-computed result columns.
     if (!_virtual_column_exprs.empty()) {
-        bool use_sel = _is_need_vec_eval || _is_need_short_eval || _is_need_expr_eval;
-        uint16_t* sel_rowid_idx = use_sel ? _sel_rowid_idx.data() : nullptr;
         VExprContextSPtrs vir_ctxs;
         vir_ctxs.reserve(_virtual_column_exprs.size());
         for (auto& [cid, ctx] : _virtual_column_exprs) {
             vir_ctxs.push_back(ctx);
         }
-        _output_index_result_column(vir_ctxs, sel_rowid_idx, _selected_size);
+        _output_index_result_column(vir_ctxs);
     }
     RETURN_IF_ERROR(_materialization_of_virtual_column(block));
     if (_opts.read_limit > 0) {
@@ -3506,42 +3432,29 @@ Status SegmentIterator::_process_eof(Block* block) {
     return Status::EndOfFile("no more data in segment");
 }
 
-Status SegmentIterator::_process_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size,
-                                             Block* block) {
-    VLOG_DEBUG << fmt::format("Execute common expr. block rows {}, selected size {}", block->rows(),
-                              _selected_size);
-
-    RETURN_IF_ERROR(_execute_common_expr(sel_rowid_idx, selected_size, block));
-
-    VLOG_DEBUG << fmt::format("Execute common expr end. block rows {}, selected size {}",
-                              block->rows(), _selected_size);
-    return Status::OK();
-}
-
-Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size,
-                                             Block* block) {
+Status SegmentIterator::_execute_common_expr(Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->expr_filter_ns);
     DCHECK(!_common_expr_ctxs_push_down.empty());
-    _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
-
-    uint16_t original_size = selected_size;
+    _output_index_result_column(_common_expr_ctxs_push_down);
+    const auto original_size = _selection.size();
+    VLOG_DEBUG << fmt::format("Execute common expr. block rows {}, selected size {}", block->rows(),
+                              original_size);
     _opts.stats->expr_cond_input_rows += original_size;
 
     // Some output columns may stay empty until after common expr filtering. Use the
     // selected row count instead of Block::rows(), which is derived from the first column.
-    IColumn::Filter filter(selected_size, 1);
+    IColumn::Filter filter(original_size, 1);
     bool can_filter_all = false;
-    auto* __restrict filter_data = filter.data();
     std::optional<ScanBatchVirtualColumns> virtual_columns;
     if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
-        virtual_columns.emplace(block, selected_size);
+        virtual_columns.emplace(block, original_size);
     }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         std::optional<ScanBatchVirtualColumns::Scope> scope;
         if (virtual_columns) {
             scope.emplace(*expr_ctx, *virtual_columns);
         }
-        RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
+        RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter.data(), original_size, false,
                                                  &can_filter_all));
         if (can_filter_all) {
             break;
@@ -3558,7 +3471,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
-    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    const auto& block_filter = _selection.apply_filter(filter, can_filter_all);
+    const auto selected_size = _selection.size();
     // Lazy reads can replace placeholder MAP keys or copy shared STRUCT fields.
     // A later read limit can also truncate the selected rows.
     if (!_lazy_pruned_ordinals.empty() ||
@@ -3569,56 +3483,16 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
         // Apply the same mask to cached results and their inputs before projection.
         virtual_columns->publish_columns(*block, materialized_block_ordinals);
     }
-    RETURN_IF_CATCH_EXCEPTION(
-            Block::filter_block_internal(block, materialized_block_ordinals, filter));
+    RETURN_IF_CATCH_EXCEPTION(Block::filter_block_internal(block, materialized_block_ordinals,
+                                                           block_filter, selected_size));
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
+    VLOG_DEBUG << fmt::format("Execute common expr end. block rows {}, selected size {}",
+                              block->rows(), selected_size);
     return Status::OK();
 }
 
-uint16_t SegmentIterator::_evaluate_common_expr_filter(uint16_t* sel_rowid_idx,
-                                                       uint16_t selected_size,
-                                                       const IColumn::Filter& filter) {
-    size_t count = filter.size() - simd::count_zero_num((int8_t*)filter.data(), filter.size());
-    if (count == 0) {
-        return 0;
-    } else {
-        const UInt8* filt_pos = filter.data();
-
-        uint16_t new_size = 0;
-        uint32_t sel_pos = 0;
-        const uint32_t sel_end = selected_size;
-        static constexpr size_t SIMD_BYTES = simd::bits_mask_length();
-        const uint32_t sel_end_simd = sel_pos + selected_size / SIMD_BYTES * SIMD_BYTES;
-
-        while (sel_pos < sel_end_simd) {
-            auto mask = simd::bytes_mask_to_bits_mask(filt_pos + sel_pos);
-            if (0 == mask) {
-                //pass
-            } else if (simd::bits_mask_all() == mask) {
-                for (uint32_t i = 0; i < SIMD_BYTES; i++) {
-                    sel_rowid_idx[new_size++] = sel_rowid_idx[sel_pos + i];
-                }
-            } else {
-                simd::iterate_through_bits_mask(
-                        [&](const size_t bit_pos) {
-                            sel_rowid_idx[new_size++] = sel_rowid_idx[sel_pos + bit_pos];
-                        },
-                        mask);
-            }
-            sel_pos += SIMD_BYTES;
-        }
-
-        for (; sel_pos < sel_end; sel_pos++) {
-            if (filt_pos[sel_pos]) {
-                sel_rowid_idx[new_size++] = sel_rowid_idx[sel_pos];
-            }
-        }
-        return new_size;
-    }
-}
-
-void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
-                                                  uint16_t* sel_rowid_idx, uint16_t select_size) {
+void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs) {
+    const auto select_size = _selection.size();
     SCOPED_RAW_TIMER(&_opts.stats->output_index_result_column_timer);
     if (select_size == 0) {
         return;
@@ -3652,8 +3526,9 @@ void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
             }
 
             roaring::BulkContext bulk_context;
+            const auto rowids = _selection.rowids();
             for (uint32_t i = 0; i < select_size; i++) {
-                auto rowid = sel_rowid_idx ? _block_rowids[sel_rowid_idx[i]] : _block_rowids[i];
+                auto rowid = rowids[i];
                 if (index_result_bitmap) {
                     vec_match_pred[i] = index_result_bitmap->containsBulk(bulk_context, rowid);
                 }
@@ -4008,7 +3883,7 @@ void SegmentIterator::_init_virtual_columns(Block* block) {
 Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
     // Some expr can not process empty block, such as function `element_at`.
     // So materialize virtual column in advance to avoid errors.
-    if (_selected_size == 0) {
+    if (_selection.size() == 0) {
         for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
             DCHECK_LT(cid, _schema->num_block_columns());
             auto& col_with_type_and_name = block->get_by_position(cid);
@@ -4032,10 +3907,10 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
                                       cid, materialized_pos);
             ColumnPtr result_column;
             // The first block column may still be ColumnNothing(0) for a virtual column, while
-            // predicates have already reduced _selected_size. Evaluate the expression over the
+            // predicates have already reduced _selection.size(). Evaluate the expression over the
             // selected row count instead of Block::rows().
             RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
-                                                                _selected_size, result_column));
+                                                                _selection.size(), result_column));
 
             block->replace_by_position(materialized_pos, std::move(result_column));
         }

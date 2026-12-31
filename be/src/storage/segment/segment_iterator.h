@@ -52,6 +52,7 @@
 #include "storage/predicate/column_predicate.h"
 #include "storage/row_cursor.h"
 #include "storage/schema.h"
+#include "storage/segment/adaptive_row_selection.h"
 #include "storage/segment/common.h"
 #include "storage/segment/segment.h"
 #include "util/json/path_in_data.h"
@@ -208,25 +209,22 @@ private:
                                                 uint32_t nrows_read_limit, uint16_t& nrows_read);
     Status _init_current_block(Block* block, std::vector<MutableColumnPtr>& non_pred_vector,
                                uint32_t nrows_read_limit);
-    uint16_t _evaluate_vectorization_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
+    void _evaluate_vectorization_predicate();
     uint16_t _evaluate_short_circuit_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
-    Status _apply_read_limit_to_selected_rows(Block* block, uint16_t& selected_size);
+    Status _apply_read_limit_to_selected_rows(Block* block);
     Status _output_columns_to_block(Block* block);
-    [[nodiscard]] Status _read_columns_by_rowids(const std::vector<ColumnId>& read_ordinals,
-                                                 std::vector<rowid_t>& rowid_vector,
-                                                 uint16_t* sel_rowid_idx, size_t select_size,
-                                                 MutableColumns* mutable_columns,
-                                                 bool init_condition_cache = false,
-                                                 bool read_for_predicate = false);
+    [[nodiscard]] Status _read_deferred_columns(const std::vector<ColumnId>& ordinals,
+                                                bool read_for_predicate);
     [[nodiscard]] Status _read_lazy_pruned_columns(Block* block);
 
     Status copy_column_data_by_selector(IColumn* input_col_ptr, MutableColumnPtr& output_col,
-                                        uint16_t* sel_rowid_idx, uint16_t select_size,
+                                        const uint16_t* sel_rowid_idx, uint16_t select_size,
                                         size_t batch_size);
 
     template <class Container>
     [[nodiscard]] Status _output_column_by_sel_idx(Block* block, const Container& ordinals,
-                                                   uint16_t* sel_rowid_idx, uint16_t select_size) {
+                                                   const uint16_t* sel_rowid_idx,
+                                                   uint16_t select_size) {
         SCOPED_RAW_TIMER(&_opts.stats->output_col_ns);
         for (auto ordinal : ordinals) {
             if (ordinal >= _schema->num_block_columns()) {
@@ -255,12 +253,7 @@ private:
 
     bool _can_evaluated_by_vectorized(std::shared_ptr<ColumnPredicate> predicate);
 
-    [[nodiscard]] Status _execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size,
-                                              Block* block);
-    Status _process_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size, Block* block);
-
-    uint16_t _evaluate_common_expr_filter(uint16_t* sel_rowid_idx, uint16_t selected_size,
-                                          const IColumn::Filter& filter);
+    [[nodiscard]] Status _execute_common_expr(Block* block);
 
     // Dictionary column should do something to initial.
     void _convert_dict_code_for_predicate_if_necessary();
@@ -269,8 +262,7 @@ private:
 
     bool _check_apply_by_inverted_index(std::shared_ptr<ColumnPredicate> pred);
 
-    void _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
-                                     uint16_t select_size);
+    void _output_index_result_column(const VExprContextSPtrs& expr_ctxs);
 
     // False for MoR and AGG keys: the merge above this iterator needs the real values.
     bool _keys_type_allows_skipping_data() const;
@@ -361,6 +353,8 @@ private:
         // Index evaluation sets this to false when it fully supplies the column result.
         // _need_read_data() applies the remaining read constraints.
         bool need_read_data = true;
+        AdaptiveRowSelection::ReadPolicy deferred_read_policy =
+                AdaptiveRowSelection::ReadPolicy::ROWIDS_ONLY;
 
         bool has_predicate() const { return has_delete_pred || has_scan_pred; }
     };
@@ -452,10 +446,7 @@ private:
 
     io::FileReaderSPtr _file_reader;
 
-    // Number of selected rows in the current batch.
-    uint16_t _selected_size;
-    // Positions of selected rows within the current batch.
-    std::vector<uint16_t> _sel_rowid_idx;
+    AdaptiveRowSelection _selection;
 
     // Rows already produced by this iterator. Used together with
     // _opts.read_limit to compute the remaining per-batch budget.
@@ -465,8 +456,6 @@ private:
     // Column UIDs requested by the caller. A -1 entry means light schema change is disabled and
     // the column has no UID, so the _need_read_data() optimization is disabled.
     std::set<int32_t> _output_column_uids;
-
-    std::vector<uint8_t> _ret_flags;
 
     /*
     * column and column_predicates on it.

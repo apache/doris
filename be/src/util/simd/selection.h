@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "common/compiler_util.h"
 #include "util/simd/bits.h"
@@ -70,6 +72,89 @@ ALWAYS_INLINE inline uint16_t append_selected_indices(
             mask);
 #endif
     return count;
+}
+
+// Filters contain one byte (0 or 1) per input. The lookup above can store a
+// full group even for a partial mask, so reserve size entries for the selector.
+inline uint16_t filter_to_selector(const uint8_t* __restrict filter, uint16_t size,
+                                   uint16_t* __restrict selector) {
+    constexpr size_t width = bits_mask_length();
+    uint16_t out = 0;
+    size_t i = 0;
+    for (; i + width <= size; i += width) {
+        const auto mask = bytes_mask_to_bits_mask(filter + i);
+        if (mask == 0) {
+            continue;
+        }
+        if (mask == bits_mask_all()) {
+            for (size_t j = 0; j < width; ++j) {
+                selector[out++] = static_cast<uint16_t>(i + j);
+            }
+            continue;
+        }
+#if defined(__x86_64__)
+        // Iterating one or two bits costs fewer stores than the lookup.
+        if (__builtin_popcount(mask) > 2) {
+            out += append_selected_indices(mask, static_cast<uint16_t>(i), selector + out);
+            continue;
+        }
+#endif
+        iterate_through_bits_mask(
+                [&](size_t bit) { selector[out++] = static_cast<uint16_t>(i + bit); }, mask);
+    }
+    for (; i < size; ++i) {
+        if (filter[i]) {
+            selector[out++] = static_cast<uint16_t>(i);
+        }
+    }
+    return out;
+}
+
+namespace detail {
+template <bool InPlace, typename T>
+inline size_t compact_by_filter(const T* src, const uint8_t* __restrict filter, size_t size,
+                                T* dst) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    constexpr size_t width = bits_mask_length();
+    size_t out = 0;
+    size_t i = 0;
+    for (; i + width <= size; i += width) {
+        const auto mask = bytes_mask_to_bits_mask(filter + i);
+        if (mask == bits_mask_all()) {
+            if constexpr (InPlace) {
+                // One miss before a full group shifts it left by just one entry.
+                if (out != i) {
+                    std::memmove(dst + out, src + i, width * sizeof(T));
+                }
+            } else {
+                std::memcpy(dst + out, src + i, width * sizeof(T));
+            }
+            out += width;
+        } else {
+            iterate_through_bits_mask([&](size_t bit) { dst[out++] = src[i + bit]; }, mask);
+        }
+    }
+    for (; i < size; ++i) {
+        if (filter[i]) {
+            dst[out++] = src[i];
+        }
+    }
+    return out;
+}
+} // namespace detail
+
+// Preserve order and return the number of entries written. The filter is
+// disjoint from the data. Only the first size entries participate.
+template <typename T>
+inline size_t filter_in_place(T* data, const uint8_t* filter, size_t size) {
+    return detail::compact_by_filter<true>(data, filter, size, data);
+}
+
+// Source and destination must be disjoint. Space for the survivors suffices.
+template <typename T>
+inline size_t filter_to(const T* __restrict src, const uint8_t* __restrict filter, size_t size,
+                        T* __restrict dst) {
+    return detail::compact_by_filter<false>(src, filter, size, dst);
 }
 
 } // namespace doris::simd

@@ -43,6 +43,7 @@
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_dummy.h"
+#include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -1286,6 +1287,24 @@ TEST(BlockTest, clear_column_mem_not_keep) {
     block.clear_column_mem_not_keep(column_keep_flags, true);
     ASSERT_EQ(block.get_by_position(0).column->size(), 3);
     ASSERT_EQ(block.get_by_position(1).column->size(), 3);
+}
+
+TEST(BlockTest, FilterWithKnownCountPreservesSharedConstantsAndPlaceholders) {
+    auto type = std::make_shared<DataTypeInt32>();
+    Block block;
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({42}), 4), type,
+                  "constant"});
+    block.insert({ColumnNothing::create(4), type, "placeholder"});
+    const auto original = block;
+    IColumn::Filter filter {1, 0, 1, 0};
+    Block::filter_block_internal(&block, {0, 1}, filter, 2);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(original.get_by_position(i).column->size(), 4);
+        EXPECT_EQ(block.get_by_position(i).column->size(), 2);
+    }
+    EXPECT_TRUE(is_column_const(*block.get_by_position(0).column));
+    EXPECT_EQ(block.get_by_position(0).column->get_int(1), 42);
+    EXPECT_NE(check_and_get_column<ColumnNothing>(block.get_by_position(1).column.get()), nullptr);
 }
 
 TEST(BlockTest, filter) {

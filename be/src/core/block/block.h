@@ -330,6 +330,8 @@ public:
 
     // need exception safety
     static void filter_block_internal(Block* block, const std::vector<uint32_t>& columns_to_filter,
+                                      const IColumn::Filter& filter, size_t count);
+    static void filter_block_internal(Block* block, const std::vector<uint32_t>& columns_to_filter,
                                       const IColumn::Filter& filter);
     // need exception safety
     static void filter_block_internal(Block* block, const IColumn::Filter& filter,
