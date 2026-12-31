@@ -301,6 +301,69 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         }
     }
 
+    @Test
+    void testStreamScanExposesUpstreamIvmHiddenKeyColumnsDuringIvmRewrite() {
+        String hiddenKeyName = Column.IVM_KEY_COL_PREFIX + "1_id_COL__";
+        Column rowIdCol = new Column(Column.IVM_ROW_ID_COL, ScalarType.createType(PrimitiveType.LARGEINT), true,
+                AggregateType.NONE, false, "", false, Column.COLUMN_UNIQUE_ID_INIT_VALUE);
+        Column hiddenKeyCol = new Column(hiddenKeyName, ScalarType.createType(PrimitiveType.INT), true,
+                AggregateType.NONE, true, "", false, Column.COLUMN_UNIQUE_ID_INIT_VALUE);
+        Column visibleK = new Column("k", Type.INT, false, AggregateType.NONE, "0", "");
+        Column visibleV = new Column("v", Type.INT, false, AggregateType.NONE, "0", "");
+        Column hiddenAggCount = new Column(Column.IVM_AGG_COUNT_COL, ScalarType.createType(PrimitiveType.BIGINT),
+                false, AggregateType.NONE, false, "", false, Column.COLUMN_UNIQUE_ID_INIT_VALUE);
+        List<Column> columns = ImmutableList.of(rowIdCol, hiddenKeyCol, visibleK, visibleV, hiddenAggCount);
+        OlapTable upstreamMv = new OlapTable(9L, "ivm1_full_keys", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(3, ImmutableList.of(rowIdCol)));
+        upstreamMv.setIndexMeta(-1L, upstreamMv.getName(), upstreamMv.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        upstreamMv.setQualifiedDbName("test_db");
+        OlapTableStream stream = new OlapTableStream(10_009L, "ivm1_full_keys_stream", upstreamMv);
+        LogicalOlapScan originalScan = new LogicalOlapScan(new RelationId(109), upstreamMv, ImmutableList.of("test_db"));
+
+        // Outside IVM rewrite, hidden key columns must remain hidden from user stream scans.
+        ConnectContext.remove();
+        LogicalOlapTableStreamScan userStreamScan = new LogicalOlapTableStreamScan(
+                new RelationId(110), new OlapTableStreamWrapper(stream, upstreamMv, ImmutableList.of()),
+                ImmutableList.of("test_db"), ImmutableList.of(), ImmutableList.of(),
+                Optional.empty(), ImmutableList.of());
+        Assertions.assertNull(helper.findSlotByNameOrNull(userStreamScan.getOutput(), Column.IVM_ROW_ID_COL));
+        Assertions.assertNull(helper.findSlotByNameOrNull(userStreamScan.getOutput(), hiddenKeyName));
+        Assertions.assertNull(helper.findSlotByNameOrNull(userStreamScan.getOutput(), Column.IVM_AGG_COUNT_COL));
+
+        // During IVM rewrite, both INCREMENTAL and SNAPSHOT stream scans expose hidden key columns
+        // so delta/snapshot remapping binds the real hidden key slots instead of falling back to NULL,
+        // while non-key hidden IVM columns stay filtered out.
+        ConnectContext connectContext = newConnectContext();
+        connectContext.setThreadLocalInfo();
+        try {
+            LogicalOlapTableStreamScan incrStreamScan = new LogicalOlapTableStreamScan(
+                    new RelationId(111), new OlapTableStreamWrapper(stream, upstreamMv, ImmutableList.of()),
+                    ImmutableList.of("test_db"), ImmutableList.of(), ImmutableList.of(),
+                    Optional.empty(), ImmutableList.of());
+            Slot incrRowIdSlot = helper.findSlotByNameOrNull(incrStreamScan.getOutput(), Column.IVM_ROW_ID_COL);
+            Slot incrHiddenKeySlot = helper.findSlotByNameOrNull(incrStreamScan.getOutput(), hiddenKeyName);
+            Assertions.assertNotNull(incrRowIdSlot);
+            Assertions.assertNotNull(incrHiddenKeySlot);
+            Assertions.assertNull(helper.findSlotByNameOrNull(incrStreamScan.getOutput(), Column.IVM_AGG_COUNT_COL));
+
+            List<NamedExpression> remappedDelta = helper.remapDeltaScanOutputs(originalScan, incrStreamScan);
+            LogicalProject<?> deltaProject = new LogicalProject<>(remappedDelta, incrStreamScan);
+            Assertions.assertEquals(incrRowIdSlot, findAliasChild(deltaProject, Column.IVM_ROW_ID_COL));
+            Assertions.assertEquals(incrHiddenKeySlot, findAliasChild(deltaProject, hiddenKeyName));
+            Assertions.assertInstanceOf(NullLiteral.class, findAliasChild(deltaProject, Column.IVM_AGG_COUNT_COL));
+
+            LogicalOlapTableStreamScan snapshotStreamScan = incrStreamScan.withReadMode(StreamReadMode.SNAPSHOT);
+            Slot snapshotHiddenKeySlot = helper.findSlotByNameOrNull(snapshotStreamScan.getOutput(), hiddenKeyName);
+            Assertions.assertNotNull(snapshotHiddenKeySlot);
+            LogicalProject<?> snapshotProject = (LogicalProject<?>) helper.remapOlapScanToPlan(
+                    originalScan, snapshotStreamScan);
+            Assertions.assertEquals(snapshotHiddenKeySlot, findAliasChild(snapshotProject, hiddenKeyName));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     private LogicalOlapScan buildScanWithHiddenColumns() {
         List<Column> columns = ImmutableList.of(
                 new Column("id", Type.INT, true, AggregateType.NONE, "0", ""),
