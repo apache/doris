@@ -57,10 +57,12 @@ public:
     int min_scanners_concurrency(RuntimeState* state) const override;
     ScannerScheduler* scan_scheduler(RuntimeState* state) const override;
     static bool should_use_file_scanner_v2(const TQueryOptions& query_options, bool is_load,
-                                           const TFileScanRangeParams& scan_params);
+                                           const TFileScanRangeParams& scan_params,
+                                           const TupleDescriptor* output_tuple = nullptr);
 #ifdef BE_TEST
     static bool TEST_should_use_file_scanner_v2(const TQueryOptions& query_options, bool is_load,
-                                                const TFileScanRangeParams& scan_params);
+                                                const TFileScanRangeParams& scan_params,
+                                                const TupleDescriptor* output_tuple = nullptr);
     static bool TEST_can_generate_physical_splits(const TQueryOptions& query_options, bool is_load,
                                                   const TFileScanRangeParams& scan_params,
                                                   const TFileRangeDesc& range) {

@@ -61,6 +61,12 @@ bool contains_variant_type(const DataTypePtr& input) {
     }
 }
 
+bool has_variant_slot(const TupleDescriptor& tuple) {
+    return std::ranges::any_of(tuple.slots(), [](const SlotDescriptor* slot) {
+        return contains_variant_type(slot->get_data_type_ptr());
+    });
+}
+
 } // namespace
 
 PushDownType FileScanLocalState::_should_push_down_binary_predicate(
@@ -137,14 +143,16 @@ ScannerScheduler* FileScanLocalState::scan_scheduler(RuntimeState* state) const 
 #ifdef BE_TEST
 bool FileScanLocalState::TEST_should_use_file_scanner_v2(const TQueryOptions& query_options,
                                                          bool is_load,
-                                                         const TFileScanRangeParams& scan_params) {
-    return should_use_file_scanner_v2(query_options, is_load, scan_params);
+                                                         const TFileScanRangeParams& scan_params,
+                                                         const TupleDescriptor* output_tuple) {
+    return should_use_file_scanner_v2(query_options, is_load, scan_params, output_tuple);
 }
 #endif
 
 bool FileScanLocalState::should_use_file_scanner_v2(const TQueryOptions& query_options,
                                                     bool is_load,
-                                                    const TFileScanRangeParams& scan_params) {
+                                                    const TFileScanRangeParams& scan_params,
+                                                    const TupleDescriptor* output_tuple) {
     const bool is_transactional_hive =
             scan_params.__isset.table_format_params &&
             scan_params.table_format_params.table_format_type == "transactional_hive";
@@ -160,9 +168,13 @@ bool FileScanLocalState::should_use_file_scanner_v2(const TQueryOptions& query_o
             (scan_params.__isset.hive_parquet_time_zone ||
              (scan_params.__isset.parquet_timestamp_semantics_version &&
               scan_params.parquet_timestamp_semantics_version >= 1));
-    const bool scanner_v2_requested = (query_options.__isset.enable_file_scanner_v2 &&
-                                       query_options.enable_file_scanner_v2) ||
-                                      requires_parquet_timestamp_contract;
+    // An older FE may omit the scanner option for a WAL replay that reads VARIANT.
+    const bool scanner_v2_requested =
+            (query_options.__isset.enable_file_scanner_v2 &&
+             query_options.enable_file_scanner_v2) ||
+            requires_parquet_timestamp_contract ||
+            (!is_load && scan_params.format_type == TFileFormatType::FORMAT_WAL &&
+             output_tuple != nullptr && has_variant_slot(*output_tuple));
     // Iceberg's default write format does not describe retained files, and remote splits arrive
     // after scanner construction. Keep versioned Iceberg scans on V2 without eagerly listing
     // every file.
@@ -226,18 +238,16 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     }
     const bool is_load =
             state()->desc_tbl().get_tuple_descriptor(scan_params->src_tuple_id) != nullptr;
-    // TODO: Use scanner v2 for all queries.
-    const bool use_file_scanner_v2 =
-            should_use_file_scanner_v2(state()->query_options(), is_load, *scan_params);
-    _operator_profile->add_info_string("UseScannerV2", use_file_scanner_v2 ? "true" : "false");
     const auto* output_tuple_desc = state()->desc_tbl().get_tuple_descriptor(_output_tuple_id);
     DORIS_CHECK(output_tuple_desc != nullptr);
+    // TODO: Use scanner v2 for all queries.
+    const bool use_file_scanner_v2 = should_use_file_scanner_v2(state()->query_options(), is_load,
+                                                                *scan_params, output_tuple_desc);
+    _operator_profile->add_info_string("UseScannerV2", use_file_scanner_v2 ? "true" : "false");
     const bool metadata_only_count =
             is_count_star_pushdown() && _split_source->all_ranges_have_table_level_row_count();
     if (!is_load && !use_file_scanner_v2 && !metadata_only_count &&
-        std::ranges::any_of(output_tuple_desc->slots(), [](const SlotDescriptor* slot) {
-            return contains_variant_type(slot->get_data_type_ptr());
-        })) {
+        has_variant_slot(*output_tuple_desc)) {
         // A syntactic COUNT(*) alone is insufficient: every assigned range must prove that the
         // legacy scanner will emit metadata counts without decoding a Variant carrier.
         return Status::NotSupported(
