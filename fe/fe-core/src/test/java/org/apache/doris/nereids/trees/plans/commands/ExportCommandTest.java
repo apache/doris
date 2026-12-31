@@ -172,14 +172,16 @@ public class ExportCommandTest extends TestWithFeService {
 
     @Test
     public void testLegacyOssHdfsExportUsesHadoopProperties() throws Exception {
-        String sql = "export table T1 to 'oss://export-bucket/results/output_' with s3"
-                + " ('oss.hdfs.enabled'='true', 'oss.endpoint'='cn-hangzhou.oss-dls.aliyuncs.com',"
+        String path = "oss://export-bucket/results/output_";
+        String endpoint = "cn-hangzhou.oss-dls.aliyuncs.com";
+        String sql = "export table T1 to '" + path + "' with s3"
+                + " ('oss.hdfs.enabled'='true', 'oss.endpoint'='" + endpoint + "',"
                 + " 'oss.access_key'='test-ak', 'oss.secret_key'='test-sk')";
         ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
         ExportJob job = generateExportJob(command);
-        Assertions.assertEquals("oss://export-bucket.cn-hangzhou.oss-dls.aliyuncs.com/results/output_",
-                job.getExportPath());
+        Assertions.assertEquals(path, job.getExportPath());
         Map<String, String> backendProperties = job.getBrokerDesc().getBackendConfigProperties();
+        Assertions.assertEquals(endpoint, backendProperties.get("fs.oss.endpoint"));
         Assertions.assertEquals("com.aliyun.jindodata.oss.JindoOssFileSystem", backendProperties.get("fs.oss.impl"));
         Assertions.assertEquals("test-ak", backendProperties.get("fs.oss.accessKeyId"));
     }
