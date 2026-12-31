@@ -308,6 +308,46 @@ void VDeltaLakeTableWriter::append_hidden(schema::external::TSchema& schema,
     schema.root_field.fields.emplace_back().__set_field_ptr(field);
 }
 
+// IcebergCompatV3 adds two physical fields to the file schema. They are supplied by the
+// rewrite or row locator, never by the SQL target list. Older plans only declare their names.
+size_t VDeltaLakeTableWriter::data_field_count(const TDeltaLakeTableSink& sink) {
+    const auto& schema = sink.__isset.cow_write_schema ? sink.cow_write_schema : sink.write_schema;
+    const auto& fields = schema.root_field.fields;
+    const size_t size = fields.size();
+    if (!sink.__isset.materialized_row_id_column_name ||
+        !sink.__isset.materialized_row_commit_version_column_name || size < 2) {
+        return size;
+    }
+    const auto& id = fields[size - 2].field_ptr;
+    const auto& version = fields[size - 1].field_ptr;
+    if (id && version && id->name == sink.materialized_row_id_column_name &&
+        version->name == sink.materialized_row_commit_version_column_name && id->id == 2147483540 &&
+        version->id == 2147483539 && id->type.type == TPrimitiveType::BIGINT &&
+        version->type.type == TPrimitiveType::BIGINT) {
+        return size - 2;
+    }
+    return size;
+}
+
+void VDeltaLakeTableWriter::append_tracking(schema::external::TSchema& output,
+                                            const TDeltaLakeTableSink& sink, bool include_version) {
+    const auto& schema = sink.__isset.cow_write_schema ? sink.cow_write_schema : sink.write_schema;
+    const auto& fields = schema.root_field.fields;
+    const size_t count = data_field_count(sink);
+    if (count < fields.size()) {
+        output.root_field.fields.push_back(fields[count]);
+        if (include_version) {
+            output.root_field.fields.push_back(fields[count + 1]);
+        }
+        return;
+    }
+    append_hidden(output, sink.materialized_row_id_column_name, TPrimitiveType::BIGINT);
+    if (include_version) {
+        append_hidden(output, sink.materialized_row_commit_version_column_name,
+                      TPrimitiveType::BIGINT);
+    }
+}
+
 Status VDeltaLakeTableWriter::_init_rewrite_options(size_t field_count, size_t* expected_extra) {
     // A DELETE also has two output expressions. Matching the arity of a two-column
     // destination does not make the operation and row ID a valid append payload.
@@ -337,6 +377,7 @@ Status VDeltaLakeTableWriter::_init_rewrite_options(size_t field_count, size_t* 
 }
 
 Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
+    _input_schema.root_field.fields.resize(data_field_count(_sink));
     const auto& fields = _input_schema.root_field.fields;
     size_t expected_extra = 0;
     RETURN_IF_ERROR(_init_rewrite_options(fields.size(), &expected_extra));
@@ -390,16 +431,13 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
         if (_sink.__isset.materialized_row_id_column_name) {
             // The update gets the commit version ultimately assigned by Kernel, even on
             // a disjoint retry. Only materialize its stable ID, never the old version.
-            append_hidden(_file_schema, _sink.materialized_row_id_column_name,
-                          TPrimitiveType::BIGINT);
+            append_tracking(_file_schema, _sink, false);
         }
     } else if (_rewrite_row_tracking) {
         // Distributed OPTIMIZE (dataChange=false) preserves both the stable row ID and
         // the original row commit version of every surviving row in hidden physical columns.
-        append_hidden(_file_schema, _sink.materialized_row_id_column_name, TPrimitiveType::BIGINT);
+        append_tracking(_file_schema, _sink, true);
         _file_exprs.push_back(_exprs[fields.size()]);
-        append_hidden(_file_schema, _sink.materialized_row_commit_version_column_name,
-                      TPrimitiveType::BIGINT);
         _file_exprs.push_back(_exprs[fields.size() + 1]);
     }
     _target_size = _sink.__isset.target_file_size_bytes ? _sink.target_file_size_bytes : 128L << 20;

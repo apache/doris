@@ -226,6 +226,9 @@ org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#schemaId(long)
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#snapshotId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getUpdateTimeMillis():long
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getVersion():java.lang.String
+org.apache.doris.connector.spi.procedure.ProcedureExecutionMode#enum:DISTRIBUTED
+org.apache.doris.connector.spi.procedure.ProcedureExecutionMode#enum:SINGLE_CALL
+org.apache.doris.connector.spi.procedure.ProcedureExecutionMode#enum:SNAPSHOT_EXPORT
 org.apache.doris.connector.spi.scan.ConnectorScanContext#cancel():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#checkCancelled():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#describeProgress():java.lang.String

@@ -48,7 +48,8 @@ class DeltaLakeWriterFeatureCheckTest {
                 "rowTracking", "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
                 "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
                 "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns",
-                "checkpointProtection");
+                "checkpointProtection", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
+                "icebergWriterCompatV3");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DeltaKernelCompat.checkWriterFeatures(protocol(writerFeatures), metadata, DeltaLakeCatalogType.FILESYSTEM);
         // Older protocols implicitly support features such as generated columns without actually using them.
@@ -69,8 +70,7 @@ class DeltaLakeWriterFeatureCheckTest {
 
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
-        Set<String> unsupported = Set.of("icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "futureWriterFeature");
+        Set<String> unsupported = Set.of("collations", "collations-preview", "geospatial", "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(protocol(unsupported), metadata, DeltaLakeCatalogType.UC));

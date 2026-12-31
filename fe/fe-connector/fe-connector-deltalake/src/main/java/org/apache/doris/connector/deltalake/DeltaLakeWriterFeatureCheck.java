@@ -33,7 +33,8 @@ final class DeltaLakeWriterFeatureCheck {
             "deletionVectors", "changeDataFeed", "vacuumProtocolCheck", "appendOnly", "rowTracking",
             "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
             "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
-            DeltaLakeColumnDefaults.FEATURE, "checkpointProtection");
+            DeltaLakeColumnDefaults.FEATURE, "checkpointProtection", "icebergCompatV2", "icebergCompatV3",
+            "icebergWriterCompatV1", "icebergWriterCompatV3");
 
     private DeltaLakeWriterFeatureCheck() {
     }

@@ -185,16 +185,17 @@ private:
         const auto& sink = _owner.sink;
         auto& schema = _rows.survivors > 0 ? _data.schema : _events.schema;
         const auto& fields = sink.cow_write_schema.root_field.fields;
+        const size_t count = VDeltaLakeTableWriter::data_field_count(sink);
         const auto& indices = sink.partition_column_indices;
         if (indices.size() != _source.partition_values.size() ||
             indices.size() != _source.partition_null_mask.size() ||
             indices.size() != sink.partition_column_physical_names.size()) {
             return Status::InvalidArgument("Delta rewrite partition arity mismatch");
         }
-        std::vector<int> partitions(fields.size(), -1);
+        std::vector<int> partitions(count, -1);
         for (int i = 0; i < indices.size(); ++i) {
             const auto index = indices[i];
-            if (index < 0 || index >= fields.size() || partitions[index] != -1 ||
+            if (index < 0 || index >= count || partitions[index] != -1 ||
                 !fields[index].field_ptr ||
                 fields[index].field_ptr->name != sink.partition_column_physical_names[i]) {
                 return Status::InvalidArgument("Invalid Delta rewrite partition index {}", index);
@@ -204,7 +205,7 @@ private:
                                    ? std::nullopt
                                    : std::make_optional(_source.partition_values[i]));
         }
-        for (size_t i = 0; i < fields.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             const int partition = partitions[i];
             if (partition >= 0 && !sink.materialize_partition_columns) {
                 continue;
@@ -241,10 +242,7 @@ private:
                     sink.materialized_row_id_column_name,
                     sink.materialized_row_commit_version_column_name, _source.base_row_id,
                     _source.default_row_commit_version});
-            VDeltaLakeTableWriter::append_hidden(_data.schema, _tracking->id_name,
-                                                 TPrimitiveType::BIGINT);
-            VDeltaLakeTableWriter::append_hidden(_data.schema, _tracking->version_name,
-                                                 TPrimitiveType::BIGINT);
+            VDeltaLakeTableWriter::append_tracking(_data.schema, sink, true);
         }
         return Status::OK();
     }

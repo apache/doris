@@ -40,7 +40,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
-    private static final List<String> PROCEDURES = List.of("optimize", "vacuum", "restore");
+    private static final List<String> PROCEDURES = List.of("optimize", "vacuum", "restore", "export_iceberg");
     private static final Set<String> RESTORE_ARGUMENTS = Set.of("version", "timestamp");
     private static final Set<String> VACUUM_ARGUMENTS = Set.of(
             "retain_hours", "dry_run", "mode", "retention_check_enabled");
@@ -64,7 +64,8 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
         if (procedureName != null && "optimize".equalsIgnoreCase(procedureName)) {
             return ProcedureExecutionMode.DISTRIBUTED;
         }
-        return ProcedureExecutionMode.SINGLE_CALL;
+        return "export_iceberg".equalsIgnoreCase(procedureName)
+                ? ProcedureExecutionMode.SNAPSHOT_EXPORT : ProcedureExecutionMode.SINGLE_CALL;
     }
 
     @Override
@@ -138,6 +139,10 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
         }
         if (where != null || !partitions.isEmpty()) {
             throw new DorisConnectorException("Delta " + name + " does not support PARTITION or WHERE");
+        }
+        if (procedure.equals("export_iceberg")) {
+            normalizeArguments("EXPORT_ICEBERG", arguments, Set.of());
+            return runtime.execute(() -> DeltaLakeIcebergExport.execute(runtime, table));
         }
         if (procedure.equals("restore")) {
             RestoreTarget target = restoreTarget(session, arguments);

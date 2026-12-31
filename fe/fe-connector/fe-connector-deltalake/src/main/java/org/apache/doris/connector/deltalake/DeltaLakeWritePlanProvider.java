@@ -390,6 +390,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         sink.setTargetFileSizeBytes(transaction.optimizeTargetFileSizeBytes());
         if (transaction.optimizeRowTracking()) {
             DeltaKernelCompat.configureRowTracking(base, sink);
+            DeltaLakeSchemaBuilder.appendTrackingFields(base, sink);
         }
         var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
         configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(),
@@ -474,6 +475,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 }
             }
             rewrite = configureFiles(base, sink);
+            if (tracking) {
+                DeltaLakeSchemaBuilder.appendTrackingFields(base, sink);
+            }
             // Leave the append schema unset so an append writer rejects the row locator.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();

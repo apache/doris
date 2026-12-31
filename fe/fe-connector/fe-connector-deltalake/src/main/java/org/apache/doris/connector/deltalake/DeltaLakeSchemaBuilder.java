@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TDeltaLakeColumnMappingMode;
+import org.apache.doris.thrift.TDeltaLakeTableSink;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.schema.external.TArrayField;
@@ -75,7 +76,9 @@ final class DeltaLakeSchemaBuilder {
             "delta.checkpointInterval", "delta.logRetentionDuration", "delta.setTransactionRetentionDuration",
             "delta.enableExpiredLogCleanup", "delta.enableInCommitTimestamps", "delta.columnMapping.mode",
             "delta.dataSkippingNumIndexedCols", "delta.dataSkippingStatsColumns", "delta.enableVariantShredding",
-            "delta.parquet.compression.codec", "delta.targetFileSize");
+            "delta.parquet.compression.codec", "delta.targetFileSize", DeltaLakeIcebergCompat.V2,
+            DeltaLakeIcebergCompat.V3, DeltaLakeIcebergCompat.WRITER_V1, DeltaLakeIcebergCompat.WRITER_V3,
+            "delta.universalFormat.enabledFormats");
 
     private DeltaLakeSchemaBuilder() {
     }
@@ -212,6 +215,24 @@ final class DeltaLakeSchemaBuilder {
 
     static TSchema writeSchema(StructType schema, TDeltaLakeColumnMappingMode mode) {
         return new ThriftSchema(mode != TDeltaLakeColumnMappingMode.NONE, true, true).build(schema);
+    }
+
+    /** V3 rewrites carry the two hidden file fields after the logical row, never as input columns. */
+    static void appendTrackingFields(Snapshot base, TDeltaLakeTableSink sink) {
+        if (!Boolean.parseBoolean(base.getTableProperties().get(DeltaLakeIcebergCompat.V3))) {
+            return;
+        }
+        TSchema file = sink.getWriteSchema().deepCopy();
+        file.getRootField().addToFields(trackingField(sink.getMaterializedRowIdColumnName(),
+                DeltaLakeIcebergCompat.ROW_ID));
+        file.getRootField().addToFields(trackingField(sink.getMaterializedRowCommitVersionColumnName(),
+                DeltaLakeIcebergCompat.ROW_VERSION));
+        sink.setWriteSchema(file);
+    }
+
+    private static TFieldPtr trackingField(String name, int id) {
+        return pointer(new TField().setName(name).setIsOptional(true).setId(id)
+                .setType(new TColumnType(TPrimitiveType.BIGINT)));
     }
 
     private record ThriftSchema(boolean mapped, boolean physical, boolean writing) {

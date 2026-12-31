@@ -263,7 +263,8 @@ class DeltaLakeVacuumTest extends DeltaLakeWriteTestBase {
                 .add("id", IntegerType.INTEGER)
                 .add("_part", StringType.STRING);
         setupTable(schema, DataLayoutSpec.partitioned(List.of(new io.delta.kernel.expressions.Column("_part"))),
-                Map.of("delta.enableChangeDataFeed", "true"), expiredTs);
+                Map.of("delta.enableChangeDataFeed", "true", "delta.columnMapping.mode", "name",
+                        "delta.enableIcebergCompatV2", "true"), expiredTs);
         ObjectNode metadata = (ObjectNode) actions(0, "metaData").get(0);
         ((ObjectNode) metadata.withObject("/configuration"))
                 .put("delta.universalFormat.enabledFormats", "iceberg");
