@@ -48,10 +48,16 @@ import java.util.regex.Pattern;
 public final class SPMTypeAdmission {
     private static final Pattern ISO_DATE = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
     private static final Pattern COMPACT_DATE = Pattern.compile("[0-9]{8}");
-    private static final Pattern ISO_DATETIME = Pattern.compile(
-            "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?");
+    private static final String LOCAL_TIMESTAMP = "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}";
+    private static final Pattern ISO_DATETIME = Pattern.compile(LOCAL_TIMESTAMP + "(\\.[0-9]{1,6})?");
+    private static final Pattern ISO_TIMESTAMP_NS = Pattern.compile(LOCAL_TIMESTAMP + "\\.[0-9]{9}");
 
     private SPMTypeAdmission() {
+    }
+
+    /** Zone-free spellings of typed literals emitted by the SQL renderer. This does not validate the value. */
+    public static boolean isLocalDateTimeText(String text) {
+        return ISO_DATETIME.matcher(text).matches() || ISO_TIMESTAMP_NS.matcher(text).matches();
     }
 
     /** Compare supported source domains without replacing the caller's expression. */

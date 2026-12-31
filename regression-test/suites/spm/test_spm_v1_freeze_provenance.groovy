@@ -115,20 +115,43 @@ suite("test_spm_v1_freeze_provenance", "spm") {
         String overflow = "SELECT element_at([11,22],CAST(CAST('${large}' AS ${source}) AS TINYINT)) AS v"
         verify(overflow, [overflow.replace("11,22", "33,44")], [])
     }
-    // A safe final BIGINT conversion cannot make an offset-dependent input safe to capture.
-    test {
-        sql """CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],
-                CAST(CAST('2024-01-01 00:00:01+00:00' AS DATETIME) AS BIGINT) % 1000000) AS v" """
-        exception "capture resolved a session-dependent expression"
+    // Comparing with direct execution in the caller's zone detects a frozen creator-side hour or day.
+    String savedZone = sql("SELECT @@time_zone")[0][0]
+    try {
+        sql "SET time_zone='+00:00'"
+        String east = "SELECT /*+ SET_VAR(time_zone='+01:00') */ "
+        String concat = "CAST(CAST(CONCAT('2024-01-01',' 00:00:00+00:00') AS TIMESTAMPTZ) AS DATETIME)"
+        for (String query : ["SELECT ${concat} AS v", "SELECT * FROM (VALUES (${concat})) d",
+                "SELECT * REPLACE(${concat} AS v) FROM spm_v1_provenance ORDER BY k"]) {
+            String changed = query.replace("00:00:00", "00:00:01")
+            String plan = verify(query, [changed, changed.replace("SELECT ", east)], [])
+            assertTrue(plan.contains("concat(_spm_const_var("), plan)
+        }
+        for (String op : ["CAST", "TRY_CAST"]) {
+            for (String target : ["DATETIME", "TIMESTAMP_NS", "TIMESTAMPTZ"]) {
+                String stamp = "${op}('2024-01-01 23:00:00+00:00' AS ${target})"
+                String lookup = "SELECT element_at([11,22],DAY(${stamp})) AS v"
+                String changed = lookup.replace("SELECT ", east)
+                String plan = verify(lookup, [changed, changed.replace("11,22", "33,44")],
+                        [lookup.replace("23:00:00", "22:00:00")])
+                assertTrue(plan.contains("${op}('2024-01-01 23:00:00+00:00' AS "), plan)
+            }
+        }
+        for (String expr : ["HOUR(FROM_UNIXTIME(4 DIV 2))+1", "HOUR(FROM_SECOND(5%2))+1",
+                "HOUR(FROM_SECOND(ABS(1)))+1", "HOUR(${concat})+1",
+                "CAST(CAST('2024-01-01 00:00:01+00:00' AS DATETIME) AS BIGINT) % 1000000"]) {
+            String lookup = "SELECT element_at([11,22],${expr}) AS v"
+            verify(lookup, [lookup.replace("SELECT ", east)], [])
+        }
+        for (String type : ["JSON", "VARIANT", "TIME(6)"]) {
+            String lookup = "SELECT element_at([11,22],CAST(CAST(1 AS ${type}) AS BIGINT)%2+1) AS v"
+            verify(lookup, [lookup.replace("11,22", "33,44")], [lookup.replace("CAST(1 AS", "CAST(2 AS")])
+        }
+    } finally {
+        sql "SET time_zone='${savedZone}'"
     }
     String overflowPlan = verify("SELECT CAST(EXP(PI()+PI()) AS TINYINT) AS v", [], [])
     assertTrue(overflowPlan.contains("CAST(NULL AS TINYINT)"), overflowPlan)
-    test {
-        sql """CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],
-                HOUR(CAST('2024-01-01 01:00:00+00:00' AS DATETIME))) AS v" """
-        exception "capture resolved a session-dependent expression"
-    }
-
     // A stable output type (SIGN, COUNT or an outer CAST) can hide a loss of
     // precision inside the expression. Require a hit and compare actual values.
     sql "SET enable_decimal256=false"

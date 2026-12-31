@@ -671,7 +671,7 @@ public class SPMPlaceholderBuilder extends ExpressionVisitor<Expression, Express
                 return mirror;
             }
         }
-        if (SPMContextFunctions.isPrecisionCall(expr) || SPMContextFunctions.isFixedCompoundZoneCast(expr)) {
+        if (SPMContextFunctions.isPrecisionCall(expr)) {
             return expr;
         }
         List<Expression> children = expr.children();

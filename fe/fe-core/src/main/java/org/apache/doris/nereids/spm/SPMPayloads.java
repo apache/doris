@@ -25,7 +25,11 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DayName;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMicrosecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMillisecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromSecond;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.HourFromUnixtime;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.LastDay;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MonthName;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
@@ -68,12 +72,16 @@ public final class SPMPayloads {
     }
 
     /**
-     * Only DAYNAME/MONTHNAME(LAST_DAY(date literal)) and FROM_UNIXTIME(ABS(int literal)).
+     * Locale functions over LAST_DAY(date) and epoch conversions over ABS(integer).
      * Check the actual bound operand types as well as the parsed arity and function names.
      * Implicit casts are binding details; explicit conversions are not in this whitelist.
      */
     static NestedContextPayload nestedContextPayload(Expression expression) {
-        boolean integer = isBuiltin(expression, "from_unixtime", FromUnixtime.class);
+        boolean integer = isBuiltin(expression, "from_unixtime", FromUnixtime.class)
+                || isBuiltin(expression, "from_second", FromSecond.class)
+                || isBuiltin(expression, "from_millisecond", FromMillisecond.class)
+                || isBuiltin(expression, "from_microsecond", FromMicrosecond.class)
+                || isBuiltin(expression, "hour_from_unixtime", HourFromUnixtime.class);
         if (expression.arity() != 1 || !integer && !isBuiltin(expression, "dayname", DayName.class)
                 && !isBuiltin(expression, "monthname", MonthName.class)) {
             return null;

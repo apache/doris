@@ -167,10 +167,14 @@ public class SPMRound91GuardTest {
         // The implicit narrowing of an array index is also independent of the session.
         Assertions.assertFalse(containsAnalyzedSensitiveExpression(new Cast(
                 new Cast(new StringLiteral("1"), LargeIntType.INSTANCE, true), BigIntType.INSTANCE, false)));
-        // A fixed string-to-DATETIME conversion still depends on the caller's time zone.
-        Cast datetime = new Cast(new StringLiteral("2024-01-01 01:00:00+00:00"), DateTimeV2Type.SYSTEM_DEFAULT, true);
+        // An explicit conversion survives replay. An implicit one can disappear during rendering.
+        StringLiteral offset = new StringLiteral("2024-01-01 01:00:00+00:00");
+        Cast explicit = new Cast(offset, DateTimeV2Type.SYSTEM_DEFAULT, true);
+        Cast implicit = new Cast(offset, DateTimeV2Type.SYSTEM_DEFAULT, false);
+        Assertions.assertFalse(containsAnalyzedSensitiveExpression(
+                new Cast(new Hour(explicit), IntegerType.INSTANCE, true)));
         Assertions.assertTrue(containsAnalyzedSensitiveExpression(
-                new Cast(new Hour(datetime), IntegerType.INSTANCE, true)));
+                new Cast(new Hour(implicit), IntegerType.INSTANCE, true)));
     }
 
     @Test
@@ -200,7 +204,23 @@ public class SPMRound91GuardTest {
         }
         // The outer conversion is safe. Its input still has to interpret the offset in the session zone.
         Cast datetime = new Cast(new StringLiteral("2024-01-01 01:00:00+00:00"), DateTimeV2Type.SYSTEM_DEFAULT, true);
-        Assertions.assertTrue(containsAnalyzedSensitiveExpression(new Cast(datetime, BigIntType.INSTANCE, true)));
+        Assertions.assertFalse(containsAnalyzedSensitiveExpression(new Cast(datetime, BigIntType.INSTANCE, true)));
+        Assertions.assertTrue(SPMContextFunctions.isDeferredZoneCast(datetime));
+    }
+
+    @Test
+    public void testFixedTemporalCastsPreserveOperatorAndInput() {
+        for (String target : List.of("DATETIME", "TIMESTAMP_NS", "TIMESTAMPTZ")) {
+            String query = "SELECT element_at([11,22], DAY(CAST('2024-01-01 23:00:00+00:00' AS " + target + ")))";
+            LogicalPlan cast = SPMPlanTreeSupport.transform(parse(query), new TestSPMPlaceholderBuilder());
+            LogicalPlan attempt = parse(query.replace("CAST(", "TRY_CAST("));
+            Assertions.assertEquals(1, SPMPlanTreeSupport.collectPlaceholderIds(cast).size());
+            Assertions.assertEquals(1, SPMContextFunctions.counts(cast).size());
+            Assertions.assertFalse(SPMContextFunctions.preservesCalls(SPMContextFunctions.counts(cast), attempt));
+            Assertions.assertFalse(SPMContextFunctions.preservesCalls(SPMContextFunctions.counts(attempt), cast));
+            Assertions.assertNotEquals(SPMContextFunctions.signatures(cast), SPMContextFunctions.signatures(
+                    parse(query.replace("23:00:00", "22:00:00"))));
+        }
     }
 
     @Test
@@ -304,8 +324,9 @@ public class SPMRound91GuardTest {
                 + "' 00:00:00+00:00') AS TIMESTAMPTZ) AS DATETIME(6)) AS k) FROM t");
         Assertions.assertTrue(SPMFreezeShape.supports(zone));
         Assertions.assertFalse(SPMPlanTreeSupport.requiresSessionSensitiveReplay(zone));
-        Assertions.assertTrue(SPMPlanTreeSupport.collectPlaceholderIds(
-                SPMPlanTreeSupport.transform(zone, new TestSPMPlaceholderBuilder())).isEmpty());
+        LogicalPlan templated = SPMPlanTreeSupport.transform(zone, new TestSPMPlaceholderBuilder());
+        Assertions.assertEquals(2, SPMPlanTreeSupport.collectPlaceholderIds(templated).size());
+        Assertions.assertTrue(SPMContextFunctions.counts(templated).isEmpty());
         LogicalPlan abs = parse("SELECT * REPLACE(CAST(abs(1) AS BIGINT) AS k) FROM t");
         Assertions.assertTrue(SPMFreezeShape.supports(abs));
         LogicalPlan parameterized = SPMPlanTreeSupport.transform(abs, new TestSPMPlaceholderBuilder());

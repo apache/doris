@@ -8531,8 +8531,7 @@ public final class SPMPlanTreeSupport {
     /** Zone-sensitive calls include conversions between TIMESTAMPTZ and a zone-less type. */
     private static boolean isZoneSensitiveCall(Expression expression) {
         if (expression instanceof Function) {
-            return isZoneSensitiveFunction((Function) expression) && isLiteralOnly(expression)
-                    && !SPMContextFunctions.isDeferredSessionValue(expression);
+            return isZoneSensitiveFunction((Function) expression) && isLiteralOnly(expression);
         }
         if (!(expression instanceof Cast) || !isLiteralOnly(expression)) {
             return false;
@@ -8546,7 +8545,7 @@ public final class SPMPlanTreeSupport {
         }
         String name = ((Function) expression).getName();
         return ("dayname".equalsIgnoreCase(name) || "monthname".equalsIgnoreCase(name))
-                && isLiteralOnly(expression) && !SPMContextFunctions.isDeferredSessionValue(expression);
+                && isLiteralOnly(expression);
     }
 
     private static boolean castMayDependOnSession(Cast cast) {
@@ -8560,7 +8559,8 @@ public final class SPMPlanTreeSupport {
                     || source.isJsonType() || source.isVariantType() || source.isTimeType()))) {
             return false;
         }
-        if (source.isStringLikeType() && (target.isJsonType() || target.isVariantType() || target.isTimeType())) {
+        if ((source.isStringLikeType() || source.isIntegralType())
+                && (target.isJsonType() || target.isVariantType() || target.isTimeType())) {
             return false;
         }
         return !CheckCast.check(source, target, true) || Cast.mayFailOnNonNullInput(source, target);

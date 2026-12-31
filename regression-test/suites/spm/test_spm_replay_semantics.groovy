@@ -367,7 +367,7 @@ suite("test_spm_replay_semantics", "spm") {
         qt_filtered_qualified_star_hit "SELECT ${explainHit(filteredJoin, id)}, ${explainHit(filteredJoinVariant, id)}"
     }
 
-    // Preserve the full fixed CONCAT/TIMESTAMPTZ conversion instead of its capture-time value.
+    // Preserve the CONCAT/TIMESTAMPTZ conversion and allow the input strings to change.
     String rawZoneValue = "CAST(CAST(CONCAT('1970-01-01',' 00:00:00+00:00') AS TIMESTAMPTZ) AS DATETIME(6))"
     String savedClockZone = sql("SELECT @@time_zone")[0][0]
     try {
@@ -381,7 +381,7 @@ suite("test_spm_replay_semantics", "spm") {
                 WHERE id = ${id}"""
             order_qt_raw_filtered_qualified_star rawFilteredJoin
             qt_raw_filtered_qualified_star_hit "SELECT ${explainHit(rawFilteredJoin, id)}"
-            assertFalse(explainHit(rawFilteredJoin.replace("1970-01-01", "1970-01-02"), id))
+            assertTrue(explainHit(rawFilteredJoin.replace("1970-01-01", "1970-01-02"), id))
         }
 
         sql "SET time_zone = 'America/Los_Angeles'"

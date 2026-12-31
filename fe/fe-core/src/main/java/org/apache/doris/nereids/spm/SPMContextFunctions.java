@@ -28,13 +28,13 @@ import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.matcher.SPMTypeAdmission;
 import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
-import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.Multiply;
-import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIClassify;
@@ -90,7 +90,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV3Type;
-import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -221,8 +220,11 @@ public final class SPMContextFunctions {
         if (expression instanceof Cast) {
             return expression.getDataType().isIntegerLikeType() && isIntegerConstant(expression.child(0));
         }
-        return (expression instanceof Add || expression instanceof Subtract || expression instanceof Multiply)
-                && expression.children().stream().allMatch(SPMContextFunctions::isIntegerConstant);
+        // A fixed epoch can be computed by e.g. 4 DIV 2 or 5 % 2. Verify the leaves first:
+        // the parsed tree can still contain unbound functions or slots, and markers are row constants.
+        return expression instanceof BinaryArithmetic
+                && expression.children().stream().allMatch(SPMContextFunctions::isIntegerConstant)
+                && expression.getDataType().isIntegralType() && expression.isConstant() && expression.foldable();
     }
 
     private static boolean isUuidConstructor(Expression expression) {
@@ -234,6 +236,7 @@ public final class SPMContextFunctions {
     private static boolean isConcreteArgument(Expression expression) {
         return expression instanceof Literal
                 || expression instanceof Cast && isConcreteArgument(expression.child(0))
+                || isConcreteStringConcat(expression)
                 || isIntegerConstant(expression)
                 || isUuidConstructor(expression) && expression.arity() == 1
                     && isConcreteArgument(expression.child(0));
@@ -306,34 +309,30 @@ public final class SPMContextFunctions {
         return null;
     }
 
-    /** Compound zone conversions are fixed values, but must execute in the caller's time zone. */
-    public static boolean isFixedCompoundZoneCast(Expression expression) {
-        if (expression.getClass() != Cast.class || !((Cast) expression).isExplicitType()
-                || ((Cast) expression).isStrict()) {
-            return false;
-        }
-        Expression input = expression.child(0);
-        return expression.getDataType() instanceof TimeStampTzType && isConcreteStringConcat(input)
-                || (expression.getDataType().isDateTimeType() || expression.getDataType().isDateTimeV2Type())
-                    && input instanceof Cast && input.getDataType() instanceof TimeStampTzType
-                    && isFixedCompoundZoneCast(input);
-    }
-
     static boolean crossesTimeZoneBoundary(Cast cast) {
         return cast.child().getDataType().isTimeStampTzType() != cast.getDataType().isTimeStampTzType();
     }
 
-    /** Fixed conversions to or from TIMESTAMPTZ must run in the caller's time zone. */
+    /**
+     * A fixed selector such as DAY(CAST('2024-01-01 23:00:00+00:00' AS DATETIME))
+     * depends on the caller's zone even without a TIMESTAMPTZ operand.
+     */
     static boolean isDeferredZoneCast(Expression expression) {
-        if (isFixedCompoundZoneCast(expression)) {
-            return true;
-        }
-        if (expression.getClass() != Cast.class || !((Cast) expression).isExplicitType()) {
+        if (!(expression instanceof Cast) || !((Cast) expression).isExplicitType() || ((Cast) expression).isStrict()) {
             return false;
         }
         Expression input = expression.child(0);
-        return (input instanceof Literal || input instanceof Cast) && isConcreteArgument(input)
-                && crossesTimeZoneBoundary((Cast) expression);
+        // CONCAT can be unbound here. Its string result is known without asking it for a type.
+        boolean concat = isConcreteStringConcat(input);
+        if (!concat && (!(input instanceof Literal || input instanceof Cast) || !isConcreteArgument(input))) {
+            return false;
+        }
+        DataType target = expression.getDataType();
+        if (concat ? target.isTimeStampTzType() : crossesTimeZoneBoundary((Cast) expression)) {
+            return true;
+        }
+        return (target.isDateTimeType() || target.isDateTimeV2Type() || target.isTimeStampNsType())
+                && (concat || input.getDataType().isStringLikeType());
     }
 
     private static String functionName(Expression expression, Map<Class<?>, String> builtins) {
@@ -454,7 +453,14 @@ public final class SPMContextFunctions {
             return statement;
         }
         if (isDeferredZoneCast(expression)) {
-            return "cast:" + expression.getDataType().toSql();
+            // A local DATETIME literal is itself rendered as CAST('...' AS DATETIMEV2(p)).
+            // Protect the conversion, but do not count this zone-free spelling as a new context call.
+            if (!expression.getDataType().isTimeStampTzType() && expression.child(0) instanceof StringLikeLiteral
+                    && SPMTypeAdmission.isLocalDateTimeText(
+                            ((StringLikeLiteral) expression.child(0)).getStringValue())) {
+                return null;
+            }
+            return (expression instanceof TryCast ? "try_cast:" : "cast:") + expression.getDataType().toSql();
         }
         String implicit = defaultKind(expression);
         if (implicit != null) {
@@ -687,7 +693,7 @@ public final class SPMContextFunctions {
         if (isDecimalArrayWidening(expression)) {
             return argumentIdentity(expression.child(0));
         }
-        if (isDeferredZoneCast(expression)) {
+        if (expression instanceof Cast && kind(expression) != null) {
             return kind(expression) + "(" + argumentIdentity(expression.child(0)) + ")";
         }
         if (isConcreteStringConcat(expression)) {
