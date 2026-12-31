@@ -163,6 +163,53 @@ class LakeHistoryTest {
     }
 
     @Test
+    void branchCopiesAndMainMutationsAreIndependent() {
+        def state = model('iceberg')
+        state.apply(START)
+        assertThrows(IllegalArgumentException) { state.apply([op:'copyToBranch',pt:0]) }
+        state.apply([op:'createBranch'])
+        state.apply([op:'copyToBranch',pt:0])
+        assert state.rows == START.rows
+        state.apply([op:'update',predicate:'all',set:99])
+        assert state.sorted(state.branchRows) == [START.rows[0]] * 4 + [START.rows[2]]
+        assertThrows(IllegalArgumentException) { state.apply([op:'add']) }
+        state.apply([op:'dropBranch'])
+        assert state.branchRows == null
+        assert state.rows*.getAt(1) == [99,99,99]
+        state.apply([op:'add'])
+    }
+
+    @Test
+    void restoringALanceVersionRestoresItsIndex() {
+        def state = model('lance')
+        state.apply(START)
+        assertThrows(IllegalArgumentException) { state.apply([op:'dropIndex']) }
+        state.apply([op:'createIndex'])
+        state.apply([op:'checkpoint'])
+        state.apply([op:'overwrite',rows:[[9,1,2,3]]])
+        assert !state.indexed
+        state.apply([op:'restore'])
+        assert state.indexed && state.rows == START.rows
+        state.apply([op:'dropIndex'])
+        assert !state.indexed
+    }
+
+    @Test
+    void optionalChecksMustDescribeTheInput() {
+        ['iceberg','lance'].each { connector ->
+            def state = model(connector)
+            state.apply(START)
+            def miss = [op:'delete',predicate:'id',id:77]
+            assertThrows(IllegalArgumentException) { state.apply(miss) }
+            state.apply(miss + [expectNoMatch:true])
+            assertThrows(IllegalArgumentException) { state.apply(miss + [id:1,expectNoMatch:true]) }
+            assertThrows(IllegalArgumentException) { state.apply([op:'compact',requireRewrite:1]) }
+            state.apply([op:'compact',requireRewrite:true])
+            assert state.rows == START.rows
+        }
+    }
+
+    @Test
     void versionAndLayoutConstrainTheWholeHistory() {
         def state = new LakeHistory('iceberg', [format: 'orc', version: 1, partition: 'bucket'])
         state.apply(START)

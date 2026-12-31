@@ -28,8 +28,8 @@ abstract class RowHistory implements HistoryModel {
     abstract int width()
     abstract String projection(boolean spark)
 
-    List<List> sorted() {
-        rows.toSorted { a, b ->
+    List<List> sorted(List input = rows) {
+        input.toSorted { a, b ->
             for (int i = 0; i < a.size(); i++) {
                 int order = a[i] <=> b[i]
                 if (order) {

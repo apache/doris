@@ -19,5 +19,23 @@
       "weights": {"insert": 5, "overwrite": 1, "add": 1, "drop": 1, "rename": 1, "delete": 2, "update": 2},
       "options": {"batchSize": {"min": 2, "max": 5}, "existingKeyRatio": 0.5, "nullRatio": 0.3, "boundaryValueRatio": 0.25}
     }
+  },
+  {
+    "table": {"format": "lance"}, "seed": 114,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 1]], "query": "window"},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]], "query": "point"},
+      {"op": "compact", "requireRewrite": true, "query": "having"},
+      {"op": "createIndex", "query": "point"},
+      {"op": "checkpoint"},
+      {"op": "insert", "rows": [[7, 9, 3, 1]], "query": "point"},
+      {"op": "update", "predicate": "partition", "pt": 1, "set": null, "query": "window"},
+      {"op": "merge", "rows": [[6, null, 8, 1], [8, 0, 0, 0]], "query": "nullSafe"},
+      {"op": "dropIndex", "query": "point"},
+      {"op": "restore", "query": "point"},
+      {"op": "deleteAll", "query": "semiJoin"},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]], "query": "topN"},
+      {"op": "read", "query": "project"}
+    ]
   }
 ]

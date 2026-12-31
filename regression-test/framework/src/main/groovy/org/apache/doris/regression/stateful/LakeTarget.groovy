@@ -30,6 +30,7 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
     private final String format
     private final Set<Long> legacySnapshots = [] as Set
     private Long version
+    private Long branchVersion
     private Long savedVersion
     private List previous
 
@@ -107,9 +108,24 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
 
     void execute(LakeHistory state, Map action, HistoryStep step) {
         if (version != null) { previous = state.sorted().collect { it.take(4) } }
+        if (connector == 'lance' && action.requireRewrite) {
+            // Read the same fragments separately and together before compaction removes that layout.
+            step.stage = 'fragment-grouping'
+            def saved = sql('SELECT @@lance_fragments_per_split')[0][0]
+            try {
+                def full = state.query('full', table)
+                [1, 3].each { size ->
+                    sql("SET lance_fragments_per_split=$size")
+                    check(full)
+                }
+            } finally {
+                sql("SET lance_fragments_per_split=$saved")
+            }
+            step.stage = 'execute'
+        }
         if (action.op in ['createTag','checkpoint']) { savedVersion = version }
         if (connector == 'lance' && action.op in ['insert','overwrite','delete','update','deleteAll',
-                                                  'merge','compact','createIndex','restore']) {
+                                                  'merge','compact','createIndex','dropIndex','restore']) {
             def request = action
             if (action.op in ['update','delete']) { request = action + [where: RowPredicate.sql(action, 'v')] }
             if (action.op == 'restore') { request = action + [version: savedVersion] }
@@ -132,6 +148,11 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             return
         }
         switch (action.op) {
+            case 'createBranch': sql("ALTER TABLE $table CREATE BRANCH history_branch"); break
+            case 'copyToBranch':
+                sql("INSERT INTO ${table}@branch(history_branch) SELECT * FROM $table WHERE pt=$action.pt")
+                break
+            case 'dropBranch': sql("ALTER TABLE $table DROP BRANCH history_branch"); break
             case 'copyPartition': sql("INSERT INTO $table SELECT * FROM $table WHERE pt=$action.pt"); break
             case 'dropPartition': externalWrite("ALTER TABLE $remote DROP PARTITION (pt=$action.pt)"); break
             case 'truncate': externalWrite("TRUNCATE TABLE $remote"); break
@@ -217,6 +238,28 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             Assertions.assertTrue(field ? normalized.contains('PARTITIONBYLIST(' + field.toUpperCase(Locale.ROOT) + ')')
                     : !normalized.contains('PARTITIONBYLIST('), ddl)
         }
+        if (state.branchRows != null || action.op == 'dropBranch') {
+            step.stage = 'branch-ref'
+            def ref = sql("SELECT snapshot_id FROM $table\$refs WHERE name='history_branch' AND type='BRANCH'")
+            if (action.op in ['createBranch','copyToBranch','dropBranch']) {
+                Assertions.assertEquals(version, latest, 'Branch operation moved main')
+            }
+            if (action.op == 'createBranch') { branchVersion = version }
+            if (action.op == 'copyToBranch') {
+                Assertions.assertEquals(1, ref.size())
+                Assertions.assertNotEquals(branchVersion, ref[0][0] as long)
+                branchVersion = ref[0][0] as long
+            }
+            if (action.op == 'dropBranch') { branchVersion = null }
+            Assertions.assertEquals(branchVersion == null ? [] : [[branchVersion]], ref)
+        }
+        if (action.requireRewrite) {
+            step.stage = 'rewrite-files'
+            // A successful procedure can skip small groups. Require both sides of a data rewrite.
+            Assertions.assertNotEquals(version, latest)
+            check(["SELECT DISTINCT status FROM $table\$entries WHERE snapshot_id=$latest " +
+                   "AND struct_element(data_file,'content')=0 AND status IN (1,2) ORDER BY status", [[1],[2]]])
+        }
         if (action.op == 'rejectUpdate' || action.op == 'rollback') {
             Assertions.assertEquals(action.op == 'rollback' ? savedVersion : version, latest)
         }
@@ -286,6 +329,11 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             Assertions.assertTrue(latest != null && latest != version, 'Write did not advance version')
         }
         if (state.layout) { verifyIceberg(state, action, step, latest) }
+        if (connector == 'lance' && action.op in ['createIndex','dropIndex','restore']) {
+            step.stage = 'index-metadata'
+            def indexes = sql("SHOW INDEX FROM $table").collect { [it[4], it[10].toString().toUpperCase(Locale.ROOT)] }
+            Assertions.assertEquals(state.indexed ? [['id','BTREE']] : [], indexes)
+        }
         def settings = (state.layout ? ['orc','parquet'] : [format]).collect { "enable_${it}_lazy_materialization" }
         def full = state.query('full', table)
         def extra = state.query(action.query ?: 'filter', table)
@@ -300,6 +348,10 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                 step.stage = "history-$enabled"
                 check(["SELECT id,v,n,pt FROM $table FOR VERSION AS OF $version " +
                         "ORDER BY id,v NULLS FIRST,n NULLS FIRST,pt", previous])
+            }
+            if (state.branchRows != null) {
+                step.stage = "branch-$enabled"
+                check([state.query('full', "${table}@branch(history_branch)")[0], state.sorted(state.branchRows)])
             }
             if (action.op in ['createTag','readTag']) {
                 step.stage = "tag-$enabled"

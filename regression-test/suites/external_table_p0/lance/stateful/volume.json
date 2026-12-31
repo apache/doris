@@ -59,5 +59,20 @@
         ]
       }
     }
+  },
+  {
+    "table": {"format": "lance", "types": ["decimal", "timestamp", "records", "mixed", "binary"], "partitions": 3}, "seed": 9405,
+    "actions": [
+      {"op": "insert", "count": 8191, "offset": 0, "batch": 0, "writer": "pylance"},
+      {"op": "add"},
+      {"op": "insert", "count": 8192, "offset": 7, "batch": 1, "writer": "pylance"},
+      {"op": "update", "batch": 0},
+      {"op": "compact"},
+      {"op": "refresh"},
+      {"op": "read"},
+      {"op": "delete", "batch": 1},
+      {"op": "drop"},
+      {"op": "overwrite", "count": 8193, "offset": 1, "batch": 2, "writer": "pylance"}
+    ]
   }
 ]

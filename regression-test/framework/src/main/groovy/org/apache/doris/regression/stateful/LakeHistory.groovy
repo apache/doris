@@ -32,6 +32,9 @@ class LakeHistory extends RowHistory {
     final boolean hivePartitioned
     boolean wide
     List saved
+    List branchRows
+    boolean indexed
+    private boolean savedIndex
     private boolean changed
 
     LakeHistory(String connector, Map table) {
@@ -64,18 +67,25 @@ class LakeHistory extends RowHistory {
         }
         if (hiveDdl) { ops += ['truncate','dropPartition','add','hiveInsert'] }
         if (connector == 'iceberg') {
-            ops += ['createTag','readTag','dropTag','rollback','rewriteManifests','rejectUpdate',
+            ops += ['createBranch','copyToBranch','dropBranch','createTag','readTag','dropTag','rollback',
+                    'rewriteManifests','rejectUpdate',
                     'upgrade','setDistribution','setFormat','setMode']
             if (layout.spark) { ops += ['setSort','setPartition','sparkInsert','sparkDelete','sparkUpdate'] }
         }
-        if (connector == 'lance') { ops += ['checkpoint','restore','createIndex'] }
+        if (connector == 'lance') { ops += ['checkpoint','restore','createIndex','dropIndex'] }
         ops
     }
 
     boolean accepts(String op, Map options) {
+        // Branch reads share the current projection. Keep it fixed until the branch is dropped.
+        if (branchRows != null && op in ['add','rename','drop','widen']) { return false }
         switch (op) {
             case 'insertPartition':
             case 'overwritePartition': return partitioned()
+            case 'createBranch': return rows && branchRows == null
+            case 'copyToBranch': return branchRows != null && rows && rows.size() <= RowBatch.MAX_ROWS
+            case 'dropBranch': return branchRows != null
+            case 'dropIndex': return indexed
             case 'copyPartition': return rows && rows.size() <= RowBatch.MAX_ROWS
             case 'dropPartition': return hivePartitioned && rows
             case 'sparkDelete':
@@ -146,7 +156,7 @@ class LakeHistory extends RowHistory {
                 action.column = pick(options.columns ?: ['v'])
                 action.set = rng.nextBoolean() ? null : rng.nextInt()
             }
-        } else if (op in ['copyPartition','dropPartition']) {
+        } else if (op in ['copyPartition','copyToBranch','dropPartition']) {
             action.pt = pick(rows)[3]
         } else if (IcebergLayout.FIELDS.containsKey(op)) {
             action += layout.generate(op, rng, options)
@@ -181,6 +191,7 @@ class LakeHistory extends RowHistory {
         if (action.op == 'overwritePartition' || (action.op == 'overwrite' && hivePartitioned)) {
             rows.removeAll { it[3] in partitions }
         } else if (action.op == 'overwrite') {
+            indexed = false
             rows.clear()
         }
         rows.addAll(action.rows.collect { new ArrayList(it) })
@@ -196,9 +207,13 @@ class LakeHistory extends RowHistory {
         }
         if (op in WRITES) {
             write(action)
-        } else if (op in ['copyPartition','dropPartition']) {
+        } else if (op in ['copyPartition','copyToBranch','dropPartition']) {
             fields(action, ['op','query','pt'])
             require(RowBatch.fits(action.pt, 'INT') && rows.any { it[3] == action.pt }, 'Missing partition')
+            if (op == 'copyToBranch') {
+                branchRows.addAll(rows.findAll { it[3] == action.pt }.collect { new ArrayList(it) })
+                return
+            }
             if (op == 'dropPartition') {
                 rows.removeAll { it[3] == action.pt }
             } else {
@@ -210,9 +225,16 @@ class LakeHistory extends RowHistory {
                 options += 'requireVector'
                 require(action.getOrDefault('requireVector', false) instanceof Boolean, 'Invalid requireVector')
             }
+            options += 'expectNoMatch'
+            require(action.getOrDefault('expectNoMatch', false) instanceof Boolean, 'Invalid expectNoMatch')
+            require(!(action.expectNoMatch && action.requireVector), 'No-op cannot require a deletion vector')
             RowPredicate.validate(action, options, wide)
             def matches = { RowPredicate.matches(action, it) }
-            require(rows.any(matches), 'Missing target')
+            if (action.expectNoMatch) {
+                require(!rows.any(matches), 'Expected an unmatched predicate')
+            } else {
+                require(rows.any(matches), 'Missing target')
+            }
             if (!(op in UPDATES)) {
                 rows.removeAll(matches)
             } else {
@@ -221,11 +243,21 @@ class LakeHistory extends RowHistory {
                         RowBatch.fits(action.set, wide && column == 'v' ? 'BIGINT' : 'INT')), 'Invalid update')
                 rows.findAll(matches).each { it[columns.indexOf(column)] = action.set }
             }
+            if (action.expectNoMatch) { return }
+        } else if (op == 'compact') {
+            fields(action, ['op','query','requireRewrite'])
+            require(action.getOrDefault('requireRewrite', false) instanceof Boolean, 'Invalid requireRewrite')
+            return
         } else {
             fields(action, ['op','query'])
             switch (op) {
+                case 'createBranch': branchRows = rows.collect { new ArrayList(it) }; return
+                case 'dropBranch': branchRows = null; return
+                case 'createIndex': indexed = true; return
+                case 'dropIndex': indexed = false; return
                 case 'createTag':
                 case 'checkpoint':
+                    savedIndex = indexed
                     saved = rows.collect { new ArrayList(it) }
                     changed = false
                     return
@@ -233,7 +265,10 @@ class LakeHistory extends RowHistory {
                 case 'restore':
                 case 'rollback':
                     rows = saved.collect { new ArrayList(it) }
-                    if (op == 'restore') { saved = null }
+                    if (op == 'restore') {
+                        indexed = savedIndex
+                        saved = null
+                    }
                     changed = false
                     return
                 case 'truncate':

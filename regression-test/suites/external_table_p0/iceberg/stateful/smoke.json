@@ -62,5 +62,37 @@
       {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
       {"op": "merge", "rows": [[1, null, 42, 0], [11, 8, 15, 1]]}
     ]
+  },
+  {
+    "table": {"format": "parquet", "version": 2, "partition": "none"}, "seed": 117,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 1]], "query": "window"},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]], "query": "point"},
+      {"op": "compact", "requireRewrite": true, "query": "having"},
+      {"op": "createTag"},
+      {"op": "createBranch"},
+      {"op": "copyToBranch", "pt": 0, "query": "semiJoin"},
+      {"op": "update", "predicate": "all", "column": "n", "set": null, "query": "nullSafe"},
+      {"op": "readTag"},
+      {"op": "dropBranch"},
+      {"op": "rollback", "query": "unionAll"},
+      {"op": "dropTag"},
+      {"op": "delete", "predicate": "id", "id": 999, "expectNoMatch": true, "query": "aggregate"},
+      {"op": "update", "predicate": "range", "low": -12, "high": -2, "set": 0, "expectNoMatch": true, "query": "point"}
+    ]
+  },
+  {
+    "table": {"format": "orc", "version": 2, "mode": "copy-on-write"}, "seed": 118,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1]]},
+      {"op": "rejectUpdate"},
+      {"op": "setMode", "mode": "merge-on-read"},
+      {"op": "setDistribution", "distribution": "none"},
+      {"op": "setFormat", "format": "parquet"},
+      {"op": "copyPartition", "pt": 0, "query": "having"},
+      {"op": "rewriteManifests", "query": "unionAll"},
+      {"op": "deleteAll"},
+      {"op": "read", "query": "point"}
+    ]
   }
 ]

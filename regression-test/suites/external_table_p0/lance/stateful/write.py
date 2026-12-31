@@ -94,7 +94,16 @@ def write(request):
     elif op == "restore":
         dataset.checkout_version(int(action["version"])).restore()
     elif op == "compact":
-        dataset.optimize.compact_files()
+        metrics = dataset.optimize.compact_files()
+        if action.get("requireRewrite") and not (metrics.fragments_removed and metrics.fragments_added):
+            raise AssertionError(f"Expected a fragment rewrite, got {metrics}")
+    elif op == "dropIndex":
+        indices = [index["name"] for index in dataset.list_indices() if "id" in index["fields"]]
+        if len(indices) != 1:
+            raise AssertionError(f"Expected one id index, got {indices}")
+        dataset.drop_index(indices[0])
+        if any("id" in index["fields"] for index in dataset.list_indices()):
+            raise AssertionError("Scalar index still present")
     elif op == "createIndex":
         dataset.create_scalar_index("id", "BTREE", replace=True)
         if not any("id" in index["fields"] for index in dataset.list_indices()):

@@ -15,5 +15,24 @@
       {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
       {"op": "read"}
     ]
+  },
+  {
+    "table": {"format": "lance"}, "seed": 322,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 1]], "query": "window"},
+      {"op": "delete", "predicate": "id", "id": 999, "expectNoMatch": true, "query": "aggregate"},
+      {"op": "update", "predicate": "range", "low": -12, "high": -2, "set": 0, "expectNoMatch": true, "query": "point"},
+      {"op": "createIndex", "query": "point"},
+      {"op": "insert", "rows": [[1, 4, null, 0], [1, 4, null, 0]], "query": "point"},
+      {"op": "createIndex", "query": "range"},
+      {"op": "delete", "predicate": "id", "id": 1, "query": "point"},
+      {"op": "dropIndex", "query": "point"},
+      {"op": "update", "predicate": "all", "column": "n", "set": null, "query": "window"},
+      {"op": "createIndex", "query": "point"},
+      {"op": "checkpoint"},
+      {"op": "overwrite", "rows": [[5, 10, 6, 0], [6, 20, null, 1]]},
+      {"op": "restore", "query": "unionAll"},
+      {"op": "dropIndex", "query": "topN"}
+    ]
   }
 ]

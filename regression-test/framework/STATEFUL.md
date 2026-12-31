@@ -73,10 +73,16 @@ regular column. One action may affect many rows with the same id and pt.
 | `read`, `refresh` | Check an unchanged version with the chosen `query`. Each step already refreshes before reading | All three |
 | `update`, `delete`, `deleteAll` | Match rows as below. `deleteAll` clears the table without a predicate | Iceberg v2/v3 merge-on-read and Lance |
 | `merge` | Supply `rows` unique on (id,pt). Replace matching rows, preserving multiplicity, and insert missing keys | Iceberg v2/v3 merge-on-read and Lance |
-| `add`, `rename`, `drop`, `widen` | Add a nullable INT x as the fifth cell, rename x to y, drop the fifth column or widen v to BIGINT. Finish a saved tag or checkpoint before changing the schema | Iceberg and Lance |
-| `compact` | Request a data file rewrite (minimum two input files) or PyLance fragment compaction. Verify logical results even if the engine skips rewriting | Iceberg and Lance |
+| `add`, `rename`, `drop`, `widen` | Add a nullable INT x as the fifth cell, rename x to y, drop the fifth column or widen v to BIGINT. Drop a tag or branch or consume a checkpoint before changing the schema | Iceberg and Lance |
+| `compact` | Request a data file rewrite (minimum two input files) or PyLance fragment compaction. Set `"requireRewrite":true` on a fixed explicit-row action to require a physical rewrite | Iceberg and Lance |
 | `checkpoint`, `restore` | Save a version then restore it after writing. Consume the checkpoint. A replay captures its own version ID | Lance |
-| `createIndex` | Build or replace a BTREE on id and verify the index through PyLance | Lance |
+| `createIndex`, `dropIndex` | Build, replace or drop a BTREE on id. Check it with PyLance and Doris `SHOW INDEX`. Restoring a checkpoint also checks its index metadata | Lance |
+
+Ordinary compaction checks the rows even when the engine skips the rewrite.
+For a required rewrite, put at least two small files in one partition or write
+two Lance fragments. Iceberg must add and remove data files in a new snapshot.
+Lance must report both removed and added fragments. Before that compaction the
+suite reads the same rows with one and three fragments per split.
 
 On Hive, `"hiveDdl":true` also requires the Hive 2 SQL endpoint. It enables
 `hiveInsert` (one static pt on a partitioned table), `dropPartition` (existing pt),
@@ -87,6 +93,11 @@ For update/delete, choose `predicate` from `key` (id and pt, default), `id`,
 `partition` (pt), `value` (value including null), `range` (inclusive low/high
 on id), or `all`. An update takes `set` and optional `column` v or n. For example,
 `{"op":"update","predicate":"range","low":1,"high":9,"column":"n","set":null}`.
+By default a mutation must match at least one row. To test an empty match, use
+a fixed action such as `{"op":"delete","predicate":"id","id":99,"expectNoMatch":true}`.
+The model rejects this action if id 99 exists. The runner still executes the
+statement and checks all rows. An empty match cannot require a deletion vector.
+
 Random overrides accept `"predicates":{"key":3,"range":2,"all":1}` and
 `"columns":["v","n"]` on updates. Set `requireVector:true` on a fixed Iceberg v3
 merge-on-read update or delete to require a new PUFFIN deletion vector. A whole-file
@@ -127,6 +138,7 @@ first v3 snapshot assigns row IDs, checked for uniqueness and missing lineage.
 | `upgrade` | Higher `version` through 3. V1 excludes row-level DML |
 | `setFormat`, `setDistribution` | Change `format` or `distribution` (none/hash/range, default hash). Older files keep their format |
 | `setMode`, `rejectUpdate` | For v2/v3 switch `mode` between merge-on-read (default) and copy-on-write. In copy-on-write require the specific Doris UPDATE error, unchanged snapshot and rows |
+| `createBranch`, `copyToBranch`, `dropBranch` | Fork main at its current snapshot, append all main rows with the supplied `pt` to the branch, or remove the branch. The suite checks both heads and their separate row sets after each step while the branch exists |
 | `createTag`, `readTag`, `rollback`, `dropTag` | Hold one snapshot, compare against frozen rows, restore its data after a write or release the tag |
 | `rewriteManifests` | Run Iceberg manifest maintenance and check rows and history |
 | `setSort` | Spark changes `sort` and sets range distribution. Use `[]` to clear the order and set distribution to none. Random override `sorts` selects among complete arrays |

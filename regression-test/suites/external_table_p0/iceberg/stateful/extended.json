@@ -71,5 +71,23 @@
       {"op": "update", "predicate": "key", "id": 7, "pt": 0, "set": 8, "requireVector": true},
       {"op": "read"}
     ]
+  },
+  {
+    "table": {"format": "orc", "version": 2, "partition": "none", "spark": true}, "seed": 126,
+    "actions": [
+      {"op": "insert", "rows": [[1, 4, null, 0], [2, null, 3, 0], [3, 7, 9, 1], [4, 4, 11, 1]], "query": "window"},
+      {"op": "setPartition", "partition": "identity"},
+      {"op": "insert", "rows": [[5, 10, 6, 0], [6, 20, null, 1]], "query": "point"},
+      {"op": "setFormat", "format": "parquet"},
+      {"op": "sparkInsert", "rows": [[7, 33, 0, 0], [8, 17, null, 1]]},
+      {"op": "sparkDelete", "predicate": "key", "id": 7, "pt": 0, "query": "window"},
+      {"op": "upgrade", "version": 3},
+      {"op": "update", "id": 3, "pt": 1, "set": 99, "requireVector": true, "query": "point"},
+      {"op": "setPartition", "partition": "none"},
+      {"op": "setPartition", "partition": "truncate"},
+      {"op": "merge", "rows": [[1, 1, null, 0], [9, 41, 2, 1]], "query": "having"},
+      {"op": "rewriteManifests", "query": "unionAll"},
+      {"op": "read", "query": "range"}
+    ]
   }
 ]
