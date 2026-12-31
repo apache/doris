@@ -1198,7 +1198,7 @@ TEST_F(ScannerContextTest, task_executor_keeps_zero_adaptive_allocation) {
     EXPECT_EQ(scanner_context->_in_flight_tasks_num, 1);
 }
 
-TEST_F(ScannerContextTest, thread_pool_admission_holds_minimum_when_pool_saturated) {
+TEST_F(ScannerContextTest, thread_pool_admission_uses_context_limit_when_pool_saturated) {
     const int parallel_tasks = 4;
     auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
                                                              parallel_tasks, TQueryCacheParam {});
@@ -1236,14 +1236,13 @@ TEST_F(ScannerContextTest, thread_pool_admission_holds_minimum_when_pool_saturat
     ASSERT_EQ(scheduler.get_active_threads(), 1);
     ASSERT_EQ(scheduler.get_queue_size(), 0);
 
-    // Two Contexts share the saturated pool; each may have up to four scanners outstanding when
-    // the pool has slack.
+    // Keep one extra scanner pending so reaching the limit is distinct from running out of work.
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    for (int i = 0; i < parallel_tasks + 1; ++i) {
+        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+    }
     std::vector<std::shared_ptr<ScannerContext>> contexts;
     for (int i = 0; i < 2; ++i) {
-        std::list<std::shared_ptr<ScannerDelegate>> scanners;
-        for (int j = 0; j < 4; ++j) {
-            scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
-        }
         auto scanner_context = ScannerContext::create_shared(
                 state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, -1,
                 scan_dependency, &shared_limit, nullptr, nullptr, 0, false, parallel_tasks);
@@ -1256,25 +1255,23 @@ TEST_F(ScannerContextTest, thread_pool_admission_holds_minimum_when_pool_saturat
         std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
         ASSERT_EQ(scanner_context->_max_scan_concurrency, parallel_tasks);
 
-        // Saturated: one outstanding scanner is the ceiling, as _get_margin() enforces on the
-        // TaskExecutor path.
         scanner_context->_min_scan_concurrency_of_scan_scheduler = 1;
-        scanner_context->_in_flight_tasks_num = 0;
-        EXPECT_TRUE(scanner_context->can_admit_scan_task(transfer_lock));
-        scanner_context->_in_flight_tasks_num = 1;
-        EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
+        auto first = scanner_context->try_get_next_scan_task(transfer_lock);
+        ASSERT_NE(first, nullptr);
+        first->cached_block = Block::create_unique();
+        first->set_state(ScanTask::State::COMPLETED);
+        transfer_lock.unlock();
+        scanner_context->push_completed_scan_task(first);
+        transfer_lock.lock();
 
-        // A larger minimum raises the saturated ceiling accordingly.
-        scanner_context->_min_scan_concurrency = 2;
-        EXPECT_TRUE(scanner_context->can_admit_scan_task(transfer_lock));
-        scanner_context->_in_flight_tasks_num = 2;
+        // The buffered result occupies one slot. Pool load must not cap this Context at one.
+        for (int i = 1; i < parallel_tasks; ++i) {
+            ASSERT_NE(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
+        }
+        ASSERT_EQ(scanner_context->_pending_tasks.size(), 1);
+        EXPECT_EQ(scanner_context->_in_flight_tasks_num, parallel_tasks - 1);
         EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
-
-        // With slack the Context may ramp to its maximum again.
-        scanner_context->_min_scan_concurrency_of_scan_scheduler = 20;
-        EXPECT_TRUE(scanner_context->can_admit_scan_task(transfer_lock));
-        scanner_context->_in_flight_tasks_num = parallel_tasks;
-        EXPECT_FALSE(scanner_context->can_admit_scan_task(transfer_lock));
+        EXPECT_EQ(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
     }
 }
 
@@ -1526,8 +1523,6 @@ TEST_F(ScannerContextTest, thread_pool_context_chain_runs_all_scanners) {
     ASSERT_TRUE(scheduler.start(2, 2, 16, 1).ok());
     Defer cleanup = [&] { scheduler.stop(); };
     scanner_context->_scanner_scheduler = &scheduler;
-    // The two-thread pool never reaches this budget, so the Context may ramp to its maximum.
-    scanner_context->_min_scan_concurrency_of_scan_scheduler = 20;
     ASSERT_EQ(scanner_context->_max_scan_concurrency, parallel_tasks);
 
     // init() performs the bootstrap submission of the first Context runnable.
