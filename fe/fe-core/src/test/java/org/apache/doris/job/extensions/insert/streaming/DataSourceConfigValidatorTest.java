@@ -503,11 +503,82 @@ public class DataSourceConfigValidatorTest {
     }
 
     @Test
-    public void testCompatibilityModePreflightIsNoopForExistingSources() throws Exception {
-        DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                DataSourceType.MYSQL, new HashMap<>());
+    public void testCompatibilityModePreflightIsNoopForPostgres() throws Exception {
         DataSourceConfigValidator.validateSourceBeforeTableCreation(
                 DataSourceType.POSTGRES, new HashMap<>());
+    }
+
+    @Test
+    public void testMysqlSourcePassesForMysqlVersion() throws Exception {
+        JdbcClient jdbcClient = mockMysqlServerVersion(true, "8.0.36");
+
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utils.when(() -> StreamingJobUtils.getJdbcClient(
+                            Mockito.eq(DataSourceType.MYSQL), Mockito.anyMap()))
+                    .thenReturn(jdbcClient);
+
+            DataSourceConfigValidator.validateSourceBeforeTableCreation(
+                    DataSourceType.MYSQL, new HashMap<>());
+        }
+
+        Mockito.verify(jdbcClient).closeClient();
+    }
+
+    @Test
+    public void testMysqlSourceRejectsMariaDbVersion() throws Exception {
+        JdbcClient jdbcClient = mockMysqlServerVersion(true, "12.3.1-MariaDB");
+
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utils.when(() -> StreamingJobUtils.getJdbcClient(
+                            Mockito.eq(DataSourceType.MYSQL), Mockito.anyMap()))
+                    .thenReturn(jdbcClient);
+
+            JobException exception = Assertions.assertThrows(JobException.class,
+                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
+                            DataSourceType.MYSQL, new HashMap<>()));
+            Assertions.assertTrue(exception.getMessage().contains("MariaDB is not supported"));
+            Assertions.assertTrue(exception.getMessage().contains("12.3.1-MariaDB"));
+        }
+
+        Mockito.verify(jdbcClient).closeClient();
+    }
+
+    @Test
+    public void testMysqlSourceEmptyVersionResultPasses() throws Exception {
+        JdbcClient jdbcClient = mockMysqlServerVersion(false, null);
+
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utils.when(() -> StreamingJobUtils.getJdbcClient(
+                            Mockito.eq(DataSourceType.MYSQL), Mockito.anyMap()))
+                    .thenReturn(jdbcClient);
+
+            DataSourceConfigValidator.validateSourceBeforeTableCreation(
+                    DataSourceType.MYSQL, new HashMap<>());
+        }
+
+        Mockito.verify(jdbcClient).closeClient();
+    }
+
+    @Test
+    public void testMysqlSourceVersionQueryFailurePreservesCause() throws Exception {
+        JdbcClient jdbcClient = Mockito.mock(JdbcClient.class);
+        Connection connection = Mockito.mock(Connection.class);
+        Mockito.when(jdbcClient.getConnection()).thenReturn(connection);
+        Mockito.when(connection.createStatement()).thenThrow(new IllegalStateException("version query failed"));
+
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utils.when(() -> StreamingJobUtils.getJdbcClient(
+                            Mockito.eq(DataSourceType.MYSQL), Mockito.anyMap()))
+                    .thenReturn(jdbcClient);
+
+            JobException exception = Assertions.assertThrows(JobException.class,
+                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
+                            DataSourceType.MYSQL, new HashMap<>()));
+            Assertions.assertTrue(exception.getMessage().contains("version query failed"));
+            Assertions.assertNotNull(exception.getCause());
+        }
+
+        Mockito.verify(jdbcClient).closeClient();
     }
 
     @Test
@@ -600,6 +671,20 @@ public class DataSourceConfigValidatorTest {
         }
 
         Mockito.verify(jdbcClient).closeClient();
+    }
+
+    private JdbcClient mockMysqlServerVersion(boolean hasResult, String version)
+            throws Exception {
+        JdbcClient jdbcClient = Mockito.mock(JdbcClient.class);
+        Connection connection = Mockito.mock(Connection.class);
+        Statement statement = Mockito.mock(Statement.class);
+        ResultSet resultSet = Mockito.mock(ResultSet.class);
+        Mockito.when(jdbcClient.getConnection()).thenReturn(connection);
+        Mockito.when(connection.createStatement()).thenReturn(statement);
+        Mockito.when(statement.executeQuery("SELECT VERSION()")).thenReturn(resultSet);
+        Mockito.when(resultSet.next()).thenReturn(hasResult);
+        Mockito.when(resultSet.getString(1)).thenReturn(version);
+        return jdbcClient;
     }
 
     private JdbcClient mockOceanBaseCompatibilityMode(boolean hasResult, String mode)
