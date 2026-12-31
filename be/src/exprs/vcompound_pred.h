@@ -30,6 +30,7 @@
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
+#include "exprs/vsearch.h"
 #include "storage/compaction/collection_similarity.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "util/defer_op.h"
@@ -291,10 +292,10 @@ public:
                     !st.ok()) {
                     LOG(ERROR) << "expr:" << child->expr_name()
                                << " evaluate_inverted_index error:" << st.to_string();
-                    // A scored child may have discarded its map before reporting this error.
-                    // Preserve the failure even when no sibling contributes scores.
-                    if (branch_similarity != nullptr &&
-                        st.code() == ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) {
+                    // Scored children may have discarded their map. A bound SEARCH
+                    // cannot recover a missing reader by evaluating rows either.
+                    if (st.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>() &&
+                        (branch_similarity != nullptr || _contains_bound_search(*child))) {
                         return st;
                     }
                     all_pass = false;
@@ -326,10 +327,10 @@ public:
                     !st.ok()) {
                     LOG(ERROR) << "expr:" << child->expr_name()
                                << " evaluate_inverted_index error:" << st.to_string();
-                    // A scored child may have discarded its map before reporting this error.
-                    // Preserve the failure even when no sibling contributes scores.
-                    if (branch_similarity != nullptr &&
-                        st.code() == ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) {
+                    // Scored children may have discarded their map. A bound SEARCH
+                    // cannot recover a missing reader by evaluating rows either.
+                    if (st.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>() &&
+                        (branch_similarity != nullptr || _contains_bound_search(*child))) {
                         return st;
                     }
                     all_pass = false;
@@ -588,6 +589,15 @@ public:
     }
 
 private:
+    static bool _contains_bound_search(const VExpr& expr) {
+        if (const auto* search = dynamic_cast<const VSearchExpr*>(&expr)) {
+            return search->analyzer_binding() != nullptr;
+        }
+        return std::ranges::any_of(expr.children(), [](const VExprSPtr& child) {
+            return _contains_bound_search(*child);
+        });
+    }
+
     template <typename ExecuteChild>
     Status _execute_raw_compound(size_t num_values, uint8_t* matches,
                                  ExecuteChild&& execute_child) const {

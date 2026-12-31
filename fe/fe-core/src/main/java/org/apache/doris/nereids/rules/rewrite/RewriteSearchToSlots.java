@@ -21,6 +21,7 @@ import org.apache.doris.analysis.IndexDef.IndexType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
@@ -44,6 +45,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
@@ -57,15 +59,20 @@ public class RewriteSearchToSlots extends OneRewriteRuleFactory {
     public Rule build() {
         return logicalFilter(logicalOlapScan())
                 .when(filter -> ExpressionUtils.containsTypes(filter.getExpressions(), Search.class))
-                .then(this::rewriteSearchExpressions)
+                .thenApply(ctx -> rewriteSearchExpressions(ctx.root, ctx.statementContext))
                 .toRule(RuleType.REWRITE_SEARCH_TO_SLOTS);
     }
 
-    private Plan rewriteSearchExpressions(LogicalFilter<LogicalOlapScan> filter) {
+    private Plan rewriteSearchExpressions(LogicalFilter<LogicalOlapScan> filter,
+            StatementContext statementContext) {
         List<Expression> newExpressions = new ArrayList<>();
 
         for (Expression expr : filter.getExpressions()) {
             Expression rewritten = rewriteExpression(expr, filter.child());
+            if (rewritten.anyMatch(e -> e instanceof SearchExpression
+                    && ((SearchExpression) e).getQsPlan().hasAnalyzerOptions())) {
+                statementContext.recordSearchAnalyzerOptions();
+            }
             newExpressions.add(rewritten);
         }
 
@@ -171,8 +178,11 @@ public class RewriteSearchToSlots extends OneRewriteRuleFactory {
 
             normalizePlanFields(qsPlan.getRoot(), normalizedFields);
 
-            // Create SearchExpression with slot children
-            return new SearchExpression(search.getDslString(), qsPlan, slotChildren);
+            // The parsed plan identifies the predicate. Keep the options text only to render analyzer options,
+            // so equivalent option strings still compare equal for materialized view matching.
+            Optional<String> optionsJson = qsPlan.hasAnalyzerOptions()
+                    ? Optional.ofNullable(search.getOptionsJson()) : Optional.empty();
+            return new SearchExpression(search.getDslString(), optionsJson, qsPlan, slotChildren);
 
         } catch (Exception e) {
             throw new AnalysisException("Failed to rewrite search expression: " + e.getMessage(), e);

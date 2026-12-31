@@ -25,6 +25,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -110,7 +111,9 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                 RuleType.SHOR_CIRCUIT_POINT_QUERY.build(
                         logicalResultSink(logicalProject(logicalFilter(logicalOlapScan()
                             .when(this::scanMatchShortCircuitCondition)
-                    ).when(this::filterMatchShortCircuitCondition)))
+                    ).when(this::filterMatchShortCircuitCondition))
+                        .when(project -> project.getProjects().stream().noneMatch(expr -> expr.anyMatch(
+                                e -> e instanceof Match && ((Match) e).getOptions() != null))))
                         .thenApply(ctx -> {
                             return shortCircuit(ctx.root, ctx.root.child().child().child().getTable(),
 

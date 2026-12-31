@@ -17,6 +17,8 @@
 
 #include "runtime/index_policy/index_policy_mgr.h"
 
+#include <gen_cpp/Exprs_types.h>
+
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -226,7 +228,7 @@ AnalyzerPtr IndexPolicyMgr::get_analyzer_by_name(const std::string& name) {
 
 AnalyzerProviderPtr IndexPolicyMgr::get_analyzer_provider_by_name(
         const std::string& name, const std::map<std::string, std::string>& outer_char_filter_map,
-        std::string* resolved_name, std::string* legacy_name) {
+        std::string* resolved_name, std::string* legacy_name, int64_t* resolved_policy_id) {
     std::shared_lock lock(_mutex);
     if (resolved_name != nullptr) {
         *resolved_name = name;
@@ -237,6 +239,9 @@ AnalyzerProviderPtr IndexPolicyMgr::get_analyzer_provider_by_name(
     const std::string normalized_name = normalize_name(name);
     bool builtin_normalizer = false;
     const auto* index_policy = find_top_level_policy_locked(name, &builtin_normalizer);
+    if (resolved_policy_id != nullptr) {
+        *resolved_policy_id = index_policy == nullptr ? 0 : index_policy->id;
+    }
     if (index_policy == nullptr) {
         if (builtin_normalizer) {
             return std::make_shared<SingleAnalyzerProvider>(
@@ -263,6 +268,28 @@ AnalyzerProviderPtr IndexPolicyMgr::get_analyzer_provider_by_name(
                 build_normalizer_from_policy(*index_policy));
     }
     throw Exception(ErrorCode::INVALID_ARGUMENT, "Analyzer policy not found: " + name);
+}
+
+AnalyzerProviderPtr IndexPolicyMgr::get_search_analyzer_provider(const TSearchAnalyzer& binding) {
+    // Validate and build under the same lock. A query-only analyzer can be dropped
+    // and recreated while the query is in flight, even when the index is unchanged.
+    std::shared_lock lock(_mutex);
+    const auto* policy = find_policy_by_name_locked(binding.name);
+    if (policy == nullptr || policy->id != binding.policy_id ||
+        policy->type != TIndexPolicyType::ANALYZER) {
+        throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                        "Search analyzer '{}' (id {}) is not available on this backend",
+                        binding.name, binding.policy_id);
+    }
+    for (const auto& [name, expected_id] : binding.component_ids) {
+        const auto* component = find_policy_by_name_locked(name);
+        if ((component == nullptr ? 0 : component->id) != expected_id) {
+            throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                            "Search analyzer '{}' has a different binding for component '{}'",
+                            binding.name, name);
+        }
+    }
+    return build_analyzer_provider_from_config(build_analyzer_config_from_policy(*policy), {});
 }
 
 segment_v2::inverted_index::CustomAnalyzerConfigPtr

@@ -311,6 +311,33 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
     }
 
     @Test
+    public void matchOptionsAreStringsValidatedAtBind() throws Exception {
+        // Another test may have removed the context of this thread.
+        connectContext.setThreadLocalInfo();
+        createDatabase("flight_match");
+        createTable("CREATE TABLE flight_match.docs(id INT, body STRING, INDEX idx(body) USING INVERTED "
+                + "PROPERTIES('parser'='standard')) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')");
+        for (String options : Arrays.asList("?", "CAST(? AS STRING)")) {
+            String query = "SELECT id FROM flight_match.docs WHERE MATCH(body, 'app', " + options + ")";
+            try (FlightSqlClient.PreparedStatement statement = sqlClient.prepare(query);
+                    VectorSchemaRoot root = VectorSchemaRoot.create(statement.getParameterSchema(), allocator)) {
+                Assertions.assertEquals(new ArrowType.Utf8(), root.getVector(0).getField().getType());
+                CommandPreparedStatementQuery command = prepare(query);
+                VarCharVector json = (VarCharVector) root.getVector(0);
+                json.setSafe(0, "invalid".getBytes(StandardCharsets.UTF_8));
+                root.setRowCount(1);
+                FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class,
+                        () -> bind(command, root));
+                Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT, error.status().code());
+                json.setSafe(0, "{\"search_analyzer\":\"standard\"}".getBytes(StandardCharsets.UTF_8));
+                bind(command, root);
+                Assertions.assertEquals(statement.getResultSetSchema(), schema(command));
+            }
+        }
+    }
+
+    @Test
     public void failedRebindInvalidatesOldValuesAndConnectionRecovers() throws Exception {
         CommandPreparedStatementQuery command = prepare("SELECT ? AS value");
         try (IntVector value = new IntVector("value", allocator);

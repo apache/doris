@@ -147,6 +147,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    @SerializedName("supportsSearchAnalyzer")
+    private volatile boolean supportsSearchAnalyzer;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -261,6 +263,10 @@ public class Backend implements Writable {
 
     public boolean isPaimonRustReaderSupported() {
         return supportsPaimonRustReader;
+    }
+
+    public boolean isSearchAnalyzerSupported() {
+        return supportsSearchAnalyzer;
     }
 
     public int getBePort() {
@@ -881,6 +887,11 @@ public class Backend implements Writable {
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
+            }
+            // A BE downgraded since the last heartbeat rejects the new expression types itself.
+            if (supportsSearchAnalyzer != hbResponse.isSearchAnalyzerSupported()) {
+                isChanged = true;
+                supportsSearchAnalyzer = hbResponse.isSearchAnalyzerSupported();
             }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;

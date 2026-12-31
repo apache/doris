@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -453,6 +454,60 @@ TEST_F(InvertedIndexIteratorTest, MatchReaderSelectionFollowsResolvedPolicyWhenN
     EXPECT_EQ(exact->query_analyzer_ctx()->analyzer_name, "foo");
 }
 
+// DROP INDEX and ADD INDEX can reuse an analyzer name while old segments keep the dropped index.
+TEST_F(InvertedIndexIteratorTest, BoundIndexIdSelectsOnlyThatIndex) {
+    const auto dropped = create_mock_reader("english", InvertedIndexReaderType::FULLTEXT, 10);
+    const auto added = create_mock_reader("english", InvertedIndexReaderType::FULLTEXT, 20);
+    InvertedIndexIterator old_segment;
+    old_segment.add_reader(InvertedIndexReaderType::FULLTEXT, dropped);
+    InvertedIndexIterator both;
+    both.add_reader(InvertedIndexReaderType::FULLTEXT, dropped);
+    both.add_reader(InvertedIndexReaderType::FULLTEXT, added);
+
+    InvertedIndexAnalyzerCtx analyzer_ctx;
+    analyzer_ctx.analyzer_key = "english";
+    const auto select = [&](InvertedIndexIterator& iterator) {
+        return iterator.select_reader(std::make_shared<DataTypeString>(),
+                                      InvertedIndexQueryType::MATCH_ANY_QUERY, &analyzer_ctx);
+    };
+    EXPECT_EQ(select(old_segment).value(), dropped);
+    EXPECT_EQ(select(both).value(), dropped);
+
+    analyzer_ctx.index_id = 20;
+    EXPECT_EQ(select(both).value(), added);
+    const auto missing = select(old_segment);
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_TRUE(missing.error().is<ErrorCode::INVERTED_INDEX_BYPASS>()) << missing.error();
+
+    InvertedIndexParam param;
+    param.column_name = "content";
+    param.column_type = std::make_shared<DataTypeString>();
+    param.query_value = Field::create_field<TYPE_STRING>("apple");
+    param.query_type = InvertedIndexQueryType::MATCH_ANY_QUERY;
+    param.roaring = std::make_shared<roaring::Roaring>();
+    param.analyzer_ctx = &analyzer_ctx;
+    const Status status = old_segment.read_from_index(&param);
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) << status;
+    EXPECT_FALSE(dropped->queried);
+}
+
+TEST_F(InvertedIndexIteratorTest, MatchPredicateCarriesTheBoundIndexId) {
+    TMatchPredicate match;
+    match.__set_parser_type("english");
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED_WITH_OPTIONS);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_num_children(2);
+    node.__set_match_predicate(match);
+    const auto unbound = VMatchPredicate::create_shared(node);
+    EXPECT_FALSE(unbound->query_analyzer_ctx()->index_id.has_value());
+
+    node.match_predicate.__set_index_id(20);
+    const auto bound = VMatchPredicate::create_shared(node);
+    EXPECT_EQ(bound->query_analyzer_ctx()->index_id, 20);
+    EXPECT_NE(bound->_match_predicate_key, unbound->_match_predicate_key);
+}
+
 TEST_F(InvertedIndexIteratorTest, MatchBindsOldFeNormalizedNormalizerName) {
     IndexPolicyMgr policy_mgr;
     auto* exec_env = ExecEnv::GetInstance();
@@ -543,6 +598,52 @@ TEST_F(InvertedIndexIteratorTest, MatchBindsDistinctIkModesAndLowercaseStates) {
         ASSERT_TRUE(selected.has_value()) << selected.error();
         EXPECT_EQ(*selected, readers[i]);
     }
+}
+
+TEST_F(InvertedIndexIteratorTest, QueryOverrideKeepsIndexAnalysisAndReaderIdentity) {
+    using inverted_index::InvertedIndexAnalyzer;
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED_WITH_OPTIONS);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_num_children(2);
+    TMatchPredicate match;
+    match.__set_analyzer_name("standard");
+    match.__set_parser_type("standard");
+    node.__set_match_predicate(match);
+    node.match_predicate.__set_parser_lowercase(false);
+    node.match_predicate.__set_char_filter_map({{"char_filter_type", "char_replace"},
+                                                {"char_filter_pattern", "X"},
+                                                {"char_filter_replacement", " "}});
+    auto original = VMatchPredicate::create_shared(node);
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    node.match_predicate.__set_search_analyzer(query);
+    auto overridden = VMatchPredicate::create_shared(node);
+    EXPECT_EQ(original->get_analyzer_key(), overridden->get_analyzer_key());
+    EXPECT_NE(original->get_digest(42), overridden->get_digest(42));
+    const auto* ctx = overridden->query_analyzer_ctx();
+    const std::string value = "RedXBlue";
+    auto reader = InvertedIndexAnalyzer::create_reader(ctx->char_filter_map);
+    reader->init(value.data(), static_cast<int32_t>(value.size()), true);
+    auto written = InvertedIndexAnalyzer::get_analyse_result(reader, ctx->get_analyzer().get());
+    ASSERT_EQ(2, written.size());
+    EXPECT_EQ("Red", written[0].get_single_term());
+    EXPECT_EQ("Blue", written[1].get_single_term());
+    auto queried = InvertedIndexAnalyzer::get_query_tokens(value, *ctx);
+    ASSERT_EQ(1, queried.size());
+    EXPECT_EQ("redxblue", queried.front().get_single_term());
+    EXPECT_TRUE(InvertedIndexAnalyzer::get_query_tokens("!!!", *ctx).empty());
+
+    // Concurrent predicates for the same field must not change the index's filter or each other.
+    auto analyze = [&value](const InvertedIndexAnalyzerCtx* analyzer) {
+        return InvertedIndexAnalyzer::get_query_tokens(value, *analyzer);
+    };
+    auto first = std::async(std::launch::async, analyze, original->query_analyzer_ctx());
+    auto second = std::async(std::launch::async, analyze, ctx);
+    EXPECT_EQ(2, first.get().size());
+    auto result = second.get();
+    ASSERT_EQ(1, result.size());
+    EXPECT_EQ("redxblue", result[0].get_single_term());
 }
 
 TEST_F(InvertedIndexIteratorTest, MatchBindsEffectiveOuterCharacterFilters) {

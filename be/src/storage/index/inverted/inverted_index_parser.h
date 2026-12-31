@@ -19,6 +19,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -133,6 +134,18 @@ struct InvertedIndexAnalyzerCtx {
     CharFilterMap char_filter_map;
     std::shared_ptr<lucene::analysis::Analyzer> analyzer;
     segment_v2::inverted_index::AnalyzerProviderPtr analyzer_provider;
+
+    // MATCH keeps the reader key and the row tokenizer above. Only the lookup
+    // terms and their scoring statistics use the optional query provider.
+    segment_v2::inverted_index::AnalyzerProviderPtr search_analyzer;
+    std::string match_predicate_key;
+
+    // The only index allowed to answer the predicate. Without it the keys above select one.
+    std::optional<int64_t> index_id;
+
+    std::shared_ptr<lucene::analysis::Analyzer> get_query_analyzer() const {
+        return search_analyzer ? search_analyzer->get_analyzer() : get_analyzer();
+    }
 
     std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const {
         if (analyzer_provider != nullptr) {

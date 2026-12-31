@@ -257,6 +257,7 @@ public:
         std::string column_name;           // column name
         InvertedIndexQueryType query_type; // query type
         std::string value;                 // query value
+        std::string analyzer_binding = {}; // serialized MATCH options when value is raw text
 
         // Encode to a flat binary which can be used as LRUCache's key
         std::string encode() const {
@@ -269,6 +270,13 @@ public:
                 return "";
             }
             key_buf.append(query_type_str);
+            if (!analyzer_binding.empty()) {
+                // Legacy keys always have '/' immediately after the query type.
+                key_buf.push_back(':');
+                key_buf.append(std::to_string(analyzer_binding.size()));
+                key_buf.push_back(':');
+                key_buf.append(analyzer_binding);
+            }
             key_buf.append("/");
             key_buf.append(value);
             return key_buf;

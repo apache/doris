@@ -17,6 +17,7 @@
 
 #include "runtime/index_policy/index_policy_mgr.h"
 
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
 #include "runtime/exec_env.h"
@@ -164,6 +165,46 @@ TEST_F(IndexPolicyMgrTest, TestApplyPolicyChanges) {
     mgr.apply_policy_changes({duplicateName}, {});
     policies = mgr.get_index_policys();
     ASSERT_TRUE(policies.contains(duplicateName.id));
+}
+
+TEST_F(IndexPolicyMgrTest, SearchAnalyzerRejectsStalePoliciesAndKeepsItsProvider) {
+    using segment_v2::inverted_index::InvertedIndexAnalyzer;
+    IndexPolicyMgr manager;
+    TIndexPolicy filter;
+    filter.id = 50;
+    filter.name = "query_filter";
+    filter.type = TIndexPolicyType::CHAR_FILTER;
+    filter.properties = {{"type", "char_replace"}, {"pattern", "!"}, {"replacement", "x"}};
+    auto analyzer = make_analyzer_policy(51, "query_only", "standard");
+    analyzer.properties["char_filter"] = filter.name;
+    TSearchAnalyzer binding;
+    binding.__set_name(analyzer.name);
+    binding.__set_policy_id(analyzer.id);
+    binding.__set_component_ids({{"standard", 0}, {filter.name, filter.id}});
+    EXPECT_THROW(manager.get_search_analyzer_provider(binding), Exception);
+    manager.apply_policy_changes({filter, analyzer}, {});
+    auto pinned = manager.get_search_analyzer_provider(binding);
+    manager.apply_policy_changes({}, {filter.id});
+    EXPECT_THROW(manager.get_search_analyzer_provider(binding), Exception);
+    filter.id = 52;
+    filter.properties["replacement"] = "y";
+    manager.apply_policy_changes({filter}, {});
+    EXPECT_THROW(manager.get_search_analyzer_provider(binding), Exception);
+    binding.component_ids[filter.name] = filter.id;
+    auto replacement = manager.get_search_analyzer_provider(binding);
+    manager.apply_policy_changes({}, {analyzer.id});
+    analyzer.id = 53;
+    manager.apply_policy_changes({analyzer}, {});
+    EXPECT_THROW(manager.get_search_analyzer_provider(binding), Exception);
+    InvertedIndexAnalyzerCtx ctx;
+    ctx.analyzer_provider = pinned;
+    auto old_terms = InvertedIndexAnalyzer::get_query_tokens("a!b", ctx);
+    ctx.analyzer_provider = replacement;
+    auto new_terms = InvertedIndexAnalyzer::get_query_tokens("a!b", ctx);
+    ASSERT_EQ(1, old_terms.size());
+    ASSERT_EQ(1, new_terms.size());
+    EXPECT_EQ("axb", old_terms[0].get_single_term());
+    EXPECT_EQ("ayb", new_terms[0].get_single_term());
 }
 
 TEST_F(IndexPolicyMgrTest, NormalizedNameCollisionUsesHigherIdIndependentOfArrivalOrder) {

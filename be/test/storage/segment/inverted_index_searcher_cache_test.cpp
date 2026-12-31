@@ -41,6 +41,24 @@ namespace segment_v2 {
 
 auto fs = io::global_local_filesystem();
 
+TEST(InvertedIndexQueryCacheTest, SeparatesRawQueryAndBinaryAnalyzerBinding) {
+    InvertedIndexQueryCache::CacheKey key {"segment", "name",
+                                           InvertedIndexQueryType::MATCH_ANY_QUERY, "app"};
+    const auto legacy = key.encode();
+    ASSERT_FALSE(legacy.empty());
+    key.analyzer_binding = std::string("policy\0v1", 9);
+    const auto original = key.encode();
+    EXPECT_NE(legacy, original);
+    key.analyzer_binding = std::string("policy\0v2", 9);
+    EXPECT_NE(original, key.encode());
+    key.analyzer_binding = std::string("policy\0v1/app", 13);
+    key.value = "le";
+    const auto separated = key.encode();
+    key.analyzer_binding = std::string("policy\0v1", 9);
+    key.value = "app/le";
+    EXPECT_NE(separated, key.encode());
+}
+
 class InvertedIndexSearcherCacheTest : public testing::Test {
 public:
     // there is set 1 shard in ShardedLRUCache

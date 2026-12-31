@@ -20,12 +20,15 @@ package org.apache.doris.qe.runtime;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.protocol.TFastSerializer;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TExprNode;
+import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
 import org.apache.doris.thrift.TPipelineInstanceParams;
@@ -33,7 +36,12 @@ import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.Maps;
 import com.google.protobuf.ByteString;
-import org.apache.thrift.protocol.TCompactProtocol.Factory;
+import org.apache.thrift.TException;
+import org.apache.thrift.protocol.TCompactProtocol;
+import org.apache.thrift.protocol.TField;
+import org.apache.thrift.protocol.TProtocolFactory;
+import org.apache.thrift.protocol.TStruct;
+import org.apache.thrift.transport.TTransport;
 
 import java.util.Map;
 import java.util.Map.Entry;
@@ -119,7 +127,8 @@ public class PipelineExecutionTaskBuilder {
                 .map(kv -> {
                     try {
                         ByteString serializeString =
-                                new TFastSerializer(1024, new Factory()).serialize(kv.getValue());
+                                new TFastSerializer(1024, fragmentProtocol((BackendWorker) kv.getKey()))
+                                        .serialize(kv.getValue());
                         return Pair.of(kv.getKey(), serializeString);
                     } catch (Throwable t) {
                         throw new IllegalStateException(t.getMessage(), t);
@@ -134,5 +143,51 @@ public class PipelineExecutionTaskBuilder {
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSerializeTime);
 
         return serializedFragments;
+    }
+
+    private TProtocolFactory fragmentProtocol(BackendWorker worker) {
+        Backend backend = worker.getBackend();
+        if (!coordinatorContext.requiresSearchAnalyzer || SearchAnalyzerSupport.isSupported(worker)) {
+            return new TCompactProtocol.Factory();
+        }
+        return transport -> new SearchAnalyzerGuard(transport, backend.getId());
+    }
+
+    // Check the actual wire nodes for this worker during the existing serialization pass.
+    // This covers expressions in projections, sinks and nested plans as well as scan predicates.
+    private static final class SearchAnalyzerGuard extends TCompactProtocol {
+        private final long backendId;
+        private boolean expression;
+        private boolean nodeType;
+
+        SearchAnalyzerGuard(TTransport transport, long backendId) {
+            super(transport);
+            this.backendId = backendId;
+        }
+
+        @Override
+        public void writeStructBegin(TStruct struct) throws TException {
+            expression = TExprNode.class.getSimpleName().equals(struct.name);
+            super.writeStructBegin(struct);
+        }
+
+        @Override
+        public void writeFieldBegin(TField field) throws TException {
+            nodeType = expression && field.id == TExprNode._Fields.NODE_TYPE.getThriftFieldId();
+            super.writeFieldBegin(field);
+        }
+
+        @Override
+        public void writeI32(int value) throws TException {
+            if (nodeType && (value == TExprNodeType.MATCH_PRED_WITH_OPTIONS.getValue()
+                    || value == TExprNodeType.SEARCH_EXPR_WITH_ANALYZERS.getValue())) {
+                throw SearchAnalyzerSupport.unsupported(backendId);
+            }
+            super.writeI32(value);
+        }
+    }
+
+    static boolean isInternalWorker(DistributedPlanWorker worker) {
+        return ((BackendWorker) worker).getCatalogId() == InternalCatalog.INTERNAL_CATALOG_ID;
     }
 }

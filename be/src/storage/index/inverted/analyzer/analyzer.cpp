@@ -17,6 +17,7 @@
 
 #include "storage/index/inverted/analyzer/analyzer.h"
 
+#include <gen_cpp/Exprs_types.h>
 #include <glog/logging.h>
 
 #include "CLucene.h"
@@ -188,7 +189,7 @@ AnalyzerPtr InvertedIndexAnalyzer::create_analyzer(const InvertedIndexAnalyzerCo
 
 AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
         const InvertedIndexAnalyzerConfig* config, std::string* resolved_name,
-        std::string* legacy_name) {
+        std::string* legacy_name, int64_t* resolved_policy_id) {
     DCHECK(config != nullptr);
     if (legacy_name != nullptr) {
         legacy_name->clear();
@@ -196,6 +197,9 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
     if (config->analyzer_name.empty() || is_builtin_analyzer(config->analyzer_name)) {
         if (resolved_name != nullptr) {
             *resolved_name = config->analyzer_name;
+        }
+        if (resolved_policy_id != nullptr) {
+            *resolved_policy_id = 0;
         }
         return std::make_shared<BuiltinAnalyzerProvider>(*config);
     }
@@ -205,8 +209,44 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
         throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
                         "Index policy manager is not initialized");
     }
-    return index_policy_mgr->get_analyzer_provider_by_name(
-            config->analyzer_name, config->char_filter_map, resolved_name, legacy_name);
+    return index_policy_mgr->get_analyzer_provider_by_name(config->analyzer_name,
+                                                           config->char_filter_map, resolved_name,
+                                                           legacy_name, resolved_policy_id);
+}
+
+AnalyzerProviderPtr InvertedIndexAnalyzer::create_search_analyzer(const TSearchAnalyzer& binding) {
+    if (binding.__isset.policy_id) {
+        auto* mgr = ExecEnv::GetInstance()->index_policy_mgr();
+        if (mgr == nullptr) {
+            throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                            "Index policy manager is not initialized");
+        }
+        return mgr->get_search_analyzer_provider(binding);
+    }
+    if (!is_builtin_analyzer(binding.name) || binding.name == INVERTED_INDEX_PARSER_NONE) {
+        throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
+                        "Invalid built-in search analyzer '{}'", binding.name);
+    }
+    // Start from the defaults of an index declared with "analyzer" = name. For example, an edge
+    // n-gram index's char filter must never be applied to a standard query.
+    const std::map<std::string, std::string> properties {
+            {INVERTED_INDEX_ANALYZER_NAME_KEY, binding.name}};
+    InvertedIndexAnalyzerConfig config;
+    config.analyzer_name = binding.name;
+    config.parser_mode = get_parser_mode_string_from_properties(properties);
+    config.lower_case = get_parser_lowercase_from_properties<true>(properties);
+    config.stop_words = get_parser_stopwords_from_properties(properties);
+    return create_analyzer_provider(&config);
+}
+
+std::vector<TermInfo> InvertedIndexAnalyzer::get_query_tokens(std::string_view value,
+                                                              const InvertedIndexAnalyzerCtx& ctx) {
+    // On this branch the legacy index char filter belongs to the input reader.
+    // A named query analyzer already has its own filter pipeline.
+    auto reader = ctx.search_analyzer ? create_reader({}) : create_reader(ctx.char_filter_map);
+    reader->init(value.data(), static_cast<int32_t>(value.size()), true);
+    auto analyzer = ctx.get_query_analyzer();
+    return get_analyse_result(reader, analyzer.get());
 }
 
 std::vector<TermInfo> InvertedIndexAnalyzer::get_analyse_result(

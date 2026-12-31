@@ -23,10 +23,12 @@ import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TExprOpcode;
 import org.apache.doris.thrift.TMatchPredicate;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -86,6 +88,10 @@ public class MatchPredicate extends Predicate {
     private String invertedIndexAnalyzerName = "";
     // Fields for SQL generation
     private String explicitAnalyzer = "";
+    private MatchOptions options;
+    private TSearchAnalyzer searchAnalyzer;
+    // The index the options are bound to, null without options.
+    private Long boundIndexId;
 
     private MatchPredicate() {
         // use for serde only
@@ -103,6 +109,9 @@ public class MatchPredicate extends Predicate {
         invertedIndexParserStopwords = other.invertedIndexParserStopwords;
         invertedIndexAnalyzerName = other.invertedIndexAnalyzerName;
         explicitAnalyzer = other.explicitAnalyzer;
+        options = other.options;
+        searchAnalyzer = other.searchAnalyzer;
+        boundIndexId = other.boundIndexId;
     }
 
     /**
@@ -115,7 +124,16 @@ public class MatchPredicate extends Predicate {
 
     public MatchPredicate(Operator op, Expr e1, Expr e2, Type retType,
             NullableMode nullableMode, Index invertedIndex, boolean nullable, String analyzer) {
+        this(op, e1, e2, retType, nullableMode, invertedIndex, nullable, analyzer, null, null);
+    }
+
+    public MatchPredicate(Operator op, Expr e1, Expr e2, Type retType,
+            NullableMode nullableMode, Index invertedIndex, boolean nullable, String analyzer,
+            MatchOptions options, TSearchAnalyzer searchAnalyzer) {
         super();
+        this.options = options;
+        this.searchAnalyzer = searchAnalyzer;
+        this.boundIndexId = options == null || invertedIndex == null ? null : invertedIndex.getIndexId();
         this.op = op;
         children.add(e1);
         children.add(e2);
@@ -146,6 +164,18 @@ public class MatchPredicate extends Predicate {
         return new MatchPredicate(this);
     }
 
+    public MatchOptions getOptions() {
+        return options;
+    }
+
+    public TSearchAnalyzer getSearchAnalyzer() {
+        return searchAnalyzer;
+    }
+
+    public Long getBoundIndexId() {
+        return boundIndexId;
+    }
+
     public Operator getOp() {
         return this.op;
     }
@@ -157,6 +187,8 @@ public class MatchPredicate extends Predicate {
         }
         MatchPredicate other = (MatchPredicate) obj;
         return other.op == op
+                && Objects.equals(options, other.options)
+                && Objects.equals(searchAnalyzer, other.searchAnalyzer)
                 && Objects.equals(explicitAnalyzer, other.explicitAnalyzer)
                 && Objects.equals(invertedIndexAnalyzerName, other.invertedIndexAnalyzerName)
                 && Objects.equals(invertedIndexParser, other.invertedIndexParser);
@@ -164,21 +196,19 @@ public class MatchPredicate extends Predicate {
 
     @Override
     public String toSqlImpl() {
-        return getChild(0).toSql() + " " + op.toString() + " " + getChild(1).toSql()
-                + analyzerSqlFragment();
+        return formatMatch(getChild(0).toSql(), getChild(1).toSql());
     }
 
     @Override
     public String toSqlImpl(boolean disableTableName, boolean needExternalSql, TableType tableType,
             TableIf table) {
-        return getChild(0).toSql(disableTableName, needExternalSql, tableType, table) + " " + op.toString() + " "
-                + getChild(1).toSql(disableTableName, needExternalSql, tableType, table)
-                + analyzerSqlFragment();
+        return formatMatch(getChild(0).toSql(disableTableName, needExternalSql, tableType, table),
+                getChild(1).toSql(disableTableName, needExternalSql, tableType, table));
     }
 
     @Override
     protected void toThrift(TExprNode msg) {
-        msg.node_type = TExprNodeType.MATCH_PRED;
+        msg.node_type = options == null ? TExprNodeType.MATCH_PRED : TExprNodeType.MATCH_PRED_WITH_OPTIONS;
         msg.setOpcode(op.getOpcode());
         // Use new TMatchPredicate constructor with required fields
         msg.match_predicate = new TMatchPredicate(invertedIndexParser, invertedIndexParserMode);
@@ -186,14 +216,22 @@ public class MatchPredicate extends Predicate {
         msg.match_predicate.setParserLowercase(invertedIndexParserLowercase);
         msg.match_predicate.setParserStopwords(invertedIndexParserStopwords);
         msg.match_predicate.setAnalyzerName(invertedIndexAnalyzerName);
+        msg.match_predicate.setSearchAnalyzer(searchAnalyzer);
+        if (boundIndexId != null) {
+            msg.match_predicate.setIndexId(boundIndexId);
+        }
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), op, explicitAnalyzer, invertedIndexAnalyzerName, invertedIndexParser);
+        return Objects.hash(super.hashCode(), op, explicitAnalyzer, invertedIndexAnalyzerName, invertedIndexParser,
+                options, searchAnalyzer);
     }
 
-    private String analyzerSqlFragment() {
-        return InvertedIndexUtil.buildAnalyzerSqlFragment(explicitAnalyzer);
+    private String formatMatch(String left, String right) {
+        if (options != null) {
+            return op + "(" + left + ", " + right + ", " + SqlLiteralUtils.quoteStringLiteral(options.toJson()) + ")";
+        }
+        return left + " " + op + " " + right + InvertedIndexUtil.buildAnalyzerSqlFragment(explicitAnalyzer);
     }
 }

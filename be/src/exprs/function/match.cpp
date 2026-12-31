@@ -200,21 +200,15 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
         return query_tokens;
     }
 
-    // Safety check: if analyzer is nullptr but tokenization is expected, fall back to no tokenization
-    if (analyzer_ctx->analyzer == nullptr) {
+    if (!analyzer_ctx->search_analyzer && analyzer_ctx->analyzer == nullptr) {
         VLOG_DEBUG << "Analyzer is nullptr, falling back to no tokenization";
         // For fallback case, also allow empty strings to be matched
         query_tokens.emplace_back(match_query_str);
         return query_tokens;
     }
 
-    // Tokenize using the analyzer
-    auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-            analyzer_ctx->char_filter_map);
-    reader->init(match_query_str.data(), (int)match_query_str.size(), true);
-    query_tokens = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-            reader, analyzer_ctx->analyzer.get());
-    return query_tokens;
+    return doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_query_tokens(
+            match_query_str, *analyzer_ctx);
 }
 
 inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
