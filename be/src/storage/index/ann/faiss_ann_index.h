@@ -32,6 +32,7 @@
 #include "storage/index/ann/ann_index.h"
 
 namespace doris::segment_v2 {
+class AnnIndexInput;
 struct IndexSearchParameters;
 struct IVFSearchParameters;
 struct IndexSearchResult;
@@ -289,9 +290,10 @@ public:
      * for later loading. This enables index persistence across restarts.
      *
      * @param sink Storage the index files are written to
+     * @param rows_of_segment Physical row count including empty arrays
      * @return Status indicating success or failure
      */
-    doris::Status save(AnnIndexSink* sink) override;
+    doris::Status save(AnnIndexSink* sink, size_t rows_of_segment) override;
 
     /**
      * @brief Loads the index from persistent storage.
@@ -319,10 +321,13 @@ public:
     }
 
 private:
-    Status _init_indexed_rows();
+    void _reset_row_metadata();
+    // Cache the full segment, independent of the query filter.
+    Status _init_row_metadata(size_t rows_of_segment, const io::IOContext* io_ctx);
 
-    // Built lazily for range-search complements. Never serialized: FAISS owns the labels.
-    std::mutex _indexed_rows_mutex;
+    // Only sparse range complements need this bitmap. Release the map input once it is built.
+    std::mutex _row_metadata_mutex;
+    std::unique_ptr<AnnIndexInput> _ivf_map_input;
     std::unique_ptr<roaring::Roaring> _indexed_rows;
     std::unique_ptr<faiss::Index> _index = nullptr; ///< Underlying FAISS index instance
     std::unique_ptr<faiss::Index> _quantizer = nullptr;

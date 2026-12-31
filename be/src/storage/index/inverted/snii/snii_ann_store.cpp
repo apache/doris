@@ -235,6 +235,11 @@ SniiAnnSource::SniiAnnSource(std::shared_ptr<DorisSniiFileReader> reader,
     DORIS_CHECK(_entry.kind == snii::format::LogicalIndexKind::kAnn);
 }
 
+Result<bool> SniiAnnSource::has_file(std::string_view name) const {
+    return std::ranges::find(_entry.files, name, &snii::format::NamedBlobFileRef::name) !=
+           _entry.files.end();
+}
+
 Result<std::unique_ptr<AnnIndexInput>> SniiAnnSource::open_input(std::string_view name) {
     const auto file = std::ranges::find(_entry.files, name, &snii::format::NamedBlobFileRef::name);
     if (file == _entry.files.end()) {

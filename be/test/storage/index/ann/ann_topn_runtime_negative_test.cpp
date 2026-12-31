@@ -130,7 +130,7 @@ TEST_F(VectorSearchTest, AnnTopNRuntimeEvaluate_DimensionMismatch) {
         props["index_type"] = "hnsw";
         props["metric_type"] = "l2_distance";
         props["dim"] = "4"; // runtime query vector dimension is 8 from fixture JSON
-        auto pair = vector_search_utils::create_tmp_ann_index_reader(props);
+        auto pair = vector_search_utils::create_tmp_ann_index_reader(props, 10);
         _ann_index_iterator->_ann_reader = pair.second;
     }
 

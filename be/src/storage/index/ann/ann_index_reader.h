@@ -42,8 +42,8 @@ class IndexIterator;
 class AnnIndexReader : public IndexReader {
 public:
     AnnIndexReader(const TabletIndex* index_meta,
-                   std::shared_ptr<IndexFileReader> index_file_reader, std::string rowset_id = "",
-                   uint32_t segment_id = 0, size_t rows_of_segment = 0);
+                   std::shared_ptr<IndexFileReader> index_file_reader, std::string rowset_id,
+                   uint32_t segment_id, size_t rows_of_segment);
     ~AnnIndexReader() override = default;
 
     // Only INVERTED_INDEX_FILE_NOT_FOUND permits the caller to fall back to a scan.
@@ -85,7 +85,7 @@ private:
     size_t _dim;
     std::string _rowset_id;
     uint32_t _segment_id;
-    size_t _rows_of_segment = 0;
+    const size_t _rows_of_segment;
     DorisCallOnce<Status> _load_index_once;
 };
 

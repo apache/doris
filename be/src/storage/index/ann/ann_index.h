@@ -128,7 +128,8 @@ public:
                                        const segment_v2::IndexSearchParameters& params,
                                        segment_v2::IndexSearchResult& result) = 0;
 
-    virtual doris::Status save(AnnIndexSink* sink) = 0;
+    // The physical row count includes trailing empty arrays omitted from the index.
+    virtual doris::Status save(AnnIndexSink* sink, size_t rows_of_segment) = 0;
 
     // io_ctx is charged with every read the load makes. An index that keeps reading after the load
     // (IVF_ON_DISK) takes each search's context from that search instead, so this one is not kept.
