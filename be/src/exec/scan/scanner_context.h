@@ -336,8 +336,8 @@ protected:
     //   _pending_tasks  --(submit_scan_task on the TaskExecutor path,
     //                      try_get_next_scan_task on the ThreadPool path)--> [thread pool]
     //   --(push_completed_scan_task)--> _completed_tasks  --(get_block_from_queue)--> operator
-    //   After consumption: non-EOS task goes back to _pending_tasks; EOS increments
-    //   _num_finished_scanners.
+    //   After consumption: EOS increments _num_finished_scanners. A non-EOS task can
+    //   run again unless the shared LIMIT is exhausted, in which case it is discarded.
 
     // Completed scan tasks whose cached_block is ready for the operator to consume.
     // Protected by _transfer_lock.  Written by push_completed_scan_task() (scanner thread),

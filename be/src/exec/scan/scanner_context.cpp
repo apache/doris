@@ -37,6 +37,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/scan_node.h"
 #include "exec/scan/scanner_scheduler.h"
@@ -413,21 +414,17 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         }
     }
 
-    if (_completed_tasks.empty() &&
-        (_num_finished_scanners == _all_scanners.size() ||
-         (_is_shared_scan_limit_exhausted() && _in_flight_tasks_num == 0))) {
+    // A peer can exhaust the LIMIT without taking our transfer lock. Use one snapshot:
+    // if the last result sees rows remaining, it must reschedule or nobody can wake us.
+    const bool limit_exhausted = _is_shared_scan_limit_exhausted();
+    TEST_SYNC_POINT("ScannerContext::get_block_from_queue:after_limit_snapshot");
+    if (_completed_tasks.empty() && (_num_finished_scanners == _all_scanners.size() ||
+                                     (limit_exhausted && _in_flight_tasks_num == 0))) {
         _set_scanner_done();
         _is_finished = true;
-    } else if (scan_task != nullptr && !scan_task->is_eos() && _is_shared_scan_limit_exhausted()) {
-        // Scanners of this operator have already produced the whole shared LIMIT, so this scanner
-        // would only return empty blocks until the outstanding work drains. Park it instead of
-        // resubmitting it. The finish check above did not fire, so a completed or in-flight task
-        // remains to wake the operator, and the context finishes once nothing is in flight.
-        push_pending_scan_task(std::move(scan_task), l);
-    } else if (scan_task != nullptr) {
-        // Check the terminal state before scheduling more work. In particular, after the shared
-        // LIMIT is exhausted, submitting another Context runnable can turn a completed query into
-        // a queue-capacity error even though there is no result left to drain.
+    } else if (scan_task != nullptr && !limit_exhausted) {
+        // Once exhausted, drain only the completed and in-flight tasks. Submitting more
+        // work could turn a successful LIMIT into a queue-capacity error.
         RETURN_IF_ERROR(_scanner_scheduler->schedule_scan_task(
                 shared_from_this(), scan_task->is_eos() ? nullptr : scan_task, l));
     }

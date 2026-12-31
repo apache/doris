@@ -36,6 +36,7 @@
 #include "common/logging.h"
 #include "common/object_pool.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/shared_state.h"
@@ -801,7 +802,82 @@ TEST_F(ScannerContextTest, thread_pool_admission_ignores_shared_limit) {
     EXPECT_TRUE(scanner_context->_pending_tasks.empty());
 }
 
-TEST_F(ScannerContextTest, exhausted_shared_limit_parks_empty_task_until_in_flight_drains) {
+TEST_F(ScannerContextTest, peer_exhausts_shared_limit_after_last_result_snapshot) {
+    tnode.__set_limit(10);
+    auto op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 2,
+                                                  TQueryCacheParam {});
+    auto local = OlapScanLocalState::create_unique(state.get(), op.get());
+    OlapScanner::Params params;
+    params.state = state.get();
+    params.profile = profile.get();
+    params.limit = tnode.limit;
+    std::shared_ptr<Scanner> scanner = OlapScanner::create_shared(local.get(), std::move(params));
+    std::list<std::shared_ptr<ScannerDelegate>> scanners {
+            std::make_shared<ScannerDelegate>(scanner)};
+    MockSimplifiedScanScheduler scheduler(cgroup_cpu_ctl);
+    auto ctx = ScannerContext::create_shared(
+            state.get(), local.get(), output_tuple_desc, false, scanners, tnode.limit,
+            scan_dependency, &op->_shared_scan_limit, nullptr, nullptr, 0, false, 1);
+    ctx->_scanner_scheduler = &scheduler;
+    ctx->_scanner_memory_used_counter = scanner_memory_used_counter.get();
+    std::shared_ptr<ScanTask> task;
+    {
+        std::unique_lock lock(ctx->transfer_lock());
+        task = ctx->try_get_next_scan_task(lock);
+    }
+    ASSERT_NE(task, nullptr);
+    task->cached_block = Block::create_unique();
+    task->set_state(ScanTask::State::COMPLETED);
+    ctx->push_completed_scan_task(task);
+
+    // Simulate a peer consuming the remaining rows between the old finish and retry checks.
+    // A second load would skip the only retry and leave the dependency blocked forever.
+    std::shared_ptr<ScanTask> retry;
+    EXPECT_CALL(scheduler, schedule_scan_task(ctx, task, testing::_))
+            .WillOnce([&](auto context, auto current, auto& lock) {
+                context->push_pending_scan_task(current, lock);
+                retry = context->try_get_next_scan_task(lock);
+                return Status::OK();
+            });
+    Block block;
+    bool eos = false;
+    {
+        auto* sp = SyncPoint::get_instance();
+        const bool was_enabled = sp->get_enable();
+        sp->enable_processing();
+        Defer restore([&] {
+            if (!was_enabled) {
+                sp->disable_processing();
+            }
+        });
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "ScannerContext::get_block_from_queue:after_limit_snapshot",
+                [&](auto&&) { op->_shared_scan_limit.fetch_sub(tnode.limit); }, &guard);
+        ASSERT_TRUE(ctx->get_block_from_queue(state.get(), &block, &eos, 0).ok());
+    }
+    ASSERT_EQ(op->_shared_scan_limit.load(), 0);
+    EXPECT_FALSE(eos);
+    EXPECT_FALSE(scan_dependency->ready());
+
+    // The retry observes the exhausted LIMIT and publishes an empty non-EOS result.
+    ASSERT_EQ(retry, task);
+    retry->cached_block = Block::create_unique();
+    bool scanner_eos = false;
+    ASSERT_TRUE(
+            scanner->get_block_after_projects(state.get(), retry->cached_block.get(), &scanner_eos)
+                    .ok());
+    EXPECT_FALSE(scanner_eos);
+    EXPECT_EQ(retry->cached_block->rows(), 0);
+    retry->set_state(ScanTask::State::COMPLETED);
+    ctx->push_completed_scan_task(retry);
+    EXPECT_TRUE(scan_dependency->ready());
+    ASSERT_TRUE(ctx->get_block_from_queue(state.get(), &block, &eos, 0).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(scan_dependency->ready());
+}
+
+TEST_F(ScannerContextTest, exhausted_shared_limit_drains_without_resubmitting) {
     const int parallel_tasks = 2;
     const int64_t limit = 10;
     auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
@@ -847,8 +923,8 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_parks_empty_task_until_in_flig
     task_a->set_state(ScanTask::State::COMPLETED);
     scanner_context->push_completed_scan_task(task_a);
 
-    // Consuming the empty result parks A instead of resubmitting it: A would only complete empty
-    // again for as long as B's I/O lasts. B's completion is what wakes the operator next.
+    // A would only complete empty again for as long as B's I/O lasts. B's completion
+    // is what wakes the operator next.
     Block block;
     bool eos = false;
     Status st = scanner_context->get_block_from_queue(state.get(), &block, &eos, 0);
@@ -859,9 +935,8 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_parks_empty_task_until_in_flig
         std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
         EXPECT_FALSE(scanner_context->done());
         EXPECT_EQ(scanner_context->_in_flight_tasks_num, 1);
-        EXPECT_EQ(task_a->_state, ScanTask::State::PENDING);
-        ASSERT_EQ(scanner_context->_pending_tasks.size(), 1);
-        EXPECT_EQ(scanner_context->_pending_tasks.back(), task_a);
+        EXPECT_TRUE(scanner_context->_pending_tasks.empty());
+        EXPECT_FALSE(scan_dependency->ready());
     }
 
     // B drains with no more rows to add. Nothing is in flight anymore, so the context finishes
@@ -876,8 +951,8 @@ TEST_F(ScannerContextTest, exhausted_shared_limit_parks_empty_task_until_in_flig
         std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
         EXPECT_TRUE(scanner_context->_is_finished);
         EXPECT_EQ(scanner_context->_in_flight_tasks_num, 0);
-        ASSERT_EQ(scanner_context->_pending_tasks.size(), 1);
-        EXPECT_EQ(scanner_context->_pending_tasks.back(), task_a);
+        EXPECT_TRUE(scanner_context->_pending_tasks.empty());
+        EXPECT_TRUE(scan_dependency->ready());
     }
 }
 
