@@ -363,6 +363,7 @@ public class ColumnDefinition {
     public static boolean isEligibleKeyType(DataType type) {
         return !type.isFloatLikeType()
                 && !type.isStringType()
+                && !type.isTimeType()
                 && !type.isArrayType()
                 && !type.isBitmapType()
                 && !type.isHllType()
@@ -395,6 +396,8 @@ public class ColumnDefinition {
             } else if (type.isStructType()) {
                 throw new AnalysisException("Struct can only be used in the non-key column of"
                         + " the duplicate table at present.");
+            } else if (type.isTimeType()) {
+                throw new AnalysisException("Time type is not supported for olap table");
             } else {
                 throw new AnalysisException("Type " + type.toSql() + " can not be used in key column["
                         + getName() + "].");

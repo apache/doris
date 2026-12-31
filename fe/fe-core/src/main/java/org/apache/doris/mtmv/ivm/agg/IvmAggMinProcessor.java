@@ -32,7 +32,11 @@ class IvmAggMinProcessor extends IvmAggExtremalProcessor {
 
     @Override
     public boolean supportsOriginalFunction(AggregateFunction function) {
-        return function instanceof Min;
+        if (!(function instanceof Min)) {
+            return false;
+        }
+        validateSupportedValueType(function);
+        return true;
     }
 
     @Override

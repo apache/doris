@@ -49,6 +49,7 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 
@@ -233,6 +234,15 @@ class IvmUtilTest {
         SlotReference key = new SlotReference("k1", StringType.INSTANCE, false);
         Expression result = IvmUtil.buildRowIdHash(ImmutableList.of(key));
         Assertions.assertInstanceOf(MurmurHash3128.class, result);
+    }
+
+    @Test
+    void testBuildRowIdSingleTimeKeyStillHashes() {
+        // TIMEV2 cannot be stored in an OLAP table, so a single TIMEV2 group key must be hashed to LARGEINT.
+        SlotReference key = new SlotReference("k1", TimeV2Type.SYSTEM_DEFAULT, true);
+        Expression result = IvmUtil.buildRowIdHash(ImmutableList.of(key));
+        Assertions.assertInstanceOf(MurmurHash3128.class, result);
+        Assertions.assertEquals(LargeIntType.INSTANCE, result.getDataType());
     }
 
     @Test
