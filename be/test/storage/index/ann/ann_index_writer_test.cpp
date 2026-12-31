@@ -344,7 +344,7 @@ TEST_F(AnnIndexWriterTest, DistinguishEmptyArraysFromNullElements) {
     EXPECT_EQ(writer._num_rows_in_index_file, 2);
 }
 
-TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
+TEST_F(AnnIndexWriterTest, RejectEmptyArraysBeforeChangingBuffersWhenDisabled) {
     test::set_config(config::enable_ann_index_empty_array, false);
     TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
     writer.set_vector_index(std::make_shared<MockVectorIndex>());
@@ -383,8 +383,7 @@ TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
     EXPECT_EQ(writer._buffered_vectors.size(), 8);
 }
 
-TEST_F(AnnIndexWriterTest, EmptyArraysPreserveRowidsAcrossBatches) {
-    test::set_config(config::enable_ann_index_empty_array, true);
+TEST_F(AnnIndexWriterTest, EmptyArraysPreserveRowidsAcrossBatchesByDefault) {
     TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
     writer.set_vector_index(std::make_shared<MockVectorIndex>());
     const std::vector<float> values {1, 2, 3, 4, 5, 6, 7, 8};
