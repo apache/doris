@@ -170,6 +170,7 @@ final class DeltaLakeDdl {
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
+                    || DeltaKernelCompat.PROTECTION_BOUNDARY.equalsIgnoreCase(key)
                     || key.startsWith("delta.incommittimestampenablement")
                     || key.startsWith("delta.rowtracking.materialized") || key.startsWith("io.unitycatalog.")
                     || key.startsWith("__internal.")) {

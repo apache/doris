@@ -145,6 +145,17 @@ abstract class DeltaLakeWriteTestBase {
         log(version, Map.of("protocol", protocol), Map.of("metaData", metadata));
     }
 
+    Path v2Manifest(long version) throws IOException {
+        Path log = table.resolve("_delta_log");
+        JsonNode pointer = JSON.readTree(Files.readString(log.resolve("_last_checkpoint")));
+        String path = pointer.path("v2Checkpoint").path("path").asText();
+        if (pointer.get("version").asLong() != version || !path.startsWith(String.format("%020d.checkpoint.", version))
+                || !path.matches("[0-9]{20}[.]checkpoint[.][0-9a-f-]{36}[.](json|parquet)")) {
+            throw new IOException("Expected a UUID-named checkpoint for version " + version + ": " + pointer);
+        }
+        return log.resolve(path);
+    }
+
     Path version(long number) {
         return table.resolve("_delta_log").resolve(String.format("%020d.json", number));
     }

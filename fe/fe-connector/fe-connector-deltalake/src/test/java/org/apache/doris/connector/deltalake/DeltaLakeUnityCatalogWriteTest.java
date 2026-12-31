@@ -373,10 +373,15 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
-    @Test
-    void restoreManagedSchemaRecoversRatifiedCommit() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restoreManagedSchemaRecoversRatifiedCommit(boolean checkpoint) throws Exception {
         try (var uc = resolver()) {
-            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+            var request = DeltaLakeDdlTest.table("t");
+            if (checkpoint) {
+                request.properties(Map.of("delta.checkpointInterval", "1"));
+            }
+            uc.createTable(DefaultEngine.create(new Configuration()), request.build());
         }
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
                 var metadata = connector.getMetadata(null)) {
@@ -384,12 +389,19 @@ class DeltaLakeUnityCatalogWriteTest {
             var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
             metadata.addColumn(session, table, new ConnectorColumn("added",
                     org.apache.doris.connector.spi.ConnectorType.of("INT"), "", true, null), null);
+            Path pointer = logFile(1).resolveSibling("_last_checkpoint");
+            if (checkpoint) {
+                Assertions.assertEquals(1, JSON.readTree(Files.readString(pointer)).get("version").asLong());
+            }
             var next = new TestingConnectorSession("restore");
             var current = metadata.getTableHandle(next, "db", "t").orElseThrow();
             conflictAfterRatify.set(true);
             connector.getProcedureOps().execute(next, current, "RESTORE", Map.of("version", "0"), null, List.of());
             Assertions.assertEquals(2, catalogVersion.get());
-            Assertions.assertFalse(Files.exists(logFile(2)));
+            Assertions.assertEquals(checkpoint, Files.exists(logFile(2)));
+            if (checkpoint) {
+                Assertions.assertEquals(2, JSON.readTree(Files.readString(pointer)).get("version").asLong());
+            }
             var read = new TestingConnectorSession("after-restore");
             var restored = metadata.getTableHandle(read, "db", "t").orElseThrow();
             Assertions.assertFalse(metadata.getColumnHandles(read, restored).containsKey("added"));
@@ -1169,6 +1181,44 @@ class DeltaLakeUnityCatalogWriteTest {
                 Assertions.assertEquals(!"rival409".equals(mode), actual.contains("\"remove\""));
                 Assertions.assertEquals(!"rival409".equals(mode), actual.contains("\"operation\":\"DELETE\""));
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publishedManagedCommitCreatesCheckpoint(boolean recover) throws Exception {
+        var engine = DefaultEngine.create(new Configuration());
+        try (var uc = resolver();
+                var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            var creation = uc.createTable(engine, DeltaLakeDdlTest.table("t")
+                    .properties(Map.of("delta.checkpointInterval", "1")).build()).orElseThrow();
+            conflictAfterRatify.set(recover);
+            appendManaged(connector, 1, false, false);
+            Assertions.assertTrue(Files.isRegularFile(logFile(1)));
+            Path log = logFile(1).getParent();
+            JsonNode pointer = JSON.readTree(Files.readString(log.resolve("_last_checkpoint")));
+            Assertions.assertEquals(1, pointer.get("version").asLong());
+            Assertions.assertEquals(1, pointer.get("numOfAddFiles").asLong());
+            Assertions.assertTrue(Files.isRegularFile(log.resolve(pointer.at("/v2Checkpoint/path").asText())));
+            var snapshot = uc.managedWriteSnapshot(engine, "db", "t", creation.reference(), Optional.empty(), c -> c);
+            Assertions.assertEquals(Optional.of(1L), snapshot.getLogSegment().getCheckpointVersionOpt());
+
+            var session = new TestingConnectorSession("e-f");
+            try (var metadata = connector.getMetadata(session)) {
+                var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                metadata.validateRowLevelDmlMode(session, handle, WriteOperation.DELETE);
+                String binding = connector.getWritePlanProvider().getWriteMetadataIdentity(session, handle);
+                conflictAfterRatify.set(recover);
+                var rows = metadata.deleteUsingMetadata(session, handle,
+                        Optional.of(ConnectorLiteral.ofBoolean(true)), binding, () -> false);
+                Assertions.assertEquals(1, rows.orElseThrow());
+            }
+            Assertions.assertTrue(Files.isRegularFile(logFile(2)));
+            pointer = JSON.readTree(Files.readString(log.resolve("_last_checkpoint")));
+            Assertions.assertEquals(2, pointer.get("version").asLong());
+            Assertions.assertEquals(0, pointer.get("numOfAddFiles").asLong());
+            snapshot = uc.managedWriteSnapshot(engine, "db", "t", creation.reference(), Optional.empty(), c -> c);
+            Assertions.assertEquals(Optional.of(2L), snapshot.getLogSegment().getCheckpointVersionOpt());
         }
     }
 

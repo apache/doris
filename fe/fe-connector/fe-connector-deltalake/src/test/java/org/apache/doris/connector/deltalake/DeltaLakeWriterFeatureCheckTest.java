@@ -47,7 +47,8 @@ class DeltaLakeWriterFeatureCheckTest {
                 "v2Checkpoint", "deletionVectors", "changeDataFeed", "vacuumProtocolCheck", "appendOnly",
                 "rowTracking", "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
                 "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
-                "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns");
+                "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns",
+                "checkpointProtection");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DeltaKernelCompat.checkWriterFeatures(protocol(writerFeatures), metadata, DeltaLakeCatalogType.FILESYSTEM);
         // Older protocols implicitly support features such as generated columns without actually using them.
@@ -69,8 +70,7 @@ class DeltaLakeWriterFeatureCheckTest {
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
         Set<String> unsupported = Set.of("icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
-                "futureWriterFeature");
+                "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(protocol(unsupported), metadata, DeltaLakeCatalogType.UC));
@@ -153,6 +153,20 @@ class DeltaLakeWriterFeatureCheckTest {
         Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
                 protocol(Set.of("invariants")), metadata(onlyGenerated, Map.of()), DeltaLakeCatalogType.FILESYSTEM));
         Assertions.assertTrue(error.getMessage().contains("identityColumns"));
+    }
+
+    @Test
+    void checkpointProtectionRequiresAValidBoundaryAndFeature() {
+        var protectedTable = protocol(Set.of("checkpointProtection"));
+        for (String invalid : List.of("-1", "1.5", "not-a-number")) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                    protectedTable, metadata(NOT_NULL, Map.of(DeltaKernelCompat.PROTECTION_BOUNDARY, invalid)),
+                    DeltaLakeCatalogType.FILESYSTEM));
+        }
+        var metadata = metadata(NOT_NULL, Map.of(DeltaKernelCompat.PROTECTION_BOUNDARY, "7"));
+        DeltaKernelCompat.checkWriterFeatures(protectedTable, metadata, DeltaLakeCatalogType.FILESYSTEM);
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                protocol(Set.of()), metadata, DeltaLakeCatalogType.FILESYSTEM));
     }
 
     @Test

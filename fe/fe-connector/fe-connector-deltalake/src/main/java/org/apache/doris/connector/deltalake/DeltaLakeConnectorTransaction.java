@@ -562,7 +562,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
             boolean forceFullCrc = rowChanges != null
                     || (optimizeRemovals != null && optimizeRemovals.numDeletionVectorsRemoved() > 0L);
             if (publish(result.getVersion())) {
-                DeltaKernelCompat.runCommitHooks(storage.engine(), base.getPath(), result, forceFullCrc);
+                DeltaKernelCompat.runCommitHooks(storage.engine(), base.getPath(), base.getProtocol(), result,
+                        forceFullCrc);
             }
             return;
         }

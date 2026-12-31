@@ -237,7 +237,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void removesAnActiveSidecarFileWithItsStructuredStatsAndWritesAClassicCheckpoint() throws Exception {
+    void removesAnActiveSidecarFileWithItsStructuredStatsAndWritesAV2Checkpoint() throws Exception {
         create(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.checkpointPolicy", "v2",
                 "delta.checkpointInterval", "2"));
         var writer = txn(latest(), "c-d");
@@ -279,7 +279,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         JsonNode remove = actions(2, "remove").get(0);
         Assertions.assertEquals(add.get("path"), remove.get("path"));
         Assertions.assertEquals(JSON.valueToTree(stats), JSON.readTree(remove.path("stats").asText()));
-        Assertions.assertTrue(Files.isRegularFile(table.resolve("_delta_log/00000000000000000002.checkpoint.parquet")));
+        Assertions.assertTrue(Files.isRegularFile(v2Manifest(2)));
         Assertions.assertEquals(2, latest().getVersion());
     }
 
@@ -394,6 +394,8 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
             schema = DATA.add("auto", LongType.LONG, true, FieldMetadata.builder()
                     .putLong("delta.identity.start", 1).putLong("delta.identity.step", 1)
                     .putBoolean("delta.identity.allowExplicitInsert", false).build());
+        } else if ("checkpointProtection".equals(feature)) {
+            properties = Map.of("delta.requireCheckpointProtectionBeforeVersion", "-1");
         } else if ("allowColumnDefaults".equals(feature)) {
             schema = DATA.add("extra", LongType.LONG, true, FieldMetadata.builder()
                     .putString("CURRENT_DEFAULT", "unsupported_remote_function()").build());

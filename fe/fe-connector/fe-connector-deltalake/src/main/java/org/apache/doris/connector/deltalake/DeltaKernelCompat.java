@@ -49,6 +49,7 @@ import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.MapValue;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
+import io.delta.kernel.defaults.internal.data.DefaultRowBasedColumnarBatch;
 import io.delta.kernel.defaults.internal.data.vector.DefaultGenericVector;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.exceptions.CommitStateUnknownException;
@@ -73,7 +74,11 @@ import io.delta.kernel.internal.actions.DomainMetadata;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.actions.RemoveFile;
+import io.delta.kernel.internal.actions.SetTransaction;
 import io.delta.kernel.internal.actions.SingleAction;
+import io.delta.kernel.internal.checkpoints.CheckpointMetadataAction;
+import io.delta.kernel.internal.checkpoints.Checkpointer;
+import io.delta.kernel.internal.checkpoints.SidecarFile;
 import io.delta.kernel.internal.checksum.CRCInfo;
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter;
 import io.delta.kernel.internal.data.DelegateRow;
@@ -153,6 +158,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -189,6 +195,7 @@ final class DeltaKernelCompat {
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     static final String ENGINE_INFO = "Apache Doris";
     private static final String GLOBAL_ROW_ID_PREFIX = "__DORIS_GLOBAL_ROWID_COL__";
+    static final String PROTECTION_BOUNDARY = "delta.requireCheckpointProtectionBeforeVersion";
     private static final int MAX_ALTER_RETRIES = 3;
     private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
 
@@ -452,7 +459,7 @@ final class DeltaKernelCompat {
             try {
                 TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
                 if (!target.managed() || publishAlter(target, result.getVersion())) {
-                    runCommitHooks(engine, tablePath, result);
+                    runCommitHooks(engine, tablePath, transaction.getProtocol(), result, false);
                 }
                 return;
             } catch (Throwable problem) {
@@ -664,7 +671,7 @@ final class DeltaKernelCompat {
     private static void commitDdl(Engine engine, TransactionImpl transaction, DeltaLakeCommitReceipt.Guard guard) {
         try {
             TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
-            runCommitHooks(engine, transaction.getDataPath().toString(), result);
+            runCommitHooks(engine, transaction.getDataPath().toString(), transaction.getProtocol(), result, false);
         } catch (Throwable problem) {
             if (guard.confirmedWinner >= 0) {
                 // UC CREATE has been ratified by the receipt source; publish/checksum remain post-commit work.
@@ -716,7 +723,7 @@ final class DeltaKernelCompat {
         try {
             if (published) {
                 recoveredCommitHooks(engine, transaction.getDataPath().toString(),
-                        preparedMetadata(transaction, null), version);
+                        transaction.getProtocol(), preparedMetadata(transaction, null), version);
             }
         } catch (Throwable hook) {
             LOG.warn("Failed post-commit work for recovered Delta DDL version {}", version, hook);
@@ -1104,6 +1111,10 @@ final class DeltaKernelCompat {
             config.put(maxId, Long.toString(Math.max(Long.parseLong(previous.getOrDefault(maxId, "0")),
                     Long.parseLong(config.getOrDefault(maxId, "0")))));
         }
+        if (previous.containsKey(PROTECTION_BOUNDARY)) {
+            config.put(PROTECTION_BOUNDARY, Long.toString(Math.max(Long.parseLong(previous.get(PROTECTION_BOUNDARY)),
+                    Long.parseLong(config.getOrDefault(PROTECTION_BOUNDARY, "0")))));
+        }
         if (TableConfig.IN_COMMIT_TIMESTAMPS_ENABLED.fromMetadata(latest.getMetadata())) {
             for (String key : List.of(TableConfig.IN_COMMIT_TIMESTAMPS_ENABLED.getKey(),
                     TableConfig.IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION.getKey(),
@@ -1275,7 +1286,7 @@ final class DeltaKernelCompat {
         try (var pending = CloseableIterable.inMemoryIterable(Utils.toCloseableIterator(actions.iterator()))) {
             TransactionCommitResult result = txn.commit(engine, pending);
             if (!destination.managed() || publishAlter(destination, result.getVersion())) {
-                runCommitHooks(engine, destination.path(), result, true);
+                runCommitHooks(engine, destination.path(), txn.getProtocol(), result, true);
             }
         } catch (Throwable failure) {
             if (guard.confirmedWinner >= 0) {
@@ -1976,7 +1987,259 @@ final class DeltaKernelCompat {
         return result;
     }
 
-    private static StructType checkpointStatsSchema(StructType schema) {
+    static final StructType V2_MANIFEST = new StructType()
+            .add("checkpointMetadata", CheckpointMetadataAction.FULL_SCHEMA)
+            .add("protocol", Protocol.FULL_SCHEMA)
+            .add("metaData", Metadata.FULL_SCHEMA)
+            .add("txn", SetTransaction.FULL_SCHEMA)
+            .add("domainMetadata", DomainMetadata.FULL_SCHEMA)
+            .add("sidecar", SidecarFile.READ_SCHEMA);
+    private static final StructType LAST_CHECKPOINT = new StructType()
+            .add("version", LongType.LONG).add("size", LongType.LONG).add("sizeInBytes", LongType.LONG)
+            .add("numOfAddFiles", LongType.LONG).add("v2Checkpoint", SidecarFile.READ_SCHEMA);
+
+    static void writeCheckpointManifest(Engine engine, String path, ColumnarBatch manifest, CheckpointInput input)
+            throws IOException {
+        // Spark inspects the top-level Parquet add schema when choosing a stats decoder, even
+        // with sidecars. Keep both file columns typed but null here. Only sidecars hold files.
+        StructType schema = V2_MANIFEST.add(input.output.get("add")).add(input.output.get("remove"));
+        ColumnarBatch projected = projectCheckpoint(manifest, schema);
+        engine.getParquetHandler().writeParquetFileAtomically(path,
+                Utils.singletonCloseableIterator(new FilteredColumnarBatch(projected, Optional.empty())));
+    }
+
+    private static ColumnarBatch projectCheckpoint(ColumnarBatch data, StructType schema) {
+        ColumnVector[] vectors = new ColumnVector[schema.length()];
+        for (int i = 0; i < schema.length(); i++) {
+            StructField field = schema.at(i);
+            int index = data.getSchema().indexOf(field.getName());
+            vectors[i] = index < 0
+                    ? DefaultGenericVector.fromArray(field.getDataType(), new Object[data.getSize()])
+                    : data.getColumnVector(index);
+        }
+        return new DefaultColumnarBatch(data.getSize(), schema, vectors);
+    }
+
+    static void validateCheckpoint(Snapshot snapshot, boolean v2) {
+        Protocol protocol = snapshot.getProtocol();
+        TableFeatures.validateKernelCanReadTheTable(protocol, snapshot.getPath());
+        // Validate the exact checkpoint version, including when another writer has since dropped a feature.
+        validateDdl(snapshot.getPath(), protocol, snapshot.getMetadata(), TableFeatures.isCatalogManagedSupported(
+                protocol) ? DeltaLakeCatalogType.UC : DeltaLakeCatalogType.FILESYSTEM);
+        if (v2 && (!protocol.getReaderFeatures().contains("v2Checkpoint")
+                || !protocol.getWriterFeatures().contains("v2Checkpoint")
+                || protocol.getMinReaderVersion() != 3 || protocol.getMinWriterVersion() != 7)) {
+            throw new DorisConnectorException("Delta V2 requires the v2Checkpoint reader and writer feature");
+        }
+    }
+
+    static Row checkpointAction(String name, Row action) {
+        return new GenericRow(V2_MANIFEST, Map.of(V2_MANIFEST.indexOf(name), action));
+    }
+
+    static Row sidecarReference(String name, FileStatus file) {
+        return new SidecarFile(name, file.getSize(), file.getModificationTime()).toRow();
+    }
+
+    static Row checkpointMetadata(long version, long files, long bytes, long adds) {
+        return checkpointAction("checkpointMetadata", new CheckpointMetadataAction(version, Map.of(
+                "sidecarNumActions", Long.toString(files), "sidecarSizeInBytes", Long.toString(bytes),
+                "numOfAddFiles", Long.toString(adds))).toRow());
+    }
+
+    static void publishCheckpointPointer(Engine engine, Snapshot snapshot, String name,
+            FileStatus manifest, long actions, long bytes, long adds) throws IOException {
+        Path log = snapshot.getLogPath();
+        var pointer = new Checkpointer(log).readLastCheckpointFile(engine);
+        if (pointer.isPresent() && pointer.get().version >= snapshot.getVersion()) {
+            return;
+        }
+        Map<Integer, Object> fields = new HashMap<>();
+        fields.put(0, snapshot.getVersion());
+        fields.put(1, actions);
+        fields.put(2, Math.addExact(manifest.getSize(), bytes));
+        fields.put(3, adds);
+        if (name != null) {
+            fields.put(4, sidecarReference(name, manifest));
+        }
+        Row row = new GenericRow(LAST_CHECKPOINT, fields);
+        engine.getJsonHandler().writeJsonFileAtomically(new Path(log, "_last_checkpoint").toString(),
+                Utils.singletonCloseableIterator(row), true);
+    }
+
+    /** Reconcile the log newest first. Only the suffix after the preceding checkpoint needs a file set. */
+    static final class CheckpointInput implements CloseableIterator<FilteredColumnarBatch> {
+        private static final StructType REMOVE = new StructType(RemoveFile.FULL_SCHEMA.fields().stream()
+                .filter(field -> !"stats".equals(field.getName()) && !"tags".equals(field.getName())).toList());
+        private final ActionsIterator actions;
+        private final long minDeletionTime;
+        private final Optional<Long> minTransactionTime;
+        private final Set<String> transactions = new HashSet<>();
+        private final Set<UniqueFileActionTuple> changed = new HashSet<>();
+        private final DeltaLakeCheckpointStats stats;
+        private final StructType output;
+        private final List<Row> manifest;
+        private FilteredColumnarBatch pending;
+        private int selected;
+        private long adds;
+        private long files;
+
+        CheckpointInput(Engine engine, Snapshot snapshot, List<Row> manifest) throws IOException {
+            this.manifest = manifest;
+            Metadata metadata = snapshot.getMetadata();
+            long now = System.currentTimeMillis();
+            minDeletionTime = now - deletedFileRetentionMillis(snapshot.getTableProperties());
+            minTransactionTime = TableConfig.SET_TRANSACTION_RETENTION.fromMetadata(metadata)
+                    .map(retention -> now - retention);
+            manifest.add(checkpointAction("protocol", snapshot.getProtocol().toRow()));
+            manifest.add(checkpointAction("metaData", metadata.toRow()));
+            ((SnapshotImpl) snapshot).getActiveDomainMetadataMap().values().stream()
+                    .filter(domain -> !domain.isRemoved())
+                    .forEach(domain -> manifest.add(checkpointAction("domainMetadata", domain.toRow())));
+
+            LogSegment segment = snapshot.getLogSegment();
+            StructType add = CLUSTERED_FILE;
+            boolean json = TableConfig.CHECKPOINT_WRITE_STATS_AS_JSON.fromMetadata(metadata);
+            boolean structured = TableConfig.CHECKPOINT_WRITE_STATS_AS_STRUCT.fromMetadata(metadata);
+            if ((json || structured) && segment.getCheckpointVersionOpt().isPresent()) {
+                // Read stats_parsed using the old physical types, then reproject it to the current schema.
+                add = add.add("stats_parsed", checkpointStatsSchema(checkpointSchema(engine, segment)));
+            }
+            stats = new DeltaLakeCheckpointStats(snapshot, add, json, structured);
+            output = new StructType().add("add", stats.schema()).add("remove", REMOVE);
+            StructType projection = new StructType().add("add", add).add("remove", REMOVE)
+                    .add("txn", SetTransaction.FULL_SCHEMA);
+            actions = new ActionsIterator(engine, segment.allLogFilesReversed(), projection, Optional.empty());
+        }
+
+        long addCount() {
+            return adds;
+        }
+
+        long fileCount() {
+            return files;
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (pending == null && actions.hasNext()) {
+                filter(actions.next());
+            }
+            return pending != null;
+        }
+
+        private void filter(ActionWrapper action) {
+            ColumnarBatch batch = action.getColumnarBatch();
+            ColumnVector add = batch.getColumnVector(0);
+            ColumnVector remove = batch.getColumnVector(1);
+            ColumnVector txn = batch.getColumnVector(2);
+            ColumnVector addPath = add.getChild(CLUSTERED_FILE.indexOf("path"));
+            ColumnVector addDv = add.getChild(CLUSTERED_FILE.indexOf("deletionVector"));
+            ColumnVector removePath = remove.getChild(REMOVE.indexOf("path"));
+            ColumnVector removeDv = remove.getChild(REMOVE.indexOf("deletionVector"));
+            ColumnVector removedAt = remove.getChild(REMOVE.indexOf("deletionTimestamp"));
+            int size = batch.getSize();
+            Object[] keep = new Object[size];
+            selected = 0;
+            for (int i = 0; i < size; i++) {
+                keep[i] = false;
+                if (!txn.isNullAt(i)) {
+                    SetTransaction id = SetTransaction.fromColumnVector(txn, i);
+                    if (transactions.add(id.getAppId()) && (minTransactionTime.isEmpty()
+                            || id.getLastUpdated().orElse(Long.MIN_VALUE) >= minTransactionTime.get())) {
+                        manifest.add(checkpointAction("txn", id.toRow()));
+                    }
+                    continue;
+                }
+                boolean adding = !add.isNullAt(i);
+                if (!adding && remove.isNullAt(i)) {
+                    continue;
+                }
+                UniqueFileActionTuple key = adding ? LogReplayUtils.getUniqueFileAction(addPath, addDv, i)
+                        : LogReplayUtils.getUniqueFileAction(removePath, removeDv, i);
+                // Even an expired tombstone must suppress the matching older AddFile.
+                if (action.isFromCheckpoint() ? changed.contains(key) : !changed.add(key)) {
+                    continue;
+                }
+                if (adding) {
+                    adds++;
+                } else if (!removedAt.isNullAt(i) && removedAt.getLong(i) <= minDeletionTime) {
+                    continue;
+                }
+                keep[i] = true;
+                selected++;
+            }
+            if (selected != 0) {
+                ColumnVector selection = DefaultGenericVector.fromArray(BooleanType.BOOLEAN, keep);
+                ColumnVector[] data = {stats.project(add, selection), remove};
+                pending = new FilteredColumnarBatch(new DefaultColumnarBatch(size, output, data),
+                        Optional.of(selection));
+            }
+        }
+
+        @Override
+        public FilteredColumnarBatch next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            FilteredColumnarBatch result = pending;
+            pending = null;
+            files += selected;
+            return result;
+        }
+
+        @Override
+        public void close() throws IOException {
+            actions.close();
+        }
+    }
+
+    // Classic policy still applies to tables with engine-validated row expressions. Kernel's ordinary
+    // checkpoint path rejects these writer features even though no new data rows are produced.
+    static void writeClassicCheckpoint(Engine engine, Snapshot snapshot) throws IOException {
+        validateCheckpoint(snapshot, false);
+        String path = FileNames.checkpointFileSingular(snapshot.getLogPath(), snapshot.getVersion()).toString();
+        List<Row> metadata = new ArrayList<>();
+        CheckpointInput input = new CheckpointInput(engine, snapshot, metadata);
+        StructType schema = input.output.add("protocol", Protocol.FULL_SCHEMA).add("metaData", Metadata.FULL_SCHEMA)
+                .add("txn", SetTransaction.FULL_SCHEMA).add("domainMetadata", DomainMetadata.FULL_SCHEMA);
+        try (var batches = new CloseableIterator<FilteredColumnarBatch>() {
+            private boolean finished;
+
+            @Override
+            public boolean hasNext() {
+                return !finished;
+            }
+
+            @Override
+            public FilteredColumnarBatch next() {
+                if (finished) {
+                    throw new NoSuchElementException();
+                }
+                FilteredColumnarBatch batch;
+                if (input.hasNext()) {
+                    batch = input.next();
+                } else {
+                    batch = new FilteredColumnarBatch(new DefaultRowBasedColumnarBatch(V2_MANIFEST, metadata),
+                            Optional.empty());
+                    finished = true;
+                }
+                return new FilteredColumnarBatch(projectCheckpoint(batch.getData(), schema),
+                        batch.getSelectionVector());
+            }
+
+            @Override
+            public void close() throws IOException {
+                input.close();
+            }
+        }) {
+            engine.getParquetHandler().writeParquetFileAtomically(path, batches);
+        }
+        publishCheckpointPointer(engine, snapshot, null, engine.getFileSystemClient().getFileStatus(path),
+                input.fileCount() + metadata.size(), 0, input.addCount());
+    }
+
+    static StructType checkpointStatsSchema(StructType schema) {
         StructType bounds = checkpointStatsFields(schema, false);
         StructType stats = new StructType().add("numRecords", LongType.LONG);
         if (bounds.length() > 0) {
@@ -2005,7 +2268,7 @@ final class DeltaKernelCompat {
         return fields;
     }
 
-    private static Map<String, Object> statsObject(ColumnVector vector, int row) {
+    static Map<String, Object> statsObject(ColumnVector vector, int row) {
         Map<String, Object> values = new LinkedHashMap<>();
         StructType schema = (StructType) vector.getDataType();
         for (int i = 0; i < schema.length(); i++) {
@@ -2367,43 +2630,63 @@ final class DeltaKernelCompat {
     }
 
     static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {
-        recoveredCommitHooks(engine, base.getPath(), base.getMetadata(), version);
+        recoveredCommitHooks(engine, base.getPath(), base.getProtocol(), base.getMetadata(), version);
     }
 
-    private static void recoveredCommitHooks(Engine engine, String path, Metadata metadata, long version) {
+    private static void recoveredCommitHooks(Engine engine, String path, Protocol protocol, Metadata metadata,
+            long version) {
         Path tablePath = new Path(path);
         int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(metadata);
         if (version > 0 && version % interval == 0) {
-            runHook(engine, new CheckpointHook(tablePath, version), version, tablePath);
+            runHook(engine, new CheckpointHook(tablePath, version), version, tablePath, protocol);
         }
-        runHook(engine, new ChecksumFullHook(tablePath, version), version, tablePath);
+        runHook(engine, new ChecksumFullHook(tablePath, version), version, tablePath, protocol);
     }
 
-    static void runCommitHooks(Engine engine, String path, TransactionCommitResult result) {
-        runCommitHooks(engine, path, result, false);
-    }
-
-    static void runCommitHooks(Engine engine, String path, TransactionCommitResult result, boolean forceFullChecksum) {
+    static void runCommitHooks(Engine engine, String path, Protocol protocol, TransactionCommitResult result,
+            boolean forceFullChecksum) {
         for (PostCommitHook hook : result.getPostCommitHooks()) {
             if (forceFullChecksum && (hook.getType() == PostCommitHook.PostCommitHookType.CHECKSUM_SIMPLE
                     || hook.getType() == PostCommitHook.PostCommitHookType.CHECKSUM_FULL)) {
                 continue;
             }
-            runHook(engine, hook, result.getVersion(), new Path(path));
+            runHook(engine, hook, result.getVersion(), new Path(path), protocol);
         }
         if (forceFullChecksum) {
             // A DV replacement changes deleted-record metrics even when file count and bytes are unchanged.
             Path table = new Path(path);
-            runHook(engine, new ChecksumFullHook(table, result.getVersion()), result.getVersion(), table);
+            runHook(engine, new ChecksumFullHook(table, result.getVersion()), result.getVersion(), table, protocol);
         }
     }
 
-    private static void runHook(Engine engine, PostCommitHook hook, long version, Path path) {
+    private static void runHook(Engine engine, PostCommitHook hook, long version, Path path, Protocol protocol) {
         try {
-            if (hook.getType() == PostCommitHook.PostCommitHookType.CHECKPOINT) {
-                engine = new DeltaCheckpointEngine(engine);
+            if (hook instanceof CheckpointHook) {
+                var builder = TableManager.loadSnapshot(path.toString()).atVersion(version);
+                // Managed hooks run only after ratification and publication through this version.
+                // atVersion selects a snapshot, but does not supply Kernel's required catalog fence.
+                if (TableFeatures.isCatalogManagedSupported(protocol)) {
+                    builder.withMaxCatalogVersion(version);
+                }
+                Snapshot snapshot = builder.build(engine);
+                if (snapshot.getLogSegment().getCheckpointVersionOpt().orElse(-1L) == version) {
+                    return;
+                }
+                if ("v2".equals(TableConfig.CHECKPOINT_POLICY.fromMetadata(snapshot.getMetadata()))) {
+                    DeltaLakeV2Checkpoint.write(engine, snapshot);
+                } else if (DeltaLakeWriteRules.required(snapshot)
+                        || TableConfig.CHECKPOINT_WRITE_STATS_AS_STRUCT.fromMetadata(snapshot.getMetadata())
+                        || !TableConfig.CHECKPOINT_WRITE_STATS_AS_JSON.fromMetadata(snapshot.getMetadata())) {
+                    writeClassicCheckpoint(engine, snapshot);
+                } else {
+                    validateCheckpoint(snapshot, false);
+                    // Kernel replays the projected AddFile schema directly into classic checkpoints.
+                    Checkpointer.checkpoint(new DeltaCheckpointEngine(engine),
+                            System::currentTimeMillis, (SnapshotImpl) snapshot);
+                }
+            } else {
+                hook.threadSafeInvoke(engine);
             }
-            hook.threadSafeInvoke(engine);
         } catch (IOException | RuntimeException e) {
             LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(), version, path, e);
         }
@@ -2806,6 +3089,19 @@ final class DeltaKernelCompat {
     }
 
     static void checkWriterFeatures(Protocol protocol, Metadata metadata, DeltaLakeCatalogType catalogType) {
+        String boundary = metadata.getConfiguration().get(PROTECTION_BOUNDARY);
+        if (boundary != null) {
+            try {
+                if (Long.parseLong(boundary) < 0 || protocol.getMinWriterVersion() != 7
+                        || !protocol.getWriterFeatures().contains("checkpointProtection")) {
+                    throw new DorisConnectorException("Invalid Delta checkpointProtection boundary for "
+                            + metadata.getId());
+                }
+            } catch (NumberFormatException e) {
+                throw new DorisConnectorException("Invalid Delta checkpointProtection boundary for "
+                        + metadata.getId(), e);
+            }
+        }
         // Read raw feature names so future features reach the connector's fail-closed diagnostic.
         DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
                 protocol.getWriterFeatures(), !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty(),

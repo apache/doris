@@ -344,7 +344,7 @@ class DeltaLakeTransactionTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void mappedAppendWithV2PolicyPublishesClassicCheckpointAndPhysicalPartition() throws Exception {
+    void mappedAppendWithV2PolicyPublishesV2CheckpointAndPhysicalPartition() throws Exception {
         var struct = DATA.add("part", StringType.STRING);
         DeltaKernelCompat.createTable(runtime.engine, location, struct,
                 DataLayoutSpec.partitioned(List.of(new Column("part"))),
@@ -359,7 +359,7 @@ class DeltaLakeTransactionTest extends DeltaLakeWriteTestBase {
         String physical = latest().getSchema().get("part").getMetadata().getString("delta.columnMapping.physicalName");
         String commit = Files.readString(table.resolve("_delta_log/00000000000000000002.json"));
         Assertions.assertTrue(commit.contains("\"" + physical + "\":\"v\""), commit);
-        Assertions.assertTrue(Files.isRegularFile(table.resolve("_delta_log/00000000000000000002.checkpoint.parquet")));
+        Assertions.assertTrue(Files.isRegularFile(v2Manifest(2)));
         Assertions.assertTrue(Files.isRegularFile(table.resolve("_delta_log/00000000000000000002.crc")));
         Assertions.assertEquals(2, latest().getVersion());
     }

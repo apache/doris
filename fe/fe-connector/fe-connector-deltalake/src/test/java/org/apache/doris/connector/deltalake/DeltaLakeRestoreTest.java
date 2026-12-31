@@ -65,6 +65,32 @@ class DeltaLakeRestoreTest extends DeltaLakeWriteTestBase {
                 "dataChange", true, "modificationTime", 7L, "tags", Map.of("tag", "preserved")));
     }
 
+    @Test
+    void restoresExistingCheckAndKeepsItsWriterFeature() throws Exception {
+        setupTable(Map.of());
+        addRemoteCheck(1, "id > 0");
+        log(2, Map.of("metaData", actions(0, "metaData").get(0)));
+        Assertions.assertFalse(latest().getTableProperties().containsKey("delta.constraints.valid"));
+        restore(1);
+        Assertions.assertEquals(3L, latest().getVersion());
+        Assertions.assertEquals("id > 0", latest().getTableProperties().get("delta.constraints.valid"));
+        Assertions.assertTrue(DeltaLakeWriteRules.required(latest()));
+        DeltaKernelCompat.validateAppend(latest());
+    }
+
+    @Test
+    void restoreCannotRollBackCheckpointProtection() throws Exception {
+        Snapshot target = setupTable(Map.of("delta.feature.checkpointProtection", "supported"));
+        ObjectNode metadata = (ObjectNode) actions(0, "metaData").get(0);
+        ((ObjectNode) metadata.get("configuration")).put("delta.requireCheckpointProtectionBeforeVersion", "1");
+        log(1, Map.of("metaData", metadata));
+        Snapshot head = latest();
+        var restored = DeltaKernelCompat.restoreMetadata(head, target, head.getProtocol());
+        Assertions.assertEquals("1", restored.getConfiguration().get("delta.requireCheckpointProtectionBeforeVersion"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeDdl.validatedProperties(
+                Map.of("delta.requireCheckpointProtectionBeforeVersion", "0")));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"name", "id"})
     void restoresNoneWithoutReusingMappingIds(String mode) throws Exception {
