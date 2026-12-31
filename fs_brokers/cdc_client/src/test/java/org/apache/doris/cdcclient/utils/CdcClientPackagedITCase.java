@@ -21,6 +21,7 @@ import org.apache.doris.cdcclient.CdcClientApplication;
 import org.apache.doris.cdcclient.common.Env;
 
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
+import org.apache.flink.cdc.connectors.mysql.source.utils.ObjectUtils;
 import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffset;
 
 import org.apache.commons.codec.digest.DigestUtils;
@@ -150,6 +151,8 @@ class CdcClientPackagedITCase {
             if ("mysql".equals(args[0])) {
                 // Only the Flink CDC copy provides the constructor used when opening a reader.
                 MySqlConnectionConfiguration.class.getConstructor(Configuration.class, Properties.class);
+                require(Integer.valueOf(2003).equals(ObjectUtils.plus((short) 2001, 2)),
+                        "MySQL splitter must use the patched YEAR arithmetic");
                 var config = new MySqlSourceConfigFactory()
                         .hostname("127.0.0.1").username("test").password("test")
                         .databaseList("test").tableList("test.orders").createConfig(0);
