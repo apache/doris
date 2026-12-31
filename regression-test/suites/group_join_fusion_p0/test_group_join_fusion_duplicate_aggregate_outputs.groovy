@@ -33,24 +33,35 @@ suite("test_group_join_fusion_duplicate_aggregate_outputs") {
     sql "SET enable_force_spill = false"
     sql "SET enable_sql_cache = false"
 
-    // Read both aliases with a different aggregate between them. The FE unit test also
-    // pins the physical plan where the two arguments only become equal during inlining.
-    def query = """
-        SELECT k, SUM(x) AS sx, COUNT(*) AS cnt, SUM(y) AS sy
-        FROM (
-            SELECT l.k, l.v + r.v AS x, l.v + r.v AS y
-            FROM gj_duplicate_left l JOIN [shuffle] gj_duplicate_right r ON l.k = r.k
-        ) joined
-        GROUP BY k
-        ORDER BY k
-        """
+    // Keep COUNT between the two sums so a misplaced output slot changes the result.
+    def checkAliases = { String input, boolean expectFusion ->
+        def query = """
+            SELECT k, SUM(x) AS sx, COUNT(*) AS cnt, SUM(y) AS sy
+            FROM (
+                SELECT l.k, ${input} AS x, ${input} AS y
+                FROM gj_duplicate_left l JOIN [shuffle] gj_duplicate_right r ON l.k = r.k
+            ) joined
+            GROUP BY k
+            ORDER BY k
+            """
 
-    sql "SET experimental_enable_group_join_fusion = false"
-    def reference = sql query
-    sql "SET experimental_enable_group_join_fusion = true"
-    explain {
-        sql query
-        contains "VGROUP JOIN"
+        sql "SET experimental_enable_group_join_fusion = false"
+        def reference = sql query
+        sql "SET experimental_enable_group_join_fusion = true"
+        explain {
+            sql query
+            if (expectFusion) {
+                contains "VGROUP JOIN"
+            } else {
+                contains "VHASH JOIN"
+                contains "VAGGREGATE"
+                notContains "VGROUP JOIN"
+            }
+        }
+        assertEquals(reference, sql(query))
     }
-    assertEquals(reference, sql(query))
+
+    // Raw aliases can be inlined. Keep the projection for a shared calculation.
+    checkAliases("l.v", true)
+    checkAliases("l.v + r.v", false)
 }

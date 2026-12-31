@@ -15,24 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Regression for GroupJoin fusion + two-argument (binary) aggregate functions.
-//
-// Binary aggregates such as COVAR_SAMP(r.v, r.ts) / CORR(r.v, r.ts) take their
-// two arguments from the joined (build) side. When several such aggregates share
-// the same argument columns, Nereids hoists the implicit type-coercion casts
-// (BIGINT/INT -> DOUBLE) into a Project placed between the aggregate and the
-// join, and rewrites the aggregate arguments to reference the Project's freshly
-// computed slots. The GroupJoin fusion path unwraps that Project and translates
-// the aggregate arguments against the join children, where those slots do not
-// exist, so argument translation produced null children and fragment
-// serialization aborted with
-//   NullPointerException: Cannot read field "type" because the return value of
-//   "java.util.ArrayList.get(int)" is null
-// inside GroupJoinNode.toThrift.
-//
-// Join-based GroupJoin inlines the deterministic casts into the aggregate arguments,
-// resolving their inputs to the join children. Both binary and single-argument aggregates
-// should fuse and return the reference results.
+// COVAR_SAMP and CORR share implicit casts to DOUBLE. Aggregate CSE moves those
+// casts into a Project above the join. Dropping the Project used to leave the
+// aggregates with unresolved slots and cause an NPE in GroupJoinNode.toThrift.
 suite("test_group_join_fusion_binary_agg") {
     sql "DROP TABLE IF EXISTS gj_binagg_left"
     sql "DROP TABLE IF EXISTS gj_binagg_right"
@@ -79,6 +64,9 @@ suite("test_group_join_fusion_binary_agg") {
     // no sql cache so the run always exercises the same execution path.
     sql "SET runtime_filter_mode = 'OFF'"
     sql "SET enable_sql_cache = false"
+    sql "SET agg_phase = 1"
+    sql "SET eager_aggregation_mode = -1"
+    sql "SET enable_aggregate_cse = true"
     // P0 randomizes both spill flags. Either one disables GroupJoin fusion.
     sql "SET enable_spill = false"
     sql "SET enable_force_spill = false"
@@ -106,19 +94,25 @@ suite("test_group_join_fusion_binary_agg") {
 
     sql "SET experimental_enable_group_join_fusion = true"
 
-    // Join-based GroupJoin inlines the intermediate Project's hoisted argument casts.
-    def binaryAggPlan = sql "EXPLAIN " + binaryAggQuery
-    assertTrue(binaryAggPlan.toString().contains("VGROUP JOIN"),
-            "binary-agg argument casts should be inlined, plan: " + binaryAggPlan)
+    // Inlining would evaluate each shared cast once per aggregate.
+    explain {
+        sql binaryAggQuery
+        contains "VHASH JOIN"
+        contains "VAGGREGATE"
+        notContains "VGROUP JOIN"
+    }
+    assertEquals(reference, sql(binaryAggQuery))
 
-    // Fused mode must return the same rows as the reference (no NPE, correct
-    // aggregate values).
-    def binaryAggResult = sql binaryAggQuery
-    assertEquals(reference, binaryAggResult)
+    // Without a shared projection, GroupJoin can evaluate both binary aggregates directly.
+    sql "SET enable_aggregate_cse = false"
+    explain {
+        sql binaryAggQuery
+        contains "VGROUP JOIN"
+    }
+    assertEquals(reference, sql(binaryAggQuery))
+    sql "SET enable_aggregate_cse = true"
 
-    // Positive control: an aggregate whose inputs are direct join-child columns
-    // (e.g. single-argument SUM over the right side) must still be fused, so this
-    // gate does not disable the fusion feature entirely.
+    // With CSE enabled, a direct input still permits fusion.
     def singleArgQuery = """
         SELECT l.k1, COUNT(*) AS cnt, SUM(r.v) AS total_v
         FROM gj_binagg_left l
@@ -126,9 +120,10 @@ suite("test_group_join_fusion_binary_agg") {
         GROUP BY l.k1
         ORDER BY l.k1
         """
-    def singleArgPlan = sql "EXPLAIN " + singleArgQuery
-    assertTrue(singleArgPlan.toString().contains("VGROUP JOIN"),
-            "single-arg aggregate query should still fuse, plan: " + singleArgPlan)
+    explain {
+        sql singleArgQuery
+        contains "VGROUP JOIN"
+    }
 
     // Restore defaults so other suites are not affected.
     sql "SET experimental_enable_group_join_fusion = false"
