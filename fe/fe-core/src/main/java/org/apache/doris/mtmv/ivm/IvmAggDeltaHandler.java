@@ -254,7 +254,8 @@ class IvmAggDeltaHandler {
         // needed by that aggregate function, such as signed SUM, non-NULL COUNT, or MIN/MAX insert/delete extrema.
         // When multiple targets share the same hidden state column (visible or hidden), only one delta
         // aggregate output is emitted per column name.
-        Set<String> emittedDeltaNames = new HashSet<>();
+        Set<String> groupCountAliases = aggMeta.getGroupCountDeltaAliases();
+        Set<String> emittedDeltaNames = new HashSet<>(groupCountAliases);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             aggFunctionRegistry.appendDeltaAggregateOutputs(
                     target, dmlFactorSlot, deltaAggOutputs, aggExpressionBuilder, emittedDeltaNames);
@@ -292,6 +293,9 @@ class IvmAggDeltaHandler {
         LogicalProject<?> topDeltaProject = new LogicalProject<>(ImmutableList.copyOf(topOutputs), deltaAgg);
         Map<String, Slot> outputByName = indexSlotsByName(topDeltaProject.getOutput());
         Slot deltaGroupCountSlot = outputByName.get(Column.IVM_DELTA_GROUP_COUNT_COL);
+        for (String alias : groupCountAliases) {
+            outputByName.put(alias, deltaGroupCountSlot);
+        }
         Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots = new LinkedHashMap<>();
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             // Convert generated delta output names into stable logical keys before the apply project starts building
