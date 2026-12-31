@@ -555,21 +555,8 @@ private:
                                                 const NullMap* jsonb_data_nullmap,
                                                 const ColumnString* jsonb_path_column,
                                                 const NullMap* path_null_map) {
-        // if path is const, we just need to parse it once
         JsonbPath const_path;
-        if constexpr (JSONB_PATH_PARAM && JSON_PATH_CONST) {
-            StringRef r_raw_ref = jsonb_path_column->get_data_at(0);
-            if (!const_path.seek(r_raw_ref.data, r_raw_ref.size)) {
-                return Status::InvalidArgument("Json path error: Invalid Json Path for value: {}",
-                                               r_raw_ref.to_string());
-            }
-
-            if (const_path.is_wildcard() || const_path.is_supper_wildcard()) {
-                return Status::InvalidJsonPath(
-                        "In this situation, path expressions may not contain the * and ** tokens "
-                        "or an array range.");
-            }
-        }
+        bool const_path_parsed = false;
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             auto index = index_check_const(i, JSONB_DATA_CONST);
@@ -615,6 +602,23 @@ private:
                     }
                     find_result = doc->getValue()->findValue(path);
                 } else {
+                    // Skip validation for SQL NULL documents, even for a constant path.
+                    if (!const_path_parsed) {
+                        StringRef r_raw_ref = jsonb_path_column->get_data_at(0);
+                        if (!const_path.seek(r_raw_ref.data, r_raw_ref.size)) {
+                            return Status::InvalidArgument(
+                                    "Json path error: Invalid Json Path for value: {}",
+                                    r_raw_ref.to_string());
+                        }
+
+                        if (const_path.is_wildcard() || const_path.is_supper_wildcard()) {
+                            return Status::InvalidJsonPath(
+                                    "In this situation, path expressions may not contain the * and "
+                                    "** tokens "
+                                    "or an array range.");
+                        }
+                        const_path_parsed = true;
+                    }
                     find_result = doc->getValue()->findValue(const_path);
                 }
                 obj_val = find_result.value;
@@ -928,6 +932,9 @@ public:
         std::vector<JsonbPath> json_path_list;
         json_path_list.resize(rdata_columns.size());
 
+        // A NULL document can skip every path. Cache constants only when reached.
+        std::vector<uint8_t> parsed(rdata_columns.size(), 0);
+
         // lambda function to parse json path for row i and path pi
         auto parse_json_path = [&](size_t i, size_t pi) -> Status {
             const auto index = index_check_const(i, path_const[pi]);
@@ -947,17 +954,9 @@ public:
 
             json_path_list[pi] = std::move(path);
 
+            parsed[pi] = 1;
             return Status::OK();
         };
-
-        for (size_t pi = 0; pi < rdata_columns.size(); pi++) {
-            if (path_const[pi]) {
-                if (r_null_maps[pi] && (*r_null_maps[pi])[0]) {
-                    continue;
-                }
-                RETURN_IF_ERROR(parse_json_path(0, pi));
-            }
-        }
 
         res_data.reserve(ldata.size());
         for (size_t i = 0; i < input_rows_count; ++i) {
@@ -981,7 +980,7 @@ public:
                     continue;
                 }
 
-                if (!path_const[0]) {
+                if (!path_const[0] || !parsed[0]) {
                     RETURN_IF_ERROR(parse_json_path(i, 0));
                 }
 
@@ -1007,7 +1006,7 @@ public:
                         break;
                     }
 
-                    if (!path_const[pi]) {
+                    if (!path_const[pi] || !parsed[pi]) {
                         RETURN_IF_ERROR(parse_json_path(i, pi));
                     }
 
@@ -1367,24 +1366,7 @@ struct JsonbLengthUtil {
         MutableColumnPtr res = return_type->create_column();
 
         JsonbPath path;
-        if (is_const) {
-            if (path_column->is_null_at(0)) {
-                for (size_t i = 0; i < input_rows_count; ++i) {
-                    null_map->get_data()[i] = 1;
-                    res->insert_data(nullptr, 0);
-                }
-
-                block.replace_by_position(
-                        result, ColumnNullable::create(std::move(res), std::move(null_map)));
-                return Status::OK();
-            }
-
-            auto path_value = path_column->get_data_at(0);
-            if (!path.seek(path_value.data, path_value.size)) {
-                return Status::InvalidArgument("Json path error: Invalid Json Path for value: {}",
-                                               std::string_view(path_value.data, path_value.size));
-            }
-        }
+        bool path_parsed = false;
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             const auto jsonb_index = index_check_const(i, jsonb_data_const);
@@ -1395,9 +1377,11 @@ struct JsonbLengthUtil {
                 res->insert_data(nullptr, 0);
                 continue;
             }
-            if (!is_const) {
-                auto path_value = path_column->get_data_at(i);
+            // A constant path only needs validation once, on the first non-NULL row.
+            if (!is_const || !path_parsed) {
+                auto path_value = path_column->get_data_at(index_check_const(i, is_const));
                 path.clean();
+                path_parsed = true;
                 if (!path.seek(path_value.data, path_value.size)) {
                     return Status::InvalidArgument(
                             "Json path error: Invalid Json Path for value: {}",
@@ -1482,24 +1466,7 @@ struct JsonbContainsUtil {
         MutableColumnPtr res = return_type->create_column();
 
         JsonbPath path;
-        if (is_const) {
-            if (path_column->is_null_at(0)) {
-                for (size_t i = 0; i < input_rows_count; ++i) {
-                    null_map->get_data()[i] = 1;
-                    res->insert_data(nullptr, 0);
-                }
-
-                block.replace_by_position(
-                        result, ColumnNullable::create(std::move(res), std::move(null_map)));
-                return Status::OK();
-            }
-
-            auto path_value = path_column->get_data_at(0);
-            if (!path.seek(path_value.data, path_value.size)) {
-                return Status::InvalidArgument("Json path error: Invalid Json Path for value: {}",
-                                               std::string_view(path_value.data, path_value.size));
-            }
-        }
+        bool path_parsed = false;
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             if (jsonb_data1_column->is_null_at(i) || jsonb_data2_column->is_null_at(i) ||
@@ -1509,9 +1476,11 @@ struct JsonbContainsUtil {
                 continue;
             }
 
-            if (!is_const) {
-                auto path_value = path_column->get_data_at(i);
+            // A constant path only needs validation once, on the first non-NULL row.
+            if (!is_const || !path_parsed) {
+                auto path_value = path_column->get_data_at(index_check_const(i, is_const));
                 path.clean();
+                path_parsed = true;
                 if (!path.seek(path_value.data, path_value.size)) {
                     return Status::InvalidArgument(
                             "Json path error: Invalid Json Path for value: {}",
