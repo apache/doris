@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
@@ -49,8 +50,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.SupportChangelog;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -291,12 +296,9 @@ public class IvmDeltaRewriteHelper {
 
     private LogicalProject<?> makeDeleteSignProject(Plan rootPlan, IvmDeltaRewriteResult result,
             IvmIncrRefreshContext ctx, Map<String, Expression> columnMapping, boolean applyTargetCoercion) {
-        // Refresh stream-widened slot nullability and composite field nullability before comparing
-        // oldMvSlot against liveValue in If(...), so both branches agree on the post-AdjustNullable
-        // physical type (including nested STRUCT fields inside ARRAY/MAP/STRUCT, across all IVM
-        // plan operators, casts, lambdas, and composite sibling expressions).
-        Plan adjustedPlan = IvmCompositeTypeRefresher.refresh(
-                new AdjustNullable(true).rewriteRoot(result.plan, null));
+        // Refresh stream-widened slot nullability before comparing oldMvSlot against liveValue in
+        // If(...), so both branches agree on the post-AdjustNullable type.
+        Plan adjustedPlan = new AdjustNullable(true).rewriteRoot(result.plan, null);
         List<Slot> rootOutputs = rootPlan.getOutput();
         List<Slot> output = adjustedPlan.getOutput();
         List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
@@ -350,7 +352,7 @@ public class IvmDeltaRewriteHelper {
             for (Slot inputSlot : sourceExpr.getInputSlots()) {
                 slotMap.put(inputSlot, resolveDeltaSlot(inputSlot, rootOutputs, deltaOutputs));
             }
-            valueExpr = IvmCompositeTypeRefresher.relaxCompositeCasts(ExpressionUtils.replace(sourceExpr, slotMap));
+            valueExpr = relaxCompositeCasts(ExpressionUtils.replace(sourceExpr, slotMap));
         }
         if (applyTargetCoercion) {
             Column targetColumn = ctx.getMtmv().getColumn(colName);
@@ -382,7 +384,7 @@ public class IvmDeltaRewriteHelper {
      */
     Expression coerceToSinkColumnType(Expression expr, DataType targetType) {
         DataType inputType = expr.getDataType();
-        DataType effectiveTargetType = IvmCompositeTypeRefresher.relaxCompositeNullability(inputType, targetType);
+        DataType effectiveTargetType = relaxCompositeNullability(inputType, targetType);
         if (inputType.equals(effectiveTargetType)) {
             return expr;
         }
@@ -400,6 +402,74 @@ public class IvmDeltaRewriteHelper {
             return expr;
         }
         return TypeCoercionUtils.castIfNotSameType(expr, effectiveTargetType);
+    }
+
+    private Expression relaxCompositeCasts(Expression expr) {
+        return expr.rewriteUp(node -> {
+            if (node instanceof Cast && !(node instanceof TryCast)) {
+                Cast cast = (Cast) node;
+                Expression child = cast.child();
+                DataType relaxed = relaxCompositeNullability(child.getDataType(), cast.getDataType());
+                if (relaxed.equals(cast.getDataType())) {
+                    return cast;
+                }
+                return child.getDataType().equals(relaxed)
+                        ? child
+                        : new Cast(child, relaxed, cast.isExplicitType());
+            }
+            return node;
+        });
+    }
+
+    /**
+     * Relaxes non-nullable STRUCT fields inside {@code targetType} whenever the corresponding field
+     * of {@code inputType} is nullable, so Nereids {@code CheckCast} does not reject adapter/sink
+     * composite casts (for example CTAS-widened STRUCT fields or dry-run coercion) while BE tablet
+     * validation still enforces runtime nullability on live rows.
+     */
+    private DataType relaxCompositeNullability(DataType inputType, DataType targetType) {
+        if (inputType instanceof StructType && targetType instanceof StructType) {
+            List<StructField> inputFields = ((StructType) inputType).getFields();
+            List<StructField> targetFields = ((StructType) targetType).getFields();
+            if (inputFields.size() != targetFields.size()) {
+                return targetType;
+            }
+            ImmutableList.Builder<StructField> relaxedFields =
+                    ImmutableList.builderWithExpectedSize(targetFields.size());
+            boolean changed = false;
+            for (int i = 0; i < targetFields.size(); i++) {
+                StructField inField = inputFields.get(i);
+                StructField tgtField = targetFields.get(i);
+                DataType relaxedChildType = relaxCompositeNullability(
+                        inField.getDataType(), tgtField.getDataType());
+                boolean relaxedNullable = inField.isNullable() || tgtField.isNullable();
+                if (relaxedNullable != tgtField.isNullable()
+                        || !relaxedChildType.equals(tgtField.getDataType())) {
+                    changed = true;
+                    relaxedFields.add(tgtField.withDataTypeAndNullable(relaxedChildType, relaxedNullable));
+                } else {
+                    relaxedFields.add(tgtField);
+                }
+            }
+            return changed ? new StructType(relaxedFields.build()) : targetType;
+        }
+        if (inputType instanceof ArrayType && targetType instanceof ArrayType) {
+            DataType inItem = ((ArrayType) inputType).getItemType();
+            DataType tgtItem = ((ArrayType) targetType).getItemType();
+            DataType relaxedItem = relaxCompositeNullability(inItem, tgtItem);
+            return relaxedItem.equals(tgtItem) ? targetType : ArrayType.of(relaxedItem);
+        }
+        if (inputType instanceof MapType && targetType instanceof MapType) {
+            DataType inKey = ((MapType) inputType).getKeyType();
+            DataType tgtKey = ((MapType) targetType).getKeyType();
+            DataType inVal = ((MapType) inputType).getValueType();
+            DataType tgtVal = ((MapType) targetType).getValueType();
+            DataType relaxedKey = relaxCompositeNullability(inKey, tgtKey);
+            DataType relaxedVal = relaxCompositeNullability(inVal, tgtVal);
+            return (relaxedKey.equals(tgtKey) && relaxedVal.equals(tgtVal))
+                    ? targetType : MapType.of(relaxedKey, relaxedVal);
+        }
+        return targetType;
     }
 
     private Slot resolveDeltaSlot(Slot sourceSlot, List<Slot> rootOutputs, List<Slot> deltaOutputs) {
