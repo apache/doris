@@ -20,11 +20,19 @@ package org.apache.doris.load.loadv2;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.load.StreamLoadHandler;
+import org.apache.doris.nereids.load.NereidsLoadTaskInfo.NereidsImportColumnDescs;
+import org.apache.doris.nereids.load.NereidsStreamLoadTask;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.load.MysqlDataDescription;
+import org.apache.doris.nereids.trees.plans.commands.load.MysqlLoadCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.spi.BackendSelectionProvider;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TStreamLoadPutRequest;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -34,6 +42,7 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
 
 public class MysqlLoadManagerTest {
 
@@ -48,6 +57,35 @@ public class MysqlLoadManagerTest {
     public void tearDown() {
         Config.cloud_unique_id = originalCloudUniqueId;
         ConnectContext.remove();
+    }
+
+    @Test
+    public void testLoadDataReservedColumn() throws Exception {
+        NereidsImportColumnDescs columns = streamLoadColumns("(id, `execute`, name)");
+        Assertions.assertEquals(List.of("id", "execute", "name"), columns.getFileColNames());
+    }
+
+    @Test
+    public void testLoadDataEscapedColumnWithMapping() throws Exception {
+        NereidsImportColumnDescs columns = streamLoadColumns("(id, `a``b`, __DORIS_DELETE_SIGN__) SET (v = id + 1)");
+        Assertions.assertEquals(List.of("id", "a`b", "__DORIS_DELETE_SIGN__"), columns.getFileColNames());
+        Assertions.assertEquals(4, columns.descs.size());
+        Assertions.assertEquals("v", columns.descs.get(3).getColumnName());
+        Assertions.assertEquals("(id + 1)", columns.descs.get(3).getExpr().toSql());
+    }
+
+    private NereidsImportColumnDescs streamLoadColumns(String clause) throws Exception {
+        MysqlLoadCommand command = (MysqlLoadCommand) new NereidsParser().parseSingle(
+                "LOAD DATA LOCAL INFILE 'test.csv' INTO TABLE t COLUMNS TERMINATED BY ',' " + clause);
+        Method method = MysqlLoadManager.class.getDeclaredMethod("getColumns", MysqlDataDescription.class);
+        method.setAccessible(true);
+        String columns = (String) method.invoke(new MysqlLoadManager(), command.getMysqlDataDescription());
+
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest();
+        request.setFileType(TFileType.FILE_STREAM);
+        request.setFormatType(TFileFormatType.FORMAT_CSV_PLAIN);
+        request.setColumns(columns);
+        return NereidsStreamLoadTask.fromTStreamLoadPutRequest(request).getColumnExprDescs();
     }
 
     @Test
