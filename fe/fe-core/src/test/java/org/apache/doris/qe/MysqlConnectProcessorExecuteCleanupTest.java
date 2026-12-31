@@ -20,7 +20,9 @@ package org.apache.doris.qe;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.qe.QueryState.MysqlStateType;
@@ -121,7 +123,7 @@ public class MysqlConnectProcessorExecuteCleanupTest {
     }
 
     private static ConnectContext newContext() {
-        ConnectContext context = new ConnectContext();
+        ConnectContext context = new ConnectContext(new MysqlProtocolAdapter(new DummyMysqlChannel()));
         context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
         return context;
     }

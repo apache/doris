@@ -114,7 +114,8 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             }
             // connection has been established, so need to call context.cleanup()
             // if exception happens.
-            ConnectContext context = ConnectContext.forMysql(connection);
+            ConnectContext context = new ConnectContext(
+                    session -> new MysqlProtocolAdapter(new MysqlChannel(connection, session)));
             if (context.getSessionVariable().getQueryTimeoutS() <= 0) {
                 LOG.warn("Connection query timeout is invalid: {}", context.getSessionVariable().getQueryTimeoutS());
             }
@@ -144,7 +145,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             context.setConnectScheduler(connectScheduler);
 
             if (Config.enable_proxy_protocol) {
-                MysqlChannel mysqlChannel = context.getMysqlChannel();
+                MysqlChannel mysqlChannel = MysqlProtocolAdapter.of(context).getChannel();
                 SocketAddress peerAddress = connection.getPeerAddress();
                 boolean checkProxyPeer = !trustedProxyNetworks.isEmpty();
                 boolean trustedProxy = checkProxyPeer && isTrustedProxy(peerAddress);

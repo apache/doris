@@ -51,20 +51,15 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.DummyMysqlChannel;
-import org.apache.doris.mysql.MysqlCapability;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlSslContext;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.plugin.AuditEvent.AuditEventBuilder;
 import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
@@ -89,10 +84,8 @@ import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.xnio.StreamConnection;
 
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -105,6 +98,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 
@@ -114,8 +108,8 @@ import javax.annotation.Nullable;
 // Use `volatile` to make the reference change atomic.
 //
 // What only the wire protocol knows about (e.g. the MySQL channel and capabilities) lives in the
-// ProtocolAdapter the context is created with. The MySQL getters below delegate to it and keep
-// their signatures for their callers.
+// ProtocolAdapter the context is created with. The code of a protocol gets at it through its own
+// adapter, e.g. MysqlProtocolAdapter.of(context).
 public class ConnectContext {
     private static final Logger LOG = LogManager.getLogger(ConnectContext.class);
 
@@ -324,10 +318,6 @@ public class ConnectContext {
         return protocolAdapter.resultSender(this);
     }
 
-    public MysqlSslContext getMysqlSslContext() {
-        return MysqlProtocolAdapter.of(this).getSslContext();
-    }
-
     public TResultSinkType getResultSinkType() {
         return protocolAdapter.resultSinkType();
     }
@@ -436,18 +426,22 @@ public class ConnectContext {
         }
     }
 
-    /** An internal context: it speaks MySQL to a channel that discards everything. */
+    /** An internal context: a session of this frontend itself, without a client. */
     public ConnectContext() {
-        this(new MysqlProtocolAdapter(new DummyMysqlChannel()));
-    }
-
-    public ConnectContext(StreamConnection connection) {
-        protocolAdapter = new MysqlProtocolAdapter(new MysqlChannel(connection, this));
-        init();
+        this(new InternalProtocolAdapter());
     }
 
     public ConnectContext(ProtocolAdapter protocolAdapter) {
         this.protocolAdapter = protocolAdapter;
+        init();
+    }
+
+    /**
+     * For an adapter whose connection needs the session that it serves. {@code newProtocolAdapter} may only keep a
+     * reference to the session, which is not initialized yet.
+     */
+    public ConnectContext(Function<ConnectContext, ProtocolAdapter> newProtocolAdapter) {
+        protocolAdapter = newProtocolAdapter.apply(this);
         init();
     }
 
@@ -461,7 +455,7 @@ public class ConnectContext {
     }
 
     private ConnectContext(ConnectContext parent) {
-        protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        protocolAdapter = new InternalProtocolAdapter();
         command = ClientRequest.QUERY;
         state = new QueryState();
         sessionVariable = VariableMgr.cloneSessionVariable(parent.sessionVariable);
@@ -482,11 +476,6 @@ public class ConnectContext {
         restoreNameSpaceContext(parent.getNameSpaceContext());
         // Borrow the caller's temporary-table namespace without registering a new session.
         sessionId = parent.sessionId;
-    }
-
-    /** The context of a MySQL client connection. */
-    public static ConnectContext forMysql(StreamConnection connection) {
-        return new ConnectContext(connection);
     }
 
     /**
@@ -511,22 +500,6 @@ public class ConnectContext {
             return;
         }
         this.connectAttributes = new HashMap<>(connectAttributes);
-    }
-
-    public boolean isCursorFetchRequested() {
-        return MysqlProtocolAdapter.of(this).isCursorFetchRequested();
-    }
-
-    public void setCursorFetchRequested(boolean cursorFetchRequested) {
-        MysqlProtocolAdapter.of(this).setCursorFetchRequested(cursorFetchRequested);
-    }
-
-    public ByteBuffer getPrepareExecuteBuffer() {
-        return MysqlProtocolAdapter.of(this).getPrepareExecuteBuffer();
-    }
-
-    public void setPrepareExecuteBuffer(ByteBuffer prepareExecuteBuffer) {
-        MysqlProtocolAdapter.of(this).setPrepareExecuteBuffer(prepareExecuteBuffer);
     }
 
     public boolean isTxnModel() {
@@ -922,10 +895,6 @@ public class ConnectContext {
         this.loginTime = System.currentTimeMillis();
     }
 
-    public MysqlChannel getMysqlChannel() {
-        return MysqlProtocolAdapter.of(this).getChannel();
-    }
-
     public String getClientIP() {
         return getRemoteHostPortString();
     }
@@ -936,18 +905,6 @@ public class ConnectContext {
 
     public void setState(QueryState state) {
         this.state = state;
-    }
-
-    public MysqlCapability getCapability() {
-        return MysqlProtocolAdapter.of(this).getCapability();
-    }
-
-    public void setCapability(MysqlCapability capability) {
-        MysqlProtocolAdapter.of(this).setCapability(capability);
-    }
-
-    public MysqlCapability getServerCapability() {
-        return MysqlProtocolAdapter.of(this).getServerCapability();
     }
 
     public String getDefaultCatalog() {
@@ -1820,14 +1777,6 @@ public class ConnectContext {
 
     public boolean isProxy() {
         return isProxy;
-    }
-
-    public void setMysqlHandshakePacket(MysqlHandshakePacket mysqlHandshakePacket) {
-        MysqlProtocolAdapter.of(this).setHandshakePacket(mysqlHandshakePacket);
-    }
-
-    public byte[] getAuthPluginData() {
-        return MysqlProtocolAdapter.of(this).getAuthPluginData();
     }
 
     @Override

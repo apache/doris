@@ -21,6 +21,7 @@ package org.apache.doris.mysql;
 import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStatusCode;
 
@@ -369,9 +370,10 @@ public class MysqlChannelTest {
             return bytes.length;
         });
         Mockito.when(sink.flush()).thenReturn(true);
-        receivingContext = new ConnectContext(streamConnection);
+        receivingContext = new ConnectContext(
+                session -> new MysqlProtocolAdapter(new MysqlChannel(streamConnection, session)));
         receivingContext.getSessionVariable().maxAllowedPacket = maxPacketSize;
-        return receivingContext.getMysqlChannel();
+        return MysqlProtocolAdapter.of(receivingContext).getChannel();
     }
 
     private void assertPacketTooLarge(int sequenceId) {
@@ -416,8 +418,7 @@ public class MysqlChannelTest {
                 });
         Mockito.when(mockSinkChannel.flush()).thenReturn(true);
 
-        ConnectContext ctx = new ConnectContext(streamConnection);
-        MysqlChannel mysqlChannel = new MysqlChannel(streamConnection, ctx);
+        MysqlChannel mysqlChannel = new MysqlChannel(streamConnection, new ConnectContext());
         Deencapsulation.setField(mysqlChannel, "sendBuffer", ByteBuffer.allocate(5));
         // The first call to `realNetSend()` in `flush()` throws IOException.
         // If `flush()` doesn't consider this exception, `sendBuffer` won't be reset to write mode,

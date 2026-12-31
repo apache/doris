@@ -67,7 +67,7 @@ class MysqlCredentialExchangeTest {
         previousMode = Config.mysql_caching_sha2_password_clients;
         Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
         Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
-        Mockito.when(context.getMysqlChannel()).thenReturn(channel);
+        Mockito.when(context.getProtocolAdapter()).thenReturn(new MysqlProtocolAdapter(channel));
         Mockito.when(context.getState()).thenReturn(state);
     }
 

@@ -49,10 +49,11 @@ public class MysqlWriteCancellationTest {
         Mockito.when(connection.getPeerAddress()).thenReturn(new java.net.InetSocketAddress("127.0.0.1", 12345));
         ConduitStreamSinkChannel sink = Mockito.mock(ConduitStreamSinkChannel.class);
         Mockito.when(connection.getSinkChannel()).thenReturn(sink);
-        ConnectContext ctx = new ConnectContext(connection);
+        ConnectContext ctx = new ConnectContext(
+                session -> new MysqlProtocolAdapter(new MysqlChannel(connection, session)));
         ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
         ctx.setQueryId(new TUniqueId(7, 7));
-        MysqlChannel channel = ctx.getMysqlChannel();
+        MysqlChannel channel = MysqlProtocolAdapter.of(ctx).getChannel();
         AtomicReference<Status> reason = new AtomicReference<>();
         AtomicInteger bytesWritten = new AtomicInteger();
         channel.setQueryCancelReason(reason::get);

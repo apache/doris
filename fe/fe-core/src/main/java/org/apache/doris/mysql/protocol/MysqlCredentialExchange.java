@@ -63,7 +63,7 @@ public class MysqlCredentialExchange implements CredentialExchange {
     public MysqlCredentialExchange(ConnectContext context, MysqlAuthPacket authPacket,
             MysqlHandshakePacket handshakePacket) {
         this.context = context;
-        this.channel = context.getMysqlChannel();
+        this.channel = MysqlProtocolAdapter.of(context).getChannel();
         this.serializer = channel.getSerializer();
         this.authPacket = authPacket;
         this.handshakePacket = handshakePacket;

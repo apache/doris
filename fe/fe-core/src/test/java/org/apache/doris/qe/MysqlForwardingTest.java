@@ -257,21 +257,23 @@ public class MysqlForwardingTest extends TestWithFeService {
     // The packets that the client gets for each of its requests.
     private List<List<RecordedPacket>> run(Client client) throws Exception {
         RecordingMysqlChannel channel = new RecordingMysqlChannel();
-        ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
+        MysqlProtocolAdapter protocol = new MysqlProtocolAdapter(channel);
+        ConnectContext ctx = new ConnectContext(protocol);
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setDatabase(DB_NAME);
         ctx.setStatementContext(new StatementContext());
-        ctx.setCapability(new MysqlCapability(
-                MysqlCapability.DEFAULT_CAPABILITY.getFlags() & ~(MULTI_STATEMENTS | DEPRECATE_EOF) | client.flags));
-        if (ctx.getCapability().isDeprecatedEOF()) {
+        MysqlCapability capability = new MysqlCapability(
+                MysqlCapability.DEFAULT_CAPABILITY.getFlags() & ~(MULTI_STATEMENTS | DEPRECATE_EOF) | client.flags);
+        protocol.setCapability(capability);
+        if (capability.isDeprecatedEOF()) {
             channel.setClientDeprecatedEOF();
         }
-        if (ctx.getCapability().isClientMultiStatements()) {
+        if (capability.isClientMultiStatements()) {
             channel.setClientMultiStatements();
         }
-        channel.getSerializer().setCapability(ctx.getCapability());
+        channel.getSerializer().setCapability(capability);
         if (client.connector != null) {
             ctx.setConnectAttributes(
                     Map.of("_client_name", "MySQL Connector/J", "_client_version", client.connector));

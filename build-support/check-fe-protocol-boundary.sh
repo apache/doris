@@ -28,12 +28,12 @@
 #
 # MySQL protocol code is org.apache.doris.mysql, without its subpackages privilege and authenticate;
 # org.apache.doris.qe.MysqlConnectProcessor; and the XNIO library (org.xnio). Nothing else in the two
-# modules may reference it. KNOWN below lists the references that are still there.
+# modules references it. A reference that has to come back for a while goes into KNOWN below.
 #
 # The gate looks for names in the source text, without comments and literals: imports, qualified
 # names, and the bare name MysqlConnectProcessor, which its own package uses without an import. A
-# chained call such as context.getMysqlChannel().close() names no protocol class, so the gate does
-# not see it.
+# chained call such as context.channel().close() names no protocol class. What the gate sees is the
+# declaration of channel().
 #
 # Self-test: build-support/tests/test-fe-protocol-boundary.sh.
 #
@@ -49,17 +49,10 @@
 set -euo pipefail
 export LC_ALL=C
 
-# The known references: a file below org/apache/doris, and the top-level protocol class it names.
-# The list is meant to get shorter. When a change removes a reference, delete its line in the same
-# change; when a change adds a line, give the reason in the PR.
+# The known references, one per line: a file below org/apache/doris, and the top-level protocol class
+# it names. There are none left. When a change adds a line, give the reason in the PR; when a change
+# removes a reference, delete its line in the same change.
 KNOWN='
-qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
-qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
-qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel
-qe/ConnectContext.java org.apache.doris.mysql.MysqlHandshakePacket
-qe/ConnectContext.java org.apache.doris.mysql.MysqlSslContext
-qe/ConnectContext.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/ConnectContext.java org.xnio.StreamConnection
 '
 
 cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../fe}"

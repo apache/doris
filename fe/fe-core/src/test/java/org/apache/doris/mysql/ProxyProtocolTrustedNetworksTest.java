@@ -19,6 +19,7 @@ package org.apache.doris.mysql;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.qe.QueryState;
@@ -181,7 +182,7 @@ class ProxyProtocolTrustedNetworksTest {
 
     private TestChannel handleConnection(String peerIp, String header) {
         TestChannel channel = new TestChannel(peerIp, header);
-        Mockito.when(context.getMysqlChannel()).thenReturn(channel);
+        Mockito.when(context.getProtocolAdapter()).thenReturn(new MysqlProtocolAdapter(channel));
         Mockito.when(connection.getPeerAddress()).thenReturn(new InetSocketAddress(peerIp, 23456));
         new AcceptListener(scheduler).handleConnection(context, connection);
         return channel;

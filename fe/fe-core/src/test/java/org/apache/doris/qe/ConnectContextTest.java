@@ -38,7 +38,6 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
@@ -270,11 +269,6 @@ public class ConnectContextTest {
             // State
             Assertions.assertNotNull(ctx.getState());
 
-            // Capability
-            Assertions.assertEquals(MysqlCapability.DEFAULT_CAPABILITY, ctx.getServerCapability());
-            ctx.setCapability(new MysqlCapability(10));
-            Assertions.assertEquals(new MysqlCapability(10), ctx.getCapability());
-
             // Kill flag
             Assertions.assertFalse(ctx.isKilled());
             ctx.setKilled();
@@ -288,9 +282,6 @@ public class ConnectContextTest {
             // User
             ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("testUser", "%"));
             Assertions.assertEquals("testUser", ctx.getQualifiedUser());
-
-            // Serializer
-            Assertions.assertNotNull(ctx.getMysqlChannel().getSerializer());
 
             // Session variable
             Assertions.assertNotNull(ctx.getSessionVariable());

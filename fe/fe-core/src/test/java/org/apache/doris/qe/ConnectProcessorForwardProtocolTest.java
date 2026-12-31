@@ -96,7 +96,7 @@ public class ConnectProcessorForwardProtocolTest {
 
     // With this cursor and driver, a result that is adapted to the client gets one more packet.
     private static void assertSentAsReturned(TestContext context, TMasterOpResult result) throws IOException {
-        context.setCursorFetchRequested(true);
+        MysqlProtocolAdapter.of(context).setCursorFetchRequested(true);
         context.setConnectAttributes(Map.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
 
         new TestProcessor(context, forwardedExecutor(result)).finalizeCommand();

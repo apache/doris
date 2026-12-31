@@ -95,7 +95,7 @@ public class MysqlConnectProcessorLongDataTest {
                 (executor, construction) -> Mockito.doAnswer(invocation -> {
                     // The complete upload must remain available while execution can forward it.
                     Assertions.assertArrayEquals(new byte[] {0, 1, (byte) 252, 0, 4, 0, (byte) 0xff, (byte) 0x80, 65},
-                            h.context.getPrepareExecuteBuffer().array());
+                            MysqlProtocolAdapter.of(h.context).getPrepareExecuteBuffer().array());
                     return null;
                 }).when(executor).execute());
                 MockedStatic<AuditLogHelper> audit = Mockito.mockStatic(AuditLogHelper.class)) {
@@ -105,7 +105,7 @@ public class MysqlConnectProcessorLongDataTest {
             Mockito.verify(executors.constructed().get(0)).execute();
             Mockito.verify(h.channel).sendAndFlush(Mockito.any());
             Assertions.assertFalse(h.prepared.hasLongData());
-            Assertions.assertNull(h.context.getPrepareExecuteBuffer());
+            Assertions.assertNull(MysqlProtocolAdapter.of(h.context).getPrepareExecuteBuffer());
         }
     }
 
@@ -214,7 +214,7 @@ public class MysqlConnectProcessorLongDataTest {
     }
 
     private static void assertForwardedParameters(Harness follower) throws Exception {
-        ByteBuffer forwarded = follower.context.getPrepareExecuteBuffer().duplicate();
+        ByteBuffer forwarded = MysqlProtocolAdapter.of(follower.context).getPrepareExecuteBuffer().duplicate();
         byte[] payload = new byte[forwarded.remaining()];
         forwarded.get(payload);
         // A proxy EXECUTE starts with a fresh PREPARE, without the client's cached parameter types.
@@ -718,7 +718,7 @@ public class MysqlConnectProcessorLongDataTest {
         h.upload(7, 0, new byte[] {65});
         h.execute(new byte[] {1, 0});
         Assertions.assertEquals(new StringLiteral("A"), h.bound(0));
-        Assertions.assertEquals(0, h.context.getPrepareExecuteBuffer().get(0));
+        Assertions.assertEquals(0, MysqlProtocolAdapter.of(h.context).getPrepareExecuteBuffer().get(0));
     }
 
     @Test

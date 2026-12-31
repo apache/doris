@@ -89,7 +89,6 @@ class InsertIntoTableCommandTest {
 
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         Mockito.when(ctx.getConnectType()).thenReturn(ConnectContext.ConnectType.MYSQL);
-        Mockito.when(ctx.getMysqlChannel()).thenReturn(null);
         Mockito.when(ctx.queryId()).thenReturn(new TUniqueId());
 
         NereidsPlanner planner = Mockito.mock(NereidsPlanner.class);
@@ -125,7 +124,6 @@ class InsertIntoTableCommandTest {
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         Mockito.when(ctx.isTxnModel()).thenReturn(true);
         Mockito.when(ctx.getConnectType()).thenReturn(ConnectContext.ConnectType.MYSQL);
-        Mockito.when(ctx.getMysqlChannel()).thenReturn(null);
         Mockito.when(ctx.queryId()).thenReturn(new TUniqueId());
 
         NereidsPlanner planner = Mockito.mock(NereidsPlanner.class);
@@ -159,7 +157,6 @@ class InsertIntoTableCommandTest {
         Mockito.when(ctx.isTxnModel()).thenReturn(false);
         Mockito.when(ctx.isGroupCommit()).thenReturn(true);
         Mockito.when(ctx.getConnectType()).thenReturn(ConnectContext.ConnectType.MYSQL);
-        Mockito.when(ctx.getMysqlChannel()).thenReturn(null);
         Mockito.when(ctx.queryId()).thenReturn(new TUniqueId());
 
         NereidsPlanner planner = Mockito.mock(NereidsPlanner.class);

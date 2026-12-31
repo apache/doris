@@ -36,11 +36,13 @@ import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mysql.MysqlAuthPacket;
 import org.apache.doris.mysql.MysqlCapability;
+import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
 import org.apache.doris.mysql.authenticate.DefaultAuthenticator;
 import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.mysql.protocol.MysqlCredentialExchange;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.Forward;
@@ -275,7 +277,8 @@ class BootstrapAuthenticationTest {
 
         StreamConnection connection = Mockito.mock(StreamConnection.class);
         Mockito.when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 23456));
-        ConnectContext login = ConnectContext.forMysql(connection);
+        MysqlChannel channel = new MysqlChannel(connection, new ConnectContext());
+        ConnectContext login = new ConnectContext(new MysqlProtocolAdapter(channel));
         MysqlAuthPacket packet = Mockito.mock(MysqlAuthPacket.class);
         Mockito.when(packet.getAuthResponse()).thenReturn(new byte[0]);
         Mockito.when(packet.getCapability()).thenReturn(new MysqlCapability(0));
@@ -286,7 +289,7 @@ class BootstrapAuthenticationTest {
                 .resolveAuthenticateRequest(Auth.ROOT_USER, exchange).orElseThrow();
         Assertions.assertTrue(authenticator.authenticate(directRequest).isSuccess());
 
-        login.getMysqlChannel().markProxiedConnection();
+        channel.markProxiedConnection();
         AuthenticateRequest proxiedRequest = authenticator.getPasswordResolver()
                 .resolveAuthenticateRequest(Auth.ROOT_USER, exchange).orElseThrow();
         Assertions.assertFalse(authenticator.authenticate(proxiedRequest).isSuccess());

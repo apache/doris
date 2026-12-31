@@ -20,7 +20,9 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 
@@ -51,7 +53,7 @@ public final class ConnectPoolTestSupport {
 
     /** A MySQL connection of {@code user}, registrable in a pool. */
     public static ConnectContext mysqlConnection(Env env, UserIdentity user) {
-        return registrable(new ConnectContext(), env, user);
+        return connection(env, user, new MysqlProtocolAdapter(new DummyMysqlChannel()));
     }
 
     /**
@@ -64,10 +66,7 @@ public final class ConnectPoolTestSupport {
 
     /** A connection of {@code user} that speaks the protocol of {@code adapter}, registrable in a pool. */
     public static ConnectContext connection(Env env, UserIdentity user, ProtocolAdapter adapter) {
-        return registrable(new ConnectContext(adapter), env, user);
-    }
-
-    private static ConnectContext registrable(ConnectContext ctx, Env env, UserIdentity user) {
+        ConnectContext ctx = new ConnectContext(adapter);
         ctx.setEnv(env);
         ctx.setCurrentUserIdentity(user);
         return ctx;

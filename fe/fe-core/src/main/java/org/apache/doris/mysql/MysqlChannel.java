@@ -123,7 +123,7 @@ public class MysqlChannel implements BytesChannel {
     }
 
     protected MysqlChannel() {
-        // For DummyMysqlChannel
+        // For ProxyMysqlChannel, which has no connection
     }
 
     public void setClientDeprecatedEOF() {

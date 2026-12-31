@@ -47,8 +47,6 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -104,7 +102,6 @@ public class OlapQueryCacheTest {
     private ConnectContext ctx;
     private QueryState state;
     private ConnectScheduler scheduler;
-    private MysqlChannel channel = Mockito.mock(MysqlChannel.class);
 
     private MockedStatic<Util> mockedUtil;
     private MockedStatic<Env> mockedEnv;
@@ -133,7 +130,6 @@ public class OlapQueryCacheTest {
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.parallelPipelineTaskNum = 2;
         Deencapsulation.setField(sessionVariable, "beNumberForTest", 1);
-        MysqlSerializer serializer = MysqlSerializer.newInstance();
         env = AccessTestUtil.fetchAdminCatalog();
         ctx = Mockito.spy(new ConnectContext());
         ctx.setQueryId(new TUniqueId());
@@ -151,9 +147,6 @@ public class OlapQueryCacheTest {
         mockedEnv = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
-        channel.reset();
-
-        Mockito.when(channel.getSerializer()).thenReturn(serializer);
         ctx.setEnv(env);
         ctx.setSessionVariable(sessionVariable);
         ctx.setConnectScheduler(scheduler);
@@ -164,7 +157,6 @@ public class OlapQueryCacheTest {
         userIdentity.setIsAnalyzed();
         ctx.setCurrentUserIdentity(userIdentity);
 
-        Mockito.doReturn(channel).when(ctx).getMysqlChannel();
         Mockito.doReturn(env).when(ctx).getEnv();
         Mockito.doReturn(state).when(ctx).getState();
         Mockito.doReturn(scheduler).when(ctx).getConnectScheduler();

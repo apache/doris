@@ -140,9 +140,9 @@ public class MysqlForwardedResultTest {
         RecordingMysqlChannel channel = new RecordingMysqlChannel();
         channel.setClientDeprecatedEOF();
         MysqlProtocolAdapter adapter = new MysqlProtocolAdapter(channel);
+        adapter.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        adapter.setCursorFetchRequested(cursor);
         ConnectContext ctx = new ConnectContext(adapter);
-        ctx.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
-        ctx.setCursorFetchRequested(cursor);
         ctx.setConnectAttributes(Map.of("_client_name", "MySQL Connector/J", "_client_version", connector));
         MysqlForwardedResult.send(ctx, adapter, result);
         return channel.getOutbound().stream().map(RecordedPacket::getPayload).toArray(byte[][]::new);

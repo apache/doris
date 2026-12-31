@@ -202,7 +202,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             StatementContext statementContext = prepCtx.getStatementContext();
             if (!ctx.isProxy()) {
                 // An empty buffer still identifies a zero-parameter COM_STMT_EXECUTE when forwarding.
-                ctx.setPrepareExecuteBuffer(packetBuf.duplicate());
+                MysqlProtocolAdapter.of(ctx).setPrepareExecuteBuffer(packetBuf.duplicate());
             }
             if (paramCount > 0) {
                 if (LOG.isDebugEnabled()) {
@@ -298,7 +298,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     statementContext.getIdToPlaceholderRealExpr().put(exprId, l);
                 }
                 if (forwarded != null && !ctx.isProxy()) {
-                    ctx.setPrepareExecuteBuffer(forwarded.toByteBuffer());
+                    MysqlProtocolAdapter.of(ctx).setPrepareExecuteBuffer(forwarded.toByteBuffer());
                 }
             }
             ExecuteCommand executeStmt = new ExecuteCommand(String.valueOf(stmtId), prepareCommand, statementContext);
@@ -399,7 +399,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         // parse stmt_id, flags, params
         int stmtId = packetBuf.getInt();
         int flags = Byte.toUnsignedInt(packetBuf.get());
-        ctx.setCursorFetchRequested((flags & CURSOR_TYPE_READ_ONLY) != 0);
+        MysqlProtocolAdapter.of(ctx).setCursorFetchRequested((flags & CURSOR_TYPE_READ_ONLY) != 0);
         // iteration_count always 1,
         packetBuf.getInt();
         if (LOG.isDebugEnabled()) {
@@ -639,7 +639,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
 
     private void handleChangeUser() throws IOException {
         // Random bytes generated when creating connection.
-        byte[] authPluginData = getConnectContext().getAuthPluginData();
+        byte[] authPluginData = MysqlProtocolAdapter.of(ctx).getAuthPluginData();
         Preconditions.checkNotNull(authPluginData, "Auth plugin data is null.");
         String userName = new String(MysqlProto.readNulTerminateString(packetBuf));
         int passwordLen = MysqlProto.readInt1(packetBuf);
@@ -651,7 +651,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
 
         // Send Protocol::AuthSwitchRequest to client if auth plugin name is not mysql_native_password
         if (!MysqlHandshakePacket.AUTH_PLUGIN_NAME.equals(authPluginName)) {
-            MysqlChannel channel = ctx.getMysqlChannel();
+            MysqlChannel channel = MysqlProtocolAdapter.of(ctx).getChannel();
             MysqlSerializer serializer = MysqlSerializer.newInstance();
             if (CachingSha2PasswordExchange.serves(authPluginName, ctx.getConnectAttributes())) {
                 // Same client class as at login (see MysqlCredentialExchange): full authentication,
@@ -692,7 +692,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         // Check password.
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
         AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
-        if (ctx.getMysqlChannel().isProxiedConnection()) {
+        if (MysqlProtocolAdapter.of(ctx).getChannel().isProxiedConnection()) {
             protocol = AuthenticationProtocol.PROXIED_MYSQL;
         }
         try {
@@ -735,7 +735,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         executor = null;
 
         // reset sequence id of MySQL protocol
-        final MysqlChannel channel = ctx.getMysqlChannel();
+        final MysqlChannel channel = MysqlProtocolAdapter.of(ctx).getChannel();
         channel.setSequenceId(0);
         // read packet from channel
         try {

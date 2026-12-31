@@ -212,7 +212,7 @@ public class MysqlProtoTest {
         context.setEnv(env);
         context.setThreadLocalInfo();
         Assertions.assertTrue(MysqlProto.negotiate(context));
-        Assertions.assertTrue(context.getCapability().isClientMultiStatements());
+        Assertions.assertTrue(MysqlProtocolAdapter.of(context).getCapability().isClientMultiStatements());
         Mockito.verify(channel).setClientMultiStatements();
     }
 
@@ -229,7 +229,7 @@ public class MysqlProtoTest {
         context.setEnv(env);
         context.setThreadLocalInfo();
         Assertions.assertTrue(MysqlProto.negotiate(context));
-        Assertions.assertFalse(context.getCapability().isClientMultiStatements());
+        Assertions.assertFalse(MysqlProtocolAdapter.of(context).getCapability().isClientMultiStatements());
         Mockito.verify(channel, Mockito.never()).setClientMultiStatements();
     }
 
@@ -246,7 +246,7 @@ public class MysqlProtoTest {
         context.setEnv(env);
         context.setThreadLocalInfo();
         Assertions.assertTrue(MysqlProto.negotiate(context));
-        Assertions.assertEquals(clientFlags, context.getCapability().getFlags());
+        Assertions.assertEquals(clientFlags, MysqlProtocolAdapter.of(context).getCapability().getFlags());
         Assertions.assertEquals(clientFlags, channel.getSerializer().getCapability().getFlags());
         Mockito.verify(channel, Mockito.never()).setClientDeprecatedEOF();
         MysqlSerializer serializer = channel.getSerializer();

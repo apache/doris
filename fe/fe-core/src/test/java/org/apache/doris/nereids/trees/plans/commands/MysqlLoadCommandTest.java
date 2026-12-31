@@ -26,9 +26,11 @@ import org.apache.doris.load.EtlJobType;
 import org.apache.doris.load.LoadJobRowResult;
 import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.load.loadv2.MysqlLoadManager;
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.load.NereidsDataDescription;
 import org.apache.doris.nereids.trees.plans.commands.load.MysqlDataDescription;
 import org.apache.doris.nereids.trees.plans.commands.load.MysqlLoadCommand;
@@ -66,14 +68,15 @@ public class MysqlLoadCommandTest extends TestWithFeService {
     public void testLocalFilesCapabilityOnlyRequiredForClientUploads() throws Exception {
         for (boolean clientLocal : new boolean[] {false, true}) {
             for (boolean supportsLocalFiles : new boolean[] {false, true}) {
-                ConnectContext context = new ConnectContext();
+                MysqlProtocolAdapter client = new MysqlProtocolAdapter(new DummyMysqlChannel());
+                client.setCapability(new MysqlCapability(supportsLocalFiles
+                        ? MysqlCapability.Flag.CLIENT_LOCAL_FILES.getFlagBit() : 0));
+                ConnectContext context = new ConnectContext(client);
                 Env mockEnv = Mockito.mock(Env.class);
                 LoadManager loadManager = Mockito.mock(LoadManager.class);
                 MysqlLoadManager mysqlLoadManager = Mockito.mock(MysqlLoadManager.class);
                 Mockito.when(mockEnv.getInternalCatalog()).thenReturn(Mockito.mock(InternalCatalog.class));
                 context.setEnv(mockEnv);
-                context.setCapability(new MysqlCapability(supportsLocalFiles
-                        ? MysqlCapability.Flag.CLIENT_LOCAL_FILES.getFlagBit() : 0));
                 Mockito.when(mockEnv.getLoadManager()).thenReturn(loadManager);
                 Mockito.when(loadManager.getMysqlLoadManager()).thenReturn(mysqlLoadManager);
                 MysqlDataDescription description = Mockito.mock(MysqlDataDescription.class);

@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
@@ -69,10 +70,11 @@ public class MysqlPreparedStatementForwardingTest {
                 MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class);
                 MockedStatic<AuditLogHelper> audit = Mockito.mockStatic(AuditLogHelper.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            ConnectContext follower = new ConnectContext();
+            MysqlProtocolAdapter client = new MysqlProtocolAdapter(new DummyMysqlChannel());
+            client.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+            ConnectContext follower = new ConnectContext(client);
             follower.setCurrentUserIdentity(UserIdentity.ROOT);
             follower.setRemoteIP("127.0.0.1");
-            follower.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
             PreparedStatementContext prepared = prepare(follower);
             for (int execution = 0; execution < 5; execution++) {
                 // The client sends the parameter types with the first execution and when they change. The other

@@ -17,8 +17,10 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.thrift.TUniqueId;
@@ -42,7 +44,7 @@ public class MysqlConnectProcessorCursorFetchTest {
     public void testZeroParameterExecutePreservesForwardingBuffer() throws Exception {
         for (boolean proxy : new boolean[] {false, true}) {
             ConnectContext context = proxy ? MysqlClientProtocol.newForwardReplay("session-1").getConnectContext()
-                    : new ConnectContext();
+                    : new ConnectContext(new MysqlProtocolAdapter(new DummyMysqlChannel()));
             context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
             PrepareCommand command = Mockito.mock(PrepareCommand.class);
             Mockito.when(command.getOriginalStmt()).thenReturn(new OriginStatement("select 1", 0));
@@ -59,12 +61,13 @@ public class MysqlConnectProcessorCursorFetchTest {
                 new MysqlConnectProcessor(context).handleExecute(command, 7, prepared, packet, null);
                 Assertions.assertEquals(1, executors.constructed().size());
                 Mockito.verify(executors.constructed().get(0)).execute();
+                ByteBuffer forwarded = MysqlProtocolAdapter.of(context).getPrepareExecuteBuffer();
                 if (proxy) {
-                    Assertions.assertNull(context.getPrepareExecuteBuffer());
+                    Assertions.assertNull(forwarded);
                 } else {
-                    Assertions.assertNotNull(context.getPrepareExecuteBuffer());
-                    Assertions.assertNotSame(packet, context.getPrepareExecuteBuffer());
-                    Assertions.assertEquals(0, context.getPrepareExecuteBuffer().remaining());
+                    Assertions.assertNotNull(forwarded);
+                    Assertions.assertNotSame(packet, forwarded);
+                    Assertions.assertEquals(0, forwarded.remaining());
                     Assertions.assertEquals(9, packet.position());
                 }
             }
@@ -90,7 +93,7 @@ public class MysqlConnectProcessorCursorFetchTest {
 
     @Test
     public void testEmptyCursorFetchResetAndClose() throws Exception {
-        ConnectContext context = new ConnectContext();
+        ConnectContext context = new ConnectContext(new MysqlProtocolAdapter(new DummyMysqlChannel()));
         PreparedStatementContext prepared = new PreparedStatementContext(
                 Mockito.mock(PrepareCommand.class), context, new StatementContext(), "7");
         context.addPreparedStatementContext("7", prepared);
@@ -114,11 +117,12 @@ public class MysqlConnectProcessorCursorFetchTest {
 
     private ConnectContext execute(boolean cursorRequested, boolean clientDeprecatedEof,
             boolean identifiedClient) throws Exception {
-        ConnectContext context = new ConnectContext();
-        context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        DummyMysqlChannel channel = new DummyMysqlChannel();
         if (clientDeprecatedEof) {
-            context.getMysqlChannel().setClientDeprecatedEOF();
+            channel.setClientDeprecatedEOF();
         }
+        ConnectContext context = new ConnectContext(new MysqlProtocolAdapter(channel));
+        context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
         if (identifiedClient) {
             context.setConnectAttributes(ImmutableMap.of(
                     "_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));

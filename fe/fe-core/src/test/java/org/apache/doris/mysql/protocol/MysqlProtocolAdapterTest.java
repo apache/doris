@@ -58,8 +58,8 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 
 /**
- * A MySQL connection, a proxy context on the master and an internal context are all a
- * ConnectContext bound to a MysqlProtocolAdapter; the channel tells them apart.
+ * A MySQL connection and a proxy context on the master are both a ConnectContext bound to a
+ * MysqlProtocolAdapter; the channel tells them apart.
  */
 public class MysqlProtocolAdapterTest {
     private boolean savedRunningUnitTest;
@@ -77,21 +77,28 @@ public class MysqlProtocolAdapterTest {
     }
 
     @Test
-    public void testInternalContextIsAMysqlContextWithoutAClient() {
-        ConnectContext ctx = new ConnectContext();
+    public void testOnlyAMysqlConnectionHasAMysqlSide() {
+        MysqlProtocolAdapter protocol = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        ConnectContext ctx = new ConnectContext(protocol);
 
+        Assertions.assertSame(protocol, MysqlProtocolAdapter.of(ctx));
         Assertions.assertEquals(ConnectType.MYSQL, ctx.getConnectType());
         Assertions.assertEquals(TResultSinkType.MYSQL_PROTOCOL, ctx.getResultSinkType());
-        Assertions.assertTrue(ctx.getMysqlChannel() instanceof DummyMysqlChannel);
-        Assertions.assertSame(ctx.getMysqlChannel(), MysqlProtocolAdapter.of(ctx).getChannel());
-        Assertions.assertEquals(MysqlCapability.DEFAULT_CAPABILITY, ctx.getServerCapability());
+        Assertions.assertEquals(MysqlCapability.DEFAULT_CAPABILITY, protocol.getServerCapability());
         Assertions.assertFalse(ctx.isProxy());
 
         // What only an Arrow Flight SQL session has is absent, not stubbed.
-        Assertions.assertNull(ctx.getProtocolAdapter().sessionKey());
-        // And such a session has no MySQL side.
-        ConnectContext flight = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
-        Assertions.assertThrows(IllegalStateException.class, () -> MysqlProtocolAdapter.of(flight));
+        Assertions.assertNull(protocol.sessionKey());
+        // And such a session has no MySQL side. Nor has a session without a client, although its type is MYSQL too.
+        assertHasNoMysqlSide(new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity")),
+                "FakeFlightProtocolAdapter");
+        assertHasNoMysqlSide(new ConnectContext(), "InternalProtocolAdapter");
+    }
+
+    private static void assertHasNoMysqlSide(ConnectContext ctx, String adapter) {
+        IllegalStateException refused = Assertions.assertThrows(IllegalStateException.class,
+                () -> MysqlProtocolAdapter.of(ctx));
+        Assertions.assertEquals("not a MySQL connection: " + adapter, refused.getMessage());
     }
 
     @Test
@@ -102,7 +109,7 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertEquals(ConnectType.MYSQL, ctx.getConnectType());
         Assertions.assertTrue(ctx.isProxy());
         Assertions.assertEquals("session-1", ctx.getSessionId());
-        Assertions.assertTrue(ctx.getMysqlChannel() instanceof ProxyMysqlChannel);
+        Assertions.assertTrue(protocol.getChannel() instanceof ProxyMysqlChannel);
 
         // What the forwarded statement sends is kept, in order, for the frontend the client is
         // connected to.
@@ -127,7 +134,7 @@ public class MysqlProtocolAdapterTest {
     @Test
     public void testConnectionRegistersItsTraceIdInThePool() {
         ConnectScheduler scheduler = new ConnectScheduler(10, 10);
-        ConnectContext ctx = new ConnectContext();
+        ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(new DummyMysqlChannel()));
         ctx.setConnectScheduler(scheduler);
         ctx.setTraceId("trace-1");
         TUniqueId queryId = new TUniqueId(1, 2);
@@ -140,16 +147,16 @@ public class MysqlProtocolAdapterTest {
 
     @Test
     public void testCursorTerminatorFollowsTheExecuteFlagAndTheClient() {
-        ConnectContext ctx = new ConnectContext();
-        MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
+        MysqlProtocolAdapter protocol = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        ConnectContext ctx = new ConnectContext(protocol);
         ctx.setConnectAttributes(ImmutableMap.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
 
         // An older FE cannot handle FETCH. Preserve its legacy framing during an upgrade.
         protocol.restoreFromForwardRequest(ctx, new TMasterOpRequest());
         // Only a COM_STMT_EXECUTE that asked for a cursor ...
         Assertions.assertFalse(protocol.clientConsumesCursorMetadataTerminator(ctx));
-        ctx.setCursorFetchRequested(true);
-        Assertions.assertTrue(ctx.isCursorFetchRequested());
+        protocol.setCursorFetchRequested(true);
+        Assertions.assertTrue(protocol.isCursorFetchRequested());
         Assertions.assertTrue(protocol.clientConsumesCursorMetadataTerminator(ctx));
         // ... from a Connector/J release that swallows the terminator.
         ctx.setConnectAttributes(ImmutableMap.of("_client_name", "MySQL Connector/J", "_client_version", "9.5.0"));
@@ -157,7 +164,7 @@ public class MysqlProtocolAdapterTest {
 
         // The flag belongs to the statement: it is gone once the statement is over.
         ctx.clear();
-        Assertions.assertFalse(ctx.isCursorFetchRequested());
+        Assertions.assertFalse(protocol.isCursorFetchRequested());
     }
 
     @Test
@@ -166,7 +173,7 @@ public class MysqlProtocolAdapterTest {
         channel.setClientDeprecatedEOF();
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
         MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
-        ctx.setCursorFetchRequested(true);
+        protocol.setCursorFetchRequested(true);
         ctx.getState().setEof();
         PreparedStatementContext prepared = new PreparedStatementContext(
                 null, ctx, new StatementContext(), "7");
@@ -274,8 +281,8 @@ public class MysqlProtocolAdapterTest {
 
     @Test
     public void testAMysqlConnectionCanTakeEveryKindOfResult() {
-        ConnectContext ctx = new ConnectContext();
-        MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
+        MysqlProtocolAdapter protocol = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        ConnectContext ctx = new ConnectContext(protocol);
 
         Assertions.assertTrue(protocol.supportsSqlCacheReplay());
         Assertions.assertTrue(protocol.canReplayForwardedQueryResult());
@@ -337,34 +344,13 @@ public class MysqlProtocolAdapterTest {
     }
 
     @Test
-    public void testHttpContextForwardsWithoutMysqlCapabilities() {
-        // HTTP controllers create an internal context without a MySQL handshake.
-        ConnectContext ctx = new ConnectContext();
-        Assertions.assertNull(ctx.getCapability());
-        TMasterOpRequest request = new TMasterOpRequest();
-
-        ctx.getProtocolAdapter().fillForwardRequest(ctx, request);
-
-        Assertions.assertFalse(request.isSetMysqlCapability());
-        Assertions.assertFalse(request.isSetClientDeprecatedEOF());
-        Assertions.assertFalse(request.isSetPrepareExecuteBuffer());
-        Assertions.assertFalse(request.isSetCursorFetchRequested());
-
-        // The master can execute the request using its default proxy capabilities.
-        ConnectContext proxy = MysqlClientProtocol.newForwardReplay("http-session").getConnectContext();
-        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
-        Assertions.assertNotNull(proxy.getCapability());
-        Assertions.assertFalse(proxy.getCapability().isDeprecatedEOF());
-    }
-
-    @Test
     public void testForwardRequestCarriesWhatTheMasterNeedsToAnswerTheClient() {
         MysqlChannel channel = Mockito.mock(MysqlChannel.class);
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
         MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(ctx);
         int flags = MysqlCapability.DEFAULT_CAPABILITY.getFlags()
                 & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
-        ctx.setCapability(new MysqlCapability(flags));
+        protocol.setCapability(new MysqlCapability(flags));
 
         // A COM_QUERY: the negotiated capabilities, nothing about a prepared statement.
         TMasterOpRequest request = new TMasterOpRequest();
@@ -377,11 +363,11 @@ public class MysqlProtocolAdapterTest {
         // A COM_STMT_EXECUTE from a client that deprecated EOF: the execute packet and the cursor
         // flag travel too.
         flags |= MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
-        ctx.setCapability(new MysqlCapability(flags));
+        protocol.setCapability(new MysqlCapability(flags));
         Mockito.when(channel.clientDeprecatedEOF()).thenReturn(true);
         ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
-        ctx.setPrepareExecuteBuffer(ByteBuffer.wrap(new byte[] {7, 0, 0, 0}));
-        ctx.setCursorFetchRequested(true);
+        protocol.setPrepareExecuteBuffer(ByteBuffer.wrap(new byte[] {7, 0, 0, 0}));
+        protocol.setCursorFetchRequested(true);
         request = new TMasterOpRequest();
         protocol.fillForwardRequest(ctx, request);
         Assertions.assertTrue(request.isClientDeprecatedEOF());
@@ -392,11 +378,12 @@ public class MysqlProtocolAdapterTest {
 
         // The master's proxy context takes them over.
         ConnectContext proxy = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
-        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
-        Assertions.assertEquals(flags, proxy.getCapability().getFlags());
-        Assertions.assertTrue(proxy.getCapability().isDeprecatedEOF());
-        Assertions.assertTrue(proxy.getMysqlChannel().clientDeprecatedEOF());
-        Assertions.assertTrue(proxy.isCursorFetchRequested());
+        MysqlProtocolAdapter onMaster = MysqlProtocolAdapter.of(proxy);
+        onMaster.restoreFromForwardRequest(proxy, request);
+        Assertions.assertEquals(flags, onMaster.getCapability().getFlags());
+        Assertions.assertTrue(onMaster.getCapability().isDeprecatedEOF());
+        Assertions.assertTrue(onMaster.getChannel().clientDeprecatedEOF());
+        Assertions.assertTrue(onMaster.isCursorFetchRequested());
     }
 
     @Test

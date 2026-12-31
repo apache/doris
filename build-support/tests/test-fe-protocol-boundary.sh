@@ -20,8 +20,9 @@
 # Self-test for build-support/check-fe-protocol-boundary.sh.
 #
 # The gate passes on the real tree, so only a fixture can prove that it catches what it must. The
-# fixture starts clean: it has the protocol code and one import for each line of the gate's table
-# KNOWN. Then each case below changes it, and changing it back makes it clean again.
+# gate that runs on it is a copy with one more line in its table KNOWN, which can be empty. The
+# fixture starts clean: it has the protocol code and one import for each line of that table. Then
+# each case below changes it, and changing it back makes it clean again.
 #   - new references: a line that the gate must report ends in "// RED <class>"; it must report
 #     all of these lines and no other
 #   - a known reference that is gone, although a comment still names it
@@ -32,10 +33,12 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GATE="${SCRIPT_DIR}/../check-fe-protocol-boundary.sh"
 
 FX="$(mktemp -d)"
 trap 'rm -rf "${FX}"' EXIT
+GATE="${FX}/gate.sh"
+awk '{ print } /^KNOWN=.$/ { print "qe/Known.java org.apache.doris.mysql.MysqlChannel" }' \
+    "${SCRIPT_DIR}/../check-fe-protocol-boundary.sh" > "${GATE}"
 SRC="${FX}/fe-core/src/main/java/org/apache/doris"
 FLIGHT="${FX}/fe-client-protocol-flight-sql/src/main/java/org/apache/doris/arrowflight"
 
@@ -44,7 +47,7 @@ FAILED=0
 # check <case> <exit code> <text of the message> <reported lines>
 check() {
     local out code reported
-    out="$("${GATE}" "${FX}" 2>&1)" && code=0 || code=$?
+    out="$(bash "${GATE}" "${FX}" 2>&1)" && code=0 || code=$?
     reported="$(grep '^  ' <<< "${out}")"
     if [[ "${code}" != "$2" || "${out}" != *"$3"* || "${reported}" != "$4" ]]; then
         echo "FAIL: $1: expected exit $2, a message with \"$3\" and these lines:"

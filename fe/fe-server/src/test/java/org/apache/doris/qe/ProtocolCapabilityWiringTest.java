@@ -36,11 +36,14 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
+import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.rpc.RpcException;
+import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
@@ -114,7 +117,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
 
     // On a follower a query is forwarded to the master when the session asks for it
     // (ForceForwardAllQueriesTest); an Arrow Flight SQL session cannot take the master's answer
-    // and is refused before any rpc, a MySQL connection goes on to forward.
+    // and is refused before any rpc, a MySQL connection and an internal session go on to forward.
     @Test
     public void testForwardedQueryIsRefusedOnAFlightSessionBeforeTheRpc() throws Exception {
         Env env = Env.getCurrentEnv();
@@ -137,18 +140,18 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             Assertions.assertFalse(refused.hasForwardedToMaster());
             Assertions.assertEquals(MysqlStateType.ERR, flight.getState().getStateType());
 
-            ConnectContext mysql = createDefaultCtx();
-            mysql.setDatabase(DB_NAME);
-            mysql.setThreadLocalInfo();
-            mysql.getSessionVariable().forceForwardAllQueries = true;
-            StmtExecutor forwarded = new StmtExecutor(mysql, analyzeAndGetStmtByNereids("select 1", mysql));
-            try {
-                forwarded.execute();
-            } catch (Exception expected) {
-                // There is no master to reach from a unit test; what matters is that the
-                // statement was handed to the forwarding path instead of being refused.
+            for (ConnectContext ctx : List.of(mysqlContext(), internalContext())) {
+                ctx.setThreadLocalInfo();
+                ctx.getSessionVariable().forceForwardAllQueries = true;
+                StmtExecutor forwarded = new StmtExecutor(ctx, analyzeAndGetStmtByNereids("select 1", ctx));
+                try {
+                    forwarded.execute();
+                } catch (Exception expected) {
+                    // There is no master to reach from a unit test; what matters is that the
+                    // statement was handed to the forwarding path instead of being refused.
+                }
+                Assertions.assertTrue(forwarded.hasForwardedToMaster());
             }
-            Assertions.assertTrue(forwarded.hasForwardedToMaster());
         } finally {
             Deencapsulation.setField(env, "feType", originalFeType);
             canRead.set(originalCanRead);
@@ -226,34 +229,35 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     }
 
     // A query whose backend rpc failed is run again under a new query id on a MySQL connection: its
-    // client has seen nothing of the failed attempt. A Flight session gets the failure instead,
-    // because the backend endpoints the failed attempt registered would have to be withdrawn
-    // first. The mocked backend answers the first exec_plan_fragment rpc with a TIMEOUT status,
-    // which the coordinator raises as the RpcException the executor retries on.
+    // client has seen nothing of the failed attempt. So is one on an internal session, which has no
+    // client. A Flight session gets the failure instead, because the backend endpoints the failed
+    // attempt registered would have to be withdrawn first. The mocked backend answers the first
+    // exec_plan_fragment rpc with a TIMEOUT status, which the coordinator raises as the RpcException
+    // the executor retries on.
     @Test
     public void testAFailedQueryIsRetriedOnlyWhereTheClientCannotTell() throws Exception {
         createTable("create table retry_tbl (k int) distributed by hash(k) buckets 1"
                 + " properties ('replication_num' = '1')");
         try {
-            ConnectContext mysql = createDefaultCtx();
-            mysql.setDatabase(DB_NAME);
-            mysql.setThreadLocalInfo();
-            // The table is empty; without this the scan folds into an empty relation the frontend
-            // answers by itself and no backend rpc is ever sent.
-            mysql.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
-            StmtExecutor retried = executorFor(mysql, "select k from retry_tbl");
-            TUniqueId firstQueryId = new TUniqueId(1, 1);
-            int callsBefore = DefaultPBackendServiceImpl.getExecPlanFragmentCalls();
-            DefaultPBackendServiceImpl.failNextExecPlanFragments(1);
+            for (ConnectContext ctx : List.of(mysqlContext(), internalContext())) {
+                ctx.setThreadLocalInfo();
+                // The table is empty; without this the scan folds into an empty relation the frontend
+                // answers by itself and no backend rpc is ever sent.
+                ctx.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+                StmtExecutor retried = executorFor(ctx, "select k from retry_tbl");
+                TUniqueId firstQueryId = new TUniqueId(1, 1);
+                int callsBefore = DefaultPBackendServiceImpl.getExecPlanFragmentCalls();
+                DefaultPBackendServiceImpl.failNextExecPlanFragments(1);
 
-            retried.execute(firstQueryId);
+                retried.execute(firstQueryId);
 
-            Assertions.assertEquals(MysqlStateType.EOF, mysql.getState().getStateType(),
-                    mysql.getState().getErrorMessage());
-            // The rpc that failed, then at least the one that succeeded, under a new query id.
-            Assertions.assertEquals(0, DefaultPBackendServiceImpl.getPendingExecPlanFragmentFailures());
-            Assertions.assertTrue(DefaultPBackendServiceImpl.getExecPlanFragmentCalls() - callsBefore >= 2);
-            Assertions.assertNotEquals(firstQueryId, mysql.queryId());
+                Assertions.assertEquals(MysqlStateType.EOF, ctx.getState().getStateType(),
+                        ctx.getState().getErrorMessage());
+                // The rpc that failed, then at least the one that succeeded, under a new query id.
+                Assertions.assertEquals(0, DefaultPBackendServiceImpl.getPendingExecPlanFragmentFailures());
+                Assertions.assertTrue(DefaultPBackendServiceImpl.getExecPlanFragmentCalls() - callsBefore >= 2);
+                Assertions.assertNotEquals(firstQueryId, ctx.queryId());
+            }
 
             ConnectContext flight = flightContext();
             flight.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
@@ -361,9 +365,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
         // The caller's client did not deprecate EOF; an internal session's default capabilities do.
         RecordingMysqlChannel callerChannel = new RecordingMysqlChannel();
         ConnectContext caller = new ConnectContext(new MysqlProtocolAdapter(callerChannel));
-        ConnectContext internal = createDefaultCtx();
-        internal.setDatabase(DB_NAME);
-        internal.setThreadLocalInfo();
+        ConnectContext internal = internalContext();
         try {
             StmtExecutor executor = executorFor(internal, "select 1");
 
@@ -382,6 +384,65 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
         }
     }
 
+    // The rows of a query that the frontend runs for itself go to the code that asked for them or nowhere.
+    // Either way the session knows how the query went, and the audit log shows a MySQL session without an
+    // address.
+    @Test
+    public void testAnInternalSessionRunsStatementsWithoutAClient() throws Exception {
+        createTable("create table internal_tbl (k int) distributed by hash(k) buckets 1"
+                + " properties ('replication_num' = '1')");
+        Env env = Env.getCurrentEnv();
+        WorkloadRuntimeStatusMgr auditSink = env.getWorkloadRuntimeStatusMgr();
+        List<AuditEvent> audited = new ArrayList<>();
+        Deencapsulation.setField(env, "workloadRuntimeStatusMgr",
+                Mockito.mock(WorkloadRuntimeStatusMgr.class, call -> {
+                    if (call.getMethod().getName().equals("submitFinishQueryToAudit")) {
+                        audited.add(call.getArgument(0));
+                    }
+                    return Mockito.RETURNS_DEFAULTS.answer(call);
+                }));
+        // The rows 7 and NULL, as a backend encodes them.
+        DefaultPBackendServiceImpl.returnRows(new byte[][] {{1, '7'}, {(byte) 0xFB}});
+        try {
+            ConnectContext own = internalContext();
+            // The table is empty; without this the frontend would answer the query by itself.
+            own.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+            Map<String, Integer> returnedRows = Map.of(
+                    "select 1", 1,
+                    "select k from internal_tbl", 2,
+                    "show variables like 'wait_timeout'", 1);
+            for (Map.Entry<String, Integer> statement : returnedRows.entrySet()) {
+                own.getState().reset();
+                own.resetReturnRows();
+                executorFor(own, statement.getKey()).execute();
+                Assertions.assertEquals(MysqlStateType.EOF, own.getState().getStateType(), statement.getKey());
+                Assertions.assertEquals(statement.getValue().longValue(), own.getReturnRows(), statement.getKey());
+            }
+            Assertions.assertTrue(audited.isEmpty());
+
+            for (ConnectContext ctx : List.of(own, mysqlContext().createInternalQueryContext(),
+                    flightContext().createInternalQueryContext())) {
+                ctx.setThreadLocalInfo();
+                List<ResultRow> rows = new StmtExecutor(ctx, "select 1").executeInternalQuery();
+                Assertions.assertEquals(1, rows.size());
+                Assertions.assertEquals("1", rows.get(0).get(0));
+
+                Assertions.assertEquals(1, audited.size());
+                AuditEvent event = audited.remove(0);
+                Assertions.assertTrue(event.isInternal);
+                Assertions.assertEquals("MySQL", event.protocol);
+                Assertions.assertEquals("", event.clientIp);
+                Assertions.assertEquals("root", event.user);
+                Assertions.assertEquals(ctx == own ? "Sleep" : "Query", event.commandType);
+            }
+        } finally {
+            DefaultPBackendServiceImpl.returnRows(null);
+            Deencapsulation.setField(env, "workloadRuntimeStatusMgr", auditSink);
+            connectContext.setThreadLocalInfo();
+            dropTable("internal_tbl", true);
+        }
+    }
+
     // An executor the way the connect processor builds one: the parsed statement carries the
     // original text, and the statement context knows it (so a Coordinator runs the query).
     private static StmtExecutor executorFor(ConnectContext ctx, String sql) {
@@ -393,8 +454,21 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
         return new StmtExecutor(ctx, adapter);
     }
 
-    private ConnectContext flightContext() {
-        ConnectContext ctx = new ConnectContext(new FlightProtocolAdapter("test-peer-identity"));
+    private static ConnectContext mysqlContext() {
+        MysqlProtocolAdapter adapter = new MysqlProtocolAdapter(new RecordingMysqlChannel());
+        adapter.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        return start(new ConnectContext(adapter));
+    }
+
+    private static ConnectContext flightContext() {
+        return start(new ConnectContext(new FlightProtocolAdapter("test-peer-identity")));
+    }
+
+    private static ConnectContext internalContext() {
+        return start(new ConnectContext());
+    }
+
+    private static ConnectContext start(ConnectContext ctx) {
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());

@@ -295,7 +295,8 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
     }
 
     private ConnectContext newContext(RecordingMysqlChannel channel, int clientFlags) {
-        ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
+        MysqlProtocolAdapter protocol = new MysqlProtocolAdapter(channel);
+        ConnectContext ctx = new ConnectContext(protocol);
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
         ctx.setRemoteIP("127.0.0.1");
         ctx.setEnv(Env.getCurrentEnv());
@@ -305,14 +306,16 @@ public class MysqlPacketGoldenTest extends TestWithFeService {
         // effective capability is the intersection with the server's, and the two channel flags are
         // set from it. Everything the golden records downstream depends on this.
         MysqlCapability clientCapability = new MysqlCapability(clientFlags);
-        ctx.setCapability(new MysqlCapability(ctx.getServerCapability().getFlags() & clientCapability.getFlags()));
-        if (ctx.getCapability().isDeprecatedEOF()) {
+        MysqlCapability capability = new MysqlCapability(
+                protocol.getServerCapability().getFlags() & clientCapability.getFlags());
+        protocol.setCapability(capability);
+        if (capability.isDeprecatedEOF()) {
             channel.setClientDeprecatedEOF();
         }
         if (clientCapability.isClientMultiStatements()) {
             channel.setClientMultiStatements();
         }
-        channel.getSerializer().setCapability(ctx.getCapability());
+        channel.getSerializer().setCapability(capability);
         ctx.setThreadLocalInfo();
         return ctx;
     }

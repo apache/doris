@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
@@ -46,9 +47,10 @@ public class FEOpExecutorMysqlProtocolTest {
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             ConnectContext context = createContext();
-            context.getMysqlChannel().setClientDeprecatedEOF();
+            MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(context);
+            protocol.getChannel().setClientDeprecatedEOF();
             context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
-            context.setCursorFetchRequested(true);
+            protocol.setCursorFetchRequested(true);
             context.setConnectAttributes(ImmutableMap.of(
                     "_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
 
@@ -60,7 +62,7 @@ public class FEOpExecutorMysqlProtocolTest {
             Assertions.assertEquals("8.2.0", request.getConnectAttributes().get("_client_version"));
 
             for (byte[] payload : Arrays.asList(new byte[0], new byte[] {0, 1, 3, 0, 42, 0, 0, 0})) {
-                context.setPrepareExecuteBuffer(ByteBuffer.wrap(payload));
+                protocol.setPrepareExecuteBuffer(ByteBuffer.wrap(payload));
                 request = new TestFEOpExecutor(context).build();
                 TMasterOpRequest restored = new TMasterOpRequest();
                 new TDeserializer().deserialize(restored, new TSerializer().serialize(request));
@@ -77,7 +79,7 @@ public class FEOpExecutorMysqlProtocolTest {
     public void testMysqlSessionKeepsCarryingDeprecatedEof() throws Exception {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
             ConnectContext context = createContext();
-            context.getMysqlChannel().setClientDeprecatedEOF();
+            MysqlProtocolAdapter.of(context).getChannel().setClientDeprecatedEOF();
 
             TMasterOpRequest request = new TestFEOpExecutor(context).build();
 
@@ -90,8 +92,9 @@ public class FEOpExecutorMysqlProtocolTest {
     public void testMysqlSessionWithoutDeprecatedEof() throws Exception {
         try (MockedStatic<Env> mockedEnv = mockSelfNode()) {
             ConnectContext context = createContext();
-            context.setCapability(new MysqlCapability(MysqlCapability.DEFAULT_CAPABILITY.getFlags()
-                    & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit()));
+            MysqlProtocolAdapter.of(context).setCapability(new MysqlCapability(
+                    MysqlCapability.DEFAULT_CAPABILITY.getFlags()
+                            & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit()));
 
             TMasterOpRequest request = new TestFEOpExecutor(context).build();
 
@@ -107,24 +110,26 @@ public class FEOpExecutorMysqlProtocolTest {
         TMasterOpRequest request = new TMasterOpRequest();
         request.setMysqlCapability(legacyFlags);
         ConnectContext context = createContext();
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
-        Assertions.assertEquals(legacyFlags, context.getCapability().getFlags());
-        Assertions.assertFalse(context.getMysqlChannel().getSerializer().getCapability().isDeprecatedEOF());
+        MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(context);
+        protocol.restoreFromForwardRequest(context, request);
+        Assertions.assertEquals(legacyFlags, protocol.getCapability().getFlags());
+        Assertions.assertFalse(protocol.getChannel().getSerializer().getCapability().isDeprecatedEOF());
 
         request = new TMasterOpRequest();
         request.setClientDeprecatedEOF(true);
         request.setPrepareExecuteBuffer(new byte[] {0});
         context = createContext();
         context.setConnectAttributes(ImmutableMap.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
-        Assertions.assertFalse(context.isCursorFetchRequested());
-        Assertions.assertTrue(context.getCapability().isDeprecatedEOF());
+        protocol = MysqlProtocolAdapter.of(context);
+        protocol.restoreFromForwardRequest(context, request);
+        Assertions.assertFalse(protocol.isCursorFetchRequested());
+        Assertions.assertTrue(protocol.getCapability().isDeprecatedEOF());
         request.setCursorFetchRequested(true);
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
-        Assertions.assertTrue(context.isCursorFetchRequested());
+        protocol.restoreFromForwardRequest(context, request);
+        Assertions.assertTrue(protocol.isCursorFetchRequested());
         request.setCursorFetchRequested(false);
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
-        Assertions.assertFalse(context.isCursorFetchRequested());
+        protocol.restoreFromForwardRequest(context, request);
+        Assertions.assertFalse(protocol.isCursorFetchRequested());
     }
 
     private static MockedStatic<Env> mockSelfNode() {
@@ -136,10 +141,11 @@ public class FEOpExecutorMysqlProtocolTest {
     }
 
     private ConnectContext createContext() {
-        ConnectContext context = new ConnectContext();
+        MysqlProtocolAdapter client = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        client.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        ConnectContext context = new ConnectContext(client);
         context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"));
         context.setRemoteIP("127.0.0.1");
-        context.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
         return context;
     }
 

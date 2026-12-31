@@ -26,6 +26,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.protocol.MysqlCredentialExchange;
+import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.mysql.protocol.MysqlResponsePackets;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
@@ -51,7 +52,7 @@ public class MysqlProto {
 
     private static boolean failHandshake(ConnectContext context, String errMsg) {
         if (LOG.isDebugEnabled()) {
-            LOG.debug("{}: remote={}", errMsg, context.getMysqlChannel().getRemoteHostPortString());
+            LOG.debug("{}: remote={}", errMsg, context.getRemoteHostPortString());
         }
         context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, errMsg);
         return false;
@@ -82,7 +83,7 @@ public class MysqlProto {
     // send response packet(OK/EOF/ERR).
     // before call this function, should set information in state of ConnectContext
     public static void sendResponsePacket(ConnectContext context) throws IOException {
-        MysqlChannel channel = context.getMysqlChannel();
+        MysqlChannel channel = MysqlProtocolAdapter.of(context).getChannel();
         MysqlSerializer serializer = channel.getSerializer();
         MysqlPacket packet = MysqlResponsePackets.of(context.getState());
 
@@ -101,7 +102,8 @@ public class MysqlProto {
      * IOException:
      */
     public static boolean negotiate(ConnectContext context) throws IOException {
-        MysqlChannel channel = context.getMysqlChannel();
+        MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(context);
+        MysqlChannel channel = protocol.getChannel();
         MysqlSerializer serializer = channel.getSerializer();
         context.getState().setOk();
 
@@ -109,7 +111,7 @@ public class MysqlProto {
         serializer.reset();
         MysqlHandshakePacket handshakePacket = new MysqlHandshakePacket(context.getConnectionId());
         handshakePacket.writeTo(serializer);
-        context.setMysqlHandshakePacket(handshakePacket);
+        protocol.setHandshakePacket(handshakePacket);
         try {
             channel.sendAndFlush(serializer.toByteBuffer());
         } catch (IOException e) {
@@ -140,7 +142,7 @@ public class MysqlProto {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("server is also using ssl connection. Will use ssl mode for data exchange.");
                 }
-                MysqlSslContext mysqlSslContext = context.getMysqlSslContext();
+                MysqlSslContext mysqlSslContext = protocol.getSslContext();
                 mysqlSslContext.init();
                 channel.initSslBuffer();
                 sslConnectionRequest = clientRequestPacket;
@@ -187,7 +189,7 @@ public class MysqlProto {
         }
         // we do not save client capability to context, so here we save CLIENT_MULTI_STATEMENTS to MysqlChannel
         if (capability.isClientMultiStatements()) {
-            context.getMysqlChannel().setClientMultiStatements();
+            channel.setClientMultiStatements();
         }
 
         MysqlAuthPacket authPacket = new MysqlAuthPacket();
@@ -198,7 +200,7 @@ public class MysqlProto {
         }
 
         // check capability
-        if (!MysqlCapability.isCompatible(context.getServerCapability(), authPacket.getCapability())) {
+        if (!MysqlCapability.isCompatible(protocol.getServerCapability(), authPacket.getCapability())) {
             // TODO: client return capability can not support
             ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
             sendResponsePacket(context);
@@ -206,12 +208,12 @@ public class MysqlProto {
         }
 
         // change the capability of serializer
-        context.setCapability(new MysqlCapability(context.getServerCapability().getFlags()
+        protocol.setCapability(new MysqlCapability(protocol.getServerCapability().getFlags()
                 & authPacket.getCapability().getFlags()));
-        if (context.getCapability().isDeprecatedEOF()) {
+        if (protocol.getCapability().isDeprecatedEOF()) {
             channel.setClientDeprecatedEOF();
         }
-        serializer.setCapability(context.getCapability());
+        serializer.setCapability(protocol.getCapability());
 
         String qualifiedUser = parseUser(context, authPacket.getAuthResponse(), authPacket.getUser());
         if (qualifiedUser == null) {

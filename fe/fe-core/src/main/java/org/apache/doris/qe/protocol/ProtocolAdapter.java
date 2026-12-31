@@ -33,9 +33,9 @@ import org.apache.doris.qe.ConnectContext.ConnectType;
  * {@link StatementDelivery} belongs to the thread that executes a statement, and
  * {@link ConnectionControl} can be called by any thread.
  *
- * <p>Implementations: {@code MysqlProtocolAdapter} (a MySQL client, a proxy context replaying a
- * forwarded statement on the master, and an internal context whose channel discards everything)
- * and {@code FlightProtocolAdapter} (an Arrow Flight SQL session).
+ * <p>Implementations: {@code MysqlProtocolAdapter} (a MySQL client, and a proxy context replaying a
+ * forwarded statement on the master), {@code FlightProtocolAdapter} (an Arrow Flight SQL session)
+ * and {@link InternalProtocolAdapter} (a session of this frontend itself, without a client).
  */
 public interface ProtocolAdapter extends ResultTraits, StatementDelivery, ConnectionControl {
 

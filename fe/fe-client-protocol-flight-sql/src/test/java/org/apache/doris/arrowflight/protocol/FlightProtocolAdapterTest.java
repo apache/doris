@@ -148,10 +148,7 @@ public class FlightProtocolAdapterTest {
         Assertions.assertEquals(ResultDelivery.PULLED, adapter.resultDelivery());
         Assertions.assertNull(adapter.getRequestResult());
 
-        // There is no MySQL side to such a session.
-        Assertions.assertThrows(IllegalStateException.class, ctx::getMysqlChannel);
-        Assertions.assertThrows(IllegalStateException.class, ctx::getCapability);
-        // And a MySQL session has no Arrow Flight SQL side.
+        // A session that is not one of Arrow Flight SQL has no such side.
         Assertions.assertThrows(IllegalStateException.class, () -> FlightProtocolAdapter.of(new ConnectContext()));
     }
 

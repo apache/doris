@@ -1217,7 +1217,6 @@ public class StmtExecutorTest extends TestWithFeService {
         ConnectContext context = Mockito.spy(connectContext);
         context.setSessionVariable(session);
         Mockito.doReturn(Mockito.mock(ResultSender.class)).when(context).getResultSender();
-        context.getMysqlChannel().reset();
         context.setStartTime();
         TUniqueId firstQueryId = new TUniqueId(0x22040L, 19L);
         context.setQueryId(firstQueryId);
