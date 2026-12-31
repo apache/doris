@@ -26,6 +26,7 @@
 #include "util/slice.h"
 
 namespace doris {
+class Status;
 namespace segment_v2 {
 
 static constexpr size_t STORAGE_PAGE_SIZE_DEFAULT_VALUE = 65536;
@@ -49,6 +50,15 @@ struct PageBuilderOptions {
 
     // Allocation hint only: compact pages in an adaptive column can exceed this row count.
     uint32_t dense_page_row_limit = 0;
+    // Only the V3 plain builder used after dictionary overflow receives this limit.
+    uint32_t split_string_page_target_rows = 0;
+};
+
+// The iterator pins the returned character page until the next seek.
+class StringPayloadReader {
+public:
+    virtual ~StringPayloadReader() = default;
+    virtual Status seek(uint32_t offset, uint32_t total_bytes, uint32_t* start, Slice* data) = 0;
 };
 
 struct PageDecoderOptions {
@@ -56,6 +66,7 @@ struct PageDecoderOptions {
     bool only_read_offsets = false;
     // Borrowed from the iterator's companion page handle. Empty for OFFSET_ONLY.
     Slice string_payload;
+    StringPayloadReader* payload_reader = nullptr;
 };
 
 } // namespace segment_v2

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "storage/segment/common.h"
 #include "util/slice.h"
 
@@ -70,7 +71,7 @@ public:
 
     // Only V3 binary pages can move their characters out of the ordinal page.
     // ID pages and pages containing only empty strings keep the original layout.
-    virtual Status finish_with_payload(OwnedSlice* page, OwnedSlice* payload) {
+    virtual Status finish_with_payload(OwnedSlice* page, DorisVector<OwnedSlice>* payloads) {
         return finish(page);
     }
 

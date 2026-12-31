@@ -25,8 +25,9 @@
 // Trailer:
 //   |data_block_size(32-bit fixed)|num_elems(32-bit fixed)|
 //
-// SPLIT_BINARY_ENCODING moves Data into an independently compressed page.
-// Lengths and the trailer remain together, with the original data_block_size.
+// SPLIT_BINARY_ENCODING moves Data into one or more independently compressed pages.
+// The footer contains one direct pointer or a list of (logical byte offset, pointer) pairs.
+// Lengths and the trailer remain together, with the original total data_block_size.
 //
 // vs V2 (which interleaves length and data per-entry), V3 lets the pre-decoder
 // memcpy the entire data block in a single shot when converting to V1 layout,
@@ -65,6 +66,13 @@ public:
 
     bool is_page_full() override {
         bool ret = false;
+        if (_options.split_string_page_target_rows) {
+            // Bound decoded offsets and buffered bytes independently of payload page size.
+            // A single large value can exceed the soft byte limit.
+            constexpr size_t byte_limit = 2 * 1024 * 1024;
+            return _num_elems >= _options.split_string_page_target_rows ||
+                   _size_estimate > std::max(byte_limit, _options.data_page_size);
+        }
         if (_options.is_dict_page) {
             ret = _options.dict_page_size != 0 && _size_estimate > _options.dict_page_size;
         } else {
@@ -86,9 +94,15 @@ public:
                 }
             }
 
-            // Append the data straight into the contiguous data buffer. V3 stores the same
-            // bytes as V1/V2 (CHAR keeps its '\0' padding, VARCHAR does not); only the layout
-            // differs. CHAR padding is stripped on read by BinaryPlainPageV3PreDecoder<true>.
+            // Keep a string intact even if it alone exceeds the payload target.
+            if (_options.split_string_page_target_rows && _options.data_page_size && src->size &&
+                _data_buffer.size() && _data_buffer.size() + src->size > _options.data_page_size) {
+                RETURN_IF_CATCH_EXCEPTION({
+                    _payloads.emplace_back(_data_buffer.build());
+                    _data_buffer.reserve(_options.data_page_size);
+                });
+            }
+            // CHAR padding is stripped on read by BinaryPlainPageV3PreDecoder<true>.
             RETURN_IF_CATCH_EXCEPTION(_data_buffer.append(src->data, src->size));
 
             // Encode varuint length into a scratch buffer, then append.
@@ -111,17 +125,19 @@ public:
 
     Status finish(OwnedSlice* slice) override { return finish_with_payload(slice, nullptr); }
 
-    Status finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) override {
+    Status finish_with_payload(OwnedSlice* slice, DorisVector<OwnedSlice>* payloads) override {
         DCHECK(!_finished);
         _finished = true;
         RETURN_IF_CATCH_EXCEPTION({
             // Layout: |data...|lengths...|data_block_size(u32)|num_elems(u32)|
-            const uint32_t data_block_size = cast_set<uint32_t>(_data_buffer.size());
+            const uint32_t data_block_size = cast_set<uint32_t>(_raw_data_size);
+            DORIS_CHECK(payloads || _payloads.empty());
             // Keep the logical byte count in the lengths trailer even when the
             // characters have their own page. No companion is needed for zero bytes.
-            const bool split = payload != nullptr && data_block_size != 0;
+            const bool split = payloads != nullptr && data_block_size != 0;
             if (split) {
-                *payload = _data_buffer.build();
+                _payloads.emplace_back(_data_buffer.build());
+                *payloads = std::move(_payloads);
             } else {
                 _data_buffer.append(_lengths_buffer.data(), _lengths_buffer.size());
             }
@@ -135,6 +151,7 @@ public:
 
     Status reset() override {
         RETURN_IF_CATCH_EXCEPTION({
+            _payloads.clear();
             _data_buffer.clear();
             _lengths_buffer.clear();
             _data_buffer.reserve(_options.data_page_size == 0 ? 1024
@@ -160,6 +177,7 @@ private:
     BinaryPlainPageV3Builder(const PageBuilderOptions& options)
             : _size_estimate(0), _options(options) {}
 
+    DorisVector<OwnedSlice> _payloads;
     faststring _data_buffer;
     faststring _lengths_buffer;
     uint32_t _num_elems = 0;

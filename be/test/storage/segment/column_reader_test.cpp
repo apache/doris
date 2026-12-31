@@ -67,6 +67,7 @@
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "util/block_compression.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 #include "util/threadpool.h"
@@ -1043,8 +1044,30 @@ protected:
         }
     }
 
+    void verify_payload_reads(ColumnIterator& iterator, OlapReaderStatistics& stats,
+                              bool offsets_only) {
+        const auto before = stats.total_pages_num;
+        ASSERT_TRUE(iterator.seek_to_ordinal(2).ok());
+        // The length page footer locates all payloads. Seeking never reads another page.
+        ASSERT_EQ(stats.total_pages_num - before, 1);
+        const auto after_seek = stats.total_pages_num;
+        MutableColumnPtr out = ColumnString::create();
+        const std::vector<rowid_t> rows {2, 5, 14, 17};
+        ASSERT_TRUE(iterator.read_by_rowids(rows.data(), rows.size(), out).ok());
+        verify(*out, offsets_only, rows);
+        // Only payloads 0 and 3 are needed. In particular, skip both middle pages.
+        EXPECT_EQ(stats.total_pages_num - after_seek, offsets_only ? 0 : 2);
+
+        ASSERT_TRUE(iterator.seek_to_ordinal(5).ok());
+        out = ColumnString::create();
+        size_t count = 4;
+        ASSERT_TRUE(iterator.next_batch(&count, out).ok());
+        ASSERT_EQ(count, 4);
+        verify(*out, offsets_only, {5, 6, 7, 8});
+    }
+
     void scan(const ColumnMetaPB& meta, const io::FileReaderSPtr& source, bool offsets_only,
-              ScanSize* size) {
+              ScanSize* size, bool check_payload_reads = false) {
         const auto num_rows = _values->size();
         // Start each scan cold so both pay the same ordinal-index cost.
         std::shared_ptr<ColumnReader> reader;
@@ -1077,6 +1100,10 @@ protected:
         out = ColumnString::create();
         ASSERT_TRUE(iterator->read_by_rowids(rows.data(), rows.size(), out).ok());
         verify(*out, offsets_only, rows);
+        if (check_payload_reads) {
+            // The gather ended on row 255, outside the length page containing row 2.
+            ASSERT_NO_FATAL_FAILURE(verify_payload_reads(*iterator, stats, offsets_only));
+        }
 
         if (offsets_only) {
             // Append two batches, then gather across both plain and dictionary pages.
@@ -1139,6 +1166,69 @@ protected:
 
     ColumnString::MutablePtr _values = ColumnString::create();
 };
+
+TEST_F(SplitStringPageTest, IndependentPayloadPages) {
+    const bool saved_split = config::enable_split_string_pages;
+    const auto saved_rows = config::split_string_page_target_rows;
+    Defer restore {[&] {
+        config::enable_split_string_pages = saved_split;
+        config::split_string_page_target_rows = saved_rows;
+    }};
+    // Two distinct 256-byte values exhaust the 512-byte dictionary. Each remaining
+    // group of 16 values occupies one length page and four 1024-byte payload pages.
+    for (size_t i = 0; i < 258; ++i) {
+        std::string value(256, static_cast<char>(i));
+        _values->insert_data(value.data(), value.size());
+    }
+    config::enable_split_string_pages = true;
+    for (const auto compression : {NO_COMPRESSION, LZ4F}) {
+        config::split_string_page_target_rows = 16;
+        ColumnMetaPB meta;
+        io::FileReaderSPtr source;
+        auto status = write_column(
+                COLUMN_READER_FILE_TEST_DIR + "/footer_" + CompressionTypePB_Name(compression),
+                true, compression, FieldType::OLAP_FIELD_TYPE_STRING, &meta, &source);
+        ASSERT_TRUE(status.ok()) << status;
+        config::split_string_page_target_rows = 0;
+
+        ScanSize sizes;
+        ASSERT_NO_FATAL_FAILURE(scan(meta, source, true, &sizes, true));
+        ASSERT_NO_FATAL_FAILURE(scan(meta, source, false, &sizes, true));
+
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, _values->size(), source, &reader).ok());
+        OlapReaderStatistics stats;
+        OrdinalIndexReader* index = nullptr;
+        ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+        ASSERT_EQ(index->num_data_pages(), 17);
+        ASSERT_EQ(index->get_first_ordinal(1), 2);
+        ASSERT_EQ(index->get_first_ordinal(2), 18);
+
+        // Inspect the persisted footer independently of the decoder. Compression must
+        // change neither the number of payloads nor their logical byte offsets.
+        const auto length_page = index->seek_at_or_before(2).page();
+        BlockCompressionCodec* codec = nullptr;
+        ASSERT_TRUE(get_block_compression_codec(compression, &codec).ok());
+        PageHandle handle;
+        Slice body;
+        PageFooterPB footer;
+        ASSERT_TRUE(reader->read_page({.type = DATA_PAGE,
+                                       .file_reader = source.get(),
+                                       .stats = &stats,
+                                       .io_ctx = {}},
+                                      length_page, &handle, &body, &footer, codec)
+                            .ok());
+        EXPECT_FALSE(footer.has_string_payload());
+        ASSERT_EQ(footer.string_payloads_size(), 4);
+        for (int i = 0; i < 4; ++i) {
+            const auto& entry = footer.string_payloads(i);
+            EXPECT_TRUE(entry.has_start_offset());
+            EXPECT_EQ(entry.start_offset(), cast_set<uint32_t>(i) * 1024);
+            EXPECT_GT(entry.page_pointer().size(), 0);
+            EXPECT_LT(entry.page_pointer().offset(), length_page.offset);
+        }
+    }
+}
 
 TEST_F(SplitStringPageTest, ReadOnlyRequestedStreams) {
     const bool saved = config::enable_split_string_pages;

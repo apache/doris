@@ -604,6 +604,8 @@ DECLARE_mBool(enable_experimental_dense_nullmap);
 // Split string pages by default on the segment V4 branch. Keep this off during
 // upgrades until all readers support split pages. Disabling it only affects new writes.
 DECLARE_mBool(enable_split_string_pages);
+// Zero keeps the single-payload format. Enable only after upgrading all V4 readers.
+DECLARE_mInt32(split_string_page_target_rows);
 DECLARE_Bool(enable_bmi2_optimizations);
 
 // In ordered data compaction, min segment size for input rowset

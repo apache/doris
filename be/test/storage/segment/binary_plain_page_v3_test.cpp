@@ -28,8 +28,10 @@
 
 #include "common/logging.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "storage/cache/page_cache.h"
 #include "storage/olap_common.h"
+#include "storage/segment/binary_dict_page.h"
 #include "storage/segment/binary_plain_page_v3_pre_decoder.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
@@ -530,9 +532,10 @@ TEST_F(BinaryPlainPageV3Test, SplitStringPageLayoutAndCorruption) {
     ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(slices.data()), &count).ok());
     ASSERT_EQ(count, slices.size());
     OwnedSlice lengths;
-    OwnedSlice payload;
+    DorisVector<OwnedSlice> payload;
     ASSERT_TRUE(builder->finish_with_payload(&lengths, &payload).ok());
-    EXPECT_EQ(payload.slice().to_string(), "a" + long_value);
+    ASSERT_EQ(payload.size(), 1);
+    EXPECT_EQ(payload.front().slice().to_string(), "a" + long_value);
     // 1 + 1 + 2 varint bytes and the two fixed-width trailer fields.
     ASSERT_EQ(lengths.slice().size, 4 + 2 * sizeof(uint32_t));
     BinaryPlainPageV3PreDecoder<false, true> pre_decoder;
@@ -560,15 +563,85 @@ TEST_F(BinaryPlainPageV3Test, SplitStringPageLayoutAndCorruption) {
     EXPECT_FALSE(pre_decoder.decode(&ignored, &bad, 0, false, DATA_PAGE, "").ok());
 }
 
+TEST_F(BinaryPlainPageV3Test, SplitAtStringBoundariesAcrossAppends) {
+    PageBuilderOptions options;
+    options.data_page_size = 4;
+    options.split_string_page_target_rows = 6;
+    PageBuilder* raw = nullptr;
+    ASSERT_TRUE(BinaryPlainPageV3Builder<FieldType::OLAP_FIELD_TYPE_VARCHAR>::create(&raw, options)
+                        .ok());
+    std::unique_ptr<PageBuilder> builder(raw);
+    const Slice values[] = {Slice("abcd"), Slice(""), Slice("oversize"), Slice("x"),
+                            Slice("yz"),   Slice(""), Slice("next")};
+    size_t count = 2;
+    ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(values), &count).ok());
+    ASSERT_EQ(count, 2);
+    count = 5;
+    ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(values + 2), &count).ok());
+    ASSERT_EQ(count, 4);
+    ASSERT_TRUE(builder->is_page_full());
+    OwnedSlice lengths;
+    DorisVector<OwnedSlice> payloads;
+    ASSERT_TRUE(builder->finish_with_payload(&lengths, &payloads).ok());
+    ASSERT_EQ(payloads.size(), 3);
+    EXPECT_EQ(payloads[0].slice().to_string(), "abcd");
+    EXPECT_EQ(payloads[1].slice().to_string(), "oversize");
+    EXPECT_EQ(payloads[2].slice().to_string(), "xyz");
+    Slice page = lengths.slice();
+    BinaryPlainPageV3PreDecoder<false, true> pre_decoder;
+    std::unique_ptr<DataPage> decoded;
+    ASSERT_TRUE(pre_decoder.decode(&decoded, &page, 0, false, DATA_PAGE, "").ok());
+    PageDecoderOptions length_options;
+    length_options.only_read_offsets = true;
+    SplitBinaryPageDecoder decoder(page, length_options);
+    ASSERT_TRUE(decoder.init().ok());
+    MutableColumnPtr out = ColumnInt32::create();
+    count = 6;
+    ASSERT_TRUE(decoder.next_batch(&count, out).ok());
+    ASSERT_EQ(out->size(), 6);
+    for (size_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(assert_cast<const ColumnInt32&>(*out).get_data()[i], values[i].size);
+    }
+}
+
+TEST_F(BinaryPlainPageV3Test, RejectStringSpanningTwoPayloads) {
+    class TruncatedPayload final : public StringPayloadReader {
+    public:
+        Status seek(uint32_t, uint32_t, uint32_t* start, Slice* data) override {
+            *start = 0;
+            *data = Slice("ab");
+            return Status::OK();
+        }
+    } payload;
+    // Pre-decoded split page with one three-byte value, but only two bytes in its page.
+    faststring page;
+    put_fixed32_le(&page, SPLIT_BINARY_ENCODING);
+    put_fixed32_le(&page, 0);
+    put_fixed32_le(&page, 3);
+    put_fixed32_le(&page, 1);
+    PageDecoderOptions decoder_options;
+    decoder_options.payload_reader = &payload;
+    BinaryDictPageDecoder decoder(Slice(page), decoder_options);
+    ASSERT_TRUE(decoder.init().ok());
+    MutableColumnPtr out = ColumnString::create();
+    size_t count = 1;
+    EXPECT_FALSE(decoder.next_batch(&count, out).ok());
+    EXPECT_EQ(out->size(), 0);
+    const rowid_t row = 0;
+    count = 1;
+    EXPECT_FALSE(decoder.read_by_rowids(&row, 0, &count, out).ok());
+    EXPECT_EQ(out->size(), 0);
+}
+
 TEST_F(BinaryPlainPageV3Test, SplitStringPageEmptyValuesNeedNoPayload) {
     auto builder = make_builder<FieldType::OLAP_FIELD_TYPE_VARCHAR>();
     const Slice empty("");
     size_t count = 1;
     ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(&empty), &count).ok());
     OwnedSlice lengths;
-    OwnedSlice payload;
+    DorisVector<OwnedSlice> payload;
     ASSERT_TRUE(builder->finish_with_payload(&lengths, &payload).ok());
-    EXPECT_TRUE(payload.slice().empty());
+    EXPECT_TRUE(payload.empty());
     Slice page = lengths.slice();
     std::unique_ptr<DataPage> decoded;
     ASSERT_TRUE(apply_pre_decode(page, decoded).ok());

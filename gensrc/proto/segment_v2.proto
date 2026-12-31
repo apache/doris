@@ -70,7 +70,7 @@ enum PageTypePB {
     SHORT_KEY_PAGE = 4;
     PRIMARY_KEY_INDEX_PAGE = 5;
     ZONE_MAP_PAGE = 6;
-    // Raw string bytes. Only reachable through PageFooterPB.string_payload.
+    // Raw string bytes referenced by the length page footer.
     STRING_PAYLOAD_PAGE = 7;
 }
 
@@ -135,6 +135,12 @@ message ShortKeyFooterPB {
     optional uint32 num_segment_rows = 6;
 }
 
+message StringPayloadPB {
+    // First byte in the concatenated, uncompressed string data of this length page.
+    optional uint32 start_offset = 1;
+    optional PagePointerPB page_pointer = 2;
+}
+
 message PageFooterPB {
     // required: indicates which of the *_footer fields is set
     optional PageTypePB type = 1;
@@ -149,9 +155,10 @@ message PageFooterPB {
     optional DictPageFooterPB dict_page_footer = 9;
     // present only when type == SHORT_KEY_PAGE
     optional ShortKeyFooterPB short_key_page_footer = 10;
-    // A split string page holds just lengths and the NULL/position trailer. The
-    // companion page has its own compression, checksum and cache identity.
+    // A single payload (including the dictionary pool) keeps the original pointer.
     optional PagePointerPB string_payload = 11;
+    // Multiple payloads use only this list, ordered by start_offset from zero.
+    repeated StringPayloadPB string_payloads = 12;
 }
 
 // V4 binary bounds use the column's storage type. Flag bits 0 through 5
