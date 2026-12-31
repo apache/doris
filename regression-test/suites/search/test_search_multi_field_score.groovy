@@ -75,4 +75,12 @@ suite("test_search_multi_field_score") {
     scored("mixed_and_one_field", "plum AND tag:fruit AND pear", '"title","content"')
     // A query without explicit fields is still copied for each field.
     scored("bare_or", "pear OR plum", '"title","content"')
+
+    // This row has both bare terms in both fields. Parentheses around a nested AND change nothing.
+    sql "INSERT INTO test_search_multi_field_score VALUES (7, 'pear plum', 'pear plum', 'fruit')"
+    sql "sync"
+    scored("mixed_flat_and", "pear AND tag:fruit AND plum", '"title","content"')
+    scored("mixed_nested_and", "pear AND (tag:fruit AND plum)", '"title","content"')
+    // Rows with the excluded query in one field or in none get the same score.
+    scored("mixed_not", "NOT (tag:fruit AND pear)", '"title","content"')
 }

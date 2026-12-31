@@ -1469,6 +1469,16 @@ public class SearchDslParserTest {
                 bestFields("tag:x AND NOT pear AND NOT plum"));
         Assertions.assertEquals("AND(tag:x, OR(AND(title:pear, NOT(title:plum)), AND(content:pear, NOT(content:plum))))",
                 bestFields("tag:x AND pear AND NOT plum"));
+        // Parentheses around a nested AND change nothing.
+        Assertions.assertEquals("AND(tag:x, OR(AND(title:pear, title:plum), AND(content:pear, content:plum)))",
+                bestFields("pear AND (tag:x AND plum)"));
+        Assertions.assertEquals("AND(tag:x, tag:y, OR(AND(title:pear, title:plum), AND(content:pear, content:plum)))",
+                bestFields("(tag:x AND pear) AND (tag:y AND plum)"));
+        Assertions.assertEquals("NOT(AND(AND(tag:x, title:pear), AND(tag:x, content:pear)))",
+                bestFields("NOT (tag:x AND pear)"));
+        // Keeping tag:x once here would change which rows match.
+        Assertions.assertEquals("OR(AND(OR(tag:x, title:pear), title:plum), AND(OR(tag:x, content:pear), content:plum))",
+                bestFields("(tag:x OR pear) AND plum"));
         // "*" takes no field from the list either.
         Assertions.assertEquals("AND(*, NOT(AND(title:pear, content:pear)))", bestFields("* AND NOT pear"));
         // Without explicit clauses the whole query is copied.

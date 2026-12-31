@@ -38,6 +38,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
 /**
@@ -1492,22 +1493,21 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
                         .map(child -> expandNodeBestFields(child, fields))
                         .collect(Collectors.toList()));
             }
+            if (mixed && node.getType() == QsClauseType.NOT) {
+                return notInEveryField(node.getChildren(), fields);
+            }
             if (mixed && node.getType() == QsClauseType.AND) {
-                Map<Boolean, List<QsNode>> children = node.getChildren().stream().collect(Collectors.partitioningBy(
+                List<QsNode> clauses = andClauses(node).collect(Collectors.toList());
+                Map<Boolean, List<QsNode>> children = clauses.stream().collect(Collectors.partitioningBy(
                         child -> anyLeaf(child, MultiFieldExpander::takesFieldFromList)));
                 List<QsNode> perField = children.get(true);
-                if (perField.size() < node.getChildren().size()) {
+                if (perField.size() < clauses.size()) {
                     List<QsNode> expanded = children.get(false).stream()
                             .map(child -> expandNodeBestFields(child, fields))
                             .collect(Collectors.toCollection(ArrayList::new));
                     if (perField.stream().allMatch(child -> child.getType() == QsClauseType.NOT)) {
-                        // NOT adds no score inside an AND but does inside an OR, so negate the AND of the copies.
-                        List<QsNode> negated = perField.stream()
-                                .flatMap(child -> child.getChildren().stream()).collect(Collectors.toList());
-                        QsNode excluded = negated.size() == 1 ? negated.get(0)
-                                : new QsNode(QsClauseType.OR, negated);
-                        expanded.add(new QsNode(QsClauseType.NOT, Collections.singletonList(
-                                new QsNode(QsClauseType.AND, copyPerField(excluded, fields)))));
+                        expanded.add(notInEveryField(perField.stream()
+                                .flatMap(child -> child.getChildren().stream()).collect(Collectors.toList()), fields));
                     } else {
                         // The remaining clauses still have to match within one field.
                         expanded.add(expandNodeBestFields(
@@ -1517,6 +1517,22 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
                 }
             }
             return new QsNode(QsClauseType.OR, copyPerField(node, fields));
+        }
+
+        /** The clauses of an AND, including those of an AND nested in it: "a AND (b AND c)" has three. */
+        private static Stream<QsNode> andClauses(QsNode node) {
+            return node.getType() == QsClauseType.AND
+                    ? node.getChildren().stream().flatMap(MultiFieldExpander::andClauses) : Stream.of(node);
+        }
+
+        /**
+         * The same rows as an OR of the negated copies. That OR would add a constant score per copy,
+         * so negate the AND of the copies instead.
+         */
+        private static QsNode notInEveryField(List<QsNode> excluded, List<String> fields) {
+            QsNode any = excluded.size() == 1 ? excluded.get(0) : new QsNode(QsClauseType.OR, excluded);
+            return new QsNode(QsClauseType.NOT, Collections.singletonList(
+                    new QsNode(QsClauseType.AND, copyPerField(any, fields))));
         }
 
         private static List<QsNode> copyPerField(QsNode node, List<String> fields) {
