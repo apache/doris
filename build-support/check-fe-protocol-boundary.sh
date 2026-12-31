@@ -53,7 +53,6 @@ export LC_ALL=C
 # The list is meant to get shorter. When a change removes a reference, delete its line in the same
 # change; when a change adds a line, give the reason in the PR.
 KNOWN='
-load/loadv2/MysqlLoadManager.java org.apache.doris.mysql.MysqlSerializer
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel

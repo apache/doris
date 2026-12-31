@@ -73,6 +73,11 @@ public interface StatementDelivery {
                 + " connection cannot answer a request to prepare a statement");
     }
 
+    /** The files that the client can send over the connection of {@code ctx}, or null if it cannot send any. */
+    default ClientFileSource clientFiles(ConnectContext ctx) {
+        return null;
+    }
+
     /**
      * Whether the query being executed, which just failed, may be run again under a new query id
      * without the client noticing. Asked after each failed attempt of

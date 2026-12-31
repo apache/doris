@@ -42,6 +42,7 @@ import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.ClientFileSource;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
@@ -122,6 +123,11 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     public void onPrepared(ConnectContext ctx, int stmtId, List<String> labels, List<Slot> output)
             throws IOException {
         resultSender(ctx).sendStmtPrepareOK(stmtId, labels, output);
+    }
+
+    @Override
+    public ClientFileSource clientFiles(ConnectContext ctx) {
+        return capability.supportClientLocalFile() ? new MysqlClientFileSource(channel) : null;
     }
 
     @Override
