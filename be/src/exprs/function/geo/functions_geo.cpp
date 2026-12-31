@@ -204,7 +204,8 @@ struct StGeoHash {
         auto precision = ColumnView<TYPE_INT>::create(block.get_by_position(arguments[2]).column);
         const auto rows = lon.size();
         auto res = ColumnString::create();
-        res->reserve(rows);
+        res->get_offsets().reserve(rows);
+        res->get_chars().reserve(rows * geohash::MAX_PRECISION);
         auto null_map = ColumnUInt8::create(rows, 0);
         geohash::Buffer buffer;
         for (size_t row = 0; row < rows; ++row) {
@@ -234,10 +235,11 @@ struct StFromGeoHash {
     static Status execute(Block& block, const ColumnNumbers& arguments, size_t result) {
         DCHECK_EQ(arguments.size(), NUM_ARGS);
         const auto& input = block.get_by_position(arguments[0]).column;
+        const auto rows = input->size();
         auto res = ColumnFloat64::create();
-        res->reserve(input->size());
-        auto null_map = ColumnUInt8::create(input->size(), 0);
-        for (size_t row = 0; row < input->size(); ++row) {
+        res->reserve(rows);
+        auto null_map = ColumnUInt8::create(rows, 0);
+        for (size_t row = 0; row < rows; ++row) {
             const auto value = input->get_data_at(row);
             const auto corner = geohash::decode({value.data, value.size});
             if (!corner) {
