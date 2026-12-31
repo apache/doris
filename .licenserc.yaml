@@ -77,8 +77,8 @@ header:
     # FlightResultGoldenTest and FlightTicketFormatTest regenerate each file in full and
     # compare it to this one byte for byte, so a header would read back as unexpected leading
     # content; the tests print the regeneration command on mismatch.
-    - "fe/fe-core/src/test/resources/protocol-golden/mysql-logins.txt"
-    - "fe/fe-core/src/test/resources/protocol-golden/mysql-packets.txt"
+    - "fe/fe-client-protocol-mysql/src/test/resources/protocol-golden/mysql-logins.txt"
+    - "fe/fe-client-protocol-mysql/src/test/resources/protocol-golden/mysql-packets.txt"
     - "fe/fe-client-protocol-flight-sql/src/test/resources/protocol-golden/flight-results.txt"
     - "fe/fe-client-protocol-flight-sql/src/test/resources/protocol-golden/flight-tickets.txt"
     # Connector plugin settings templates. build.sh seeds each connector's live

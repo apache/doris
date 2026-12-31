@@ -20,9 +20,9 @@ package org.apache.doris.qe;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
-import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.nereids.trees.plans.commands.TransactionBeginCommand;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TSubTxnInfo;
@@ -130,7 +130,8 @@ public class ForwardedTransactionTest extends TestWithFeService {
             @Override
             protected TMasterOpResult forward(TMasterOpRequest request) throws Exception {
                 try {
-                    return MysqlClientProtocol.newForwardReplay(follower.getSessionId()).proxyExecute(request);
+                    return ExecuteEnv.getInstance().getClientProtocols().newForwardReplay(follower.getSessionId())
+                            .proxyExecute(request);
                 } finally {
                     follower.setThreadLocalInfo();
                 }

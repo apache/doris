@@ -19,14 +19,10 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.AccessTestUtil;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlProto;
 
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,22 +35,10 @@ public class ConnectSchedulerTest {
     private static final Logger LOG = LoggerFactory.getLogger(ConnectScheduler.class);
     private static AtomicLong succSubmit;
     private SocketChannel socketChannel = Mockito.mock(SocketChannel.class);
-    private MysqlChannel channel = Mockito.mock(MysqlChannel.class);
-    private MockedStatic<MysqlProto> mockedMysqlProto;
 
     @BeforeEach
     public void setUp() throws Exception {
         succSubmit = new AtomicLong(0);
-        mockedMysqlProto = Mockito.mockStatic(MysqlProto.class);
-        Mockito.when(channel.getRemoteIp()).thenReturn("192.168.1.1");
-        mockedMysqlProto.when(() -> MysqlProto.negotiate(Mockito.nullable(ConnectContext.class))).thenReturn(true);
-    }
-
-    @AfterEach
-    public void tearDown() {
-        if (mockedMysqlProto != null) {
-            mockedMysqlProto.close();
-        }
     }
 
     @Test

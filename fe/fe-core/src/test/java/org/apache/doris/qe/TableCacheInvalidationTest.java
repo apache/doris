@@ -50,7 +50,6 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVStatus;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.SqlCacheContext.ScanTable;
@@ -71,6 +70,7 @@ import org.apache.doris.persist.TableRenameColumnInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.PartitionCommitInfo;
 import org.apache.doris.transaction.TableCommitInfo;
@@ -1395,9 +1395,9 @@ class TableCacheInvalidationTest extends TestWithFeService {
                 "INSERT planning must not allocate pre-lookup SQL cache watches");
 
         // 2. Preparing and executing a binary prepared statement skip temporary SQL cache watches.
-        for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
+        for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
             ConnectContext preparedCtx = Mockito.spy(connectContext);
-            Mockito.doReturn(command).when(preparedCtx).getCommand();
+            Mockito.doReturn(request).when(preparedCtx).getCommand();
             StatementContext preparedStmt = new StatementContext(
                     preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
             preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
@@ -1407,7 +1407,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
             SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
             preparedSql.addUsedTable(target);
             Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
-                    command + " must not retain temporary SQL cache watches");
+                    request + " must not retain temporary SQL cache watches");
         }
     }
 

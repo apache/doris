@@ -49,8 +49,8 @@ under the License.
         </profile>
     </profiles>
     <dependencies>
-        <!-- provided: the FE's lib directory has fe-core and all third-party jars from fe-core's own package. A
-             third-party jar that this module needs has to be a dependency of fe-core, or it is not shipped. -->
+        <!-- provided: the FE's lib directory has fe-core and its third-party jars from fe-core's own package. This
+             module ships only its own jar: a third-party jar that it needs has to be a dependency of fe-core. -->
         <dependency>
             <groupId>${project.groupId}</groupId>
             <artifactId>fe-core</artifactId>
@@ -108,32 +108,6 @@ under the License.
                         @{argLine}
                     </argLine>
                 </configuration>
-            </plugin>
-            <!--
-              Arch gate: no new references to the MySQL protocol, whose code is still in fe-core, where this module
-              can see it. See build-support/check-fe-protocol-boundary.sh
-              (self-test build-support/tests/test-fe-protocol-boundary.sh).
-
-              fe-core runs it for both modules in the phase validate, but not when the build cache restores fe-core.
-              That phase is too early here: the plugin needs the test dependencies, and "mvn compile" does not build
-              the test jar of fe-core.
-            -->
-            <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>exec-maven-plugin</artifactId>
-                <version>3.1.0</version>
-                <executions>
-                    <execution>
-                        <id>check-fe-protocol-boundary</id>
-                        <phase>test-compile</phase>
-                        <goals>
-                            <goal>exec</goal>
-                        </goals>
-                        <configuration>
-                            <executable>${project.basedir}/../../build-support/check-fe-protocol-boundary.sh</executable>
-                        </configuration>
-                    </execution>
-                </executions>
             </plugin>
         </plugins>
     </build>

@@ -26,7 +26,6 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -47,6 +46,8 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -275,9 +276,9 @@ class ShortCircuitPointQueryTest extends TestWithFeService
     @Test
     void testOnlyAnExecutionNotesTheSlotsOfItsParameters() {
         try {
-            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_SLEEP, MysqlCommand.COM_QUERY,
-                    MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
-                connectContext.setCommand(command);
+            for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.IDLE, FakeClientRequest.QUERY,
+                    FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
+                connectContext.setCommand(request);
                 LogicalPlanAdapter statement = (LogicalPlanAdapter) new NereidsParser()
                         .parseSQL("select * from tbl_point_query where `key` = ?").get(0);
                 StatementContext statementContext = statement.getStatementContext();
@@ -290,11 +291,11 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                         .newAnalyzer().analyze();
 
                 SlotReference slot = statementContext.getIdToComparisonSlot().get(parameter);
-                Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE ? "key" : null,
-                        slot == null ? null : slot.getName(), command.name());
+                Assertions.assertEquals(request == FakeClientRequest.EXECUTE ? "key" : null,
+                        slot == null ? null : slot.getName(), request.name());
             }
         } finally {
-            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+            connectContext.setCommand(ClientRequest.IDLE);
         }
     }
 

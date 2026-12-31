@@ -39,7 +39,7 @@ import java.util.List;
 /**
  * The workload_group field on ConnectContext, which is written into the audit_log, is resolved before the query of a
  * request runs, so a query that fails before Coordinator.exec() is audited with it too. AuditLogWorkloadGroupTest
- * covers the code paths that do not belong to Arrow Flight SQL.
+ * covers the kernel.
  */
 public class FlightSqlConnectProcessorWorkloadGroupTest {
     private static final String SESSION_WORKLOAD_GROUP = "wg_session";

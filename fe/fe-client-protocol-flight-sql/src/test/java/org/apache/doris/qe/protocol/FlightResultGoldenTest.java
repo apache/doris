@@ -107,7 +107,7 @@ public class FlightResultGoldenTest extends TestWithFeService {
                 new FlightCase("set sql_select_limit = 100", Detail.ROWS),
                 new FlightCase("use " + DB_NAME, Detail.ROWS),
                 // The plan text and the node ids inside it move with the planner, so only the shape
-                // of the answer is recorded. Same reason as ProtocolGolden.Fidelity.SUMMARY.
+                // of the answer is recorded.
                 new FlightCase("explain select 1", Detail.SHAPE),
                 new FlightCase("explain plan process select 1", Detail.SHAPE),
                 // A parser error carries the whole keyword list of the grammar.
@@ -194,7 +194,7 @@ public class FlightResultGoldenTest extends TestWithFeService {
         return String.valueOf(vector.getObject(row));
     }
 
-    /** How much of a result to keep; see ProtocolGolden.Fidelity for why the second mode exists. */
+    /** How much of a result to keep. SHAPE is for answers that change for reasons other than the protocol. */
     private enum Detail {
         ROWS,
         SHAPE

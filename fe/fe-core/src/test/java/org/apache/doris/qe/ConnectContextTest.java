@@ -38,12 +38,12 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -132,7 +132,7 @@ public class ConnectContextTest {
         ctx.setQueryId(queryId);
         ctx.setTraceId("old_trace");
         ctx.setConnectScheduler(connectScheduler);
-        ctx.setCommand(MysqlCommand.COM_QUERY);
+        ctx.setCommand(ClientRequest.QUERY);
         ctx.updateReturnRows(10);
         ctx.setOrUpdateInsertResult(1, "label", "test_db", "test_table", TransactionStatus.VISIBLE, 1, 0);
 
@@ -172,32 +172,6 @@ public class ConnectContextTest {
         processor.handleResetConnection();
 
         Assertions.assertEquals(0, ctx.getState().serverStatus);
-    }
-
-    @Test
-    public void testHandleStmtResetReturnsOkForKnownStatement() throws Exception {
-        ConnectContext ctx = new ConnectContext();
-        ctx.getSessionVariable().enableServeSidePreparedStatement = true;
-        ctx.addPreparedStatementContext("1", new PreparedStatementContext(null, ctx, null, "select 1"));
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
-
-        ctx.getState().reset();
-        processor.handleStmtResetById(1);
-
-        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
-    }
-
-    @Test
-    public void testHandleStmtResetReturnsErrorForUnknownStatement() {
-        ConnectContext ctx = new ConnectContext();
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
-
-        ctx.getState().reset();
-        processor.handleStmtResetById(1);
-
-        Assertions.assertEquals(MysqlStateType.ERR, ctx.getState().getStateType());
-        Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_STMT_HANDLER, ctx.getState().getErrorCode());
-        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("mysqld_stmt_reset"));
     }
 
     @Test
@@ -296,8 +270,8 @@ public class ConnectContextTest {
             Assertions.assertEquals(101, ctx.getConnectionId());
 
             // command
-            ctx.setCommand(MysqlCommand.COM_PING);
-            Assertions.assertEquals(MysqlCommand.COM_PING, ctx.getCommand());
+            ctx.setCommand(FakeClientRequest.OTHER);
+            Assertions.assertEquals(FakeClientRequest.OTHER, ctx.getCommand());
 
             // LoginTime
             ctx.loginTime = 1694002396223L;
@@ -313,7 +287,7 @@ public class ConnectContextTest {
             Assertions.assertEquals("2023-09-06 20:13:16", row.get(4));
             Assertions.assertEquals("internal", row.get(5));
             Assertions.assertEquals("testDb", row.get(6));
-            Assertions.assertEquals("Ping", row.get(7));
+            Assertions.assertEquals("OTHER", row.get(7));
             Assertions.assertEquals("1", row.get(8));
             Assertions.assertEquals("OK", row.get(9));
             Assertions.assertEquals("", row.get(10));
@@ -384,9 +358,9 @@ public class ConnectContextTest {
             Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9030));
             ConnectContext ctx = new ConnectContext();
             Assertions.assertEquals("Sleep", commandInProcessList(ctx));
-            for (MysqlCommand command : MysqlCommand.values()) {
-                ctx.setCommand(command);
-                Assertions.assertEquals(command.toString(), commandInProcessList(ctx));
+            for (FakeClientRequest request : FakeClientRequest.values()) {
+                ctx.setCommand(request);
+                Assertions.assertEquals(request.toString(), commandInProcessList(ctx));
             }
             Assertions.assertEquals("Query", commandInProcessList(ctx.createInternalQueryContext()));
             ctx.resetConnection();
@@ -400,22 +374,22 @@ public class ConnectContextTest {
 
     @Test
     public void testOnlyAnIdleSessionEndsAtWaitTimeout() {
-        for (MysqlCommand command : MysqlCommand.values()) {
+        for (FakeClientRequest request : FakeClientRequest.values()) {
             ConnectContext ctx = new ConnectContext();
             int waitTimeoutS = ctx.getSessionVariable().getWaitTimeoutS();
             ctx.getSessionVariable().setQueryTimeoutS(waitTimeoutS + 10);
             StmtExecutor running = Mockito.mock(StmtExecutor.class);
             ctx.setExecutor(running);
-            ctx.setCommand(command);
+            ctx.setCommand(request);
             ctx.setStartTime();
 
             ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 5) * 1000L);
-            boolean idle = command == MysqlCommand.COM_SLEEP;
-            Assertions.assertEquals(idle, ctx.isKilled(), command.name());
+            boolean idle = request == FakeClientRequest.IDLE;
+            Assertions.assertEquals(idle, ctx.isKilled(), request.name());
             Mockito.verify(running, Mockito.times(idle ? 1 : 0)).cancel(Mockito.any());
 
             ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 15) * 1000L);
-            Assertions.assertEquals(idle, ctx.isKilled(), command.name());
+            Assertions.assertEquals(idle, ctx.isKilled(), request.name());
             Mockito.verify(running, Mockito.times(idle ? 2 : 1)).cancel(Mockito.any());
         }
     }
@@ -423,7 +397,7 @@ public class ConnectContextTest {
     @Test
     public void testSleepTimeout() {
         ConnectContext ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
 
         // sleep no time out
         ctx.setStartTime();
@@ -459,7 +433,7 @@ public class ConnectContextTest {
     @Test
     public void testOtherTimeout() {
         ConnectContext ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_QUERY);
+        ctx.setCommand(ClientRequest.QUERY);
 
         // sleep no time out
         Assertions.assertFalse(ctx.isKilled());

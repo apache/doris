@@ -634,10 +634,6 @@ under the License.
             <groupId>javax.annotation</groupId>
             <artifactId>javax.annotation-api</artifactId>
         </dependency>
-        <dependency>
-            <groupId>org.jboss.xnio</groupId>
-            <artifactId>xnio-nio</artifactId>
-        </dependency>
         <!-- support jdk9 -->
         <dependency>
             <groupId>com.sun.activation</groupId>
@@ -1200,11 +1196,6 @@ under the License.
               statement end). A bare connector.getMetadata(session) elsewhere in fe-core is a build
               error. See build-support/check-fe-core-metadata-funnel.sh
               (self-test build-support/tests/test-fe-core-metadata-funnel.sh).
-
-              Arch gate: no new references to the MySQL protocol. Its code is to move into a module
-              that depends on fe-core, so the rest of fe-core must not reference it.
-              See build-support/check-fe-protocol-boundary.sh
-              (self-test build-support/tests/test-fe-protocol-boundary.sh).
             -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
@@ -1222,16 +1213,6 @@ under the License.
                             <arguments>
                                 <argument>${project.basedir}</argument>
                             </arguments>
-                        </configuration>
-                    </execution>
-                    <execution>
-                        <id>check-fe-protocol-boundary</id>
-                        <phase>validate</phase>
-                        <goals>
-                            <goal>exec</goal>
-                        </goals>
-                        <configuration>
-                            <executable>${project.basedir}/../../build-support/check-fe-protocol-boundary.sh</executable>
                         </configuration>
                     </execution>
                 </executions>

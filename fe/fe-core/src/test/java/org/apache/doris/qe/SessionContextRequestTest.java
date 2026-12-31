@@ -23,12 +23,12 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnBE;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -102,10 +102,10 @@ class SessionContextRequestTest {
         Config.enable_lightweight_lookup_request = true;
         try (MockedStatic<BackendServiceProxy> proxies = Mockito.mockStatic(BackendServiceProxy.class)) {
             proxies.when(BackendServiceProxy::getInstance).thenReturn(proxy);
-            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_QUERY, MysqlCommand.COM_STMT_EXECUTE}) {
+            for (FakeClientRequest command : new FakeClientRequest[] {FakeClientRequest.QUERY, FakeClientRequest.EXECUTE}) {
                 context.setCommand(command);
                 Deencapsulation.invoke(executor, "getNextInternal", new Status(), backend);
-                Assertions.assertEquals(command == MysqlCommand.COM_QUERY, sent.get().hasDescTbl(), command.name());
+                Assertions.assertEquals(command == FakeClientRequest.QUERY, sent.get().hasDescTbl(), command.name());
             }
         } finally {
             Config.enable_lightweight_lookup_request = original;
@@ -117,7 +117,7 @@ class SessionContextRequestTest {
         ConnectContext context = newContext("zh_CN");
         ShortCircuitQueryContext shortCircuit = shortCircuitContext(context);
         PointQueryExecutor executor = new PointQueryExecutor(shortCircuit, 1024);
-        for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_QUERY, MysqlCommand.COM_STMT_EXECUTE}) {
+        for (FakeClientRequest command : new FakeClientRequest[] {FakeClientRequest.QUERY, FakeClientRequest.EXECUTE}) {
             context.command = command;
             for (boolean full : new boolean[] {true, false, true}) {
                 for (String locale : new String[] {"zh_CN", "en_US", "zh_CN"}) {
@@ -130,8 +130,8 @@ class SessionContextRequestTest {
                     Assertions.assertEquals(full, request.hasDescTbl());
                     Assertions.assertEquals(full, request.hasOutputExpr());
                     Assertions.assertEquals(full, request.hasQueryOptions());
-                    Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE, request.getIsBinaryRow());
-                    Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE, request.hasUuid());
+                    Assertions.assertEquals(command == FakeClientRequest.EXECUTE, request.getIsBinaryRow());
+                    Assertions.assertEquals(command == FakeClientRequest.EXECUTE, request.hasUuid());
                     if (request.hasUuid()) {
                         Assertions.assertEquals(shortCircuit.cacheID.getMostSignificantBits(),
                                 request.getUuid().getUuidHigh());

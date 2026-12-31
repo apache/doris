@@ -23,12 +23,13 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.proto.Types.PUniqueId;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -82,34 +83,34 @@ public class SqlCacheTest extends TestWithFeService {
         Mockito.when(analyzer.getScanTables()).thenReturn(List.of());
         connectContext.getSessionVariable().setEnableSqlCache(true);
         try {
-            for (MysqlCommand command : MysqlCommand.values()) {
-                int cached = command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE ? 0 : 1;
-                connectContext.setCommand(MysqlCommand.COM_QUERY);
+            for (FakeClientRequest request : FakeClientRequest.values()) {
+                int cached = request == FakeClientRequest.PREPARE || request == FakeClientRequest.EXECUTE ? 0 : 1;
+                connectContext.setCommand(ClientRequest.QUERY);
                 cacheManager.getSqlCaches().invalidateAll();
                 executeNereidsSql(sql);
                 Assertions.assertEquals(1, cacheManager.getSqlCaches().asMap().size());
 
-                connectContext.setCommand(command);
+                connectContext.setCommand(request);
                 StatementContext statementContext = connectContext.getStatementContext();
                 Assertions.assertEquals(cached == 1, cacheManager.tryParseSql(connectContext, sql).isPresent(),
-                        command.name());
+                        request.name());
                 long searches = MetricRepo.COUNTER_SQL_SQL_CACHE_TOTAL_SEARCH_TIMES.getValue();
-                List<StatementBase> statements = Deencapsulation.invoke(new MysqlConnectProcessor(connectContext),
+                List<StatementBase> statements = Deencapsulation.invoke(new ConnectProcessor(connectContext) {},
                         "parseFromSqlCache", sql);
-                Assertions.assertEquals(cached == 1, statements != null, command.name());
+                Assertions.assertEquals(cached == 1, statements != null, request.name());
                 Assertions.assertEquals(cached, MetricRepo.COUNTER_SQL_SQL_CACHE_TOTAL_SEARCH_TIMES.getValue() - searches,
-                        command.name());
+                        request.name());
 
                 connectContext.setStatementContext(statementContext);
                 cacheManager.getSqlCaches().invalidateAll();
                 cacheManager.tryAddFeSqlCache(connectContext, sql);
-                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), command.name());
+                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), request.name());
                 cacheManager.getSqlCaches().invalidateAll();
                 cacheManager.tryAddBeCache(connectContext, sql, analyzer);
-                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), command.name());
+                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), request.name());
             }
         } finally {
-            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+            connectContext.setCommand(ClientRequest.IDLE);
             cacheManager.getSqlCaches().invalidateAll();
         }
     }

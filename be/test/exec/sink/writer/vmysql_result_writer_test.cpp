@@ -45,7 +45,8 @@ protected:
 
     static std::vector<std::vector<std::string>> sample() {
         return test::read_protocol_sample_table(
-                "fe/fe-core/src/test/resources/protocol-golden/mysql-binary-rows.txt");
+                "fe/fe-client-protocol-mysql/src/test/resources/protocol-golden/"
+                "mysql-binary-rows.txt");
     }
 
     // In the sample, "03 'abc'" is the byte 03 and the text abc.

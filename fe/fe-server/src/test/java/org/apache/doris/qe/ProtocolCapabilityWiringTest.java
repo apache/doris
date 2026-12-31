@@ -31,6 +31,7 @@ import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlClientProtocol;
 import org.apache.doris.mysql.MysqlProto;
+import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -39,8 +40,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.protocol.BackendResultTestSupport;
-import org.apache.doris.qe.protocol.RecordingMysqlChannel;
-import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.statistics.repository.ResultRow;
@@ -363,7 +362,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     @Test
     public void testAnInternalExecutorAnswersOnTheCallersConnection() throws Exception {
         // The caller's client did not deprecate EOF; an internal session's default capabilities do.
-        RecordingMysqlChannel callerChannel = new RecordingMysqlChannel();
+        ProxyMysqlChannel callerChannel = new ProxyMysqlChannel();
         ConnectContext caller = new ConnectContext(new MysqlProtocolAdapter(callerChannel));
         ConnectContext internal = internalContext();
         try {
@@ -373,12 +372,12 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
                     caller.getResultSender());
 
             // column count, one column definition, the terminator the caller's client expects, one row
-            List<RecordedPacket> packets = callerChannel.getOutbound();
+            List<ByteBuffer> packets = callerChannel.getProxyResultBufferList();
             Assertions.assertEquals(4, packets.size());
-            Assertions.assertArrayEquals(new byte[] {1}, packets.get(0).getPayload());
-            Assertions.assertEquals(0xFE, Byte.toUnsignedInt(packets.get(2).getPayload()[0]));
-            Assertions.assertEquals(5, packets.get(2).getPayload().length);
-            Assertions.assertArrayEquals(new byte[] {1, '1'}, packets.get(3).getPayload());
+            Assertions.assertEquals(ByteBuffer.wrap(new byte[] {1}), packets.get(0));
+            Assertions.assertEquals(0xFE, Byte.toUnsignedInt(packets.get(2).get(0)));
+            Assertions.assertEquals(5, packets.get(2).remaining());
+            Assertions.assertEquals(ByteBuffer.wrap(new byte[] {1, '1'}), packets.get(3));
         } finally {
             connectContext.setThreadLocalInfo();
         }
@@ -455,7 +454,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     }
 
     private static ConnectContext mysqlContext() {
-        MysqlProtocolAdapter adapter = new MysqlProtocolAdapter(new RecordingMysqlChannel());
+        MysqlProtocolAdapter adapter = new MysqlProtocolAdapter(new ProxyMysqlChannel());
         adapter.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
         return start(new ConnectContext(adapter));
     }

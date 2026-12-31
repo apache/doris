@@ -115,7 +115,7 @@ public class AuditLogHelper {
         logAuditLogSafely(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql, sqlHash);
     }
 
-    static void logPreparedAuditLog(ConnectContext ctx, PreparedStatementContext prepared,
+    public static void logPreparedAuditLog(ConnectContext ctx, PreparedStatementContext prepared,
             StatementBase parsedStmt, org.apache.doris.proto.Data.PQueryStatistics statistics,
             String sqlHash, Supplier<String> executeDisplay) {
         if (!Config.enable_bdbje_debug_mode) {

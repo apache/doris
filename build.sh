@@ -133,6 +133,7 @@ clean_gensrc() {
     rm -rf "${DORIS_HOME}/fe/fe-common/target"
     rm -rf "${DORIS_HOME}/fe/fe-core/target"
     rm -rf "${DORIS_HOME}/fe/fe-client-protocol-flight-sql/target"
+    rm -rf "${DORIS_HOME}/fe/fe-client-protocol-mysql/target"
     rm -rf "${DORIS_HOME}/fe/fe-server/target"
     popd
 }
@@ -825,6 +826,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     modules+=("fe-core")
     # The client protocols, and the entry point of the FE, which depends on them
     modules+=("fe-client-protocol-flight-sql")
+    modules+=("fe-client-protocol-mysql")
     modules+=("fe-server")
     # Filesystem API and SPI plugin modules (loaded at runtime as plugins)
     modules+=("fe-filesystem/fe-filesystem-api")
@@ -1278,8 +1280,12 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     rm -rf "${DORIS_OUTPUT}/fe/minidump"
     unzip -q -o "${DORIS_HOME}/fe/fe-core/target/doris-fe-lib.zip" -d "${DORIS_OUTPUT}/fe/lib"
     cp -r -p "${DORIS_HOME}/fe/fe-core/target/doris-fe.jar" "${DORIS_OUTPUT}/fe/lib"/
-    # These modules bring no third-party jars of their own: all of them are in doris-fe-lib.zip.
     cp -r -p "${DORIS_HOME}/fe/fe-client-protocol-flight-sql/target/doris-fe-client-protocol-flight-sql.jar" \
+        "${DORIS_OUTPUT}/fe/lib"/
+    # The network library that only this module uses is not in doris-fe-lib.zip.
+    unzip -q -o "${DORIS_HOME}/fe/fe-client-protocol-mysql/target/doris-fe-client-protocol-mysql-lib.zip" \
+        -d "${DORIS_OUTPUT}/fe/lib"
+    cp -r -p "${DORIS_HOME}/fe/fe-client-protocol-mysql/target/doris-fe-client-protocol-mysql.jar" \
         "${DORIS_OUTPUT}/fe/lib"/
     cp -r -p "${DORIS_HOME}/fe/fe-server/target/doris-fe-server.jar" "${DORIS_OUTPUT}/fe/lib"/
     for extra_module_path in "${FE_EXTRA_MODULE_PATHS[@]}"; do

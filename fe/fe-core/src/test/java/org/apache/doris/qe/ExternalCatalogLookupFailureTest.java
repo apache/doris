@@ -18,31 +18,20 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.datasource.ExternalDatabase;
-import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.httpv2.rest.StmtExecutionAction;
 import org.apache.doris.httpv2.util.ExecutionResultSet;
 import org.apache.doris.httpv2.util.StatementSubmitter;
-import org.apache.doris.mysql.DummyMysqlChannel;
-import org.apache.doris.mysql.MysqlClientProtocol;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
-import org.apache.doris.utframe.TestWithFeService;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -50,100 +39,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.http.ResponseEntity;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
-public class ExternalCatalogLookupFailureTest extends TestWithFeService {
-    private static final String CATALOG = "lookup_failure_catalog";
-    private static final String DATABASE = "example_db";
-    private static final String FAILURE = "Metastore authentication failed";
-    private static final String ROOT_PASSWORD = "Root_password1";
-    private TestExternalCatalog catalog;
-    private boolean initializationUnavailable;
-    private boolean failAfterLookup;
-
-    @Override
-    protected void runBeforeAll() throws Exception {
-        executeSql("SET PASSWORD = PASSWORD('" + ROOT_PASSWORD + "')");
-        executeSql("CREATE USER 'lookup_unprivileged_user'");
-        createDatabase(DATABASE);
-        connectContext.setDatabase(DATABASE);
-        createTable("CREATE TABLE healthy_table (id INT) DISTRIBUTED BY HASH(id) BUCKETS 1 "
-                + "PROPERTIES ('replication_num'='1')");
-    }
-
-    @BeforeEach
-    public void prepareCatalog() {
-        FailingProvider.unavailable = false;
-        FailingProvider.lookupCount = 0;
-        initializationUnavailable = false;
-        failAfterLookup = false;
-        catalog = new TestExternalCatalog(Env.getCurrentEnv().getNextId(), CATALOG, "",
-                new HashMap<>(Map.of("catalog_provider.class", FailingProvider.class.getName())), "") {
-            @Override
-            public ExternalDatabase<? extends ExternalTable> getDbNullable(String dbName) {
-                ExternalDatabase<? extends ExternalTable> db = super.getDbNullable(dbName);
-                if (failAfterLookup) {
-                    // Invalidate after the first successful probe, before forwarding can publish its default database.
-                    failAfterLookup = false;
-                    resetToUninitialized(false);
-                    initializationUnavailable = true;
-                }
-                return db;
-            }
-
-            @Override
-            protected void initLocalObjectsImpl() {
-                if (initializationUnavailable) {
-                    throw new IllegalStateException(FAILURE);
-                }
-            }
-        };
-        Deencapsulation.invoke(Env.getCurrentEnv().getCatalogMgr(), "addCatalog", catalog);
-    }
-
-    @AfterEach
-    public void removeCatalog() {
-        FailingProvider.unavailable = false;
-        Deencapsulation.invoke(Env.getCurrentEnv().getCatalogMgr(), "removeCatalog", catalog.getId());
-        catalog.onClose();
-        Env.getCurrentEnv().getExtMetaCacheMgr().removeCatalog(catalog.getId());
-        connectContext.setThreadLocalInfo();
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testFieldListReturnsErrorAndKeepsSessionUsable(boolean failInitialization) throws Exception {
-        RecordingChannel channel = new RecordingChannel();
-        ConnectContext context = new ConnectContext(new MysqlProtocolAdapter(channel));
-        context.setEnv(Env.getCurrentEnv());
-        context.setCurrentUserIdentity(UserIdentity.ROOT);
-        context.changeDefaultCatalog(CATALOG);
-        context.setDatabase(DATABASE);
-        context.setThreadLocalInfo();
-        catalog.resetToUninitialized(false);
-        initializationUnavailable = failInitialization;
-        FailingProvider.unavailable = true;
-        channel.request = ByteBuffer.wrap(new byte[] {4, 't', 0, 0});
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(context);
-
-        Assertions.assertDoesNotThrow(processor::processOnce);
-        Assertions.assertEquals(MysqlStateType.ERR, context.getState().getStateType());
-        Assertions.assertEquals(0xFF, Byte.toUnsignedInt(channel.response.get(0)));
-        Assertions.assertTrue(StandardCharsets.UTF_8.decode(channel.response.duplicate()).toString().contains(FAILURE));
-        Assertions.assertFalse(context.isKilled());
-
-        channel.request = ByteBuffer.wrap(new byte[] {14});
-        processor.processOnce();
-        Assertions.assertEquals(0, channel.response.get(0));
-        Assertions.assertFalse(context.isKilled());
-    }
-
+public class ExternalCatalogLookupFailureTest extends ExternalCatalogLookupFailureTestBase {
     @Test
     public void testForwardedRefreshSurvivesUnavailableDefaultDatabase() throws Exception {
         FailingProvider.unavailable = true;
@@ -307,35 +208,7 @@ public class ExternalCatalogLookupFailureTest extends TestWithFeService {
         request.setUser(user.getQualifiedUser());
         request.setCurrentUserIdent(user.toThrift());
         request.setSql(sql);
-        return MysqlClientProtocol.newForwardReplay("lookup-failure-session").proxyExecute(request);
-    }
-
-    public static class FailingProvider implements TestExternalCatalog.TestCatalogProvider {
-        private static boolean unavailable;
-        private static int lookupCount;
-
-        @Override
-        public Map<String, Map<String, List<Column>>> getMetadata() {
-            lookupCount++;
-            if (unavailable) {
-                throw new IllegalStateException(FAILURE);
-            }
-            return Map.of(DATABASE, Map.of("t", List.of(new Column("id", Type.INT))));
-        }
-    }
-
-    private static class RecordingChannel extends DummyMysqlChannel {
-        private ByteBuffer request;
-        private ByteBuffer response;
-
-        @Override
-        public ByteBuffer fetchOnePacket() {
-            return request;
-        }
-
-        @Override
-        public void sendAndFlush(ByteBuffer packet) {
-            response = packet.duplicate();
-        }
+        return ExecuteEnv.getInstance().getClientProtocols().newForwardReplay("lookup-failure-session")
+                .proxyExecute(request);
     }
 }

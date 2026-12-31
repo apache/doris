@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -38,6 +37,8 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanConstructor;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -128,17 +129,17 @@ class InferPredicatesTest extends TestWithFeService implements MemoPatternMatchS
     void nothingIsInferredWhileAStatementIsPrepared() {
         String sql = "select * from student join score on student.id = score.sid where student.id > 1";
         try {
-            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_SLEEP, MysqlCommand.COM_QUERY,
-                    MysqlCommand.COM_STMT_PREPARE, MysqlCommand.COM_STMT_EXECUTE}) {
-                connectContext.setCommand(command);
+            for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.IDLE, FakeClientRequest.QUERY,
+                    FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
+                connectContext.setCommand(request);
                 Plan plan = PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
-                Assertions.assertEquals(command != MysqlCommand.COM_STMT_PREPARE,
+                Assertions.assertEquals(request != FakeClientRequest.PREPARE,
                         plan.anyMatch(node -> node instanceof LogicalFilter
                                 && ExpressionUtils.isInferred(((LogicalFilter<?>) node).getPredicate())),
-                        command.name());
+                        request.name());
             }
         } finally {
-            connectContext.setCommand(MysqlCommand.COM_SLEEP);
+            connectContext.setCommand(ClientRequest.IDLE);
         }
     }
 

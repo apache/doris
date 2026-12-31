@@ -24,9 +24,6 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.mysql.MysqlClientProtocol;
-import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
@@ -78,11 +75,9 @@ public class InternalProtocolAdapterTest {
 
     /** One session for each way to make one. */
     private static Map<String, ConnectContext> sessions() {
-        ConnectContext mysql = new ConnectContext(new MysqlProtocolAdapter(new RecordingMysqlChannel()));
         ConnectContext flight = new ConnectContext(new FakeFlightProtocolAdapter("peer-identity"));
         return ImmutableMap.of(
                 "a session of the frontend", new ConnectContext(),
-                "a query for a MySQL client", mysql.createInternalQueryContext(),
                 "a query for an Arrow Flight SQL client", flight.createInternalQueryContext());
     }
 
@@ -125,7 +120,7 @@ public class InternalProtocolAdapterTest {
         try (MockedStatic<Env> ignored = mockSelfNode()) {
             sessions().forEach((name, ctx) -> {
                 ctx.setCurrentUserIdentity(UserIdentity.ROOT);
-                for (MysqlCommand command : MysqlCommand.values()) {
+                for (FakeClientRequest command : FakeClientRequest.values()) {
                     String message = name + ", " + command.name();
                     ctx.setCommand(command);
                     TMasterOpRequest untouched = new TMasterOpRequest();
@@ -139,13 +134,6 @@ public class InternalProtocolAdapterTest {
                     Assertions.assertFalse(request.isSetPrepareExecuteBuffer(), message);
                     Assertions.assertFalse(request.isSetCursorFetchRequested(), message);
                     Assertions.assertFalse(request.isSetEmptyCursorSupported(), message);
-
-                    // The master runs it all the same, as for a client that has not deprecated EOF.
-                    ConnectContext proxy = MysqlClientProtocol.newForwardReplay("session-1").getConnectContext();
-                    MysqlProtocolAdapter protocol = MysqlProtocolAdapter.of(proxy);
-                    protocol.restoreFromForwardRequest(proxy, request);
-                    Assertions.assertFalse(protocol.getCapability().isDeprecatedEOF(), message);
-                    Assertions.assertFalse(protocol.isCursorFetchRequested(), message);
                 }
             });
         }

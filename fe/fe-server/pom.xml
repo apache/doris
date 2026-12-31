@@ -49,8 +49,8 @@ under the License.
         </profile>
     </profiles>
     <dependencies>
-        <!-- provided: the FE's lib directory has fe-core and all third-party jars from fe-core's own package. A
-             third-party jar that this module needs has to be a dependency of fe-core, or it is not shipped. -->
+        <!-- provided: the FE's lib directory has fe-core and its third-party jars from fe-core's own package. This
+             module ships only its own jar: a third-party jar that it needs has to be a dependency of fe-core. -->
         <dependency>
             <groupId>${project.groupId}</groupId>
             <artifactId>fe-core</artifactId>
@@ -60,6 +60,12 @@ under the License.
         <dependency>
             <groupId>${project.groupId}</groupId>
             <artifactId>fe-client-protocol-flight-sql</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-client-protocol-mysql</artifactId>
             <version>${project.version}</version>
             <scope>provided</scope>
         </dependency>

@@ -43,7 +43,6 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.systable.NativeSysTable;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -59,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.commands.ShowTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowViewCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.help.HelpModule;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageType;
 
@@ -90,7 +90,7 @@ public class ShowExecutorTest {
     @BeforeEach
     public void setUp() throws Exception {
         ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
 
         Column column1 = new Column("col1", PrimitiveType.BIGINT);
         Column column2 = new Column("col2", PrimitiveType.DOUBLE);

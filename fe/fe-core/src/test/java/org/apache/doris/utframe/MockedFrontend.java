@@ -19,8 +19,10 @@ package org.apache.doris.utframe;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DatasourcePrintableMap;
-import org.apache.doris.mysql.MysqlClientProtocol;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.protocol.ClientProtocols;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
 import org.apache.doris.service.FrontendBootstrap;
 import org.apache.doris.service.FrontendBootstrap.StartupOptions;
 
@@ -185,8 +187,10 @@ public class MockedFrontend {
             // And it also cost time to start up.
             options.enableHttpServer = false;
             options.enableQeService = false;
-            FrontendBootstrap.start(frontend.getRunningDir(), frontend.getRunningDir(), args,
-                    new ClientProtocols(List.of(), MysqlClientProtocol::newForwardReplay), options);
+            // No client can connect. A statement that a test forwards runs in a session without a client too.
+            ClientProtocols protocols = new ClientProtocols(List.of(), sessionId -> new ConnectProcessor(
+                    ConnectContext.forProxy(new InternalProtocolAdapter(), sessionId)) {});
+            FrontendBootstrap.start(frontend.getRunningDir(), frontend.getRunningDir(), args, protocols, options);
         }
     }
 

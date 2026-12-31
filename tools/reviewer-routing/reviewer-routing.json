@@ -437,7 +437,7 @@
       "label": "Query coordination, sessions, protocols and execution management",
       "priority": 130,
       "patterns": [
-        "^fe/fe-core/src/main/java/org/apache/doris/(?:qe|mysql|rpc|service)/",
+        "^fe/fe-core/src/main/java/org/apache/doris/(?:qe|rpc|service)/",
         "^fe/fe-(?:client-protocol-[^/]+|server)/",
         "^fe/fe-grpc/"
       ],

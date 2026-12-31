@@ -200,7 +200,7 @@ parse_extra_fe_modules "${EXTRA_FE_MODULES}"
 FE_MODULES=("fe-common" "fe-core")
 # The client protocols and fe-server depend on fe-core and not the other way around, so -am never
 # reaches them.
-FE_MODULES+=("fe-client-protocol-flight-sql" "fe-server")
+FE_MODULES+=("fe-client-protocol-flight-sql" "fe-client-protocol-mysql" "fe-server")
 # fe-connector-adbc is not upstream of fe-core, so -am cannot discover its tests
 # unless the module is named explicitly.
 FE_MODULES+=("fe-connector/fe-connector-adbc")

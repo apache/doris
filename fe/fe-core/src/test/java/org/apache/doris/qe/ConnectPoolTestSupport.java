@@ -20,10 +20,9 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.mysql.DummyMysqlChannel;
 import org.apache.doris.mysql.privilege.Auth;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 
 import org.mockito.Mockito;
@@ -51,9 +50,12 @@ public final class ConnectPoolTestSupport {
         return env;
     }
 
-    /** A MySQL connection of {@code user}, registrable in a pool. */
+    /**
+     * A MySQL connection of {@code user}, registrable in a pool. It has an {@link InternalProtocolAdapter}, which the
+     * pool cannot tell from that of a client.
+     */
     public static ConnectContext mysqlConnection(Env env, UserIdentity user) {
-        return connection(env, user, new MysqlProtocolAdapter(new DummyMysqlChannel()));
+        return connection(env, user, new InternalProtocolAdapter());
     }
 
     /**

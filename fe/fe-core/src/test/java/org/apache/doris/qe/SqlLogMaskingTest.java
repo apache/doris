@@ -59,7 +59,7 @@ public class SqlLogMaskingTest extends TestWithFeService {
         connectContext.getState().reset();
         boolean sqlCache = connectContext.getSessionVariable().isEnableSqlCache();
         connectContext.getSessionVariable().setEnableSqlCache(false);
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(connectContext);
+        ConnectProcessor processor = new ConnectProcessor(connectContext) {};
         try (TestLogAppender logs = TestLogAppender.attach(ConnectProcessor.class)) {
             processor.handleQuery(MISSING_ALIAS);
             Assertions.assertEquals(QueryState.MysqlStateType.ERR, connectContext.getState().getStateType());
@@ -76,7 +76,7 @@ public class SqlLogMaskingTest extends TestWithFeService {
     public void testOriginalSqlRetryFailureDoesNotLogEitherSql() {
         SessionVariable session = Mockito.mock(SessionVariable.class);
         Mockito.when(session.isRetryOriginSqlOnConvertFail()).thenReturn(true);
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(connectContext);
+        ConnectProcessor processor = new ConnectProcessor(connectContext) {};
         try (TestLogAppender logs = TestLogAppender.attach(ConnectProcessor.class)) {
             Assertions.assertNull(processor.tryRetryOriginalSql(MISSING_ALIAS, MISSING_ALIAS + " ", session));
             Assertions.assertTrue(logs.contains(Level.DEBUG, "Retry with original SQL failed"));
@@ -86,7 +86,7 @@ public class SqlLogMaskingTest extends TestWithFeService {
 
     @Test
     public void testOrdinarySqlStillParses() throws Exception {
-        MysqlConnectProcessor processor = new MysqlConnectProcessor(connectContext);
+        ConnectProcessor processor = new ConnectProcessor(connectContext) {};
         Assertions.assertEquals(1, processor.parseWithFallback("SELECT 1", "SELECT 1",
                 connectContext.getSessionVariable()).size());
     }

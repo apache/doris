@@ -34,15 +34,7 @@ import org.apache.doris.job.extensions.insert.InsertTask;
 import org.apache.doris.load.StreamLoadHandler;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mtmv.MTMVPlanUtil;
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlCapability;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.authenticate.AuthenticateRequest;
-import org.apache.doris.mysql.authenticate.DefaultAuthenticator;
 import org.apache.doris.mysql.authenticate.password.MysqlPassword;
-import org.apache.doris.mysql.protocol.MysqlCredentialExchange;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.Forward;
@@ -67,13 +59,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
-import org.xnio.StreamConnection;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -268,31 +258,6 @@ class BootstrapAuthenticationTest {
         Assertions.assertThrows(AuthenticationException.class,
                 () -> auth.checkPassword("root", "::1", new byte[0], new byte[20], new ArrayList<>(),
                         AuthenticationProtocol.OTHER));
-    }
-
-    @Test
-    void testDefaultAuthenticatorPreservesProxyIdentityDuringLocalRecovery() throws Exception {
-        auth.setPassword(UserIdentity.ROOT, MysqlPassword.makeScrambledPassword("root-password"));
-        Config.skip_localhost_auth_check = true;
-
-        StreamConnection connection = Mockito.mock(StreamConnection.class);
-        Mockito.when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 23456));
-        MysqlChannel channel = new MysqlChannel(connection, new ConnectContext());
-        ConnectContext login = new ConnectContext(new MysqlProtocolAdapter(channel));
-        MysqlAuthPacket packet = Mockito.mock(MysqlAuthPacket.class);
-        Mockito.when(packet.getAuthResponse()).thenReturn(new byte[0]);
-        Mockito.when(packet.getCapability()).thenReturn(new MysqlCapability(0));
-        MysqlCredentialExchange exchange = new MysqlCredentialExchange(login, packet, new MysqlHandshakePacket(1));
-
-        DefaultAuthenticator authenticator = new DefaultAuthenticator();
-        AuthenticateRequest directRequest = authenticator.getPasswordResolver()
-                .resolveAuthenticateRequest(Auth.ROOT_USER, exchange).orElseThrow();
-        Assertions.assertTrue(authenticator.authenticate(directRequest).isSuccess());
-
-        channel.markProxiedConnection();
-        AuthenticateRequest proxiedRequest = authenticator.getPasswordResolver()
-                .resolveAuthenticateRequest(Auth.ROOT_USER, exchange).orElseThrow();
-        Assertions.assertFalse(authenticator.authenticate(proxiedRequest).isSuccess());
     }
 
     @Test

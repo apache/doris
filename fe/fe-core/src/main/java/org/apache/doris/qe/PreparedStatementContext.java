@@ -65,7 +65,7 @@ public class PreparedStatementContext {
         this.sqlHash = ctx.getSqlHash();
     }
 
-    String getOriginalSql() {
+    public String getOriginalSql() {
         OriginStatement original = command.getOriginalStmt();
         return original == null ? null : original.originStmt;
     }

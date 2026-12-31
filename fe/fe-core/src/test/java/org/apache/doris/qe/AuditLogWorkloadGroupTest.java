@@ -35,18 +35,15 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.lang.reflect.Method;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 /**
  * Tests that the workload_group field on ConnectContext (which is written into the
- * audit_log by {@link AuditLogHelper}) is always resolved before any command that
- * may emit an audit log is dispatched. Covers every code path that writes the audit
- * log when a query fails before reaching Coordinator.exec().
+ * audit_log by {@link AuditLogHelper}) is resolved before a statement runs, so one
+ * that fails before Coordinator.exec() is audited with it too. The modules of the client
+ * protocols check the same for the requests of a client.
  */
 public class AuditLogWorkloadGroupTest {
 
@@ -108,44 +105,6 @@ public class AuditLogWorkloadGroupTest {
         runResolveUnderMockEnv(ctx, null);
 
         Assertions.assertEquals(WorkloadGroupMgr.DEFAULT_GROUP_NAME, ctx.getWorkloadGroupName());
-    }
-
-    // ---------- Entry-point tests: every audit-logging code path ---------- //
-
-    @Test
-    public void testMysqlDispatchResolvesBeforeComQuery() throws Exception {
-        verifyDispatchResolvesForCommand(buildQueryPacket("select 1"));
-    }
-
-    @Test
-    public void testMysqlDispatchResolvesBeforeComStmtPrepare() throws Exception {
-        ByteBuffer pkt = buildPacketWithCode(COM_STMT_PREPARE_CODE,
-                "select 1".getBytes(StandardCharsets.UTF_8));
-        verifyDispatchResolvesForCommand(pkt);
-    }
-
-    @Test
-    public void testMysqlDispatchResolvesBeforeComStmtExecute() throws Exception {
-        // COM_STMT_EXECUTE payload: stmtId(4) + flags(1) + iteration_count(4). We just
-        // need valid bytes; the processor returns early because no prepared stmt exists,
-        // which is fine — we only care that resolveWorkloadGroupName() ran first.
-        ByteBuffer pkt = ByteBuffer.allocate(1 + 4 + 1 + 4);
-        pkt.put(COM_STMT_EXECUTE_CODE);
-        for (int i = 0; i < 9; i++) {
-            pkt.put((byte) 0);
-        }
-        pkt.flip();
-        verifyDispatchResolvesForCommand(pkt);
-    }
-
-    @Test
-    public void testMysqlDispatchResolvesBeforeComFieldList() throws Exception {
-        byte[] tableName = "t\0".getBytes(StandardCharsets.UTF_8);
-        ByteBuffer pkt = ByteBuffer.allocate(1 + tableName.length);
-        pkt.put(COM_FIELD_LIST_CODE);
-        pkt.put(tableName);
-        pkt.flip();
-        verifyDispatchResolvesForCommand(pkt);
     }
 
     // ---------- Multi-statement per-iteration re-resolve ---------- //
@@ -211,32 +170,6 @@ public class AuditLogWorkloadGroupTest {
 
     // ---------- Helpers ---------- //
 
-    private void verifyDispatchResolvesForCommand(ByteBuffer packet) throws Exception {
-        ConnectContext ctx = newContextWithSessionWorkloadGroup(SESSION_WORKLOAD_GROUP);
-        ctx.setWorkloadGroupName("stale");
-        RecordingMysqlProcessor processor = new RecordingMysqlProcessor(ctx);
-        // inject packet into the private packetBuf field
-        java.lang.reflect.Field f = MysqlConnectProcessor.class.getDeclaredField("packetBuf");
-        f.setAccessible(true);
-        f.set(processor, packet);
-
-        Method dispatch = MysqlConnectProcessor.class.getDeclaredMethod("dispatch");
-        dispatch.setAccessible(true);
-
-        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
-            mockEnvAuth(mockedEnv, null);
-            try {
-                dispatch.invoke(processor);
-            } catch (Exception ignored) {
-                // The real command handlers are short-circuited; failures are fine.
-            }
-        }
-
-        Assertions.assertTrue(processor.resolveCalled, "resolveWorkloadGroupName must be invoked by dispatch()");
-        // The resolution must have set the session-variable value, not left the stale one.
-        Assertions.assertEquals(SESSION_WORKLOAD_GROUP, ctx.getWorkloadGroupName());
-    }
-
     private ConnectContext newContextWithSessionWorkloadGroup(String wg) {
         ConnectContext ctx = new ConnectContext();
         ctx.setCurrentUserIdentity(UserIdentity.ROOT);
@@ -266,24 +199,6 @@ public class AuditLogWorkloadGroupTest {
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
     }
 
-    private ByteBuffer buildQueryPacket(String sql) {
-        return buildPacketWithCode(COM_QUERY_CODE, sql.getBytes(StandardCharsets.UTF_8));
-    }
-
-    // MysqlCommand code constants (see MysqlCommand.java).
-    private static final byte COM_QUERY_CODE = 3;
-    private static final byte COM_FIELD_LIST_CODE = 4;
-    private static final byte COM_STMT_PREPARE_CODE = 22;
-    private static final byte COM_STMT_EXECUTE_CODE = 23;
-
-    private ByteBuffer buildPacketWithCode(byte code, byte[] payload) {
-        ByteBuffer buf = ByteBuffer.allocate(1 + payload.length);
-        buf.put(code);
-        buf.put(payload);
-        buf.flip();
-        return buf;
-    }
-
     // ---------- Recording subclasses ---------- //
 
     /** Subclass used purely to invoke the protected resolveWorkloadGroupName(). */
@@ -291,45 +206,6 @@ public class AuditLogWorkloadGroupTest {
         DirectResolveProcessor(ConnectContext ctx) {
             super(ctx);
         }
-    }
-
-    /**
-     * Records whether resolveWorkloadGroupName() was called by dispatch() and
-     * short-circuits every handler so the test does not have to mock the full
-     * query/field-list pipeline.
-     */
-    private static final class RecordingMysqlProcessor extends MysqlConnectProcessor {
-        boolean resolveCalled;
-
-        RecordingMysqlProcessor(ConnectContext ctx) {
-            super(ctx);
-        }
-
-        @Override
-        protected void resolveWorkloadGroupName() {
-            resolveCalled = true;
-            super.resolveWorkloadGroupName();
-        }
-
-        @Override
-        protected void handleQuery(String originStmt) {
-            // short-circuit; do not run the real query pipeline.
-        }
-
-        @Override
-        protected void handleFieldList(String tableName) {
-        }
-
-        @Override
-        protected void handleExecute(
-                org.apache.doris.nereids.trees.plans.commands.PrepareCommand command,
-                long stmtId,
-                PreparedStatementContext prepCtx,
-                ByteBuffer packetBuf,
-                org.apache.doris.thrift.TUniqueId queryId) {
-        }
-
-        // processOnce is not used here; dispatch() is invoked directly via reflection.
     }
 
     /**

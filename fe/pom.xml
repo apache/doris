@@ -266,6 +266,7 @@ under the License.
         <module>fe-sql-parser</module>
         <module>fe-core</module>
         <module>fe-client-protocol-flight-sql</module>
+        <module>fe-client-protocol-mysql</module>
         <module>fe-server</module>
         <module>hive-udf</module>
         <module>be-java-extensions</module>
