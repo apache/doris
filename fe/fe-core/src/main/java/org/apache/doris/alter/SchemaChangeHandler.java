@@ -2002,6 +2002,13 @@ public class SchemaChangeHandler extends AlterHandler {
             Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
             boolean isDropIndex = false;
             Map<String, String> propertyMap = new HashMap<>();
+
+            // Check the table prerequisite before DROP COLUMN can change bloom filter metadata.
+            if (!olapTable.getEnableLightSchemaChange() && alterClauses.stream().anyMatch(op ->
+                    op instanceof CreateIndexClause && ((CreateIndexClause) op).getIndexDef().isAnnIndex())) {
+                throw new AnalysisException("ANN indexes require light_schema_change = true");
+            }
+
             boolean addsValuesIndex = alterClauses.stream().anyMatch(op -> op instanceof CreateIndexClause
                     && ((CreateIndexClause) op).getIndexDef().isVariantValuesIndex());
             if (addsValuesIndex) {

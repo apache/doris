@@ -28,6 +28,7 @@ import org.apache.doris.analysis.DistributionDesc;
 import org.apache.doris.analysis.DropPartitionClause;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
+import org.apache.doris.analysis.IndexDef.IndexType;
 import org.apache.doris.analysis.KeysDesc;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.MultiPartitionDesc;
@@ -2687,8 +2688,11 @@ public class InternalCatalog implements CatalogIf<Database> {
         // use light schema change optimization
         olapTable.setEnableLightSchemaChange(enableLightSchemaChange);
 
-        // check if light schema change is disabled, variant type rely on light schema change
         if (!enableLightSchemaChange) {
+            // ANN TopN needs column unique IDs to include the virtual distance column in the scan schema.
+            if (olapTable.hasIndexOfType(IndexType.ANN)) {
+                throw new DdlException("ANN indexes require light_schema_change = true");
+            }
             for (Column column : baseSchema) {
                 if (column.getType().isVariantType()) {
                     throw new DdlException("Variant type rely on light schema change, "
