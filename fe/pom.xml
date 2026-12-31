@@ -312,7 +312,7 @@ under the License.
         <metrics-core.version>4.0.2</metrics-core.version>
         <resilience4j.version>2.4.0</resilience4j.version>
         <!-- Share the patched Netty release across gRPC, Arrow Flight SQL, and other Netty users. -->
-        <netty-all.version>4.2.21.Final</netty-all.version>
+        <netty-all.version>4.2.22.Final</netty-all.version>
         <!-- OpenTelemetry versions before 1.62.0 allow unbounded allocation while parsing W3C
              baggage (CVE-2026-45292); align the complete OpenTelemetry graph on the fixed BOM. -->
         <opentelemetry.version>1.67.0</opentelemetry.version>
