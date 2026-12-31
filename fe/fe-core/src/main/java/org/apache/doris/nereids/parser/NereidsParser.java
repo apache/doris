@@ -42,6 +42,7 @@ import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.sqlparser.DorisSqlParser;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
@@ -153,7 +154,7 @@ public class NereidsParser {
      * for example: select id from tbl return Tokens: ['select', 'id', 'from', 'tbl']
      */
     public static TokenSource scan(String sql) {
-        return new DorisLexer(CaseInsensitiveStream.fromString(sql));
+        return DorisSqlParser.newLexer(sql, false);
     }
 
     /**
@@ -611,8 +612,7 @@ public class NereidsParser {
     }
 
     private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode, long lexerSqlMode) {
-        DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
-        lexer.isNoBackslashEscapes = (lexerSqlMode & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0;
+        DorisLexer lexer = DorisSqlParser.newLexer(sql, (lexerSqlMode & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0);
         lexer.isLeanTokenMode = leanTokenMode;
         CommonTokenStream tokenStream = leanTokenMode
                 ? new LeanTokenStream(lexer)
