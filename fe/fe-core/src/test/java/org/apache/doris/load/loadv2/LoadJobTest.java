@@ -55,6 +55,34 @@ public class LoadJobTest {
     }
 
     @Test
+    public void testCommitCallbackPreservesLoadingOnFailure() throws Exception {
+        checkCommitCallback(JobState.LOADING, false, JobState.LOADING);
+    }
+
+    @Test
+    public void testCommitCallbackPreservesCancellation() throws Exception {
+        checkCommitCallback(JobState.CANCELLED, false, JobState.CANCELLED);
+    }
+
+    @Test
+    public void testCommitCallbackMarksCommittedOnSuccess() throws Exception {
+        checkCommitCallback(JobState.LOADING, true, JobState.COMMITTED);
+    }
+
+    private void checkCommitCallback(JobState stateBeforeCallback, boolean txnOperated, JobState expectedState)
+            throws Exception {
+        LoadJob job = new BrokerLoadJob();
+        job.state = JobState.LOADING;
+        job.beforeCommitted(null);
+        Assert.assertTrue(job.isCommitting);
+        // An abort callback can cancel the job before the paired completion callback.
+        job.state = stateBeforeCallback;
+        job.afterCommitted(null, txnOperated);
+        Assert.assertFalse(job.isCommitting);
+        Assert.assertEquals(expectedState, job.getState());
+    }
+
+    @Test
     public void testSetJobPropertiesWithErrorTimeout() {
         Map<String, String> jobProperties = Maps.newHashMap();
         jobProperties.put(LoadCommand.TIMEOUT_PROPERTY, "abc");
