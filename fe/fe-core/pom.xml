@@ -946,7 +946,7 @@ under the License.
             <groupId>com.taobao.arthas</groupId>
             <artifactId>arthas-packaging</artifactId>
             <!-- Arthas embeds its own Netty; the FE BOM cannot update that copy. -->
-            <version>4.3.5</version>
+            <version>4.3.6</version>
         </dependency>
         <dependency>
             <groupId>org.mockito</groupId>
