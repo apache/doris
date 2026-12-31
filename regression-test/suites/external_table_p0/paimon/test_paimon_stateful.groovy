@@ -133,10 +133,13 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                         // Rejecting NOT NULL must leave even the schema history unchanged.
                         def versions = "SELECT max(schema_id) FROM ${name}\$schemas"
                         def previous = doris(versions)
+                        // FE checks for a missing default before Paimon rejects NOT NULL. Zero is a valid default.
+                        String expectedError = change.containsKey("defaultValue") ?
+                                "cannot specify NOT NULL" : "Field '${change.column}' doesn't have a default value"
                         journal.event([engine: "doris", sql: "ALTER TABLE ${name} ${ddl}"])
                         test {
                             sql "ALTER TABLE ${name} ${ddl}"
-                            exception "cannot specify NOT NULL"
+                            exception expectedError
                         }
                         assertEquals(previous, doris(versions))
                         progress.cover("rejected-not-null")

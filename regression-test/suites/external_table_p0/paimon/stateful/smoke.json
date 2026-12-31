@@ -18,6 +18,10 @@
     "table": {"model": "append", "format": "orc", "dv": true}, "seed": 42,
     "actions": [
       {"op": "insert", "writer": "spark", "rows": [[1,1,1,1],[2,2,2,1],[1,3,null,0]]},
+      {"op": "schemaEvolution", "executor": "doris", "change": "addColumn",
+       "column": "c1", "type": "INT", "nullable": false},
+      {"op": "schemaEvolution", "executor": "doris", "change": "addColumn",
+       "column": "c1", "type": "INT", "nullable": false, "defaultValue": 0},
       {"op": "delete", "id": 1, "pt": 1, "requireVector": true},
       {"op": "insert", "writer": "jni", "rows": [[1,-5,2,1]], "query": "aggregate"},
       {"op": "compact", "selector": "mostFiles", "count": 1, "query": "distinct"}
