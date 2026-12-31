@@ -414,8 +414,25 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         }
     }
 
-    // Use one LIMIT snapshot for both decisions. Each context has its own _transfer_lock
-    // and dependency, but all instances of the operator share the atomic row count.
+    // Use one LIMIT snapshot for both decisions. For example, two parallel tasks share
+    // one ScanOperatorX with LIMIT 10000 and 100 rows remaining.
+    //
+    //   PipelineTask A                                         PipelineTask B
+    //         |                                                      |
+    //   ScanLocalState A ---------> ScanOperatorX <--------- ScanLocalState B
+    //         |                     _limit = 10000                   |
+    //         |                 _shared_scan_limit                   |
+    //         |                    (atomic = 100)                    |
+    //         |                          ^                           |
+    //   ScannerContext A ----------------+------------------ ScannerContext B
+    //     limit = 10000                  |                     limit = 10000
+    //     _transfer_lock A               |                     _transfer_lock B
+    //     _dependency A                  |                     _dependency B
+    //   Scanner A -----------------------+------------------ Scanner B
+    //
+    // Each context copies the original limit. Both contexts and their scanners point
+    // to the same remaining count, so B can decrement it without taking A's lock.
+    //
     // Suppose A just consumed its last non-EOS block, with no other completed result,
     // in-flight task or queued runnable. Two separate loads allowed this interleaving:
     //
