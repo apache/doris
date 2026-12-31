@@ -101,7 +101,8 @@ suite("test_get_tables_schema") {
             c_bitmap BITMAP BITMAP_UNION,
             c_hll HLL HLL_UNION,
             c_quantile_state QUANTILE_STATE QUANTILE_UNION,
-            c_agg_state AGG_STATE<max_by(INT, INT)> GENERIC
+            c_agg_state AGG_STATE<max_by(INT, INT)> GENERIC,
+            c_count_state AGG_STATE<count(INT)> GENERIC
         )
         AGGREGATE KEY(k_int)
         DISTRIBUTED BY HASH(k_int) BUCKETS 1
@@ -259,7 +260,8 @@ suite("test_get_tables_schema") {
             c_bitmap: Binary not null {BITMAP}
             c_hll: Binary not null {HLL}
             c_quantile_state: Binary not null {QUANTILE_STATE}
-            c_agg_state: Null not null {AGG_STATE}
+            c_agg_state: Null {AGG_STATE}
+            c_count_state: Null not null {AGG_STATE}
         """)
 
         check(dec256, """

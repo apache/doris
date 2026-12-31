@@ -139,6 +139,10 @@ suite("test_agg_state_nullable_rewrite") {
         ) states
     """
 
+    // Check that retargeting a STATE does not widen an already analyzed output slot.
+    sql "set fe_debug=true"
+    sql "explain all plan select cast(sum_state(cast(7 as int)) as agg_state<sum(int null)>)"
+
     // Explicit casts must still retarget the producer, including when inserting into a state column.
     sql "DROP TABLE IF EXISTS test_agg_state_nullable_cast"
     sql """

@@ -23,6 +23,7 @@ import org.apache.doris.nereids.trees.expressions.functions.MonotonicityUtils;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
@@ -160,6 +161,12 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         // so test exact type equality before the conservative datetime/timestamptz conversion rules below.
         if (srcType.equals(targetType)) {
             return false;
+        }
+        if (srcType instanceof AggStateType && targetType instanceof AggStateType) {
+            // ConvertAggStateCast rebinds STATE to the target argument nullability after analysis.
+            // Anticipate SUM_STATE(nullable(x)) here, while COUNT_STATE remains non-null.
+            AggStateType target = (AggStateType) targetType;
+            return target.isResultNullable() && target.getSubTypeNullables().contains(true);
         }
         // Not allowed cast is forbidden in CheckCast, and all the Propagation Nullable cases are handled above
         // and the default return false below.
