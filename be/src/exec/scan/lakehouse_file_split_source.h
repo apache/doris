@@ -28,8 +28,8 @@
 #include "common/exception.h"
 #include "common/logging.h"
 #include "core/custom_allocator.h"
-#include "exec/scan/split_source.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/split_source.h"
 
 namespace doris {
 

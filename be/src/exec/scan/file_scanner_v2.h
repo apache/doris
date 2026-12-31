@@ -31,7 +31,6 @@
 #include "core/block/block.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/scan/scanner.h"
-#include "exec/scan/split_source.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/file_scan_context.h"
@@ -40,6 +39,7 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/io_common.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/split_source.h"
 
 namespace doris {
 

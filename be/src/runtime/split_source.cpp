@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exec/scan/split_source.h"
+#include "runtime/split_source.h"
 
 #include <utility>
 
