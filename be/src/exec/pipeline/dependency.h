@@ -53,8 +53,12 @@ public:
     [[nodiscard]] virtual std::string name() const { return _name; }
     virtual std::string debug_string(int indentation_level = 0);
     bool ready() const { return _ready; }
-    bool always_ready() const { return _always_ready; }
     virtual bool must_finish_after_downstream_closes() const { return false; }
+
+    bool always_ready() {
+        std::lock_guard lock(_lock);
+        return _always_ready;
+    }
 
     [[nodiscard]] int64_t watcher_elapse_time() {
         std::lock_guard lock(_lock);

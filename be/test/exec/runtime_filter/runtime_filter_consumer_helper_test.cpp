@@ -251,6 +251,8 @@ TEST_F(RuntimeFilterConsumerHelperTest, BypassedWaitDoesNotCountAsTimeout) {
     consumer->create_filter_timer(filter);
     filter->set_always_ready();
     std::vector<RuntimeFilterExprPtr> exprs;
+    // Another empty build can release the same wait while the probe checks for a timeout.
+    std::jthread other_build([filter] { filter->set_always_ready(); });
     ASSERT_TRUE(consumer->acquire_expr(exprs).ok());
     EXPECT_TRUE(exprs.empty());
     EXPECT_FALSE(consumer->_reached_timeout);
