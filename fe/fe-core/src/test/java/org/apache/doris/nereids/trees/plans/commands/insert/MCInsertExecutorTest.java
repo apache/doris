@@ -22,13 +22,17 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalDatabase;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalTable;
+import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.memo.GroupId;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.DistributionSpecHash;
 import org.apache.doris.nereids.properties.DistributionSpecMaxComputeTableSinkHashPartitioned;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalMaxComputeTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
@@ -93,9 +97,9 @@ class MCInsertExecutorTest {
         Mockito.when(table.getFullSchema()).thenReturn(columns);
         List<Slot> output = ImmutableList.of(new SlotReference("data", IntegerType.INSTANCE),
                 new SlotReference("part", IntegerType.INSTANCE));
-        Plan child = Mockito.mock(Plan.class);
-        Mockito.when(child.getOutput()).thenReturn(output);
+        LogicalProperties logical = new LogicalProperties(() -> output, () -> DataTrait.EMPTY_TRAIT);
+        Plan child = new GroupPlan(new Group(GroupId.createGenerator().getNextId(), logical));
         return new PhysicalMaxComputeTableSink<>(Mockito.mock(MaxComputeExternalDatabase.class), table, columns,
-                ImmutableList.copyOf(output), Optional.empty(), Mockito.mock(LogicalProperties.class), child);
+                ImmutableList.copyOf(output), Optional.empty(), logical, child);
     }
 }
