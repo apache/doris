@@ -3397,6 +3397,9 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         if (indexDef.isAnnIndex()) {
+            if (!olapTable.getEnableLightSchemaChange()) {
+                throw new AnalysisException("ANN indexes require light_schema_change = true");
+            }
             if (olapTable.getKeysType() != KeysType.DUP_KEYS
                     && !(olapTable.getKeysType() == KeysType.UNIQUE_KEYS
                     && olapTable.getEnableUniqueKeyMergeOnWrite())) {

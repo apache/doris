@@ -39,6 +39,46 @@ suite("create_ann_index_test") {
     );
     """
 
+    sql "DROP TABLE IF EXISTS tbl_ann_no_light_schema_change"
+    test {
+        sql """
+            CREATE TABLE tbl_ann_no_light_schema_change (
+                id INT NOT NULL,
+                embedding ARRAY<FLOAT> NOT NULL,
+                INDEX idx_ann (embedding) USING ANN PROPERTIES (
+                    "index_type"="hnsw", "metric_type"="l2_distance", "dim"="3"
+                )
+            ) UNIQUE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num"="1", "enable_unique_key_merge_on_write"="true",
+                        "light_schema_change"="false")
+        """
+        exception "ANN indexes require light_schema_change = true"
+    }
+
+    sql """
+        CREATE TABLE tbl_ann_no_light_schema_change (
+            id INT NOT NULL,
+            embedding ARRAY<FLOAT> NOT NULL
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num"="1", "light_schema_change"="false")
+    """
+    test {
+        sql """
+            CREATE INDEX idx_ann ON tbl_ann_no_light_schema_change (embedding) USING ANN
+            PROPERTIES ("index_type"="hnsw", "metric_type"="l2_distance", "dim"="3")
+        """
+        exception "ANN indexes require light_schema_change = true"
+    }
+    test {
+        sql """
+            ALTER TABLE tbl_ann_no_light_schema_change ADD INDEX idx_ann (embedding) USING ANN
+            PROPERTIES ("index_type"="hnsw", "metric_type"="l2_distance", "dim"="3")
+        """
+        exception "ANN indexes require light_schema_change = true"
+    }
+
     sql "drop table if exists tbl_mor_without_ann"
     sql """
     CREATE TABLE `tbl_mor_without_ann` (

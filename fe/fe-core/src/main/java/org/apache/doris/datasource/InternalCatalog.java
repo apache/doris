@@ -83,6 +83,7 @@ import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.TableStreamBuildFactory;
@@ -2733,8 +2734,11 @@ public class InternalCatalog implements CatalogIf<Database> {
         // use light schema change optimization
         olapTable.setEnableLightSchemaChange(enableLightSchemaChange);
 
-        // check if light schema change is disabled, variant type rely on light schema change
         if (!enableLightSchemaChange) {
+            // ANN TopN needs column unique IDs to include the virtual distance column in the scan schema.
+            if (olapTable.hasIndexOfType(IndexType.ANN)) {
+                throw new DdlException("ANN indexes require light_schema_change = true");
+            }
             for (Column column : baseSchema) {
                 if (column.getType().isVariantType()) {
                     throw new DdlException("Variant type rely on light schema change, "
