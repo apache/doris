@@ -117,7 +117,33 @@ suite("test_cast") {
     }
     test {
         sql "select cast(cast('\"11:11:11\"' as variant) as time)"
-        exception "cannot cast variant to TIMEV2(0)"
+        exception "cannot cast variant"
+    }
+
+    sql "DROP TABLE IF EXISTS test_cast_timestamptz_variant"
+    sql """
+        CREATE TABLE test_cast_timestamptz_variant (k INT, v VARIANT)
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO test_cast_timestamptz_variant VALUES
+        (1, CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS VARIANT)),
+        (2, CAST(ARRAY(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ)) AS VARIANT))
+    """
+    test {
+        sql """
+            SELECT
+                k,
+                IF(k = 1,
+                   CAST(v AS TIMESTAMPTZ) = CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ),
+                   size(CAST(v AS ARRAY<TIMESTAMPTZ>)) = 1
+                       AND element_at(CAST(v AS ARRAY<TIMESTAMPTZ>), 1)
+                           = CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ))
+            FROM test_cast_timestamptz_variant
+            ORDER BY k
+        """
+        result([[1, true], [2, true]])
     }
 
     qt_sql8 "select cast('-01:00:00' as time);"

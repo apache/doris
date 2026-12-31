@@ -692,7 +692,8 @@ public class MaterializedViewHandler extends AlterHandler {
             if (unsupportedMvReason.isPresent()) {
                 throw new DdlException(unsupportedMvReason.get());
             }
-            if (column.isKey() && (column.getType().isObjectStored() || column.getType().isAggStateType())) {
+            if (column.isKey() && (column.getType().isObjectStored()
+                    || column.getType().isAggStateType() || column.getType().isVariantType())) {
                 throw new DdlException("Key column can not set complex type:" + column.getName());
             }
             if (createMvCommand.getMVKeysType() != KeysType.AGG_KEYS

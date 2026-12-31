@@ -525,10 +525,8 @@ public abstract class Type {
         } else if (isArrayType()) {
             return ((ArrayType) this).getItemType().anySubTypeMatch(predicate);
         } else if (isAggStateType()) {
-            AggStateType aggStateType = (AggStateType) this;
-            return aggStateType.getSubTypes().stream().anyMatch(t -> t.anySubTypeMatch(predicate))
-                    || (aggStateType.getResultType() != null
-                            && aggStateType.getResultType().anySubTypeMatch(predicate));
+            return ((AggStateType) this).getSubTypes().stream()
+                    .anyMatch(t -> t.anySubTypeMatch(predicate));
         }
         return false;
     }
@@ -567,7 +565,21 @@ public abstract class Type {
 
     private boolean hasInvalidVariantTemplate() {
         return isVariantType() && ((VariantType) this).getPredefinedFields().stream()
-                .anyMatch(field -> !supportSubType(field.getType()));
+                .anyMatch(field -> !isSupportedPersistedVariantTemplateField(field.getType()));
+    }
+
+    private boolean isSupportedPersistedVariantTemplateField(Type fieldType) {
+        if (fieldType.isNull()) {
+            return false;
+        }
+        // Pre-#67675 tables may already persist TIMESTAMPTZ or 1-D ARRAY<TIMESTAMPTZ> Variant paths;
+        // keep them valid when existing VARIANT columns are projected into synchronous MVs.
+        if (fieldType.getPrimitiveType() == PrimitiveType.TIMESTAMPTZ
+                || (fieldType.isArrayType()
+                        && ((ArrayType) fieldType).getItemType().getPrimitiveType() == PrimitiveType.TIMESTAMPTZ)) {
+            return true;
+        }
+        return supportSubType(fieldType);
     }
 
     private boolean hasUnsupportedOlapSubType() {
@@ -581,28 +593,16 @@ public abstract class Type {
         } else if (isStructType()) {
             return ((StructType) this).getFields().stream()
                     .anyMatch(field -> !STRUCT.supportSubType(field.getType()));
-        } else if (isAggStateType()) {
-            AggStateType agg = (AggStateType) this;
-            String fn = agg.getFunctionName();
-            if ("array_agg".equalsIgnoreCase(fn) && !agg.getSubTypes().isEmpty()
-                    && !ARRAY.supportSubType(agg.getSubTypes().get(0))) {
-                return true;
-            }
-            if (("map_agg".equalsIgnoreCase(fn) || "map_agg_v2".equalsIgnoreCase(fn))
-                    && agg.getSubTypes().size() >= 2) {
-                Type key = agg.getSubTypes().get(0);
-                Type val = agg.getSubTypes().get(1);
-                return key.isComplexType() || key.isDate() || key.isDatetime()
-                        || !MAP.supportSubType(key) || !MAP.supportSubType(val);
-            }
         }
         return false;
     }
 
     /**
-     * Single source of truth for whether a column type (including nested containers
-     * and AGG_STATE signatures) can be persisted in a Doris internal OLAP table or
-     * synchronous materialized view.
+     * Checks whether this type (including nested container elements, AGG_STATE argument types,
+     * and VARIANT predefined templates) contains a non-persistable data type (spatial, FILE,
+     * TIME, VARBINARY, NULL_TYPE, or unsupported catalog type) or violates container/VARIANT
+     * subtype whitelists for Doris internal OLAP storage. Aggregate-function-specific AGG_STATE
+     * compatibility is owned by aggregate function binding rather than catalog Type.
      */
     public Optional<String> getUnsupportedOlapStorageReason(String columnName) {
         if (typeContainsSpatialType()) {
@@ -623,7 +623,9 @@ public abstract class Type {
                     + columnName + "'");
         }
         if (!isSupported() || anySubTypeMatch(t -> t.isNull() || !t.isSupported()
-                || t.hasInvalidVariantTemplate() || t.hasUnsupportedOlapSubType())) {
+                || t.hasInvalidVariantTemplate() || t.hasUnsupportedOlapSubType()
+                || (t.isAggStateType() && ((AggStateType) t).getResultType() != null
+                        && ((AggStateType) t).getResultType().isNull()))) {
             return Optional.of("Unsupported data type: " + toSql());
         }
         return Optional.empty();

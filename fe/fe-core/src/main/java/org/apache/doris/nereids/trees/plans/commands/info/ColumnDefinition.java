@@ -374,6 +374,7 @@ public class ColumnDefinition {
                 && !type.isFileType()
                 && !type.isTimeType()
                 && !type.isVarBinaryType()
+                && !type.isNullType()
                 && !type.typeContainsSpatialType();
     }
 
@@ -520,6 +521,9 @@ public class ColumnDefinition {
             if (isNullable) {
                 throw new AnalysisException("complex type column must be not nullable, column:" + name);
             }
+        }
+        if (type.isAggStateType() && isNullable) {
+            throw new AnalysisException("AGG_STATE column must be not nullable, column:" + name);
         }
 
         if (keysSet.contains(name)) {
@@ -672,9 +676,7 @@ public class ColumnDefinition {
                             + " column must have aggregation type");
                 } else {
                     if (aggType != AggregateType.GENERIC
-                            && aggType != AggregateType.NONE
-                            && aggType != AggregateType.REPLACE
-                            && aggType != AggregateType.REPLACE_IF_NOT_NULL) {
+                            && aggType != AggregateType.NONE) {
                         throw new AnalysisException(type.toCatalogDataType().getPrimitiveType()
                                 + " column can't support aggregation " + aggType);
                     }

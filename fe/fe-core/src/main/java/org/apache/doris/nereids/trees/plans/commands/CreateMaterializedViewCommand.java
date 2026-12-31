@@ -140,7 +140,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         originStatement = executor.getOriginStmt();
-        validate(ctx);
+        validate(ctx, true);
         ctx.getEnv().createMaterializedView(this);
     }
 
@@ -202,10 +202,18 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      * @throws Exception auth denied
      */
     public void validate(ConnectContext ctx) throws Exception {
+        validate(ctx, false);
+    }
+
+    /**
+     * Analyze and validate the synchronous MV plan. Replay callers pass {@code validateCasts = false}
+     * so session-sensitive statement-time cast checks never run during catalog image or EditLog load.
+     */
+    public void validate(ConnectContext ctx, boolean validateCasts) throws Exception {
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
-        LogicalPlan validatedPlan = CheckCast.rewriteAndValidate(result.first, result.second);
+        LogicalPlan validatedPlan = CheckCast.rewriteCasts(result.first, result.second, validateCasts);
         PlanValidator planValidator = new PlanValidator();
         planValidator.validate(validatedPlan, result.second);
         mvColumnItemList = planValidator.context.selectItems;

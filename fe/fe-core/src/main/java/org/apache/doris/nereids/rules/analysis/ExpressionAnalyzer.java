@@ -1107,7 +1107,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                             + right.toSql());
                 }
             } else {
-                left = new Cast(left, right.getDataType());
+                left = new Cast(left,
+                        right.getDataType().isNullType() ? StringType.INSTANCE : right.getDataType());
             }
         }
 

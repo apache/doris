@@ -247,7 +247,8 @@ public class AddColumnOp extends AlterTableOp {
             columnDef.validate(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, false,
                     allowNestedSpatialTypes);
         }
-        if (!columnDef.isNullable() && !columnDef.hasDefaultValue()) {
+        if (!columnDef.isNullable() && !columnDef.hasDefaultValue()
+                && !columnDef.getType().isAggStateType()) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DEFAULT_FOR_FIELD, columnDef.getName());
         }
         if (olapTable != null && colPos != null) {

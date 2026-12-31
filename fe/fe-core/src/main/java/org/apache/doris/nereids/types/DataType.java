@@ -819,10 +819,8 @@ public abstract class DataType {
             return ((StructType) this).getFields().stream()
                     .anyMatch(field -> field.getDataType().anySubTypeMatch(predicate));
         } else if (this instanceof AggStateType) {
-            AggStateType aggStateType = (AggStateType) this;
-            return aggStateType.getSubTypes().stream().anyMatch(t -> t.anySubTypeMatch(predicate))
-                    || (aggStateType.getResultType() != null
-                            && aggStateType.getResultType().anySubTypeMatch(predicate));
+            return ((AggStateType) this).getSubTypes().stream()
+                    .anyMatch(t -> t.anySubTypeMatch(predicate));
         }
         return false;
     }
@@ -1121,10 +1119,6 @@ public abstract class DataType {
                     (org.apache.doris.catalog.AggStateType) catalogType;
             for (Type subType : aggState.getSubTypes()) {
                 validateCatalogDataType(subType, allowNestedSpatialTypes, allowNestedVarbinary);
-            }
-            if (aggState.getResultType() != null) {
-                validateCatalogDataType(aggState.getResultType(),
-                        allowNestedSpatialTypes, allowNestedVarbinary);
             }
         }
     }

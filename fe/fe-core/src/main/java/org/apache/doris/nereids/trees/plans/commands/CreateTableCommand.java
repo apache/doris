@@ -262,9 +262,11 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 // for auto range partition column, it must be not nullable. so keep its origin.
                 columnsOfQuery.add(new ColumnDefinition(s.getName(), dataType, s.nullable()));
             } else {
-                // if the column is an expression, we set it to nullable, otherwise according to the nullable of the
-                // slot.
-                columnsOfQuery.add(new ColumnDefinition(s.getName(), dataType, !s.isColumnFromTable() || s.nullable()));
+                // if the column is an expression, we set it to nullable, except AGG_STATE which cannot be wrapped
+                // in Nullable on BE and therefore preserves the analyzed slot nullability.
+                boolean isNullable = dataType.isAggStateType()
+                        ? s.nullable() : (!s.isColumnFromTable() || s.nullable());
+                columnsOfQuery.add(new ColumnDefinition(s.getName(), dataType, isNullable));
             }
         }
         List<String> qualifierTableName = RelationUtil.getQualifierName(ctx, createTableInfo.getTableNameParts());

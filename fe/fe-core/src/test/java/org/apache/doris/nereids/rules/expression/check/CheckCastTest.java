@@ -17,6 +17,12 @@
 
 package org.apache.doris.nereids.rules.expression.check;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
@@ -99,17 +105,40 @@ public class CheckCastTest {
                 }
             }
         }
+        DataType nonNullMap = MapType.of(IntegerType.INSTANCE, VarcharType.SYSTEM_DEFAULT);
+        DataType nonNullStruct = new StructType(List.of(new StructField("a", IntegerType.INSTANCE, true, "")));
         for (boolean strict : List.of(false, true)) {
             Assertions.assertTrue(CheckCast.check(TimeStampTzType.MAX, VariantType.INSTANCE, strict));
             Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, TimeStampTzType.MAX, strict));
             Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, JsonType.INSTANCE, strict));
             Assertions.assertFalse(CheckCast.check(decimal256, VariantType.INSTANCE, strict));
+            Assertions.assertFalse(CheckCast.check(ArrayType.of(decimal256), VariantType.INSTANCE, strict));
             Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, decimal256, strict));
-            Assertions.assertFalse(CheckCast.check(
-                    VariantType.INSTANCE, ArrayType.of(MapType.SYSTEM_DEFAULT), strict));
-            Assertions.assertFalse(CheckCast.check(
-                    VariantType.INSTANCE, ArrayType.of(StructType.SYSTEM_DEFAULT), strict));
+            Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, ArrayType.of(decimal256), strict));
+            Assertions.assertTrue(CheckCast.check(NullType.INSTANCE, VariantType.INSTANCE, strict));
+            Assertions.assertTrue(CheckCast.check(ArrayType.of(NullType.INSTANCE), VariantType.INSTANCE, strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, NullType.INSTANCE, strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, ArrayType.of(NullType.INSTANCE), strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, nonNullMap, strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, nonNullStruct, strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, ArrayType.of(nonNullMap), strict));
+            Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, ArrayType.of(nonNullStruct), strict));
         }
+        SlotReference intSlot1 = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference intSlot2 = new SlotReference("b", IntegerType.INSTANCE, false);
+        StateCombinator stateExpr = StateCombinator.create(new MaxBy(intSlot1, intSlot2));
+        AggStateType targetAggState = AggStateType.fromAggregateFunction(new MaxBy(
+                new SlotReference("a", BigIntType.INSTANCE, false),
+                new SlotReference("b", BigIntType.INSTANCE, false)));
+        Expression rewritten = CheckCast.rewriteAndValidate(new Cast(stateExpr, targetAggState));
+        Assertions.assertTrue(rewritten instanceof Cast && rewritten.child(0) instanceof StateCombinator);
+        Assertions.assertEquals(BigIntType.INSTANCE, rewritten.child(0).child(0).getDataType());
+        Assertions.assertEquals(BigIntType.INSTANCE, rewritten.child(0).child(1).getDataType());
+        SlotReference timeSlot = new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true);
+        AnalysisException badCastEx = Assertions.assertThrows(AnalysisException.class,
+                () -> CheckCast.rewriteAndValidate(new Cast(timeSlot, VariantType.INSTANCE)));
+        Assertions.assertTrue(badCastEx.getMessage().contains("cannot cast TIMEV2(0) to variant"),
+                badCastEx.getMessage());
         Assertions.assertFalse(CheckCast.check(
                 org.apache.doris.nereids.types.coercion.AnyDataType.INSTANCE_WITHOUT_INDEX,
                 IntegerType.INSTANCE, false));

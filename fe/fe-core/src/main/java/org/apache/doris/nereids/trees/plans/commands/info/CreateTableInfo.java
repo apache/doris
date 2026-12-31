@@ -617,7 +617,8 @@ public class CreateTableInfo {
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be order key, see {@link ColumnDefinition#validate}
                     List<ColumnDefinition> orderKeysCandidates = columns.stream()
-                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType()))
+                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType())
+                                    && !c.getType().isComplexType())
                             .collect(Collectors.toList());
                     if (orderKeysCandidates.size() > 0) {
                         sortOrderFields = new ArrayList<>();
@@ -1230,13 +1231,13 @@ public class CreateTableInfo {
                 Expression expr;
                 try {
                     expr = analyzer.analyze(boundSlotExpression, new ExpressionRewriteContext(cascadesContext));
+                    expr = TypeCoercionUtils.castIfNotSameType(expr, column.getType());
                     expr = CheckCast.rewriteAndValidate(expr);
                 } catch (AnalysisException e) {
                     throw new AnalysisException("In generated column '" + column.getName() + "', "
                             + Utils.convertFirstChar(e.getMessage()));
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
-                TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
                 Expr e = expr.accept(translator, planTranslatorContext);
                 info.get().setExpr(e);

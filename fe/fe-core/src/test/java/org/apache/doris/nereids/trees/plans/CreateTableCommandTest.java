@@ -49,6 +49,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.FileType;
 import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -1471,34 +1472,78 @@ public class CreateTableCommandTest extends TestWithFeService {
             connectContext.getSessionVariable().enableDecimal256 = prevDecimal256;
         }
 
-        // Sync MV and MTMV storage invariants: NULL_TYPE, array_agg(variant), nullable/non-AGG_KEYS/key AGG_STATE,
-        // and ConvertAggStateCast plan persistence.
-        String[] invalidSyncMvStorageSqls = new String[] {
-            "create materialized view mv_null_top as select k1 as k, if(k1 > 0, null, null) as n "
-                    + "from test.tbl_time_base order by k1",
-            "create materialized view mv_null_agg as select k1 as k, max_by(k1, null) as m "
-                    + "from test.tbl_time_base group by k1",
-            "create materialized view mv_arr_var as select k1 as k, array_agg(v) as av "
-                    + "from test.tbl_variant_sink group by k1",
-            "create materialized view mv_nullable_state as select k1 as k, if(k1 > 0, sum_state(k1), null) as s "
-                    + "from test.tbl_time_base order by k1",
-            "create materialized view mv_non_agg_state as select k1 as k, sum_state(k1) as s "
-                    + "from test.tbl_time_base order by k1",
-            "create materialized view mv_key_state as select k1 as k, sum_state(k1) as s, count(k1) as c "
-                    + "from test.tbl_time_base group by k1, sum_state(k1)"
-        };
-        for (String sql : invalidSyncMvStorageSqls) {
-            Assertions.assertThrows(Exception.class, () -> createMv(sql), "Expected failure for SQL: " + sql);
-        }
+        // Variant MATCH with NULL pattern must still analyze and fold without CheckCast NULL_TYPE errors.
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "select v['s'] match_any null, v match_any null from test.tbl_variant_sink").rewrite());
 
-        Assertions.assertThrows(
-                Exception.class,
+        // DataTypeString-serialized AGG_STATE columns whose logical return type is ARRAY<JSON/VARIANT> stay valid.
+        Assertions.assertDoesNotThrow(() -> createTable("create table test.tbl_collect_var_json ("
+                + "k1 int, s1 agg_state<collect_list(json)> generic, "
+                + "s2 agg_state<collect_list(variant)> generic, "
+                + "s3 agg_state<topn_array(json, int)> generic) "
+                + "aggregate key(k1) distributed by hash(k1) buckets 1 properties('replication_num' = '1')"));
+
+        // ColumnDefinition AGG_STATE non-nullability and GENERIC/NONE-only aggregation rules.
+        AnalysisException nullableAggDdlEx = Assertions.assertThrows(AnalysisException.class,
+                () -> createTable("create table test.tbl_nullable_agg ("
+                        + "k1 int, s agg_state<sum(int)> generic null) "
+                        + "aggregate key(k1) distributed by hash(k1) buckets 1 properties('replication_num' = '1')"));
+        Assertions.assertTrue(nullableAggDdlEx.getMessage().contains("AGG_STATE column must be not nullable"),
+                nullableAggDdlEx.getMessage());
+        AnalysisException replaceAggDdlEx = Assertions.assertThrows(AnalysisException.class,
+                () -> createTable("create table test.tbl_replace_agg ("
+                        + "k1 int, s agg_state<sum(int)> replace) "
+                        + "aggregate key(k1) distributed by hash(k1) buckets 1 properties('replication_num' = '1')"));
+        Assertions.assertTrue(replaceAggDdlEx.getMessage().contains("is not compatible with primitive type"),
+                replaceAggDdlEx.getMessage());
+        Exception nullableAggMtmvEx = Assertions.assertThrows(Exception.class,
+                () -> createMvByNereids("create materialized view mtmv_nullable_agg build deferred refresh complete "
+                        + "on manual distributed by random buckets 1 properties('replication_num' = '1') as "
+                        + "select k1, if(k1 > 0, sum_state(k1), null) as s from test.tbl_time_base"));
+        Assertions.assertTrue(nullableAggMtmvEx.getMessage().contains("AGG_STATE column must be not nullable"),
+                nullableAggMtmvEx.getMessage());
+
+        // Sync MV and MTMV storage invariants with exact gate assertions.
+        Exception mvNullTopEx = Assertions.assertThrows(Exception.class,
+                () -> createMv("create materialized view mv_null_top as select k1 as k, if(k1 > 0, null, null) as n "
+                        + "from test.tbl_time_base order by k1"));
+        Assertions.assertTrue(mvNullTopEx.getMessage().contains("Unsupported data type"), mvNullTopEx.getMessage());
+        Exception mvNullAggEx = Assertions.assertThrows(Exception.class,
+                () -> createMv("create materialized view mv_null_agg as select k1 as k, max_by(k1, null) as m "
+                        + "from test.tbl_time_base group by k1"));
+        Assertions.assertTrue(mvNullAggEx.getMessage().contains("Unsupported data type"), mvNullAggEx.getMessage());
+        Exception mvNonAggStateEx = Assertions.assertThrows(Exception.class,
+                () -> createMv("create materialized view mv_non_agg_state as select k1 as k, sum_state(k1) as s "
+                        + "from test.tbl_time_base order by k1"));
+        Assertions.assertTrue(mvNonAggStateEx.getMessage().contains("type is only supported in aggregate key tables"),
+                mvNonAggStateEx.getMessage());
+        Exception mtmvNullAggEx = Assertions.assertThrows(Exception.class,
                 () -> createMvByNereids("create materialized view mtmv_null_agg build deferred refresh complete "
                         + "on manual distributed by random buckets 1 properties('replication_num' = '1') as "
                         + "select k1, max_by_state(k1, null) as m from test.tbl_time_base"));
+        Assertions.assertTrue(mtmvNullAggEx.getMessage().contains("Unsupported data type"),
+                mtmvNullAggEx.getMessage());
 
-        // Verify ConvertAggStateCast rewrite persists into CreateMaterializedViewCommand's MVColumnItem
-        // and rejects nested illegal AGG_STATE casts.
+        // Pre-#67675 persisted TIMESTAMPTZ and 1-D ARRAY<TIMESTAMPTZ> Variant template paths stay projectable
+        // into synchronous MVs on upgraded tables.
+        createTable("create table test.tbl_legacy_var (k1 int not null, k2 int, v variant) duplicate key(k1) "
+                + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        OlapTable legacyVarTbl = (OlapTable) db.getTableOrDdlException("tbl_legacy_var");
+        ArrayList<org.apache.doris.catalog.VariantField> legacyFields = new ArrayList<>();
+        legacyFields.add(new org.apache.doris.catalog.VariantField("ts", ScalarType.createTimeStampTzType(6), ""));
+        legacyFields.add(new org.apache.doris.catalog.VariantField(
+                "ts_arr", new org.apache.doris.catalog.ArrayType(ScalarType.createTimeStampTzType(6)), ""));
+        legacyVarTbl.getColumn("v").setType(new org.apache.doris.catalog.VariantType(legacyFields));
+        Assertions.assertFalse(
+                legacyVarTbl.getColumn("v").getType().getUnsupportedOlapStorageReason("v").isPresent());
+        Assertions.assertDoesNotThrow(() -> createMv(
+                "create materialized view mv_legacy_ts_var as select k1 as k, v as mv_v "
+                        + "from test.tbl_legacy_var order by k1"));
+
+        // Verify ConvertAggStateCast rewrite persists into CreateMaterializedViewCommand's MVColumnItem,
+        // replay validate(ctx) skips session-sensitive CheckCast, and statement-time validate(ctx, true)
+        // cannot be bypassed via disable_nereids_rules.
         CreateMaterializedViewCommand validDupAggCastMv =
                 (CreateMaterializedViewCommand) new NereidsParser().parseSingle(
                         "create materialized view mv_agg_widen_dup as select k1 as k, "
@@ -1509,6 +1554,13 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertEquals(Type.BIGINT, rewrittenStateExpr.getChild(0).getType());
         Assertions.assertEquals(Type.BIGINT, rewrittenStateExpr.getChild(1).getType());
 
+        CreateMaterializedViewCommand legacyUpgradeMv =
+                (CreateMaterializedViewCommand) new NereidsParser().parseSingle(
+                        "create materialized view mv_legacy_cast_replay as select k1 as k, v as mv_v "
+                                + "from test.tbl_variant_sink where cast(v as time) is null order by k1");
+        Assertions.assertDoesNotThrow(() -> legacyUpgradeMv.validate(connectContext));
+        Assertions.assertThrows(AnalysisException.class, () -> legacyUpgradeMv.validate(connectContext, true));
+
         createTable("create table test.tbl_nested_state ("
                 + "k1 int not null, s agg_state<max_by(int not null, string null)> generic) "
                 + "aggregate key(k1) distributed by hash(k1) buckets 1 properties('replication_num' = '1')");
@@ -1518,21 +1570,90 @@ public class CreateTableCommandTest extends TestWithFeService {
                                 + "cast(any_value_state(s) as agg_state<any_value("
                                 + "agg_state<max_by(int not null, bitmap not null)> not null)>) as bad_s "
                                 + "from test.tbl_nested_state order by k1");
-        Assertions.assertThrows(AnalysisException.class, () -> invalidNestedAggCastMv.validate(connectContext));
+        String prevDisableRules = String.join(",",
+                connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        connectContext.getSessionVariable().setDisableNereidsRules("REWRITE_PROJECT_EXPRESSION");
+        try {
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> invalidNestedAggCastMv.validate(connectContext, true));
+        } finally {
+            connectContext.getSessionVariable().setDisableNereidsRules(prevDisableRules);
+        }
 
-        // Key eligibility and external connector TIMEV2 precision preservation.
+        // Key eligibility, UNIQUE_KEYS sync MV key gates, implicit generated-column AGG_STATE casts,
+        // and external connector TIMEV2 precision preservation.
         Assertions.assertFalse(ColumnDefinition.isEligibleKeyType(TimeV2Type.SYSTEM_DEFAULT));
         Assertions.assertFalse(ColumnDefinition.isEligibleKeyType(VarBinaryType.INSTANCE));
         Assertions.assertFalse(ColumnDefinition.isEligibleKeyType(new GeometryType("OGC:CRS84")));
         Assertions.assertFalse(ColumnDefinition.isEligibleKeyType(FileType.INSTANCE));
+        Assertions.assertFalse(ColumnDefinition.isEligibleKeyType(NullType.INSTANCE));
+        createTable("create table test.tbl_uniq_mv_base (k1 int not null, v1 int) unique key(k1) "
+                + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')");
+        Exception uniqVariantKeyMvEx = Assertions.assertThrows(Exception.class,
+                () -> createMv("create materialized view mv_uniq_var_key as "
+                        + "select k1 as k, cast(k1 as variant) as v from test.tbl_uniq_mv_base"));
+        Assertions.assertTrue(uniqVariantKeyMvEx.getMessage().contains("Key column can not set complex type"),
+                uniqVariantKeyMvEx.getMessage());
+
         boolean prevNonAggState = Config.enable_non_aggregate_table_state_types;
         Config.enable_non_aggregate_table_state_types = true;
         try {
+            Exception mvNullableStateEx = Assertions.assertThrows(Exception.class,
+                    () -> createMv("create materialized view mv_nullable_state as "
+                            + "select k1 as k, if(k1 > 0, sum_state(k1), null) as s "
+                            + "from test.tbl_time_base order by k1"));
+            Assertions.assertTrue(mvNullableStateEx.getMessage().contains("AGG_STATE column must be not nullable"),
+                    mvNullableStateEx.getMessage());
+            Exception mvKeyStateEx = Assertions.assertThrows(Exception.class,
+                    () -> createMv("create materialized view mv_key_state as "
+                            + "select k1 as k, sum_state(k1) as s from test.tbl_uniq_mv_base"));
+            Assertions.assertTrue(mvKeyStateEx.getMessage().contains("Key column can not set complex type"),
+                    mvKeyStateEx.getMessage());
+            AnalysisException morUniqAggEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> createTable("create table test.tbl_mor_uniq_agg ("
+                            + "k1 int not null, s agg_state<sum(int)>) "
+                            + "unique key(k1) distributed by hash(k1) buckets 1 "
+                            + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'false')"));
+            Assertions.assertTrue(
+                    morUniqAggEx.getMessage().contains("is not compatible with primitive type"),
+                    morUniqAggEx.getMessage());
+            createTable("create table test.tbl_mor_uniq_base (k1 int not null, v1 int) "
+                    + "unique key(k1) distributed by hash(k1) buckets 1 "
+                    + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'false')");
+            Exception morAlterAggEx = Assertions.assertThrows(Exception.class,
+                    () -> alterTableSync("alter table test.tbl_mor_uniq_base add column s agg_state<sum(int)>"));
+            Assertions.assertTrue(
+                    morAlterAggEx.getMessage().contains("AGG_STATE column can't support aggregation REPLACE"),
+                    morAlterAggEx.getMessage());
             Assertions.assertThrows(AnalysisException.class,
                     () -> createTable("create table test.tbl_mow_cluster_agg ("
-                            + "k1 int not null, s agg_state<sum(int)> generic) "
+                            + "k1 int not null, s agg_state<sum(int)>) "
                             + "unique key(k1) cluster by(s) distributed by hash(k1) buckets 1 "
                             + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true')"));
+            AnalysisException implicitGenVarEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> createTable("create table test.tbl_gen_implicit_var ("
+                            + "k1 int not null, "
+                            + "v variant generated always as (sec_to_time(k1))) "
+                            + "duplicate key(k1) distributed by hash(k1) buckets 1 "
+                            + "properties('replication_num' = '1')"));
+            Assertions.assertTrue(implicitGenVarEx.getMessage().contains("cannot cast")
+                    || implicitGenVarEx.getMessage().contains("can not cast"),
+                    implicitGenVarEx.getMessage());
+            boolean prevStrictCast = connectContext.getSessionVariable().enableStrictCast;
+            connectContext.getSessionVariable().enableStrictCast = true;
+            try {
+                AnalysisException strictImplicitGenEx = Assertions.assertThrows(AnalysisException.class,
+                        () -> createTable("create table test.tbl_gen_strict_implicit ("
+                                + "k1 int not null, dt datev2, "
+                                + "d double generated always as (dt)) "
+                                + "duplicate key(k1) distributed by hash(k1) buckets 1 "
+                                + "properties('replication_num' = '1')"));
+                Assertions.assertTrue(strictImplicitGenEx.getMessage().contains("cannot cast")
+                        || strictImplicitGenEx.getMessage().contains("can not cast"),
+                        strictImplicitGenEx.getMessage());
+            } finally {
+                connectContext.getSessionVariable().enableStrictCast = prevStrictCast;
+            }
         } finally {
             Config.enable_non_aggregate_table_state_types = prevNonAggState;
         }
