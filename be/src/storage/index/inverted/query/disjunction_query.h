@@ -34,7 +34,6 @@ private:
     SearcherPtr _searcher;
     IndexQueryContextPtr _context;
 
-    std::wstring _field_name;
     std::vector<std::vector<TermIterPtr>> _iterators;
 
     std::vector<SimilarityPtr> _similarities;

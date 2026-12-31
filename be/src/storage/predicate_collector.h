@@ -52,6 +52,8 @@ struct TermInfoComparer {
 };
 
 struct CollectInfo {
+    // The field as indexed; the key of a CollectInfoMap may also name an analyzer.
+    std::wstring lucene_field;
     std::set<segment_v2::TermInfo, TermInfoComparer> term_infos;
     std::shared_ptr<const TabletIndex> owned_index_meta;
     const TabletIndex* index_meta = nullptr;
@@ -72,8 +74,16 @@ protected:
 
 class MatchPredicateCollector : public PredicateCollector {
 public:
+    MatchPredicateCollector() = default;
+    // With `index_optional`, a MATCH that finds no index to read collects nothing instead of
+    // failing: the segments of an old rowset evaluate it row by row and score nothing.
+    explicit MatchPredicateCollector(bool index_optional) : _index_optional(index_optional) {}
+
     Status collect(RuntimeState* state, const TabletSchemaSPtr& tablet_schema,
                    const VExprSPtr& expr, CollectInfoMap* collect_infos) override;
+
+private:
+    bool _index_optional = false;
 };
 
 class SearchPredicateCollector : public PredicateCollector {
@@ -83,12 +93,17 @@ public:
 
 private:
     enum class ClauseTypeCategory { NON_TOKENIZED, TOKENIZED, COMPOUND };
+    // The FE binding of each field of the SEARCH, by field name.
+    using SearchFieldBindings = std::unordered_map<std::string, const TSearchFieldBinding*>;
 
     Status collect_from_clause(const TSearchClause& clause, RuntimeState* state,
                                const TabletSchemaSPtr& tablet_schema,
+                               const SearchFieldBindings& field_bindings,
                                CollectInfoMap* collect_infos);
     Status collect_from_leaf(const TSearchClause& clause, RuntimeState* state,
-                             const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos);
+                             const TabletSchemaSPtr& tablet_schema,
+                             const SearchFieldBindings& field_bindings,
+                             CollectInfoMap* collect_infos);
     bool is_score_query_type(const std::string& clause_type) const;
     ClauseTypeCategory get_clause_type_category(const std::string& clause_type) const;
 };

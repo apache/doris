@@ -65,7 +65,7 @@ void PhraseQuery::add(const InvertedIndexQueryInfo& query_info) {
         _others.emplace_back(&_iterators[i]);
     }
 
-    init_similarities(query_info.field_name, is_similarity);
+    init_similarities(query_info.statistics_field, is_similarity);
 }
 
 void PhraseQuery::init_exact_phrase_matcher(const InvertedIndexQueryInfo& query_info,
@@ -136,7 +136,7 @@ void PhraseQuery::init_ordered_sloppy_phrase_matcher(const InvertedIndexQueryInf
     _matchers.emplace_back(std::move(single_matcher));
 }
 
-void PhraseQuery::init_similarities(const std::wstring& field_name, bool is_similarity) {
+void PhraseQuery::init_similarities(const std::wstring& statistics_field, bool is_similarity) {
     if (is_similarity) {
         std::vector<std::wstring> all_terms;
         for (const auto& iter : _iterators) {
@@ -146,7 +146,7 @@ void PhraseQuery::init_similarities(const std::wstring& field_name, bool is_simi
             }
         }
         _phrase_similarity = std::make_unique<BM25Similarity>();
-        _phrase_similarity->for_terms(_context, field_name, all_terms);
+        _phrase_similarity->for_terms(_context, statistics_field, all_terms);
     }
 }
 

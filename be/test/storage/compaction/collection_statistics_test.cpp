@@ -58,6 +58,9 @@
 
 namespace doris {
 
+// The statistics of a MATCH without an analyzer on column 1.
+const std::wstring kContentStatistics = segment_v2::match_statistics_field(L"1", "");
+
 namespace collection_statistics {
 
 class MockVExpr : public VExpr {
@@ -437,8 +440,8 @@ TEST_F(CollectionStatisticsTest, DocsOnlyNormalizerCollectsScoringStatistics) {
                                   create_match_expr_contexts("alpha"), nullptr);
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(stats_->get_doc_num(), 1U);
-    EXPECT_EQ(stats_->get_total_term_cnt_by_col(L"1"), 1U);
-    EXPECT_EQ(stats_->get_term_doc_freq_by_col(L"1", L"alpha"), 1U);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(kContentStatistics), 1U);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(kContentStatistics, L"alpha"), 1U);
 
     segment_v2::IndexFileReader file_reader(fs, prefix, InvertedIndexStorageFormatPB::V3);
     ASSERT_TRUE(file_reader.init().ok());
@@ -537,6 +540,7 @@ TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics)
                         .ok());
     ASSERT_EQ(1u, infos.size());
     CollectInfo other_info = infos.begin()->second;
+    other_info.lucene_field = L"2";
     other_info.index_meta = tablet_schema->inverted_indexs(2).front();
     infos.emplace(L"2", std::move(other_info));
     for (int i = 0; i < 2; ++i) {
@@ -545,9 +549,9 @@ TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics)
         ASSERT_TRUE(status.ok()) << status;
     }
     EXPECT_EQ(2u, stats_->get_doc_num());
-    EXPECT_EQ(1u, stats_->get_total_term_cnt_by_col(L"1"));
+    EXPECT_EQ(1u, stats_->get_total_term_cnt_by_col(kContentStatistics));
     EXPECT_EQ(1u, stats_->get_total_term_cnt_by_col(L"2"));
-    EXPECT_EQ(1u, stats_->get_term_doc_freq_by_col(L"1", L"alpha"));
+    EXPECT_EQ(1u, stats_->get_term_doc_freq_by_col(kContentStatistics, L"alpha"));
     EXPECT_EQ(1u, stats_->get_term_doc_freq_by_col(L"2", L"alpha"));
 }
 
@@ -862,7 +866,7 @@ TabletSchemaSPtr create_english_index_schema() {
     return tablet_schema;
 }
 
-// Writes the inverted index of a segment holding `rows`, one document each, the rows of
+// Writes the inverted indexes of a segment holding `rows`, one document each, the rows of
 // `null_rows` as NULL whatever their value.
 Status write_index_segment(const TabletSchemaSPtr& tablet_schema, const std::string& test_dir,
                            const std::string& segment_path, const std::vector<std::string>& rows,
@@ -884,20 +888,20 @@ Status write_index_segment(const TabletSchemaSPtr& tablet_schema, const std::str
     segment_v2::IndexFileWriter file_writer(fs, prefix, "hidden_rows", 0,
                                             InvertedIndexStorageFormatPB::V3,
                                             std::move(compound_file));
-    const auto indexes = tablet_schema->inverted_indexs(1);
-    DORIS_CHECK(indexes.size() == 1);
-    std::unique_ptr<segment_v2::IndexColumnWriter> column_writer;
-    RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(&tablet_schema->column(0), &column_writer,
-                                                          &file_writer, indexes[0]));
-    for (size_t row = 0; row < rows.size(); ++row) {
-        if (null_rows.contains(row)) {
-            RETURN_IF_ERROR(column_writer->add_nulls(1));
-        } else {
-            const Slice value(rows[row]);
-            RETURN_IF_ERROR(column_writer->add_values("content", &value, 1));
+    for (const auto* index : tablet_schema->inverted_indexs(1)) {
+        std::unique_ptr<segment_v2::IndexColumnWriter> column_writer;
+        RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(&tablet_schema->column(0),
+                                                              &column_writer, &file_writer, index));
+        for (size_t row = 0; row < rows.size(); ++row) {
+            if (null_rows.contains(row)) {
+                RETURN_IF_ERROR(column_writer->add_nulls(1));
+            } else {
+                const Slice value(rows[row]);
+                RETURN_IF_ERROR(column_writer->add_values("content", &value, 1));
+            }
         }
+        RETURN_IF_ERROR(column_writer->finish());
     }
-    RETURN_IF_ERROR(column_writer->finish());
     RETURN_IF_ERROR(file_writer.begin_close());
     return file_writer.finish_close();
 }
@@ -995,11 +999,11 @@ TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
                               create_match_expr_contexts("alpha gamma"), nullptr, &hidden);
         EXPECT_TRUE(status.ok()) << status;
         return {.doc_count = stats.get_doc_num(),
-                .token_count = stats.get_total_term_cnt_by_col(L"1"),
-                .alpha_doc_frequency = stats.get_term_doc_freq_by_col(L"1", L"alpha"),
-                .gamma_doc_frequency = stats.get_term_doc_freq_by_col(L"1", L"gamma"),
-                .avg_dl = stats.get_or_calculate_avg_dl(L"1"),
-                .alpha_idf = stats.get_or_calculate_idf(L"1", L"alpha")};
+                .token_count = stats.get_total_term_cnt_by_col(kContentStatistics),
+                .alpha_doc_frequency = stats.get_term_doc_freq_by_col(kContentStatistics, L"alpha"),
+                .gamma_doc_frequency = stats.get_term_doc_freq_by_col(kContentStatistics, L"gamma"),
+                .avg_dl = stats.get_or_calculate_avg_dl(kContentStatistics),
+                .alpha_idf = stats.get_or_calculate_idf(kContentStatistics, L"alpha")};
     };
 
     const Collected uncompacted = collect(uncompacted_path, {1});
@@ -1021,8 +1025,8 @@ TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
                                 tablet_schema, create_match_expr_contexts("alpha gamma"), nullptr)
                         .ok());
     EXPECT_EQ(stats_->get_doc_num(), 3);
-    EXPECT_EQ(stats_->get_total_term_cnt_by_col(L"1"), 50);
-    EXPECT_EQ(stats_->get_term_doc_freq_by_col(L"1", L"alpha"), 2);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(kContentStatistics), 50);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(kContentStatistics, L"alpha"), 2);
 }
 
 // A tablet whose rows were all deleted or overwritten still has segments to collect from, but no
@@ -1045,9 +1049,9 @@ TEST_F(CollectionStatisticsTest, AllRowsHiddenCollectsEmptyStatistics) {
                                           create_match_expr_contexts("alpha"), nullptr, &hidden);
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(stats_->get_doc_num(), 0);
-    EXPECT_EQ(stats_->get_term_doc_freq_by_col(L"1", L"alpha"), 0);
-    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_avg_dl(L"1")));
-    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_idf(L"1", L"alpha")));
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(kContentStatistics, L"alpha"), 0);
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_avg_dl(kContentStatistics)));
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_idf(kContentStatistics, L"alpha")));
 
     // Without any collected segment the statistics are still reported missing.
     CollectionStatistics nothing_collected;
@@ -1074,7 +1078,8 @@ TEST_F(CollectionStatisticsTest, NullRowsCountAsDocumentsWithoutTokens) {
         const Status status = stats.collect(runtime_state_.get(), splits, tablet_schema,
                                             create_match_expr_contexts("alpha"), nullptr, hidden);
         EXPECT_TRUE(status.ok()) << status;
-        return std::make_pair(stats.get_doc_num(), stats.get_total_term_cnt_by_col(L"1"));
+        return std::make_pair(stats.get_doc_num(),
+                              stats.get_total_term_cnt_by_col(kContentStatistics));
     };
 
     const auto without_bitmap = collect(nullptr);
@@ -1360,7 +1365,8 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndex) {
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.host"), ""));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_subcolumn_idx");
@@ -1435,7 +1441,8 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.key"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.key"), ""));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -1519,8 +1526,8 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternIndex) 
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            StringHelper::to_wstring(std::to_string(kVariantUid) + ".meta.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kVariantUid) + ".meta.host"), ""));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -1596,8 +1603,8 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternGlobInd
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            StringHelper::to_wstring(std::to_string(kVariantUid) + ".meta.user.name"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kVariantUid) + ".meta.user.name"), ""));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -1727,7 +1734,8 @@ TEST_F(CollectionStatisticsTest, CollectDirectIndexHitFromSchema) {
             collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kColUid)), ""));
     ASSERT_NE(it, collect_infos.end());
     EXPECT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.owned_index_meta, nullptr); // O1: schema-direct meta is not owned
@@ -1944,7 +1952,8 @@ TEST_F(CollectionStatisticsTest, CollectMergesTermsForSameFieldName) {
                                     &collect_infos);
     ASSERT_TRUE(second.ok()) << second.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            StringHelper::to_wstring(std::to_string(kColUid)), ""));
     ASSERT_NE(it, collect_infos.end());
     EXPECT_GE(it->second.term_infos.size(), 2u); // both "alpha" and "beta" present
 }
@@ -2229,12 +2238,64 @@ TEST_F(CollectionStatisticsTest, SearchRejectsNumericBkdScoring) {
     EXPECT_TRUE(infos.empty());
 }
 
+// SEARCH scores the numbers of a VARIANT path a constant, so the path adds no statistics and does
+// not fail the query.
+TEST_F(CollectionStatisticsTest, SearchSkipsNumericVariantPath) {
+    auto schema = std::make_shared<TabletSchema>();
+    TabletColumn variant;
+    variant.set_unique_id(1);
+    variant.set_name("v");
+    variant.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    TabletColumn number = make_subcolumn_template("n", PatternTypePB::MATCH_NAME);
+    number.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+    variant.add_sub_column(number);
+    schema->append_column(variant);
+    TabletColumn path;
+    path.set_unique_id(-1);
+    path.set_name("v.n");
+    path.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+    path.set_parent_unique_id(1);
+    path.set_path_info(PathInData("v.n"));
+    schema->append_column(path);
+    TabletIndex index;
+    index._index_id = 10;
+    index._index_type = IndexType::INVERTED;
+    index._col_unique_ids.push_back(1);
+    index._properties["field_pattern"] = "n";
+    schema->append_index(std::move(index));
+
+    TSearchClause clause;
+    clause.__set_clause_type("TERM");
+    clause.__set_field_name("v.n");
+    clause.__set_value("1");
+    TSearchFieldBinding binding;
+    binding.__set_field_name("v.n");
+    binding.__set_slot_index(0);
+    binding.__set_parent_field_name("v");
+    binding.__set_subcolumn_path("n");
+    binding.__set_is_variant_subcolumn(true);
+    TSearchParam param;
+    param.__set_root(clause);
+    param.__set_field_bindings({binding});
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    auto status = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node),
+                                    &infos);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(infos.empty());
+}
+
 TEST(SearchPredicateCollectorTest, MatchAllDoesNotRequireFieldStatistics) {
     TSearchClause clause;
     clause.clause_type = "MATCH_ALL_DOCS";
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(clause, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(clause, nullptr, nullptr, {}, &infos);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2253,7 +2314,7 @@ TEST(SearchPredicateCollectorTest, LucenePureExclusionAllowsFieldlessMatchAll) {
     root.__set_children({all, excluded});
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(root, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(root, nullptr, nullptr, {}, &infos);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2311,7 +2372,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndexForSe
     clause.__set_value("foo");
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
-    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
+    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema, {},
                                               &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
@@ -2373,7 +2434,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
     clause.__set_value("foo");
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
-    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
+    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema, {},
                                               &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
@@ -2382,6 +2443,468 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_parent_idx");
+}
+
+namespace {
+constexpr int32_t kDualIndexVariantUid = 9010;
+constexpr int64_t kVariantKeywordIndexId = 3001;
+constexpr int64_t kVariantAnalyzedIndexId = 3002;
+
+const std::map<std::string, std::string> kVariantAnalyzedProperties = {
+        {"parser", "english"}, {"support_phrase", "true"}, {"field_pattern", "string_*"}};
+
+// A VARIANT column whose string_* paths have a keyword index declared before an analyzed one,
+// with the extracted column of the path string_subject.
+TabletSchemaSPtr make_dual_index_variant_schema() {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kDualIndexVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    TabletColumn string_template =
+            make_subcolumn_template("string_*", PatternTypePB::MATCH_NAME_GLOB);
+    variant_col.add_sub_column(string_template);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.string_subject");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    sub_col.set_parent_unique_id(kDualIndexVariantUid);
+    sub_col.set_path_info(PathInData("v.string_subject"));
+    tablet_schema->append_column(sub_col);
+
+    for (const auto& [index_id, properties] :
+         std::vector<std::pair<int64_t, std::map<std::string, std::string>>> {
+                 {kVariantKeywordIndexId, {{"field_pattern", "string_*"}}},
+                 {kVariantAnalyzedIndexId, kVariantAnalyzedProperties}}) {
+        TabletIndexPB index_pb;
+        index_pb.set_index_id(index_id);
+        index_pb.set_index_name("idx_" + std::to_string(index_id));
+        index_pb.set_index_type(IndexType::INVERTED);
+        index_pb.add_col_unique_id(kDualIndexVariantUid);
+        index_pb.mutable_properties()->insert(properties.begin(), properties.end());
+        TabletIndex index;
+        index.init_from_pb(index_pb);
+        tablet_schema->append_index(std::move(index));
+    }
+    return tablet_schema;
+}
+
+// A SEARCH leaf on v.string_subject, the path FE binds to the index with `bound_properties`.
+VExprSPtr make_variant_path_search(const std::string& clause_type, const std::string& value,
+                                   const std::map<std::string, std::string>& bound_properties) {
+    TSearchClause clause;
+    clause.__set_clause_type(clause_type);
+    clause.__set_field_name("v.string_subject");
+    clause.__set_value(value);
+    TSearchFieldBinding binding;
+    binding.__set_field_name("v.string_subject");
+    binding.__set_slot_index(0);
+    binding.__set_parent_field_name("v");
+    binding.__set_subcolumn_path("string_subject");
+    binding.__set_is_variant_subcolumn(true);
+    if (!bound_properties.empty()) {
+        binding.__set_index_properties(bound_properties);
+    }
+    TSearchParam param;
+    param.__set_root(clause);
+    param.__set_field_bindings({binding});
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+    return VSearchExpr::create_shared(node);
+}
+
+const CollectInfo& variant_path_collect_info(const CollectInfoMap& infos) {
+    auto it = infos.find(
+            StringHelper::to_wstring(std::to_string(kDualIndexVariantUid) + ".v.string_subject"));
+    DORIS_CHECK(it != infos.end());
+    return it->second;
+}
+} // namespace
+
+// FE binds the path to its analyzed index, and SEARCH reads that index for every clause, a keyword
+// EXACT included. The statistics come from that index too, whichever index is declared first.
+TEST_F(CollectionStatisticsTest, SearchVariantPathCollectsTheBoundIndex) {
+    auto schema = make_dual_index_variant_schema();
+    SearchPredicateCollector collector;
+    for (const auto* clause_type : {"PHRASE", "ANY", "ALL", "TERM", "MATCH", "EXACT"}) {
+        CollectInfoMap infos;
+        auto expr =
+                make_variant_path_search(clause_type, "apple database", kVariantAnalyzedProperties);
+        auto status = collector.collect(runtime_state_.get(), schema, expr, &infos);
+        ASSERT_TRUE(status.ok()) << clause_type << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << clause_type;
+        const auto& info = variant_path_collect_info(infos);
+        ASSERT_NE(info.index_meta, nullptr) << clause_type;
+        EXPECT_EQ(info.index_meta->index_id(), kVariantAnalyzedIndexId) << clause_type;
+    }
+
+    // Bound to the keyword index, even a phrase looks its value up there as one term.
+    {
+        CollectInfoMap infos;
+        auto phrase = make_variant_path_search("PHRASE", "apple database",
+                                               {{"field_pattern", "string_*"}});
+        auto status = collector.collect(runtime_state_.get(), schema, phrase, &infos);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& info = variant_path_collect_info(infos);
+        EXPECT_EQ(info.index_meta->index_id(), kVariantKeywordIndexId);
+        ASSERT_EQ(info.term_infos.size(), 1U);
+        EXPECT_EQ(info.term_infos.begin()->get_single_term(), "apple database");
+    }
+
+    CollectInfoMap infos;
+    auto phrase = make_variant_path_search("PHRASE", "apple database", kVariantAnalyzedProperties);
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, phrase, &infos).ok());
+    const auto& info = variant_path_collect_info(infos);
+    std::vector<std::string> terms;
+    for (const auto& term_info : info.term_infos) {
+        terms.push_back(term_info.get_single_term());
+    }
+    EXPECT_EQ(terms, (std::vector<std::string> {"apple", "database"}));
+}
+
+// FE sends no analyzer for a path whose first index has "parser" = "none". MATCH still reads the
+// analyzed index: a phrase is split with the settings of that index, after its slop is taken off, and
+// the other operators look the whole value up as one term.
+TEST_F(CollectionStatisticsTest, MatchVariantPathWithoutAnalyzerCollectsTheTermsItReads) {
+    auto schema = make_dual_index_variant_schema();
+    constexpr int kSlotId = 45;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kDualIndexVariantUid,
+                                                        "v.string_subject", {"string_subject"});
+    struct Case {
+        TExprOpcode::type op;
+        std::string value;
+        std::vector<std::string> expected_terms;
+    };
+    const std::vector<Case> cases = {
+            {TExprOpcode::MATCH_ANY, "Apple Database", {"Apple Database"}},
+            {TExprOpcode::MATCH_ALL, "Apple Database", {"Apple Database"}},
+            {TExprOpcode::MATCH_PHRASE_PREFIX, "Apple Database", {"Apple Database"}},
+            {TExprOpcode::MATCH_ANY, "Apple Database ~1", {"Apple Database ~1"}},
+            {TExprOpcode::MATCH_PHRASE, "Apple Database", {"apple", "database"}},
+            {TExprOpcode::MATCH_PHRASE, "Apple Database ~1", {"apple", "database"}}};
+    for (const auto& [op, value, expected_terms] : cases) {
+        TMatchPredicate match;
+        match.__set_parser_type("none");
+        match.__set_parser_lowercase(true);
+        match.__set_parser_stopwords("none");
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::MATCH_PRED);
+        node.__set_opcode(op);
+        node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+        node.__set_num_children(2);
+        node.__set_match_predicate(match);
+        auto predicate = VMatchPredicate::create_shared(node);
+        ASSERT_FALSE(predicate->query_analyzer_ctx()->requires_analysis());
+        predicate->add_child(std::make_shared<collection_statistics::MockVSlotRef>(
+                "v.string_subject", SlotId(kSlotId)));
+        predicate->add_child(std::make_shared<collection_statistics::MockVLiteral>(value));
+
+        MatchPredicateCollector collector;
+        CollectInfoMap infos;
+        auto status = collector.collect(runtime_state_.get(), schema, predicate, &infos);
+        ASSERT_TRUE(status.ok()) << to_string(op) << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << to_string(op);
+        const auto& info = infos.begin()->second;
+        EXPECT_EQ(infos.begin()->first, segment_v2::match_statistics_field(info.lucene_field, ""));
+        EXPECT_EQ(info.lucene_field, StringHelper::to_wstring(std::to_string(kDualIndexVariantUid) +
+                                                              ".v.string_subject"));
+        EXPECT_EQ(info.index_meta->index_id(), kVariantAnalyzedIndexId) << to_string(op);
+        std::vector<std::string> terms;
+        for (const auto& term_info : info.term_infos) {
+            terms.push_back(term_info.get_single_term());
+        }
+        EXPECT_EQ(terms, expected_terms) << to_string(op);
+    }
+}
+
+// Without an index bound by FE, each clause reads the index its query type prefers.
+TEST_F(CollectionStatisticsTest, SearchVariantPathWithoutBoundIndexSelectsByClause) {
+    auto schema = make_dual_index_variant_schema();
+    SearchPredicateCollector collector;
+    for (const auto& [clause_type, index_id] :
+         std::vector<std::pair<std::string, int64_t>> {{"PHRASE", kVariantAnalyzedIndexId},
+                                                       {"ANY", kVariantAnalyzedIndexId},
+                                                       {"EXACT", kVariantKeywordIndexId}}) {
+        CollectInfoMap infos;
+        auto expr = make_variant_path_search(clause_type, "apple database", {});
+        auto status = collector.collect(runtime_state_.get(), schema, expr, &infos);
+        ASSERT_TRUE(status.ok()) << clause_type << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << clause_type;
+        EXPECT_EQ(variant_path_collect_info(infos).index_meta->index_id(), index_id) << clause_type;
+    }
+}
+
+// A phrase reads the analyzed index of the field and EXACT its keyword index, so one set of
+// statistics cannot serve both clauses.
+TEST_F(CollectionStatisticsTest, SearchClausesReadingDifferentIndexesOfOneFieldFail) {
+    auto schema = create_tablet_schema_with_inverted_index();
+    TabletIndex keyword;
+    keyword._index_id = 10;
+    keyword._index_type = IndexType::INVERTED;
+    keyword._col_unique_ids.push_back(1);
+    schema->append_index(std::move(keyword));
+
+    TSearchClause phrase;
+    phrase.__set_clause_type("PHRASE");
+    phrase.__set_field_name("content");
+    phrase.__set_value("apple banana");
+    TSearchClause exact = phrase;
+    exact.__set_clause_type("EXACT");
+    TSearchClause root;
+    root.__set_clause_type("OR");
+    root.__set_children({phrase, exact});
+    TSearchParam param;
+    param.__set_root(root);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    auto status = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node),
+                                    &infos);
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
+}
+
+TEST(MatchStatisticsFieldTest, KeepsAnalyzersAndFieldsApart) {
+    using segment_v2::match_statistics_field;
+    // SEARCH names its statistics by the field alone.
+    EXPECT_NE(match_statistics_field(L"1", ""), L"1");
+    EXPECT_NE(match_statistics_field(L"1", "english"), match_statistics_field(L"1", "none"));
+    EXPECT_NE(match_statistics_field(L"1", "english"), match_statistics_field(L"2", "english"));
+    // The '@' of a VARIANT path does not end the analyzer.
+    EXPECT_NE(match_statistics_field(L"1.v.b@1.v.c", "a"),
+              match_statistics_field(L"1.v.c", "a@1.v.b"));
+}
+
+namespace {
+
+using IndexDefinition = std::pair<int64_t, std::map<std::string, std::string>>;
+
+const std::map<std::string, std::string> kRawProperties = {{"parser", "none"}};
+const std::map<std::string, std::string> kEnglishProperties = {{"parser", "english"},
+                                                               {"support_phrase", "true"}};
+
+// Adds `definitions` to `schema` as inverted indexes of column 1, in that order.
+void append_indexes(const TabletSchemaSPtr& schema,
+                    const std::vector<IndexDefinition>& definitions) {
+    for (const auto& [index_id, properties] : definitions) {
+        TabletIndex index;
+        index._index_id = index_id;
+        index._index_type = IndexType::INVERTED;
+        index._col_unique_ids.push_back(1);
+        index._properties = properties;
+        schema->append_index(std::move(index));
+    }
+}
+
+// The STRING column "content" with `definitions` as its inverted indexes.
+TabletSchemaSPtr make_content_schema(const std::vector<IndexDefinition>& definitions) {
+    auto schema = create_english_index_schema();
+    schema->clear_index();
+    append_indexes(schema, definitions);
+    return schema;
+}
+
+// `column` MATCH_ANY `value`. An empty `parser` is what FE sends for a column whose first index has
+// "parser" = "none".
+VExprContextSPtr make_content_match(const std::string& parser, const std::string& value,
+                                    const std::string& column = "content", int slot_id = 1) {
+    TMatchPredicate match;
+    match.__set_parser_type(parser.empty() ? "none" : parser);
+    match.__set_analyzer_name(parser);
+    match.__set_parser_lowercase(true);
+    match.__set_parser_stopwords("none");
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED);
+    node.__set_opcode(TExprOpcode::MATCH_ANY);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_num_children(2);
+    node.__set_match_predicate(match);
+    auto predicate = VMatchPredicate::create_shared(node);
+    predicate->add_child(
+            std::make_shared<collection_statistics::MockVSlotRef>(column, SlotId(slot_id)));
+    predicate->add_child(std::make_shared<collection_statistics::MockVLiteral>(value));
+    return std::make_shared<VExprContext>(predicate);
+}
+
+const InvertedIndexAnalyzerCtx& analyzer_ctx_of(const VExprContextSPtr& match) {
+    return *assert_cast<const VMatchPredicate*>(match->root().get())->query_analyzer_ctx();
+}
+
+std::wstring statistics_of(const VExprContextSPtr& match) {
+    return segment_v2::match_statistics_field(L"1", analyzer_ctx_of(match).analyzer_key);
+}
+
+} // namespace
+
+// Two MATCH predicates that read two indexes of a column are scored with the terms and lengths of
+// their own index.
+TEST_F(CollectionStatisticsTest, MatchesOnTwoIndexesKeepTheirOwnStatistics) {
+    IndexPolicyMgr policy_mgr;
+    auto* exec_env = ExecEnv::GetInstance();
+    auto* original_policy_mgr = exec_env->index_policy_mgr();
+    exec_env->_index_policy_mgr = &policy_mgr;
+    Defer restore_policy_mgr([&] { exec_env->_index_policy_mgr = original_policy_mgr; });
+
+    auto schema = make_content_schema(
+            {{1, kEnglishProperties}, {2, {{"parser", "unicode"}, {"support_phrase", "true"}}}});
+    const std::string segment_path = test_dir_ + "/two_indexes_0.dat";
+    ASSERT_TRUE(
+            write_index_segment(schema, test_dir_, segment_path, {"\xe8\x8b\xb9 apple", "apple"})
+                    .ok());
+    auto english = make_content_match("english", "apple");
+    auto unicode = make_content_match("unicode", "apple");
+    ASSERT_NE(statistics_of(english), statistics_of(unicode));
+    const Status status =
+            stats_->collect(runtime_state_.get(), single_segment_splits(schema, segment_path),
+                            schema, {english, unicode}, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(stats_->get_doc_num(), 2);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(statistics_of(english), L"apple"), 2);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(statistics_of(unicode), L"apple"), 2);
+    // Only the unicode index holds the Chinese character as a token.
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(statistics_of(english)), 2);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(statistics_of(unicode)), 3);
+}
+
+// Without an analyzer, each segment reads the index its own rowset prefers: a rowset older than the
+// english index looks "apple" up in the raw index. The statistics hold what every segment reads.
+TEST_F(CollectionStatisticsTest, OldRowsetAddsTheIndexItReads) {
+    IndexPolicyMgr policy_mgr;
+    auto* exec_env = ExecEnv::GetInstance();
+    auto* original_policy_mgr = exec_env->index_policy_mgr();
+    exec_env->_index_policy_mgr = &policy_mgr;
+    Defer restore_policy_mgr([&] { exec_env->_index_policy_mgr = original_policy_mgr; });
+
+    auto old_schema = make_content_schema({{1, kRawProperties}});
+    auto new_schema = make_content_schema({{1, kRawProperties}, {2, kEnglishProperties}});
+    const std::string old_path = test_dir_ + "/old_indexes_0.dat";
+    const std::string new_path = test_dir_ + "/new_indexes_0.dat";
+    ASSERT_TRUE(write_index_segment(old_schema, test_dir_, old_path, {"apple", "apple pie"}).ok());
+    ASSERT_TRUE(write_index_segment(new_schema, test_dir_, new_path, {"apple", "apple pie"}).ok());
+    auto match = make_content_match("", "apple");
+    ASSERT_FALSE(analyzer_ctx_of(match).requires_analysis());
+
+    auto splits = single_segment_splits(old_schema, old_path);
+    Status status = stats_->collect(runtime_state_.get(), splits, new_schema, {match}, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(stats_->get_doc_num(), 2);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(statistics_of(match), L"apple"), 1);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(statistics_of(match)), 2);
+
+    splits.push_back(single_segment_splits(new_schema, new_path).front());
+    CollectionStatistics mixed;
+    status = mixed.collect(runtime_state_.get(), splits, new_schema, {match}, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(mixed.get_doc_num(), 4);
+    EXPECT_EQ(mixed.get_term_doc_freq_by_col(statistics_of(match), L"apple"), 3);
+    EXPECT_EQ(mixed.get_total_term_cnt_by_col(statistics_of(match)), 5);
+}
+
+// The schema of a scan has the VARIANT path as a column of its own, with copies of the indexes of
+// the VARIANT column. The path is found in an old rowset's indexes too.
+TEST_F(CollectionStatisticsTest, OldRowsetOfVariantPathKeepsItsIndex) {
+    auto make_variant_schema = [](const std::vector<IndexDefinition>& definitions) {
+        auto schema = std::make_shared<TabletSchema>();
+        TabletColumn variant;
+        variant.set_unique_id(1);
+        variant.set_name("v");
+        variant.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        schema->append_column(variant);
+        append_indexes(schema, definitions);
+        return schema;
+    };
+    auto old_schema = make_variant_schema({{1, kRawProperties}});
+    auto new_schema = make_variant_schema({{1, kRawProperties}, {2, kEnglishProperties}});
+    auto scan_schema = make_variant_schema({{1, kRawProperties}, {2, kEnglishProperties}});
+    TabletColumn path;
+    path.set_unique_id(-1);
+    path.set_name("v.host");
+    path.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    path.set_parent_unique_id(1);
+    path.set_path_info(PathInData("v.host"));
+    scan_schema->append_column(path);
+    for (const auto* index : new_schema->inverted_indexes()) {
+        TabletIndex copy(*index);
+        copy.set_escaped_escaped_index_suffix_path("v.host");
+        scan_schema->append_index(std::move(copy));
+    }
+    ASSERT_EQ(scan_schema->inverted_indexes().size(), 4U);
+    EXPECT_EQ(inverted_index_ids(*scan_schema), inverted_index_ids(*new_schema));
+    EXPECT_NE(inverted_index_ids(*scan_schema), inverted_index_ids(*old_schema));
+
+    constexpr int kSlotId = 46;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), 1, "v.host", {"host"});
+    auto match = make_content_match("", "apple", "v.host", kSlotId);
+    const auto rowset_schema = schema_with_indexes_of(*scan_schema, *old_schema);
+    for (const auto& [schema, index_id] :
+         {std::pair<TabletSchemaSPtr, int64_t> {nullptr, 2},
+          std::pair<TabletSchemaSPtr, int64_t> {rowset_schema, 1}}) {
+        CollectInfoMap infos;
+        const auto status = stats_->extract_collect_info(runtime_state_.get(), {match}, scan_schema,
+                                                         &infos, schema);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(infos.size(), 1U);
+        EXPECT_EQ(infos.begin()->first, segment_v2::match_statistics_field(L"1.v.host", ""));
+        EXPECT_EQ(infos.begin()->second.lucene_field, L"1.v.host");
+        EXPECT_EQ(infos.begin()->second.index_meta->index_id(), index_id);
+    }
+}
+
+// An index that was dropped and added again has a new id. Rowsets with the old one are read with it.
+TEST_F(CollectionStatisticsTest, OldRowsetKeepsTheDroppedIndexOfTheSameAnalyzer) {
+    IndexPolicyMgr policy_mgr;
+    auto* exec_env = ExecEnv::GetInstance();
+    auto* original_policy_mgr = exec_env->index_policy_mgr();
+    exec_env->_index_policy_mgr = &policy_mgr;
+    Defer restore_policy_mgr([&] { exec_env->_index_policy_mgr = original_policy_mgr; });
+
+    auto old_schema = make_content_schema({{1, kEnglishProperties}});
+    auto new_schema = make_content_schema({{2, kEnglishProperties}});
+    const std::string old_path = test_dir_ + "/dropped_index_0.dat";
+    ASSERT_TRUE(write_index_segment(old_schema, test_dir_, old_path, {"apple", "apple pie"}).ok());
+    auto match = make_content_match("english", "apple");
+    const Status status =
+            stats_->collect(runtime_state_.get(), single_segment_splits(old_schema, old_path),
+                            new_schema, {match}, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(stats_->get_doc_num(), 2);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(statistics_of(match), L"apple"), 2);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(statistics_of(match)), 3);
+}
+
+// A rowset without an index of the query's analyzer, or without any index, is matched row by row
+// and scores nothing, so it adds no statistics.
+TEST_F(CollectionStatisticsTest, OldRowsetWithoutTheAnalyzerAddsNothing) {
+    IndexPolicyMgr policy_mgr;
+    auto* exec_env = ExecEnv::GetInstance();
+    auto* original_policy_mgr = exec_env->index_policy_mgr();
+    exec_env->_index_policy_mgr = &policy_mgr;
+    Defer restore_policy_mgr([&] { exec_env->_index_policy_mgr = original_policy_mgr; });
+
+    auto raw_schema = make_content_schema({{1, kRawProperties}});
+    auto bare_schema = make_content_schema({});
+    auto new_schema = make_content_schema({{1, kRawProperties}, {2, kEnglishProperties}});
+    const std::string raw_path = test_dir_ + "/raw_only_0.dat";
+    const std::string new_path = test_dir_ + "/raw_and_english_0.dat";
+    ASSERT_TRUE(write_index_segment(raw_schema, test_dir_, raw_path, {"apple"}).ok());
+    ASSERT_TRUE(write_index_segment(new_schema, test_dir_, new_path, {"apple pie"}).ok());
+    auto splits = single_segment_splits(raw_schema, raw_path);
+    splits.push_back(single_segment_splits(bare_schema, test_dir_ + "/no_index_0.dat").front());
+    splits.push_back(single_segment_splits(new_schema, new_path).front());
+    auto match = make_content_match("english", "apple");
+    const Status status =
+            stats_->collect(runtime_state_.get(), splits, new_schema, {match}, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(stats_->get_doc_num(), 1);
+    EXPECT_EQ(stats_->get_term_doc_freq_by_col(statistics_of(match), L"apple"), 1);
+    EXPECT_EQ(stats_->get_total_term_cnt_by_col(statistics_of(match)), 2);
 }
 
 } // namespace doris

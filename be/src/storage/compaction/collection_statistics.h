@@ -104,10 +104,13 @@ public:
     void copy_collected_from(const CollectionStatistics& other);
 
 private:
+    // MATCH reads the indexes of `rowset_schema` when it is set, and those of `tablet_schema`
+    // otherwise.
     Status extract_collect_info(RuntimeState* state,
                                 const VExprContextSPtrs& common_expr_ctxs_push_down,
                                 const TabletSchemaSPtr& tablet_schema,
-                                CollectInfoMap* collect_infos);
+                                CollectInfoMap* collect_infos,
+                                const TabletSchemaSPtr& rowset_schema = nullptr);
     Status process_segment(const RowsetSharedPtr& rowset, int32_t seg_id,
                            const TabletSchema* tablet_schema, const CollectInfoMap& collect_infos,
                            const MowHiddenRows* hidden_rows, io::IOContext* io_ctx);

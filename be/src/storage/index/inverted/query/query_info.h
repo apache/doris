@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -41,6 +43,8 @@ public:
 class InvertedIndexQueryInfo {
 public:
     std::wstring field_name;
+    // The name of the statistics that score the query, see match_statistics_field().
+    std::wstring statistics_field;
     std::vector<TermInfo> term_infos;
     int32_t slop = 0;
     bool ordered = false;
@@ -65,5 +69,16 @@ public:
         return key;
     }
 };
+
+// The name BM25 statistics of a MATCH are kept under. The indexes of one column hold different
+// terms and lengths under the same field, and a MATCH reads the one of its analyzer: over Apple and
+// apple, an index that folds case has df(apple) = 2 and one that does not has df(apple) = 1.
+// SEARCH keys its statistics by the field itself, which starts with a digit, so '@' keeps the two
+// apart. The key's length marks where the key ends.
+inline std::wstring match_statistics_field(const std::wstring& field,
+                                           std::string_view analyzer_key) {
+    return L"@" + std::to_wstring(analyzer_key.size()) + L"@" +
+           std::wstring(analyzer_key.begin(), analyzer_key.end()) + L"@" + field;
+}
 
 } // namespace doris::segment_v2

@@ -81,7 +81,7 @@ void ConjunctionQuery::add(const InvertedIndexQueryInfo& query_info) {
         _use_skip = true;
         for (const auto& iter : _iterators) {
             auto similarity = std::make_unique<BM25Similarity>();
-            similarity->for_one_term(_context, query_info.field_name, iter->term());
+            similarity->for_one_term(_context, query_info.statistics_field, iter->term());
             _similarities.emplace_back(std::move(similarity));
         }
     } else {
