@@ -75,6 +75,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -469,6 +470,9 @@ class IvmAggDeltaHandler {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
         Set<ExprId> addedMvSlots = new HashSet<>();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
+        boolean enableInsertStrict = ctx.getConnectContext() == null
+                || ctx.getConnectContext().getSessionVariable() == null
+                || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
         if (identityKeys != null) {
             for (Slot identityKey : identityKeys) {
@@ -484,11 +488,14 @@ class IvmAggDeltaHandler {
                     continue;
                 }
                 Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
-                if (deltaKey == null) {
+                if (deltaKey == null
+                        || !isFullKeyStorageComparable(mvKey.getDataType(), deltaKey.getDataType(),
+                                enableInsertStrict)) {
                     continue;
                 }
                 addedMvSlots.add(mvKey.getExprId());
-                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+                conjuncts.add(new NullSafeEqual(mvKey,
+                        TypeCoercionUtils.castIfNotSameType(deltaKey, mvKey.getDataType())));
             }
         }
         // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,
@@ -498,9 +505,6 @@ class IvmAggDeltaHandler {
         // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
         Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
         if (!visibleMvKeyNames.isEmpty()) {
-            boolean enableInsertStrict = ctx.getConnectContext() == null
-                    || ctx.getConnectContext().getSessionVariable() == null
-                    || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
             Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
                     rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
             for (String keyColName : visibleMvKeyNames) {
@@ -523,12 +527,13 @@ class IvmAggDeltaHandler {
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
         // equality: a NULL row-id matches the MV row of the NULL-key group.
         if (addedMvSlots.add(mvRowId.getExprId())) {
-            conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+            conjuncts.add(new NullSafeEqual(mvRowId,
+                    TypeCoercionUtils.castIfNotSameType(delta.rowIdSlot, mvRowId.getDataType())));
         }
         return conjuncts.build();
     }
 
-    private boolean isApplyKeyTypeCompatible(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
+    private boolean isFullKeyStorageComparable(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
         // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
         // differ from a computed CHAR value in the delta and miss an existing MV group.
         if (mvType.isCharType() || deltaType.isCharType()) {
@@ -538,6 +543,13 @@ class IvmAggDeltaHandler {
         // computed VARCHAR key to the MV column's length while the delta keeps the untruncated
         // value, so adding a VARCHAR key conjunct could miss an existing MV group.
         if (!enableInsertStrict && (mvType.isVarcharType() || deltaType.isVarcharType())) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isApplyKeyTypeCompatible(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
+        if (!isFullKeyStorageComparable(mvType, deltaType, enableInsertStrict)) {
             return false;
         }
         if (mvType.equals(deltaType)) {

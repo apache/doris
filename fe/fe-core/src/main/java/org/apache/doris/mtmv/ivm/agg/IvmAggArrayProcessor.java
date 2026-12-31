@@ -24,6 +24,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import java.util.Map;
 
@@ -65,14 +67,21 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
     @Override
     public void appendApplyExpressions(IvmAggTarget target, IvmAggApplyContext applyContext) {
         IvmAggExpressionBuilder ctx = applyContext.expressions();
+        // Merge in the MV storage array type rather than casting the stored column back to the
+        // logical delta type: storage conversions such as NULL -> TINYINT, DECIMALV2 -> DECIMALV3,
+        // or DATETIMEV1 -> DATETIMEV2 always accept upward casts from the delta side, whereas
+        // reverse casts (e.g. TINYINT -> NULL or DECIMALV3 -> DECIMALV2) are rejected.
         Slot oldArray = applyContext.rawMvSlot(target.getValueStateColumnName());
-        Expression empty = ctx.emptyArrayLiteral(target.getVisibleSlot().getDataType());
+        DataType mergeType = oldArray.getDataType();
+        Expression empty = ctx.emptyArrayLiteral(mergeType);
         // The old MV side is genuinely NULL for groups that appear only in the delta (new groups).
         // The ins/del transient columns can never be NULL -- every delta group holds at least one
         // change row, and array_agg/collect_list yield an empty array (not NULL) for zero kept
         // elements -- so their COALESCE is defensive only.
-        Expression insArray = applyContext.deltaSlotValue(target, deltaSlotRef(target, INS_SLOT));
-        Expression delArray = applyContext.deltaSlotValue(target, deltaSlotRef(target, DEL_SLOT));
+        Expression insArray = TypeCoercionUtils.castIfNotSameType(
+                applyContext.deltaSlotValue(target, deltaSlotRef(target, INS_SLOT)), mergeType);
+        Expression delArray = TypeCoercionUtils.castIfNotSameType(
+                applyContext.deltaSlotValue(target, deltaSlotRef(target, DEL_SLOT)), mergeType);
         applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
                 new ArrayExceptAll(
                         new ArrayConcat(new Coalesce(oldArray, empty), new Coalesce(insArray, empty)),

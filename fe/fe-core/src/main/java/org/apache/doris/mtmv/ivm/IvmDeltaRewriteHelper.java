@@ -324,6 +324,9 @@ public class IvmDeltaRewriteHelper {
                 slotMap.put(inputSlot, resolveDeltaSlot(inputSlot, rootOutputs, deltaOutputs));
             }
             valueExpr = ExpressionUtils.replace(sourceExpr, slotMap);
+            if (valueExpr instanceof Cast && ((Cast) valueExpr).child().getDataType().equals(valueExpr.getDataType())) {
+                valueExpr = ((Cast) valueExpr).child();
+            }
         }
         if (applyTargetCoercion) {
             Column targetColumn = ctx.getMtmv().getColumn(colName);
@@ -396,8 +399,9 @@ public class IvmDeltaRewriteHelper {
                 Alias alias = (Alias) project;
                 Slot childSlot = childOutputByName.get(project.getName());
                 if (childSlot != null) {
+                    Expression coerced = TypeCoercionUtils.castIfNotSameType(childSlot, alias.getDataType());
                     rewrittenAdapterProjects.add(
-                            new Alias(alias.getExprId(), childSlot, alias.getName(), alias.isNameFromChild()));
+                            new Alias(alias.getExprId(), coerced, alias.getName(), alias.isNameFromChild()));
                     continue;
                 }
             }
@@ -416,8 +420,9 @@ public class IvmDeltaRewriteHelper {
                         "IVM adapter project output mismatch, missing slot="
                                 + alias.getName() + ", childOutputs=" + childOutputByName.keySet());
             }
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(childSlot, alias.getDataType());
             rewrittenAdapterProjects.add(
-                    new Alias(alias.getExprId(), childSlot, alias.getName(), alias.isNameFromChild()));
+                    new Alias(alias.getExprId(), coerced, alias.getName(), alias.isNameFromChild()));
         }
         return adapterProject.withProjectsAndChild(rewrittenAdapterProjects, finalProject);
     }

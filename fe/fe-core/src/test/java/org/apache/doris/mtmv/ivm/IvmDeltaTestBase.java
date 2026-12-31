@@ -532,7 +532,7 @@ abstract class IvmDeltaTestBase {
         }
     }
 
-    private void addTestPartition(OlapTable table) {
+    protected void addTestPartition(OlapTable table) {
         if (!table.getPartitions().isEmpty()) {
             return;
         }

@@ -272,16 +272,22 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
                 "missing count state for " + target);
         long topK = target.getMinMaxTopK();
 
-        ArrayType valuesType = (ArrayType) stateSlot.getDataType();
+        Slot rawMvStateSlot = applyContext.rawMvSlot(stateSlot.getName());
+        ArrayType valuesType = (ArrayType) rawMvStateSlot.getDataType();
         DataType valueType = valueTypeOf(valuesType);
-        Expression oldValues = nonNullArray(applyContext.rawMvSlot(stateSlot.getName()), valuesType);
-        Expression oldBound = applyContext.rawMvSlot(boundSlot.getName());
+        Expression oldValues = nonNullArray(rawMvStateSlot, valuesType);
+        Expression oldBound = TypeCoercionUtils.castIfNotSameType(
+                applyContext.rawMvSlot(boundSlot.getName()), valueType);
         Expression oldCount = ctx.zeroIfNull(applyContext.rawMvSlot(countSlot.getName()));
         Expression deltaCount = applyContext.deltaStateValue(target, IvmAggStateKey.COUNT);
         Expression newCount = applyContext.buildNewHiddenCount(target);
-        Expression inserted = nonNullArray(applyContext.deltaSlotValue(target, functionKind),
+        Expression inserted = nonNullArray(
+                TypeCoercionUtils.castIfNotSameType(
+                        applyContext.deltaSlotValue(target, functionKind), valuesType),
                 valuesType);
-        Expression deleted = nonNullArray(applyContext.deltaSlotValue(target, deleteSlotRef(target)),
+        Expression deleted = nonNullArray(
+                TypeCoercionUtils.castIfNotSameType(
+                        applyContext.deltaSlotValue(target, deleteSlotRef(target)), valuesType),
                 valuesType);
 
         Expression stateExpr;
@@ -329,9 +335,8 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
         applyContext.putFinalExpression(target, countSlot.getName(), newCount);
         applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
                 new If(ctx.isPositive(newCount),
-                        TypeCoercionUtils.castIfNotMatchType(extreme,
-                                target.getVisibleSlot().getDataType()),
-                        new NullLiteral(target.getVisibleSlot().getDataType())));
+                        TypeCoercionUtils.castIfNotMatchType(extreme, valueType),
+                        new NullLiteral(valueType)));
     }
 
     private static Expression guarded(Expression guard, Expression value, DataType type) {
