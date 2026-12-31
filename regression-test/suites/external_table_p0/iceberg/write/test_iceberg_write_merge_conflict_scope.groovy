@@ -228,30 +228,45 @@ suite("test_iceberg_write_merge_conflict_scope",
     sql limited
     qt_delete_retry """select id from ${deletes} order by id"""
 
-    // The FE registers a query after binding the snapshot. Hold DELETE before commit so the
-    // second statement cannot accidentally start from a newer snapshot.
-    def pauseDeletes = { List<Integer> ids, String conflict, Closure whilePaused ->
+    // Count distinct coordinators. Two identical statements must both bind the old snapshot.
+    def pauseDeletes = { String table, List statements, List expected, Closure whilePaused ->
         String point = "RowLevelDmlCommand.delete_before_commit"
         def writers = []
         try {
-            GetDebugPoint().enableDebugPointForAllFEs(point, [value: "delete_target", timeout: "90"])
-            def statements = ids.collect { "delete from ${deletes} where id = ${it}".toString() }
+            GetDebugPoint().enableDebugPointForAllFEs(point, [value: table, timeout: "90"])
             statements.eachWithIndex { statement, index ->
                 writers << thread("iceberg-delete-${index}") {
-                    if (conflict) {
+                    if (expected.size() == 1) {
                         test {
                             sql statement
-                            exception conflict
+                            if (expected[0] == "1") {
+                                result([[1]])
+                            } else {
+                                exception expected[0]
+                            }
                         }
-                    } else {
-                        sql statement
+                        return
                     }
+                    // Either writer can win. Match the exact error and check both JDBC update counts.
+                    def outcome
+                    test {
+                        sql statement
+                        check { result, ex, start, end ->
+                            if (ex != null && !ex.message.contains("Found new conflicting delete files")) {
+                                throw ex
+                            }
+                            outcome = ex == null ? result[0][0].toString() : "conflict"
+                        }
+                    }
+                    return outcome
                 }
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             while (true) {
-                def active = sql_return_maparray("show proc '/current_queries'")*.Statement
-                if (statements.every { statement -> active.any { it.contains(statement) } }) {
+                def active = sql_return_maparray("show proc '/current_queries'")
+                if (statements.countBy { it }.every { statement, count ->
+                    active.findAll { it.Statement.contains(statement) }*.QueryId.toSet().size() == count
+                }) {
                     break
                 }
                 writers.findAll { it.isDone() }.each {
@@ -267,18 +282,48 @@ suite("test_iceberg_write_merge_conflict_scope",
         } finally {
             GetDebugPoint().disableDebugPointForAllFEs(point)
         }
-        writers.each { it.get(60, TimeUnit.SECONDS) }
+        def outcomes = writers.collect { it.get(60, TimeUnit.SECONDS) }
+        if (writers.size() > 1 && outcomes.sort() != expected) {
+            throw new AssertionError("Concurrent DELETE results: ${outcomes}, expected ${expected}")
+        }
     }
 
-    // Both positions reference the same V2 data file. Both deletes must survive.
+    String first = "delete from ${deletes} where id = 1"
+    String second = "delete from ${deletes} where id = 2"
     resetDeletes("serializable")
-    pauseDeletes([1, 2], null) {}
+    pauseDeletes("delete_target", [first, second], ["1", "1"]) {}
     qt_independent_deletes """select id from ${deletes} order by id"""
 
-    // Under snapshot isolation the replacement data file is not checked. Its position delete must be.
     resetDeletes("snapshot")
-    pauseDeletes([1], "Found new conflicting delete files") {
+    pauseDeletes("delete_target", [first], ["Found new conflicting delete files"]) {
         sql """update ${deletes} set v = 9 where id = 1"""
     }
     qt_update_before_delete """select id, v from ${deletes} order by id"""
+
+    // The same position cannot count as a successful delete twice.
+    resetDeletes("serializable")
+    pauseDeletes("delete_target", [first, first], ["1", "conflict"]) {}
+    order_qt_retry_deleted_position first
+    qt_same_position """select id from ${deletes} order by id"""
+
+    // Keep a second row in each file so DELETE must select individual positions.
+    def scopedDeletes = [
+        """delete from ${target} t using ${source} g, ${source} h
+           where t.id = g.id and g.id = h.id and t.part = 10""",
+        "delete from ${target} where part = 10 order by id limit 1",
+        "delete from ${target} where part <=> 10 and id = 1"
+    ]
+    scopedDeletes.each { statement ->
+        resetTarget("serializable")
+        sql """insert into ${target} values (1, 10, 1), (2, 10, 2)"""
+        pauseDeletes("merge_target", [statement.toString()], ["1"]) {
+            sql """insert into ${target} values (1, 20, 7)"""
+        }
+        qt_disjoint_delete rows
+        sql """insert into ${target} values (1, 10, 1), (3, 10, 3)"""
+        pauseDeletes("merge_target", [statement.toString()], ["Found conflicting files"]) {
+            sql """insert into ${target} values (1, 10, 9)"""
+        }
+        qt_overlapping_delete """select id, part, v from ${target} order by id, part, v"""
+    }
 }

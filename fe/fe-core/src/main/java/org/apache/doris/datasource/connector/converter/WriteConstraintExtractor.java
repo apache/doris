@@ -27,9 +27,11 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
+import org.apache.doris.nereids.rules.expression.rules.NullSafeEqualToEqual;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
@@ -57,8 +59,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDelet
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -112,8 +116,9 @@ public final class WriteConstraintExtractor {
             return Optional.empty();
         }
         Plan plan = analyzedPlan;
-        Plan source = null;
-        boolean rowLocalDelete = plan instanceof LogicalExternalRowLevelDeleteSink;
+        boolean delete = plan instanceof LogicalExternalRowLevelDeleteSink;
+        boolean rowLocalDelete = delete;
+        List<Plan> sources = new ArrayList<>();
         List<Expression> candidates = new ArrayList<>();
         while (!(plan instanceof LogicalCatalogRelation)) {
             if (hasSubquery(plan)) {
@@ -122,14 +127,12 @@ public final class WriteConstraintExtractor {
             if (plan instanceof LogicalJoin) {
                 LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
                 JoinType type = join.getJoinType();
-                if (source != null || join.isMarkJoin()) {
+                if (join.isMarkJoin()) {
                     return Optional.empty();
                 }
-                // DELETE USING puts the target on the left and its WHERE above the cross join.
-                boolean deleteUsing = analyzedPlan instanceof LogicalExternalRowLevelDeleteSink
-                        && type == JoinType.CROSS_JOIN;
-                if (!deleteUsing) {
-                    if (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN) {
+                // DELETE USING builds a left-deep cross join. Its WHERE applies to all sources.
+                if (!delete || type != JoinType.CROSS_JOIN) {
+                    if (!sources.isEmpty() || (type != JoinType.INNER_JOIN && type != JoinType.RIGHT_OUTER_JOIN)) {
                         return Optional.empty();
                     }
                     // MERGE filters above the join select actions after matching, not the match scope.
@@ -137,7 +140,11 @@ public final class WriteConstraintExtractor {
                     join.getOnClauseCondition().ifPresent(on ->
                             candidates.addAll(ExpressionUtils.extractConjunction(on)));
                 }
-                source = join.right();
+                sources.add(join.right());
+                rowLocalDelete = false;
+            } else if (delete && (plan instanceof LogicalLimit || plan instanceof LogicalSort)) {
+                // Only conditions below LIMIT bound the rows competing for a place in the result.
+                candidates.clear();
                 rowLocalDelete = false;
             } else if (plan instanceof LogicalFilter) {
                 candidates.addAll(((LogicalFilter<?>) plan).getConjuncts());
@@ -152,7 +159,7 @@ public final class WriteConstraintExtractor {
             plan = plan.child(0);
         }
         LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
-        if (scan.getTable().getId() != targetTableId || (source != null && mayReadTarget(source, scan))) {
+        if (scan.getTable().getId() != targetTableId || sources.stream().anyMatch(s -> mayReadTarget(s, scan))) {
             return Optional.empty();
         }
         Optional<ConnectorExpression> filter = convertTargetFilter(candidates, scan, exclusion);
@@ -229,8 +236,12 @@ public final class WriteConstraintExtractor {
                     || !conjunct.getInputSlots().stream().allMatch(slot -> targetSlots.contains(slot.getExprId()))) {
                 continue;
             }
-            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(
-                    conjunct.rewriteUp(WriteConstraintExtractor::normalizeLiteralCast));
+            Expression normalized = conjunct.rewriteUp(WriteConstraintExtractor::normalizeLiteralCast);
+            // Capture precedes condition rewrites. The positive WHERE/ON context matters for nullable operands.
+            if (normalized instanceof NullSafeEqual equality) {
+                normalized = NullSafeEqualToEqual.INSTANCE.visitNullSafeEqual(equality, true);
+            }
+            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(normalized);
             if (neutral != null) {
                 converted.add(neutral);
             }

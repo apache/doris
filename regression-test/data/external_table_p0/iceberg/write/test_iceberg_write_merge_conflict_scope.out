@@ -83,3 +83,49 @@
 2	0
 3	0
 
+-- !retry_deleted_position --
+0
+
+-- !same_position --
+2
+3
+
+-- !disjoint_delete --
+0	0	0
+1	20	7
+2	10	2
+
+-- !overlapping_delete --
+0	0	0
+1	10	1
+1	10	9
+1	20	7
+2	10	2
+3	10	3
+
+-- !disjoint_delete --
+0	0	0
+1	20	7
+2	10	2
+
+-- !overlapping_delete --
+0	0	0
+1	10	1
+1	10	9
+1	20	7
+2	10	2
+3	10	3
+
+-- !disjoint_delete --
+0	0	0
+1	20	7
+2	10	2
+
+-- !overlapping_delete --
+0	0	0
+1	10	1
+1	10	9
+1	20	7
+2	10	2
+3	10	3
+

@@ -34,6 +34,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
+import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -43,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -68,6 +70,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateV2Type;
@@ -178,6 +181,29 @@ public class WriteConstraintExtractorTest {
         ConnectorComparison targetOnly = (ConnectorComparison) predicate.getExpression();
         Assertions.assertEquals(10L, ((ConnectorLiteral) targetOnly.getRight()).getValue());
         Assertions.assertTrue(WriteConstraintExtractor.extract(where, TARGET_ID, NO_EXCLUSION).isEmpty());
+
+        // An extra independent source is safe. A target alias is not.
+        for (TableIf extra : List.of(other, table)) {
+            Plan extraScan = new TargetScan(extra, ImmutableList.of(slot(extra, "id", ScalarType.INT)));
+            Plan multi = new LogicalJoin<>(JoinType.CROSS_JOIN, ImmutableList.of(), ImmutableList.of(),
+                    join, extraScan, null);
+            Plan nested = sink.withChildren(ImmutableList.of(where.withChildren(ImmutableList.of(multi))));
+            Optional<ConnectorPredicate> result = WriteConstraintExtractor.extract(nested, TARGET_ID, NO_EXCLUSION);
+            Assertions.assertEquals(extra == other, result.isPresent());
+            result.ifPresent(value -> Assertions.assertFalse(value.isRowLocalDelete()));
+        }
+    }
+
+    @Test
+    public void nullSafeEqualityUsesPositiveConditionSemanticsOnlyForConflicts() {
+        SlotReference id = slot(targetTable, "id", ScalarType.INT);
+        Plan plan = filterOver(ImmutableSet.of(new NullSafeEqual(id, new IntegerLiteral(10))), id);
+        ConnectorComparison comparison = (ConnectorComparison) WriteConstraintExtractor.extract(
+                plan, TARGET_ID, NO_EXCLUSION).orElseThrow().getExpression();
+        Assertions.assertEquals(ConnectorComparison.Operator.EQ, comparison.getOperator());
+        Assertions.assertEquals(10L, ((ConnectorLiteral) comparison.getRight()).getValue());
+        Assertions.assertTrue(WriteConstraintExtractor.extractCompletePredicate(plan, TARGET_ID, NO_EXCLUSION)
+                .isEmpty());
     }
 
     @Test
@@ -556,9 +582,14 @@ public class WriteConstraintExtractorTest {
         Assertions.assertTrue(independent.isRowLocalDelete());
         Assertions.assertTrue(independent.getExpression() instanceof ConnectorComparison);
 
-        Plan limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, filter);
-        Assertions.assertFalse(WriteConstraintExtractor.extract(sink.withChildren(ImmutableList.of(limit)),
-                TARGET_ID, NO_EXCLUSION).isPresent());
+        Plan sort = new LogicalSort<>(ImmutableList.of(new OrderKey(id, true, true)), filter);
+        Plan limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, sort);
+        Plan postLimit = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(2))), limit);
+        ConnectorPredicate limited = WriteConstraintExtractor.extract(sink.withChildren(ImmutableList.of(postLimit)),
+                TARGET_ID, NO_EXCLUSION).orElseThrow();
+        Assertions.assertFalse(limited.isRowLocalDelete());
+        Assertions.assertEquals(1L, ((ConnectorLiteral) ((ConnectorComparison) limited.getExpression())
+                .getRight()).getValue());
 
         // A per-row comparison does not need to be convertible into a conflict filter.
         Plan scalar = filterOver(ImmutableSet.of(new EqualTo(id, externalSlot(table, "v"))), id);

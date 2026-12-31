@@ -45,20 +45,24 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.InternalData;
 import org.apache.iceberg.IsolationLevel;
 import org.apache.iceberg.MetadataUpdate;
+import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
@@ -66,9 +70,12 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.DeleteSchemaUtil;
+import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.transforms.Transforms;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.thrift.TException;
@@ -2237,7 +2244,8 @@ public class IcebergConnectorTransactionTest {
     @ParameterizedTest
     @CsvSource({"serializable,true,delete", "snapshot,true,delete", "serializable,false,delete",
             "snapshot,false,delete", "snapshot,true,update", "snapshot,true,equality",
-            "serializable,true,equality"})
+            "serializable,true,equality", "serializable,true,same", "serializable,true,orc",
+            "serializable,true,lateOverlap"})
     public void concurrentV2DeletesOnOneFileRequireIndependentSelection(String isolation, boolean rowLocal,
             String concurrent) throws Exception {
         InMemoryCatalog catalog = freshCatalog();
@@ -2258,14 +2266,26 @@ public class IcebergConnectorTransactionTest {
                     new ConnectorLiteral(ConnectorType.of("INT"), 2));
             txn.applyWriteConstraint(rowLocal
                     ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
-            txn.addCommitData(commitBytes(positionDeleteItem(ours, 1L, data)));
+            TIcebergCommitData report = positionDeleteItem(ours, 1L, data);
+            report.setFileSize(writePositions(table, ours, data, 1L));
+            txn.addCommitData(commitBytes(report));
             RowDelta delta = catalog.loadTable(id).newRowDelta();
             FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(table.spec()).withPath(other)
                     .withFormat(FileFormat.PARQUET).withFileSizeInBytes(128L).withRecordCount(1L);
             if ("equality".equals(concurrent)) {
                 builder.ofEqualityDeletes(1);
+            } else if ("orc".equals(concurrent)) {
+                // No internal ORC reader. A potential overlap must fail validation without opening the file.
+                builder.ofPositionDeletes().withReferencedDataFile(data).withFormat(FileFormat.ORC);
+            } else if ("lateOverlap".equals(concurrent)) {
+                String avro = location + "other.avro";
+                builder.ofPositionDeletes().withPath(avro).withFormat(FileFormat.AVRO).withRecordCount(2L)
+                        .withFileSizeInBytes(writePositions(table, avro, data, 0L, 1L));
+                other = avro;
             } else {
-                builder.ofPositionDeletes().withReferencedDataFile(data);
+                long pos = "delete".equals(concurrent) ? 2L : 1L;
+                builder.ofPositionDeletes().withReferencedDataFile(data)
+                        .withFileSizeInBytes(writePositions(table, other, data, pos));
             }
             if ("update".equals(concurrent)) {
                 delta.addRows(dataFile(table.spec(), location + "replacement.parquet", 1L));
@@ -2289,6 +2309,99 @@ public class IcebergConnectorTransactionTest {
                 }
             }
             Assertions.assertEquals(independent ? Set.of(ours, other) : Set.of(other), deletes);
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static long writePositions(Table table, String path, String data, long... positions) throws IOException {
+        FileFormat format = FileFormat.fromFileName(path);
+        try (FileAppender<StructLike> writer = InternalData.write(format, table.io().newOutputFile(path))
+                .schema(DeleteSchemaUtil.pathPosSchema()).named("delete").build()) {
+            for (long pos : positions) {
+                writer.add(PositionDelete.create().set(data, pos));
+            }
+        }
+        return table.io().newInputFile(path).getLength();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DELETE,true", "UPDATE,true", "MERGE,true", "DELETE,false", "UPDATE,false", "MERGE,false"})
+    public void equalityDeleteCanExcludeOnlyOnItsKeys(WriteOperation operation, boolean payload) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "equality");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write.delete.isolation-level", "snapshot",
+                        "write.update.isolation-level", "snapshot", "write.merge.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "seed.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), data, 2L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "equality", new IcebergWriteContext(operation, false,
+                    Collections.emptyMap(), Optional.empty(), table.currentSnapshot().snapshotId()));
+            ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(2));
+            txn.applyWriteConstraint(operation == WriteOperation.DELETE
+                    ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
+            txn.addCommitData(commitBytes(positionDeleteItem(location + "ours.parquet", 1L, data)));
+            if (operation != WriteOperation.DELETE) {
+                txn.addCommitData(commitBytes(dataFileItem(location + "out.parquet", 1L, 128L)));
+            }
+            // The physical id=1 disqualifies id=2 only if id is actually an equality key.
+            Map<Integer, ByteBuffer> bounds = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1));
+            DeleteFile equality = FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(payload ? 2 : 1)
+                    .withPath(location + "eq.parquet").withFileSizeInBytes(128L)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build();
+            catalog.loadTable(id).newRowDelta().addDeletes(equality)
+                    .addRows(dataFile(table.spec(), location + "replacement.parquet", 1L)).commit();
+            if (payload) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void promotedPartitionReadsOldDeleteManifest(boolean overlap) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "promoted_deletes");
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("id").build();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "2", "write.delete.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        Type type = Types.IntegerType.get();
+        DataFile seed = integralDataFile(spec, type, 10, location + "seed.parquet");
+        DataFile other = integralDataFile(spec, type, 20, location + "other.parquet");
+        table.newFastAppend().appendFile(seed).appendFile(other).commit();
+        long read = table.currentSnapshot().snapshotId();
+        table.manageSnapshots().createBranch("old_writer", read).commit();
+        table.newRowDelta().toBranch("old_writer")
+                .addDeletes(positionDelete(spec, overlap ? seed : other, location + "old.parquet"))
+                .addRows(integralDataFile(spec, type, overlap ? 10 : 20, location + "new.parquet")).commit();
+        table.updateSchema().updateColumn("id", Types.LongType.get()).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "promoted_deletes", deleteCtxPinned(read));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ConnectorType.of("BIGINT")),
+                    ConnectorLiteral.ofLong(10L))));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("10"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).manageSnapshots().fastForwardBranch("main", "old_writer").commit();
+            if (overlap) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+            }
         } finally {
             txn.close();
         }

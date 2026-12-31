@@ -34,7 +34,6 @@ import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
@@ -65,11 +64,8 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.ValidationException;
-import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.expressions.InclusiveMetricsEvaluator;
-import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -122,8 +118,7 @@ import java.util.function.Consumer;
  * <p><b>Conflict detection (P6.3-T05).</b> The DELETE, UPDATE and MERGE {@link RowDelta} commit is guarded by the
  * optimistic conflict-detection validation suite (validateFromSnapshot from the begin-time
  * {@link #baseSnapshotId} / conflictDetectionFilter / serializable validateNoConflictingDataFiles /
- * validateDeletedFiles / validateDataFilesExist / validateNoConflictingDeleteFiles except for V2 DELETE
- * with proven independent row selection, which checks UPDATE and equality deletes via snapshot ancestry)
+ * validateDeletedFiles / validateDataFilesExist / delete validation scoped to snapshot ancestry)
  * and, on V3 tables, deletion-vector replacement via {@code removeDeletes}. The conflict filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
  * at commit). When no target predicate can be converted, conflict detection uses the full-table scope.</p>
@@ -1189,8 +1184,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             return;
         }
         RowDelta rowDelta = transaction.newRowDelta();
-        applyRowDeltaValidations(rowDelta, transaction.table(),
-                collectReferencedDataFiles(commitDataList));
+        applyRowDeltaValidations(rowDelta, collectReferencedDataFiles(commitDataList), deleteFiles);
         for (DeleteFile deleteFile : deleteFiles) {
             rowDelta.addDeletes(deleteFile);
         }
@@ -1245,8 +1239,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         RowDelta rowDelta = transaction.newRowDelta();
         // Only delete fragments reference existing data files.
-        applyRowDeltaValidations(rowDelta, transaction.table(),
-                collectReferencedDataFiles(deleteCommitData));
+        applyRowDeltaValidations(rowDelta, collectReferencedDataFiles(deleteCommitData), deleteFiles);
         for (DataFile dataFile : dataFiles) {
             rowDelta.addRows(dataFile);
         }
@@ -1316,20 +1309,19 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * using the base snapshot and target write constraint. Serializable isolation additionally validates
      * newly added data files. Both isolation levels protect the files referenced by the write.
      */
-    private void applyRowDeltaValidations(RowDelta rowDelta, Table icebergTable,
-            List<String> referencedDataFiles) {
+    private void applyRowDeltaValidations(RowDelta rowDelta, List<String> referencedDataFiles,
+            List<DeleteFile> deleteFiles) {
         applyBaseSnapshotValidation(rowDelta);
         boolean rowLocal = writeOperation == WriteOperation.DELETE && !shouldRewritePreviousDeleteFiles()
                 && writeConstraint != null && writeConstraint.isRowLocalDelete();
-        if (transaction instanceof BaseTransaction txn
+        if ((rowLocal || (writeConstraint != null && writeConstraint.getExpression() != null))
+                && transaction instanceof BaseTransaction txn
                 && txn.underlyingOps() instanceof ValidatingTableOperations ops) {
-            configureConflictScope(rowDelta, icebergTable, rowLocal);
-            // BaseTransaction replays the same RowDelta on refresh, including after a failed CAS.
-            // Expiration can let a new transform reuse an old spec ID without changing the ID set.
-            if (rowLocal || (writeConstraint != null && writeConstraint.getExpression() != null)) {
-                ops.refreshConflictFilter = metadata ->
-                        configureConflictScope(rowDelta, ops.tableAt(metadata), rowLocal);
-            }
+            List<DeleteFile> independent = rowLocal ? deleteFiles : Collections.emptyList();
+            configureConflictScope(rowDelta, transaction.table(), independent);
+            // Rebuild both filters on replay. A new transform can reuse a retired spec ID.
+            ops.refreshConflictFilter = metadata ->
+                    configureConflictScope(rowDelta, ops.tableAt(metadata), independent);
         } else {
             rowDelta.validateNoConflictingDeleteFiles();
         }
@@ -1342,45 +1334,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
     }
 
-    private void configureConflictScope(RowDelta rowDelta, Table current, boolean rowLocal) {
+    private void configureConflictScope(RowDelta rowDelta, Table current, List<DeleteFile> independent) {
         Expression filter = buildWriteConstraintExpression(current).orElse(Expressions.alwaysTrue());
         rowDelta.conflictDetectionFilter(filter);
-        if (rowLocal) {
-            // Iceberg validates ancestry on each application, including transaction retries. Only
-            // standalone V2 positions compose. An UPDATE also deletes the row it replaces.
-            rowDelta.validateWith(history -> validateConcurrentDeletes(history, current, filter));
-        } else {
-            // LIMIT and joins can select different rows. V3 replaces existing deletion vectors.
-            rowDelta.validateNoConflictingDeleteFiles();
-        }
-    }
-
-    private boolean validateConcurrentDeletes(Iterable<Snapshot> history, Table current, Expression filter) {
-        Map<Integer, Evaluator> partitions = new HashMap<>();
-        for (Snapshot snapshot : history) {
-            if (baseSnapshotId != null && snapshot.snapshotId() == baseSnapshotId) {
-                break;
-            }
-            String operation = snapshot.operation();
-            if (DataOperations.APPEND.equals(operation) || DataOperations.REPLACE.equals(operation)) {
-                continue;
-            }
-            for (DeleteFile file : snapshot.addedDeleteFiles(current.io())) {
-                if (DataOperations.DELETE.equals(operation) && file.content() == FileContent.POSITION_DELETES) {
-                    continue;
-                }
-                // Check each change separately. An unrelated overwrite must not turn another
-                // writer's independent position delete into a conflict.
-                Evaluator partition = partitions.computeIfAbsent(file.specId(), id -> {
-                    PartitionSpec spec = current.specs().get(id);
-                    return new Evaluator(spec.partitionType(), Projections.inclusive(spec).project(filter));
-                });
-                ValidationException.check(!partition.eval(file.partition())
-                                || !new InclusiveMetricsEvaluator(current.schema(), filter).eval(file),
-                        "Found new conflicting delete files for %s: %s", filter, file.location());
-            }
-        }
-        return true;
+        // Data files can use every column. Equality deletes can only use their declared keys.
+        rowDelta.validateWith(new IcebergDeleteConflictValidator(current, baseSnapshotId, filter, independent,
+                rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE));
     }
 
     private void applyBaseSnapshotValidation(RowDelta rowDelta) {
