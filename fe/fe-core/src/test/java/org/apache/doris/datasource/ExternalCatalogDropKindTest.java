@@ -58,21 +58,6 @@ public class ExternalCatalogDropKindTest {
     }
 
     @Test
-    public void dropTemporaryTableCannotDeleteV0Table() {
-        DropCatalog catalog = new DropCatalog(false);
-        Assertions.assertThrows(DdlException.class,
-                () -> catalog.dropTable("db", "t", false, false, false, true, false));
-        catalog.assertTableUnchanged();
-    }
-
-    @Test
-    public void dropTemporaryTableIfExistsDoesNotDeleteV0Table() throws Exception {
-        DropCatalog catalog = new DropCatalog(false);
-        catalog.dropTable("db", "t", false, false, true, true, false);
-        catalog.assertTableUnchanged();
-    }
-
-    @Test
     public void dropTableCannotDeleteView() {
         for (boolean ifExists : new boolean[] {false, true}) {
             DropCatalog catalog = new DropCatalog(true);

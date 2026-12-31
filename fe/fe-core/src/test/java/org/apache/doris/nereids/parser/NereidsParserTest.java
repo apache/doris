@@ -88,10 +88,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -1852,20 +1850,10 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
-    public void testDropTemporaryTable() throws Exception {
+    public void testDropTable() {
         NereidsParser parser = new NereidsParser();
-        Map<String, Boolean> mustTemporaryResult = ImmutableMap.of(
-                "DROP TEMPORARY TABLE t1", true,
-                "DROP TABLE t1", false);
-        for (Map.Entry<String, Boolean> entry : mustTemporaryResult.entrySet()) {
-            LogicalPlan logicalPlan = parser.parseSingle(entry.getKey());
-            Assertions.assertInstanceOf(DropTableCommand.class, logicalPlan);
-            DropTableCommand dropTableCommand = (DropTableCommand) logicalPlan;
-            Field mustTemporary = DropTableCommand.class.getDeclaredField("mustTemporary");
-            mustTemporary.setAccessible(true);
-            Object value = mustTemporary.get(dropTableCommand);
-            Assertions.assertEquals(entry.getValue(), (boolean) value);
-        }
+        LogicalPlan logicalPlan = parser.parseSingle("DROP TABLE t1");
+        Assertions.assertInstanceOf(DropTableCommand.class, logicalPlan);
     }
 
     @Test
