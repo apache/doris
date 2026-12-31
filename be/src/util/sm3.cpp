@@ -27,7 +27,11 @@ namespace doris {
 SM3Digest::SM3Digest() {
     _md = EVP_sm3();
     _ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(_ctx, _md, NULL);
+    reset();
+}
+
+void SM3Digest::reset() {
+    EVP_DigestInit_ex(_ctx, _md, nullptr);
 }
 
 SM3Digest::~SM3Digest() {
