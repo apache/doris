@@ -37,6 +37,7 @@
 #include "exec/exchange/local_exchange_source_operator.h"
 #include "exec/operator/aggregation_sink_operator.h"
 #include "exec/operator/aggregation_source_operator.h"
+#include "exec/operator/file_scan_operator.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
@@ -606,6 +607,66 @@ TEST_F(StreamingAggOperatorTest, sort_limit_boundary_survives_pass_through_and_r
     }
 
     { EXPECT_TRUE(local_state->close(state.get()).ok()); }
+}
+
+TEST_F(StreamingAggOperatorTest, first_phase_streaming_agg_fans_out_serial_file_scan) {
+    // Build a real FileScanOperatorX with the serial-source Thrift flag, but do not
+    // open files: only the exchange distribution decision is under test.
+    TTupleDescriptor tuple;
+    tuple.__set_id(1);
+    tuple.__set_byteSize(0);
+    tuple.__set_numNullBytes(0);
+    TDescriptorTable thrift_desc;
+    thrift_desc.__set_tupleDescriptors({tuple});
+    thrift_desc.__set_slotDescriptors({});
+    DescriptorTbl* descs = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_desc, &descs).ok());
+
+    for (const std::string scenario :
+         {"eligible", "explicit_hash", "not_first_phase", "finalize", "distinct", "sort_limit",
+          "downstream_hash", "bucket", "colocate", "no_aggregates", "parallel_scan"}) {
+        SCOPED_TRACE(scenario);
+        state->_query_options.__set_enable_local_exchange_before_streaming_agg(scenario ==
+                                                                               "explicit_hash");
+        op = std::make_shared<MockStreamingAggOperatorX>(scenario != "not_first_phase");
+        op->_needs_finalize = scenario == "finalize";
+
+        TPlanNode scan_node;
+        scan_node.__set_node_id(1);
+        scan_node.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+        scan_node.__set_row_tuples({1});
+        scan_node.__set_limit(-1);
+        scan_node.__set_is_serial_operator(scenario != "parallel_scan");
+        scan_node.file_scan_node.__set_tuple_id(1);
+        OperatorPtr scan = std::make_shared<FileScanOperatorX>(&pool, scan_node, 1, *descs, 4);
+        ASSERT_TRUE(op->set_child(scan).ok());
+
+        TPlanNode agg_node;
+        agg_node.agg_node.__set_grouping_exprs({TExpr {}});
+        if (scenario != "no_aggregates") {
+            TExpr expr;
+            expr.nodes.emplace_back();
+            expr.nodes[0].fn.name.__set_function_name(
+                    scenario == "distinct" ? "multi_distinct_count" : "count");
+            agg_node.agg_node.__set_aggregate_functions({expr});
+            op->_aggregate_evaluators.push_back(create_mock_agg_fn_evaluator(
+                    pool, MockSlotRef::create_mock_contexts(1, std::make_shared<DataTypeInt64>()),
+                    false, false));
+        }
+        if (scenario == "sort_limit") {
+            agg_node.agg_node.__set_agg_sort_info_by_group_key(TSortInfo {});
+            op->_do_sort_limit = true;
+        }
+        agg_node.agg_node.__set_is_colocate(scenario == "colocate");
+        op->update_operator(agg_node, scenario == "downstream_hash", scenario == "bucket");
+
+        auto distribution = op->required_data_distribution(state.get());
+        const auto expected = scenario == "eligible" ? TLocalPartitionType::PASSTHROUGH
+                              : scenario == "parallel_scan"
+                                      ? TLocalPartitionType::NOOP
+                                      : TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE;
+        EXPECT_EQ(expected, distribution.distribution_type);
+    }
 }
 
 TEST_F(StreamingAggOperatorTest, require_hash_shuffle_after_non_hash_local_exchange) {

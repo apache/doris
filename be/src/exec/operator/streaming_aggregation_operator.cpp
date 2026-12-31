@@ -31,6 +31,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "cpp/sync_point.h"
+#include "exec/operator/file_scan_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
@@ -1113,19 +1114,47 @@ void StreamingAggOperatorX::update_operator(const TPlanNode& tnode,
                                             bool require_bucket_distribution) {
     _followed_by_shuffled_operator = followed_by_shuffled_operator;
     _require_bucket_distribution = require_bucket_distribution;
-    _partition_exprs =
-            tnode.__isset.distribute_expr_lists &&
-                            (StatefulOperatorX<
-                                     StreamingAggLocalState>::_followed_by_shuffled_operator ||
-                             std::any_of(
-                                     tnode.agg_node.aggregate_functions.begin(),
-                                     tnode.agg_node.aggregate_functions.end(),
-                                     [](const TExpr& texpr) -> bool {
-                                         return texpr.nodes[0].fn.name.function_name.starts_with(
-                                                 DISTINCT_FUNCTION_PREFIX);
-                                     }))
-                    ? tnode.distribute_expr_lists[0]
-                    : tnode.agg_node.grouping_exprs;
+    const auto& aggregates = tnode.agg_node.aggregate_functions;
+    const bool has_distinct_aggregate =
+            std::any_of(aggregates.begin(), aggregates.end(), [](const TExpr& expr) {
+                return expr.nodes[0].fn.name.function_name.starts_with(DISTINCT_FUNCTION_PREFIX);
+            });
+    _partition_exprs = tnode.__isset.distribute_expr_lists &&
+                                       (_followed_by_shuffled_operator || has_distinct_aggregate)
+                               ? tnode.distribute_expr_lists[0]
+                               : tnode.agg_node.grouping_exprs;
+    _file_scan_passthrough_eligible =
+            _is_first_phase && !_needs_finalize && !_followed_by_shuffled_operator &&
+            !_require_bucket_distribution && !tnode.agg_node.is_colocate &&
+            !tnode.agg_node.__isset.agg_sort_info_by_group_key && !aggregates.empty() &&
+            !has_distinct_aggregate;
+}
+
+DataDistribution StreamingAggOperatorX::required_data_distribution(RuntimeState* state) const {
+    if (_child && _child->is_hash_join_probe() &&
+        state->enable_streaming_agg_hash_join_force_passthrough()) {
+        return {TLocalPartitionType::PASSTHROUGH};
+    }
+    // Match FE AggregationNode: independent partial states over a serial file scan
+    // are merged downstream, so block fan-out avoids low-cardinality hash skew.
+    if (!state->enable_local_exchange_before_streaming_agg() && _file_scan_passthrough_eligible &&
+        _child && _child->is_serial_operator() &&
+        dynamic_cast<const FileScanOperatorX*>(_child.get())) {
+        return {TLocalPartitionType::PASSTHROUGH};
+    }
+    // Preserve the inherited distribution by default, but still reshuffle after a child
+    // non-hash exchange because it invalidates the grouping-key distribution.
+    if (!state->enable_local_exchange_before_streaming_agg() &&
+        !child_breaks_local_key_distribution(state)) {
+        return StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(state);
+    }
+    if (_partition_exprs.empty()) {
+        return _needs_finalize
+                       ? DataDistribution(TLocalPartitionType::NOOP)
+                       : StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(
+                                 state);
+    }
+    return {TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE, _partition_exprs};
 }
 
 Status StreamingAggOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {

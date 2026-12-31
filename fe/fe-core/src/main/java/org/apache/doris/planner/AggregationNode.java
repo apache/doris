@@ -29,6 +29,7 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
@@ -318,6 +319,16 @@ public class AggregationNode extends PlanNode {
             // StreamingAggOperatorX
             if (children.get(0) instanceof HashJoinNode
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
+                    && aggInfo.isFirstPhase() && !needsFinalize && !selfOrInheritedShuffled
+                    && !isColocate && !parentRequire.preferType().isHashShuffle()
+                    && sortByGroupKey == null && !aggInfo.getAggregateExprs().isEmpty() && !hasDistinctAggregate()
+                    && children.get(0) instanceof FileScanNode
+                    && children.get(0).isSerialOperatorOnBe(connectContext)) {
+                // Independent partial states can be merged downstream. Block fan-out
+                // avoids concentrating low-cardinality keys on a few aggregation tasks.
+                // Keep this in sync with StreamingAggOperatorX's BE fallback.
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
