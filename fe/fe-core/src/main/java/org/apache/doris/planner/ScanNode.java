@@ -681,14 +681,24 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
 
     public static void setVisibleVersionForOlapScanNodes(
             List<ScanNode> scanNodes, Map<Long, Long> pinnedPartitionVersions) throws UserException {
+        setVisibleVersionForOlapScanNodes(scanNodes, pinnedPartitionVersions, Collections.emptySet());
+    }
+
+    public static void setVisibleVersionForOlapScanNodes(
+            List<ScanNode> scanNodes, Map<Long, Long> pinnedPartitionVersions,
+            Set<Long> bypassVersionCacheTableIds) throws UserException {
         if (Config.isNotCloudMode()) {
             return;
         }
 
-        List<CloudPartition> partitions = new ArrayList<>();
-        Set<Long> partitionSet = new HashSet<>();
+        List<CloudPartition> cachedPartitions = new ArrayList<>();
+        Set<Long> cachedPartitionSet = new HashSet<>();
         Map<Long, Long> visibleVersionMap = Maps.newHashMap();
-        boolean hasIncrementalRead = false;
+
+        List<CloudPartition> forceRefreshPartitions = new ArrayList<>();
+        Set<Long> forceRefreshPartitionSet = new HashSet<>();
+        Map<Long, Long> forceRefreshVersionMap = Maps.newHashMap();
+
         for (ScanNode node : scanNodes) {
             if (!(node instanceof OlapScanNode)) {
                 continue;
@@ -700,52 +710,27 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
                     && ((OlapTableWrapper) table).hasFixedVisibleVersions()) {
                 continue;
             }
-            if (scanNode.getScanParams() != null && scanNode.getScanParams().incrementalRead()) {
-                hasIncrementalRead = true;
+            if (requiresForceRefreshFromMs(scanNode, bypassVersionCacheTableIds)) {
+                for (Long id : scanNode.getSelectedPartitionIds()) {
+                    if (forceRefreshPartitionSet.add(id)) {
+                        forceRefreshPartitions.add((CloudPartition) table.getPartition(id));
+                    }
+                }
+                continue;
             }
             for (Long id : scanNode.getSelectedPartitionIds()) {
                 if (pinnedPartitionVersions != null && pinnedPartitionVersions.containsKey(id)) {
                     visibleVersionMap.put(id, pinnedPartitionVersions.get(id));
                     continue;
                 }
-                if (!partitionSet.contains(id)) {
-                    partitionSet.add(id);
-                    partitions.add((CloudPartition) table.getPartition(id));
+                if (cachedPartitionSet.add(id)) {
+                    cachedPartitions.add((CloudPartition) table.getPartition(id));
                 }
             }
         }
 
-        if (!partitions.isEmpty()) {
-            List<Long> versions;
-            try {
-                // A time-based change read may have just waited for an old transaction to finish.
-                // Bypass the FE cache so the scan uses the version made visible by that transaction.
-                versions = hasIncrementalRead
-                        ? CloudPartition.getSnapshotVisibleVersionFromMs(partitions, true)
-                        : CloudPartition.getSnapshotVisibleVersion(partitions);
-            } catch (RpcException e) {
-                throw new UserException("get visible version for OlapScanNode failed", e);
-            }
-
-            assert versions.size() == partitions.size()
-                    : "the got num versions is not equals to acquired num versions";
-            if (versions.stream().anyMatch(x -> x <= 0)) {
-                int size = versions.size();
-                for (int i = 0; i < size; ++i) {
-                    if (versions.get(i) <= 0) {
-                        LOG.warn("partition {} getVisibleVersion error, the visibleVersion is {}",
-                                partitions.get(i).getId(), versions.get(i));
-                        throw new UserException("partition " + partitions.get(i).getId()
-                            + " getVisibleVersion error, the visibleVersion is " + versions.get(i));
-                    }
-                }
-            }
-
-            // ATTN: the table ids are ignored here because the both id are allocated from a same id generator.
-            for (int i = 0; i < versions.size(); i++) {
-                visibleVersionMap.put(partitions.get(i).getId(), versions.get(i));
-            }
-        }
+        fetchVisibleVersionsIntoMap(cachedPartitions, false, visibleVersionMap);
+        fetchVisibleVersionsIntoMap(forceRefreshPartitions, true, forceRefreshVersionMap);
 
         for (ScanNode node : scanNodes) {
             if (!(node instanceof OlapScanNode)) {
@@ -758,9 +743,55 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
                     && ((OlapTableWrapper) table).hasFixedVisibleVersions()) {
                 scanNode.updateScanRangeVersions(
                         ((OlapTableWrapper) table).getPartitionVisibleVersionMap());
+            } else if (requiresForceRefreshFromMs(scanNode, bypassVersionCacheTableIds)) {
+                scanNode.updateScanRangeVersions(forceRefreshVersionMap);
             } else {
                 scanNode.updateScanRangeVersions(visibleVersionMap);
             }
+        }
+    }
+
+    private static boolean requiresForceRefreshFromMs(
+            OlapScanNode scanNode, Set<Long> bypassVersionCacheTableIds) {
+        return (scanNode.getScanParams() != null && scanNode.getScanParams().incrementalRead())
+                || (bypassVersionCacheTableIds != null
+                        && bypassVersionCacheTableIds.contains(scanNode.getOlapTable().getId()));
+    }
+
+    private static void fetchVisibleVersionsIntoMap(
+            List<CloudPartition> partitions, boolean forceRefreshFromMs,
+            Map<Long, Long> versionMap) throws UserException {
+        if (partitions.isEmpty()) {
+            return;
+        }
+        List<Long> versions;
+        try {
+            // A time-based change read or time-travel query must bypass both FE's local cache and
+            // stream-pinned versions so all branches observe a fresh, consistent version from MS.
+            versions = forceRefreshFromMs
+                    ? CloudPartition.getSnapshotVisibleVersionFromMs(partitions, true)
+                    : CloudPartition.getSnapshotVisibleVersion(partitions);
+        } catch (RpcException e) {
+            throw new UserException("get visible version for OlapScanNode failed", e);
+        }
+
+        assert versions.size() == partitions.size()
+                : "the got num versions is not equals to acquired num versions";
+        if (versions.stream().anyMatch(x -> x <= 0)) {
+            int size = versions.size();
+            for (int i = 0; i < size; ++i) {
+                if (versions.get(i) <= 0) {
+                    LOG.warn("partition {} getVisibleVersion error, the visibleVersion is {}",
+                            partitions.get(i).getId(), versions.get(i));
+                    throw new UserException("partition " + partitions.get(i).getId()
+                            + " getVisibleVersion error, the visibleVersion is " + versions.get(i));
+                }
+            }
+        }
+
+        // ATTN: the table ids are ignored here because the both id are allocated from a same id generator.
+        for (int i = 0; i < versions.size(); i++) {
+            versionMap.put(partitions.get(i).getId(), versions.get(i));
         }
     }
 

@@ -24,8 +24,10 @@ import org.apache.doris.common.Pair;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -191,6 +193,35 @@ public class OlapTableWrapper extends OlapTable {
 
     @Override
     public List<Long> selectNonEmptyPartitionIds(Collection<Long> partitionIds,
+            Optional<StreamReadMode> streamReadMode) {
+        if (!hasFixedVisibleVersions()) {
+            return selectNonEmptyFallbackPartitionIds(partitionIds, streamReadMode);
+        }
+        List<Long> unfixedPartitionIds = new ArrayList<>();
+        for (Long partitionId : partitionIds) {
+            PartitionScanState state = partitionScanStates.get(partitionId);
+            if (state == null || state.visibleVersion == null) {
+                unfixedPartitionIds.add(partitionId);
+            }
+        }
+        Set<Long> unfixedNonEmpty = unfixedPartitionIds.isEmpty()
+                ? Collections.emptySet()
+                : new HashSet<>(selectNonEmptyFallbackPartitionIds(unfixedPartitionIds, streamReadMode));
+        List<Long> result = new ArrayList<>(partitionIds.size());
+        for (Long partitionId : partitionIds) {
+            PartitionScanState state = partitionScanStates.get(partitionId);
+            if (state != null && state.visibleVersion != null) {
+                if (state.visibleVersion > Partition.PARTITION_INIT_VERSION) {
+                    result.add(partitionId);
+                }
+            } else if (unfixedNonEmpty.contains(partitionId)) {
+                result.add(partitionId);
+            }
+        }
+        return result;
+    }
+
+    protected List<Long> selectNonEmptyFallbackPartitionIds(Collection<Long> partitionIds,
             Optional<StreamReadMode> streamReadMode) {
         return originTable.selectNonEmptyPartitionIds(partitionIds, streamReadMode);
     }

@@ -275,7 +275,7 @@ public class CloudTableStreamReadStateHook implements PlannerHook {
             Pair<Long, Long> baseSnapshot, Cloud.TableStreamPartitionReadStatePB msState) {
         long tableVersion = baseSnapshot.first;
         long tableCommitTso = baseSnapshot.second;
-        if (tableVersion > msState.getVisibleVersion()) {
+        if (msState.getVisibleVersion() > 0 && tableVersion > msState.getVisibleVersion()) {
             return true;
         }
         if (tableVersion > Partition.PARTITION_INIT_VERSION && tableCommitTso <= 0) {

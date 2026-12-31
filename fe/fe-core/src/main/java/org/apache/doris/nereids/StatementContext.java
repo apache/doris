@@ -184,6 +184,8 @@ public class StatementContext implements Closeable {
     // Cloud mode: stream identity -> (partitionId -> aligned read state) resolved for this statement.
     private final Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>>
             cloudTableStreamReadStates = new HashMap<>();
+    // Cloud mode: OLAP table ids whose scans must bypass stale FE partition version cache (e.g. time-travel).
+    private final Set<Long> cloudBypassVersionCacheTableIds = new HashSet<>();
 
     private final Stopwatch stopwatch = Stopwatch.createUnstarted();
     private final Stopwatch materializedViewStopwatch = Stopwatch.createUnstarted();
@@ -1294,6 +1296,19 @@ public class StatementContext implements Closeable {
     public Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>>
             getCloudTableStreamReadStates() {
         return cloudTableStreamReadStates;
+    }
+
+    /** Marks a table whose cloud scans in this statement must bypass stale FE partition version cache. */
+    public void markCloudBypassVersionCacheTable(long tableId) {
+        cloudBypassVersionCacheTableIds.add(tableId);
+    }
+
+    public boolean shouldBypassCloudVersionCache(long tableId) {
+        return cloudBypassVersionCacheTableIds.contains(tableId);
+    }
+
+    public Set<Long> getCloudBypassVersionCacheTableIds() {
+        return cloudBypassVersionCacheTableIds;
     }
 
     public Set<String> getUsedAIResourceNames() {

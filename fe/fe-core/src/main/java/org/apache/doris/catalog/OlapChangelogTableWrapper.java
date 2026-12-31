@@ -123,9 +123,9 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
     }
 
     @Override
-    public List<Long> selectNonEmptyPartitionIds(Collection<Long> partitionIds,
+    protected List<Long> selectNonEmptyFallbackPartitionIds(Collection<Long> partitionIds,
             Optional<StreamReadMode> streamReadMode) {
-        if (Config.isCloudMode() && !hasFixedVisibleVersions()) {
+        if (Config.isCloudMode()) {
             // A changelog scan can start immediately after its target transaction becomes visible. Refresh
             // cached-empty or unknown partitions so an older cache entry cannot prune newly visible changelog data.
             List<CloudPartition> partitions = partitionIds.stream()
@@ -135,7 +135,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                     .collect(Collectors.toList());
             return CloudPartition.selectNonEmptyPartitionIdsFromMs(partitions);
         }
-        return super.selectNonEmptyPartitionIds(partitionIds, streamReadMode);
+        return super.selectNonEmptyFallbackPartitionIds(partitionIds, streamReadMode);
     }
 
     @Override

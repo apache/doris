@@ -58,6 +58,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
@@ -74,6 +75,8 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -705,9 +708,17 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         String previousMetaServiceEndpoint = Config.meta_service_endpoint;
         SystemInfoService previousSystemInfo = Env.getCurrentSystemInfo();
         CloudSystemInfoService cloudSystemInfo = new CloudSystemInfoService();
+        List<Backend> cloudBackends = new ArrayList<>();
+        Map<Long, Map<String, String>> previousTags = new HashMap<>();
         for (Backend backend : previousSystemInfo.getAllClusterBackends(false)) {
+            previousTags.put(backend.getId(), new HashMap<>(backend.getTagMap()));
+            backend.getTagMap().put(Tag.CLOUD_CLUSTER_NAME, "ut_cg");
+            backend.getTagMap().put(Tag.CLOUD_CLUSTER_ID, "ut_cg_id");
             cloudSystemInfo.addBackend(backend);
+            cloudBackends.add(backend);
         }
+        cloudSystemInfo.updateCloudClusterMap(cloudBackends, Collections.emptyList());
+        String previousCloudCluster = Deencapsulation.getField(connectContext, "cloudCluster");
         BackendDistributedPlanWorkerManager workers =
                 new BackendDistributedPlanWorkerManager(connectContext, false, false);
         MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
@@ -717,6 +728,8 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
             Config.cloud_unique_id = "cloud_table_stream_ut";
             Config.meta_service_endpoint = "127.0.0.1:20121";
             Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", cloudSystemInfo);
+            Deencapsulation.setField(Env.getCurrentEnv().getComputeGroupMgr(), "systemInfoService", cloudSystemInfo);
+            connectContext.setCloudCluster("ut_cg");
             try (MockedStatic<MetaServiceProxy> mockedProxy = Mockito.mockStatic(MetaServiceProxy.class);
                     MockedStatic<MasterTsoProvider> mockedTso = Mockito.mockStatic(MasterTsoProvider.class);
                     MockedConstruction<BackendDistributedPlanWorkerManager> mockedWorkers = Mockito.mockConstruction(
@@ -764,10 +777,16 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
             if (p1Executor != null) {
                 p1Executor.onFail(new RuntimeException("test cleanup"));
             }
+            connectContext.setCloudCluster(previousCloudCluster);
+            for (Backend backend : cloudBackends) {
+                backend.setTagMap(previousTags.get(backend.getId()));
+            }
             Config.cloud_table_stream_max_partitions_per_insert = previousLimit;
             Config.cloud_unique_id = previousCloudUniqueId;
             Config.meta_service_endpoint = previousMetaServiceEndpoint;
             Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", previousSystemInfo);
+            Deencapsulation.setField(
+                    Env.getCurrentEnv().getComputeGroupMgr(), "systemInfoService", previousSystemInfo);
             resetQueryContext();
         }
     }

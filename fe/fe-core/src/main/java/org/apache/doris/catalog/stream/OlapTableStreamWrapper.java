@@ -525,7 +525,11 @@ public class OlapTableStreamWrapper extends OlapTable {
                 // Not read at all: rows it holds are missing from the answer.
                 if (hasCloudReadStates()) {
                     Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(partitionId);
-                    if (state != null && state.getVisibleVersion() > Partition.PARTITION_INIT_VERSION) {
+                    if (state != null) {
+                        if (state.getVisibleVersion() > Partition.PARTITION_INIT_VERSION) {
+                            return false;
+                        }
+                    } else if (getBaseTable().getPartition(partitionId).hasData()) {
                         return false;
                     }
                 } else if (getBaseTable().getPartition(partitionId).hasData()) {

@@ -932,7 +932,8 @@ public class NereidsPlanner extends Planner {
         // update scan nodes visible version at the end of plan phase for cloud mode.
         try {
             ScanNode.setVisibleVersionForOlapScanNodes(
-                    getScanNodes(), statementContext.getCloudPartitionVisibleVersions());
+                    getScanNodes(), statementContext.getCloudPartitionVisibleVersions(),
+                    statementContext.getCloudBypassVersionCacheTableIds());
             statementContext.getSqlCacheContext().ifPresent(cache -> {
                 for (ScanNode scan : getScanNodes()) {
                     if (!(scan instanceof OlapScanNode)) {

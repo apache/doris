@@ -213,5 +213,120 @@ suite("test_cloud_table_stream_version_alignment", "docker") {
         sql "REFRESH MATERIALIZED VIEW ivm_join_mv COMPLETE"
         waitingMTMVTaskFinishedByMvName("ivm_join_mv")
         assertIvmMatchesBase()
+
+        // 6. Stale v1 follower cache with consumed stream offset ahead in MS:
+        //    stream scan must not be pruned to empty, and consuming it must not lose rows.
+        sql "SET GLOBAL cloud_table_version_cache_ttl_ms = 10000000"
+        sql "SET GLOBAL cloud_partition_version_cache_ttl_ms = 10000000"
+        sql "DROP TABLE IF EXISTS t_stream_stale_v1"
+        sql "DROP TABLE IF EXISTS t_stream_stale_v1_sink"
+        sql """
+            CREATE TABLE t_stream_stale_v1 (
+                k INT,
+                v VARCHAR(32)
+            )
+            UNIQUE KEY(k)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "enable_unique_key_merge_on_write" = "true",
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
+            )
+        """
+        sql """
+            CREATE TABLE t_stream_stale_v1_sink (
+                k INT,
+                v VARCHAR(32)
+            )
+            DUPLICATE KEY(k)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+        sql "CREATE STREAM s_stream_stale_v1 ON TABLE t_stream_stale_v1"
+
+        // Warm follower cache at empty v1.
+        assertEquals(0, sql("SELECT k, v FROM t_stream_stale_v1").size())
+
+        // Master writes v2, consumes stream (advancing offset_tso past v1), and writes v3 while follower stays at v1.
+        def curDb = sql("SELECT DATABASE()")[0][0].toString()
+        def masterFe = cluster.getMasterFe()
+        connect(context.config.jdbcUser, context.config.jdbcPassword,
+                "jdbc:mysql://${masterFe.host}:${masterFe.queryPort}/${curDb}") {
+            sql "INSERT INTO t_stream_stale_v1 VALUES (1, 'a1')"
+            sql "INSERT INTO t_stream_stale_v1_sink SELECT k, v FROM s_stream_stale_v1"
+            sql "INSERT INTO t_stream_stale_v1 VALUES (2, 'a2')"
+        }
+
+        // Follower cache is still stale at v1, but stream read state adopts MS v3:
+        // stream scan must NOT be pruned to empty and consuming it must NOT lose (2, 'a2').
+        assertEquals([[2, "a2"]], sql("SELECT k, v FROM s_stream_stale_v1 ORDER BY k"))
+        sql "INSERT INTO t_stream_stale_v1_sink SELECT k, v FROM s_stream_stale_v1"
+        assertEquals(0, sql("SELECT k, v FROM s_stream_stale_v1").size())
+        sql "SET GLOBAL cloud_table_version_cache_ttl_ms = 0"
+        sql "SET GLOBAL cloud_partition_version_cache_ttl_ms = 0"
+        assertEquals([[1, "a1"], [2, "a2"]], sql("SELECT k, v FROM t_stream_stale_v1_sink ORDER BY k"))
+
+        // 7. MoW and DUP FOR TIME AS OF when follower FE partition version cache is stale at empty v1:
+        //    unchanged surviving base-table rows must not be silently pruned.
+        sql "SET GLOBAL cloud_table_version_cache_ttl_ms = 10000000"
+        sql "SET GLOBAL cloud_partition_version_cache_ttl_ms = 10000000"
+        sql "DROP TABLE IF EXISTS t_tt_mow"
+        sql "DROP TABLE IF EXISTS t_tt_dup"
+        sql """
+            CREATE TABLE t_tt_mow (
+                k INT,
+                v VARCHAR(32)
+            )
+            UNIQUE KEY(k)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "enable_unique_key_merge_on_write" = "true",
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
+            )
+        """
+        sql """
+            CREATE TABLE t_tt_dup (
+                k INT,
+                v VARCHAR(32)
+            )
+            DUPLICATE KEY(k)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "changelog.enable" = "true"
+            )
+        """
+
+        // Warm follower cache at empty v1 for both tables.
+        assertEquals(0, sql("SELECT k, v FROM t_tt_mow").size())
+        assertEquals(0, sql("SELECT k, v FROM t_tt_dup").size())
+
+        // Insert initial rows on master (v2), record T1, then mutate only k=2 on MoW / insert k=3 on DUP (v3).
+        sql "INSERT INTO t_tt_mow VALUES (1, 'keep1'), (2, 'old2')"
+        sql "INSERT INTO t_tt_dup VALUES (1, 'keep1'), (2, 'old2')"
+        sleep(2000)
+        def t1 = sql("SELECT DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s')")[0][0].toString()
+        sleep(2000)
+        sql "INSERT INTO t_tt_mow VALUES (2, 'new2')"
+        sql "INSERT INTO t_tt_dup VALUES (3, 'after3')"
+
+        // Follower cache is still stale at v1: FOR TIME AS OF must return both (1, 'keep1') and (2, 'old2').
+        assertEquals([[1, "keep1"], [2, "old2"]],
+                sql("SELECT k, v FROM t_tt_mow FOR TIME AS OF '${t1}' ORDER BY k"))
+        assertEquals([[1, "keep1"], [2, "old2"]],
+                sql("SELECT k, v FROM t_tt_dup FOR TIME AS OF '${t1}' ORDER BY k"))
+
+        // 8. Same-statement join of a Table Stream and MoW FOR TIME AS OF on the same base table:
+        //    time-travel must still return the full historical snapshot (not downgraded by stream pinning).
+        sql "CREATE STREAM s_tt_mow ON TABLE t_tt_mow"
+        assertEquals([[1, "keep1"], [2, "old2"]], sql("""
+            SELECT t.k, t.v
+            FROM t_tt_mow FOR TIME AS OF '${t1}' t
+            LEFT JOIN (SELECT DISTINCT k FROM s_tt_mow) s ON t.k = s.k
+            ORDER BY t.k
+        """))
     }
 }
