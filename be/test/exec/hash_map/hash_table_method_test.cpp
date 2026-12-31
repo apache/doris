@@ -20,6 +20,7 @@
 #include <new>
 #include <set>
 
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/common/agg_utils.h"
 #include "exec/common/columns_hashing.h"
@@ -27,7 +28,9 @@
 #include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/hash_table/ph_hash_map.h"
 #include "exec/common/hash_table/ph_hash_set.h"
+#include "exec/common/join_utils.h"
 #include "testutil/column_helper.h"
+#include "util/cpu_info.h"
 
 namespace doris {
 
@@ -115,6 +118,48 @@ TEST(HashTableMethodTest, FixedKeysPreserveSharedPayload) {
     auto probe = ColumnHelper::create_column<DataTypeInt16>({55, 55, 7, 0});
     test_find(method, {ColumnNullable::create(probe, nulls), values}, {0, 1, 2, 3});
     EXPECT_EQ(probe->get_int(0), 55);
+}
+
+TEST(HashTableMethodTest, FixedJoinBuildMatchesProbeAcrossChunks) {
+    // One row past a full L2 of keys exercises the last partial chunk. The probe always
+    // packs the whole input and must produce the same keys without touching build storage.
+    auto check = []<typename Key>() {
+        const auto rows = static_cast<uint32_t>(CpuInfo::get_l2_cache_size() / sizeof(Key) + 1);
+        auto x = ColumnInt64::create();
+        auto y = ColumnInt64::create();
+        auto z = ColumnInt32::create();
+        auto nulls = ColumnUInt8::create();
+        for (uint32_t i = 0; i < rows; ++i) {
+            x->insert_value(i);
+            y->insert_value(-static_cast<int64_t>(i));
+            z->insert_value(static_cast<int32_t>(i));
+            nulls->insert_value(i % 13 == 0 || i == rows - 1);
+        }
+
+        // Ordinary equality uses an external null map. Null-safe equality packs the null
+        // bit and the canonical value into the key, before two unaligned 64-bit fields.
+        ColumnRawPtrs columns {x.get(), y.get()};
+        Sizes sizes {sizeof(int64_t), sizeof(int64_t)};
+        const uint8_t* null_map = nulls->get_data().data();
+        ColumnPtr nullable;
+        if constexpr (std::is_same_v<Key, UInt256>) {
+            nullable = ColumnNullable::create(std::move(z), std::move(nulls));
+            columns.insert(columns.begin(), nullable.get());
+            sizes.insert(sizes.begin(), sizeof(int32_t));
+            null_map = nullptr;
+        }
+
+        FixedKeyHashTableContext<Key> method(std::move(sizes));
+        constexpr uint32_t bucket_size = 16384;
+        method.init_serialized_keys(columns, rows, null_map, true, true, bucket_size);
+        ASSERT_EQ(method.keys, method.build_stored_keys.data());
+        const auto build_buckets = method.bucket_nums;
+        method.init_serialized_keys(columns, rows, null_map, true, false, bucket_size);
+        EXPECT_EQ(method.build_stored_keys, method.stored_keys);
+        EXPECT_EQ(build_buckets, method.bucket_nums);
+    };
+    check.template operator()<UInt128>();
+    check.template operator()<UInt256>();
 }
 
 TEST(HashTableMethodTest, testMethodSerialized) {
