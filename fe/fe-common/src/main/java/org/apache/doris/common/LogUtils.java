@@ -55,55 +55,62 @@ public class LogUtils {
         int len = text.length();
         StringBuilder sb = null;
         int copied = 0;
-        for (int pos = 0; pos < len; pos++) {
-            boolean credential = text.startsWith("ak", pos) || text.startsWith("sk", pos);
-            int keyEnd;
-            if (credential) {
-                // Match whole field names, not suffixes such as "task".
-                if (pos > 0 && Character.isJavaIdentifierPart(text.charAt(pos - 1))) {
-                    continue;
-                }
-                keyEnd = pos + 2;
-            } else if (text.startsWith("cloud_unique_id", pos)) {
-                keyEnd = pos + "cloud_unique_id".length();
-            } else if (text.startsWith("cloudUniqueId", pos)) {
-                keyEnd = pos + "cloudUniqueId".length();
-            } else {
+        for (int field = 0; field < len; field++) {
+            boolean akSk = text.startsWith("ak", field) || text.startsWith("sk", field);
+            int start = findValueStart(text, field, akSk);
+            if (start < 0) {
                 continue;
             }
-            if (!credential && keyEnd < len && text.charAt(keyEnd) == 's') {
-                keyEnd++;
-            }
-
-            // Protobuf maps render as key: "field" value: "...".
-            if (pos > 0 && text.charAt(pos - 1) == '"' && keyEnd < len && text.charAt(keyEnd) == '"') {
-                int value = skipWhitespace(text, keyEnd + 1);
-                if (!text.startsWith("value", value)) {
-                    continue;
-                }
-                keyEnd = value + 5;
-            }
-            int colon = skipWhitespace(text, keyEnd);
-            if (colon >= len || text.charAt(colon) != ':') {
-                continue;
-            }
-            int quote = skipWhitespace(text, colon + 1);
-            if (quote >= len || text.charAt(quote) != '"') {
-                continue;
-            }
-            int end = findClosingQuote(text, quote + 1);
-            if (end <= quote + 1) {
+            int end = findClosingQuote(text, start);
+            if (end <= start) {
                 continue;
             }
             if (sb == null) {
                 sb = new StringBuilder(len);
             }
-            sb.append(text, copied, quote + 1);
-            sb.append(credential ? maskAkSk(text.substring(quote + 1, end)) : CLOUD_UNIQUE_ID_MASK);
+            sb.append(text, copied, start);
+            sb.append(akSk ? maskAkSk(text.substring(start, end)) : CLOUD_UNIQUE_ID_MASK);
             copied = end;
-            pos = end;
+            field = end;
         }
         return sb == null ? text : sb.append(text, copied, len).toString();
+    }
+
+    // Return the first character inside the quotes of a sensitive field, or -1 for no match.
+    private static int findValueStart(String text, int field, boolean akSk) {
+        int len = text.length();
+        int fieldEnd;
+        if (akSk) {
+            // Match whole field names, not suffixes such as "task".
+            if (field > 0 && Character.isJavaIdentifierPart(text.charAt(field - 1))) {
+                return -1;
+            }
+            fieldEnd = field + 2;
+        } else if (text.startsWith("cloud_unique_id", field)) {
+            fieldEnd = field + "cloud_unique_id".length();
+        } else if (text.startsWith("cloudUniqueId", field)) {
+            fieldEnd = field + "cloudUniqueId".length();
+        } else {
+            return -1;
+        }
+        if (!akSk && fieldEnd < len && text.charAt(fieldEnd) == 's') {
+            fieldEnd++;
+        }
+
+        // Protobuf maps render as key: "field" value: "...".
+        if (field > 0 && text.charAt(field - 1) == '"' && fieldEnd < len && text.charAt(fieldEnd) == '"') {
+            int value = skipWhitespace(text, fieldEnd + 1);
+            if (!text.startsWith("value", value)) {
+                return -1;
+            }
+            fieldEnd = value + "value".length();
+        }
+        int colon = skipWhitespace(text, fieldEnd);
+        if (colon >= len || text.charAt(colon) != ':') {
+            return -1;
+        }
+        int quote = skipWhitespace(text, colon + 1);
+        return quote < len && text.charAt(quote) == '"' ? quote + 1 : -1;
     }
 
     private static String maskAkSk(String value) {
@@ -117,9 +124,10 @@ public class LogUtils {
             }
         }
         int len = value.length();
-        int keep = len > 6 ? 6 : Math.max(0, len - 2);
-        int left = (len - keep) / 2;
-        String masked = "x".repeat(left) + value.substring(left, left + keep) + "x".repeat(len - keep - left);
+        int hidden = len > 6 ? len - 6 : Math.min(len, 2);
+        int left = hidden / 2;
+        int right = hidden - left;
+        String masked = "x".repeat(left) + value.substring(left, len - right) + "x".repeat(right);
         return escaped ? TextFormat.escapeBytes(ByteString.copyFromUtf8(masked)) : masked;
     }
 

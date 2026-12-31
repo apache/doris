@@ -169,6 +169,26 @@ public class LogUtilsCloudUniqueIdMaskTest {
     }
 
     @Test
+    public void testMaskGetInstanceResponse() {
+        Cloud.GetInstanceResponse.Builder response = Cloud.GetInstanceResponse.newBuilder();
+        response.getStatusBuilder().setCode(Cloud.MetaServiceCode.OK);
+        Cloud.InstanceInfoPB.Builder instance = response.getInstanceBuilder().setInstanceId("inst-123");
+        instance.addClustersBuilder().setClusterId("cg-1").addNodesBuilder().setCloudUniqueId(SECRET_UID);
+        instance.addObjInfoBuilder().setBucket("bucket-a").setAk("abcdefgh").setSk("ABCDEFGHI");
+        instance.addObjInfoBuilder().setBucket("bucket-b").setAk("abcd").setSk("1234567");
+        instance.getRamUserBuilder().setUserId("user-1").setAk("abcdefghij").setSk("1234567890");
+        Cloud.GetInstanceResponse original = response.build();
+
+        Cloud.GetInstanceResponse.Builder expected = original.toBuilder();
+        Cloud.InstanceInfoPB.Builder masked = expected.getInstanceBuilder();
+        masked.getClustersBuilder(0).getNodesBuilder(0).setCloudUniqueId("******");
+        masked.getObjInfoBuilder(0).setAk("xbcdefgx").setSk("xBCDEFGxx");
+        masked.getObjInfoBuilder(1).setAk("xbcx").setSk("123456x");
+        masked.getRamUserBuilder().setAk("xxcdefghxx").setSk("xx345678xx");
+        Assertions.assertEquals(expected.build().toString(), LogUtils.maskMetaServiceLog(original));
+    }
+
+    @Test
     public void testRepeatedCloudUniqueIds() {
         String nodes = "nodes { cloud_unique_id: \"uid\" }\n".repeat(4096);
         String masked = "nodes { cloud_unique_id: \"******\" }\n".repeat(4096);
