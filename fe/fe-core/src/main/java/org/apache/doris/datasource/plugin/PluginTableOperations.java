@@ -21,11 +21,9 @@ import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.info.ColumnPosition;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -41,11 +39,27 @@ import org.apache.doris.datasource.connector.converter.ConnectorBranchTagConvert
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldConverter;
 import org.apache.doris.datasource.log.ExternalObjectLog;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropBranchOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropTagOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnCommentOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
+import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.RenameTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
+import org.apache.doris.persist.ModifyTablePropertyOperationLog;
 import org.apache.doris.persist.TruncateTableInfo;
 
+import com.google.common.base.Preconditions;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -62,6 +76,80 @@ final class PluginTableOperations {
     @FunctionalInterface
     private interface AlterAction {
         void apply(ConnectorSession session, ConnectorMetadata metadata, ConnectorTableHandle handle);
+    }
+
+    static void alterTable(PluginDrivenExternalTable table, List<AlterTableOp> ops) throws UserException {
+        for (AlterTableOp op : ops) {
+            AlterAction change;
+            if (op instanceof RenameTableOp rename) {
+                table.getCatalog().getDbForDdl(table.getDbName())
+                        .renameTable(table.getName(), rename.getNewTableName());
+                continue;
+            } else if (op instanceof ModifyTablePropertiesOp propertiesOp) {
+                Map<String, String> properties = propertiesOp.getProperties();
+                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)) {
+                    Preconditions.checkState(ops.size() == 1);
+                    setAutoAnalyzePolicy(table, properties);
+                    continue;
+                }
+                change = (session, metadata, handle) -> metadata.setTableProperties(session, handle, properties);
+            } else if (op instanceof AddColumnOp add) {
+                change = addColumn(add.getColumnPath(), add.getColumn(), add.getColPos());
+            } else if (op instanceof AddColumnsOp add) {
+                change = (session, metadata, handle) -> metadata.addColumns(session, handle,
+                        ConnectorColumnConverter.toConnectorColumns(add.getColumns()));
+            } else if (op instanceof DropColumnOp drop) {
+                change = dropColumn(drop.getColumnPath());
+            } else if (op instanceof RenameColumnOp rename) {
+                change = renameColumn(rename.getColumnPath(), rename.getNewColName());
+            } else if (op instanceof ModifyColumnOp modify) {
+                change = modifyColumn(modify.getColumnPath(), modify.getColumn(), modify.getColPos());
+            } else if (op instanceof ModifyColumnCommentOp comment) {
+                change = (session, metadata, handle) -> metadata.modifyColumnComment(session, handle,
+                        toConnectorPath(comment.getColumnPath()), comment.getComment());
+            } else if (op instanceof ReorderColumnsOp reorder) {
+                change = (session, metadata, handle) ->
+                        metadata.reorderColumns(session, handle, reorder.getColumnsByPos());
+            } else if (op instanceof CreateOrReplaceBranchOp branch) {
+                change = (session, metadata, handle) -> metadata.createOrReplaceBranch(session, handle,
+                        ConnectorBranchTagConverter.toBranchChange(branch.getBranchInfo()));
+            } else if (op instanceof CreateOrReplaceTagOp tag) {
+                change = (session, metadata, handle) -> metadata.createOrReplaceTag(session, handle,
+                        ConnectorBranchTagConverter.toTagChange(tag.getTagInfo()));
+            } else if (op instanceof DropBranchOp drop) {
+                change = (session, metadata, handle) -> metadata.dropBranch(session, handle,
+                        ConnectorBranchTagConverter.toDropRefChange(drop.getDropBranchInfo()));
+            } else if (op instanceof DropTagOp drop) {
+                change = (session, metadata, handle) -> metadata.dropTag(session, handle,
+                        ConnectorBranchTagConverter.toDropRefChange(drop.getDropTagInfo()));
+            } else if (op instanceof AddPartitionFieldOp add) {
+                change = (session, metadata, handle) -> metadata.addPartitionField(session, handle,
+                        ConnectorPartitionFieldConverter.toAddChange(add));
+            } else if (op instanceof DropPartitionFieldOp drop) {
+                change = (session, metadata, handle) -> metadata.dropPartitionField(session, handle,
+                        ConnectorPartitionFieldConverter.toDropChange(drop));
+            } else if (op instanceof ReplacePartitionFieldOp replace) {
+                change = (session, metadata, handle) -> metadata.replacePartitionField(session, handle,
+                        ConnectorPartitionFieldConverter.toReplaceChange(replace));
+            } else {
+                throw new UserException("Invalid alter operations for external table: " + ops);
+            }
+            executeAlter(table, change);
+        }
+    }
+
+    /** The auto-analyze policy is local to Doris and has its own journal record. */
+    private static void setAutoAnalyzePolicy(PluginDrivenExternalTable table, Map<String, String> properties) {
+        Preconditions.checkState(properties.size() == 1);
+        String value = properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY);
+        Preconditions.checkState(PropertyAnalyzer.ENABLE_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value)
+                || PropertyAnalyzer.DISABLE_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value)
+                || PropertyAnalyzer.USE_CATALOG_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value));
+        String dbName = table.getDb().getFullName();
+        table.getCatalog().setAutoAnalyzePolicy(dbName, table.getName(),
+                PropertyAnalyzer.USE_CATALOG_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value) ? null : value);
+        Env.getCurrentEnv().getEditLog().logModifyTableProperties(new ModifyTablePropertyOperationLog(
+                table.getCatalog().getName(), dbName, table.getName(), properties));
     }
 
     private static void executeAlter(PluginDrivenExternalTable table, AlterAction change) throws DdlException {
@@ -130,9 +218,8 @@ final class PluginTableOperations {
                 .refreshTableInternal(refreshTarget.getDb(), refreshTarget, updateTime);
     }
 
-    static void addColumn(PluginDrivenExternalTable table, ColumnPath path, Column column, ColumnPosition position)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) -> {
+    private static AlterAction addColumn(ColumnPath path, Column column, ColumnPosition position) {
+        return (session, metadata, handle) -> {
             ConnectorColumn field = ConnectorColumnConverter.toConnectorColumn(column);
             ConnectorColumnPosition pos = toConnectorPosition(position);
             if (path.isNested()) {
@@ -140,37 +227,31 @@ final class PluginTableOperations {
             } else {
                 metadata.addColumn(session, handle, field, pos);
             }
-        });
+        };
     }
 
-    static void addColumns(PluginDrivenExternalTable table, List<Column> columns) throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.addColumns(session, handle, ConnectorColumnConverter.toConnectorColumns(columns)));
-    }
-
-    static void dropColumn(PluginDrivenExternalTable table, ColumnPath path) throws DdlException {
-        executeAlter(table, (session, metadata, handle) -> {
+    private static AlterAction dropColumn(ColumnPath path) {
+        return (session, metadata, handle) -> {
             if (path.isNested()) {
                 metadata.dropNestedColumn(session, handle, toConnectorPath(path));
             } else {
                 metadata.dropColumn(session, handle, path.getTopLevelName());
             }
-        });
+        };
     }
 
-    static void renameColumn(PluginDrivenExternalTable table, ColumnPath path, String newName) throws DdlException {
-        executeAlter(table, (session, metadata, handle) -> {
+    private static AlterAction renameColumn(ColumnPath path, String newName) {
+        return (session, metadata, handle) -> {
             if (path.isNested()) {
                 metadata.renameNestedColumn(session, handle, toConnectorPath(path), newName);
             } else {
                 metadata.renameColumn(session, handle, path.getTopLevelName(), newName);
             }
-        });
+        };
     }
 
-    static void modifyColumn(PluginDrivenExternalTable table, ColumnPath path, Column column, ColumnPosition position)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) -> {
+    private static AlterAction modifyColumn(ColumnPath path, Column column, ColumnPosition position) {
+        return (session, metadata, handle) -> {
             ConnectorColumn field = ConnectorColumnConverter.toConnectorColumn(column);
             ConnectorColumnPosition pos = toConnectorPosition(position);
             if (path.isNested()) {
@@ -178,62 +259,7 @@ final class PluginTableOperations {
             } else {
                 metadata.modifyColumn(session, handle, field, pos);
             }
-        });
-    }
-
-    static void modifyColumnComment(PluginDrivenExternalTable table, ColumnPath path, String comment)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.modifyColumnComment(session, handle, toConnectorPath(path), comment));
-    }
-
-    static void reorderColumns(PluginDrivenExternalTable table, List<String> newOrder) throws DdlException {
-        executeAlter(table, (session, metadata, handle) -> metadata.reorderColumns(session, handle, newOrder));
-    }
-
-    static void createOrReplaceBranch(PluginDrivenExternalTable table, CreateOrReplaceBranchInfo branchInfo)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.createOrReplaceBranch(session, handle,
-                        ConnectorBranchTagConverter.toBranchChange(branchInfo)));
-    }
-
-    static void createOrReplaceTag(PluginDrivenExternalTable table, CreateOrReplaceTagInfo tagInfo)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.createOrReplaceTag(session, handle, ConnectorBranchTagConverter.toTagChange(tagInfo)));
-    }
-
-    static void dropBranch(PluginDrivenExternalTable table, DropBranchInfo branchInfo) throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.dropBranch(session, handle, ConnectorBranchTagConverter.toDropRefChange(branchInfo)));
-    }
-
-    static void dropTag(PluginDrivenExternalTable table, DropTagInfo tagInfo) throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.dropTag(session, handle, ConnectorBranchTagConverter.toDropRefChange(tagInfo)));
-    }
-
-    static void addPartitionField(PluginDrivenExternalTable table, AddPartitionFieldOp op) throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.addPartitionField(session, handle, ConnectorPartitionFieldConverter.toAddChange(op)));
-    }
-
-    static void dropPartitionField(PluginDrivenExternalTable table, DropPartitionFieldOp op) throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.dropPartitionField(session, handle, ConnectorPartitionFieldConverter.toDropChange(op)));
-    }
-
-    static void replacePartitionField(PluginDrivenExternalTable table, ReplacePartitionFieldOp op)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.replacePartitionField(session, handle, ConnectorPartitionFieldConverter.toReplaceChange(op)));
-    }
-
-    static void updateTableProperties(PluginDrivenExternalTable table, Map<String, String> properties)
-            throws DdlException {
-        executeAlter(table, (session, metadata, handle) ->
-                metadata.setTableProperties(session, handle, properties));
+        };
     }
 
     private static ConnectorColumnPosition toConnectorPosition(ColumnPosition position) {

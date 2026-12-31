@@ -17,7 +17,6 @@
 
 package org.apache.doris.datasource;
 
-import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -26,11 +25,6 @@ import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.catalog.TableAttributes;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIndexes;
-import org.apache.doris.catalog.info.ColumnPosition;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
@@ -45,9 +39,6 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
-import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
-import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -147,73 +138,8 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
     }
 
     public void truncateTable(List<String> partitions) throws DdlException {
-        throw unsupportedOperation("Truncate table");
-    }
-
-    public void addColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
-        throw unsupportedOperation("Add column");
-    }
-
-    public void addColumns(List<Column> columns) throws DdlException {
-        throw unsupportedOperation("Add columns");
-    }
-
-    public void dropColumn(ColumnPath path) throws DdlException {
-        throw unsupportedOperation("Drop column");
-    }
-
-    public void renameColumn(ColumnPath path, String newName) throws DdlException {
-        throw unsupportedOperation("Rename column");
-    }
-
-    public void modifyColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
-        throw unsupportedOperation("Modify column");
-    }
-
-    public void modifyColumnComment(ColumnPath path, String comment) throws DdlException {
-        throw unsupportedOperation("Modify column comment");
-    }
-
-    public void reorderColumns(List<String> newOrder) throws DdlException {
-        throw unsupportedOperation("Reorder columns");
-    }
-
-    public void createOrReplaceBranch(CreateOrReplaceBranchInfo branchInfo) throws DdlException {
-        throw unsupportedOperation("branching");
-    }
-
-    public void createOrReplaceTag(CreateOrReplaceTagInfo tagInfo) throws DdlException {
-        throw unsupportedOperation("Tagging");
-    }
-
-    public void dropBranch(DropBranchInfo branchInfo) throws DdlException {
-        throw unsupportedOperation("DropBranch");
-    }
-
-    public void dropTag(DropTagInfo tagInfo) throws DdlException {
-        throw unsupportedOperation("DropTag");
-    }
-
-    public void addPartitionField(AddPartitionFieldOp op) throws UserException {
-        throw new UserException("Not support add partition field operation");
-    }
-
-    public void dropPartitionField(DropPartitionFieldOp op) throws UserException {
-        throw new UserException("Not support drop partition field operation");
-    }
-
-    public void replacePartitionField(ReplacePartitionFieldOp op) throws UserException {
-        throw new UserException("Not support replace partition field operation");
-    }
-
-    /** Applies connector-native properties. Doris handles auto_analyze_policy separately. */
-    public void updateTableProperties(Map<String, String> properties) throws DdlException {
-        throw unsupportedOperation("Update table properties");
-    }
-
-    private DdlException unsupportedOperation(String operation) {
         catalog.makeSureInitialized();
-        return new DdlException(operation + " operation is not supported for catalog: " + catalog.getName());
+        throw new DdlException("Truncate table operation is not supported for catalog: " + catalog.getName());
     }
 
     public boolean isView() {

@@ -25,14 +25,11 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.constraint.ConstraintManager;
 import org.apache.doris.catalog.info.BranchOptions;
 import org.apache.doris.catalog.info.ColumnPosition;
-import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
-import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
-import org.apache.doris.catalog.info.DropBranchInfo;
-import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.info.TagOptions;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.Util;
@@ -59,12 +56,26 @@ import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.DropBranchOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DropTagOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnCommentOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
+import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.RenameTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.persist.CreateDbInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.ModifyTablePropertyOperationLog;
 import org.apache.doris.persist.TruncateTableInfo;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -671,7 +682,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             return null;
         }).when(metadata).renameTable(session, handle, "REMOTE_T2");
 
-        catalog.getDbForDdl("db1").renameTable("t1", "REMOTE_T2");
+        ddlTable().alterTable(List.of(new RenameTableOp("REMOTE_T2")));
 
         Mockito.verify(metadata).getTableHandle(session, "DB1", "TBL1");
         Mockito.verify(metadata).renameTable(session, handle, "REMOTE_T2");
@@ -1345,10 +1356,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testAddColumnRoutesConvertsAndLogsRefresh() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.addColumn(ColumnPath.of("age"), nullableIntColumn("age"), ColumnPosition.FIRST);
+        table.alterTable(List.of(addColumn(ColumnPath.of("age"), ColumnPosition.FIRST)));
 
         ArgumentCaptor<ConnectorColumn> colCap = ArgumentCaptor.forClass(ConnectorColumn.class);
         ArgumentCaptor<ConnectorColumnPosition> posCap = ArgumentCaptor.forClass(ConnectorColumnPosition.class);
@@ -1364,10 +1375,11 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testAddColumnsRoutesConvertedList() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.addColumns(Arrays.asList(nullableIntColumn("a"), nullableIntColumn("b")));
+        table.alterTable(List.of(new AddColumnsOp(null, null,
+                List.of(nullableIntColumn("a"), nullableIntColumn("b")))));
 
         ArgumentCaptor<java.util.List<ConnectorColumn>> cap = ArgumentCaptor.forClass(java.util.List.class);
         Mockito.verify(metadata).addColumns(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1378,10 +1390,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropColumnRoutes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.dropColumn(ColumnPath.of("age"));
+        table.alterTable(List.of(new DropColumnOp("age", null, null)));
 
         Mockito.verify(metadata).dropColumn(session, handle, "age");
         Mockito.verify(mockEditLog).logRefreshExternalTable(Mockito.any());
@@ -1389,20 +1401,20 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testRenameColumnRoutes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.renameColumn(ColumnPath.of("old"), "new");
+        table.alterTable(List.of(new RenameColumnOp("old", "new")));
 
         Mockito.verify(metadata).renameColumn(session, handle, "old", "new");
     }
 
     @Test
     public void testModifyColumnRoutesWithAfterPosition() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.modifyColumn(ColumnPath.of("age"), nullableIntColumn("age"), new ColumnPosition("id"));
+        table.alterTable(List.of(modifyColumn(ColumnPath.of("age"), new ColumnPosition("id"))));
 
         ArgumentCaptor<ConnectorColumnPosition> posCap = ArgumentCaptor.forClass(ConnectorColumnPosition.class);
         Mockito.verify(metadata).modifyColumn(Mockito.eq(session), Mockito.eq(handle),
@@ -1413,20 +1425,20 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testReorderColumnsRoutes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.reorderColumns(Arrays.asList("b", "a"));
+        table.alterTable(List.of(new ReorderColumnsOp(List.of("b", "a"), null, null)));
 
         Mockito.verify(metadata).reorderColumns(session, handle, Arrays.asList("b", "a"));
     }
 
     @Test
     public void testColumnOpNullPositionConvertedToNull() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         stubAlterHandle();
 
-        table.addColumn(ColumnPath.of("age"), nullableIntColumn("age"), null);
+        table.alterTable(List.of(addColumn(ColumnPath.of("age"), null)));
 
         ArgumentCaptor<ConnectorColumnPosition> posCap = ArgumentCaptor.forClass(ConnectorColumnPosition.class);
         Mockito.verify(metadata).addColumn(Mockito.any(), Mockito.any(),
@@ -1436,7 +1448,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testColumnOpRefreshesTableCacheViaRefreshManager() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         stubAlterHandle();
         ExternalDatabase replayDb = mockExternalDatabase();
         ExternalTable cached = Mockito.mock(ExternalTable.class);
@@ -1444,7 +1456,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Mockito.doReturn(Optional.of(cached)).when(replayDb).getTableForReplay("t1");
         catalog.dbForReplayResult = Optional.of(replayDb);
 
-        table.dropColumn(ColumnPath.of("age"));
+        table.alterTable(List.of(new DropColumnOp("age", null, null)));
 
         Assertions.assertEquals("db1", catalog.lastGetDbForReplayArg);
         Mockito.verify(replayDb).getTableForReplay("t1");
@@ -1454,10 +1466,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testColumnOpRefreshesTransientTableWhenSharedCacheIsCold() throws Exception {
-        ExternalTable transientTable = ddlTable();
+        PluginDrivenExternalTable transientTable = ddlTable();
         stubAlterHandle();
 
-        transientTable.dropColumn(ColumnPath.of("age"));
+        transientTable.alterTable(List.of(new DropColumnOp("age", null, null)));
 
         Assertions.assertEquals("db1", catalog.lastGetDbForReplayArg);
         Mockito.verify(mockRefreshManager).refreshTableInternal(
@@ -1466,10 +1478,11 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testColumnOpHandleAbsentThrows() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.empty());
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.dropColumn(ColumnPath.of("age")));
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> table.alterTable(List.of(new DropColumnOp("age", null, null))));
         Assertions.assertTrue(ex.getMessage().contains("Failed to get table: 't1' in database: db1"));
         Mockito.verify(metadata, Mockito.never()).dropColumn(Mockito.any(), Mockito.any(), Mockito.any());
         Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
@@ -1477,28 +1490,29 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testColumnOpWrapsConnectorException() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         Mockito.doThrow(new DorisConnectorException("boom"))
                 .when(metadata).dropColumn(session, handle, "age");
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.dropColumn(ColumnPath.of("age")));
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> table.alterTable(List.of(new DropColumnOp("age", null, null))));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
     @Test
     public void testNestedColumnChangesUseFullPathAndDdlHandle() throws Exception {
-        ExternalTable table = new PluginDrivenMvccExternalTable(
+        PluginDrivenExternalTable table = new PluginDrivenMvccExternalTable(
                 TABLE_ID, "t1", "TBL1", catalog, mockExternalDatabase());
         ConnectorTableHandle handle = stubAlterHandle();
         ColumnPath path = ColumnPath.of(Arrays.asList("profile", "address", "zip"));
         ConnectorColumnPath expected = ConnectorColumnPath.of(path.getParts());
 
-        table.addColumn(path, nullableIntColumn("zip"), ColumnPosition.FIRST);
-        table.modifyColumn(path, nullableIntColumn("zip"), null);
-        table.renameColumn(path, "postal_code");
-        table.dropColumn(ColumnPath.fromDotName("profile.address.postal_code"));
+        table.alterTable(List.of(addColumn(path, ColumnPosition.FIRST)));
+        table.alterTable(List.of(modifyColumn(path, null)));
+        table.alterTable(List.of(new RenameColumnOp(path, "postal_code")));
+        table.alterTable(List.of(new DropColumnOp(ColumnPath.fromDotName("profile.address.postal_code"), null, null)));
 
         InOrder order = Mockito.inOrder(metadata, mockEditLog, mockRefreshManager);
         order.verify(metadata).addNestedColumn(Mockito.eq(session), Mockito.eq(handle), Mockito.eq(expected),
@@ -1519,11 +1533,11 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @ParameterizedTest
     @ValueSource(strings = {"age", "profile.age"})
     public void testColumnCommentUsesPathForTopLevelAndNestedFields(String name) throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         ColumnPath path = ColumnPath.fromDotName(name);
 
-        table.modifyColumnComment(path, "updated");
+        table.alterTable(List.of(new ModifyColumnCommentOp(path, "updated")));
 
         Mockito.verify(metadata).modifyColumnComment(session, handle,
                 ConnectorColumnPath.of(path.getParts()), "updated");
@@ -1532,13 +1546,13 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateOrReplaceBranchRoutesConvertsAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        CreateOrReplaceBranchInfo info = new CreateOrReplaceBranchInfo("b1", true, false, true,
+        CreateOrReplaceBranchOp branch = new CreateOrReplaceBranchOp("b1", true, false, true,
                 new BranchOptions(Optional.of(42L), Optional.of(86400000L),
                         Optional.of(5), Optional.of(172800000L)));
-        table.createOrReplaceBranch(info);
+        table.alterTable(List.of(branch));
 
         ArgumentCaptor<BranchChange> cap = ArgumentCaptor.forClass(BranchChange.class);
         Mockito.verify(metadata).createOrReplaceBranch(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1559,11 +1573,11 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateOrReplaceBranchEmptyOptionsConvertToNulls() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.createOrReplaceBranch(new CreateOrReplaceBranchInfo("b1", true, false, false,
-                BranchOptions.EMPTY));
+        table.alterTable(List.of(new CreateOrReplaceBranchOp("b1", true, false, false,
+                BranchOptions.EMPTY)));
 
         ArgumentCaptor<BranchChange> cap = ArgumentCaptor.forClass(BranchChange.class);
         Mockito.verify(metadata).createOrReplaceBranch(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1577,24 +1591,24 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateOrReplaceBranchWrapsConnectorException() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         Mockito.doThrow(new DorisConnectorException("boom"))
                 .when(metadata).createOrReplaceBranch(Mockito.eq(session), Mockito.eq(handle), Mockito.any());
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.createOrReplaceBranch(
-                new CreateOrReplaceBranchInfo("b1", true, false, false, BranchOptions.EMPTY)));
+        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.alterTable(List.of(
+                new CreateOrReplaceBranchOp("b1", true, false, false, BranchOptions.EMPTY))));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
     @Test
     public void testCreateOrReplaceTagRoutesConvertsAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.createOrReplaceTag(new CreateOrReplaceTagInfo("v1", false, true, false,
-                new TagOptions(Optional.of(9L), Optional.of(99000L))));
+        table.alterTable(List.of(new CreateOrReplaceTagOp("v1", false, true, false,
+                new TagOptions(Optional.of(9L), Optional.of(99000L)))));
 
         ArgumentCaptor<TagChange> cap = ArgumentCaptor.forClass(TagChange.class);
         Mockito.verify(metadata).createOrReplaceTag(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1609,10 +1623,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropBranchRoutesConvertsAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.dropBranch(new DropBranchInfo("b1", true));
+        table.alterTable(List.of(new DropBranchOp("b1", true)));
 
         ArgumentCaptor<DropRefChange> cap = ArgumentCaptor.forClass(DropRefChange.class);
         Mockito.verify(metadata).dropBranch(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1623,10 +1637,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTagRoutesConvertsAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.dropTag(new DropTagInfo("v1", false));
+        table.alterTable(List.of(new DropTagOp("v1", false)));
 
         ArgumentCaptor<DropRefChange> cap = ArgumentCaptor.forClass(DropRefChange.class);
         Mockito.verify(metadata).dropTag(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1637,20 +1651,21 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testBranchTagHandleAbsentThrows() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.empty());
 
-        Assertions.assertThrows(DdlException.class, () -> table.dropTag(new DropTagInfo("v1", false)));
+        Assertions.assertThrows(DdlException.class,
+                () -> table.alterTable(List.of(new DropTagOp("v1", false))));
         Mockito.verify(metadata, Mockito.never())
                 .dropTag(Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @Test
     public void testAddPartitionFieldRoutesConvertsAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.addPartitionField(new AddPartitionFieldOp("bucket", 8, "id", "id_b"));
+        table.alterTable(List.of(new AddPartitionFieldOp("bucket", 8, "id", "id_b")));
 
         ArgumentCaptor<PartitionFieldChange> cap = ArgumentCaptor.forClass(PartitionFieldChange.class);
         Mockito.verify(metadata).addPartitionField(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1668,10 +1683,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropPartitionFieldRoutesByName() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.dropPartitionField(new DropPartitionFieldOp("p_id"));
+        table.alterTable(List.of(new DropPartitionFieldOp("p_id")));
 
         ArgumentCaptor<PartitionFieldChange> cap = ArgumentCaptor.forClass(PartitionFieldChange.class);
         Mockito.verify(metadata).dropPartitionField(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1682,11 +1697,11 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testReplacePartitionFieldRoutesMapsOldAndNew() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
 
-        table.replacePartitionField(
-                new ReplacePartitionFieldOp("p", null, null, null, "bucket", 4, "id", "p2"));
+        table.alterTable(List.of(
+                new ReplacePartitionFieldOp("p", null, null, null, "bucket", 4, "id", "p2")));
 
         ArgumentCaptor<PartitionFieldChange> cap = ArgumentCaptor.forClass(PartitionFieldChange.class);
         Mockito.verify(metadata).replacePartitionField(Mockito.eq(session), Mockito.eq(handle), cap.capture());
@@ -1701,24 +1716,24 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testPartitionFieldWrapsConnectorException() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         Mockito.doThrow(new DorisConnectorException("boom"))
                 .when(metadata).addPartitionField(Mockito.eq(session), Mockito.eq(handle), Mockito.any());
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.addPartitionField(
-                new AddPartitionFieldOp(null, null, "id", null)));
+        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.alterTable(List.of(
+                new AddPartitionFieldOp(null, null, "id", null))));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
     @Test
     public void testPartitionFieldHandleAbsentThrows() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.empty());
 
         Assertions.assertThrows(DdlException.class,
-                () -> table.addPartitionField(new AddPartitionFieldOp(null, null, "id", null)));
+                () -> table.alterTable(List.of(new AddPartitionFieldOp(null, null, "id", null))));
         Mockito.verify(metadata, Mockito.never())
                 .addPartitionField(Mockito.any(), Mockito.any(), Mockito.any());
     }
@@ -1727,13 +1742,13 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testUpdateTablePropertiesRoutesWholeMapAndRefreshes() throws Exception {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         Map<String, String> properties = new HashMap<>();
         properties.put("snapshot.num-retained.min", "2");
         properties.put("snapshot.num-retained.max", "5");
 
-        table.updateTableProperties(properties);
+        table.alterTable(List.of(new ModifyTablePropertiesOp(properties)));
 
         // One connector call carries every property, so the connector can commit them as one change.
         InOrder order = Mockito.inOrder(metadata, mockEditLog, mockRefreshManager);
@@ -1748,13 +1763,14 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testUpdateTablePropertiesFailureSkipsRefresh() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         ConnectorTableHandle handle = stubAlterHandle();
         Mockito.doThrow(new DorisConnectorException("Cannot downgrade v2 table to v1"))
                 .when(metadata).setTableProperties(Mockito.eq(session), Mockito.eq(handle), Mockito.any());
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> table.updateTableProperties(
-                Collections.singletonMap("format-version", "1")));
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> table.alterTable(List.of(new ModifyTablePropertiesOp(
+                        Collections.singletonMap("format-version", "1")))));
         Assertions.assertTrue(ex.getMessage().contains("Cannot downgrade"));
         // A rejected update changed nothing remotely: no refresh editlog, no cache refresh.
         Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
@@ -1764,13 +1780,69 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testUpdateTablePropertiesHandleAbsentThrows() {
-        ExternalTable table = ddlTable();
+        PluginDrivenExternalTable table = ddlTable();
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.empty());
 
-        Assertions.assertThrows(DdlException.class, () -> table.updateTableProperties(
-                Collections.singletonMap("snapshot.num-retained.max", "5")));
+        Assertions.assertThrows(DdlException.class,
+                () -> table.alterTable(List.of(new ModifyTablePropertiesOp(
+                        Collections.singletonMap("snapshot.num-retained.max", "5")))));
         Mockito.verify(metadata, Mockito.never())
                 .setTableProperties(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testAlterStopsAfterFirstRejectedClause() {
+        PluginDrivenExternalTable table = ddlTable();
+        ConnectorTableHandle first = Mockito.mock(ConnectorTableHandle.class);
+        ConnectorTableHandle second = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(first), Optional.of(second))
+                .when(metadata).getTableHandleForDdl(session, "DB1", "TBL1");
+        Mockito.doThrow(new DorisConnectorException("rejected")).when(metadata).dropColumn(session, second, "b");
+
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> table.alterTable(List.of(
+                new DropColumnOp("a", null, null), new DropColumnOp("b", null, null),
+                new DropColumnOp("c", null, null))));
+
+        Assertions.assertTrue(failure.getMessage().contains("rejected"));
+        InOrder order = Mockito.inOrder(metadata, mockEditLog, mockRefreshManager);
+        order.verify(metadata).dropColumn(session, first, "a");
+        order.verify(mockEditLog).logRefreshExternalTable(Mockito.any());
+        order.verify(mockRefreshManager).refreshTableInternal(Mockito.eq(table.getDb()), Mockito.eq(table),
+                Mockito.anyLong());
+        order.verify(metadata).getTableHandleForDdl(session, "DB1", "TBL1");
+        order.verify(metadata).dropColumn(session, second, "b");
+        order.verifyNoMoreInteractions();
+    }
+
+    @Test
+    public void testAutoAnalyzePolicyStaysLocal() throws Exception {
+        PluginDrivenExternalTable table = ddlTable();
+        Map<String, String> enable = Map.of("auto_analyze_policy", "enable");
+        Map<String, String> reset = Map.of("auto_analyze_policy", "base_on_catalog");
+
+        table.alterTable(List.of(new ModifyTablePropertiesOp(enable)));
+        Assertions.assertEquals("enable", catalog.getTableAutoAnalyzePolicy().get(Pair.of("db1", "t1")));
+        table.alterTable(List.of(new ModifyTablePropertiesOp(reset)));
+        Assertions.assertTrue(catalog.getTableAutoAnalyzePolicy().isEmpty());
+
+        ArgumentCaptor<ModifyTablePropertyOperationLog> logs =
+                ArgumentCaptor.forClass(ModifyTablePropertyOperationLog.class);
+        Mockito.verify(mockEditLog, Mockito.times(2)).logModifyTableProperties(logs.capture());
+        Assertions.assertEquals(enable, logs.getAllValues().get(0).getProperties());
+        Assertions.assertEquals(reset, logs.getValue().getProperties());
+        Mockito.verifyNoInteractions(metadata, mockRefreshManager);
+    }
+
+    private static AddColumnOp addColumn(ColumnPath path, ColumnPosition position) {
+        AddColumnOp op = new AddColumnOp(null, path, position, null, null);
+        op.setColumn(nullableIntColumn(path.getLeafName()));
+        return op;
+    }
+
+    private static ModifyColumnOp modifyColumn(ColumnPath path, ColumnPosition position) {
+        ModifyColumnOp op = new ModifyColumnOp(null, path, position, null, null);
+        op.setColumn(nullableIntColumn(path.getLeafName()));
+        return op;
     }
 
     // ==================== helpers ====================

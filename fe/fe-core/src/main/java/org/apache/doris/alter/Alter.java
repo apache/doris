@@ -48,7 +48,7 @@ import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
-import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVHookService;
@@ -65,23 +65,15 @@ import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropMaterializedViewCommand;
-import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
-import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionLikeOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterMultiPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
-import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
-import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
-import org.apache.doris.nereids.trees.plans.commands.info.DropBranchOp;
-import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFromIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionOp;
-import org.apache.doris.nereids.trees.plans.commands.info.DropTagOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnCommentOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyDistributionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTableCommentOp;
@@ -90,7 +82,6 @@ import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenamePartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameRollupOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameTableOp;
-import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
@@ -101,7 +92,6 @@ import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.ModifyCommentOperationLog;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableEngineOperationLog;
-import org.apache.doris.persist.ModifyTablePropertyOperationLog;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.policy.Policy;
 import org.apache.doris.policy.PolicyTypeEnum;
@@ -419,24 +409,6 @@ public class Alter {
         return needProcessOutsideTableLock;
     }
 
-    private void setExternalTableAutoAnalyzePolicy(ExternalTable table, List<AlterOp> alterOps) {
-        Preconditions.checkState(alterOps.size() == 1);
-        AlterOp alterOp = alterOps.get(0);
-        Preconditions.checkState(alterOp instanceof ModifyTablePropertiesOp);
-        Map<String, String> properties = alterOp.getProperties();
-        Preconditions.checkState(properties.size() == 1);
-        Preconditions.checkState(properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY));
-        String value = properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY);
-        Preconditions.checkState(PropertyAnalyzer.ENABLE_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value)
-                || PropertyAnalyzer.DISABLE_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value)
-                || PropertyAnalyzer.USE_CATALOG_AUTO_ANALYZE_POLICY.equalsIgnoreCase(value));
-        value = value.equalsIgnoreCase(PropertyAnalyzer.USE_CATALOG_AUTO_ANALYZE_POLICY) ? null : value;
-        table.getCatalog().setAutoAnalyzePolicy(table.getDatabase().getFullName(), table.getName(), value);
-        ModifyTablePropertyOperationLog info = new ModifyTablePropertyOperationLog(table.getCatalog().getName(),
-                table.getDatabase().getFullName(), table.getName(), properties);
-        Env.getCurrentEnv().getEditLog().logModifyTableProperties(info);
-    }
-
     /**
      * Whether every clause of the alter names the columns it is judged on, and every one of them has reached
      * the table. The columns are read under the table's read lock: a light change of another statement
@@ -450,63 +422,6 @@ public class Alter {
                     && op.hasReachedTheTable(olapTable));
         } finally {
             olapTable.readUnlock();
-        }
-    }
-
-    private void processAlterTableForExternalTable(
-            ExternalTable table, List<AlterOp> alterOps) throws UserException {
-        for (AlterOp alterOp : alterOps) {
-            if (alterOp instanceof ModifyTablePropertiesOp) {
-                Map<String, String> properties = alterOp.getProperties();
-                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)) {
-                    setExternalTableAutoAnalyzePolicy(table, alterOps);
-                } else {
-                    table.updateTableProperties(properties);
-                }
-            } else if (alterOp instanceof CreateOrReplaceBranchOp) {
-                table.createOrReplaceBranch(((CreateOrReplaceBranchOp) alterOp).getBranchInfo());
-            } else if (alterOp instanceof CreateOrReplaceTagOp) {
-                table.createOrReplaceTag(((CreateOrReplaceTagOp) alterOp).getTagInfo());
-            } else if (alterOp instanceof DropBranchOp) {
-                table.dropBranch(((DropBranchOp) alterOp).getDropBranchInfo());
-            } else if (alterOp instanceof DropTagOp) {
-                table.dropTag(((DropTagOp) alterOp).getDropTagInfo());
-            } else if (alterOp instanceof RenameTableOp) {
-                RenameTableOp renameTableOp = (RenameTableOp) alterOp;
-                table.getCatalog().getDbForDdl(table.getDbName())
-                        .renameTable(table.getName(), renameTableOp.getNewTableName());
-            } else if (alterOp instanceof AddColumnOp) {
-                AddColumnOp addColumn = (AddColumnOp) alterOp;
-                table.addColumn(addColumn.getColumnPath(), addColumn.getColumn(), addColumn.getColPos());
-            } else if (alterOp instanceof AddColumnsOp) {
-                AddColumnsOp addColumns = (AddColumnsOp) alterOp;
-                table.addColumns(addColumns.getColumns());
-            } else if (alterOp instanceof DropColumnOp) {
-                DropColumnOp dropColumn = (DropColumnOp) alterOp;
-                table.dropColumn(dropColumn.getColumnPath());
-            } else if (alterOp instanceof RenameColumnOp) {
-                RenameColumnOp columnRename = (RenameColumnOp) alterOp;
-                table.renameColumn(columnRename.getColumnPath(), columnRename.getNewColName());
-            } else if (alterOp instanceof ModifyColumnOp) {
-                ModifyColumnOp modifyColumn = (ModifyColumnOp) alterOp;
-                table.modifyColumn(
-                        modifyColumn.getColumnPath(), modifyColumn.getColumn(), modifyColumn.getColPos());
-            } else if (alterOp instanceof ModifyColumnCommentOp) {
-                ModifyColumnCommentOp modifyColumnComment = (ModifyColumnCommentOp) alterOp;
-                table.modifyColumnComment(
-                        modifyColumnComment.getColumnPath(), modifyColumnComment.getComment());
-            } else if (alterOp instanceof ReorderColumnsOp) {
-                ReorderColumnsOp reorderColumns = (ReorderColumnsOp) alterOp;
-                table.reorderColumns(reorderColumns.getColumnsByPos());
-            } else if (alterOp instanceof AddPartitionFieldOp) {
-                table.addPartitionField((AddPartitionFieldOp) alterOp);
-            } else if (alterOp instanceof DropPartitionFieldOp) {
-                table.dropPartitionField((DropPartitionFieldOp) alterOp);
-            } else if (alterOp instanceof ReplacePartitionFieldOp) {
-                table.replacePartitionField((ReplacePartitionFieldOp) alterOp);
-            } else {
-                throw new UserException("Invalid alter operations for external table: " + alterOps);
-            }
         }
     }
 
@@ -681,8 +596,7 @@ public class Alter {
                 processAlterExternalTable(command, (Table) tableIf, (Database) dbIf);
                 return;
             case PLUGIN_EXTERNAL_TABLE:
-                alterOps.addAll(command.getOps());
-                processAlterTableForExternalTable((ExternalTable) tableIf, alterOps);
+                ((PluginDrivenExternalTable) tableIf).alterTable(command.getOps());
                 return;
             default:
                 throw new DdlException("Do not support alter "
