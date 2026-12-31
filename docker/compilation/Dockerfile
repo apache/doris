@@ -81,13 +81,19 @@ ENV REPOSITORY_URL="https://doris-thirdparty-hk-1308700295.cos.ap-hongkong.myqcl
     # USE_AVX2=0
 
 # install ccache
-RUN wget https://doris-community-bj-1308700295.cos.ap-beijing.myqcloud.com/tools/ccache-4.8.tar.gz \
-    -q -O /tmp/ccache-4.8.tar.gz \
-    && cd /tmp/ && tar xzf ccache-4.8.tar.gz \
-    && cd ccache-4.8 \
+ARG CCACHE_VERSION=4.8
+ARG CCACHE_SHA256=ac4b01748fd59cfe07e070c34432b91bdd0fd8640e1e653a80b01d6a523186b0
+RUN wget https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}.tar.gz \
+    -nv -O /tmp/ccache-${CCACHE_VERSION}.tar.gz \
+    && echo "${CCACHE_SHA256}  /tmp/ccache-${CCACHE_VERSION}.tar.gz" | sha256sum --check --strict \
+    && cd /tmp/ && tar xzf ccache-${CCACHE_VERSION}.tar.gz \
+    && cd ccache-${CCACHE_VERSION} \
     && cmake -B _build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release . \
     && cmake --build _build --config Release -j 4 \
-    && cp _build/ccache /var/local/ldb-toolchain/bin/
+    && cp _build/ccache /var/local/ldb-toolchain/bin/ \
+    && cd / \
+    && rm -rf /tmp/ccache-${CCACHE_VERSION}.tar.gz /tmp/ccache-${CCACHE_VERSION} \
+    && ccache --version
 
 # disable auto enable ccache
 # and resolve curl error setting certificate verfiy location error
