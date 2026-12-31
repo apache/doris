@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -51,7 +52,8 @@ public:
     static TextAnalyzerPtr create_analyzer(const InvertedIndexAnalyzerConfig* config);
     static AnalyzerProviderPtr create_analyzer_provider(const InvertedIndexAnalyzerConfig* config,
                                                         std::string* resolved_name = nullptr,
-                                                        std::string* legacy_name = nullptr);
+                                                        std::string* legacy_name = nullptr,
+                                                        int64_t* resolved_policy_id = nullptr);
 
     // The terms of `text` with their positions, for callers that tokenize many values with one
     // stream and one batch. An empty term is dropped together with its position increment.
