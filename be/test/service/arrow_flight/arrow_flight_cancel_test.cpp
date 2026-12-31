@@ -270,7 +270,8 @@ struct FlightResultRpc {
 
 // This cancellation test constructs a legacy unsigned ticket without an FE.
 TEST_F(ArrowFlightCancelTest, RealFlightRpcCancellationCleansUpQuery) {
-    const auto previous_check = std::exchange(config::enable_arrow_flight_ticket_signature_check, false);
+    const auto previous_check =
+            std::exchange(config::enable_arrow_flight_ticket_signature_check, false);
     DEFER({ config::enable_arrow_flight_ticket_signature_check = previous_check; });
     FlightResultRpc rpc;
     ASSERT_NO_FATAL_FAILURE(rpc.start());
