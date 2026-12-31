@@ -190,8 +190,15 @@ void do_file_response(const std::string& file_path, HttpRequest* req,
 
         void* buf = mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
         md5.update(buf, file_size);
-        md5.digest();
+        const bool success = md5.digest();
         munmap(buf, file_size);
+
+        // Downloaders skip verification for an empty checksum to support older BEs.
+        if (!success) {
+            close(fd);
+            HttpChannel::send_error(req, HttpStatus::INTERNAL_SERVER_ERROR);
+            return;
+        }
 
         req->add_output_header(HttpHeaders::CONTENT_MD5, md5.hex().c_str());
     }
