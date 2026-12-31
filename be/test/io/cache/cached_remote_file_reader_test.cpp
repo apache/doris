@@ -15,8 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/uio.h>
+#endif
+
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -33,6 +42,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/file_factory.h"
 #include "io/fs/hdfs_file_reader.h"
+#include "io/fs/local_file_reader.h"
 #include "io/fs/read_ahead_io_resources.h"
 #include "io/fs/read_ahead_metrics.h"
 #include "io/fs/read_io_trace_test_util.h"
@@ -228,6 +238,31 @@ TEST_F(AsyncCachedRemoteFileReaderTest, sync_write_path_preserves_tablet_id) {
     const auto blocks = cache()->get_blocks_by_key(reader->_cache_hash);
     ASSERT_EQ(blocks.size(), 1);
     EXPECT_EQ(blocks.begin()->second->tablet_id(), 10086);
+}
+
+TEST_F(AsyncCachedRemoteFileReaderTest, metadata_lookup_preserves_direct_reader_ownership) {
+    create_cache("direct_reader_ownership");
+    // Seed the cache before enabling the genuine persistent direct reader.
+    auto seed = create_reader(open_remote_file());
+    const auto hash = seed->_cache_hash;
+    IOContext ctx;
+    ctx.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    std::string buffer(4096, '\0');
+    size_t count = 0;
+    ASSERT_TRUE(seed->read_at(0, Slice(buffer), &count, &ctx).ok());
+    seed.reset();
+
+    config::enable_read_cache_file_directly = true;
+    auto reader = create_reader(open_remote_file());
+    const auto paths = FileCacheFactory::instance()->get_cache_file_by_path(hash);
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_TRUE(fs::exists(paths[0]));
+
+    // The direct reader's persistent reference does not count as an active read.
+    // A metadata lookup must not clear its genuine ownership marker.
+    const auto summary = cache()->clear_file_cache_sync();
+    EXPECT_NE(summary.find("num_cells_to_delete=1"), std::string::npos);
+    EXPECT_FALSE(fs::exists(paths[0]));
 }
 
 TEST_F(AsyncCachedRemoteFileReaderTest, external_reader_normalizes_tablet_id_for_cache_writes) {
@@ -2089,6 +2124,34 @@ TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
 // original downloader/inflight/writeback semantics rather than pretending a cache hit is EMPTY.
 class AdaptiveCachedRemoteFileReaderTest : public AsyncCachedRemoteFileReaderTest {
 protected:
+    struct NonresidentReads {
+        SyncPoint::CallbackGuard guard;
+        NonresidentReads() {
+            auto* sync = SyncPoint::get_instance();
+            sync->set_call_back(
+                    "LocalFileReader::pread_nowait",
+                    [](auto&& args) {
+                        auto* ret = try_any_cast_ret<ssize_t>(args);
+                        ret->first = -EAGAIN;
+                        ret->second = true;
+                    },
+                    &guard);
+            sync->enable_processing();
+        }
+        ~NonresidentReads() { SyncPoint::get_instance()->disable_processing(); }
+    };
+
+    void mock_nowait_support(bool supported, SyncPoint::CallbackGuard* guard) {
+        SyncPoint::get_instance()->set_call_back(
+                "LocalFileReader::supports_read_cached",
+                [supported](auto&& args) {
+                    auto* ret = try_any_cast_ret<bool>(args);
+                    ret->first = supported;
+                    ret->second = true;
+                },
+                guard);
+    }
+
     void reset_adaptor() {
         auto& adaptor = cache()->io_adaptor();
         std::lock_guard lock(adaptor._mutex);
@@ -2249,6 +2312,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, cancelled_remote_probe_releases_permi
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, congested_path_does_not_bypass_healthy_path) {
+    NonresidentReads nonresident;
     create_cache("adaptive_healthy_path");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto healthy = external_reader(remote);
@@ -2266,6 +2330,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, congested_path_does_not_bypass_health
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, recovery_without_fast_history_uses_real_local_reads) {
+    NonresidentReads nonresident;
     create_cache("adaptive_recovery_probe");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2331,6 +2396,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, hdfs_full_hits_never_attempt_optional
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, local_full_hits_update_disk_cache_metrics_once) {
+    NonresidentReads nonresident;
     create_cache("adaptive_hit_metrics");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2373,6 +2439,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, local_full_hits_update_disk_cache_met
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, full_hit_bypass_preserves_cache_in_both_write_modes) {
+    NonresidentReads nonresident;
     create_cache("adaptive_full_hit");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2462,7 +2529,739 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, no_write_cold_miss_stays_exact_with_a
     EXPECT_TRUE(cache()->get_blocks_by_key(reader->_cache_hash).empty());
 }
 
+TEST_F(AdaptiveCachedRemoteFileReaderTest, recovery_completed_after_coverage_skips_resident_read) {
+    create_cache("adaptive_recovery_coverage");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(128 * 1024, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &context).ok());
+    ASSERT_EQ(count, expected.size());
+    auto block = cache()->get_blocks_by_key(reader->_cache_hash).at(0);
+    const size_t old_size = block->range().size();
+    ASSERT_GE(old_size, expected.size());
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+
+    // The loader can reconcile a recovered block after the all-hit lookup has pinned it.
+    // Simulate this ordering on the existing route-decision seam.
+    cache()->_async_open_done = false;
+    Defer restore_ready {[&] { cache()->_async_open_done = true; }};
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard recovery_guard;
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard read_guard;
+    size_t recoveries = 0;
+    size_t resident_reads = 0;
+    sync->set_call_back(
+            "FileCacheIOAdaptor::select:now_us",
+            [&](auto&&) {
+                ++recoveries;
+                std::lock_guard lock(cache()->_mutex);
+                cache()->reset_range(reader->_cache_hash, 0, old_size, 64 * 1024, lock);
+                cache()->_async_open_done = true;
+            },
+            &recovery_guard);
+    mock_nowait_support(true, &capability_guard);
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++resident_reads;
+                auto fd = try_any_cast<int>(args[0]);
+                auto* data = try_any_cast<char*>(args[1]);
+                auto size = try_any_cast<size_t>(args[2]);
+                auto offset = try_any_cast<size_t>(args[3]);
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = ::pread(fd, data, size, static_cast<off_t>(offset));
+                ret->second = true;
+            },
+            &read_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    const auto before = remote->read_count();
+    FileCacheStatistics stats;
+    context.file_cache_stats = &stats;
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+    EXPECT_EQ(recoveries, 1);
+    EXPECT_EQ(block->range().size(), 64 * 1024);
+    EXPECT_EQ(resident_reads, 0);
+    EXPECT_EQ(remote->read_count(), before + 1);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(stats.bytes_read_from_remote, expected.size());
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, fd_cache_disabled_or_full_skips_speculative_open) {
+    create_cache("adaptive_fd_disabled");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &context).ok());
+    ASSERT_EQ(count, expected.size());
+    std::string sibling(expected.size(), 0);
+    ASSERT_TRUE(reader->read_at(1_mb, Slice(sibling), &count, &context).ok());
+    ASSERT_TRUE(reader->read_at(1_mb, Slice(sibling), &count, &context).ok());
+    ASSERT_TRUE(FDCache::instance()->contains_file_reader({reader->_cache_hash, 1_mb}));
+    const auto target_key = std::make_pair(reader->_cache_hash, size_t(0));
+    FDCache::instance()->remove_file_reader(target_key);
+    ASSERT_FALSE(FDCache::instance()->contains_file_reader(target_key));
+    const auto full_limit = static_cast<int64_t>(FDCache::instance()->file_reader_cache_size());
+    ASSERT_GT(full_limit, 0);
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard open_guard;
+    mock_nowait_support(true, &capability_guard);
+    size_t opens = 0;
+    sync->set_call_back(
+            "LocalFileSystem::open_file_impl",
+            [&](auto&& args) {
+                ++opens;
+                auto* ret = try_any_cast_ret<Status>(args);
+                ret->second = true;
+            },
+            &open_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    const auto before = remote->read_count();
+    FileCacheStatistics stats;
+    context.file_cache_stats = &stats;
+    for (int64_t limit : {int64_t(0), full_limit}) {
+        ASSERT_TRUE(set_fd_limit(limit).ok());
+        std::string actual(expected.size(), '\xff');
+        ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+        EXPECT_EQ(count, expected.size());
+        EXPECT_EQ(actual, expected);
+    }
+    EXPECT_EQ(opens, 0);
+    EXPECT_EQ(remote->read_count(), before + 2);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, speculative_fd_respects_resize_and_unlink) {
+    create_cache("adaptive_fd_resize");
+    auto reader = external_reader(open_remote_file());
+    const auto hash = reader->_cache_hash;
+    auto* fds = FDCache::instance();
+    std::string buffer(4096, 0);
+    size_t count = 0;
+    IOContext ctx;
+    ctx.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    ASSERT_TRUE(reader->read_at(0, Slice(buffer), &count, &ctx).ok());
+    ASSERT_TRUE(reader->read_at(1_mb, Slice(buffer), &count, &ctx).ok());
+    ASSERT_TRUE(reader->read_at(1_mb, Slice(buffer), &count, &ctx).ok());
+    fds->remove_file_reader({hash, 0});
+    ASSERT_TRUE(fds->contains_file_reader({hash, 1_mb}));
+    ASSERT_EQ(fds->file_reader_cache_size(), 1);
+
+    reset_adaptor();
+    seed_slow_disk();
+    ctx.enable_file_cache_io_adaptor = true;
+    NonresidentReads miss;
+    SyncPoint::CallbackGuard capability;
+    mock_nowait_support(true, &capability);
+    {
+        // Shrink after the optimistic room check, while the actual open is in progress.
+        SyncPoint::CallbackGuard shrink;
+        SyncPoint::get_instance()->set_call_back(
+                "LocalFileSystem::open_file_impl",
+                [&](auto&&) { EXPECT_TRUE(set_fd_limit(1).ok()); }, &shrink);
+        ASSERT_TRUE(reader->read_at(0, Slice(buffer), &count, &ctx).ok());
+        EXPECT_TRUE(fds->contains_file_reader({hash, 1_mb}));
+        EXPECT_FALSE(fds->contains_file_reader({hash, 0}));
+    }
+
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    ASSERT_TRUE(reader->read_at(0, Slice(buffer), &count, &ctx).ok());
+    std::weak_ptr<FileReader> opened = fds->get_file_reader({hash, 0});
+    ASSERT_FALSE(opened.expired());
+    const auto path = cache()->get_blocks_by_key(hash).at(0)->get_cache_file();
+    ASSERT_TRUE(fs::exists(path));
+    ASSERT_TRUE(set_fd_limit(0).ok());
+    cache()->remove_if_cached(hash);
+    EXPECT_FALSE(fs::exists(path));
+    EXPECT_TRUE(opened.expired());
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    EXPECT_EQ(fds->get_file_reader({hash, 0}), nullptr);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, metadata_lookup_does_not_unpin_speculative_open) {
+    create_cache("adaptive_metadata_lookup");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    const auto hash = reader->_cache_hash;
+    const AccessKeyAndOffset fd_key {hash, 0};
+    auto* fds = FDCache::instance();
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext ctx;
+    ctx.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &ctx).ok());
+    ASSERT_EQ(count, expected.size());
+    fds->remove_file_reader(fd_key);
+
+    // The real metadata caller retains only paths, not FileBlockSPtrs that would
+    // artificially pin the request's block during the clear.
+    const auto paths = FileCacheFactory::instance()->get_cache_file_by_path(hash);
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_TRUE(fs::exists(paths[0]));
+    reset_adaptor();
+    seed_slow_disk();
+    ctx.enable_file_cache_io_adaptor = true;
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability;
+    mock_nowait_support(true, &capability);
+    SyncPoint::CallbackGuard open_guard;
+    SyncPoint::CallbackGuard read_guard;
+    size_t opens = 0;
+    size_t attempts = 0;
+    std::weak_ptr<FileReader> opened;
+    sync->set_call_back(
+            "LocalFileSystem::open_file_impl",
+            [&](auto&&) {
+                if (++opens == 1) {
+                    // The active covered read must be pinned even after the clear
+                    // drops queued LRU references, and before its descriptor is admitted.
+                    const auto summary = cache()->clear_file_cache_sync();
+                    EXPECT_NE(summary.find("num_cells_wait_recycle=1"), std::string::npos);
+                    EXPECT_TRUE(fs::exists(paths[0]));
+                }
+            },
+            &open_guard);
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++attempts;
+                opened = fds->get_file_reader(fd_key);
+                EXPECT_FALSE(opened.expired());
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = -EAGAIN;
+                ret->second = true;
+            },
+            &read_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    const auto before = remote->read_count();
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &ctx).ok());
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(remote->read_count(), before + 1);
+    EXPECT_EQ(remote->last_offset(), 0);
+    EXPECT_EQ(remote->last_size(), expected.size());
+
+    // The clear can finish after the covered request releases its reference.
+    // The background recycler may have already queued or completed this removal.
+    cache()->clear_file_cache_sync();
+    for (int i = 0; i < 5000 && (fs::exists(paths[0]) || !opened.expired()); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(fs::exists(paths[0]));
+    EXPECT_TRUE(opened.expired());
+    EXPECT_FALSE(fds->contains_file_reader(fd_key));
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, unsupported_nowait_skips_local_open) {
+    create_cache("adaptive_unsupported_nowait");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &context).ok());
+    ASSERT_EQ(count, expected.size());
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+    const auto fd_key = std::make_pair(reader->_cache_hash, size_t(0));
+    FDCache::instance()->remove_file_reader(fd_key);
+    ASSERT_FALSE(FDCache::instance()->contains_file_reader(fd_key));
+
+    size_t open_attempts = 0;
+    size_t nowait_attempts = 0;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard open_guard;
+    SyncPoint::CallbackGuard read_guard;
+    mock_nowait_support(false, &capability_guard);
+    sync->set_call_back(
+            "LocalFileSystem::open_file_impl",
+            [&](auto&& args) {
+                ++open_attempts;
+                auto* ret = try_any_cast_ret<Status>(args);
+                ret->second = true;
+            },
+            &open_guard);
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++nowait_attempts;
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = -1;
+                ret->second = true;
+            },
+            &read_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    FileCacheStatistics stats;
+    context.file_cache_stats = &stats;
+    const auto before = remote->read_count();
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(remote->read_count(), before + 1);
+    EXPECT_EQ(open_attempts, 0);
+    EXPECT_EQ(nowait_attempts, 0);
+    EXPECT_FALSE(FDCache::instance()->contains_file_reader(fd_key));
+    EXPECT_EQ(stats.io_adaptor_bypass_count, 1);
+    EXPECT_EQ(stats.bytes_read_from_remote, count);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest,
+       missing_nowait_cache_file_skips_repeated_optional_opens) {
+    create_cache("adaptive_missing_nowait_file");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    std::string warm(1_mb + expected.size(), '\0');
+    ASSERT_TRUE(reader->read_at(0, Slice(warm), &count, &context).ok());
+    ASSERT_EQ(count, warm.size());
+    expected = warm.substr(0, expected.size());
+    auto blocks = cache()->get_blocks_by_key(reader->_cache_hash);
+    ASSERT_EQ(blocks.size(), 2);
+    auto block = blocks.at(0);
+    auto healthy = blocks.at(1_mb);
+    FDCache::instance()->remove_file_reader(std::make_pair(reader->_cache_hash, size_t(0)));
+    std::error_code error;
+    ASSERT_TRUE(fs::remove(block->get_cache_file(), error));
+    ASSERT_FALSE(error);
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    mock_nowait_support(true, &capability_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    size_t open_attempts = 0;
+    const auto before = remote->read_count();
+    {
+        SyncPoint::CallbackGuard open_guard;
+        sync->set_call_back(
+                "LocalFileSystem::open_file_impl",
+                [&](auto&& args) {
+                    ++open_attempts;
+                    auto* ret = try_any_cast_ret<Status>(args);
+                    ret->first = Status::NotFound("missing cache block");
+                    ret->second = true;
+                },
+                &open_guard);
+        for (size_t i = 0; i < 2; ++i) {
+            FileCacheStatistics stats;
+            context.file_cache_stats = &stats;
+            std::string actual(expected.size(), '\xff');
+            ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+            EXPECT_EQ(actual, expected);
+            EXPECT_EQ(count, expected.size());
+            EXPECT_EQ(remote->read_count(), before + i + 1);
+            EXPECT_EQ(stats.io_adaptor_bypass_count, 1);
+            EXPECT_EQ(open_attempts, 5);
+            EXPECT_FALSE(cache()->is_block_deleting(block));
+        }
+    }
+    // The hint belongs only to the missing block, not the hash or normal cache policy.
+    EXPECT_FALSE(cache()->is_block_deleting(healthy));
+    EXPECT_TRUE(fs::exists(healthy->get_cache_file()));
+    EXPECT_EQ(cache()->get_blocks_by_key(reader->_cache_hash).at(0), block);
+    SyncPoint::CallbackGuard read_guard;
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [](auto&& args) {
+                auto fd = try_any_cast<int>(args[0]);
+                auto* data = try_any_cast<char*>(args[1]);
+                auto size = try_any_cast<size_t>(args[2]);
+                auto offset = try_any_cast<size_t>(args[3]);
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = ::pread(fd, data, size, static_cast<off_t>(offset));
+                ret->second = true;
+            },
+            &read_guard);
+    FileCacheStatistics healthy_stats;
+    context.file_cache_stats = &healthy_stats;
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(1_mb, Slice(actual), &count, &context).ok());
+    EXPECT_EQ(actual, warm.substr(1_mb, expected.size()));
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(remote->read_count(), before + 2);
+    EXPECT_EQ(healthy_stats.io_adaptor_local_reads, 1);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, nowait_legacy_open_error_does_not_invalidate_cache) {
+    create_cache("adaptive_nowait_legacy_error");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &context).ok());
+    auto blocks = cache()->get_blocks_by_key(reader->_cache_hash);
+    ASSERT_EQ(blocks.size(), 1);
+    auto block = blocks.begin()->second;
+    FDCache::instance()->remove_file_reader(std::make_pair(reader->_cache_hash, size_t(0)));
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+    size_t open_attempts = 0;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard open_guard;
+    mock_nowait_support(true, &capability_guard);
+    sync->set_call_back(
+            "LocalFileSystem::open_file_impl",
+            [&](auto&& args) {
+                auto* ret = try_any_cast_ret<Status>(args);
+                ++open_attempts;
+                ret->first = open_attempts % 5 == 2 ? Status::IOError("legacy alias unreadable")
+                                                    : Status::NotFound("alias missing");
+                ret->second = true;
+            },
+            &open_guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    const auto before = remote->read_count();
+    for (size_t i = 0; i < 2; ++i) {
+        FileCacheStatistics stats;
+        context.file_cache_stats = &stats;
+        std::string actual(expected.size(), '\xff');
+        ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(count, expected.size());
+        EXPECT_EQ(remote->read_count(), before + i + 1);
+        EXPECT_EQ(open_attempts, 5 * (i + 1));
+        EXPECT_EQ(stats.io_adaptor_bypass_count, 1);
+        EXPECT_FALSE(cache()->is_block_deleting(block));
+        EXPECT_TRUE(fs::exists(block->get_cache_file()));
+    }
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_switch_toggles_cross_block_hit_on_same_reader) {
+    create_cache("adaptive_resident_hit");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    constexpr size_t offset = 1_mb - 17;
+    std::string expected(64 * 1024, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(offset, Slice(expected), &count, &context).ok());
+    ASSERT_EQ(count, expected.size());
+    reset_adaptor();
+    seed_slow_disk();
+    context.enable_file_cache_io_adaptor = true;
+
+    // Supply the actual bytes from each cached file, without making the test depend on
+    // Linux page residency or NOWAIT support on the test host.
+    size_t resident_reads = 0;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard guard;
+    mock_nowait_support(true, &capability_guard);
+    sync_point->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++resident_reads;
+                auto fd = try_any_cast<int>(args[0]);
+                auto* data = try_any_cast<char*>(args[1]);
+                auto size = try_any_cast<size_t>(args[2]);
+                auto file_offset = try_any_cast<size_t>(args[3]);
+                EXPECT_EQ(file_offset, resident_reads == 1 ? 1_mb - 17 : 0);
+                EXPECT_EQ(size, resident_reads == 1 ? 17 : expected.size() - 17);
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = ::pread(fd, data, size, static_cast<off_t>(file_offset));
+                ret->second = true;
+            },
+            &guard);
+    sync_point->enable_processing();
+    Defer cleanup {[&] { sync_point->disable_processing(); }};
+    // With only resident reads disabled, the same adaptor/reader must issue the original GET.
+    const char* key = "enable_file_cache_io_adaptor_resident_read";
+    const bool previous_setting = config::get_enable_file_cache_io_adaptor_resident_read();
+    Defer restore {[&] {
+        EXPECT_TRUE(config::set_config(key, previous_setting ? "true" : "false", false).ok());
+    }};
+    ASSERT_TRUE(config::set_config(key, "false", false).ok());
+    const auto before_disabled = remote->read_count();
+    FileCacheStatistics disabled;
+    context.file_cache_stats = &disabled;
+    std::string disabled_result(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(offset, Slice(disabled_result), &count, &context).ok());
+    EXPECT_EQ(disabled_result, expected);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(remote->read_count(), before_disabled + 1);
+    EXPECT_EQ(remote->last_offset(), offset);
+    EXPECT_EQ(remote->last_size(), expected.size());
+    EXPECT_EQ(resident_reads, 0);
+    EXPECT_EQ(disabled.io_adaptor_bypass_count, 1);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_attempts, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_full_hits, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_discarded_bytes, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_time_ns, 0);
+
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
+    const auto previous_reads = remote->read_count();
+    const auto disk_reads = cache()->_num_read_blocks->get_value();
+    const auto disk_hits = cache()->_num_hit_blocks->get_value();
+    const auto bucket = FileCacheIOAdaptor::bucket_index(expected.size());
+    auto& adaptor = cache()->io_adaptor();
+    const auto local_average = adaptor._buckets[bucket].local.average();
+    const auto remote_average = adaptor._buckets[bucket].remote.average();
+    FileCacheStatistics stats;
+    context.file_cache_stats = &stats;
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(offset, Slice(actual), &count, &context).ok());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(resident_reads, 2);
+    EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_full_hits, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_discarded_bytes, 0);
+    EXPECT_GT(stats.io_adaptor_resident_read_time_ns, 0);
+    EXPECT_EQ(stats.local_io_timer, stats.io_adaptor_resident_read_time_ns);
+    EXPECT_EQ(remote->read_count(), previous_reads);
+    EXPECT_EQ(cache()->_num_read_blocks->get_value(), disk_reads + 2);
+    EXPECT_EQ(cache()->_num_hit_blocks->get_value(), disk_hits + 2);
+    EXPECT_EQ(stats.io_adaptor_bypass_count, 0);
+    EXPECT_EQ(stats.io_adaptor_local_reads, 1);
+    EXPECT_EQ(stats.bytes_read_from_local, expected.size());
+    EXPECT_EQ(stats.bytes_read_from_remote, 0);
+    EXPECT_EQ(stats.bytes_write_into_cache, 0);
+    EXPECT_EQ(adaptor._buckets[bucket].local.average(), local_average);
+    EXPECT_EQ(adaptor._buckets[bucket].remote.average(), remote_average);
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, incomplete_resident_read_retries_entire_remote_range) {
+    create_cache("adaptive_resident_fallback");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    constexpr size_t offset = 1_mb - 17;
+    std::string expected(64 * 1024, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(offset, Slice(expected), &count, &context).ok());
+    ASSERT_EQ(count, expected.size());
+    context.enable_file_cache_io_adaptor = true;
+    for (ssize_t short_result : {ssize_t(-EAGAIN), ssize_t(0), ssize_t(3)}) {
+        reset_adaptor();
+        seed_slow_disk();
+        size_t resident_reads = 0;
+        auto* sync = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard capability_guard;
+        SyncPoint::CallbackGuard guard;
+        mock_nowait_support(true, &capability_guard);
+        sync->set_call_back(
+                "LocalFileReader::pread_nowait",
+                [&](auto&& args) {
+                    // Poison even the first (successful) block to prove the remote request
+                    // overwrites the entire buffer, not just the failed suffix.
+                    ++resident_reads;
+                    auto* data = try_any_cast<char*>(args[1]);
+                    auto size = try_any_cast<size_t>(args[2]);
+                    memset(data, 'X', size);
+                    auto* ret = try_any_cast_ret<ssize_t>(args);
+                    ret->first = resident_reads == 1 ? static_cast<ssize_t>(size) : short_result;
+                    ret->second = true;
+                },
+                &guard);
+        sync->enable_processing();
+        Defer cleanup {[&] { sync->disable_processing(); }};
+        FileCacheStatistics stats;
+        context.file_cache_stats = &stats;
+        std::string actual(expected.size(), '\xff');
+        const auto before = remote->read_count();
+        const auto disk_reads = cache()->_num_read_blocks->get_value();
+        const auto disk_hits = cache()->_num_hit_blocks->get_value();
+        ASSERT_TRUE(reader->read_at(offset, Slice(actual), &count, &context).ok());
+        EXPECT_EQ(resident_reads, 2);
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(count, expected.size());
+        EXPECT_EQ(remote->read_count(), before + 1);
+        EXPECT_EQ(cache()->_num_read_blocks->get_value(), disk_reads);
+        EXPECT_EQ(cache()->_num_hit_blocks->get_value(), disk_hits);
+        EXPECT_EQ(remote->last_offset(), offset);
+        EXPECT_EQ(remote->last_size(), count);
+        EXPECT_EQ(stats.io_adaptor_bypass_count, 1);
+        EXPECT_EQ(stats.io_adaptor_local_reads, 0);
+        EXPECT_EQ(stats.io_adaptor_local_time_ns, 0);
+        EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 1);
+        EXPECT_EQ(stats.io_adaptor_resident_read_full_hits, 0);
+        EXPECT_EQ(stats.io_adaptor_resident_read_discarded_bytes, short_result > 0 ? 20 : 17);
+        EXPECT_GT(stats.io_adaptor_resident_read_time_ns, 0);
+        EXPECT_EQ(stats.local_io_timer, stats.io_adaptor_resident_read_time_ns);
+        EXPECT_EQ(stats.bytes_read_from_local, 0);
+        EXPECT_EQ(stats.bytes_read_from_remote, count);
+        EXPECT_EQ(stats.bytes_write_into_cache, 0);
+    }
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, nowait_unsupported_is_remembered_only_by_that_reader) {
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    ssize_t next_result = 0;
+    size_t calls = 0;
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++calls;
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = next_result;
+                ret->second = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    std::string data(8, '\0');
+    for (ssize_t unsupported : {-EOPNOTSUPP, -ENOSYS}) {
+        auto first = open_remote_file();
+        auto second = open_remote_file();
+        ASSERT_TRUE(first && second);
+        const auto before = calls;
+        next_result = unsupported;
+        EXPECT_EQ(first->try_read_cached(0, Slice(data)), 0);
+        EXPECT_EQ(calls, before + 1);
+        next_result = data.size();
+        EXPECT_EQ(first->try_read_cached(0, Slice(data)), 0);
+        EXPECT_EQ(calls, before + 1);
+        // A separate open of the same file stays eligible, even after transient failures.
+        for (ssize_t transient : {-EAGAIN, -EINTR, -EINVAL, 0, 3}) {
+            next_result = transient;
+            EXPECT_EQ(second->try_read_cached(0, Slice(data)), transient > 0 ? 3 : 0);
+        }
+        next_result = data.size();
+        EXPECT_EQ(second->try_read_cached(0, Slice(data)), data.size());
+        EXPECT_EQ(calls, before + 7);
+    }
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, real_nowait_reads_warmed_file_when_supported) {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+    auto reader = open_remote_file();
+    // An ASAN interceptor can exist even when the actual libc symbol does not.
+    void* libc = ::dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    Defer close_libc {[&] {
+        if (libc) {
+            ::dlclose(libc);
+        }
+    }};
+    const auto preadv2_fn =
+            reinterpret_cast<decltype(&::preadv2)>(libc ? ::dlsym(libc, "preadv2") : nullptr);
+    ASSERT_EQ(LocalFileReader::supports_read_cached(), preadv2_fn != nullptr);
+    if (!preadv2_fn) {
+        std::string actual(64, '\xff');
+        EXPECT_EQ(reader->try_read_cached(0, Slice(actual)), 0);
+        EXPECT_EQ(actual, std::string(64, '\xff'));
+        return;
+    }
+    const int fd = ::open(tmp_file.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    Defer close_fd {[&] { ::close(fd); }};
+    constexpr size_t offset = 1_mb - 17;
+    std::string expected(64, '\0');
+    ASSERT_EQ(::pread(fd, expected.data(), expected.size(), offset), expected.size());
+    ASSERT_EQ(expected, std::string(17, '0') + std::string(47, '1'));
+    std::string independent(expected.size(), '\0');
+    struct iovec iov {
+        independent.data(), independent.size()
+    };
+    const auto control = preadv2_fn(fd, &iov, 1, offset, RWF_NOWAIT);
+    if (control != static_cast<ssize_t>(expected.size())) {
+        GTEST_SKIP() << "Independent NOWAIT read did not return a complete resident range";
+    }
+    ASSERT_EQ(independent, expected);
+    ASSERT_TRUE(LocalFileReader::supports_read_cached());
+    std::string actual(expected.size(), '\xff');
+    ASSERT_EQ(reader->try_read_cached(offset, Slice(actual)), actual.size());
+    EXPECT_EQ(actual, expected);
+#else
+    GTEST_SKIP() << "RWF_NOWAIT is unavailable on this build";
+#endif
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_range_does_not_consume_remote_probe) {
+    create_cache("adaptive_resident_probe");
+    auto remote = std::make_shared<CountingFileReader>(open_remote_file());
+    auto reader = external_reader(remote);
+    std::string expected(4096, '\0');
+    size_t count = 0;
+    IOContext context;
+    context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
+    ASSERT_TRUE(reader->read_at(0, Slice(expected), &count, &context).ok());
+    context.enable_file_cache_io_adaptor = true;
+    reset_adaptor();
+    auto& adaptor = cache()->io_adaptor();
+    for (int i = 0; i < 50; ++i) {
+        adaptor.record_local(expected.size(), 6000);
+        adaptor.record_remote(expected.size(), 10000);
+    }
+    adaptor._requests_since_probe = 63;
+    size_t resident_reads = 0;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard capability_guard;
+    SyncPoint::CallbackGuard guard;
+    mock_nowait_support(true, &capability_guard);
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++resident_reads;
+                auto fd = try_any_cast<int>(args[0]);
+                auto* data = try_any_cast<char*>(args[1]);
+                auto size = try_any_cast<size_t>(args[2]);
+                auto offset = try_any_cast<size_t>(args[3]);
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = ::pread(fd, data, size, static_cast<off_t>(offset));
+                ret->second = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    FileCacheStatistics stats;
+    context.file_cache_stats = &stats;
+    const auto before = remote->read_count();
+    std::string actual(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(resident_reads, 0);
+    EXPECT_EQ(remote->read_count(), before + 1);
+    EXPECT_EQ(stats.io_adaptor_remote_probes, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 0);
+    EXPECT_EQ(stats.bytes_read_from_remote, count);
+    EXPECT_FALSE(adaptor._probe_inflight);
+    EXPECT_EQ(adaptor._requests_since_probe, 0);
+}
+
 TEST_F(AdaptiveCachedRemoteFileReaderTest, cross_block_and_eof_ranges_match_on_both_routes) {
+    NonresidentReads nonresident;
     create_cache("adaptive_read_ranges");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2533,6 +3332,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, disabled_and_metadata_reads_preserve_
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, query_override_does_not_change_other_readers) {
+    NonresidentReads nonresident;
     create_cache("adaptive_query_override");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2591,6 +3391,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, real_remote_misses_train_only_enabled
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest,
        remote_failure_disables_only_optional_reads_on_that_reader) {
+    NonresidentReads nonresident;
     create_cache("adaptive_remote_failure");
     auto seed_reader = external_reader(open_remote_file());
     std::string expected(64 * 1024, '\0');
@@ -2696,6 +3497,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, full_hits_keep_hot_blocks_recent_with
 }
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, cancellation_does_not_fall_back_or_rewrite_cache) {
+    NonresidentReads nonresident;
     create_cache("adaptive_cancelled");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2873,6 +3675,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest,
 // Opt-in end-to-end cache-path benchmark. Injected service times model a congested cache disk;
 // the measured wall times are a controlled local experiment, not a production query forecast.
 TEST_F(AdaptiveCachedRemoteFileReaderTest, DISABLED_latency_controlled_benchmark) {
+    NonresidentReads nonresident;
     create_cache("adaptive_latency_benchmark");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);

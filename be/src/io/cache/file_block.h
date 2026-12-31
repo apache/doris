@@ -108,6 +108,7 @@ public:
 
     // read data from cache file
     [[nodiscard]] Status read(Slice buffer, size_t read_offset);
+    [[nodiscard]] size_t try_read_cached(Slice buffer, size_t read_offset);
     [[nodiscard]] Status read_to_iobuf(butil::IOBuf* out, size_t read_offset, size_t bytes_req,
                                        size_t* bytes_read);
 
@@ -194,6 +195,9 @@ private:
     FileCacheKey _key;
     size_t _downloaded_size {0};
     bool _is_deleting {false};
+    // Advisory for optional NOWAIT reads only: this instance's cache file was not found under
+    // any supported name. Normal reads, probes and their existing repair policy ignore this bit.
+    std::atomic<bool> _nowait_paths_missing {false};
 
     FileBlockCell* cell {nullptr};
 };

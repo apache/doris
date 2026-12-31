@@ -94,6 +94,10 @@ struct FileCacheProfileReporter {
     RuntimeProfile::Counter* io_adaptor_lookup_time_ns = nullptr;
     RuntimeProfile::Counter* io_adaptor_local_reads = nullptr;
     RuntimeProfile::Counter* io_adaptor_local_time_ns = nullptr;
+    RuntimeProfile::Counter* io_adaptor_resident_read_attempts = nullptr;
+    RuntimeProfile::Counter* io_adaptor_resident_read_full_hits = nullptr;
+    RuntimeProfile::Counter* io_adaptor_resident_read_discarded_bytes = nullptr;
+    RuntimeProfile::Counter* io_adaptor_resident_read_time_ns = nullptr;
     RuntimeProfile::Counter* io_adaptor_bypass_count = nullptr;
     RuntimeProfile::Counter* io_adaptor_bypass_bytes = nullptr;
     RuntimeProfile::Counter* io_adaptor_remote_bytes = nullptr;

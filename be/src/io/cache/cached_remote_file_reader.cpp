@@ -176,7 +176,8 @@ void CachedRemoteFileReader::_init_doris_table_cache() {
     _cache = FileCacheFactory::instance()->get_by_path(_cache_hash);
     if (_can_read_cache_file_directly()) {
         // this is designed for and test in doris table, external table need extra tests
-        _cache_file_readers = _cache->get_blocks_by_key(_cache_hash);
+        _cache_file_readers =
+                _cache->get_blocks_by_key(_cache_hash, /*owned_by_cached_reader=*/true);
     }
 }
 
@@ -1393,20 +1394,42 @@ namespace {
 // the normal planner when any block fails, preserving its cache-repair and remote fallback.
 bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& hash,
                                 const FileBlocks& blocks, size_t offset, Slice result,
-                                ReadStatistics& stats) {
+                                ReadStatistics& stats, bool nowait = false) {
     const auto bytes_req = result.size;
     const auto local_start = MonotonicNanos();
-    ++stats.io_adaptor_local_reads;
+    // One attempt per covered request. A single duration includes any FD lookup/open
+    // but stops before remote fallback. Only complete resident hits count as local reads.
+    size_t copied = 0;
+    if (nowait) {
+        ++stats.io_adaptor_resident_read_attempts;
+    } else {
+        ++stats.io_adaptor_local_reads;
+    }
     Defer local_timer {[&] {
         const auto elapsed = MonotonicNanos() - local_start;
-        stats.io_adaptor_local_time_ns += elapsed;
+        if (nowait) {
+            stats.io_adaptor_resident_read_time_ns += elapsed;
+        }
+        if (!nowait || copied == bytes_req) {
+            stats.io_adaptor_local_time_ns += elapsed;
+        }
         stats.local_read_timer += elapsed;
     }};
     for (const auto& block : blocks) {
         const auto left = std::max(offset, block->range().left);
         const auto right = std::min(offset + bytes_req - 1, block->range().right);
-        Status status = block->read(Slice(result.data + left - offset, right - left + 1),
-                                    left - block->range().left);
+        const Slice part(result.data + (left - offset), right - left + 1);
+        const auto block_offset = left - block->range().left;
+        if (nowait) {
+            const size_t n = block->try_read_cached(part, block_offset);
+            copied += n;
+            if (n != part.size) {
+                stats.io_adaptor_resident_read_discarded_bytes += copied;
+                return false;
+            }
+            continue;
+        }
+        Status status = block->read(part, block_offset);
         if (!status.ok()) {
             // Concurrent eviction can remove a previously downloaded file. The ordinary path
             // already handles self-healing and remote fallback, so retry the full request there.
@@ -1416,8 +1439,12 @@ bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& has
             return false;
         }
     }
-    const auto elapsed = MonotonicNanos() - local_start;
-    cache->io_adaptor().record_local(bytes_req, elapsed / 1000);
+    if (nowait) {
+        ++stats.io_adaptor_local_reads;
+        ++stats.io_adaptor_resident_read_full_hits;
+    } else {
+        cache->io_adaptor().record_local(bytes_req, (MonotonicNanos() - local_start) / 1000);
+    }
     return true;
 }
 
@@ -1481,6 +1508,9 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
         fully_covered_by_inflight_buffers(_cache, _cache_hash, offset, bytes_req)) {
         return Status::OK();
     }
+    // Recovery can reconcile a DOWNLOADED block after the coverage lookup. Only
+    // use the speculative resident path when recovery had already completed.
+    const bool cache_recovered = _cache->get_async_open_success();
     FileBlocks blocks;
     bool fully_covered = false;
     CacheContext context(io_ctx);
@@ -1508,6 +1538,19 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
     stats.io_adaptor_local_probes += decision.local_probe;
     stats.io_adaptor_remote_probes += decision.remote_probe;
     if (decision.read_remote()) {
+        // A complete resident read can avoid an ordinary remote bypass, but it must not
+        // consume a scheduled remote probe or bias the normal local latency samples.
+        if (cache_recovered && !decision.is_probe() &&
+            config::get_enable_file_cache_io_adaptor_resident_read() &&
+            read_adaptor_cached_blocks(_cache, _cache_hash, blocks, offset,
+                                       Slice(result.data, bytes_req), stats, true)) {
+            _cache->record_query_cache_hit(blocks);
+            sources.local_bytes += bytes_req;
+            *bytes_read = bytes_req;
+            *handled = true;
+            return Status::OK();
+        }
+        // A failed or partial resident read is overwritten by the entire remote request.
         // Requested and returned bytes differ for failed/short reads recovered from local cache.
         ++stats.io_adaptor_bypass_count;
         stats.io_adaptor_bypass_bytes += bytes_req;
@@ -1782,6 +1825,11 @@ void CachedRemoteFileReader::_update_stats(const ReadStatistics& read_stats,
     statis->io_adaptor_lookup_time_ns += read_stats.io_adaptor_lookup_time_ns;
     statis->io_adaptor_local_reads += read_stats.io_adaptor_local_reads;
     statis->io_adaptor_local_time_ns += read_stats.io_adaptor_local_time_ns;
+    statis->io_adaptor_resident_read_attempts += read_stats.io_adaptor_resident_read_attempts;
+    statis->io_adaptor_resident_read_full_hits += read_stats.io_adaptor_resident_read_full_hits;
+    statis->io_adaptor_resident_read_discarded_bytes +=
+            read_stats.io_adaptor_resident_read_discarded_bytes;
+    statis->io_adaptor_resident_read_time_ns += read_stats.io_adaptor_resident_read_time_ns;
     statis->io_adaptor_bypass_count += read_stats.io_adaptor_bypass_count;
     statis->io_adaptor_bypass_bytes += read_stats.io_adaptor_bypass_bytes;
     statis->io_adaptor_remote_bytes += read_stats.io_adaptor_remote_bytes;

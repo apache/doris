@@ -50,7 +50,8 @@ public:
 
     std::shared_ptr<FileReader> get_file_reader(const AccessKeyAndOffset& key);
 
-    void insert_file_reader(const AccessKeyAndOffset& key, std::shared_ptr<FileReader> file_reader);
+    void insert_file_reader(const AccessKeyAndOffset& key, std::shared_ptr<FileReader> file_reader,
+                            bool evict_if_full = true);
 
     void remove_file_reader(const AccessKeyAndOffset& key);
 
@@ -81,6 +82,8 @@ public:
     Status abort(const FileCacheKey& key);
     Status finalize(const FileCacheKey& key, const size_t size) override;
     Status read(const FileCacheKey& key, size_t value_offset, Slice buffer) override;
+    size_t try_read_cached(const FileCacheKey& key, size_t value_offset, Slice buffer,
+                           bool& all_paths_missing) override;
     Status read_to_iobuf(const FileCacheKey& key, size_t value_offset, size_t bytes_req,
                          butil::IOBuf* out, size_t* bytes_read) override;
     Status remove(const FileCacheKey& key) override;
@@ -172,7 +175,8 @@ private:
 
     [[nodiscard]] std::vector<std::string> get_path_in_local_cache_all_candidates(
             const std::string& dir, size_t offset);
-    Status get_or_open_file_reader(const FileCacheKey& key, FileReaderSPtr* file_reader);
+    Status get_or_open_file_reader(const FileCacheKey& key, FileReaderSPtr* file_reader,
+                                   bool* all_paths_missing = nullptr, bool evict_if_full = true);
     Status get_or_create_file_writer(const FileCacheKey& key, FileWriter** writer);
 
 private:

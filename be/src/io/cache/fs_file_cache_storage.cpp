@@ -96,7 +96,7 @@ FDCache* FDCache::instance() {
 }
 
 std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& key) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+    if (config::get_file_cache_max_file_reader_cache_size() <= 0) [[unlikely]] {
         return nullptr;
     }
     DCHECK(ExecEnv::GetInstance());
@@ -108,14 +108,19 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 }
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
-                                 std::shared_ptr<FileReader> file_reader) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+                                 std::shared_ptr<FileReader> file_reader, bool evict_if_full) {
+    std::lock_guard wlock(_mtx);
+    const auto limit = config::get_file_cache_max_file_reader_cache_size();
+    if (limit <= 0 || _file_reader_list.size() > static_cast<size_t>(limit)) {
+        // After a live shrink, let normal removals drain excess readers.
         return;
     }
-    std::lock_guard wlock(_mtx);
 
     if (auto iter = _file_name_to_reader.find(key); iter == _file_name_to_reader.end()) {
-        if (config::file_cache_max_file_reader_cache_size == _file_reader_list.size()) {
+        if (_file_reader_list.size() == static_cast<size_t>(limit)) {
+            if (!evict_if_full) {
+                return;
+            }
             _file_name_to_reader.erase(_file_reader_list.back().first);
             _file_reader_list.pop_back();
         }
@@ -125,9 +130,7 @@ void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
 }
 
 void FDCache::remove_file_reader(const AccessKeyAndOffset& key) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
-        return;
-    }
+    // An entry admitted before the cache was disabled still owns its descriptor.
     DCHECK(ExecEnv::GetInstance());
     std::lock_guard wlock(_mtx);
     if (auto iter = _file_name_to_reader.find(key); iter != _file_name_to_reader.end()) {
@@ -340,6 +343,27 @@ Status FSFileCacheStorage::read(const FileCacheKey& key, size_t value_offset, Sl
     return Status::OK();
 }
 
+size_t FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value_offset,
+                                           Slice buffer, bool& all_paths_missing) {
+    all_paths_missing = false;
+    if (!LocalFileReader::supports_read_cached()) {
+        return 0;
+    }
+    auto* fd_cache = FDCache::instance();
+    auto file_reader = fd_cache->get_file_reader({key.hash, key.offset});
+    if (!file_reader) {
+        // Avoid speculative metadata I/O when the descriptor cache is disabled or
+        // already full. Ordinary local reads retain their existing opening policy.
+        const auto limit = config::get_file_cache_max_file_reader_cache_size();
+        if (limit <= 0 || fd_cache->file_reader_cache_size() >= static_cast<size_t>(limit) ||
+            !get_or_open_file_reader(key, &file_reader, &all_paths_missing, /*evict_if_full=*/false)
+                     .ok()) {
+            return 0;
+        }
+    }
+    return file_reader->try_read_cached(value_offset, buffer);
+}
+
 Status FSFileCacheStorage::read_to_iobuf(const FileCacheKey& key, size_t value_offset,
                                          size_t bytes_req, butil::IOBuf* out, size_t* bytes_read) {
     if (out == nullptr || bytes_read == nullptr) {
@@ -362,7 +386,11 @@ Status FSFileCacheStorage::read_to_iobuf(const FileCacheKey& key, size_t value_o
 }
 
 Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
-                                                   FileReaderSPtr* file_reader) {
+                                                   FileReaderSPtr* file_reader,
+                                                   bool* all_paths_missing, bool evict_if_full) {
+    if (all_paths_missing != nullptr) {
+        *all_paths_missing = false;
+    }
     if (file_reader == nullptr) {
         return Status::InvalidArgument("get_or_open_file_reader requires non-null file_reader");
     }
@@ -386,19 +414,24 @@ Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
     if (!st.ok()) {
         const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
         auto candidates = get_path_in_local_cache_all_candidates(v2_dir, key.offset);
+        bool missing = true;
         for (auto& candidate : candidates) {
             st = fs->open_file(candidate, file_reader);
             if (st.ok()) {
                 break;
             }
+            missing &= st.is<ErrorCode::NOT_FOUND>();
         }
         if (!st.ok()) {
+            if (all_paths_missing != nullptr) {
+                *all_paths_missing = missing;
+            }
             LOG(WARNING) << "open file failed, file=" << file << ", error=" << st.to_string();
             return st;
         }
     }
 
-    FDCache::instance()->insert_file_reader(fd_key, *file_reader);
+    FDCache::instance()->insert_file_reader(fd_key, *file_reader, evict_if_full);
     return Status::OK();
 }
 

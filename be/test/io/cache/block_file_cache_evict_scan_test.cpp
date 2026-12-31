@@ -138,8 +138,7 @@ std::vector<FileBlocksHolder> fill_disposable_and_normal(BlockFileCache& cache,
     return holders;
 }
 
-// Offsets of `hash` that have a cell in the cache. Not get_blocks_by_key(): it marks every block
-// it returns as owned by a cached reader, which makes a block held by a test holder releasable.
+// Offsets of `hash` that have a cell in the cache, regardless of its download state.
 std::set<size_t> cached_offsets(BlockFileCache& cache, const UInt128Wrapper& hash) {
     std::lock_guard cache_lock(cache._mutex);
     std::set<size_t> offsets;

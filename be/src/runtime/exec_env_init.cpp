@@ -684,13 +684,14 @@ Status ExecEnv::init_mem_env() {
               << " segment_cache_capacity: " << segment_cache_capacity
               << " min_segment_cache_mem_limit " << segment_cache_mem_limit;
 
-    size_t block_file_cache_fd_cache_size =
-            std::min((uint64_t)config::file_cache_max_file_reader_cache_size, fd_number / 3);
+    const auto configured_fd_cache_size = config::get_file_cache_max_file_reader_cache_size();
+    const auto block_file_cache_fd_cache_size =
+            std::min(static_cast<uint64_t>(configured_fd_cache_size), fd_number / 3);
     LOG(INFO) << "max file reader cache size is: " << block_file_cache_fd_cache_size
               << ", resource hard limit is: " << fd_number
-              << ", config file_cache_max_file_reader_cache_size is: "
-              << config::file_cache_max_file_reader_cache_size;
-    config::file_cache_max_file_reader_cache_size = block_file_cache_fd_cache_size;
+              << ", config file_cache_max_file_reader_cache_size is: " << configured_fd_cache_size;
+    config::set_file_cache_max_file_reader_cache_size_at_startup(
+            static_cast<int64_t>(block_file_cache_fd_cache_size));
 
     _file_meta_cache = new FileMetaCache(config::max_external_file_meta_cache_num);
 
