@@ -3025,11 +3025,55 @@ TEST_P(VariantWriterCompatibilityTest, ordinary_materialized_sparse_round_trip) 
     EXPECT_GT(footer_stats.materialized_columns, 0);
     EXPECT_GT(footer_stats.sparse_columns, 0);
 
+    // The legacy writer normalizes an empty non-root array to a missing value. Check the
+    // physical null bit so the V2 reader test does not mistake a missing path for stored [].
+    const ColumnMetaPB* arr_meta = nullptr;
+    for (const auto& meta : footer.columns()) {
+        if (!meta.has_column_path_info()) {
+            continue;
+        }
+        PathInData path;
+        path.from_protobuf(meta.column_path_info());
+        if (path.copy_pop_front().get_path() == "arr") {
+            arr_meta = &meta;
+            break;
+        }
+    }
+    ASSERT_NE(arr_meta, nullptr);
+    io::FileReaderSPtr file_reader;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(file_path, &file_reader).ok());
+    ColumnReaderOptions reader_options;
+    reader_options.tablet_schema = _tablet_schema;
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(
+            ColumnReader::create(reader_options, *arr_meta, footer.num_rows(), file_reader, &reader)
+                    .ok());
+    ColumnIteratorUPtr iterator;
+    ASSERT_TRUE(reader->new_iterator(&iterator, nullptr).ok());
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions options;
+    options.stats = &stats;
+    options.file_reader = file_reader.get();
+    ASSERT_TRUE(iterator->init(options).ok());
+    ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+    auto physical = DataTypeFactory::instance().create_data_type(*arr_meta)->create_column();
+    size_t count = footer.num_rows();
+    ASSERT_TRUE(iterator->next_batch(&count, physical).ok());
+    ASSERT_EQ(count, jsons.size());
+    const auto* nullable = check_and_get_column<ColumnNullable>(*physical);
+    ASSERT_NE(nullable, nullptr);
+    const auto* array = check_and_get_column<ColumnArray>(nullable->get_nested_column());
+    ASSERT_NE(array, nullptr);
+    EXPECT_FALSE(nullable->is_null_at(0));
+    EXPECT_FALSE(nullable->is_null_at(1));
+    EXPECT_EQ(array->size_at(2), 0);
+    EXPECT_EQ(nullable->is_null_at(2), GetParam() == VariantWriterInput::V1);
+    EXPECT_TRUE(nullable->is_null_at(3));
+
     const std::vector<std::string_view> expected {
             jsons[0],
             jsons[1],
-            // Non-root semantically empty arrays are intentionally omitted by both readers.
-            R"({"cold_c":{"x":1},"hot":3})",
+            jsons[2],
             jsons[3],
             jsons[4],
             jsons[5],
@@ -3045,6 +3089,10 @@ TEST_P(VariantWriterCompatibilityTest, ordinary_materialized_sparse_round_trip) 
         if (!read_as_v2) {
             // The legacy reader serializes BOOL subcolumns as their numeric storage value.
             reader_expected[1] = R"({"arr":[3,null],"cold_b":1,"hot":2})";
+        }
+        if (!read_as_v2 || GetParam() == VariantWriterInput::V1) {
+            // V1 readers omit empty arrays; V1 writers have already normalized this row to NULL.
+            reader_expected[2] = R"({"cold_c":{"x":1},"hot":3})";
         }
         std::vector<std::optional<std::string>> actual;
         ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual, read_as_v2).ok());
@@ -5324,9 +5372,9 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
     _tablet_schema->mutable_column_by_uid(1).add_sub_column(empty_nested_typed_path);
     init_tablet_from_current_schema(21001);
 
-    const std::vector<std::string> empty_nested_jsons {R"({"a":[]})",   R"({"a":[null]})",
-                                                       R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
-                                                       R"({"a":[1]})",  R"({"a":null})"};
+    const std::vector<std::string> empty_nested_jsons {
+            R"({"a":[]})",  R"({"a":[null]})", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
+            R"({"a":[1]})", R"({"a":null})",   R"({})"};
     auto empty_nested_rowset = create_variant_rowset({empty_nested_jsons}, 2, 100);
     auto empty_nested_beta = std::static_pointer_cast<BetaRowset>(empty_nested_rowset);
     std::vector<segment_v2::SegmentSharedPtr> empty_nested_segments;
@@ -5347,12 +5395,12 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
                         .ok());
     const auto& empty_slots = empty_descriptor_table->get_tuple_descriptor(0)->slots();
     ASSERT_EQ(empty_slots.size(), 4);
-    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5};
-    const std::array<std::string_view, 6> expected_whole_v1 {"{}", "{}",           "{}",
-                                                             "{}", R"({"a":[1]})", "{}"};
-    const std::array<std::string_view, 6> expected_whole_v2 {
-            "{}", "{}", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})", R"({"a":[1]})", "{}"};
-    const std::array<bool, 6> expected_subpath_null {true, true, false, false, false, true};
+    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5, 6};
+    const std::array<std::string_view, 7> expected_whole_v1 {"{}",           "{}", "{}", "{}",
+                                                             R"({"a":[1]})", "{}", "{}"};
+    const std::array<std::string_view, 7> expected_whole_v2 {
+            "{}", "{}", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})", R"({"a":[1]})", "{}", "{}"};
+    const std::array<bool, 7> expected_subpath_null {true, true, false, false, false, true, true};
     const std::array<std::string_view, 3> expected_subpath_values {"[{}]", R"([{"L2":[]}])", "[1]"};
 
     for (size_t mode = 0; mode < 2; ++mode) {

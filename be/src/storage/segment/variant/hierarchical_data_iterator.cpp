@@ -99,8 +99,11 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
         }
         assembler_options.has_root = stream_iter->_root_reader != nullptr;
         RETURN_IF_ERROR(stream_iter->tranverse([&](SubstreamReaderTree::Node& stream) {
+            // Nullable array streams use the outer null map for missing paths.
             assembler_options.materialized_paths.push_back(
-                    {.path = stream.path, .type = stream.data.type});
+                    {.path = stream.path,
+                     .type = stream.data.type,
+                     .preserve_empty_array = stream.data.type->is_nullable()});
             return Status::OK();
         }));
         stream_iter->_variant_v2_assembler =

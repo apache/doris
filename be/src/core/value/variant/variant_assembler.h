@@ -52,6 +52,7 @@ struct VariantAssemblerOptions {
     struct MaterializedPath {
         PathInData path;
         DataTypePtr type;
+        bool preserve_empty_array = false;
     };
 
     PathInData requested_path;
@@ -69,6 +70,7 @@ struct MaterializedSlot {
     PathInData relative_path;
     DataTypePtr type;
     size_t batch_index = 0;
+    bool preserve_empty_array = false;
 };
 
 } // namespace variant_assembler_detail
