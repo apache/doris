@@ -111,6 +111,7 @@ namespace detail {
 // A bitmap may be moved to an output column and destroyed by a different task.
 // Keep the allocation owner through STL rebind, including the shared control block.
 std::shared_ptr<MemTrackerLimiter> bitmap_tracker();
+void flush_bitmap_sizing_memory();
 void* allocate_bitmap_bytes(size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner);
 void free_bitmap_bytes(void* p, size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner);
 

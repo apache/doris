@@ -109,6 +109,14 @@ std::shared_ptr<MemTrackerLimiter> bitmap_tracker() {
     return mgr ? mgr->limiter_mem_tracker_sptr() : nullptr;
 }
 
+// Sizing can free a bitset when converting it to a run, or copy shared storage.
+// Publish once per batch so the next output allocation sees the updated query balance.
+void flush_bitmap_sizing_memory() {
+    if (auto* mgr = current_mgr()) {
+        mgr->flush_untracked_mem();
+    }
+}
+
 void* allocate_bitmap_bytes(size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner) {
     if (!owner) {
         return ::operator new(bytes);

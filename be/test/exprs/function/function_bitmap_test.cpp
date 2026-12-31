@@ -22,14 +22,22 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
+#include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/types.h"
 #include "core/value/bitmap_value.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/function_utils.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -96,16 +104,90 @@ TEST(function_bitmap_test, function_bitmap_remove) {
     }
 }
 
-namespace doris::config {
-DECLARE_Bool(enable_set_in_bitmap_value);
-}
-
 std::string encode_bitmap_to_base64(const BitmapValue& bitmap) {
     std::string serialized(bitmap.getSizeInBytes(), '\0');
     bitmap.write_to(serialized.data());
     std::string encoded;
     base64_encode(serialized, &encoded);
     return encoded;
+}
+
+static BitmapValue make_base64_input() {
+    BitmapValue bitmap;
+    // The first container converts to a run. The second keeps the output above 256 bytes.
+    for (uint64_t id = 0; id < 8192; ++id) {
+        bitmap.add(id);
+    }
+    for (uint64_t id = 0; id < 256; ++id) {
+        bitmap.add(65536 + 2 * id);
+    }
+    return bitmap;
+}
+
+static void expect_base64_query_limit(const Status& status) {
+    EXPECT_TRUE(status.is<ErrorCode::MEM_ALLOC_FAILED>()) << status;
+    EXPECT_NE(status.to_string().find("Allocator mem tracker check failed"), std::string::npos)
+            << status;
+    EXPECT_NE(status.to_string().find("tracker label:bitmap-base64"), std::string::npos) << status;
+}
+
+DORIS_TEST_CONFIG(function_bitmap_test, Base64UsesMemoryReleasedByBitmap) {
+    config::bitmap_serialize_version = 1;
+}
+
+TEST(function_bitmap_test, Base64UsesMemoryReleasedByBitmap) {
+    const auto expected = encode_bitmap_to_base64(make_base64_input());
+    for (bool already_optimized : {true, false}) {
+        SCOPED_TRACE(already_optimized);
+        auto tracker =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-base64");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool saved_wait_gc = memory.wait_gc();
+        Defer restore_wait([&] {
+            if (saved_wait_gc) {
+                memory.enable_wait_gc();
+            } else {
+                memory.disable_wait_gc();
+            }
+        });
+        {
+            auto input = ColumnBitmap::create();
+            auto bitmap = make_base64_input();
+            if (already_optimized) {
+                bitmap.getSizeInBytes();
+            }
+            input->insert_value(std::move(bitmap));
+            auto input_type = std::make_shared<DataTypeBitMap>();
+            auto result_type = std::make_shared<DataTypeString>();
+            Block block;
+            block.insert({std::move(input), input_type, "b"});
+            auto function = SimpleFunctionFactory::instance().get_function(
+                    "bitmap_to_base64", block.get_columns_with_type_and_name(), result_type);
+            ASSERT_NE(function, nullptr);
+            block.insert({nullptr, result_type, "result"});
+            FunctionUtils utils(result_type, {input_type}, false);
+            auto* context = utils.get_fn_ctx();
+            memory.flush_untracked_mem();
+            const auto before = tracker->consumption();
+            tracker->set_limit(before + 256);
+            tracker->set_enable_check_limit(true);
+            // The scalar function returns the allocator exception as a status.
+            ++enable_thread_catch_bad_alloc;
+            Defer restore_catch([&] { --enable_thread_catch_bad_alloc; });
+            auto status = function->execute(context, block, {0}, 1, 1);
+            memory.flush_untracked_mem();
+            if (already_optimized) {
+                expect_base64_query_limit(status);
+            } else {
+                EXPECT_LT(tracker->consumption() + 4096, before);
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(block.get_by_position(1).column->get_data_at(0).to_string(), expected);
+            }
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
 }
 
 DORIS_TEST_CONFIG(function_bitmap_test, function_bitmap_to_base64) {

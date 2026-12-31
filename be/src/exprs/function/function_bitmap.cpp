@@ -965,6 +965,7 @@ struct BitmapToBase64 {
             auto ser_size = bitmap_val.getSizeInBytes();
             output_char_size += (int)(4.0 * ceil((double)ser_size / 3.0));
         }
+        detail::flush_bitmap_sizing_memory();
         ColumnString::check_chars_length(output_char_size, size);
         chars.resize(output_char_size);
         auto chars_data = chars.data();

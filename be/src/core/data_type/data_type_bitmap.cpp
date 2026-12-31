@@ -50,6 +50,7 @@ int64_t DataTypeBitMap::get_uncompressed_serialized_bytes(const IColumn& column,
         auto& bitmap = data_column.get_element(i);
         allocate_content_size += bitmap.getSizeInBytes();
     }
+    detail::flush_bitmap_sizing_memory();
     return size + allocate_len_size + allocate_content_size;
 }
 
