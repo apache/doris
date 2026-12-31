@@ -53,7 +53,8 @@ public:
     Status find_tablets(RuntimeState* state, Block* block, int rows,
                         std::vector<VOlapTablePartition*>& partitions,
                         std::vector<uint32_t>& tablet_index, std::vector<bool>& skip,
-                        std::vector<uint32_t>* miss_rows = nullptr);
+                        std::vector<uint32_t>* miss_rows = nullptr,
+                        const char* filter_map = nullptr);
 
     bool is_find_tablet_every_sink() {
         return _find_tablet_mode == FindTabletMode::FIND_TABLET_EVERY_SINK;
