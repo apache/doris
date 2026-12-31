@@ -48,6 +48,25 @@
 
 namespace doris {
 
+TEST(DependencyTest, RuntimeFilterTimerWakesBlockedDependency) {
+    auto dep = Dependency::create_shared(1, 1, "timer");
+    ASSERT_EQ(dep->is_blocked_by(), dep.get());
+    // Keep an owner outside the queue so the worker processes this already expired timer.
+    auto timer = std::make_shared<RuntimeFilterTimer>(0, 0, dep);
+
+    // Enqueue without synchronizing with the worker's first empty check to exercise it under TSan.
+    RuntimeFilterTimerQueue queue;
+    queue.run();
+    queue.push_filter_timer({timer});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!dep->ready() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(dep->ready());
+    queue.stop();
+}
+
 static void empty_function(RuntimeState*, Status*) {}
 
 class PipelineTaskTest : public testing::Test {
