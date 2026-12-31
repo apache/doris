@@ -187,7 +187,7 @@ private:
 
     Status _generate_rows_distribution_for_auto_partition(
             const Block& input_block, Block* block, const std::vector<uint16_t>& partition_col_idx,
-            bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+            const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
             int64_t& rows_stat_val);
     // the whole process to deal missing rows. will call _save_missing_values
     Status _deal_missing_map(const Block& input_block, Block* block,
@@ -195,14 +195,14 @@ private:
                              int64_t& rows_stat_val);
 
     Status _generate_rows_distribution_for_non_auto_partition(
-            Block* block, bool has_filtered_rows,
+            Block* block, const char* filter_map,
             std::vector<RowPartTabletIds>& row_part_tablet_ids);
 
     Status _generate_rows_distribution_for_auto_overwrite(
             const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-            bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+            const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
             int64_t& rows_stat_val);
-    Status _replace_overwriting_partition();
+    Status _replace_overwriting_partition(const char* filter_map);
 
     void _reset_row_part_tablet_ids(std::vector<RowPartTabletIds>& row_part_tablet_ids,
                                     int64_t rows);
