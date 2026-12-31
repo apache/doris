@@ -23,8 +23,6 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.FileFormatUtils;
@@ -36,7 +34,6 @@ import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.DefaultConnectorContext;
 import org.apache.doris.connector.DefaultConnectorValidationContext;
 import org.apache.doris.connector.cache.MetaCacheCleanup;
-import org.apache.doris.connector.ddl.CreateTableInfoToConnectorRequestConverter;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -44,9 +41,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
-import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
@@ -744,61 +739,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!createTableInfo.isIfNotExists()) {
             validateCreateTableProperties(createTableInfo);
         }
-        makeSureInitialized();
-        // The database already has a remote identity; the new table name is itself the remote target.
-        ExternalDatabase db = getDbNullable(createTableInfo.getDbName());
-        if (db == null) {
-            throw new DdlException("Failed to get database: '" + createTableInfo.getDbName()
-                    + "' in catalog: " + getName());
-        }
-        String localTableName = db.canonicalLocalTableNameFromRemote(createTableInfo.getTableName());
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        // Both views matter: name folding can expose a local conflict that the remote lookup does not see.
-        boolean remoteExists = metadata.tableExists(session, db.getRemoteName(),
-                createTableInfo.getTableName());
-        boolean localExists = db.getTableNullable(localTableName) != null;
-        if (remoteExists || localExists) {
-            if (createTableInfo.isIfNotExists()) {
-                LOG.info("create table[{}.{}.{}] which already exists; skipping (IF NOT EXISTS)",
-                        getName(), createTableInfo.getDbName(), createTableInfo.getTableName());
-                invalidateCreatedTableCaches(db, createTableInfo.getTableName(), localTableName);
-                return true;
-            }
-            // Report the established MySQL error before a local-only conflict can create a remote duplicate.
-            ErrorReport.reportDdlException(ErrorCode.ERR_TABLE_EXISTS_ERROR,
-                    createTableInfo.getTableName());
-        }
-        if (createTableInfo.isIfNotExists()) {
-            // Existing IF NOT EXISTS targets are required no-ops; validate only when a create will be attempted.
-            validateCreateTableProperties(createTableInfo);
-        }
-        ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter
-                .convert(createTableInfo, db.getRemoteName());
-        try {
-            metadata.createTable(session, request);
-        } catch (DorisConnectorException e) {
-            // The probe and create are not atomic. A successful re-probe turns a lost IF NOT EXISTS race into
-            // the same CTAS-short-circuit result as an initially existing table.
-            if (createTableInfo.isIfNotExists()
-                    && metadata.tableExists(session, db.getRemoteName(),
-                            createTableInfo.getTableName())) {
-                LOG.info("create table[{}.{}.{}] lost the race to a concurrent creator; "
-                                + "treating as an IF NOT EXISTS no-op", getName(),
-                        createTableInfo.getDbName(), createTableInfo.getTableName());
-                invalidateCreatedTableCaches(db, createTableInfo.getTableName(), localTableName);
-                return true;
-            }
-            throw new DdlException(e.getMessage(), e);
-        }
-        org.apache.doris.persist.CreateTableInfo persistInfo =
-                new org.apache.doris.persist.CreateTableInfo(
-                        getName(), db.getFullName(), localTableName);
-        Env.getCurrentEnv().getEditLog().logCreateTable(persistInfo);
-        invalidateCreatedTableCaches(db, createTableInfo.getTableName(), localTableName);
-        LOG.info("finished to create table {}.{}.{}", getName(),
-                createTableInfo.getDbName(), createTableInfo.getTableName());
-        return false;
+        return getDbForDdl(createTableInfo.getDbName()).createTable(createTableInfo);
     }
 
     @Override
@@ -890,184 +831,17 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         LOG.info("finished to drop database {}.{}", getName(), dbName);
     }
 
-    /**
-     * Routes {@code DROP TABLE} through the SPI's
-     * {@code ConnectorTableOps.dropTable(session, handle)}.
-     *
-     * <p>The SPI takes a {@link ConnectorTableHandle} and carries no {@code ifExists};
-     * this override resolves the handle first (absent = table does not exist) and
-     * enforces {@code IF EXISTS} FE-side. On success it writes the edit log and
-     * unregisters the table from the cache (mirroring {@code metadataOps.afterDropTable()}).</p>
-     */
     @Override
     public void dropTable(String dbName, String tableName, boolean isView, boolean isMtmv, boolean isStream,
-                          boolean ifExists, boolean mustTemporary, boolean force) throws DdlException {
-        makeSureInitialized();
-        // Resolve the local db/table names to their remote (ODPS) names before handing them to the
-        // connector, mirroring base ExternalCatalog.dropTable -- the exact path legacy
-        // MaxComputeMetadataOps.dropTableImpl ran through, which used dorisTable.getRemoteDbName() /
-        // getRemoteName(). Without this, name-mapped catalogs would locate the wrong remote table
-        // (IF EXISTS silently no-ops / non-IF-EXISTS wrongly reports "not found"). Matching base:
-        // a missing db ALWAYS throws (even with IF EXISTS); a missing table honors IF EXISTS.
-        ExternalDatabase db = getDbNullable(dbName);
-        if (db == null) {
-            throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
-        }
-        ExternalTable dorisTable = db.getTableNullable(tableName);
-        if (dorisTable == null) {
-            if (ifExists) {
-                return;
-            }
-            throw new DdlException("Failed to get table: '" + tableName + "' in database: " + dbName);
-        }
-        // External catalogs have no temporary-table namespace: CREATE TEMPORARY TABLE is rejected for
-        // every non-internal catalog, so DROP TEMPORARY TABLE can never name a live temporary table
-        // here. getTableNullable above falls back to the permanent table of the same name, which must
-        // NOT be dropped. Mirror InternalCatalog: IF EXISTS turns the missing temporary table into a
-        // no-op, otherwise report the unknown table instead of silently destroying the permanent one.
-        if (mustTemporary) {
-            if (ifExists) {
-                LOG.info("drop temporary table[{}.{}.{}] which does not exist", getName(), dbName, tableName);
-                return;
-            }
-            ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
-        }
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        // Route a DROP on a VIEW to dropView, mirroring legacy IcebergMetadataOps.dropTableImpl's
-        // viewExists -> performDropView dispatch: a connector that exposes views keeps them in a separate
-        // namespace, so getTableHandle/tableExists below is false for a view and the table-handle path
-        // could never drop it. For view-less connectors viewExists defaults to false (no remote call), so
-        // this routing is inert and the table path runs unchanged. The edit log + cache invalidation use
-        // the LOCAL names (follower-replay parity), identical to the table path.
-        if (metadata.viewExists(session, dorisTable.getRemoteDbName(), dorisTable.getRemoteName())) {
-            try {
-                metadata.dropView(session, dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
-            } catch (DorisConnectorException e) {
-                throw new DdlException(e.getMessage(), e);
-            }
-            finishDropTable(db, dorisTable);
-            LOG.info("finished to drop view {}.{}.{}", getName(), dbName, tableName);
-            return;
-        }
-        // A query handle may refer to cached read metadata after an out-of-band drop. DDL must
-        // first check current existence so IF EXISTS still performs local cleanup in that case.
-        Optional<ConnectorTableHandle> handle = metadata.tableExists(
-                session, dorisTable.getRemoteDbName(), dorisTable.getRemoteName())
-                ? metadata.getTableHandleForDdl(session, dorisTable.getRemoteDbName(), dorisTable.getRemoteName())
-                : Optional.empty();
-        // The table is present in the FE cache but may have been dropped out-of-band on the remote
-        // side; preserve the existing IF EXISTS handling for that case.
-        if (!handle.isPresent()) {
-            if (ifExists) {
-                finishDropTable(db, dorisTable);
-                return;
-            }
-            throw new DdlException("Failed to get table: '" + tableName + "' in database: " + dbName);
-        }
-        try {
-            metadata.dropTable(session, handle.get());
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        finishDropTable(db, dorisTable);
-        LOG.info("finished to drop table {}.{}.{}", getName(), dbName, tableName);
+            boolean ifExists, boolean mustTemporary, boolean force) throws DdlException {
+        getDbForDdl(dbName).dropTable(dbName, tableName, ifExists, mustTemporary);
     }
 
-    /**
-     * Writes Doris SQL into an external view for {@code ALTER VIEW ... ADD/MODIFY DIALECT} through the SPI's
-     * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
-     * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
-     * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
-     * the connector rejected or cannot account for is reported to the caller, who reads the view again before
-     * retrying.
-     */
-    public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        long updateTime = System.currentTimeMillis();
-        try {
-            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalDdl(view, updateTime);
-        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
-                getName(), view.getDbName(), view.getName(), change.base().versionId());
-    }
-
-    /**
-     * Routes {@code ALTER TABLE ... RENAME} through the SPI's {@code ConnectorTableOps.renameTable} instead of
-     * the base {@link ExternalCatalog#renameTable} (which throws on {@code metadataOps == null}).
-     *
-     * <p>Resolves the SOURCE table by REMOTE names (like {@link #dropTable}); {@code newTableName} is passed
-     * through as the target's name in the same remote database, mirroring legacy
-     * {@code IcebergMetadataOps.renameTableImpl} (which feeds the SQL name straight to
-     * {@code catalog.renameTable}) and createTable (which keeps the SQL name as the remote name). On success
-     * runs {@link #afterExternalRename} for the cache fix + constraint rename + editlog the base op delegated
-     * to {@code metadataOps}.</p>
-     */
-    @Override
-    public void renameTable(String dbName, String oldTableName, String newTableName) throws DdlException {
-        makeSureInitialized();
-        ExternalDatabase db = getDbNullable(dbName);
-        if (db == null) {
-            throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
-        }
-        ExternalTable dorisTable = db.getTableNullable(oldTableName);
-        if (dorisTable == null) {
-            throw new DdlException("Failed to get table: '" + oldTableName + "' in database: " + dbName);
-        }
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(dorisTable, session, metadata);
-        String localNewTableName = db.canonicalLocalTableNameFromRemote(newTableName);
-        try {
-            metadata.renameTable(session, handle, newTableName);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        afterExternalRename(db, dorisTable, newTableName, localNewTableName);
-    }
-
-    /**
-     * Routes {@code TRUNCATE TABLE} through the SPI's {@code ConnectorTableOps.truncateTable(session, handle,
-     * partitions)} instead of the base {@link ExternalCatalog#truncateTable} (which throws on
-     * {@code metadataOps == null}).
-     *
-     * <p>Resolves the table by REMOTE names for the connector (like {@link #dropTable}); {@code partitions} is
-     * {@code null} for a whole-table truncate or the named partitions otherwise. On success it emits the same
-     * {@link TruncateTableInfo} edit log the base op writes and refreshes the local table cache (mirroring legacy
-     * {@code HiveMetadataOps.afterTruncateTable -> RefreshManager.refreshTableInternal}); followers refresh via
-     * {@link #replayTruncateTable}. {@code forceDrop} / {@code rawTruncateSql} carry no external semantics (the
-     * connector truncates the remote table directly) and are ignored, matching the legacy path.</p>
-     */
     @Override
     public void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo,
-                              boolean forceDrop, String rawTruncateSql) throws DdlException {
-        makeSureInitialized();
-        ExternalDatabase db = getDbNullable(dbName);
-        if (db == null) {
-            throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
-        }
-        ExternalTable dorisTable = db.getTableNullable(tableName);
-        if (dorisTable == null) {
-            throw new DdlException("Failed to get table: '" + tableName + "' in database: " + dbName);
-        }
-        List<String> partitions = partitionNamesInfo == null ? null : partitionNamesInfo.getPartitionNames();
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        ConnectorTableHandle handle = resolveAlterHandle(dorisTable, session, metadata);
-        try {
-            metadata.truncateTable(session, handle, partitions);
-        } catch (DorisConnectorException e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-        long updateTime = System.currentTimeMillis();
-        Env.getCurrentEnv().getEditLog().logTruncateTable(
-                new TruncateTableInfo(getName(), db.getFullName(), dorisTable.getName(), partitions, updateTime));
-        Env.getCurrentEnv().getRefreshManager().refreshTableInternal(db, dorisTable, updateTime);
-        LOG.info("finished to truncate table {}.{}.{}", getName(), dbName, tableName);
+            boolean forceDrop, String rawTruncateSql) throws DdlException {
+        ExternalTable table = getDbForDdl(dbName).getTableForDdl(dbName, tableName);
+        table.truncateTable(partitionNamesInfo == null ? null : partitionNamesInfo.getPartitionNames());
     }
 
     /**
@@ -1188,18 +962,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         return handle.get();
     }
 
-    /** Persists replay identity, then refreshes the cached table when present or the resolved transient table. */
-    protected void afterExternalDdl(ExternalTable externalTable, long updateTime) {
-        Env.getCurrentEnv().getEditLog().logRefreshExternalTable(
-                ExternalObjectLog.createForRefreshTable(
-                        getId(), externalTable.getDbName(), externalTable.getName(), updateTime));
-        ExternalTable refreshTarget = getDbForReplay(externalTable.getDbName())
-                .flatMap(db -> db.getTableForReplay(externalTable.getName()))
-                .orElse(externalTable);
-        Env.getCurrentEnv().getRefreshManager()
-                .refreshTableInternal(refreshTarget.getDb(), refreshTarget, updateTime);
-    }
-
     private void invalidateCreatedDatabaseCaches(String remoteDbName, String localDbName) {
         try {
             connector.invalidateDb(remoteDbName);
@@ -1208,7 +970,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    private void invalidateCreatedTableCaches(ExternalDatabase db,
+    void invalidateCreatedTableCaches(ExternalDatabase db,
             String remoteTableName, String localTableName) {
         try {
             connector.invalidateTable(db.getRemoteName(), remoteTableName);
@@ -1217,7 +979,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    private void finishDropTable(ExternalDatabase db, ExternalTable table) {
+    void finishDropTable(ExternalDatabase db, ExternalTable table) {
         Env.getCurrentEnv().getEditLog().logDropTable(
                 new DropInfo(getName(), db.getFullName(), table.getName()));
         try {
@@ -1227,7 +989,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    protected void afterExternalRename(ExternalDatabase db,
+    void afterExternalRename(ExternalDatabase db,
             ExternalTable table, String remoteNewTableName, String localNewTableName) {
         String dbName = db.getFullName();
         String oldTableName = table.getName();

@@ -1304,6 +1304,23 @@ public abstract class ExternalCatalog
         unregisterDatabase(dbName);
     }
 
+    // Convert from remote database name to local database name, overridden by subclass if necessary
+    public String fromRemoteDatabaseName(String remoteDatabaseName) {
+        return remoteDatabaseName;
+    }
+
+    // Convert from remote table name to local table name, overridden by subclass if necessary
+    public String fromRemoteTableName(String remoteDatabaseName, String remoteTableName) {
+        return remoteTableName;
+    }
+
+    /** Resolve the current database even when IF EXISTS applies to the table. */
+    public ExternalDatabase getDbForDdl(String dbName) throws DdlException {
+        makeSureInitialized();
+        return getDbOrException(dbName,
+                name -> new DdlException("Failed to get database: '" + name + "' in catalog: " + getName()));
+    }
+
     @Override
     public boolean createTable(CreateTableInfo createTableInfo) throws UserException {
         makeSureInitialized();
@@ -1361,12 +1378,6 @@ public abstract class ExternalCatalog
         Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTable(
                 getId(), Util.genIdByName(getName(), dbName), dbName,
                 Util.genIdByName(getName(), dbName, tableName), tableName);
-    }
-
-    @Override
-    public void renameTable(String dbName, String oldTableName, String newTableName) throws DdlException {
-        makeSureInitialized();
-        throw new DdlException("Rename table is not supported for catalog: " + getName());
     }
 
     @Override
@@ -1803,11 +1814,6 @@ public abstract class ExternalCatalog
      */
     public boolean viewExists(String dbName, String viewName) {
         throw new UnsupportedOperationException("View is not supported.");
-    }
-
-    @Override
-    public void replayOperateOnBranchOrTag(String dbName, String tblName) {
-        // External branch/tag replay is a cache no-op; the table is re-read from remote on access.
     }
 
     /**

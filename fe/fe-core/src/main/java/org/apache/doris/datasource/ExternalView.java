@@ -117,11 +117,6 @@ public class ExternalView implements ViewIf {
     }
 
     @Override
-    public void setNewFullSchema(List<Column> newSchema) {
-        externalTable.setNewFullSchema(newSchema);
-    }
-
-    @Override
     public Column getColumn(String name) {
         if (declaredColumns == null) {
             return externalTable.getColumn(name);

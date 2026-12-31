@@ -473,8 +473,8 @@ public class Alter {
                 table.dropTag(((DropTagOp) alterOp).getDropTagInfo());
             } else if (alterOp instanceof RenameTableOp) {
                 RenameTableOp renameTableOp = (RenameTableOp) alterOp;
-                table.getCatalog().renameTable(
-                        table.getDbName(), table.getName(), renameTableOp.getNewTableName());
+                table.getCatalog().getDbForDdl(table.getDbName())
+                        .renameTable(table.getName(), renameTableOp.getNewTableName());
             } else if (alterOp instanceof AddColumnOp) {
                 AddColumnOp addColumn = (AddColumnOp) alterOp;
                 table.addColumn(addColumn.getColumnPath(), addColumn.getColumn(), addColumn.getColPos());

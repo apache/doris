@@ -1531,7 +1531,7 @@ public class EditLog {
                     TableBranchOrTagInfo info = (TableBranchOrTagInfo) journal.getData();
                     CatalogIf ctl = Env.getCurrentEnv().getCatalogMgr().getCatalog(info.getCtlName());
                     if (ctl != null) {
-                        ctl.replayOperateOnBranchOrTag(info.getDbName(), info.getTblName());
+                        // Legacy branch/tag records only notify dependents. External metadata reloads on access.
                         env.onTableChanged(info.getCtlName(), info.getDbName(), info.getTblName());
                     }
                     break;

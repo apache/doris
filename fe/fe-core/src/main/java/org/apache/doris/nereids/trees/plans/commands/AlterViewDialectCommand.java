@@ -84,7 +84,7 @@ public class AlterViewDialectCommand extends Command implements ForwardWithSync 
         ConnectorViewMetadata metadata = view.getViewMetadata();
         checkStoredDialects(metadata);
         ExternalViewDialectValidator.validate(ctx, view, metadata, querySql);
-        ((PluginDrivenExternalCatalog) catalog).alterViewDialect(view, new ConnectorViewDialectChange(operation,
+        view.alterViewDialect(new ConnectorViewDialectChange(operation,
                 ExternalViewDialect.DORIS, querySql, metadata.version(), ENGINE_NAME,
                 Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH));
     }

@@ -394,11 +394,6 @@ public class MTMVRewriteUtilTest {
         }
 
         @Override
-        public void setNewFullSchema(List<Column> newSchema) {
-
-        }
-
-        @Override
         public Column getColumn(String name) {
             return null;
         }

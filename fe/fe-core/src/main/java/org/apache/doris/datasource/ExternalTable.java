@@ -146,6 +146,10 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         this.nameMapping = new NameMapping(catalog.getId(), dbName, name, db.getRemoteName(), getRemoteName());
     }
 
+    public void truncateTable(List<String> partitions) throws DdlException {
+        throw unsupportedOperation("Truncate table");
+    }
+
     public void addColumn(ColumnPath path, Column column, ColumnPosition position) throws DdlException {
         throw unsupportedOperation("Add column");
     }
@@ -299,10 +303,6 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
             return schema;
         }
         return schema.stream().filter(Column::isVisible).collect(Collectors.toList());
-    }
-
-    @Override
-    public void setNewFullSchema(List<Column> newSchema) {
     }
 
     @Override

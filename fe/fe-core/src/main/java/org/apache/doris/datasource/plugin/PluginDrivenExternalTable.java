@@ -46,6 +46,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -536,6 +537,15 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public boolean supportsNestedColumnSchemaChange() {
         return hasCapability(ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE);
+    }
+
+    @Override
+    public void truncateTable(List<String> partitions) throws DdlException {
+        PluginTableOperations.truncateTable(this, partitions);
+    }
+
+    public void alterViewDialect(ConnectorViewDialectChange change) throws DdlException {
+        PluginTableOperations.alterViewDialect(this, change);
     }
 
     @Override

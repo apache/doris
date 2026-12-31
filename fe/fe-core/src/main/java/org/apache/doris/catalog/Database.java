@@ -479,7 +479,6 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         return Pair.of(result, isTableExist);
     }
 
-    @Override
     public boolean registerTable(TableIf table) {
         boolean result = true;
         Table olapTable = (Table) table;
@@ -502,7 +501,6 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         return result;
     }
 
-    @Override
     public void unregisterTable(String tableName) {
         if (GlobalVariable.isStoredTableNamesLowerCase()) {
             tableName = tableName.toLowerCase();

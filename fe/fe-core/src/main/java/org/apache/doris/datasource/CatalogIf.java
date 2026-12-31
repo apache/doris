@@ -234,10 +234,6 @@ public interface CatalogIf<T extends DatabaseIf> {
     void dropTable(String dbName, String tableName, boolean isView, boolean isMtmv, boolean isStream, boolean ifExists,
             boolean mustTemporary, boolean force) throws DdlException;
 
-    default void renameTable(String dbName, String oldTableName, String newTableName) throws DdlException {
-        throw new UnsupportedOperationException("Not support rename table operation");
-    }
-
     void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo, boolean forceDrop,
                        String rawTruncateSql)
             throws DdlException;
@@ -247,19 +243,5 @@ public interface CatalogIf<T extends DatabaseIf> {
     /** For InternalCatalog, DB names are always case-sensitive (return 0). */
     default int getLowerCaseDatabaseNames() {
         return 0;
-    }
-
-    // Convert from remote database name to local database name, overridden by subclass if necessary
-    default String fromRemoteDatabaseName(String remoteDatabaseName) {
-        return remoteDatabaseName;
-    }
-
-    // Convert from remote table name to local table name, overridden by subclass if necessary
-    default String fromRemoteTableName(String remoteDatabaseName, String remoteTableName) {
-        return remoteTableName;
-    }
-
-    default void replayOperateOnBranchOrTag(String dbName, String tblName) {
-
     }
 }

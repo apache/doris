@@ -19,6 +19,7 @@ package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
 import org.apache.doris.catalog.info.CreateOrReplaceTagInfo;
@@ -29,22 +30,32 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.connector.converter.ConnectorBranchTagConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldConverter;
+import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
+import org.apache.doris.persist.TruncateTableInfo;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Map;
 
-/** Routes ALTER TABLE changes through the connector for the current statement. */
+/** Routes table and view changes through the connector for the current statement. */
 final class PluginTableOperations {
+    private static final Logger LOG = LogManager.getLogger(PluginTableOperations.class);
+
     private PluginTableOperations() {
     }
 
@@ -65,7 +76,58 @@ final class PluginTableOperations {
         } catch (DorisConnectorException e) {
             throw new DdlException(e.getMessage(), e);
         }
-        catalog.afterExternalDdl(table, updateTime);
+        afterExternalDdl(catalog, table, updateTime);
+    }
+
+    /** A view is addressed by remote names and a validated version, without a table handle. */
+    static void alterViewDialect(PluginDrivenExternalTable view, ConnectorViewDialectChange change)
+            throws DdlException {
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) view.getCatalog();
+        Connector connector = catalog.getConnector();
+        ConnectorSession session = catalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        long updateTime = System.currentTimeMillis();
+        try {
+            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(catalog, view, updateTime);
+        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
+                catalog.getName(), view.getDbName(), view.getName(), change.base().versionId());
+    }
+
+    /** TRUNCATE has its own journal record and timestamps the completed mutation. */
+    static void truncateTable(PluginDrivenExternalTable table, List<String> partitions) throws DdlException {
+        ExternalDatabase db = table.getDb();
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
+        Connector connector = catalog.getConnector();
+        ConnectorSession session = catalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        ConnectorTableHandle handle = catalog.resolveAlterHandle(table, session, metadata);
+        try {
+            metadata.truncateTable(session, handle, partitions);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        long updateTime = System.currentTimeMillis();
+        Env.getCurrentEnv().getEditLog().logTruncateTable(
+                new TruncateTableInfo(catalog.getName(), db.getFullName(), table.getName(), partitions, updateTime));
+        Env.getCurrentEnv().getRefreshManager().refreshTableInternal(db, table, updateTime);
+        LOG.info("finished to truncate table {}.{}.{}", catalog.getName(), db.getFullName(), table.getName());
+    }
+
+    /** Persist local identity before refreshing the cached table or the resolved transient table. */
+    private static void afterExternalDdl(PluginDrivenExternalCatalog catalog, ExternalTable externalTable,
+            long updateTime) {
+        Env.getCurrentEnv().getEditLog().logRefreshExternalTable(
+                ExternalObjectLog.createForRefreshTable(
+                        catalog.getId(), externalTable.getDbName(), externalTable.getName(), updateTime));
+        ExternalTable refreshTarget = catalog.getDbForReplay(externalTable.getDbName())
+                .flatMap(db -> db.getTableForReplay(externalTable.getName()))
+                .orElse(externalTable);
+        Env.getCurrentEnv().getRefreshManager()
+                .refreshTableInternal(refreshTarget.getDb(), refreshTarget, updateTime);
     }
 
     static void addColumn(PluginDrivenExternalTable table, ColumnPath path, Column column, ColumnPosition position)

@@ -22,7 +22,6 @@ import org.apache.doris.catalog.DatabaseProperty;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.MysqlDb;
-import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -40,6 +39,7 @@ import org.apache.doris.datasource.metacache.FeMetaCacheEntry;
 import org.apache.doris.datasource.metacache.IdNameIndex;
 import org.apache.doris.datasource.metacache.NameCacheValue;
 import org.apache.doris.datasource.test.TestExternalDatabase;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -107,6 +107,29 @@ public abstract class ExternalDatabase
         this.id = id;
         this.name = name;
         this.remoteName = remoteName;
+    }
+
+    /** Returns true for an existing IF NOT EXISTS target, so CTAS skips the insert. */
+    public boolean createTable(CreateTableInfo info) throws DdlException {
+        throw new DdlException("Create table is not supported for catalog: " + extCatalog.getName());
+    }
+
+    /** Keep the spelling supplied by the statement for errors even when the database name was folded. */
+    public void dropTable(String requestedDbName, String tableName, boolean ifExists, boolean mustTemporary)
+            throws DdlException {
+        throw new DdlException("Drop table is not supported for catalog: " + extCatalog.getName());
+    }
+
+    public void renameTable(String oldTableName, String newTableName) throws DdlException {
+        throw new DdlException("Rename table is not supported for catalog: " + extCatalog.getName());
+    }
+
+    public ExternalTable getTableForDdl(String requestedDbName, String tableName) throws DdlException {
+        ExternalTable table = getTableNullable(tableName);
+        if (table == null) {
+            throw new DdlException("Failed to get table: '" + tableName + "' in database: " + requestedDbName);
+        }
+        return table;
     }
 
     public void setExtCatalog(ExternalCatalog extCatalog) {
@@ -880,7 +903,6 @@ public abstract class ExternalDatabase
         tableIdNameIndex = new IdNameIndex("external table");
     }
 
-    @Override
     public void unregisterTable(String tableName) {
         String localTableName = tableName;
         try {
@@ -946,9 +968,7 @@ public abstract class ExternalDatabase
     }
 
     // Used by incremental metastore-event registration.
-    @Override
-    public boolean registerTable(TableIf tableIf) {
-        ExternalTable table = (ExternalTable) tableIf;
+    public boolean registerTable(ExternalTable table) {
         try {
             makeSureInitialized();
             if (LOG.isDebugEnabled()) {

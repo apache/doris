@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -28,6 +29,7 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.qe.ConnectContext;
 
 import java.util.function.Function;
@@ -48,6 +50,22 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase {
     public PluginDrivenExternalDatabase(ExternalCatalog extCatalog, long id,
             String name, String remoteName) {
         super(extCatalog, id, name, remoteName);
+    }
+
+    @Override
+    public boolean createTable(CreateTableInfo info) throws DdlException {
+        return PluginDatabaseOperations.createTable(this, info);
+    }
+
+    @Override
+    public void dropTable(String requestedDbName, String tableName, boolean ifExists, boolean mustTemporary)
+            throws DdlException {
+        PluginDatabaseOperations.dropTable(this, requestedDbName, tableName, ifExists, mustTemporary);
+    }
+
+    @Override
+    public void renameTable(String oldTableName, String newTableName) throws DdlException {
+        PluginDatabaseOperations.renameTable(this, oldTableName, newTableName);
     }
 
     /**

@@ -200,8 +200,6 @@ public interface TableIf {
         return getBaseSchema(full);
     }
 
-    void setNewFullSchema(List<Column> newSchema);
-
     Column getColumn(String name);
 
     default int getBaseColumnIdxByName(String colName) {

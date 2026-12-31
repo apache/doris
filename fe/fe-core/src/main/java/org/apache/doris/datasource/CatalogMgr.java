@@ -873,20 +873,19 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         if (!(catalog instanceof ExternalCatalog)) {
             throw new DdlException("Only support create ExternalCatalog Tables");
         }
-        DatabaseIf db = catalog.getDbNullable(localDbName);
+        ExternalDatabase db = ((ExternalCatalog) catalog).getDbNullable(localDbName);
         if (db == null) {
             return;
         }
 
-        ExternalDatabase externalDatabase = (ExternalDatabase) db;
         long tblId = Util.genIdByName(catalogName, db.getFullName(), localTableName);
 
         db.writeLock();
         try {
             // buildTableForInit dispatches to the catalog's own table type, so connector events do not depend
             // on a connector-specific ExternalDatabase subtype.
-            ExternalTable namedTable = externalDatabase.buildTableForInit(
-                    remoteTableName, localTableName, tblId, (ExternalCatalog) catalog, externalDatabase, false);
+            ExternalTable namedTable = db.buildTableForInit(
+                    remoteTableName, localTableName, tblId, (ExternalCatalog) catalog, db, false);
             namedTable.setUpdateTime(updateTime);
             db.registerTable(namedTable);
         } finally {

@@ -83,6 +83,7 @@ import org.mockito.Mockito;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
@@ -370,7 +371,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testDropTableKeepsExactCleanupAfterDatabaseCacheEviction() throws Exception {
         // local db1.t1 maps to remote DB1.TBL1 (name mapping enabled).
-        ExternalDatabase db = mockExternalDatabase();   // resolution db (getDbNullable)
+        ExternalDatabase db = ddlDatabase();   // resolution db (getDbNullable)
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getId()).thenReturn(TABLE_ID);
@@ -418,7 +419,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableIfExistsWhenMissingTableIsNoop() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.doReturn(null).when(db).getTableNullable("missing");
         catalog.dbNullableResult = db;
 
@@ -430,12 +431,13 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableMissingTableWithoutIfExistsThrows() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.doReturn(null).when(db).getTableNullable("missing");
         catalog.dbNullableResult = db;
 
-        Assertions.assertThrows(DdlException.class,
-                () -> catalog.dropTable("db1", "missing", false, false, false, false, false, false));
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.dropTable("DB1", "missing", false, false, false, false, false, false));
+        Assertions.assertTrue(error.getMessage().contains("in database: DB1"));
         Mockito.verifyNoInteractions(metadata);
     }
 
@@ -443,7 +445,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testDropTemporaryTableNeverDropsPermanentExternalTable() {
         // An external catalog hosts no temporary tables, so the name resolves to the permanent table.
         // DROP TEMPORARY TABLE must report the missing temporary table and leave the permanent one alone.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
@@ -462,7 +464,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testDropTemporaryTableIfExistsIsNoopAndKeepsPermanentExternalTable() throws Exception {
         // With IF EXISTS the missing temporary table is a no-op; the permanent table must survive.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.doReturn(table).when(db).getTableNullable("t1");
@@ -478,7 +480,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     public void testDropTableIgnoresStaleReadHandleAfterRemoteDrop(boolean ifExists) throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getId()).thenReturn(TABLE_ID);
@@ -506,7 +508,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableHandleAbsentAfterLocalResolveCleansLocalStateWithIfExists() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getId()).thenReturn(TABLE_ID);
@@ -527,7 +529,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableHandleAbsentAfterLocalResolveThrowsWithoutIfExists() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
         Mockito.when(table.getRemoteName()).thenReturn("TBL1");
@@ -542,7 +544,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableWrapsConnectorException() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
         Mockito.when(table.getRemoteName()).thenReturn("TBL1");
@@ -562,7 +564,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropTableRoutesViewToDropViewAndUnregisters() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable view = Mockito.mock(ExternalTable.class);
         Mockito.when(view.getName()).thenReturn("v1");
         Mockito.when(view.getRemoteDbName()).thenReturn("DB1");
@@ -592,7 +594,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testDropViewWrapsConnectorException() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable view = Mockito.mock(ExternalTable.class);
         Mockito.when(view.getRemoteDbName()).thenReturn("DB1");
         Mockito.when(view.getRemoteName()).thenReturn("V1");
@@ -619,10 +621,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testAlterViewDialectRoutesByRemoteNameAndRefreshesEveryFe() throws Exception {
         // WHY: the connector names the view by its REMOTE names, and every FE must drop what it cached of the view,
         // as after the other external DDL. MUTATION: pass the local names, or skip afterExternalDdl -> red.
-        ExternalTable view = mockAlterTable();
+        PluginDrivenExternalTable view = ddlTable();
         ConnectorViewDialectChange change = dialectChange();
 
-        catalog.alterViewDialect(view, change);
+        view.alterViewDialect(change);
 
         Mockito.verify(metadata).alterViewDialect(session, "DB1", "TBL1", change);
         ArgumentCaptor<ExternalObjectLog> logCap = ArgumentCaptor.forClass(ExternalObjectLog.class);
@@ -634,12 +636,12 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testAlterViewDialectFailureChangesNothingHere() {
-        ExternalTable view = mockAlterTable();
+        PluginDrivenExternalTable view = ddlTable();
         ConnectorViewDialectChange change = dialectChange();
         Mockito.doThrow(new DorisConnectorException("View db1.v1 changed after the query was validated"))
                 .when(metadata).alterViewDialect(session, "DB1", "TBL1", change);
 
-        DdlException ex = Assertions.assertThrows(DdlException.class, () -> catalog.alterViewDialect(view, change));
+        DdlException ex = Assertions.assertThrows(DdlException.class, () -> view.alterViewDialect(change));
         Assertions.assertTrue(ex.getMessage().contains("View db1.v1 changed after the query was validated"),
                 ex.getMessage());
         Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
@@ -651,7 +653,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testRenameTableKeepsCanonicalExactCleanupAfterDatabaseCacheEviction() throws Exception {
         // local db1.t1 maps to remote DB1.TBL1 (name mapping enabled).
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getId()).thenReturn(TABLE_ID);
@@ -669,7 +671,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             return null;
         }).when(metadata).renameTable(session, handle, "REMOTE_T2");
 
-        catalog.renameTable("db1", "t1", "REMOTE_T2");
+        catalog.getDbForDdl("db1").renameTable("t1", "REMOTE_T2");
 
         Mockito.verify(metadata).getTableHandle(session, "DB1", "TBL1");
         Mockito.verify(metadata).renameTable(session, handle, "REMOTE_T2");
@@ -695,7 +697,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testRenameResolvesDestinationIdentityBeforeRemoteMutation() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
         Mockito.when(table.getRemoteName()).thenReturn("TBL1");
@@ -707,7 +709,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.of(handle));
 
         Assertions.assertThrows(IllegalStateException.class,
-                () -> catalog.renameTable("db1", "t1", "TBL2"));
+                () -> catalog.getDbForDdl("db1").renameTable("t1", "TBL2"));
 
         Mockito.verify(metadata, Mockito.never()).renameTable(Mockito.any(), Mockito.any(), Mockito.anyString());
         Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
@@ -715,7 +717,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testRenameTableUsesStructuralSourceInvalidationAndDestinationBarrier() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getId()).thenReturn(TABLE_ID);
@@ -728,7 +730,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
         Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1")).thenReturn(Optional.of(handle));
 
-        catalog.renameTable("db1", "t1", "t2");
+        catalog.getDbForDdl("db1").renameTable("t1", "t2");
 
         long destinationId = Util.genIdByName("test-catalog", "db1", "t2");
         InOrder order = Mockito.inOrder(mockEditLog, connector, cachedDb, mockMetaCacheMgr);
@@ -744,23 +746,23 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testRenameTableMissingDbThrows() {
         catalog.dbNullableResult = null;
 
-        Assertions.assertThrows(DdlException.class, () -> catalog.renameTable("missing", "t1", "t2"));
+        Assertions.assertThrows(DdlException.class, () -> catalog.getDbForDdl("missing").renameTable("t1", "t2"));
         Mockito.verifyNoInteractions(metadata);
     }
 
     @Test
     public void testRenameTableMissingTableThrows() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.doReturn(null).when(db).getTableNullable("t1");
         catalog.dbNullableResult = db;
 
-        Assertions.assertThrows(DdlException.class, () -> catalog.renameTable("db1", "t1", "t2"));
+        Assertions.assertThrows(DdlException.class, () -> catalog.getDbForDdl("db1").renameTable("t1", "t2"));
         Mockito.verifyNoInteractions(metadata);
     }
 
     @Test
     public void testRenameTableWrapsConnectorExceptionAndSkipsBookkeeping() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         ExternalTable table = Mockito.mock(ExternalTable.class);
         Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
         Mockito.when(table.getRemoteName()).thenReturn("TBL1");
@@ -773,7 +775,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Mockito.doThrow(new DorisConnectorException("boom")).when(metadata).renameTable(session, handle, "t2");
 
         DdlException ex = Assertions.assertThrows(DdlException.class,
-                () -> catalog.renameTable("db1", "t1", "t2"));
+                () -> catalog.getDbForDdl("db1").renameTable("t1", "t2"));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
         Mockito.verifyNoInteractions(mockConstraintManager);
@@ -784,7 +786,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testCreateTablePassesRemoteDbNameToConverter() throws UserException {
         // local db1 maps to remote DB1.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ExternalDatabase replayDb = mockExternalDatabase();
@@ -818,7 +820,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testCreateTableInvalidatesDbCacheUsingLocalNames() throws UserException {
         // remote DB1 != local db1, so the LOCAL-name assertions below are meaningful.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ExternalDatabase replayDb = mockExternalDatabase();
@@ -851,7 +853,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateTablePersistsCanonicalLocalTableName() throws UserException {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         Mockito.when(db.canonicalLocalTableNameFromRemote("REMOTE_T1")).thenReturn("local_t1");
         catalog.dbNullableResult = db;
@@ -881,7 +883,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateTableIfNotExistsEvictsPreexistingRowCount() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         catalog.dbNullableResult = db;
         catalog.dbForReplayResult = Optional.of(db);
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
@@ -919,7 +921,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testCreateTableAfterExternalDropIgnoresCachedReadHandle(boolean ifNotExists) throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         // The engine name cache has expired, but the connector still holds the previous read handle.
@@ -944,7 +946,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     void testCreateFailureCannotUseCachedHandleAsConcurrentCreateProof() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ConnectorTableHandle stale = Mockito.mock(ConnectorTableHandle.class);
@@ -972,7 +974,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testCreateTableIfNotExistsLosingTheCreateRaceReturnsTrueWithoutEditLog() throws Exception {
         // The existence probe and the remote create are not atomic: here the probe says ABSENT and the
         // connector then fails because a concurrent creator won the race in between.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ExternalDatabase replayDb = mockExternalDatabase();
@@ -1001,7 +1003,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testCreateTableWithoutIfNotExistsLosingTheCreateRaceStillThrows() {
         // Same race, but the user did NOT write IF NOT EXISTS: the failure must surface, never be
         // laundered into a success by the re-probe.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
@@ -1023,7 +1025,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     public void testCreateTableIfNotExistsExistingLocalTableReturnsTrue() throws Exception {
         // Remote says absent (getTableHandle empty) but the FE cache HAS it -- the local arm of the
         // legacy OR (createTableImpl:189, the case-sensitivity / stale-remote guard).
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         Mockito.doReturn(Mockito.mock(ExternalTable.class)).when(db).getTableNullable("t1");
         catalog.dbNullableResult = db;
@@ -1059,7 +1061,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateTableIfNotExistsValidatesOnlyWhenTargetIsAbsent() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         catalog.dbNullableResult = db;
         Mockito.when(metadata.getTableHandle(session, "DB1", "t1")).thenReturn(Optional.empty());
         catalog.createTableValidationFailure = new DdlException("unsupported catalog configuration");
@@ -1077,7 +1079,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testCreateTableExistingRemoteTableWithoutIfNotExistsReportsErrno1050() {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
@@ -1098,7 +1100,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
     @Test
     public void testCreateTableLocalConflictWithoutIfNotExistsRejects() throws Exception {
         // A case-folded local name may conflict even when the case-sensitive remote name is absent.
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         Mockito.doReturn(Mockito.mock(ExternalTable.class)).when(db).getTableNullable("t1");
         catalog.dbNullableResult = db;
@@ -1127,10 +1129,9 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     @Test
     public void testTruncateTablePersistsCanonicalLocalNames() throws Exception {
-        ExternalDatabase db = mockExternalDatabase();
+        ExternalDatabase db = ddlDatabase();
         Mockito.when(db.getId()).thenReturn(DATABASE_ID);
-        ExternalTable table = mockAlterTable();
-        Mockito.when(table.getId()).thenReturn(TABLE_ID);
+        ExternalTable table = new PluginDrivenExternalTable(TABLE_ID, "t1", "TBL1", catalog, db);
         Mockito.when(db.getFullName()).thenReturn("db1");
         Mockito.doReturn(table).when(db).getTableNullable("T1");
         catalog.dbNullableResult = db;
@@ -1145,6 +1146,36 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Assertions.assertEquals("db1", log.getValue().getDb());
         Assertions.assertEquals("t1", log.getValue().getTable());
         Mockito.verify(mockRefreshManager).refreshTableInternal(Mockito.eq(db), Mockito.eq(table), Mockito.anyLong());
+    }
+
+    @Test
+    public void testTruncatePartitionsUsesDdlHandleAndDedicatedLog() throws Exception {
+        PluginDrivenExternalTable table = ddlTable();
+        ConnectorTableHandle handle = stubAlterHandle();
+        List<String> partitions = Arrays.asList("p1", "p2");
+
+        table.truncateTable(partitions);
+
+        InOrder order = Mockito.inOrder(metadata, mockEditLog, mockRefreshManager);
+        order.verify(metadata).truncateTable(session, handle, partitions);
+        ArgumentCaptor<TruncateTableInfo> log = ArgumentCaptor.forClass(TruncateTableInfo.class);
+        order.verify(mockEditLog).logTruncateTable(log.capture());
+        Assertions.assertEquals(partitions, log.getValue().getExtPartNames());
+        order.verify(mockRefreshManager).refreshTableInternal(Mockito.eq(table.getDb()), Mockito.eq(table),
+                Mockito.anyLong());
+        Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
+    }
+
+    @Test
+    public void testTruncateFailureSkipsLogAndRefresh() {
+        PluginDrivenExternalTable table = ddlTable();
+        ConnectorTableHandle handle = stubAlterHandle();
+        Mockito.doThrow(new DorisConnectorException("truncate rejected")).when(metadata)
+                .truncateTable(session, handle, null);
+
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> table.truncateTable(null));
+        Assertions.assertTrue(error.getMessage().contains("truncate rejected"));
+        Mockito.verifyNoInteractions(mockEditLog, mockRefreshManager);
     }
 
     @Test
@@ -1757,7 +1788,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         return table;
     }
 
-    private ExternalTable ddlTable() {
+    private PluginDrivenExternalTable ddlTable() {
         return new PluginDrivenExternalTable(TABLE_ID, "t1", "TBL1", catalog, mockExternalDatabase());
     }
 
@@ -1782,6 +1813,14 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
     private static Column nullableIntColumn(String name) {
         return new Column(name, Type.INT, false, null, true, null, "");
+    }
+
+    private PluginDrivenExternalDatabase ddlDatabase() {
+        PluginDrivenExternalDatabase db = Mockito.spy(
+                new PluginDrivenExternalDatabase(catalog, DATABASE_ID, "db1", "DB1"));
+        Mockito.doReturn(null).when(db).getTableNullable(Mockito.anyString());
+        Mockito.doAnswer(inv -> inv.getArgument(0)).when(db).canonicalLocalTableNameFromRemote(Mockito.anyString());
+        return db;
     }
 
     private ExternalDatabase mockExternalDatabase() {
