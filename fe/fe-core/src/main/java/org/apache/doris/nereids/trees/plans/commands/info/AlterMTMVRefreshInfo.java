@@ -59,6 +59,9 @@ public class AlterMTMVRefreshInfo extends AlterMTMVInfo {
             if (newMethod == null) {
                 return;
             }
+            if (newMethod == mtmv.getRefreshInfo().getRefreshMethod()) {
+                return;
+            }
             if (newMethod == RefreshMethod.INCREMENTAL) {
                 // ALTER only changes metadata. It cannot add the hidden IVM
                 // row-id column, UNIQUE KEY layout, or persisted IVM streams.
@@ -74,9 +77,6 @@ public class AlterMTMVRefreshInfo extends AlterMTMVInfo {
                 throw new AnalysisException(
                         "Cannot ALTER refresh method to PARTITIONS on a non-partitioned materialized view. "
                         + "Please recreate the materialized view with PARTITION BY.");
-            }
-            if (newMethod == mtmv.getRefreshInfo().getRefreshMethod()) {
-                return;
             }
             if (mtmv.isIvm()) {
                 // Changing an IVM MV to another default method would leave IVM
