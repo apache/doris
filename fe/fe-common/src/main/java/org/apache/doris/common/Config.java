@@ -579,10 +579,6 @@ public class Config extends ConfigBase {
             "The maximum HTTP header size of Jetty, in bytes, the default value is 1MB."})
     public static int jetty_server_max_http_header_size = 1048576;
 
-    @ConfField(description = {"是否禁用 mini load，默认禁用",
-            "Whether to disable mini load, disabled by default"})
-    public static boolean disable_mini_load = true;
-
     @ConfField(description = {"mysql nio server 的 backlog 数量。"
             + "如果调大这个值，则需同时调整 /proc/sys/net/core/somaxconn 的值",
             "The backlog number of mysql nio server. "
