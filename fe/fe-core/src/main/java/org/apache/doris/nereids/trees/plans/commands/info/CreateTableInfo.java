@@ -63,6 +63,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -495,7 +496,7 @@ public class CreateTableInfo {
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
             // External catalogs validate VARBINARY support in their connectors.
-            if (targetIsInternalCatalog && columnDef.getType().typeContainsVarbinary()) {
+            if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
@@ -1229,6 +1230,7 @@ public class CreateTableInfo {
                 Expression expr;
                 try {
                     expr = analyzer.analyze(boundSlotExpression, new ExpressionRewriteContext(cascadesContext));
+                    expr = CheckCast.rewriteAndValidate(expr);
                 } catch (AnalysisException e) {
                     throw new AnalysisException("In generated column '" + column.getName() + "', "
                             + Utils.convertFirstChar(e.getMessage()));

@@ -106,8 +106,6 @@ suite("test_cast") {
     qt_sql4 "select cast(cast('11:11:11' as time) as string);"
     qt_sql5 "select cast(cast('11:11:11' as time) as text);"
     qt_sql6 "select cast(cast('11:11:11' as time) as varchar);"
-    // TODO(lihangyu): need to be fixed
-    // qt_sql7 "select cast(cast('11:11:11' as time) as variant);"
 
     check_fold_consistency "cast(cast('11:11:11' as time) as char);"
     check_fold_consistency "cast(cast('11:11:11' as time) as string);"
@@ -116,6 +114,10 @@ suite("test_cast") {
     test {
         sql "select cast(cast('11:11:11' as time) as variant)"
         exception "cannot cast TIMEV2(0) to variant"
+    }
+    test {
+        sql "select cast(cast('\"11:11:11\"' as variant) as time)"
+        exception "cannot cast variant to TIMEV2(0)"
     }
 
     qt_sql8 "select cast('-01:00:00' as time);"

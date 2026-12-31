@@ -186,7 +186,7 @@ public class ColumnDefinition {
     }
 
     public boolean containsNestedSpatialType() {
-        return type.isComplexType() && containsSpatialType(type);
+        return type.isComplexType() && type.typeContainsSpatialType();
     }
 
     public boolean containsNestedVarBinaryType() {
@@ -371,7 +371,10 @@ public class ColumnDefinition {
                 && !type.isVariantType()
                 && !type.isMapType()
                 && !type.isStructType()
-                && !type.isFileType();
+                && !type.isFileType()
+                && !type.isTimeType()
+                && !type.isVarBinaryType()
+                && !type.typeContainsSpatialType();
     }
 
     private void checkKeyColumnType(boolean isOlap) {
@@ -400,10 +403,6 @@ public class ColumnDefinition {
                         + getName() + "].");
             }
         }
-    }
-
-    private static boolean containsSpatialType(DataType dataType) {
-        return dataType.typeContainsSpatialType();
     }
 
     /** Persist the source column's effective signature in the new table, including for a legacy source. */
@@ -476,15 +475,17 @@ public class ColumnDefinition {
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
         analyzeType();
+        if (isOlap && !allowNestedSpatialTypes && type.typeContainsSpatialType()) {
+            throw new AnalysisException("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
+        }
+        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
         if (isOlap) {
             Optional<String> unsupportedOlapReason =
                     type.toCatalogDataType().getUnsupportedOlapStorageReason(name);
             if (unsupportedOlapReason.isPresent()) {
                 throw new AnalysisException(unsupportedOlapReason.get());
             }
-        }
-        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
-        if (!isOlap && type.typeContainsFile()) {
+        } else if (type.typeContainsFile()) {
             throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
                     + "': FILE and types containing FILE cannot be used as table columns");
         }
@@ -661,7 +662,7 @@ public class ColumnDefinition {
 
         // from old planner CreateTableStmt's analyze method, after call columnDef.analyze(engineName.equals("olap"));
         if (isOlap && type.isComplexType()) {
-            if (isKey) {
+            if (isKey || clusterKeySet.contains(name)) {
                 throw new AnalysisException(type.toCatalogDataType().getPrimitiveType()
                         + " can only be used in the non-key column at present.");
             }

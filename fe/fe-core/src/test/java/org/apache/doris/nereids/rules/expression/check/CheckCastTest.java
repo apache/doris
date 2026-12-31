@@ -80,18 +80,35 @@ public class CheckCastTest {
                 HllType.INSTANCE,
                 QuantileStateType.INSTANCE,
                 aggStateType);
+        DataType decimal256 = DecimalV3Type.createDecimalV3TypeNotCheck256(
+                DecimalV3Type.MAX_DECIMAL128_PRECISION + 1, 0);
         for (DataType leaf : nonPersistableLeaves) {
             StructType structure = new StructType(List.of(new StructField("f", leaf, true, "")));
+            AggStateType nestedAgg = new AggStateType("any_value",
+                    Collections.singletonList(leaf), Collections.singletonList(true), true);
             for (DataType candidate : List.of(leaf, ArrayType.of(leaf),
-                    MapType.of(StringType.INSTANCE, leaf), structure,
-                    ArrayType.of(MapType.of(StringType.INSTANCE, structure)))) {
+                    MapType.of(StringType.INSTANCE, leaf), MapType.of(leaf, StringType.INSTANCE),
+                    structure, nestedAgg, ArrayType.of(MapType.of(StringType.INSTANCE, structure)))) {
                 for (boolean strict : List.of(false, true)) {
                     Assertions.assertFalse(CheckCast.check(candidate, VariantType.INSTANCE, strict),
                             candidate.toSql());
                     Assertions.assertFalse(CheckCast.check(candidate, ConnectorComputeVariantType.INSTANCE, strict),
                             candidate.toSql());
+                    Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, candidate, strict),
+                            candidate.toSql());
                 }
             }
+        }
+        for (boolean strict : List.of(false, true)) {
+            Assertions.assertTrue(CheckCast.check(TimeStampTzType.MAX, VariantType.INSTANCE, strict));
+            Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, TimeStampTzType.MAX, strict));
+            Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, JsonType.INSTANCE, strict));
+            Assertions.assertFalse(CheckCast.check(decimal256, VariantType.INSTANCE, strict));
+            Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, decimal256, strict));
+            Assertions.assertFalse(CheckCast.check(
+                    VariantType.INSTANCE, ArrayType.of(MapType.SYSTEM_DEFAULT), strict));
+            Assertions.assertFalse(CheckCast.check(
+                    VariantType.INSTANCE, ArrayType.of(StructType.SYSTEM_DEFAULT), strict));
         }
         Assertions.assertFalse(CheckCast.check(
                 org.apache.doris.nereids.types.coercion.AnyDataType.INSTANCE_WITHOUT_INDEX,
@@ -1922,7 +1939,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, true));
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, StringType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, JsonType.INSTANCE, true));
-        Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
+        Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, true));
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, true));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, true));
@@ -1955,7 +1972,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, false));
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, StringType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, JsonType.INSTANCE, false));
-        Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
+        Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, false));
         Assertions.assertTrue(CheckCast.check(MapType.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, false));
         Assertions.assertFalse(CheckCast.check(MapType.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, false));
@@ -1990,7 +2007,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, true));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, StringType.INSTANCE, true));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, JsonType.INSTANCE, true));
-        Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
+        Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, VariantType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, true));
         Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, true));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, true));
@@ -2046,7 +2063,7 @@ public class CheckCastTest {
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, false));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, StringType.INSTANCE, false));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, JsonType.INSTANCE, false));
-        Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
+        Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, VariantType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, ArrayType.SYSTEM_DEFAULT, false));
         Assertions.assertFalse(CheckCast.check(StructType.SYSTEM_DEFAULT, MapType.SYSTEM_DEFAULT, false));
         Assertions.assertTrue(CheckCast.check(StructType.SYSTEM_DEFAULT, StructType.SYSTEM_DEFAULT, false));

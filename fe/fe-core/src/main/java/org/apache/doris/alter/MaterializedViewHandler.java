@@ -692,9 +692,21 @@ public class MaterializedViewHandler extends AlterHandler {
             if (unsupportedMvReason.isPresent()) {
                 throw new DdlException(unsupportedMvReason.get());
             }
+            if (column.isKey() && (column.getType().isObjectStored() || column.getType().isAggStateType())) {
+                throw new DdlException("Key column can not set complex type:" + column.getName());
+            }
             if (createMvCommand.getMVKeysType() != KeysType.AGG_KEYS
-                    && (column.getType().isBitmapType() || column.getType().isHllType())) {
-                throw new DdlException("Bitmap/HLL type only support aggregate table");
+                    && !Config.enable_non_aggregate_table_state_types) {
+                if (column.getType().isBitmapType() || column.getType().isHllType()) {
+                    throw new DdlException("Bitmap/HLL type only support aggregate table");
+                }
+                if (column.getType().isQuantileStateType() || column.getType().isAggStateType()) {
+                    throw new DdlException(column.getType().toSql()
+                            + " type is only supported in aggregate key tables, column: " + column.getName());
+                }
+            }
+            if (column.getType().isAggStateType() && column.isAllowNull()) {
+                throw new DdlException("AGG_STATE column must be not nullable, column:" + column.getName());
             }
         }
 

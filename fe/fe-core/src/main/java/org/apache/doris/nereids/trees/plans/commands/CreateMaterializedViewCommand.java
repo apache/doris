@@ -47,7 +47,6 @@ import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
-import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -206,9 +205,9 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
-        validateCasts(result.first);
+        LogicalPlan validatedPlan = CheckCast.rewriteAndValidate(result.first, result.second);
         PlanValidator planValidator = new PlanValidator();
-        planValidator.validate(result.first, result.second);
+        planValidator.validate(validatedPlan, result.second);
         mvColumnItemList = planValidator.context.selectItems;
         whereClauseItem = planValidator.context.filterItem;
         mvKeysType = planValidator.context.keysType;
@@ -219,20 +218,6 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ALTER");
         }
-    }
-
-    private static void validateCasts(Plan plan) {
-        plan.foreach(node -> {
-            if (node instanceof Plan) {
-                for (Expression expr : ((Plan) node).getExpressions()) {
-                    expr.foreach(e -> {
-                        if (e instanceof Cast) {
-                            CheckCast.validate(ConvertAggStateCast.convert((Cast) e));
-                        }
-                    });
-                }
-            }
-        });
     }
 
     private Pair<LogicalPlan, CascadesContext> analyzeLogicalPlan(LogicalPlan unboundPlan,
@@ -391,7 +376,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
             int groupByExprCount = aggregate.getGroupByExpressions().size();
             context.groupByExprs = Maps.newHashMap();
             for (int i = 0; i < groupByExprCount; ++i) {
-                if (outputs.get(i).getDataType().isObjectOrVariantType()) {
+                if (outputs.get(i).getDataType().isOnlyMetricType()) {
                     throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
                 }
                 context.groupByExprs.put(outputs.get(i).getExprId(), outputs.get(i));
@@ -408,7 +393,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
             }
             checkNoNondeterministicFunctionOrUnnest(sort);
             if (sort.getOrderKeys().stream().anyMatch((
-                    orderKey -> orderKey.getExpr().getDataType().isObjectOrVariantType()))) {
+                    orderKey -> orderKey.getExpr().getDataType().isOnlyMetricType()))) {
                 throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
             }
             context.orderByExprs = (List<NamedExpression>) sort.getExpressions();

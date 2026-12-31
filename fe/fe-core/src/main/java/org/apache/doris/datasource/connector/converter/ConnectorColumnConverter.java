@@ -275,7 +275,9 @@ public final class ConnectorColumnConverter {
                 return ConnectorType.of(primitiveType.toString(),
                         scalar.getScalarPrecision(), scalar.getScalarScale());
             }
-            if (primitiveType == PrimitiveType.DATETIMEV2 || primitiveType == PrimitiveType.TIMESTAMPTZ) {
+            if (primitiveType == PrimitiveType.DATETIMEV2
+                    || primitiveType == PrimitiveType.TIMESTAMPTZ
+                    || primitiveType == PrimitiveType.TIMEV2) {
                 return ConnectorType.of(primitiveType.toString(), scalar.getScalarScale(), 0);
             }
             if (primitiveType == PrimitiveType.GEOMETRY || primitiveType == PrimitiveType.GEOGRAPHY) {

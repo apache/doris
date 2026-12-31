@@ -559,6 +559,46 @@ public abstract class Type {
         return anySubTypeMatch(Type::isVariantType);
     }
 
+    private boolean hasDecimal256VariantTemplate() {
+        return isVariantType() && ((VariantType) this).getPredefinedFields().stream()
+                .anyMatch(field -> field.getType().anySubTypeMatch(
+                        t -> t.getPrimitiveType() == PrimitiveType.DECIMAL256));
+    }
+
+    private boolean hasInvalidVariantTemplate() {
+        return isVariantType() && ((VariantType) this).getPredefinedFields().stream()
+                .anyMatch(field -> !supportSubType(field.getType()));
+    }
+
+    private boolean hasUnsupportedOlapSubType() {
+        if (isArrayType()) {
+            return !ARRAY.supportSubType(((ArrayType) this).getItemType());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().isComplexType()
+                    || !MAP.supportSubType(mapType.getKeyType())
+                    || !MAP.supportSubType(mapType.getValueType());
+        } else if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> !STRUCT.supportSubType(field.getType()));
+        } else if (isAggStateType()) {
+            AggStateType agg = (AggStateType) this;
+            String fn = agg.getFunctionName();
+            if ("array_agg".equalsIgnoreCase(fn) && !agg.getSubTypes().isEmpty()
+                    && !ARRAY.supportSubType(agg.getSubTypes().get(0))) {
+                return true;
+            }
+            if (("map_agg".equalsIgnoreCase(fn) || "map_agg_v2".equalsIgnoreCase(fn))
+                    && agg.getSubTypes().size() >= 2) {
+                Type key = agg.getSubTypes().get(0);
+                Type val = agg.getSubTypes().get(1);
+                return key.isComplexType() || key.isDate() || key.isDatetime()
+                        || !MAP.supportSubType(key) || !MAP.supportSubType(val);
+            }
+        }
+        return false;
+    }
+
     /**
      * Single source of truth for whether a column type (including nested containers
      * and AGG_STATE signatures) can be persisted in a Doris internal OLAP table or
@@ -577,6 +617,14 @@ public abstract class Type {
         }
         if (typeContainsVarbinary()) {
             return Optional.of("doris do not support varbinary create table, could use it by catalog");
+        }
+        if (anySubTypeMatch(Type::hasDecimal256VariantTemplate)) {
+            return Optional.of("Decimal256 is not supported in VARIANT templates for column '"
+                    + columnName + "'");
+        }
+        if (!isSupported() || anySubTypeMatch(t -> t.isNull() || !t.isSupported()
+                || t.hasInvalidVariantTemplate() || t.hasUnsupportedOlapSubType())) {
+            return Optional.of("Unsupported data type: " + toSql());
         }
         return Optional.empty();
     }

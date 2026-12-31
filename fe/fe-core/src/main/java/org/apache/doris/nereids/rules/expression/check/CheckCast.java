@@ -17,19 +17,24 @@
 
 package org.apache.doris.nereids.rules.expression.check;
 
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.jobs.rewrite.BottomUpVisitorRewriteJob;
+import org.apache.doris.nereids.rules.FilteredRules;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
+import org.apache.doris.nereids.rules.expression.ExpressionRewrite;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.CharType;
-import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -63,6 +68,7 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.types.coercion.PrimitiveType;
 import org.apache.doris.qe.SessionVariable;
 
+import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -78,6 +84,11 @@ public class CheckCast implements ExpressionPatternRuleFactory {
     public static CheckCast INSTANCE = new CheckCast();
     public static final Map<Class<? extends DataType>, Set<Class<? extends DataType>>> strictCastWhiteList;
     public static final Map<Class<? extends DataType>, Set<Class<? extends DataType>>> unStrictCastWhiteList;
+    private static final ExpressionRewrite CAST_REWRITE_AND_CHECK =
+            new ExpressionRewrite((expr, ctx) -> rewriteAndValidate(expr));
+    private static final BottomUpVisitorRewriteJob PLAN_CAST_REWRITE_AND_CHECK =
+            new BottomUpVisitorRewriteJob(
+                    new FilteredRules(CAST_REWRITE_AND_CHECK.buildRules()), Predicates.alwaysTrue());
 
     static {
         Set<Class<? extends DataType>> allowedTypes = Sets.newHashSet();
@@ -177,6 +188,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes.add(TimeStampNsType.class);
         allowedTypes.add(TimeStampTzType.class);
         allowToStringLikeType(allowedTypes);
+        allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(TimeStampTzType.class, allowedTypes);
 
         // Time
@@ -267,7 +279,6 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowedTypes = Sets.newHashSet();
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(MapType.class);
-        allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(MapType.class, allowedTypes);
 
         // struct
@@ -275,7 +286,6 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         allowToStringLikeType(allowedTypes);
         allowedTypes.add(StructType.class);
         allowedTypes.add(JsonType.class);
-        allowedTypes.add(VariantType.class);
         strictCastWhiteList.put(StructType.class, allowedTypes);
 
         // json
@@ -379,12 +389,34 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         return cast;
     }
 
-    private static boolean isSupportedVariantCastSource(DataType sourceType) {
-        return !sourceType.typeContainsTime()
-                && !sourceType.typeContainsFile()
-                && !sourceType.typeContainsSpatialType()
-                && !sourceType.typeContainsVarbinary()
-                && !sourceType.typeContainsObjectOrAggState();
+    /** Push down AGG_STATE casts top-down and validate all resulting casts bottom-up. */
+    public static Expression rewriteAndValidate(Expression expr) {
+        if (expr instanceof Cast) {
+            expr = ConvertAggStateCast.convert((Cast) expr);
+        }
+        if (expr.arity() > 0) {
+            ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expr.arity());
+            boolean changed = false;
+            for (Expression child : expr.children()) {
+                Expression newChild = rewriteAndValidate(child);
+                changed |= newChild != child;
+                children.add(newChild);
+            }
+            if (changed) {
+                expr = expr.withChildren(children.build());
+            }
+        }
+        if (expr instanceof Cast) {
+            validate((Cast) expr);
+        }
+        return expr;
+    }
+
+    /** Push down AGG_STATE casts and validate all resulting casts across an analyzed plan. */
+    public static LogicalPlan rewriteAndValidate(LogicalPlan plan, CascadesContext cascadesContext) {
+        cascadesContext.setRewritePlan(plan);
+        PLAN_CAST_REWRITE_AND_CHECK.execute(cascadesContext.getCurrentJobContext());
+        return (LogicalPlan) cascadesContext.getRewritePlan();
     }
 
     public static boolean checkWithLooseAggState(DataType originalType, DataType targetType, boolean isStrictMode) {
@@ -403,26 +435,14 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (originalType.typeContainsFile() || targetType.typeContainsFile()) {
             return false;
         }
-        // Variant cannot store non-persistable or aggregate-state types (directly or as container leaves),
-        // and spatial leaves must not cast in either direction.
-        if ((targetType.isVariantType() && !isSupportedVariantCastSource(originalType))
-                || (originalType.isVariantType() && targetType.typeContainsSpatialType())) {
-            return false;
-        }
-        if (originalType instanceof ConnectorComputeVariantType && targetType.isVariantType()) {
-            // The connector marker and ordinary Variant share the V2 runtime carrier. Allow the
-            // marker to cross the sink boundary without relaxing casts between stored Variant layouts.
-            return true;
-        }
-        if (targetType instanceof ConnectorComputeVariantType) {
-            return VariantType.isSupportedComputeV2CastSource(originalType);
-        }
-        if (originalType.isVariantType() && (targetType instanceof PrimitiveType || targetType.isArrayType())) {
-            // variant could cast to primitive types and array
-            return true;
-        }
         if (originalType.isNullType()) {
             return true;
+        }
+        if (targetType.isVariantType()) {
+            return VariantType.isSupportedComputeV2CastSource(originalType);
+        }
+        if (originalType.isVariantType()) {
+            return VariantType.isSupportedComputeV2CastTarget(targetType);
         }
         if (originalType.equals(targetType)) {
             return true;

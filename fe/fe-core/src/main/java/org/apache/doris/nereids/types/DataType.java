@@ -847,23 +847,14 @@ public abstract class DataType {
         return anySubTypeMatch(t -> t instanceof GeometryType || t instanceof GeographyType);
     }
 
-    /** Whether this type or a nested complex type contains BITMAP, HLL, QUANTILE_STATE, or AGG_STATE. */
-    public boolean typeContainsObjectOrAggState() {
-        return anySubTypeMatch(t -> t.isObjectType() || t.isAggStateType());
-    }
-
     /** Validate explicit VARIANT<...> predefined field templates using the standard DDL whitelist. */
     public void validateVariantTemplates() {
-        if (this instanceof VariantType && !((VariantType) this).getPredefinedFields().isEmpty()) {
-            validateDataType();
-        } else if (this instanceof ArrayType) {
-            ((ArrayType) this).getItemType().validateVariantTemplates();
-        } else if (this instanceof MapType) {
-            ((MapType) this).getKeyType().validateVariantTemplates();
-            ((MapType) this).getValueType().validateVariantTemplates();
-        } else if (this instanceof StructType) {
-            ((StructType) this).getFields().forEach(field -> field.getDataType().validateVariantTemplates());
-        }
+        anySubTypeMatch(t -> {
+            if (t instanceof VariantType && !((VariantType) t).getPredefinedFields().isEmpty()) {
+                t.validateDataType();
+            }
+            return false;
+        });
     }
 
     public boolean isFileType() {
@@ -1125,6 +1116,16 @@ public abstract class DataType {
                     }
                 }
             }
+        } else if (catalogType.isAggStateType()) {
+            org.apache.doris.catalog.AggStateType aggState =
+                    (org.apache.doris.catalog.AggStateType) catalogType;
+            for (Type subType : aggState.getSubTypes()) {
+                validateCatalogDataType(subType, allowNestedSpatialTypes, allowNestedVarbinary);
+            }
+            if (aggState.getResultType() != null) {
+                validateCatalogDataType(aggState.getResultType(),
+                        allowNestedSpatialTypes, allowNestedVarbinary);
+            }
         }
     }
 
@@ -1340,6 +1341,10 @@ public abstract class DataType {
                 Set<String> fieldPatterns = new HashSet<>();
                 for (org.apache.doris.catalog.VariantField field : predefinedFields) {
                     Type fieldType = field.getType();
+                    if (fieldType.anySubTypeMatch(t -> t.getPrimitiveType()
+                            == org.apache.doris.catalog.PrimitiveType.DECIMAL256)) {
+                        throw new AnalysisException("Decimal256 is not supported in VARIANT templates");
+                    }
                     validateNestedType(scalarType, fieldType);
                     if (!fieldPatterns.add(field.getPattern())) {
                         throw new AnalysisException("Duplicate field name " + field.getPattern()
