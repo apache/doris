@@ -63,6 +63,9 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -404,7 +407,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      */
     private Transaction openTransaction(Table loaded, boolean requireCurrentPartitionSpec) {
         return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null,
-                writeOperation == WriteOperation.REWRITE ? this::validateRewriteDeletes : null);
+                writeOperation == WriteOperation.REWRITE ? this::validateRewriteDeletes : null, catalogFlavor);
     }
 
     /**
@@ -416,12 +419,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
             String boundWriteMetadataIdentity, Long requiredSnapshotId) {
         return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec,
-                boundWriteMetadataIdentity, requiredSnapshotId, null);
+                boundWriteMetadataIdentity, requiredSnapshotId, null, null);
     }
 
     private static Transaction openTransaction(Table loaded, ConnectorContext context,
             IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
-            String boundWriteMetadataIdentity, Long requiredSnapshotId, Consumer<TableMetadata> validateRewrite) {
+            String boundWriteMetadataIdentity, Long requiredSnapshotId, Consumer<TableMetadata> validateRewrite,
+            String catalogFlavor) {
         IcebergEncryptionRead.checkWrite(loaded);
         HadoopAuthenticator auth = context instanceof TcclPinningConnectorContext
                 ? ((TcclPinningConnectorContext) context).getPluginAuthenticator()
@@ -442,7 +446,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Ordinary writes also need the refresh/CAS fence: encryption may be enabled after sink planning.
         writeOps = new ValidatingTableOperations(
                 writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
-                boundWriteMetadataIdentity, requiredSnapshotId, realOps.current().formatVersion(), validateRewrite);
+                boundWriteMetadataIdentity, requiredSnapshotId, realOps.current().formatVersion(), validateRewrite,
+                catalogFlavor);
         return loaded instanceof BaseTable
                 ? Transactions.newTransaction(loaded.name(), writeOps, ((BaseTable) loaded).reporter())
                 : Transactions.newTransaction(loaded.name(), writeOps);
@@ -474,12 +479,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // affected-row preflight inspected, so a concurrent commit aborts instead of changing the removed set.
         private final Long requiredSnapshotId;
         private final Consumer<TableMetadata> validateRewrite;
+        private final boolean useCatalogMetadata;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
                 boolean requireCurrentPartitionSpec, String tableName,
                 String boundWriteMetadataIdentity, Long requiredSnapshotId, int admittedFormat,
-                Consumer<TableMetadata> validateRewrite) {
+                Consumer<TableMetadata> validateRewrite, String catalogFlavor) {
             this.delegate = delegate;
             this.writeSchemaContext = writeSchemaContext;
             this.requireCurrentPartitionSpec = requireCurrentPartitionSpec;
@@ -487,6 +493,9 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             this.boundWriteMetadataIdentity = boundWriteMetadataIdentity;
             this.requiredSnapshotId = requiredSnapshotId;
             this.validateRewrite = validateRewrite;
+            this.useCatalogMetadata = validateRewrite != null
+                    && (IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor)
+                            || IcebergCatalogProperties.TYPE_HMS.equals(catalogFlavor));
             IcebergWriterHelper.validateWriteFormat(admittedFormat);
             this.admittedFormat = admittedFormat;
         }
@@ -524,13 +533,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         delegate.refresh(), "Iceberg table %s no longer exists", tableName);
                 IcebergEncryptionRead.checkWrite(refreshedMetadata);
                 checkFormat(refreshedMetadata);
-                String metadataFileLocation = Preconditions.checkNotNull(
-                        refreshedMetadata.metadataFileLocation(),
-                        "Iceberg table %s has no current metadata file", tableName);
-                // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
-                // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-                TableMetadata currentMetadata =
-                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                TableMetadata currentMetadata = metadataForValidation(refreshedMetadata);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
                 Table currentTable = new BaseTable(
@@ -554,6 +557,25 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 checkRequiredSnapshot(currentMetadata);
             }
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+        }
+
+        private TableMetadata metadataForValidation(TableMetadata refreshed) {
+            // REST provides the metadata inline. HMS compares the metadata pointer at commit. Neither
+            // requires the client to reopen a JSON file that may be inaccessible or already retired.
+            if (useCatalogMetadata) {
+                return refreshed;
+            }
+            // Hadoop can reuse a V1 filename after DROP/CREATE. Verify the UUID from the actual file.
+            String location = Preconditions.checkNotNull(refreshed.metadataFileLocation(),
+                    "Iceberg table %s has no current metadata file", tableName);
+            try {
+                return TableMetadataParser.read(delegate.io(), location);
+            } catch (NotFoundException e) {
+                if (validateRewrite == null) {
+                    throw e;
+                }
+                throw new CommitFailedException(e, "Iceberg metadata retired before rewrite of %s", tableName);
+            }
         }
 
         private void checkFormat(TableMetadata metadata) {
@@ -601,7 +623,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             checkFormat(metadata);
             // Interim snapshots skip final schema/snapshot fences, but must retain the transaction's format.
             return new ValidatingTableOperations(delegate.temp(metadata), null, false, tableName,
-                    null, null, admittedFormat, null);
+                    null, null, admittedFormat, null, null);
         }
 
         @Override
@@ -920,8 +942,19 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
-                buildPendingOperation();
-                transaction.commitTransaction();
+                boolean staged = false;
+                try {
+                    buildPendingOperation();
+                    staged = true;
+                    transaction.commitTransaction();
+                } catch (RuntimeException failure) {
+                    // SDK cleanup covers staged metadata, not the BE's files. Once publication starts,
+                    // only a definite rejection permits deleting those files. A lost reply is ambiguous.
+                    if (writeOperation == WriteOperation.REWRITE && (!staged || failure instanceof CleanableFailure)) {
+                        rollback();
+                    }
+                    throw failure;
+                }
                 return null;
             });
         } catch (Exception e) {

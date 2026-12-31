@@ -54,12 +54,14 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.types.Types;
@@ -3056,8 +3058,77 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"rest", "hms", "hadoop"})
+    void rewriteCommitsWithCatalogMetadataWhenJsonIsUnavailable(String flavor) {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2", "write.format.default", "parquet"));
+        String original = "s3://b/db1/t1/old.parquet";
+        String replacement = "s3://b/db1/t1/new.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        String json = ops.current().metadataFileLocation();
+        AtomicInteger reads = new AtomicInteger();
+        // REST supplies metadata inline. An HMS pointer can also advance and retire this file after refresh.
+        FileIO io = (FileIO) Proxy.newProxyInstance(FileIO.class.getClassLoader(), new Class<?>[] {FileIO.class},
+                (proxy, method, args) -> {
+                    if ("newInputFile".equals(method.getName()) && json.equals(args[0])
+                            && reads.getAndIncrement() == 0) {
+                        throw new NotFoundException("Catalog metadata is unavailable: %s", json);
+                    }
+                    return invokeUnwrapped(ops.io(), method, args);
+                });
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) ->
+                        "io".equals(method.getName()) ? io : invokeUnwrapped(ops, method, args)), table.name());
+        RecordingIcebergCatalogOps catalog = opsReturning(target);
+        RecordingConnectorContext ctx = new RecordingConnectorContext();
+        try (IcebergConnectorTransaction driver = IcebergWritePlanProviderTest.rewriteTransaction(catalog, ctx);
+                IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, catalog, ctx,
+                        null, flavor, driver.getRewriteRead())) {
+            txn.addCommitLocation(COMMIT_LOCATION);
+            txn.beginWrite(SESSION, "db1", "t1", pinnedCtx(WriteOperation.REWRITE, table));
+            txn.registerRewriteSourceFiles(Collections.singleton(original));
+            txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
+            txn.commit();
+        }
+        // Hadoop must verify the file again on retry to distinguish a reused metadata filename.
+        Assertions.assertEquals("hadoop".equals(flavor) ? 2 : 0, reads.get());
+        table.refresh();
+        Assertions.assertEquals(Collections.singletonList(replacement), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
+    }
+
+    @Test
+    void rewriteKeepsReportedOutputWhenCommitStateIsUnknown() throws IOException {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String original = "s3://b/db1/t1/old.parquet";
+        String replacement = "s3://b/db1/t1/unknown-state.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        table.io().newOutputFile(replacement).create().close();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                    Object result = invokeUnwrapped(ops, method, args);
+                    if ("commit".equals(method.getName())) {
+                        throw new CommitStateUnknownException(new IOException("lost acknowledgment"));
+                    }
+                    return result;
+                }), table.name());
+        IcebergConnectorTransaction txn = rewriteTxn(target);
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(original));
+        txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(CommitStateUnknownException.class, failure.getCause());
+        Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+        table.refresh();
+        Assertions.assertEquals(replacement, currentDataFiles(table).iterator().next().location());
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    public void rewriteDetectsConcurrentDeleteOnRewrittenFile(boolean deleteBeforeBegin) {
+    public void rewriteDetectsConcurrentDeleteOnRewrittenFile(boolean deleteBeforeBegin) throws IOException {
         Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
                 PartitionSpec.unpartitioned(), props("format-version", "2"));
         String path = "s3://b/db1/t1/old.parquet";
@@ -3072,11 +3143,14 @@ public class IcebergConnectorTransactionTest {
             txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         }
         txn.registerRewriteSourceFiles(Collections.singleton(path));
-        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/compacted.parquet", 5L, 2048L)));
+        String output = "s3://b/db1/t1/uncommitted-" + deleteBeforeBegin + ".parquet";
+        table.io().newOutputFile(output).create().close();
+        txn.addCommitData(commitBytes(dataFileItem(output, 5L, 2048L)));
 
         DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
         Assertions.assertInstanceOf(ValidationException.class, failure.getCause());
         Assertions.assertTrue(failure.getCause().getMessage().contains("found new delete for replaced data file"));
+        Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(output).exists());
         table.refresh();
         Assertions.assertEquals(Collections.singletonList(path), currentDataFiles(table).stream()
                 .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
