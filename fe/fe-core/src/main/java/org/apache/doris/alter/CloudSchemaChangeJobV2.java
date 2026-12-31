@@ -242,6 +242,8 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
                                 ? tbl.getInvertedIndexFileStorageFormatForPartition(partitionId) : null;
                 KeysType originKeysType = tbl.getKeysTypeByIndexId(originIndexId);
                 List<Index> tabletIndexes = originIndexId == tbl.getBaseIndexId() ? indexes : null;
+                boolean shadowStoreRowColumn = shadowStoreRowColumn(tbl, shadowSchema);
+                List<Integer> shadowRowStoreColUids = shadowRowStoreColumnUniqueIds(tbl, shadowStoreRowColumn);
 
                 Cloud.CreateTabletsRequest.Builder requestBuilder =
                         Cloud.CreateTabletsRequest.newBuilder()
@@ -257,7 +259,8 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
                                             tbl.getCompressionType(), tbl.getStorageFormat(),
                                             tbl.getStoragePolicy(), tbl.isInMemory(), true,
                                             tbl.getName(), tbl.getTTLSeconds(),
-                                            tbl.getEnableUniqueKeyMergeOnWrite(), tbl.storeRowColumn(),
+                                            tbl.getEnableUniqueKeyMergeOnWrite(),
+                                            shadowStoreRowColumn,
                                             shadowSchemaVersion, tbl.getCompactionPolicy(),
                                             tbl.getTimeSeriesCompactionGoalSizeMbytes(),
                                             tbl.getTimeSeriesCompactionFileCountThreshold(),
@@ -265,7 +268,7 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
                                             tbl.getTimeSeriesCompactionEmptyRowsetsThreshold(),
                                             tbl.getTimeSeriesCompactionLevelThreshold(),
                                             tbl.disableAutoCompaction(),
-                                            tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
+                                            shadowRowStoreColUids,
                                             invertedIndexFileStorageFormat,
                                             tbl.rowStorePageSize(),
                                             tbl.variantEnableFlattenNested(),
