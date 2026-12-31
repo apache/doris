@@ -17,21 +17,73 @@
 
 package org.apache.doris.service.arrowflight;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.service.arrowflight.results.FlightSqlChannel;
+import org.apache.doris.service.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.service.arrowflight.sessions.FlightSessionsManager;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TUniqueId;
 
+import com.google.protobuf.Any;
 import org.apache.arrow.flight.FlightDescriptor;
+import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightProducer.CallContext;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
+import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class DorisFlightSqlProducerTest {
+
+    @Test
+    public void testBackendResultUsesActiveTokenAndOmitsSql() throws Exception {
+        ConnectContext ctx = Mockito.spy(new ConnectContext());
+        Mockito.doReturn(Mockito.mock(FlightSqlChannel.class)).when(ctx).getFlightSqlChannel();
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(env.getClusterId()).thenReturn(42);
+        Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(new TokenManager.Snapshot(
+                List.of(new TokenManager.TokenEntry("T1", "active"), new TokenManager.TokenEntry("T2", "pending")),
+                "T1"));
+        ctx.setEnv(env);
+        FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
+        Mockito.when(sessions.getConnectContext("token")).thenReturn(ctx);
+        CallContext call = Mockito.mock(CallContext.class);
+        Mockito.when(call.peerIdentity()).thenReturn("token");
+        DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
+                Location.forGrpcInsecure("127.0.0.1", 9090), sessions);
+        try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
+                FlightSqlConnectProcessor.class, (mock, context) -> {
+                    Mockito.doAnswer(invocation -> {
+                        ctx.setReturnResultFromLocal(false);
+                        ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(1L, 2L),
+                                new TNetworkAddress("127.0.0.1", 8050), new TNetworkAddress("127.0.0.1", 8060),
+                                new ArrayList<>()));
+                        return null;
+                    }).when(mock).handleQuery(Mockito.anyString());
+                    Mockito.when(mock.getArrowSchema()).thenReturn(new Schema(new ArrayList<>()));
+                })) {
+            CommandStatementQuery request = CommandStatementQuery.newBuilder().setQuery("select 1").build();
+            FlightEndpoint endpoint = producer.getFlightInfoStatement(request, call,
+                    FlightDescriptor.command(new byte[0])).getEndpoints().get(0);
+            String handle = Any.parseFrom(endpoint.getTicket().getBytes()).unpack(TicketStatementQuery.class)
+                    .getStatementHandle().toStringUtf8();
+            Assert.assertEquals(9, handle.split("&", -1).length);
+            Assert.assertTrue(handle.startsWith("1-2&127.0.0.1&8060&v1&42&T1&"));
+            Assert.assertEquals(List.of(Location.forGrpcInsecure("127.0.0.1", 8050)), endpoint.getLocations());
+        } finally {
+            producer.close();
+        }
+    }
 
     // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259):
     // executeAndSendResult() registers it as a deferred executor on the ConnectContext right after

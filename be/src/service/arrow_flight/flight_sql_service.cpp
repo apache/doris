@@ -19,58 +19,149 @@
 
 #include <absl/strings/str_split.h>
 #include <arrow/status.h>
+#include <glog/logging.h>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
 
+#include <charconv>
+#include <cstdint>
 #include <memory>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "arrow/flight/sql/server.h"
+#include "common/config.h"
 #include "format/arrow/arrow_utils.h"
+#include "runtime/cluster_info.h"
+#include "runtime/exec_env.h"
 #include "service/arrow_flight/arrow_flight_batch_reader.h"
 #include "service/arrow_flight/flight_sql_info.h"
 #include "service/backend_options.h"
+#include "util/time.h"
 #include "util/uid_util.h"
 #include "util/url_coding.h"
 
 namespace doris::flight {
 
+namespace {
+constexpr int kSignedFieldCount = 9;
+constexpr int64_t kClockSkewMs = 30000;
+constexpr std::string_view kKeyDomain = "doris/flight-ticket/key/v1";
+// Include the terminating NUL in the authenticated prefix, matching the FE signer.
+constexpr char kPayloadDomain[] = "doris/flight-ticket/payload/v1";
+
+arrow::Status invalid_signature() {
+    // Do not disclose which cluster or token IDs the BE recognizes.
+    return arrow::Status::Invalid("Invalid Flight ticket signature");
+}
+
+Status hmac_sha256(std::string_view key, std::string_view message, std::string* result) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    unsigned int length = 0;
+    // Fail closed if OpenSSL cannot produce a complete digest.
+    if (HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+             reinterpret_cast<const unsigned char*>(message.data()), message.size(), digest,
+             &length) == nullptr ||
+        length != SHA256_DIGEST_LENGTH) {
+        return Status::InternalError("Flight ticket HMAC failed");
+    }
+    result->assign(reinterpret_cast<const char*>(digest), length);
+    return Status::OK();
+}
+
+bool parse_number(const std::string& text, auto* value) {
+    auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
+    return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size();
+}
+
+arrow::Status verify_flight_ticket(const std::string& ticket,
+                                   const std::vector<std::string>& fields,
+                                   const ClusterInfo& cluster, int64_t now_ms) {
+    // queryId & host & port & v1 & clusterId & tokenId & issued & expires & MAC
+    if (fields.size() != kSignedFieldCount) {
+        return arrow::Status::Invalid("Malformed Flight ticket");
+    }
+    if (fields[3] != "v1") {
+        return arrow::Status::Invalid("Unsupported Flight ticket version");
+    }
+    int32_t cluster_id = 0;
+    int64_t issued = 0;
+    int64_t expires = 0;
+    if (fields[5].empty() || fields[8].empty() || !parse_number(fields[4], &cluster_id) ||
+        !parse_number(fields[6], &issued) || !parse_number(fields[7], &expires)) {
+        return arrow::Status::Invalid("Malformed Flight ticket");
+    }
+    // Rotation may have changed the active token since the FE issued this ticket.
+    auto token = cluster.get_token(fields[5]);
+    if (!token || token->empty()) {
+        LOG_EVERY_T(WARNING, 60) << "Flight ticket verification failed: unknown_token_id";
+        return invalid_signature();
+    }
+
+    // Cover the exact original bytes, including the token ID. Only the final MAC is excluded.
+    std::string message(kPayloadDomain, sizeof(kPayloadDomain));
+    message.append(ticket, 0, ticket.rfind('&'));
+    std::string key;
+    RETURN_ARROW_STATUS_IF_ERROR(hmac_sha256(*token, kKeyDomain, &key));
+    std::string digest;
+    RETURN_ARROW_STATUS_IF_ERROR(hmac_sha256(key, message, &digest));
+    std::string expected;
+    base64_encode(digest, &expected);
+    if (fields[8].size() != expected.size() ||
+        CRYPTO_memcmp(fields[8].data(), expected.data(), expected.size()) != 0) {
+        return invalid_signature();
+    }
+    if (cluster_id != cluster.cluster_id) {
+        LOG_EVERY_T(WARNING, 60) << "Flight ticket verification failed: cluster_id_mismatch";
+        return invalid_signature();
+    }
+
+    // Report time errors only for authenticated tickets from this cluster.
+    if (issued < 0 || expires <= issued) {
+        return arrow::Status::Invalid("Malformed Flight ticket");
+    }
+    if (issued > now_ms && issued - now_ms > kClockSkewMs) {
+        return arrow::Status::Invalid("Flight ticket is not yet valid");
+    }
+    if (now_ms > expires && now_ms - expires > kClockSkewMs) {
+        return arrow::Status::Invalid("Flight ticket has expired");
+    }
+    return arrow::Status::OK();
+}
+} // namespace
+
+arrow::Result<std::shared_ptr<QueryStatement>> FlightSqlServer::decode_ticket(
+        const std::string& ticket, const ClusterInfo* cluster, int64_t now_ms) {
+    std::vector<std::string> fields =
+            absl::StrSplit(ticket, absl::MaxSplits('&', kSignedFieldCount));
+    if (config::enable_arrow_flight_ticket_signature_check) {
+        // Reject stripped signatures before choosing either a local reader or a forwarding target.
+        ARROW_RETURN_NOT_OK(verify_flight_ticket(ticket, fields, *cluster, now_ms));
+    } else if (fields.size() != 4 && fields.size() != kSignedFieldCount) {
+        return arrow::Status::Invalid("Malformed Flight ticket");
+    }
+
+    std::vector<std::string> str = absl::StrSplit(fields[0], absl::MaxSplits('-', 2));
+    if (str.size() != 2) {
+        return arrow::Status::Invalid("Malformed Flight ticket: missing query id");
+    }
+
+    TUniqueId queryid;
+    from_hex(&queryid.hi, str[0]);
+    from_hex(&queryid.lo, str[1]);
+    TNetworkAddress result_addr;
+    result_addr.hostname = fields[1];
+    if (!parse_number(fields[2], &result_addr.port)) {
+        return arrow::Status::Invalid("Malformed Flight ticket: invalid port");
+    }
+    // During rolling upgrades, ignore the fourth (SQL) field of legacy unsigned tickets.
+    return std::make_shared<QueryStatement>(queryid, std::move(result_addr));
+}
+
 class FlightSqlServer::Impl {
-private:
-    // Create a Ticket that combines a sql and a query ID.
-    arrow::Result<arrow::flight::Ticket> encode_ticket(const std::string& sql,
-                                                       const std::string& query_id) {
-        std::string query = query_id;
-        query += ':';
-        query += sql;
-        ARROW_ASSIGN_OR_RAISE(auto ticket, arrow::flight::sql::CreateStatementQueryTicket(query));
-        return arrow::flight::Ticket {std::move(ticket)};
-    }
-
-    arrow::Result<std::shared_ptr<QueryStatement>> decode_ticket(const std::string& ticket) {
-        std::vector<std::string> fields = absl::StrSplit(ticket, "&");
-        if (fields.size() != 4) {
-            return arrow::Status::Invalid(
-                    fmt::format("Malformed ticket: {}, size: {}", ticket, fields.size()));
-        }
-
-        std::vector<std::string> str = absl::StrSplit(fields[0], "-");
-        if (str.size() != 2) {
-            return arrow::Status::Invalid("Malformed ticket: {}, missing query id: {}", ticket,
-                                          fields[0]);
-        }
-
-        TUniqueId queryid;
-        from_hex(&queryid.hi, str[0]);
-        from_hex(&queryid.lo, str[1]);
-        TNetworkAddress result_addr;
-        result_addr.hostname = fields[1];
-        result_addr.port = std::stoi(fields[2]);
-        const std::string& sql_base64 = fields[3];
-        std::string sql;
-        base64_decode(sql_base64, &sql);
-        std::shared_ptr<QueryStatement> statement =
-                std::make_shared<QueryStatement>(queryid, result_addr, sql);
-        return statement;
-    }
-
 public:
     explicit Impl() = default;
 
@@ -79,7 +170,9 @@ public:
     arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> DoGetStatement(
             const arrow::flight::ServerCallContext& context,
             const arrow::flight::sql::StatementQueryTicket& command) {
-        ARROW_ASSIGN_OR_RAISE(auto statement, decode_ticket(command.statement_handle));
+        ARROW_ASSIGN_OR_RAISE(auto statement,
+                              decode_ticket(command.statement_handle,
+                                            ExecEnv::GetInstance()->cluster_info(), UnixMillis()));
         // if IP:BrpcPort in the Ticket is not current BE node,
         // pulls the query result Block from the BE node specified by IP:BrpcPort,
         // converts it to Arrow Batch and returns it to ADBC client.
@@ -136,11 +229,8 @@ Status FlightSqlServer::init(int port) {
                     .Value(&bind_location));
     arrow::flight::FlightServerOptions flight_options(bind_location);
 
-    // Not authenticated in BE flight server.
-    // After the authentication between the ADBC Client and the FE flight server is completed,
-    // the FE flight server will put the query id in the Ticket and send it back to the Client.
-    // When the Client uses the Ticket to fetch data from the BE flight server, the BE flight
-    // server will verify the query id, this step is equivalent to authentication.
+    // The FE authenticates SQL users and issues HMAC-protected result tickets.
+    // DoGet checks the ticket before accessing results when verification is enabled.
     _header_middleware = std::make_shared<NoOpHeaderAuthServerMiddlewareFactory>();
     _bearer_middleware = std::make_shared<NoOpBearerAuthServerMiddlewareFactory>();
     flight_options.auth_handler = std::make_unique<arrow::flight::NoOpAuthHandler>();

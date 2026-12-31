@@ -86,6 +86,17 @@ public class ConfigBase {
         }
     }
 
+    public static class FlightTicketLifetimeConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            int seconds = Integer.parseInt(confVal.trim());
+            if (seconds < 1 || seconds > 86400) {
+                throw new ConfigException("Config '" + field.getName() + "' must be between 1 and 86400");
+            }
+            field.setInt(null, seconds);
+        }
+    }
+
     // The value must be one of the annotation's options; stored as the option's own spelling.
     public static class OptionsConfHandler implements ConfHandler {
         @Override
@@ -291,6 +302,10 @@ public class ConfigBase {
                     confVal = OptionsConfHandler.checkedOption(f, confVal);
                 }
                 if (confVal.isEmpty()) {
+                    continue;
+                }
+                if (anno.callback() == FlightTicketLifetimeConfHandler.class) {
+                    new FlightTicketLifetimeConfHandler().handle(f, confVal);
                     continue;
                 }
                 setConfigField(f, confVal);

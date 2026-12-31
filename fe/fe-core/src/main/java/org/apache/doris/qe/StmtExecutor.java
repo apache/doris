@@ -1074,7 +1074,7 @@ public class StmtExecutor {
                     }
                 }
                 if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
-                    context.setReturnResultFromLocal(false);
+                    context.prepareFlightSqlRemoteResult();
                 }
                 handleQueryStmt();
                 LOG.info("Query {} finished", DebugUtil.printId(context.queryId));
