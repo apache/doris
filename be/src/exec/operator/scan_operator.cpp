@@ -260,7 +260,7 @@ Status ScanLocalState<Derived>::open(RuntimeState* state) {
                                           predicates_to_string(_slot_id_to_predicates));
     }
 
-    auto status = _eos ? Status::OK() : _prepare_scanners(_scan_dependency);
+    auto status = _eos ? Status::OK() : _prepare_scanners();
     RETURN_IF_ERROR(status);
     if (auto ctx = _scanner_ctx.load()) {
         DCHECK(!_eos && _num_scanners->value() > 0);
@@ -997,7 +997,7 @@ Status ScanLocalStateBase::_normalize_is_null_predicate(
 }
 
 template <typename Derived>
-Status ScanLocalState<Derived>::_prepare_scanners(const DependencySPtr& dependency) {
+Status ScanLocalState<Derived>::_prepare_scanners() {
     if (_helper.runtime_filter_nums() > 0) {
         // Order the residual conjuncts before scanners clone them. For example, an early RF
         // can be cheaper than an existing predicate even though it was appended after it.
@@ -1011,22 +1011,21 @@ Status ScanLocalState<Derived>::_prepare_scanners(const DependencySPtr& dependen
     }
     if (scanners.empty()) {
         _eos = true;
-        dependency->set_always_ready();
+        _scan_dependency->set_always_ready();
     } else {
         COUNTER_SET(_num_scanners, static_cast<int64_t>(scanners.size()));
-        RETURN_IF_ERROR(_start_scanners(_scanners, dependency));
+        RETURN_IF_ERROR(_start_scanners(_scanners));
     }
     return Status::OK();
 }
 
 template <typename Derived>
 Status ScanLocalState<Derived>::_start_scanners(
-        const std::list<std::shared_ptr<ScannerDelegate>>& scanners,
-        const DependencySPtr& dependency) {
+        const std::list<std::shared_ptr<ScannerDelegate>>& scanners) {
     auto& p = _parent->cast<typename Derived::Parent>();
     _scanner_ctx.store(ScannerContext::create_shared(
             state(), this, p._output_tuple_desc, p.has_projection(), scanners, p.limit(),
-            dependency, &p._shared_scan_limit, p._mem_arb, p._mem_limiter, _instance_idx,
+            _scan_dependency, &p._shared_scan_limit, p._mem_arb, p._mem_limiter, _instance_idx,
             _state->get_query_ctx()->get_query_options().__isset.enable_adaptive_scan &&
                     _state->get_query_ctx()->get_query_options().enable_adaptive_scan
 #ifdef BE_TEST

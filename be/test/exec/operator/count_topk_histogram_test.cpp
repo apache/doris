@@ -33,14 +33,19 @@ void repeat_count_key(Histogram& hist, uint16_t bin, std::string_view key, size_
     }
 }
 
-TEST(CountTopKHistogramTest, SampleRequiresDiversityAndSkew) {
-    constexpr size_t rows = 16384;
-    auto probe = [](size_t n, auto bin) { return Histogram::worth_probing(n, 1 << 24, 4, 2, bin); };
-    EXPECT_FALSE(probe(0, [](size_t) { return 0; }));
-    EXPECT_FALSE(probe(rows, [](size_t i) { return i % 4; }));
-    EXPECT_FALSE(probe(rows, [](size_t i) { return i; }));
-    EXPECT_FALSE(probe(rows, [](size_t i) { return i % 3 == 0 ? 0 : i; }));
-    EXPECT_TRUE(probe(rows, [](size_t i) { return i % 3 == 0 ? i % 2 : i; }));
+TEST(CountTopKHistogramTest, UntrackedWinnerSurvivesWitnessLimit) {
+    Histogram hist;
+    // Use the witness byte budget on the first key. The second key still
+    // contributes its full bin count and must survive the cutoff of 2.
+    repeat_count_key(hist, 1, "prefix", Histogram::PROMOTION_ROWS - 1);
+    repeat_count_key(hist, 1, std::string(Histogram::MAX_KEY_BYTES, 'x'), 2);
+    repeat_count_key(hist, 2, "winner", Histogram::PROMOTION_ROWS + 10);
+    hist.add(3, "loser");
+    CountTopKBounds<std::allocator> bounds;
+    bounds.merge(std::move(hist));
+    EXPECT_EQ(2, bounds.finish(1));
+    EXPECT_TRUE(bounds.keep(2));
+    EXPECT_FALSE(bounds.keep(3));
 }
 
 TEST(CountTopKHistogramTest, CollisionsCannotInflateBoundAndTiesSurvive) {

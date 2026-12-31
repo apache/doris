@@ -29,7 +29,7 @@
 
 namespace doris {
 
-// Each scan task counts *all* rows by bin. Only frequent bins are worth
+// Each sink task counts *all* rows by bin. Only frequent bins are worth
 // tracking by value. Missing a heavy hitter can only weaken the lower bound.
 template <template <typename...> class Alloc>
 class CountTopKHistogram {
@@ -59,29 +59,6 @@ public:
             auto& witness = _witnesses[index - 1];
             witness.count += witness.key == key;
         }
-    }
-
-    // Sample a single block for the entire scan. Require both high cardinality
-    // and enough frequent bins to plausibly promote K witnesses per task.
-    // No sample statistic participates in pruning.
-    template <typename BinAt>
-    static bool worth_probing(size_t rows, uint64_t estimated_rows, size_t tasks, size_t k,
-                              BinAt bin_at) {
-        if (rows < 1024 || estimated_rows == 0 || tasks == 0 || k == 0) {
-            return false;
-        }
-        const size_t n = std::min<size_t>(rows, 16384);
-        const auto hits =
-                std::max<uint64_t>(3, 1 + (n * PROMOTION_ROWS * tasks - 1) / estimated_rows);
-        std::vector<uint16_t, Alloc<uint16_t>> sample(BINS);
-        size_t distinct = 0;
-        size_t frequent = 0;
-        for (size_t i = 0; i < n; ++i) {
-            const auto count = ++sample[bin_at(i * rows / n)];
-            distinct += count == 1;
-            frequent += count == hits;
-        }
-        return distinct * 8 >= n && frequent >= k;
     }
 
 private:

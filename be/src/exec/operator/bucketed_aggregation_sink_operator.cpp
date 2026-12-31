@@ -28,6 +28,7 @@
 #include "core/column/column_vector.h"
 #include "exec/common/hash_table/bucketed_string_key.h"
 #include "exec/common/hash_table/hash.h"
+#include "exec/operator/compact_count_replay.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
@@ -107,6 +108,19 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
                 if (p._aggregate_evaluators.size() == 1 &&
                     p._aggregate_evaluators[0]->is_simple_count()) {
                     shared_state.use_simple_count = true;
+                    auto* eval = p._aggregate_evaluators[0];
+                    if (p._compact_topk && p._probe_expr_ctxs.size() == 1 &&
+                        eval->input_exprs_ctxs().empty() && !eval->is_merge()) {
+                        const auto& expr = p._probe_expr_ctxs[0]->root();
+                        const auto type = expr->data_type()->get_primitive_type();
+                        if (expr->node_type() == TExprNodeType::SLOT_REF &&
+                            !expr->data_type()->is_nullable() &&
+                            (type == TYPE_STRING || type == TYPE_VARCHAR)) {
+                            p._compact_replay = std::make_shared<CompactCountReplay>(
+                                    shared_state.num_sink_instances, shared_state.num_buckets,
+                                    p._compact_topk);
+                        }
+                    }
                 }
                 return Status::OK();
             },
@@ -152,7 +166,12 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
     // the same hash key type. We use per-instance _probe_expr_ctxs here (read-only
     // for data types), which is safe since they were cloned above.
     RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
-    if (p._enable_adaptive && _can_defer()) {
+    if (p._compact_replay) {
+        _deferred_rows = ADD_COUNTER(custom_profile(), "AdaptiveStagedRows", TUnit::UNIT);
+        _deferred_bytes = ADD_COUNTER(custom_profile(), "AdaptiveStagedBytes", TUnit::BYTES);
+        _staged_records = ADD_COUNTER(custom_profile(), "AdaptiveStagedRecords", TUnit::UNIT);
+        _defer_timer = ADD_TIMER(custom_profile(), "AdaptiveStageTime");
+    } else if (p._enable_adaptive && _can_defer()) {
         if (p._freeze_threshold > 0) {
             _freeze.resize(_num_buckets);
             COUNTER_SET(ADD_COUNTER(custom_profile(), "AdaptiveFreezeThreshold", TUnit::UNIT),
@@ -512,6 +531,15 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     }
 
     auto rows = (uint32_t)block->rows();
+    if (p._compact_replay) {
+        SCOPED_TIMER(_defer_timer);
+        auto staged = p._compact_replay->append(_instance_idx, *key_columns[0], rows);
+        _buffered_bytes = staged.bytes;
+        COUNTER_UPDATE(_deferred_rows, rows);
+        COUNTER_SET(_deferred_bytes, _buffered_bytes);
+        COUNTER_SET(_staged_records, static_cast<int64_t>(staged.records));
+        return Status::OK();
+    }
     if (_policy.deferring()) {
         RETURN_IF_ERROR(_defer_rows(block, key_columns, rows));
         if (_policy.deferring()) {
@@ -1000,6 +1028,12 @@ Status BucketedAggSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block,
     }
 
     if (eos) {
+        if (_compact_replay) {
+            const auto cutoff = _compact_replay->finish(local_state._instance_idx);
+            COUNTER_SET(
+                    ADD_COUNTER(local_state.custom_profile(), "CompactReplayCutoff", TUnit::UNIT),
+                    static_cast<int64_t>(cutoff));
+        }
         // Mark this sink instance as finished and try to become the merge target.
         // The first sink to finish becomes the merge target — its bucket hash tables
         // are the destination for all other sinks' data during source-side merge.

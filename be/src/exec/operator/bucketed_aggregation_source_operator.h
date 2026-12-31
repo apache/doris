@@ -140,9 +140,6 @@ public:
 
     Status get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
 
-    // Nonzero only when the proven descending sort slot is the first aggregate.
-    uint32_t count_topk_bound() const { return _topk_agg_index == 0 ? _topk_limit : 0; }
-
     // The enclosing TopN must receive every candidate without filtering.
     void try_enable_bucket_topk(const TPlanNode& agg, const TPlanNode& sort,
                                 const DescriptorTbl& descs);

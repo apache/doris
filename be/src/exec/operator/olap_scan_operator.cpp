@@ -98,9 +98,6 @@ Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     }
 
     RETURN_IF_ERROR(Base::init(state, info));
-    if (_parent->cast<OlapScanOperatorX>()._count_topk) {
-        _init_count_topk_prefilter();
-    }
     RETURN_IF_ERROR(_sync_cloud_tablets(state));
 
     _attach_partition_boundaries();

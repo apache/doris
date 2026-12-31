@@ -3319,7 +3319,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableAdaptiveBucketedAgg = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_COUNT_TOPK_PREFILTER, needForward = true,
-            description = "Allow an extra scan to prune unlikely groups before exact bucketed COUNT(*) Top-K "
+            description = "Use compact in-memory replay to prune groups for exact bucketed COUNT(*) Top-K "
                     + "on skewed, high-cardinality strings. Disabled by default.")
     public boolean enableCountTopkPrefilter = false;
 
