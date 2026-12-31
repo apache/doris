@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 class DeltaLakeColumnDependenciesTest {
     private static StructType table(String expression) {
@@ -37,9 +38,28 @@ class DeltaLakeColumnDependenciesTest {
                         .putString(DeltaLakeWriteRules.GENERATION, expression).build());
     }
 
+    private static void checkChange(StructType schema, ConnectorColumnPath path) {
+        DeltaLakeColumnDependencies.check(schema, Map.of(), path, false);
+    }
+
+    @Test
+    void checkReferencesCanIncludeGeneratedColumnsAndDistinctQuotedPaths() {
+        StructType schema = table("year");
+        var properties = Map.of("Delta.Constraints.valid", "g > 0 AND a.b > 0 AND `a``b` > 0");
+        for (var path : List.of(List.of("a"), List.of("A", "B"), List.of("a`b"), List.of("g"))) {
+            Assertions.assertThrows(DorisConnectorException.class, () ->
+                    DeltaLakeColumnDependencies.check(schema, properties, ConnectorColumnPath.of(path), false));
+        }
+        DeltaLakeColumnDependencies.check(schema, properties, ConnectorColumnPath.of("a.b"), false);
+        DeltaLakeColumnDependencies.check(schema, properties, ConnectorColumnPath.of(List.of("a", "c")), false);
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeColumnDependencies.check(
+                schema, Map.of("delta.constraints.c", "a.b IN (1, 2)"), ConnectorColumnPath.of("a.b"), false));
+        blocked(table("g + 1"), "year");
+    }
+
     private static void blocked(StructType schema, String... path) {
         Assertions.assertThrows(DorisConnectorException.class, () ->
-                DeltaLakeColumnDependencies.checkChange(schema, ConnectorColumnPath.of(List.of(path))));
+                checkChange(schema, ConnectorColumnPath.of(List.of(path))));
     }
 
     @Test
@@ -47,25 +67,25 @@ class DeltaLakeColumnDependenciesTest {
         StructType dotted = table("CAST((`a.b` * 2) AS BIGINT) /* year */");
         blocked(dotted, "a.B");
         blocked(dotted, "G");
-        DeltaLakeColumnDependencies.checkChange(dotted, ConnectorColumnPath.of(List.of("a", "b")));
-        DeltaLakeColumnDependencies.checkChange(dotted, ConnectorColumnPath.of("year"));
+        checkChange(dotted, ConnectorColumnPath.of(List.of("a", "b")));
+        checkChange(dotted, ConnectorColumnPath.of("year"));
         StructType nested = table("year(A.b)");
         blocked(nested, "a");
         blocked(nested, "A", "B");
-        DeltaLakeColumnDependencies.checkChange(nested, ConnectorColumnPath.of("a.b"));
-        DeltaLakeColumnDependencies.checkChange(nested, ConnectorColumnPath.of(List.of("a", "c")));
+        checkChange(nested, ConnectorColumnPath.of("a.b"));
+        checkChange(nested, ConnectorColumnPath.of(List.of("a", "c")));
         blocked(table("`a``b`"), "A`B");
         blocked(table("a"), "a", "b");
         blocked(table("-year"), "year");
         var added = ConnectorColumnPath.of(List.of("a", "newField"));
-        DeltaLakeColumnDependencies.checkParentShape(nested, added);
+        DeltaLakeColumnDependencies.check(nested, Map.of(), added.getParentPath(), true);
         Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaLakeColumnDependencies.checkParentShape(table("a"), added));
+                () -> DeltaLakeColumnDependencies.check(table("a"), Map.of(), added.getParentPath(), true));
     }
 
     @Test
     void ignoresLiteralsAndRejectsIncompleteDependencyAnalysis() {
-        DeltaLakeColumnDependencies.checkChange(table("'year'"), ConnectorColumnPath.of("year"));
+        checkChange(table("'year'"), ConnectorColumnPath.of("year"));
         blocked(table("`a.b` + unknown"), "year");
         blocked(table("`a.b` + "), "year");
     }

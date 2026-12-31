@@ -425,10 +425,14 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(before, entries());
         var added = new ConnectorColumn("additional", ConnectorType.of("INT"), null, true, null);
         String id = DeltaKernelCompat.tableId(snapshot);
-        if ("generatedColumns".equals(feature)) {
+        if ("generatedColumns".equals(feature) || "checkConstraints".equals(feature)) {
             DeltaLakeAlterTable.addColumns(runtime.engine, location, id, List.of(added), null);
             Assertions.assertEquals(1, latest().getVersion());
-            Assertions.assertEquals(schema.get("derived"), latest().getSchema().get("derived"));
+            if ("generatedColumns".equals(feature)) {
+                Assertions.assertEquals(schema.get("derived"), latest().getSchema().get("derived"));
+            } else {
+                Assertions.assertEquals("id > 0", latest().getTableProperties().get("delta.constraints.positive_id"));
+            }
             Assertions.assertNotNull(latest().getSchema().get("additional"));
         } else {
             var failure = Assertions.assertThrows(DorisConnectorException.class,

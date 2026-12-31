@@ -175,9 +175,9 @@ final class DeltaLakeDdl {
                     || key.startsWith("__internal.")) {
                 throw new DorisConnectorException("Cannot set reserved Delta Lake table property: " + entry.getKey());
             }
-            if (key.startsWith("delta.constraints.")) {
-                throw new DorisConnectorException("Unsupported Delta Lake writer feature checkConstraints: "
-                        + entry.getKey());
+            if (DeltaLakeWriteRules.isCheckProperty(entry.getKey())) {
+                throw new DorisConnectorException("Cannot set Delta Lake CHECK constraints through table properties: "
+                        + entry.getKey() + ". Use a Delta writer that validates existing rows");
             }
             String property = entry.getKey();
             if (key.startsWith("delta.feature.")) {

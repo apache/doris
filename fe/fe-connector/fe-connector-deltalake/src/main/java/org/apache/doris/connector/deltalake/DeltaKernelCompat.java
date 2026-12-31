@@ -323,22 +323,35 @@ final class DeltaKernelCompat {
             if (!DeltaLakeWriteRules.required(snapshot)) {
                 return prepareProperties(target.engine(), snapshot, properties);
             }
-            // Kernel rejects generated columns in the builder constructor. Only prepare properties on
-            // this view. It must still derive mapping IDs, feature upgrades and row tracking metadata.
-            String key = DeltaLakeWriteRules.GENERATION;
-            StructType schema = snapshot.getSchema();
-            StructType stripped = new StructType(schema.fields().stream().map(field ->
-                    field.getMetadata().contains(key) ? field.withNewMetadata(FieldMetadata.builder()
-                            .fromMetadata(field.getMetadata()).remove(key).build()) : field).toList());
-            Snapshot view = ddlView(target.engine(), snapshot, snapshot.getCommitter(),
-                    snapshot.getMetadata().withNewSchema(stripped));
+            // Kernel checks writer support in the builder constructor. Hide only the expressions
+            // implemented by Doris, only for property preparation. Never commit this temporary view.
+            Metadata original = snapshot.getMetadata();
+            Map<String, String> checks = DeltaLakeWriteRules.checks(original.getConfiguration());
+            List<String> keys = List.of(DeltaLakeWriteRules.GENERATION, DeltaLakeWriteRules.INVARIANT);
+            StructType schema = original.getSchema();
+            List<StructField> stripped = new ArrayList<>();
+            for (StructField field : schema.fields()) {
+                var attributes = FieldMetadata.builder().fromMetadata(field.getMetadata());
+                keys.forEach(attributes::remove);
+                stripped.add(field.withNewMetadata(attributes.build()));
+            }
+            Metadata temporary = original.withConfigurationKeysUnset(checks.keySet())
+                    .withNewSchema(new StructType(stripped));
+            Snapshot view = ddlView(target.engine(), snapshot, snapshot.getCommitter(), temporary);
             TransactionImpl prepared = prepareProperties(target.engine(), view, properties);
-            Metadata metadata = preparedMetadata(prepared, null);
+            // Retain the builder's new mapping IDs, physical names and type history. Restore
+            // the exact property keys, SQL and invariant JSON from this attempt's original snapshot.
+            Metadata metadata = preparedMetadata(prepared, null).withMergedConfiguration(checks);
             List<StructField> fields = new ArrayList<>();
             for (StructField field : metadata.getSchema().fields()) {
-                FieldMetadata original = schema.get(field.getName()).getMetadata();
-                fields.add(original.contains(key) ? field.withNewMetadata(FieldMetadata.builder()
-                        .fromMetadata(field.getMetadata()).putString(key, original.getString(key)).build()) : field);
+                FieldMetadata previous = schema.get(field.getName()).getMetadata();
+                var attributes = FieldMetadata.builder().fromMetadata(field.getMetadata());
+                for (String key : keys) {
+                    if (previous.contains(key)) {
+                        attributes.putString(key, previous.getString(key));
+                    }
+                }
+                fields.add(field.withNewMetadata(attributes.build()));
             }
             // Preserve implicit legacy features when the property change upgrades the protocol.
             Protocol protocol = mergeRestoreProtocol(snapshot.getProtocol(), prepared.getProtocol());
@@ -430,11 +443,6 @@ final class DeltaKernelCompat {
             }
             initialSchema = snapshot.getSchema();
             validateAppend(snapshot, target.catalog());
-            if (snapshot.getTableProperties().keySet().stream().anyMatch(DeltaLakeWriteRules::isCheckProperty)
-                    || snapshot.getSchema().fields().stream()
-                            .anyMatch(field -> field.getMetadata().contains(DeltaLakeWriteRules.INVARIANT))) {
-                throw new DorisConnectorException("Delta Lake ALTER cannot change checkConstraints or invariants");
-            }
             var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
             Snapshot wrapped = ddlView(engine, snapshot, guard.wrap(snapshot.getCommitter()), snapshot.getMetadata());
             TransactionImpl transaction = prepare.apply(wrapped);

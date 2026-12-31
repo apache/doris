@@ -94,7 +94,15 @@ final class DeltaLakeGenerationExpressions {
     }
 
     private enum Mode {
-        CREATE, WRITE, REFERENCES, CHECK_WRITE
+        CREATE, WRITE, REFERENCES, CHECK_WRITE, CHECK_REFERENCES;
+
+        boolean referencesOnly() {
+            return this == REFERENCES || this == CHECK_REFERENCES;
+        }
+
+        boolean allowsGeneratedReferences() {
+            return this == CHECK_WRITE || this == CHECK_REFERENCES;
+        }
     }
 
     private final Mode mode;
@@ -125,9 +133,9 @@ final class DeltaLakeGenerationExpressions {
         return parser.translated.toString().trim();
     }
 
-    static Set<ConnectorColumnPath> references(StructType schema, String sql) {
+    static Set<ConnectorColumnPath> references(StructType schema, String sql, boolean check) {
         // An old writer may have used arithmetic we cannot reproduce. Its references are still usable.
-        var parser = new DeltaLakeGenerationExpressions(schema, sql, Mode.REFERENCES);
+        var parser = new DeltaLakeGenerationExpressions(schema, sql, check ? Mode.CHECK_REFERENCES : Mode.REFERENCES);
         parser.parse();
         return parser.references;
     }
@@ -285,7 +293,7 @@ final class DeltaLakeGenerationExpressions {
             requireComparable(value);
             Operand right = arithmetic();
             requireComparable(right);
-            if (mode != Mode.REFERENCES) {
+            if (!mode.referencesOnly()) {
                 value.checkComparison(right);
             }
             return new Operand(Kind.OTHER);
@@ -295,16 +303,16 @@ final class DeltaLakeGenerationExpressions {
 
     private void requireComparable(Operand value) {
         // Without a final INT assignment the engine would compare a promoted, possibly overflowing value.
-        if (mode != Mode.REFERENCES && value.kind() == Kind.INT_RESULT) {
+        if (!mode.referencesOnly() && value.kind() == Kind.INT_RESULT) {
             throw unsafeArithmetic();
         }
     }
 
     private Operand arithmetic() {
         Operand left = primary();
-        while (take("+") || take("-") || take("*") || mode == Mode.REFERENCES && take("||")) {
+        while (take("+") || take("-") || take("*") || mode.referencesOnly() && take("||")) {
             Operand right = primary();
-            if (mode == Mode.REFERENCES) {
+            if (mode.referencesOnly()) {
                 continue;
             }
             if (!left.kind().fitsInt() || !right.kind().fitsInt()) {
@@ -330,7 +338,7 @@ final class DeltaLakeGenerationExpressions {
         String token = next();
         if (token.equals("-") || token.equals("+")) {
             if (!DeltaLakeColumnDefaults.isNumericLiteral(peek())) {
-                if (mode == Mode.REFERENCES) {
+                if (mode.referencesOnly()) {
                     return primary();
                 }
                 throw unsupported("unary " + token);
@@ -343,7 +351,7 @@ final class DeltaLakeGenerationExpressions {
                 return new Operand(integer.bitLength() <= 31 ? Kind.LITERAL : Kind.LONG,
                         integer.abs().toString().length(), 0);
             }
-            if (mode == Mode.REFERENCES) {
+            if (mode.referencesOnly()) {
                 return new Operand(Kind.FRACTIONAL);
             }
             if (token.indexOf('e') >= 0 || token.indexOf('E') >= 0) {
@@ -363,28 +371,29 @@ final class DeltaLakeGenerationExpressions {
             if (name.equals("cast")) {
                 return cast();
             }
-            if (!FUNCTIONS.contains(name) && mode != Mode.REFERENCES) {
+            if (!FUNCTIONS.contains(name) && !mode.referencesOnly()) {
                 throw unsupported(name);
             }
             if (!take(")")) {
                 requireComparable(expression());
-                while (mode == Mode.REFERENCES && take(",")) {
+                while (mode.referencesOnly() && take(",")) {
                     expression();
                 }
                 expect(")");
-            } else if (mode != Mode.REFERENCES) {
+            } else if (!mode.referencesOnly()) {
                 throw unsupported(name);
             }
             return new Operand(Kind.DATE_PART);
         }
         StructField field = columns.get(identifier(token));
         // A CHECK sees the final row including generated values.
-        if (field == null || mode != Mode.CHECK_WRITE && field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+        if (field == null || !mode.allowsGeneratedReferences()
+                && field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
             throw unsupported("unknown or generated column " + token);
         }
         List<String> parts = new ArrayList<>();
         parts.add(field.getName());
-        while (mode == Mode.REFERENCES && take(".")) {
+        while (mode.referencesOnly() && take(".")) {
             parts.add(identifier(next()));
         }
         references.add(ConnectorColumnPath.of(parts));
@@ -416,7 +425,7 @@ final class DeltaLakeGenerationExpressions {
             expect(")");
         }
         expect(")");
-        if (mode == Mode.REFERENCES) {
+        if (mode.referencesOnly()) {
             return value;
         }
         if (value.kind().arithmetic()) {
