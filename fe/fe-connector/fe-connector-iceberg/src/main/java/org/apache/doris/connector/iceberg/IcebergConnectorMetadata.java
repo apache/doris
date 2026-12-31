@@ -89,6 +89,7 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
@@ -793,7 +794,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * Returns the schema AS OF {@code snapshot.getSchemaId()} (the pinned schema version, for time-travel reads
      * under schema evolution), or the LATEST schema when there is no pinned schema id (null snapshot or
      * {@code schemaId < 0}). Mirrors legacy {@code IcebergUtils.getSchema}: {@code table.schemas().get(schemaId)}
-     * for a concrete pin, else {@code table.schema()} on an empty table. Shares
+     * when the id is set and a current snapshot exists, else {@code table.schema()}. Shares
      * {@link #buildTableSchema} with the latest path so the two cannot drift.
      */
     @Override
@@ -811,18 +812,23 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             return getTableSchema(session, handle);
         }
         Table table = loadTable(session, iceHandle);
-        return buildTableSchema(iceHandle.getTableName(), table, schemaAtSnapshot(table, snapshot), true);
-    }
-
-    private static Schema schemaAtSnapshot(Table table, ConnectorMvccSnapshot snapshot) {
-        // A concurrent failed REST history load can remove the current snapshot while a pinned
-        // tag and its schema are still valid. Match IcebergScanPlanProvider.pinnedSchema for
-        // concrete pins, retaining the latest-schema fallback for genuinely empty tables.
-        if (snapshot.getSnapshotId() < 0 && table.currentSnapshot() == null) {
-            return table.schema();
+        Schema schema;
+        if (table.currentSnapshot() == null) {
+            // Empty table: legacy getSchema falls back to the latest schema (NEWEST_SCHEMA_ID path).
+            schema = table.schema();
+        } else {
+            schema = table.schemas().get((int) snapshot.getSchemaId());
+            if (schema == null) {
+                // Defensive: a pinned id absent from table.schemas() (legacy would NPE) -> latest.
+                // INVARIANT: this SLOT-schema fallback MUST stay identical to the DICT-schema fallback in
+                // IcebergScanPlanProvider.pinnedSchema (same getSchemaId() lookup + same silent -> table.schema()).
+                // If the two diverge, the field-id dict names and the BE scan-slot names resolve DIFFERENT
+                // schemas -> BE children.at() std::out_of_range-SIGABRT on a schema-evolved time-travel read
+                // (reverify #65185 L16). Do not harden ONE side to throw without the other.
+                schema = table.schema();
+            }
         }
-        Schema schema = table.schemas().get((int) snapshot.getSchemaId());
-        return schema == null ? table.schema() : schema;
+        return buildTableSchema(iceHandle.getTableName(), table, schema, true);
     }
 
     /**
@@ -1116,7 +1122,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             return getColumnHandles(session, handle);
         }
         Table table = loadTable(session, iceHandle);
-        return buildColumnHandles(schemaAtSnapshot(table, snapshot), table);
+        Schema schema = table.currentSnapshot() == null
+                ? table.schema() : table.schemas().get((int) snapshot.getSchemaId());
+        // Keep the handle-schema fallback identical to getTableSchema so slots and handles cannot diverge.
+        return buildColumnHandles(schema == null ? table.schema() : schema, table);
     }
 
     @Override
@@ -2845,9 +2854,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (IcebergEncryptionRead.isEncrypted(table)) {
                     throw new UnsupportedOperationException("Iceberg encryption [SQL_CACHE_UNAVAILABLE]");
                 }
-                String version = IcebergPartitionCache.sqlCacheVersion(table, iceHandle.getSnapshotId(),
-                        iceHandle.getSchemaId()).orElseThrow(() -> new UnsupportedOperationException(
-                                "Iceberg SQL cache requires published table metadata"));
+                String version = metadataVersion(table, iceHandle).orElseThrow(
+                        () -> new UnsupportedOperationException("Iceberg SQL cache requires published table metadata"));
                 long updateMillis = iceHandle.getSnapshotId() < 0 ? 0
                         : table.snapshot(iceHandle.getSnapshotId()).timestampMillis();
                 return Optional.of(new ConnectorSqlCacheVersion(version, updateMillis));
@@ -2903,18 +2911,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                Optional<String> version = metadataVersion(table, iceHandle);
-                if (version.isEmpty()) {
-                    return Optional.of(buildMvccPartitionView(table, iceHandle));
-                }
-                // Spec and format changes can leave the snapshot and schema ids intact. Reserve the low bit
-                // for format support so an upgrade cannot reuse a derived view with a now-unsupported estimate.
-                boolean hasSupportedRowCountFormat =
-                        iceHandle.getSnapshotId() >= 0 && IcebergPartitionUtils.supportsRangeRowCount(table);
-                long generation = 2L * table.spec().specId() + (hasSupportedRowCountFormat ? 1 : 0);
+                // A format upgrade can change estimate eligibility without changing the snapshot,
+                // schema or spec ID. Keep the extra bit local to the derived RANGE cache.
+                boolean estimates = iceHandle.getSnapshotId() >= 0
+                        && IcebergPartitionUtils.supportsRangeRowCount(table);
+                long generation = 2L * table.spec().specId() + (estimates ? 1 : 0);
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        generation, version.get());
+                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(), generation);
                 return Optional.of(mvccPartitionViewCache.get(key,
                         () -> buildMvccPartitionView(table, iceHandle)));
             });
@@ -2970,7 +2973,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private static Optional<String> metadataVersion(Table table, IcebergTableHandle handle) {
-        return IcebergPartitionCache.metadataVersion(table, handle.getSnapshotId(), handle.getSchemaId());
+        // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
+        if (!(table instanceof BaseTable)) {
+            return Optional.empty();
+        }
+        TableMetadata metadata = ((BaseTable) table).operations().current();
+        String location = metadata.metadataFileLocation();
+        if (location == null) {
+            return Optional.empty();
+        }
+        return Optional.of(metadata.uuid() + ":" + handle.getSnapshotId() + ":"
+                + handle.getSchemaId() + ":" + location);
     }
 
     @Override
@@ -3021,13 +3034,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return listPartitionsUncached(session, iceHandle);
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                Optional<String> version = metadataVersion(table, iceHandle);
-                if (version.isEmpty()) {
-                    return listPartitions(table, iceHandle);
-                }
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        table.spec().specId(), version.get());
+                        table.spec().specId());
                 // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
                 // cache generation; omitting it can retain a stale derived view for the full cache TTL.
                 return listPartitionsViewCache.get(key, () -> listPartitions(table, iceHandle));
@@ -3149,7 +3158,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     static IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(
             Table table, IcebergCatalogProperties catalogProps, ConnectorContext context) {
         IcebergEncryptionRead.check(table, catalogProps, context);
-        Snapshot current = IcebergPartitionUtils.currentSnapshot(table);
+        Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;

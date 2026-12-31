@@ -199,22 +199,6 @@ public class IcebergTableCacheTest {
     }
 
     @Test
-    public void lateRejectionCannotEvictTheNextTableOwner() {
-        IcebergTableCache cache = new IcebergTableCache(100, 1000);
-        try (IcebergTableCache.TableLease first = cache.borrow(id(), () -> table("original"));
-                IcebergTableCache.TableLease late = cache.borrow(id(), () -> table("unexpected"))) {
-            Assertions.assertSame(first.table(), late.table());
-            cache.invalidateIfCurrent(id(), first);
-            Table replacement = cache.getOrLoad(id(), () -> table("replacement"));
-            Assertions.assertEquals("replacement", replacement.name());
-            cache.invalidateIfCurrent(id(), late);
-            Assertions.assertSame(replacement, cache.getOrLoad(id(), () -> table("unexpected")));
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
     public void cachesWithinTtlAndServesTheSameTable() {
         AtomicInteger loads = new AtomicInteger();
         IcebergTableCache c = new IcebergTableCache(100, 1000);
@@ -256,28 +240,6 @@ public class IcebergTableCacheTest {
 
             Assertions.assertSame(first, second);
             Assertions.assertEquals(1, loads.get());
-        }
-    }
-
-    @Test
-    public void weightedCopiesShareThePartitionDefinitionOnDemand() {
-        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
-            IcebergTableCache cache = new IcebergTableCache(
-                    owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),
-                    ignored -> () -> {
-                    }, new IcebergCatalogResourceTracker());
-            try (IcebergTableCache.TableLease lease = cache.borrow(id(), IcebergTableCacheTest::tableWithSnapshot)) {
-                BaseTable first = (BaseTable) lease.snapshotReadTable();
-                TableMetadata metadata = first.operations().current();
-                Assertions.assertNull(IcebergPartitionCache.cachedDefinitionForTest(metadata));
-                var version = IcebergPartitionCache.metadataVersion(first, 101L, 0);
-                String definition = IcebergPartitionCache.cachedDefinitionForTest(metadata);
-                Assertions.assertNotNull(definition);
-                BaseTable second = (BaseTable) lease.snapshotReadTable();
-                Assertions.assertSame(definition,
-                        IcebergPartitionCache.cachedDefinitionForTest(second.operations().current()));
-                Assertions.assertEquals(version, IcebergPartitionCache.metadataVersion(second, 101L, 0));
-            }
         }
     }
 
@@ -516,8 +478,6 @@ public class IcebergTableCacheTest {
         // the supplier runs during publication -> red.
         AtomicInteger snapshotLoads = new AtomicInteger();
         Table table = tableWithLazySnapshots(snapshotLoads);
-        TableMetadata original = ((BaseTable) table).operations().current();
-        IcebergPartitionCache.recordRestResponse(original, original, true);
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             IcebergTableCache cache = new IcebergTableCache(
                     owner, CacheSpec.ofWeight(true, 100L, 1000L, 10L * 1024L * 1024L),
@@ -537,10 +497,6 @@ public class IcebergTableCacheTest {
             // Once the list has been fetched the same metadata is weighed and retained like any other.
             try (IcebergTableCache.TableLease lease = cache.borrow(id(), () -> table)) {
                 Assertions.assertEquals(1, cache.size());
-                TableMetadata copy = ((BaseTable) lease.snapshotReadTable()).operations().current();
-                Assertions.assertNotSame(original, copy);
-                Assertions.assertNotEquals(0L, IcebergPartitionCache.refsId(original));
-                Assertions.assertEquals(IcebergPartitionCache.refsId(original), IcebergPartitionCache.refsId(copy));
             }
             Assertions.assertEquals(1, snapshotLoads.get());
         }

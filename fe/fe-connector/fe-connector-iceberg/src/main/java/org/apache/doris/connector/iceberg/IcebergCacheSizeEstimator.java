@@ -77,10 +77,6 @@ final class IcebergCacheSizeEstimator {
     };
     private static final long TABLE_IDENTIFIER_SHALLOW_BYTES = JvmSizeUtils.instanceSize(TableIdentifier.class);
     private static final long CACHED_TABLE_SHALLOW_BYTES = JvmSizeUtils.instanceSize(TableOwner.class);
-    // Weighted copies share one version. Reserve its SHA-256 hex string even before the first partition read.
-    private static final long PARTITION_VERSION_BYTES =
-            JvmSizeUtils.instanceSize(IcebergPartitionCache.PartitionVersion.class)
-                    + JvmSizeUtils.stringSize("0".repeat(64));
     private static final long TABLE_METADATA_SHALLOW_BYTES = JvmSizeUtils.instanceSize(TableMetadata.class);
     private static final long PARTITION_KEY_SHALLOW_BYTES = JvmSizeUtils.instanceSize(Key.class);
     private static final long CACHED_PARTITIONS_SHALLOW_BYTES = JvmSizeUtils.instanceSize(CachedPartitions.class);
@@ -154,12 +150,11 @@ final class IcebergCacheSizeEstimator {
     }
 
     static long estimateSerializedTableMetadata(String metadataJson) {
-        return add(JvmSizeUtils.stringSize(metadataJson), PARTITION_VERSION_BYTES);
+        return JvmSizeUtils.stringSize(metadataJson);
     }
 
     static long estimatePartitionKey(Key key) {
-        long bytes = add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id));
-        return Math.max(add(bytes, JvmSizeUtils.stringSize(key.metadataVersion)),
+        return Math.max(add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id)),
                 ReflectiveObjectSizeEstimator.estimate(key));
     }
 
@@ -231,7 +226,7 @@ final class IcebergCacheSizeEstimator {
     }
 
     private static long estimateConnectorTableKey(ConnectorTableKey key) {
-        long bytes = add(CONNECTOR_TABLE_KEY_SHALLOW_BYTES, JvmSizeUtils.stringSize(key.getMetadataVersion()));
+        long bytes = CONNECTOR_TABLE_KEY_SHALLOW_BYTES;
         bytes = add(bytes, JvmSizeUtils.stringSize(key.getDb()));
         return add(bytes, JvmSizeUtils.stringSize(key.getTable()));
     }

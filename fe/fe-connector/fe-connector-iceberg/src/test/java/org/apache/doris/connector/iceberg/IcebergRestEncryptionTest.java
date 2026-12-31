@@ -55,13 +55,11 @@ import org.apache.iceberg.encryption.NativeEncryptionOutputFile;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
-import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.OutputFile;
-import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
@@ -260,42 +258,6 @@ class IcebergRestEncryptionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void conditionalLoadsShareCachedPartitionNamesAcrossPrivateSnapshots(boolean refsOnly) throws Exception {
-        FixtureKms.denied.set(false);
-        FixtureKms.wrongKey.set(false);
-        try (MemoryEncryptedTable writer = new MemoryEncryptedTable()) {
-            new BaseTable(writer, "fixture").updateSpec().addField("id").commit();
-            writer.append();
-            try (Fixture fixture = new Fixture(true, writer.current(), true,
-                    new RecordingConnectorContext(), true, refsOnly)) {
-                IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
-                Table first = fixture.load();
-                TableMetadata metadata = ((BaseTable) first).operations().current();
-                Assertions.assertNull(IcebergPartitionCache.cachedDefinitionForTest(metadata),
-                        "a native read must not compute the partition cache key");
-                // PARTITIONS builds a StaticDataTask with the metadata path and length only.
-                TrackingFileIO io = (TrackingFileIO) ((IcebergRestEncryptionFileIO) first.io()).delegate();
-                io.partitionTaskFile = new InMemoryInputFile(writer.current().metadataFileLocation(), new byte[0]) {
-                    @Override
-                    public SeekableInputStream newStream() {
-                        throw new AssertionError("REST metadata must come from the catalog response");
-                    }
-                };
-                Assertions.assertEquals(List.of("id=3"), IcebergPartitionUtils.listPartitionNames(first, ID, raw));
-                Table second = fixture.load();
-                Assertions.assertEquals(1, fixture.notModifiedResponses.get());
-                Assertions.assertNotSame(first.currentSnapshot(), second.currentSnapshot());
-                Assertions.assertEquals(List.of("id=3"), IcebergPartitionUtils.listPartitionNames(second, ID, raw));
-                Assertions.assertEquals(1, raw.loadCountForTest());
-                Assertions.assertFalse(IcebergCacheSizeEstimator.areSnapshotsLoaded(second),
-                        "a warm hit must leave the encrypted copy's snapshot history lazy");
-                Assertions.assertEquals(refsOnly ? 0 : 2, fixture.allSnapshotRequests.get());
-            }
-        }
-    }
-
-    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void conditionalLoadsIsolateSnapshotsAndPreserveLazyHistoryAndMetadata(boolean refsOnly) throws Exception {
         FixtureKms.denied.set(false);
@@ -318,10 +280,6 @@ class IcebergRestEncryptionTest {
                 BaseTable first = (BaseTable) fixture.load();
                 BaseTable second = (BaseTable) fixture.load();
                 Assertions.assertEquals(1, fixture.notModifiedResponses.get());
-                Assertions.assertEquals(refsOnly, IcebergPartitionCache.refsId(first.operations().current()) != 0L);
-                Assertions.assertEquals(IcebergPartitionCache.refsId(first.operations().current()),
-                        IcebergPartitionCache.refsId(second.operations().current()),
-                        "a 304 reuses the response even when the decrypted snapshots are private");
                 Assertions.assertNotSame(first.currentSnapshot(), second.currentSnapshot());
                 long tagged = first.refs().get("retained").snapshotId();
                 Assertions.assertNotSame(first.snapshot(tagged), second.snapshot(tagged));
@@ -465,11 +423,8 @@ class IcebergRestEncryptionTest {
             }
             long length = raw.newInputFile(path).getLength();
             fileKeys.put(path, output.keyMetadata());
-            DataFiles.Builder builder = DataFiles.builder(metadata.spec()).withPath(path);
-            if (metadata.spec().isPartitioned()) {
-                builder.withPartitionPath("id=3");
-            }
-            DataFile data = builder.withFormat("parquet").withFileSizeInBytes(length).withRecordCount(1)
+            DataFile data = DataFiles.builder(PartitionSpec.unpartitioned()).withPath(path)
+                    .withFormat("parquet").withFileSizeInBytes(length).withRecordCount(1)
                     .withEncryptionKeyMetadata(output.keyMetadata().copyWithLength(length)).build();
             new BaseTable(this, "fixture").newFastAppend().appendFile(data).commit();
         }
@@ -698,7 +653,6 @@ class IcebergRestEncryptionTest {
 
     public static class TrackingFileIO implements FileIO {
         private final InMemoryFileIO delegate = new InMemoryFileIO();
-        private InputFile partitionTaskFile;
         private final AtomicInteger closes = new AtomicInteger();
         private Map<String, String> properties = Map.of();
 
@@ -714,9 +668,6 @@ class IcebergRestEncryptionTest {
 
         @Override
         public InputFile newInputFile(String path) {
-            if (partitionTaskFile != null && path.equals(partitionTaskFile.location())) {
-                return partitionTaskFile;
-            }
             Assertions.assertFalse(path.endsWith(".metadata.json"), "REST metadata must come from the catalog response");
             return delegate.newInputFile(path);
         }

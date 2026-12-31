@@ -166,17 +166,7 @@ final class IcebergTableCache {
                 }
                 TableLease lease = owner.tryBorrow();
                 if (lease != null) {
-                    if (owner.refsMetadata == null || owner.refsMetadata.currentSnapshot() != null) {
-                        return lease;
-                    }
-                    // Iceberg can replace the snapshot index before a lazy ALL load rejects a
-                    // missing current version. Discard this owner and reload from the catalog.
-                    try (lease) {
-                        invalidateIfCurrent(identifier, lease);
-                    }
-                    if (loadedHere[0] != null) {
-                        throw new IllegalStateException("REST response lost its current snapshot for " + identifier);
-                    }
+                    return lease;
                 }
                 // Removal won the race between lookup and retain. Retry against the current cache generation.
             } finally {
@@ -231,11 +221,6 @@ final class IcebergTableCache {
         try (TableLease lease = borrow(identifier, loader)) {
             return lease.table();
         }
-    }
-
-    void invalidateIfCurrent(TableIdentifier identifier, TableLease rejected) {
-        // Another borrower may already have retired the bad owner and published its replacement.
-        entry.observe(identifier, rejected.owner).ifPresent(observation -> observation.invalidateIfCurrent(() -> true));
     }
 
     /** Drops the cached entry for one table so the next read goes live (REFRESH TABLE). */
@@ -313,8 +298,6 @@ final class IcebergTableCache {
         private final Runnable cleanup;
         private final String snapshotMetadataJson;
         private final String snapshotMetadataLocation;
-        private final IcebergPartitionCache.PartitionVersion snapshotVersion;
-        private final TableMetadata refsMetadata;
         final MetaCacheSizeEstimate sizeEstimate;
         private final boolean cacheable;
         // A newly loaded value starts with a cache reference and a temporary loader reference. The temporary
@@ -327,12 +310,8 @@ final class IcebergTableCache {
             // SDK managers cache unwrapped keys. Even an unweighted cache must release this table
             // with its statement, so a later statement performs its own catalog/KMS authorization.
             this.cacheable = !IcebergEncryptionRead.isEncrypted(table);
-            TableMetadata published = table instanceof BaseTable ? ((BaseTable) table).operations().current() : null;
-            this.refsMetadata = published != null && IcebergPartitionCache.hadCurrentSnapshot(published)
-                    ? published : null;
             String[] metadataJson = {null};
             String[] metadataLocation = {null};
-            IcebergPartitionCache.PartitionVersion[] version = {null};
             this.sizeEstimate = estimateWeight && cacheable
                     ? MetaCacheSizeEstimator.estimateSafely("iceberg_table_estimator_failure",
                             () -> {
@@ -348,7 +327,6 @@ final class IcebergTableCache {
                                     String json = TableMetadataParser.toJson(metadata);
                                     metadataJson[0] = json;
                                     metadataLocation[0] = metadata.metadataFileLocation();
-                                    version[0] = IcebergPartitionCache.partitionVersion(metadata);
                                     serializedMetadataBytes =
                                             IcebergCacheSizeEstimator.estimateSerializedTableMetadata(json);
                                 }
@@ -363,7 +341,6 @@ final class IcebergTableCache {
             // needs the successful JSON to reconstruct snapshots that can resolve manifests with real IO.
             this.snapshotMetadataJson = metadataJson[0];
             this.snapshotMetadataLocation = metadataLocation[0];
-            this.snapshotVersion = version[0];
             this.references = new AtomicInteger(loading ? 2 : 1);
         }
 
@@ -373,14 +350,9 @@ final class IcebergTableCache {
             }
             BaseTable baseTable = (BaseTable) table;
             TableOperations operations = baseTable.operations();
-            TableMetadata metadata;
-            if (snapshotMetadataJson == null) {
-                metadata = operations.current();
-            } else {
-                // A weighted cache reconstructs a private copy of the same, already resolved response.
-                metadata = TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson);
-                snapshotVersion.shareWith(metadata);
-            }
+            TableMetadata metadata = snapshotMetadataJson == null
+                    ? operations.current()
+                    : TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson);
             return new BaseTable(new IcebergSnapshotTableOperations(operations, metadata),
                     table.name(), baseTable.reporter(), baseTable.labels());
         }

@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CatalogMetaCache;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -26,6 +27,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFileIndex;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
@@ -33,7 +35,10 @@ import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -864,6 +869,78 @@ public class IcebergManifestCacheTest {
         @Override
         public void deleteFile(String path) {
             delegate.deleteFile(path);
+        }
+    }
+
+    @Test
+    public void pinnedRangeReusesTheManifestListWhenRestLoadsHistory() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        Schema schema = new Schema(Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()));
+        Table table = catalog.createTable(TableIdentifier.of("db1", "history"), schema);
+        // The retained unpartitioned spec makes the range builder check the live manifest list first.
+        table.updateSpec().addField(Expressions.day("ts")).commit();
+        for (int day : List.of(1, 2)) {
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath(day + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(day)
+                    .withPartitionPath("ts_day=2024-01-0" + day).build()).commit();
+        }
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        var history = TableMetadataParser.fromJson(TableMetadataParser.toJson(published)).snapshots();
+        CountingFileIO io = new CountingFileIO(table.io());
+        AtomicInteger loads = new AtomicInteger();
+        TableMetadata refs = TableMetadata.buildFrom(
+                        TableMetadata.buildFrom(published).suppressHistoricalSnapshots().build())
+                .withMetadataLocation(published.metadataFileLocation())
+                .setSnapshotsSupplier(() -> {
+                    loads.incrementAndGet();
+                    return history;
+                }).discardChanges().build();
+        var pin = refs.currentSnapshot();
+        Table read = new BaseTable(new StaticTableOperations(refs, io), table.name());
+        var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin.snapshotId()).getPartitions();
+        Assertions.assertEquals(List.of(1L, 2L), parts.stream().map(p -> p.getEstimatedRowCount()).toList());
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertNotSame(pin, refs.currentSnapshot(), "REST history replaced the selected snapshot object");
+        Assertions.assertEquals(3, io.opens.get(), "one manifest list and two data manifests");
+    }
+
+    @Test
+    public void pinnedRangeEstimatesUseOnlyThePartitionsScan() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "counts");
+        Schema schema = new Schema(Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()));
+        Table table = catalog.createTable(id, schema, PartitionSpec.builderFor(schema).day("ts").build());
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("day.parquet")
+                .withFileSizeInBytes(100).withRecordCount(100).withPartitionPath("ts_day=2024-01-02").build()).commit();
+        long day = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("month.parquet")
+                .withFileSizeInBytes(100).withRecordCount(10).withPartitionPath("ts_month=648").build()).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                table.expireSnapshots().expireSnapshotId(day).cleanExpiredFiles(false).commit();
+                raw.invalidate(id);
+            }
+            TableMetadata metadata = ((HasTableOperations) table).operations().current();
+            CountingFileIO io = new CountingFileIO(table.io());
+            // Start with fresh snapshot objects and disable SDK manifest caching to count physical reads.
+            TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(),
+                    TableMetadataParser.toJson(metadata));
+            Table read = new BaseTable(new StaticTableOperations(copy, io), table.name());
+            var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions();
+            Assertions.assertEquals(1, parts.size());
+            Assertions.assertEquals("ts_month=648", parts.get(0).getName());
+            Assertions.assertEquals(110, parts.get(0).getEstimatedRowCount());
+            Assertions.assertEquals(3, io.opens.get(), "one manifest list and two data manifests");
+            Assertions.assertEquals(parts,
+                    IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions());
+            Assertions.assertEquals(3, io.opens.get(), "the warm read must not open any manifests");
         }
     }
 

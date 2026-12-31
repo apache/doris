@@ -48,25 +48,16 @@ import java.util.function.Supplier;
 public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
     private final Function<RESTSessionCatalog, FileIO> catalogFileIO;
     private final IcebergVendedCredentials vendedCredentials;
-    private final ResponseObserver responseObserver;
-
-    /** Associates a table's private snapshot view with the REST response that supplied it. */
-    @FunctionalInterface
-    public interface ResponseObserver {
-        void loaded(TableMetadata source, TableMetadata read, boolean refsOnly);
-    }
 
     // newTableOps has the table client but no session ID or identifier. Capture the exact SDK
     // cache entry selected by this synchronous load, including the base table of a metadata scan.
     private final ThreadLocal<Runnable> invalidateResponse = new ThreadLocal<>();
 
     public DorisRESTSessionCatalog(Function<Map<String, String>, RESTClient> clientBuilder,
-            Function<RESTSessionCatalog, FileIO> catalogFileIO, IcebergVendedCredentials vendedCredentials,
-            ResponseObserver responseObserver) {
+            Function<RESTSessionCatalog, FileIO> catalogFileIO, IcebergVendedCredentials vendedCredentials) {
         super(clientBuilder, null);
         this.catalogFileIO = catalogFileIO;
         this.vendedCredentials = vendedCredentials;
-        this.responseObserver = responseObserver;
     }
 
     @Override
@@ -142,17 +133,14 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
                         }
                     });
         }
-        // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
-        TableMetadata privateMetadata = encrypted && metadata.formatVersion() == 3
-                ? DorisReadTableMetadata.copy(metadata) : metadata;
-        boolean refsOnly = RESTCatalogProperties.SnapshotMode.REFS.name().equalsIgnoreCase(
-                properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE));
-        responseObserver.loaded(metadata, privateMetadata, refsOnly);
         if (!encrypted) {
             return super.newTableOps(client, path, readHeaders, mutationHeaders, io, metadata,
                     endpoints, readQueryParams);
         }
         Objects.requireNonNull(shared, "REST catalog FileIO ownership");
+        // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
+        TableMetadata privateMetadata = metadata.formatVersion() == 3
+                ? DorisReadTableMetadata.copy(metadata) : metadata;
         return new EncryptedTableOperations(client, path, readHeaders, mutationHeaders, io,
                 privateMetadata, endpoints, readQueryParams, io != shared);
     }

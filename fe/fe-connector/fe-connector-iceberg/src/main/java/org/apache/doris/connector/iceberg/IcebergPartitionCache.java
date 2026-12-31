@@ -26,30 +26,17 @@ import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.google.common.hash.Hasher;
-import com.google.common.hash.Hashing;
-import org.apache.iceberg.BaseTable;
-import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.PartitionSpecParser;
-import org.apache.iceberg.SchemaParser;
-import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg table's raw partition list (PERF-02), keyed by {@code (TableIdentifier,
- * snapshotId, schemaId, specId, metadataVersion)}. Restores the partition-info half of the legacy
+ * snapshotId, schemaId, specId)}. Restores the partition-info half of the legacy
  * {@code IcebergExternalMetaCache} that the SPI
  * cutover dropped: the analysis-phase PARTITIONS metadata-table scan
  * ({@link IcebergPartitionUtils#loadRawPartitionsUncached}, which the iceberg SDK materializes by reading EVERY
@@ -75,132 +62,14 @@ import java.util.function.Supplier;
  */
 final class IcebergPartitionCache {
 
-    // Two REST REFS responses for the same metadata file can resolve different histories if an origin
-    // expires between their lazy ALL requests. Use the response identity without fetching that history:
-    // an ALL request can replace the shared snapshot map even when validation subsequently fails.
-    // Weak keys compare by identity and do not retain the metadata. A 304 reuses the same object and id.
-    private static final Cache<TableMetadata, PartitionVersion> VERSIONS = Caffeine.newBuilder().weakKeys().build();
-    private static final AtomicLong NEXT_REFS_ID = new AtomicLong();
-
-    // Private copies share only scalars and the lazily computed digest. A value must never retain
-    // the weak metadata key, its snapshots or decrypted file keys.
-    static final class PartitionVersion {
-        private final long refsId;
-        private final boolean hasCurrent;
-        private final long expired;
-        private volatile String definition;
-
-        private PartitionVersion(long refsId, boolean hasCurrent, long expired) {
-            this.refsId = refsId;
-            this.hasCurrent = hasCurrent;
-            this.expired = expired;
-        }
-
-        private synchronized String definition(TableMetadata metadata) {
-            if (definition == null) {
-                definition = partitionDefinition(metadata, expired);
-            }
-            return definition;
-        }
-
-        void shareWith(TableMetadata copy) {
-            VERSIONS.put(copy, this);
-        }
-    }
-
-    static PartitionVersion partitionVersion(TableMetadata source) {
-        // In v2+ an append increments both sequence and snapshot count. Expiry only reduces
-        // the count. Capture it on the complete parent, never on a lazy private copy or REFS.
-        return VERSIONS.get(source, metadata -> new PartitionVersion(0L, false,
-                metadata.lastSequenceNumber() - metadata.snapshots().size()));
-    }
-
-    static void recordRestResponse(TableMetadata source, TableMetadata read, boolean refsOnly) {
-        if (refsOnly) {
-            VERSIONS.get(source, metadata -> new PartitionVersion(
-                    NEXT_REFS_ID.incrementAndGet(), metadata.currentSnapshot() != null, 0L));
-        }
-        if (source != read) {
-            partitionVersion(source).shareWith(read);
-        }
-    }
-
-    static boolean hadCurrentSnapshot(TableMetadata metadata) {
-        PartitionVersion version = VERSIONS.getIfPresent(metadata);
-        return version != null && version.hasCurrent;
-    }
-
-    static long refsId(TableMetadata metadata) {
-        PartitionVersion version = VERSIONS.getIfPresent(metadata);
-        return version == null ? 0L : version.refsId;
-    }
-
-    static String cachedDefinitionForTest(TableMetadata metadata) {
-        PartitionVersion version = VERSIONS.getIfPresent(metadata);
-        return version == null ? null : version.definition;
-    }
-
-    static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId) {
-        return metadataVersion(table, snapshotId, schemaId, true);
-    }
-
-    static Optional<String> sqlCacheVersion(Table table, long snapshotId, long schemaId) {
-        return metadataVersion(table, snapshotId, schemaId, false);
-    }
-
-    private static Optional<String> metadataVersion(Table table, long snapshotId, long schemaId,
-            boolean partitionView) {
-        // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
-        if (!(table instanceof BaseTable)) {
-            return Optional.empty();
-        }
-        TableMetadata metadata = ((BaseTable) table).operations().current();
-        String location = metadata.metadataFileLocation();
-        if (location == null) {
-            return Optional.empty();
-        }
-        String pin = metadata.uuid() + ":" + snapshotId + ":" + schemaId + ":";
-        if (!partitionView) {
-            return Optional.of(pin + location);
-        }
-        long responseId = refsId(metadata);
-        if (responseId != 0L) {
-            return Optional.of("refs:" + responseId + ":" + pin + location);
-        }
-        if (metadata.formatVersion() == 1 || metadata.uuid() == null) {
-            return Optional.of(pin + location);
-        }
-        if (snapshotId < 0 && metadata.currentSnapshot() != null) {
-            pin += metadata.currentSnapshot().snapshotId() + ":";
-        }
-        return Optional.of(pin + partitionVersion(metadata).definition(metadata));
-    }
-
-    private static String partitionDefinition(TableMetadata metadata, long expired) {
-        Hasher hash = Hashing.sha256().newHasher().putLong(expired)
-                .putInt(metadata.formatVersion()).putInt(metadata.defaultSpecId());
-        // Cleanup permits schema and spec id reuse. The unified partition tuple uses every retained spec.
-        hash.putString(SchemaParser.toJson(metadata.schema()), StandardCharsets.UTF_8);
-        for (PartitionSpec spec : metadata.specs()) {
-            hash.putString(PartitionSpecParser.toJson(spec), StandardCharsets.UTF_8);
-        }
-        return hash.hash().toString();
-    }
-
-    /** Immutable composite key for a partition projection at one metadata publication. */
+    /** Immutable composite key: partition projection depends on the snapshot and current schema/spec metadata. */
     static final class Key {
         final TableIdentifier id;
         final long snapshotId;
         final int schemaId;
         final int specId;
-        final String metadataVersion;
 
         Key(TableIdentifier id, long snapshotId, int schemaId, int specId) {
-            this(id, snapshotId, schemaId, specId, null);
-        }
-
-        Key(TableIdentifier id, long snapshotId, int schemaId, int specId, String metadataVersion) {
-            this.metadataVersion = metadataVersion;
             this.id = id;
             this.snapshotId = snapshotId;
             this.schemaId = schemaId;
@@ -219,13 +88,12 @@ final class IcebergPartitionCache {
             return snapshotId == that.snapshotId
                     && schemaId == that.schemaId
                     && specId == that.specId
-                    && Objects.equals(metadataVersion, that.metadataVersion)
                     && Objects.equals(id, that.id);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, snapshotId, schemaId, specId, metadataVersion);
+            return Objects.hash(id, snapshotId, schemaId, specId);
         }
     }
 
