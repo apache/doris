@@ -112,7 +112,8 @@ std::string RowCursor::to_string() const {
 }
 
 void RowCursor::_encode_column_value(const TabletColumn* column, const Field& value,
-                                     bool full_encode, std::string* buf) const {
+                                     bool full_encode, std::string* buf,
+                                     bool preserve_overlength_char) const {
     FieldType ft = column->type();
     const KeyCoder* coder = get_key_coder(ft);
 
@@ -123,6 +124,11 @@ void RowCursor::_encode_column_value(const TabletColumn* column, const Field& va
         if (ft == FieldType::OLAP_FIELD_TYPE_CHAR) {
             // CHAR type: must pad with \0 to the declared column length
             size_t col_len = column->length();
+            // An older FE can send a CHAR lookup longer than the declared width. Keep its
+            // suffix as the old BE did, so CHAR(2) queried with 'abc' never probes 'ab'.
+            if (preserve_overlength_char) {
+                col_len = std::max(col_len, str.size());
+            }
             String padded(col_len, '\0');
             memcpy(padded.data(), str.data(), std::min(str.size(), col_len));
 
@@ -172,8 +178,8 @@ void RowCursor::_encode_column_value(const TabletColumn* column, const Field& va
 //   padding_minimal=false, is_mow=false   -> 02 foo | FF          (MAXIMAL)
 //   padding_minimal=false, is_mow=true    -> 02 foo | 03      (NORMAL_NEXT)
 template <bool is_mow>
-void RowCursor::encode_key_with_padding(std::string* buf, size_t num_keys,
-                                        bool padding_minimal) const {
+void RowCursor::encode_key_with_padding(std::string* buf, size_t num_keys, bool padding_minimal,
+                                        bool preserve_overlength_char) const {
     for (uint32_t cid = 0; cid < num_keys; cid++) {
         auto* column = _schema->column(cid);
         if (column == nullptr) {
@@ -195,13 +201,13 @@ void RowCursor::encode_key_with_padding(std::string* buf, size_t num_keys,
         }
 
         buf->push_back(KeyConsts::KEY_NORMAL_MARKER);
-        _encode_column_value(column, _fields[cid], is_mow, buf);
+        _encode_column_value(column, _fields[cid], is_mow, buf, preserve_overlength_char);
     }
 }
 
 // Explicit template instantiations
-template void RowCursor::encode_key_with_padding<false>(std::string*, size_t, bool) const;
-template void RowCursor::encode_key_with_padding<true>(std::string*, size_t, bool) const;
+template void RowCursor::encode_key_with_padding<false>(std::string*, size_t, bool, bool) const;
+template void RowCursor::encode_key_with_padding<true>(std::string*, size_t, bool, bool) const;
 
 template <bool full_encode>
 void RowCursor::encode_key(std::string* buf, size_t num_keys) const {
