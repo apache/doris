@@ -44,6 +44,7 @@ class ClusterOptions {
     Boolean beClusterId = false
 
     int waitTimeout = 180
+    String cpus = null
 
     // don't add whitespace in feConfigs items,
     // for example, ' xx = yy ' is bad, should use 'xx=yy'
@@ -377,6 +378,9 @@ class SuiteCluster {
         if (options.beDisks != null) {
             cmd += ['--be-disks']
             cmd += options.beDisks
+        }
+        if (options.cpus != null) {
+            cmd += ['--cpus', options.cpus]
         }
         if (!options.extraHosts.isEmpty()) {
             cmd += ['--extra-hosts']

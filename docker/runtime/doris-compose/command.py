@@ -19,6 +19,7 @@ import argparse
 import cluster as CLUSTER
 import database
 import dateutil.parser
+import math
 import utils
 import os
 import os.path
@@ -28,6 +29,39 @@ import sys
 import time
 
 LOG = utils.get_logger()
+
+
+def parse_cpu_limits(value):
+    cpu_limits = {}
+    valid_node_types = {
+        CLUSTER.Node.TYPE_FE,
+        CLUSTER.Node.TYPE_BE,
+        CLUSTER.Node.TYPE_MS,
+        CLUSTER.Node.TYPE_RECYCLE,
+        CLUSTER.Node.TYPE_FDB,
+    }
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            raise argparse.ArgumentTypeError("CPU limits cannot contain empty items")
+        fields = item.split(":", 1)
+        if len(fields) == 1:
+            node_type = "default"
+        else:
+            node_type = fields[0].strip()
+            if node_type not in valid_node_types:
+                raise argparse.ArgumentTypeError(
+                    "CPU limit type must be one of: fe, be, ms, recycle, fdb")
+        if node_type in cpu_limits:
+            raise argparse.ArgumentTypeError(
+                "CPU limit type '{}' is specified more than once".format(
+                    node_type))
+        parsed_value = float(fields[-1])
+        if not math.isfinite(parsed_value) or parsed_value <= 0:
+            raise argparse.ArgumentTypeError(
+                "CPU limits must be finite numbers greater than 0")
+        cpu_limits[node_type] = parsed_value
+    return cpu_limits
 
 
 def wait_service(need_alive, wait_timeout, cluster, fe_ids, be_ids):
@@ -457,6 +491,18 @@ class UpCommand(Command):
                             default="",
                             help="Set code coverage output directory")
 
+        parser.add_argument(
+            "--cpus",
+            type=parse_cpu_limits,
+            default=None,
+            metavar="LIMITS",
+            help="Set CPU limits per container as "
+            "[default][,fe:number][,be:number][,ms:number]"
+            "[,recycle:number][,fdb:number]. "
+            "For example, --cpus 4,fe:2 applies 2 CPUs to FE containers and "
+            "4 CPUs to all other containers. Unspecified containers are "
+            "unlimited.")
+
         parser.add_argument("--sql-mode-node-mgr",
                             default=False,
                             action=self._get_parser_bool_action(True),
@@ -711,9 +757,12 @@ class UpCommand(Command):
                 args.be_metaservice_endpoint, args.be_cluster_id, args.tde_ak, args.tde_sk,
                 args.tde_aws_ak, args.tde_aws_sk, args.tde_aliyun_ak, args.tde_aliyun_sk,
                 external_ms_cluster, instance_id, cluster_snapshot,
-                enable_storage_vault)
+                enable_storage_vault, args.cpus)
             LOG.info("Create new cluster {} succ, cluster path is {}".format(
                 args.NAME, cluster.get_path()))
+
+        if args.cpus is not None:
+            cluster.cpus = args.cpus
 
         if args.be_cluster and cluster.is_cloud:
             cluster.be_cluster = args.be_cluster

@@ -128,6 +128,7 @@ So if multiple users use different `LOCAL_DORIS_PATH`, their clusters may have d
 ```shell
 python docker/runtime/doris-compose/doris-compose.py up  <cluster-name>   <image?>
     --add-fe-num  <add-fe-num>  --add-be-num <add-be-num>
+    [--cpus <default>[,fe:<limit>][,be:<limit>][,ms:<limit>][,recycle:<limit>][,fdb:<limit>]]
     [--fe-id <fd-id> --be-id <be-id>]
     ...
     [ --cloud ]
@@ -135,6 +136,15 @@ python docker/runtime/doris-compose/doris-compose.py up  <cluster-name>   <image
 ```
 
 if it's a new cluster, must specific the image.
+
+`--cpus` sets a default CPU quota and optional per-service quotas. For example,
+`--cpus 4,fe:2` allows every container to use at most 4 CPUs except FE
+containers, which are limited to 2 CPUs. The default value can be omitted, as
+in `--cpus fe:2`; containers without a matching value then remain unlimited.
+The supported service names are `fe`, `be`, `ms`, `recycle`, and `fdb`. The
+setting is persisted in the cluster metadata and can be changed by running
+`up` again. If it is omitted for a new cluster, containers are unlimited; if
+omitted for an existing cluster, its current values are preserved.
 
 add fe/be nodes with the specific image, or update existing nodes with `--fe-id`, `--be-id`
 

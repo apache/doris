@@ -594,6 +594,12 @@ class Node(object):
         if self.entrypoint():
             content["entrypoint"] = self.entrypoint()
 
+        cpu_limits = getattr(self.cluster, "cpus", None)
+        if cpu_limits is not None:
+            cpus = cpu_limits.get(self.node_type(), cpu_limits.get("default"))
+            if cpus is not None:
+                content["cpus"] = cpus
+
         return content
 
 
@@ -951,7 +957,7 @@ class Cluster(object):
                  sql_mode_node_mgr, be_metaservice_endpoint, be_cluster_id, tde_ak, tde_sk,
                  tde_aws_ak, tde_aws_sk, tde_aliyun_ak, tde_aliyun_sk,
                  external_ms_cluster, instance_id, cluster_snapshot="",
-                 enable_storage_vault=False):
+                 enable_storage_vault=False, cpus=None):
         self.name = name
         self.subnet = subnet
         self.image = image
@@ -978,6 +984,7 @@ class Cluster(object):
         # cluster_snapshot is not persisted to meta, only used during cluster creation
         self.cluster_snapshot = cluster_snapshot
         self.enable_storage_vault = is_true(enable_storage_vault)
+        self.cpus = cpus
         self.is_rollback = False
         self.groups = {
             node_type: Group(node_type)
@@ -1004,7 +1011,7 @@ class Cluster(object):
             be_metaservice_endpoint, be_cluster_id, tde_ak, tde_sk,
             tde_aws_ak, tde_aws_sk, tde_aliyun_ak, tde_aliyun_sk,
             external_ms_cluster, instance_id, cluster_snapshot="",
-            enable_storage_vault=False):
+            enable_storage_vault=False, cpus=None):
         if not os.path.exists(LOCAL_DORIS_PATH):
             os.makedirs(LOCAL_DORIS_PATH, exist_ok=True)
             os.chmod(LOCAL_DORIS_PATH, 0o777)
@@ -1021,7 +1028,8 @@ class Cluster(object):
                               sql_mode_node_mgr, be_metaservice_endpoint,
                               be_cluster_id, tde_ak, tde_sk, tde_aws_ak, tde_aws_sk,
                               tde_aliyun_ak, tde_aliyun_sk, external_ms_cluster,
-                              instance_id, cluster_snapshot, enable_storage_vault)
+                              instance_id, cluster_snapshot, enable_storage_vault,
+                              cpus)
             os.makedirs(cluster.get_path(), exist_ok=True)
             os.makedirs(get_status_path(name), exist_ok=True)
             cluster._save_meta()
