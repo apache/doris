@@ -151,7 +151,8 @@ TEST_F(FlightTicketTest, ChecksClusterAndClockSkew) {
 }
 
 TEST_F(FlightTicketTest, AcceptsLegacyAndSignedTicketsDuringUpgrade) {
-    const auto previous_check = std::exchange(config::enable_arrow_flight_ticket_signature_check, false);
+    const auto previous_check =
+            std::exchange(config::enable_arrow_flight_ticket_signature_check, false);
     DEFER({ config::enable_arrow_flight_ticket_signature_check = previous_check; });
     EXPECT_TRUE(decode(ticket).ok());
     EXPECT_TRUE(decode(body + "&c2VsZWN0IDE=").ok());
