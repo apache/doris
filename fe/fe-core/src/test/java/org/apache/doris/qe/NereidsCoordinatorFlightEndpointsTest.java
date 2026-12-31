@@ -17,6 +17,8 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
@@ -75,7 +77,26 @@ public class NereidsCoordinatorFlightEndpointsTest {
     }
 
     @Test
-    public void localResultDoesNotPublishFlightEndpoints() throws Exception {
+    public void remoteResultRequiresReplayedTokenBeforeDispatch() {
+        ConnectContext context = new ConnectContext();
+        context.connectType = ConnectContext.ConnectType.ARROW_FLIGHT_SQL;
+        TokenManager tokens = new TokenManager();
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(env.getTokenManager()).thenReturn(tokens);
+        context.setEnv(env);
+
+        IllegalStateException error = Assert.assertThrows(IllegalStateException.class,
+                context::prepareFlightSqlRemoteResult);
+        Assert.assertEquals("Flight signing token is not ready", error.getMessage());
+        Assert.assertTrue(context.isReturnResultFromLocal());
+
+        tokens.replay(ImmutableList.of(new TokenManager.TokenEntry("T1", "active")), "T1");
+        context.prepareFlightSqlRemoteResult();
+        Assert.assertFalse(context.isReturnResultFromLocal());
+    }
+
+    @Test
+    public void localResultDoesNotRequireTokenOrPublishFlightEndpoints() throws Exception {
         Assert.assertTrue(endpoints(true, true, 2, 8).isEmpty());
     }
 
@@ -83,7 +104,14 @@ public class NereidsCoordinatorFlightEndpointsTest {
             int backendCount, int instancesPerBackend) throws Exception {
         ConnectContext context = new ConnectContext();
         context.connectType = ConnectContext.ConnectType.ARROW_FLIGHT_SQL;
-        context.setReturnResultFromLocal(local);
+        if (!local) {
+            Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+            TokenManager tokens = new TokenManager();
+            tokens.replay(ImmutableList.of(new TokenManager.TokenEntry("T1", "active")), "T1");
+            Mockito.when(env.getTokenManager()).thenReturn(tokens);
+            context.setEnv(env);
+            context.prepareFlightSqlRemoteResult();
+        }
         context.getSessionVariable().setEnableParallelResultSink(parallel);
         CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);
         setContextField(coordinatorContext, "connectContext", context);

@@ -17,18 +17,23 @@
 
 #include <arrow/flight/client.h>
 #include <arrow/flight/sql/server.h>
+#include <arrow/table.h>
 #include <brpc/server.h>
+#include <gen_cpp/HeartbeatService_types.h>
 #include <gtest/gtest.h>
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/server/TThreadedServer.h>
 #include <thrift/transport/TBufferTransports.h>
 #include <thrift/transport/TServerSocket.h>
 
+#include <chrono>
 #include <future>
 #include <thread>
+#include <utility>
 
 #include "exec/pipeline/dependency.h"
 #include "load/channel/load_stream_mgr.h"
+#include "runtime/cluster_info.h"
 #include "runtime/result_buffer_mgr.h"
 #include "service/arrow_flight/arrow_flight_batch_reader.h"
 #include "service/arrow_flight/flight_sql_service.h"
@@ -38,6 +43,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
+#include "util/defer_op.h"
 #include "util/dns_cache.h"
 
 namespace doris::flight {
@@ -58,7 +64,7 @@ protected:
         TNetworkAddress address;
         address.hostname = BackendOptions::get_localhost();
         address.port = config::brpc_port;
-        _statement = std::make_shared<QueryStatement>(_id, address, "select value");
+        _statement = std::make_shared<QueryStatement>(_id, address);
     }
     void TearDown() override { ExecEnv::GetInstance()->_result_mgr = _previous_mgr; }
     void fill_buffer() {
@@ -234,25 +240,42 @@ TEST_F(ArrowFlightCancelTest, ConversionFailureCancelsQuery) {
     EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
 }
 
+struct FlightResultRpc {
+    std::shared_ptr<FlightSqlServer> server;
+    std::unique_ptr<arrow::flight::FlightClient> client;
+
+    void start() {
+        auto created = FlightSqlServer::create();
+        ASSERT_TRUE(created.ok()) << created.status();
+        server = *created;
+        ASSERT_TRUE(server->init(0).ok());
+        auto location = arrow::flight::Location::ForGrpcTcp("127.0.0.1", server->port());
+        ASSERT_TRUE(location.ok()) << location.status();
+        auto client_options = arrow::flight::FlightClientOptions::Defaults();
+        client_options.generic_options.emplace_back("grpc.enable_http_proxy", 0);
+        auto connected = arrow::flight::FlightClient::Connect(*location, client_options);
+        ASSERT_TRUE(connected.ok()) << connected.status();
+        client = std::move(*connected);
+    }
+
+    arrow::Result<std::unique_ptr<arrow::flight::FlightStreamReader>> do_get(
+            const std::string& statement) {
+        ARROW_ASSIGN_OR_RAISE(auto handle,
+                              arrow::flight::sql::CreateStatementQueryTicket(statement));
+        arrow::flight::FlightCallOptions options;
+        options.timeout = std::chrono::seconds(5);
+        return client->DoGet(options, arrow::flight::Ticket {std::move(handle)});
+    }
+};
+
+// This cancellation test constructs a legacy unsigned ticket without an FE.
 TEST_F(ArrowFlightCancelTest, RealFlightRpcCancellationCleansUpQuery) {
-    auto created = FlightSqlServer::create();
-    ASSERT_TRUE(created.ok()) << created.status();
-    auto server = *created;
-    ASSERT_TRUE(server->init(0).ok());
-    auto location = arrow::flight::Location::ForGrpcTcp("127.0.0.1", server->port());
-    ASSERT_TRUE(location.ok()) << location.status();
-    auto client_options = arrow::flight::FlightClientOptions::Defaults();
-    client_options.generic_options.emplace_back("grpc.enable_http_proxy", 0);
-    auto connected = arrow::flight::FlightClient::Connect(*location, client_options);
-    ASSERT_TRUE(connected.ok()) << connected.status();
-    auto client = std::move(*connected);
-    auto handle = arrow::flight::sql::CreateStatementQueryTicket(
-            print_id(_id) + "&" + BackendOptions::get_localhost() + "&" +
-            std::to_string(config::brpc_port) + "&");
-    ASSERT_TRUE(handle.ok()) << handle.status();
-    arrow::flight::FlightCallOptions options;
-    options.timeout = std::chrono::seconds(5);
-    auto fetched = client->DoGet(options, arrow::flight::Ticket {*handle});
+    const auto previous_check = std::exchange(config::enable_arrow_flight_ticket_signature_check, false);
+    DEFER({ config::enable_arrow_flight_ticket_signature_check = previous_check; });
+    FlightResultRpc rpc;
+    ASSERT_NO_FATAL_FAILURE(rpc.start());
+    auto fetched = rpc.do_get(print_id(_id) + "&" + BackendOptions::get_localhost() + "&" +
+                              std::to_string(config::brpc_port) + "&");
     ASSERT_TRUE(fetched.ok()) << fetched.status();
     auto reader = std::move(*fetched);
     reader->Cancel();
@@ -263,8 +286,70 @@ TEST_F(ArrowFlightCancelTest, RealFlightRpcCancellationCleansUpQuery) {
     EXPECT_TRUE(_state.get_query_ctx()->is_cancelled());
     _buffer->cancel(Status::Cancelled("test cleanup"));
     reader.reset();
-    EXPECT_TRUE(client->Close().ok());
-    EXPECT_TRUE(server->join().ok());
+    EXPECT_TRUE(rpc.client->Close().ok());
+    EXPECT_TRUE(rpc.server->join().ok());
+}
+
+TEST_F(ArrowFlightCancelTest, RealFlightRpcRejectsInvalidTicketsBeforeReading) {
+    const auto previous_port = std::exchange(config::brpc_port, 8060);
+    DEFER({ config::brpc_port = previous_port; });
+    ASSERT_TRUE(config::enable_arrow_flight_ticket_signature_check);
+    ClusterInfo cluster;
+    cluster.cluster_id = 42;
+    TInternalToken token;
+    token.__set_token_id("T1");
+    token.__set_token("flight-test-token");
+    TMasterInfo master;
+    master.__set_tokens({token});
+    cluster.update_auth_tokens(master);
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_cluster = env->cluster_info();
+    const auto previous_host = BackendOptions::get_localhost();
+    env->set_cluster_info(&cluster);
+    BackendOptions::set_localhost("127.0.0.1");
+    DEFER({
+        BackendOptions::set_localhost(previous_host);
+        env->set_cluster_info(previous_cluster);
+    });
+
+    ASSERT_NO_FATAL_FAILURE(fill_buffer());
+    bool fully_closed = false;
+    ASSERT_TRUE(_buffer->close(_state.fragment_instance_id(), Status::OK(), 2, fully_closed).ok());
+    ASSERT_TRUE(fully_closed);
+    FlightResultRpc rpc;
+    ASSERT_NO_FATAL_FAILURE(rpc.start());
+    auto read = [&](const std::string& ticket) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+        ARROW_ASSIGN_OR_RAISE(auto reader, rpc.do_get(ticket));
+        return reader->ToTable();
+    };
+
+    // Same signed body as FlightTicketSignerTest. Use fixed expiries in 2023 and 2100
+    // so the real server clock needs neither a test hook nor a wait for expiration.
+    const std::string body = "1-2&127.0.0.1&8060";
+    const std::string prefix = body + "&v1&42&T1&1700000000000&";
+    const auto expired = prefix + "1700000300000&UauPVo4fdnp/JNGzBr8Ts3DLubWc+h42pIh0/26fkY0=";
+    const auto valid = prefix + "4102444800000&Ce30kbCGhVAgBsFx2IXOh4zPFlkzoY2LLSJ6A3bJHUw=";
+    auto bad_mac = valid;
+    bad_mac[bad_mac.rfind('&') + 1] = 'A';
+    for (const auto& [expected_error, ticket] :
+         {std::pair {"Malformed Flight ticket", body + "&c2VsZWN0IDE="},
+          std::pair {"Invalid Flight ticket signature", bad_mac},
+          std::pair {"Flight ticket has expired", expired}}) {
+        SCOPED_TRACE(expected_error);
+        auto result = read(ticket);
+        ASSERT_FALSE(result.ok());
+        ASSERT_NE(result.status().ToString().find(expected_error), std::string::npos)
+                << result.status();
+        ASSERT_TRUE(registered());
+        ASSERT_FALSE(_state.get_query_ctx()->is_cancelled());
+    }
+
+    // A rejected request must leave all rows for the holder of the valid ticket.
+    auto result = read(valid);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ((*result)->num_rows(), 2);
+    EXPECT_TRUE(rpc.client->Close().ok());
+    EXPECT_TRUE(rpc.server->join().ok());
 }
 
 class FlightCancelCoordinator : public FrontendServiceNull {

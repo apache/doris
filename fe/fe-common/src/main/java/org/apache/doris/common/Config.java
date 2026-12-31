@@ -629,6 +629,11 @@ public class Config extends ConfigBase {
     @ConfField(description = {"FE Arrow-Flight-SQL server 的端口号", "The port of FE Arrow-Flight-SQL server"})
     public static int arrow_flight_sql_port = 8070;
 
+    @ConfField(mutable = true, callback = FlightTicketLifetimeConfHandler.class, description = {
+            "打开 BE 结果流的 Arrow Flight 签名票据有效期，单位为秒，范围为 1 到 86400",
+            "Lifetime in seconds for opening a BE result stream with a signed Arrow Flight ticket (1 to 86400)"})
+    public static volatile int arrow_flight_ticket_lifetime_seconds = 10800;
+
     @ConfField(description = {"MySQL 服务的 IO 线程数", "The number of IO threads in MySQL service"})
     public static int mysql_service_io_threads_num = 4;
 
