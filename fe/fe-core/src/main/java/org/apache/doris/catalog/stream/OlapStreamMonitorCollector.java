@@ -311,7 +311,7 @@ public final class OlapStreamMonitorCollector {
             return results;
         }
 
-        Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetchedStates =
+        CloudFetchOutcome fetchOutcome =
                 fetchCloudStatesChunked(env, cloudTargets, tracker, wallClockMs, nanoClock, cloudFetcher, cancelled);
         if (cancelled.getAsBoolean()) {
             return results;
@@ -322,10 +322,11 @@ public final class OlapStreamMonitorCollector {
                 return results;
             }
             CloudStreamMetadata meta = entry.getValue();
-            CloudFetchResult fetchResult = fetchedStates.get(entry.getKey());
+            CloudFetchResult fetchResult = fetchOutcome.fetched.get(entry.getKey());
             if (fetchResult == null || fetchResult.states == null) {
+                boolean quotaDeferred = fetchOutcome.deferredStreams.contains(entry.getKey());
                 results.add(handleTransientSampleFailure(meta.dbName, meta.streamName, meta.streamId,
-                        previousByStreamId, ageRound));
+                        previousByStreamId, ageRound, quotaDeferred));
                 continue;
             }
             List<PartitionInput> inputs = new ArrayList<>(meta.partitionIds.size());
@@ -368,7 +369,7 @@ public final class OlapStreamMonitorCollector {
         return results;
     }
 
-    private static Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetchCloudStatesChunked(
+    private static CloudFetchOutcome fetchCloudStatesChunked(
             Env env, Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> targets,
             StreamPendingAgeTracker tracker, LongSupplier wallClockMs, LongSupplier nanoClock,
             CloudStateFetcher cloudFetcher, BooleanSupplier cancelled) {
@@ -381,22 +382,25 @@ public final class OlapStreamMonitorCollector {
         int startOffset = Math.floorMod(tracker.getNextCloudStreamIndex(), targetCount);
 
         Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetched = new LinkedHashMap<>(targetCount * 2);
-        CloudPartialFetch savedPartial = tracker.getCloudPartialFetch();
-        if (savedPartial != null) {
-            CloudStreamMetadata meta = targets.get(savedPartial.id);
-            if (meta != null && roundStartNanos - savedPartial.result.preNanos <= expireNanos) {
-                Map<Long, Cloud.TableStreamPartitionReadStatePB> retainedStates = new LinkedHashMap<>();
-                for (Long partId : meta.partitionIds) {
-                    Cloud.TableStreamPartitionReadStatePB state = savedPartial.result.states.get(partId);
-                    if (state != null) {
-                        retainedStates.put(partId, state);
+        Map<Cloud.TableStreamIdentityPB, CloudFetchResult> savedPartials = tracker.getCloudPartialFetches();
+        if (savedPartials != null && !savedPartials.isEmpty()) {
+            for (Map.Entry<Cloud.TableStreamIdentityPB, CloudFetchResult> savedEntry : savedPartials.entrySet()) {
+                Cloud.TableStreamIdentityPB id = savedEntry.getKey();
+                CloudFetchResult saved = savedEntry.getValue();
+                CloudStreamMetadata meta = targets.get(id);
+                if (meta != null && saved != null && roundStartNanos - saved.preNanos <= expireNanos) {
+                    Map<Long, Cloud.TableStreamPartitionReadStatePB> retainedStates = new LinkedHashMap<>();
+                    for (Long partId : meta.partitionIds) {
+                        Cloud.TableStreamPartitionReadStatePB state = saved.states.get(partId);
+                        if (state != null) {
+                            retainedStates.put(partId, state);
+                        }
                     }
-                }
-                if (!retainedStates.isEmpty()) {
-                    fetched.put(savedPartial.id, new CloudFetchResult(
-                            retainedStates, savedPartial.result.preWallMs, savedPartial.result.preNanos,
-                            savedPartial.result.preRefTso, savedPartial.result.postWallMs,
-                            savedPartial.result.postRefTso));
+                    if (!retainedStates.isEmpty()) {
+                        fetched.put(id, new CloudFetchResult(
+                                retainedStates, saved.preWallMs, saved.preNanos,
+                                saved.preRefTso, saved.postWallMs, saved.postRefTso));
+                    }
                 }
             }
         }
@@ -408,7 +412,7 @@ public final class OlapStreamMonitorCollector {
         Cloud.TableStreamIdentityPB resumeAtStream = null;
         for (Map<Cloud.TableStreamIdentityPB, Set<Long>> chunk : chunks) {
             if (cancelled.getAsBoolean()) {
-                return fetched;
+                return new CloudFetchOutcome(fetched, Set.of());
             }
             if (chunk.size() == 1 && failedStreams.contains(chunk.keySet().iterator().next())) {
                 continue;
@@ -427,32 +431,29 @@ public final class OlapStreamMonitorCollector {
                 break;
             }
         }
-        CloudPartialFetch nextPartial = null;
+        Map<Cloud.TableStreamIdentityPB, CloudFetchResult> nextPartials = new LinkedHashMap<>();
+        Set<Cloud.TableStreamIdentityPB> deferredStreams = new LinkedHashSet<>();
         if (stoppedEarly) {
             long nowNanos = nanoClock.getAsLong();
-            if (resumeAtStream != null) {
-                CloudFetchResult resumePartial = fetched.get(resumeAtStream);
-                CloudStreamMetadata resumeMeta = targets.get(resumeAtStream);
-                if (resumePartial != null && resumeMeta != null
-                        && resumePartial.states.size() < resumeMeta.partitionIds.size()
-                        && nowNanos - resumePartial.preNanos <= expireNanos) {
-                    nextPartial = new CloudPartialFetch(resumeAtStream, resumePartial);
-                }
-            }
             Iterator<Map.Entry<Cloud.TableStreamIdentityPB, CloudFetchResult>> it = fetched.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<Cloud.TableStreamIdentityPB, CloudFetchResult> entry = it.next();
                 CloudStreamMetadata meta = targets.get(entry.getKey());
                 if (meta != null && entry.getValue().states.size() < meta.partitionIds.size()) {
-                    if (nextPartial == null && nowNanos - entry.getValue().preNanos <= expireNanos) {
-                        nextPartial = new CloudPartialFetch(entry.getKey(), entry.getValue());
+                    if (nowNanos - entry.getValue().preNanos <= expireNanos) {
+                        nextPartials.put(entry.getKey(), entry.getValue());
                     }
                     it.remove();
                 }
             }
+            for (Cloud.TableStreamIdentityPB id : targets.keySet()) {
+                if (!fetched.containsKey(id) && !failedStreams.contains(id)) {
+                    deferredStreams.add(id);
+                }
+            }
         }
         if (!cancelled.getAsBoolean()) {
-            tracker.setCloudPartialFetch(nextPartial);
+            tracker.setCloudPartialFetches(nextPartials);
             if (stoppedEarly) {
                 int nextOffset = (startOffset + 1) % targetCount;
                 if (resumeAtStream != null) {
@@ -468,7 +469,7 @@ public final class OlapStreamMonitorCollector {
                 tracker.setNextCloudStreamIndex(0);
             }
         }
-        return fetched;
+        return new CloudFetchOutcome(fetched, deferredStreams);
     }
 
     private static List<Map<Cloud.TableStreamIdentityPB, Set<Long>>> buildBoundedChunks(
@@ -644,7 +645,17 @@ public final class OlapStreamMonitorCollector {
 
     private static StreamHealth handleTransientSampleFailure(String dbName, String streamName, long streamId,
             Map<Long, StreamHealth> previousByStreamId, StreamPendingAgeTracker.Round ageRound) {
-        ageRound.retainPreviousForStream(streamId);
+        return handleTransientSampleFailure(dbName, streamName, streamId, previousByStreamId, ageRound, false);
+    }
+
+    private static StreamHealth handleTransientSampleFailure(String dbName, String streamName, long streamId,
+            Map<Long, StreamHealth> previousByStreamId, StreamPendingAgeTracker.Round ageRound,
+            boolean preserveCaughtUpAnchor) {
+        if (preserveCaughtUpAnchor) {
+            ageRound.retainPreviousUnchangedForStream(streamId);
+        } else {
+            ageRound.retainPreviousForStream(streamId);
+        }
         StreamHealth previous = previousByStreamId.get(streamId);
         if (previous != null && previous.sampledSuccessfully()) {
             // Preserve the last successful sample's timestamps so expiration checks use real sample time.
@@ -687,6 +698,7 @@ public final class OlapStreamMonitorCollector {
             long preWallMs, long preNanos, Long preRefTso, long postWallMs, Long postRefTso) {
     }
 
-    record CloudPartialFetch(Cloud.TableStreamIdentityPB id, CloudFetchResult result) {
+    private record CloudFetchOutcome(Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetched,
+            Set<Cloud.TableStreamIdentityPB> deferredStreams) {
     }
 }

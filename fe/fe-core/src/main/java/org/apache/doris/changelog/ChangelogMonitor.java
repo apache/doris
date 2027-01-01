@@ -166,13 +166,10 @@ public class ChangelogMonitor extends MasterDaemon {
     }
 
     private void clearState(SamplingState current) {
-        synchronized (current.publishLock) {
-            current.snapshot = null;
-            current.ivmHasRun = false;
-            current.streamHasRun = false;
-            current.pendingAgeTracker.clear();
-            current.lastIvmRefreshes = Collections.emptyList();
-            current.lastStreamHealths = Collections.emptyMap();
+        // Swap SamplingState when any state or in-flight stream worker exists so an in-flight worker on
+        // streamExecutor can never race with or write stale anchors back into the active pendingAgeTracker.
+        if (current.snapshot != null || current.ivmHasRun || current.streamHasRun || current.streamInFlight.get()) {
+            state = new SamplingState();
         }
     }
 

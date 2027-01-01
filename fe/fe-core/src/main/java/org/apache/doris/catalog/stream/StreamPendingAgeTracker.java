@@ -18,6 +18,7 @@
 package org.apache.doris.catalog.stream;
 
 import org.apache.doris.changelog.ChangelogMonitor;
+import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.HashMap;
@@ -46,8 +47,9 @@ public final class StreamPendingAgeTracker {
     private Map<Long, Map<Long, PendingAnchor>> anchorsByStream = new HashMap<>();
     // Starting stream index for the next Cloud chunked fetch round after rate-limit / budget truncation.
     private int nextCloudStreamIndex;
-    // Fresh partial slice progress for a single wide Cloud stream interrupted by rate limiting.
-    private OlapStreamMonitorCollector.CloudPartialFetch cloudPartialFetch;
+    // Fresh partial slice progress per wide Cloud stream interrupted by rate limiting.
+    private Map<Cloud.TableStreamIdentityPB, OlapStreamMonitorCollector.CloudFetchResult> cloudPartialFetches =
+            new HashMap<>();
 
     /** Begin building the next round's active anchor map; dropped streams/partitions are naturally GC'd. */
     public Round beginRound() {
@@ -61,7 +63,7 @@ public final class StreamPendingAgeTracker {
     public void clear() {
         anchorsByStream = new HashMap<>();
         nextCloudStreamIndex = 0;
-        cloudPartialFetch = null;
+        cloudPartialFetches = new HashMap<>();
     }
 
     public int getNextCloudStreamIndex() {
@@ -72,17 +74,18 @@ public final class StreamPendingAgeTracker {
         this.nextCloudStreamIndex = Math.max(0, nextCloudStreamIndex);
     }
 
-    OlapStreamMonitorCollector.CloudPartialFetch getCloudPartialFetch() {
-        return cloudPartialFetch;
+    Map<Cloud.TableStreamIdentityPB, OlapStreamMonitorCollector.CloudFetchResult> getCloudPartialFetches() {
+        return cloudPartialFetches;
     }
 
-    void setCloudPartialFetch(OlapStreamMonitorCollector.CloudPartialFetch cloudPartialFetch) {
-        this.cloudPartialFetch = cloudPartialFetch;
+    void setCloudPartialFetches(
+            Map<Cloud.TableStreamIdentityPB, OlapStreamMonitorCollector.CloudFetchResult> cloudPartialFetches) {
+        this.cloudPartialFetches = cloudPartialFetches;
     }
 
     /** Drop caught-up observations after a round-level failure while retaining already-lagging anchors. */
     public void invalidateCaughtUpObservations() {
-        cloudPartialFetch = null;
+        cloudPartialFetches = new HashMap<>();
         Map<Long, Map<Long, PendingAnchor>> filtered = new HashMap<>();
         for (Map.Entry<Long, Map<Long, PendingAnchor>> streamEntry : anchorsByStream.entrySet()) {
             Map<Long, PendingAnchor> retained = filterLaggingAnchors(streamEntry.getValue());
@@ -192,6 +195,17 @@ public final class StreamPendingAgeTracker {
             Map<Long, PendingAnchor> retained = filterLaggingAnchors(prevStreamAnchors);
             if (!retained.isEmpty()) {
                 nextAnchorsByStream.put(streamId, retained);
+            }
+        }
+
+        /**
+         * Preserve all previous anchors (including still-fresh caught-up observations without extending their
+         * expiry) for a stream deferred by Cloud rate limiting rather than a failed read.
+         */
+        public void retainPreviousUnchangedForStream(long streamId) {
+            Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
+            if (prevStreamAnchors != null && !prevStreamAnchors.isEmpty()) {
+                nextAnchorsByStream.put(streamId, new HashMap<>(prevStreamAnchors));
             }
         }
 

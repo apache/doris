@@ -667,6 +667,181 @@ class OlapStreamMonitorCollectorTest {
         }
     }
 
+    @Test
+    void rotatesTwoWideStreamsWithoutEvictingPartialsAndPreservesQuotaDeferredCaughtUpProof() {
+        String previousCloudId = Config.cloud_unique_id;
+        int previousBatchSize = Config.cloud_table_stream_create_partition_batch_size;
+        int previousExpire = Config.changelog_monitor_snapshot_expire_seconds;
+        try {
+            Config.cloud_unique_id = "cloud_ut";
+            Config.cloud_table_stream_create_partition_batch_size = 1;
+            Config.changelog_monitor_snapshot_expire_seconds = 45;
+
+            Env env = Mockito.mock(Env.class);
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Database db = Mockito.mock(Database.class);
+            TableStreamManager manager = Mockito.mock(TableStreamManager.class);
+            TSOService tsoService = Mockito.mock(TSOService.class);
+            OlapTable base = Mockito.mock(OlapTable.class);
+            Partition p1 = Mockito.mock(Partition.class);
+            Partition p2 = Mockito.mock(Partition.class);
+
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(env.getTableStreamManager()).thenReturn(manager);
+            Mockito.when(env.getTSOService()).thenReturn(tsoService);
+            Mockito.when(catalog.getDb(1L)).thenReturn(Optional.of(db));
+            Mockito.when(db.getFullName()).thenReturn("sales");
+
+            Mockito.when(base.getId()).thenReturn(50L);
+            Mockito.when(base.hasChangelog()).thenReturn(true);
+            Mockito.when(base.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+            Mockito.when(p1.getId()).thenReturn(10L);
+            Mockito.when(p2.getId()).thenReturn(20L);
+            Mockito.when(base.getPartitions()).thenReturn(List.of(p1, p2));
+
+            TableStreamBaseTableInfo baseInfo = Mockito.mock(TableStreamBaseTableInfo.class);
+            Mockito.when(baseInfo.getDbId()).thenReturn(1L);
+            Mockito.when(baseInfo.getTableId()).thenReturn(50L);
+
+            // Part 1: Two 2-partition wide streams (A=401, B=402) with batch_size=1 and 1 permit/round.
+            OlapTableStream sA = mockCloudStream(401L, "wide_a", base, baseInfo, false);
+            OlapTableStream sB = mockCloudStream(402L, "wide_b", base, baseInfo, false);
+            Mockito.when(db.getTable(401L)).thenReturn(Optional.of(sA));
+            Mockito.when(db.getTable(402L)).thenReturn(Optional.of(sB));
+            Mockito.when(manager.copyDbStreamMap())
+                    .thenReturn(Map.of(1L, new LinkedHashSet<>(List.of(401L, 402L))));
+
+            long writeTso = TSOTimestamp.composePhysicalTimestamp(95_000L);
+            StreamPendingAgeTracker wideTracker = new StreamPendingAgeTracker();
+            AtomicInteger allowance = new AtomicInteger();
+            List<String> fetchedPairs = new ArrayList<>();
+            OlapStreamMonitorCollector.CloudStateFetcher wideFetcher = req -> {
+                if (allowance.getAndDecrement() <= 0) {
+                    throw new CloudTableStreamReadStateHelper.MetaServiceStatusException(
+                            Cloud.MetaServiceCode.MAX_QPS_LIMIT, "rate limited");
+                }
+                Cloud.TableStreamIdentityPB id = req.keySet().iterator().next();
+                Long partId = req.get(id).iterator().next();
+                fetchedPairs.add(id.getStreamId() + ":" + partId);
+                return Map.of(id, Map.of(partId, Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(partId)
+                        .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(writeTso).setEndTso(writeTso).setVisibleVersion(2).build()));
+            };
+
+            long[] wideTimes = new long[] {100_000L, 115_000L, 130_000L, 145_000L};
+            Map<Long, StreamHealth> lastWide = Map.of();
+            for (int round = 0; round < wideTimes.length; round++) {
+                long t = wideTimes[round];
+                long refTso = TSOTimestamp.composePhysicalTimestamp(t);
+                Mockito.when(tsoService.getStatusSnapshot())
+                        .thenReturn(new TSOService.TSOStatusSnapshot(true, refTso, t, refTso));
+                allowance.set(1);
+                lastWide = toMap(OlapStreamMonitorCollector.collect(env, t, wideTracker, lastWide, wideFetcher));
+                if (round == 2) {
+                    Assertions.assertTrue(lastWide.get(401L).sampledSuccessfully());
+                    Assertions.assertEquals(0.0, lastWide.get(401L).pendingAgeSeconds(), 1e-6);
+                    Assertions.assertFalse(lastWide.get(402L).sampledSuccessfully());
+                }
+            }
+            Assertions.assertTrue(lastWide.get(402L).sampledSuccessfully());
+            Assertions.assertEquals(0.0, lastWide.get(402L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(List.of("401:10", "402:10", "401:20", "402:20"), fetchedPairs);
+
+            // Part 2: Four 1-partition streams (501..504), batch_size=1, 2 permits/round.
+            // Quota-deferred streams preserve their caught-up proof; non-outage failed streams still invalidate it.
+            Mockito.when(base.getPartitions()).thenReturn(List.of(p1));
+            OlapTableStream qA = mockCloudStream(501L, "q_a", base, baseInfo, false);
+            OlapTableStream qB = mockCloudStream(502L, "q_b", base, baseInfo, false);
+            OlapTableStream qC = mockCloudStream(503L, "q_c", base, baseInfo, false);
+            OlapTableStream qD = mockCloudStream(504L, "q_d", base, baseInfo, false);
+            Mockito.when(db.getTable(501L)).thenReturn(Optional.of(qA));
+            Mockito.when(db.getTable(502L)).thenReturn(Optional.of(qB));
+            Mockito.when(db.getTable(503L)).thenReturn(Optional.of(qC));
+            Mockito.when(db.getTable(504L)).thenReturn(Optional.of(qD));
+            Mockito.when(manager.copyDbStreamMap())
+                    .thenReturn(Map.of(1L, new LinkedHashSet<>(List.of(501L, 502L, 503L, 504L))));
+
+            long baseOffset = TSOTimestamp.composePhysicalTimestamp(90_000L);
+            long newWriteTso = TSOTimestamp.composePhysicalTimestamp(120_000L);
+            long laterWriteTso = TSOTimestamp.composePhysicalTimestamp(138_000L);
+            StreamPendingAgeTracker quotaTracker = new StreamPendingAgeTracker();
+            AtomicBoolean emitNewWrite = new AtomicBoolean(false);
+            AtomicBoolean failStreamC = new AtomicBoolean(false);
+            OlapStreamMonitorCollector.CloudStateFetcher quotaFetcher = req -> {
+                if (allowance.getAndDecrement() <= 0) {
+                    throw new CloudTableStreamReadStateHelper.MetaServiceStatusException(
+                            Cloud.MetaServiceCode.MAX_QPS_LIMIT, "rate limited");
+                }
+                Cloud.TableStreamIdentityPB id = req.keySet().iterator().next();
+                if (failStreamC.get() && id.getStreamId() == 503L) {
+                    throw new UserException("non-outage stream failure");
+                }
+                long endTso = emitNewWrite.get()
+                        ? (id.getStreamId() == 503L ? laterWriteTso : newWriteTso)
+                        : baseOffset;
+                return Map.of(id, Map.of(10L, Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(10L)
+                        .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(baseOffset).setEndTso(endTso).setVisibleVersion(2).build()));
+            };
+
+            // Round 1 (100s): 2 permits -> A(501) and B(502) caught up; C(503) throttled.
+            long qt1 = 100_000L;
+            Mockito.when(tsoService.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true,
+                    TSOTimestamp.composePhysicalTimestamp(qt1), qt1, TSOTimestamp.composePhysicalTimestamp(qt1)));
+            allowance.set(2);
+            Map<Long, StreamHealth> qr1 = toMap(OlapStreamMonitorCollector.collect(
+                    env, qt1, quotaTracker, Map.of(), quotaFetcher));
+            Assertions.assertEquals(0.0, qr1.get(501L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(0.0, qr1.get(502L).pendingAgeSeconds(), 1e-6);
+
+            // Round 2 (115s): 2 permits -> C(503) and D(504) caught up; A(501) throttled, B(502) deferred.
+            long qt2 = 115_000L;
+            Mockito.when(tsoService.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true,
+                    TSOTimestamp.composePhysicalTimestamp(qt2), qt2, TSOTimestamp.composePhysicalTimestamp(qt2)));
+            allowance.set(2);
+            Map<Long, StreamHealth> qr2 = toMap(OlapStreamMonitorCollector.collect(
+                    env, qt2, quotaTracker, qr1, quotaFetcher));
+            Assertions.assertEquals(qt1, qr2.get(502L).sampleTimeMs());
+
+            // Round 3 (130s): 2 permits -> A(501) and B(502) observe new write at 120s; both retain 100s proof -> 30s.
+            emitNewWrite.set(true);
+            long qt3 = 130_000L;
+            Mockito.when(tsoService.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true,
+                    TSOTimestamp.composePhysicalTimestamp(qt3), qt3, TSOTimestamp.composePhysicalTimestamp(qt3)));
+            allowance.set(2);
+            Map<Long, StreamHealth> qr3 = toMap(OlapStreamMonitorCollector.collect(
+                    env, qt3, quotaTracker, qr2, quotaFetcher));
+            Assertions.assertEquals(30.0, qr3.get(501L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(30.0, qr3.get(502L).pendingAgeSeconds(), 1e-6);
+
+            // Round 4 (135s): C(503) fails with a non-outage error -> its caught-up proof IS invalidated.
+            failStreamC.set(true);
+            long qt4 = 135_000L;
+            Mockito.when(tsoService.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true,
+                    TSOTimestamp.composePhysicalTimestamp(qt4), qt4, TSOTimestamp.composePhysicalTimestamp(qt4)));
+            allowance.set(4);
+            Map<Long, StreamHealth> qr4 = toMap(OlapStreamMonitorCollector.collect(
+                    env, qt4, quotaTracker, qr3, quotaFetcher));
+            Assertions.assertEquals(qt2, qr4.get(503L).sampleTimeMs());
+
+            // Round 5 (140s): C(503) recovers with a new write -> reports -1.0 because failure invalidated caught-up.
+            failStreamC.set(false);
+            long qt5 = 140_000L;
+            Mockito.when(tsoService.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true,
+                    TSOTimestamp.composePhysicalTimestamp(qt5), qt5, TSOTimestamp.composePhysicalTimestamp(qt5)));
+            allowance.set(4);
+            Map<Long, StreamHealth> qr5 = toMap(OlapStreamMonitorCollector.collect(
+                    env, qt5, quotaTracker, qr4, quotaFetcher));
+            Assertions.assertEquals(-1.0, qr5.get(503L).pendingAgeSeconds(), 1e-6);
+        } finally {
+            Config.cloud_unique_id = previousCloudId;
+            Config.cloud_table_stream_create_partition_batch_size = previousBatchSize;
+            Config.changelog_monitor_snapshot_expire_seconds = previousExpire;
+        }
+    }
+
     private static OlapTableStream mockCloudStream(long id, String name, OlapTable base,
             TableStreamBaseTableInfo baseInfo, boolean disabled) {
         OlapTableStream stream = Mockito.mock(OlapTableStream.class);
