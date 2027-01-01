@@ -428,7 +428,6 @@ under the License.
         <bcprov-jdk18on.version>1.87</bcprov-jdk18on.version>
         <woodstox.version>6.5.1</woodstox.version>
         <stax2-api.version>4.3.2</stax2-api.version>
-        <xz.version>1.12</xz.version>
         <aliyun-java-auth.version>0.4.2</aliyun-java-auth.version>
         <commons-daemon.version>1.6.1</commons-daemon.version>
         <opentelemetry-semconv.version>1.45.0</opentelemetry-semconv.version>
@@ -678,11 +677,6 @@ under the License.
                 <groupId>org.codehaus.woodstox</groupId>
                 <artifactId>stax2-api</artifactId>
                 <version>${stax2-api.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.tukaani</groupId>
-                <artifactId>xz</artifactId>
-                <version>${xz.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.aliyun</groupId>

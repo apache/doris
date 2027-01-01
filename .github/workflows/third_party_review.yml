@@ -62,7 +62,7 @@ jobs:
           # Possible values: Any SPDX-compliant license identifiers or expressions from https://spdx.org/licenses/
           # Project-approved licenses, including permissive Category A licenses from the ASF policy.
           allow-licenses: >-
-            0BSD, BSD-2-Clause, BSD-3-Clause, BSD-2-Clause-Views, MIT, MIT-0, ISC,
+            BSD-2-Clause, BSD-3-Clause, BSD-2-Clause-Views, MIT, MIT-0, ISC,
             Apache-2.0, EPL-2.0, MPL-2.0, CC0-1.0, Python-2.0, BlueOak-1.0.0
           # ([String]). Packages excluded from the license check, in purl format (optional).
           # The action matches a purl on type and name only - it ignores the version - so an entry
