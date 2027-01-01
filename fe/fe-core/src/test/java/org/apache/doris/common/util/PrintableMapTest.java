@@ -63,6 +63,22 @@ public class PrintableMapTest {
     }
 
     @Test
+    public void testMasksJdbcMetastoreAndOzoneCredentials() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("iceberg.jdbc.password", "iceberg-fixture-password");
+        properties.put("paimon.jdbc.password", "paimon-fixture-password");
+        properties.put("ozone.access_key", "ozone-fixture-access-key");
+        properties.put("ozone.secret_key", "ozone-fixture-secret-key");
+        properties.put("ozone.session_token", "ozone-fixture-session-token");
+
+        String rendered = new PrintableMap<>(properties, "=", true, false, true).toString();
+        properties.forEach((key, value) -> {
+            Assertions.assertTrue(rendered.contains("\"" + key + "\" = \"" + PrintableMap.PASSWORD_MASK + "\""), key);
+            Assertions.assertFalse(rendered.contains(value), key);
+        });
+    }
+
+    @Test
     public void testBasicConstructor() {
         Map<String, String> testMap = new HashMap<>();
         testMap.put("key1", "value1");

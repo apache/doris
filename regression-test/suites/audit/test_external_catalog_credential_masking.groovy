@@ -18,19 +18,21 @@
 suite("test_external_catalog_credential_masking", "p0,nonConcurrent") {
     String credentialCatalog = "audit_iceberg_credential_masking"
     String tokenCatalog = "audit_iceberg_token_masking"
+    String icebergJdbcCatalog = "audit_iceberg_jdbc_credential_masking"
+    String paimonJdbcCatalog = "audit_paimon_jdbc_credential_masking"
+    def catalogs = [credentialCatalog, tokenCatalog, icebergJdbcCatalog, paimonJdbcCatalog]
     // Low-entropy placeholders keep this negative masking test distinct from real credentials.
     String accessKey = "aaaaaaaaaaaaaaaaaaaa"
     String secretKey = "bbbbbbbbbbbbbbbbbbbb"
     String oauthCredential = "cccccccccccccccccccc"
     String oauthToken = "dddddddddddddddddddd"
 
-    def waitForAuditStatement = { String catalogName ->
+    def waitForAuditStatement = { String catalogName, String operation = "create" ->
         String query = """
             select stmt
             from __internal_schema.audit_log
             where stmt_type = 'OTHER'
-              and lower(stmt) like '%create catalog ${catalogName}%'
-              and instr(stmt, '*XXX') > 0
+              and lower(stmt) like '%${operation} catalog ${catalogName}%'
             order by time asc
             limit 1
         """
@@ -38,7 +40,7 @@ suite("test_external_catalog_credential_masking", "p0,nonConcurrent") {
         def rows = sql query
         while (rows.isEmpty()) {
             if (retry-- < 0) {
-                throw new RuntimeException("audit statement for ${catalogName} was not found")
+                throw new RuntimeException("${operation} audit statement for ${catalogName} was not found")
             }
             sleep(1000)
             sql """call flush_audit_log()"""
@@ -47,10 +49,19 @@ suite("test_external_catalog_credential_masking", "p0,nonConcurrent") {
         return rows[0][0].toString()
     }
 
+    def propertyAssignments = { Map<String, String> properties ->
+        properties.collect { key, value -> "'${key}' = '${value}'" }.join(", ")
+    }
+    def assertMaskedProperties = { String text, Map<String, String> credentials ->
+        credentials.each { key, value ->
+            assertFalse(text.contains(value))
+            assertTrue(text.contains("\"${key}\" = \"*XXX\""))
+        }
+    }
+
     setGlobalVarTemporary([enable_audit_plugin: true], {
         try {
-            sql """drop catalog if exists ${credentialCatalog}"""
-            sql """drop catalog if exists ${tokenCatalog}"""
+            catalogs.each { sql "drop catalog if exists ${it}" }
             sql """truncate table __internal_schema.audit_log"""
 
             sql """
@@ -91,9 +102,53 @@ suite("test_external_catalog_credential_masking", "p0,nonConcurrent") {
             String tokenStmt = waitForAuditStatement(tokenCatalog)
             assertFalse(tokenStmt.contains(oauthToken))
             assertTrue(tokenStmt.contains('"iceberg.rest.oauth2.token" = "*XXX"'))
+
+            def icebergCredentials = [
+                'iceberg.jdbc.password': 'iceberg-fixture-password',
+                'ozone.access_key': 'ozone-fixture-access-key',
+                'ozone.secret_key': 'ozone-fixture-secret-key',
+                'ozone.session_token': 'ozone-fixture-session-token'
+            ]
+            def paimonCredentials = ['paimon.jdbc.password': 'paimon-fixture-password']
+            // Metadata display and auditing do not initialize either JDBC metastore.
+            sql """
+                create catalog ${icebergJdbcCatalog} properties (
+                    'type' = 'iceberg',
+                    'iceberg.catalog.type' = 'jdbc',
+                    'uri' = 'jdbc:mysql://127.0.0.1:1/audit_masking',
+                    'iceberg.jdbc.catalog_name' = 'audit_masking',
+                    'warehouse' = 's3://audit-masking/iceberg',
+                    'fs.ozone.support' = 'true',
+                    'ozone.endpoint' = 'http://127.0.0.1:1',
+                    ${propertyAssignments(icebergCredentials)}
+                )
+            """
+            sql """
+                create catalog ${paimonJdbcCatalog} properties (
+                    'type' = 'paimon',
+                    'paimon.catalog.type' = 'jdbc',
+                    'uri' = 'jdbc:mysql://127.0.0.1:1/audit_masking',
+                    'warehouse' = 's3://audit-masking/paimon',
+                    'fs.s3.support' = 'true',
+                    's3.endpoint' = 'http://127.0.0.1:1',
+                    's3.region' = 'us-east-1',
+                    ${propertyAssignments(paimonCredentials)}
+                )
+            """
+
+            def credentialsByCatalog = [(icebergJdbcCatalog): icebergCredentials, (paimonJdbcCatalog): paimonCredentials]
+            credentialsByCatalog.each { catalog, credentials ->
+                assertMaskedProperties(sql("show create catalog ${catalog}")[0][1].toString(), credentials)
+                def shownProperties = sql("show catalog ${catalog}").collectEntries { [(it[0]): it[1]] }
+                credentials.keySet().each { key -> assertEquals('*XXX', shownProperties[key]) }
+                assertMaskedProperties(waitForAuditStatement(catalog), credentials)
+
+                def updatedCredentials = credentials.collectEntries { key, value -> [(key): "updated-${value}"] }
+                sql "alter catalog ${catalog} set properties (${propertyAssignments(updatedCredentials)})"
+                assertMaskedProperties(waitForAuditStatement(catalog, "alter"), updatedCredentials)
+            }
         } finally {
-            sql """drop catalog if exists ${credentialCatalog}"""
-            sql """drop catalog if exists ${tokenCatalog}"""
+            catalogs.each { sql "drop catalog if exists ${it}" }
         }
     })
 }
