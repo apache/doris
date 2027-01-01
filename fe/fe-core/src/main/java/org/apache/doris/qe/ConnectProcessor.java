@@ -300,7 +300,11 @@ public abstract class ConnectProcessor {
         List<StatementBase> cachedStmts = null;
         CacheKeyType cacheKeyType = null;
         if (wantToParseSqlFromSqlCache) {
-            cachedStmts = parseFromSqlCache(originStmt);
+            // Keep the lookup key identical to the write key. The cache entry is stored under the
+            // dialect-converted statement text (for a single statement, parsedStmt.getOrigStmt()
+            // is convertedStmt), so looking up with the raw originStmt misses whenever the dialect
+            // conversion changes the text, e.g. sql_dialect=spark or presto.
+            cachedStmts = parseFromSqlCache(convertedStmt);
             Optional<SqlCacheContext> sqlCacheContext = ConnectContext.get()
                     .getStatementContext().getSqlCacheContext();
             if (sqlCacheContext.isPresent()) {
@@ -412,7 +416,9 @@ public abstract class ConnectProcessor {
         }
     }
 
-    private List<StatementBase> parseFromSqlCache(String originStmt) {
+    // package-private so tests can override it and observe the SQL text used for the sql cache
+    // lookup (see ConnectProcessorSqlCacheTest).
+    List<StatementBase> parseFromSqlCache(String originStmt) {
         StatementContext statementContext = new StatementContext(ctx, new OriginStatement(originStmt, 0));
         ctx.setStatementContext(statementContext);
 
