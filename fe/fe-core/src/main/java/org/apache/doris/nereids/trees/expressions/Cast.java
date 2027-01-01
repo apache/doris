@@ -172,7 +172,8 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         }
         if (sourceType.getPrecision() > 38) {
             // Wide integers may round twice in BE; single-limb exact inputs and unit ratios do not.
-            boolean exactSmallOperands = unscaled.abs().bitLength() <= 53 && scaleMultiplier.bitLength() <= 53;
+            boolean exactSmallOperands = isExactSingleLimbDouble(unscaled)
+                    && isExactSingleLimbDouble(scaleMultiplier);
             if (!exactSmallOperands && unscaled.signum() != 0 && !unscaled.abs().equals(scaleMultiplier)) {
                 return Optional.empty();
             }
@@ -183,6 +184,12 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return Float.isFinite(floatValue) ? Optional.of((double) floatValue) : Optional.empty();
         }
         return Double.isFinite(beValue) ? Optional.of(beValue) : Optional.empty();
+    }
+
+    private static boolean isExactSingleLimbDouble(BigInteger value) {
+        BigInteger magnitude = value.abs();
+        return magnitude.signum() == 0 || (magnitude.bitLength() <= 64
+                && magnitude.bitLength() - magnitude.getLowestSetBit() <= 53);
     }
 
     private static boolean containsBeDecimalCast(DataType source, DataType target) {

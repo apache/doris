@@ -78,6 +78,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOut
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
@@ -109,6 +110,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.visitor.ExpressionLineageReplacer;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.NumericType;
 import org.apache.doris.qe.ConnectContext;
@@ -125,6 +127,7 @@ import com.google.common.collect.Sets;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1624,15 +1627,25 @@ public class ExpressionUtils {
                 && expr.getDataType().isFloatLikeType()) {
             return expr.children().stream().allMatch(child -> canKeepSymbolicUniform(child, context));
         }
+        if (expr instanceof Abs && expr.getDataType().isFloatLikeType()) {
+            return canKeepSymbolicUniform(expr.child(0), context);
+        }
         return checkConstantExpr(expr, context).isPresent();
     }
 
     /** Whether FE evaluation could disagree with a BE-owned decimal cast in this expression. */
     public static boolean hasUnprovenBeDecimalCast(Expression expr,
             Optional<ExpressionRewriteContext> context) {
-        if (expr instanceof Cast && hasSameIntegralValueAfterBeCast((Cast) expr, context)) {
-            // An inner floating ULP difference can disappear after a proven in-range integer cast.
-            return false;
+        if (expr instanceof Cast && ((Cast) expr).getDataType().isIntegralType()
+                && ((Cast) expr).child() instanceof Cast
+                && ((Cast) ((Cast) expr).child()).requiresBeDecimalCast()) {
+            // This proof already visits the decimal input; descending again can double work at every nesting level.
+            return !hasSameIntegralValueAfterBeCast((Cast) expr, context);
+        }
+        if (expr instanceof Cast && ((Cast) expr).getDataType().isFloatType()
+                && ((Cast) expr).child() instanceof Cast
+                && ((Cast) ((Cast) expr).child()).requiresBeDecimalCast()) {
+            return !hasSameFloatValueAfterBeCast((Cast) expr, context);
         }
         if (expr instanceof Cast && ((Cast) expr).requiresBeDecimalCast()) {
             Cast cast = (Cast) expr;
@@ -1665,15 +1678,61 @@ public class ExpressionUtils {
         Optional<Double> beValue = inner.getBeFloatingValue(decimal);
         double feValue = inner.getDataType().isFloatType()
                 ? decimal.getBigDecimalValue().floatValue() : decimal.getBigDecimalValue().doubleValue();
-        if (!beValue.isPresent() || !Double.isFinite(feValue)) {
+        if (!Double.isFinite(feValue)) {
             return false;
         }
         BigInteger feInteger = new BigDecimal(feValue).toBigInteger();
-        BigInteger beInteger = new BigDecimal(beValue.get()).toBigInteger();
+        BigInteger beInteger;
+        if (beValue.isPresent()) {
+            beInteger = new BigDecimal(beValue.get()).toBigInteger();
+        } else if (inner.child().getDataType() instanceof DecimalV3Type
+                && ((DecimalV3Type) inner.child().getDataType()).getPrecision() > 38) {
+            // BE's wide-integer path has several floating rounds. A wider error interval must
+            // stay wholly within one integer before it can establish the final cast result.
+            BigDecimal exact = decimal.getBigDecimalValue();
+            DecimalV3Type sourceType = (DecimalV3Type) inner.child().getDataType();
+            if (sourceType.getScale() < 0 || exact.stripTrailingZeros().scale() > sourceType.getScale()) {
+                return false;
+            }
+            BigInteger raw = exact.setScale(sourceType.getScale(), RoundingMode.UNNECESSARY).unscaledValue();
+            if (raw.abs().compareTo(BigInteger.TEN.pow(sourceType.getPrecision())) >= 0) {
+                return false;
+            }
+            BigDecimal magnitude = exact.abs().max(BigDecimal.ONE);
+            BigDecimal error = magnitude.multiply(inner.getDataType().isFloatType()
+                    ? new BigDecimal("0.000001") : new BigDecimal("0.000000000001"));
+            BigInteger low = exact.subtract(error).toBigInteger();
+            BigInteger high = exact.add(error).toBigInteger();
+            if (!low.equals(high)) {
+                return false;
+            }
+            beInteger = low;
+        } else {
+            return false;
+        }
         Optional<Pair<BigDecimal, BigDecimal>> range = TypeCoercionUtils.getDataTypeMinMaxValue(outer.getDataType());
         return feInteger.equals(beInteger) && range.isPresent()
                 && new BigDecimal(feInteger).compareTo(range.get().first) >= 0
                 && new BigDecimal(feInteger).compareTo(range.get().second) <= 0;
+    }
+
+    private static boolean hasSameFloatValueAfterBeCast(Cast outer,
+            Optional<ExpressionRewriteContext> context) {
+        if (!outer.getDataType().isFloatType() || !(outer.child() instanceof Cast)) {
+            return false;
+        }
+        Cast inner = (Cast) outer.child();
+        if (!inner.getDataType().isDoubleType() || !inner.requiresBeDecimalCast()) {
+            return false;
+        }
+        Optional<Literal> input = checkConstantExpr(inner.child(), context);
+        if (!input.isPresent() || !(input.get() instanceof DecimalV3Literal)) {
+            return false;
+        }
+        DecimalV3Literal decimal = (DecimalV3Literal) input.get();
+        Optional<Double> beValue = inner.getBeFloatingValue(decimal);
+        return beValue.isPresent() && Float.floatToRawIntBits(beValue.get().floatValue())
+                == Float.floatToRawIntBits((float) decimal.getBigDecimalValue().doubleValue());
     }
 
     /**

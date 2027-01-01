@@ -20,7 +20,10 @@ package org.apache.doris.nereids.trees.plans;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.rewrite.ConstantPropagation;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -57,6 +60,9 @@ public class GroupingSetsTest extends TestWithFeService {
                 + "PROPERTIES ('replication_num' = '1')");
         createTable("CREATE TABLE t_decimal_pair (id INT NOT NULL, a DECIMAL(38,37) NULL, "
                 + "v DECIMAL(38,37) NOT NULL) ENGINE=OLAP DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        createTable("CREATE TABLE t_decimal_narrow (id INT NOT NULL, a DECIMAL(38,37) NULL, "
+                + "v DECIMAL(38,38) NOT NULL) ENGINE=OLAP DUPLICATE KEY(id) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
     }
 
@@ -189,6 +195,25 @@ public class GroupingSetsTest extends TestWithFeService {
     }
 
     @Test
+    public void testFinalIntegerCastAcrossProjectKeepsDecimalRange() {
+        String sql = "SELECT id FROM (SELECT id, v, CAST(a AS DOUBLE) AS x "
+                + "FROM t_decimal_narrow WHERE a = CAST(1.5 AS DECIMAL(38,37)) "
+                + "ORDER BY id LIMIT 2) p WHERE v < CAST(x AS TINYINT)";
+        Plan before = PlanChecker.from(connectContext).analyze(sql).getPlan();
+        Assertions.assertTrue(before.collectFirst(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().stream()
+                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent());
+        Plan after = PlanChecker.from(connectContext).analyze(sql)
+                .applyCustom(new ConstantPropagation()).getPlan();
+        Assertions.assertFalse(after.collectFirst(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().stream()
+                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), after.treeString());
+        Assertions.assertTrue(after.collectFirst(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().contains(BooleanLiteral.TRUE)).isPresent(),
+                after.treeString());
+    }
+
+    @Test
     public void testUnionDoesNotPublishFeRoundedDecimalCast() {
         Plan projection = PlanChecker.from(connectContext).analyze(
                 "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
@@ -230,6 +255,16 @@ public class GroupingSetsTest extends TestWithFeService {
                 node -> node instanceof LogicalUnion).get();
         Assertions.assertTrue(arithmeticUnion.getLogicalProperties().getTrait()
                 .isUniformAndNotNull(arithmeticUnion.getOutput().get(0)));
+
+        Plan identicalAbs = PlanChecker.from(connectContext).analyze(
+                "SELECT y, id, COUNT(*) FROM ("
+                        + "SELECT ABS(CAST(a AS DOUBLE)) y, id FROM t_decimal_pair WHERE a = 3 "
+                        + "UNION ALL SELECT ABS(CAST(a AS DOUBLE)) y, id FROM t_decimal_pair WHERE a = 3"
+                        + ") u GROUP BY id").getPlan();
+        LogicalUnion absUnion = (LogicalUnion) identicalAbs.collectFirst(
+                node -> node instanceof LogicalUnion).get();
+        Assertions.assertTrue(absUnion.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(absUnion.getOutput().get(0)));
 
         Plan matchingValue = PlanChecker.from(connectContext).analyze(
                 "SELECT x, id, COUNT(*) FROM ("

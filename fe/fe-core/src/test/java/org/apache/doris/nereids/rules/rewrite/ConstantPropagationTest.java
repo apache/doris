@@ -22,6 +22,7 @@ import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.OrderKey;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -76,6 +77,7 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -85,6 +87,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -258,6 +261,38 @@ class ConstantPropagationTest {
         Cast differentInteger = new Cast(new Cast(new DecimalV3Literal(differentIntegerType,
                 new BigDecimal("7")), DoubleType.INSTANCE), TinyIntType.INSTANCE);
         Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(differentInteger, Optional.empty()));
+        Cast sameFloat = new Cast(new Cast(new DecimalV3Literal(longDecimal, new BigDecimal("3")),
+                DoubleType.INSTANCE), FloatType.INSTANCE);
+        Assertions.assertFalse(ExpressionUtils.hasUnprovenBeDecimalCast(sameFloat, Optional.empty()));
+    }
+
+    @Test
+    void testWideDecimalIntegerBoundUsesConservativeInterval() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().enableDecimal256 = true;
+        context.setThreadLocalInfo();
+        try {
+            DecimalV3Type highScale = DecimalV3Type.createDecimalV3Type(76, 75);
+            Cast one = new Cast(new Cast(new DecimalV3Literal(highScale, new BigDecimal("1.5")),
+                    DoubleType.INSTANCE), TinyIntType.INSTANCE);
+            Assertions.assertFalse(ExpressionUtils.hasUnprovenBeDecimalCast(one, Optional.empty()));
+
+            DecimalV3Type singleLimb = DecimalV3Type.createDecimalV3Type(39, 16);
+            Cast ten = new Cast(new Cast(new DecimalV3Literal(singleLimb, new BigDecimal("10")),
+                    DoubleType.INSTANCE), TinyIntType.INSTANCE);
+            Assertions.assertFalse(ExpressionUtils.hasUnprovenBeDecimalCast(ten, Optional.empty()));
+
+            DecimalV3Type boundaryType = DecimalV3Type.createDecimalV3Type(76, 74);
+            Cast boundary = new Cast(new Cast(new DecimalV3Literal(boundaryType, new BigDecimal("10")),
+                    DoubleType.INSTANCE), TinyIntType.INSTANCE);
+            Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(boundary, Optional.empty()));
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test
@@ -279,6 +314,108 @@ class ConstantPropagationTest {
                 new Cast(bound, DoubleType.INSTANCE));
         Expression rewrittenExplicit = rewriteExpression(ExpressionUtils.and(knownValue, explicit), true);
         Assertions.assertTrue(rewrittenExplicit.anyMatch(node -> node instanceof LessThan));
+
+        DecimalV3Type shortBoundType = DecimalV3Type.createDecimalV3Type(2, 1);
+        SlotReference shortBound = new SlotReference("short_bound", shortBoundType, true);
+        Expression widenedBound = new Cast(shortBound, boundType);
+        Expression implicitWidening = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(widenedBound, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression widenedKnown = new EqualTo(shortBound,
+                new DecimalV3Literal(shortBoundType, new BigDecimal("1")));
+        Expression rewrittenWidening = rewriteExpression(ExpressionUtils.and(widenedKnown, implicitWidening), true);
+        Assertions.assertFalse(rewrittenWidening.anyMatch(node -> node instanceof LessThan));
+        Expression reverseWidening = new GreaterThan(
+                new Cast(widenedBound, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(value, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression rewrittenReverse = rewriteExpression(ExpressionUtils.and(widenedKnown, reverseWidening), true);
+        Assertions.assertFalse(rewrittenReverse.anyMatch(node -> node instanceof GreaterThan));
+
+        DecimalV3Type roundedSourceType = DecimalV3Type.createDecimalV3Type(3, 2);
+        DecimalV3Type roundedTargetType = DecimalV3Type.createDecimalV3Type(2, 1);
+        SlotReference roundedSource = new SlotReference("rounded", roundedSourceType, true);
+        Expression roundedBound = new Cast(roundedSource, roundedTargetType);
+        Expression roundedComparison = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(roundedBound, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression roundedKnown = new EqualTo(roundedSource,
+                new DecimalV3Literal(roundedSourceType, new BigDecimal("0.99")));
+        Assertions.assertFalse(rewriteExpression(ExpressionUtils.and(roundedKnown, roundedComparison), true)
+                .anyMatch(node -> node instanceof LessThan));
+
+        SlotReference integerSource = new SlotReference("integer_bound", TinyIntType.INSTANCE, true);
+        Expression integerBound = new Cast(integerSource, roundedTargetType);
+        Expression integerComparison = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(integerBound, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression integerKnown = new EqualTo(integerSource, new TinyIntLiteral((byte) 1));
+        Assertions.assertFalse(rewriteExpression(ExpressionUtils.and(integerKnown, integerComparison), true)
+                .anyMatch(node -> node instanceof LessThan));
+    }
+
+    @Test
+    void testKnownDecimalBoundThroughFinalIntegerCast() {
+        DecimalV3Type valueType = DecimalV3Type.createDecimalV3Type(38, 38);
+        SlotReference value = new SlotReference("v", valueType, true);
+        DecimalV3Type safeType = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference safeSource = new SlotReference("safe", safeType, true);
+        Expression safeInteger = new Cast(new Cast(safeSource, DoubleType.INSTANCE), TinyIntType.INSTANCE);
+        Expression safeKnown = new EqualTo(safeSource,
+                new DecimalV3Literal(safeType, new BigDecimal("1.5")));
+        Expression safeComparison = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(safeInteger, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression safeRewritten = rewriteExpression(ExpressionUtils.and(safeKnown, safeComparison), true);
+        Assertions.assertFalse(safeRewritten.anyMatch(node -> node instanceof LessThan));
+        Expression reversed = new GreaterThan(new Cast(safeInteger, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(value, DoubleType.INSTANCE).asComparisonCoercion());
+        Assertions.assertFalse(rewriteExpression(ExpressionUtils.and(safeKnown, reversed), true)
+                .anyMatch(node -> node instanceof GreaterThan));
+        Expression nativeComparison = TypeCoercionUtils.processComparisonPredicate(new LessThan(value, safeInteger));
+        Assertions.assertFalse(rewriteExpression(ExpressionUtils.and(safeKnown, nativeComparison), true)
+                .anyMatch(node -> node instanceof LessThan));
+
+        DecimalV3Type unsafeType = DecimalV3Type.createDecimalV3Type(38, 36);
+        SlotReference unsafeSource = new SlotReference("unsafe", unsafeType, true);
+        Expression unsafeInteger = new Cast(new Cast(unsafeSource, DoubleType.INSTANCE), TinyIntType.INSTANCE);
+        Expression unsafeKnown = new EqualTo(unsafeSource,
+                new DecimalV3Literal(unsafeType, new BigDecimal("7")));
+        Expression unsafeComparison = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(unsafeInteger, DoubleType.INSTANCE).asComparisonCoercion());
+        Assertions.assertTrue(rewriteExpression(ExpressionUtils.and(unsafeKnown, unsafeComparison), true)
+                .anyMatch(node -> node instanceof LessThan));
+    }
+
+    @Test
+    void testFinalIntegerCastCanUseSymbolicUniformFromChildProject() {
+        DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(38, 37);
+        Alias safeProjection = new Alias(new Cast(new DecimalV3Literal(sourceType, new BigDecimal("1.5")),
+                DoubleType.INSTANCE), "safe_float");
+        LogicalProject<?> safeProject = new LogicalProject<>(ImmutableList.of(studentId, safeProjection), student);
+        Expression safePredicate = new EqualTo(new Cast(safeProjection.toSlot(), TinyIntType.INSTANCE),
+                new TinyIntLiteral((byte) 1));
+        LogicalFilter<?> safeFilter = new LogicalFilter<>(ImmutableSet.of(safePredicate), safeProject);
+        Assertions.assertEquals(BooleanLiteral.TRUE,
+                executor.replaceConstantsAndRewriteExpr(safeFilter, safePredicate, cascadesContext));
+
+        DecimalV3Type unsafeType = DecimalV3Type.createDecimalV3Type(38, 36);
+        Alias unsafeProjection = new Alias(new Cast(new DecimalV3Literal(unsafeType, new BigDecimal("7")),
+                DoubleType.INSTANCE), "unsafe_float");
+        LogicalProject<?> unsafeProject = new LogicalProject<>(ImmutableList.of(studentId, unsafeProjection), student);
+        Expression unsafePredicate = new EqualTo(new Cast(unsafeProjection.toSlot(), TinyIntType.INSTANCE),
+                new TinyIntLiteral((byte) 7));
+        LogicalFilter<?> unsafeFilter = new LogicalFilter<>(ImmutableSet.of(unsafePredicate), unsafeProject);
+        Assertions.assertEquals(unsafePredicate,
+                executor.replaceConstantsAndRewriteExpr(unsafeFilter, unsafePredicate, cascadesContext));
+    }
+
+    @Test
+    void testNestedDecimalCastProofDoesNotRevisitSubtree() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 36);
+        Expression nested = new DecimalV3Literal(type, new BigDecimal("7"));
+        for (int i = 0; i < 24; i++) {
+            nested = new Cast(new Cast(new Cast(nested, DoubleType.INSTANCE), TinyIntType.INSTANCE), type);
+        }
+        Expression expression = nested;
+        Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), () -> Assertions.assertTrue(
+                ExpressionUtils.hasUnprovenBeDecimalCast(expression,
+                        Optional.of(new ExpressionRewriteContext(cascadesContext)))));
     }
 
     @Test
