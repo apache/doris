@@ -1073,6 +1073,20 @@ public class IcebergWritePlanProviderTest {
         Assertions.assertTrue(ex.getMessage().contains("identity changed"), ex.getMessage());
     }
 
+    @Test
+    public void uuidlessV1DeleteIsRejectedAtModeValidation() {
+        Table table = new BaseTable(new MutableMetadataOperations(
+                v1Metadata("file:///tmp/v1_table/metadata/v1.metadata.json", 1234L, null, 0L)), "db1.v1_table");
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(NON_REST_PROPS), contextWithStorage());
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.validateRowLevelDmlMode(null,
+                        new IcebergTableHandle("db1", "v1_table"), WriteOperation.DELETE));
+        Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
+    }
+
     /** V1 metadata without a table UUID, as written before Iceberg assigned one to every table. */
     private static TableMetadata v1Metadata(String metadataFile, long lastUpdatedMillis,
             String previousFile, long previousTimestampMillis) {
@@ -2074,6 +2088,74 @@ public class IcebergWritePlanProviderTest {
 
         Assertions.assertNotEquals(v2Identity, provider.getWriteMetadataIdentity(session, handle),
                 "format version changes the physical write schema and must change the generation fence");
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsFreshV2TableAfterFrozenRead() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        original.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
+        ops.table = catalog.loadTable(identifier);
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsSameNameReplacementAfterFrozenRead() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        catalog.dropTable(identifier, false);
+        ops.table = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsV2ReadReplacedByV1Writer() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "2"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        catalog.dropTable(identifier, false);
+        ops.table = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
     }
 
     @Test

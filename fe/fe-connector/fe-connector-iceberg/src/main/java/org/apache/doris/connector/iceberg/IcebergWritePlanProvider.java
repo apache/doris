@@ -591,7 +591,18 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public String getWriteMetadataIdentity(ConnectorSession session, ConnectorTableHandle tableHandle) {
-        return writeMetadataIdentity(resolveTable(session, (IcebergTableHandle) tableHandle));
+        IcebergTableHandle handle = (IcebergTableHandle) tableHandle;
+        Table readTable = IcebergStatementScope.readTableIfPresent(
+                session, handle.getDbName(), handle.getTableName());
+        Table writeTable = resolveTable(session, handle);
+        String writeIdentity = writeMetadataIdentity(writeTable);
+        // Either side may be v1 after a replacement; a metadata DELETE must target the table read by the plan.
+        if (readTable != null && (IcebergWriterHelper.getFormatVersion(readTable) == 1
+                || IcebergWriterHelper.getFormatVersion(writeTable) == 1)
+                && !writeMetadataIdentity(readTable).equals(writeIdentity)) {
+            throw new DorisConnectorException("Iceberg table changed after read planning");
+        }
+        return writeIdentity;
     }
 
     static String writeMetadataIdentity(Table table) {

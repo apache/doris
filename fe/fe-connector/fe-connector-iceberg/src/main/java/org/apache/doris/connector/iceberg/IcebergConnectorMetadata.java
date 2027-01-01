@@ -2378,10 +2378,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * Rejects row-level DML on iceberg copy-on-write tables (Doris only supports merge-on-read deletes /
      * deletion vectors). Reads the per-operation write-mode property ({@code write.delete.mode} /
      * {@code write.update.mode} / {@code write.merge.mode}, using the SDK's {@code copy-on-write} defaults)
-     * and throws if it resolves to {@code copy-on-write}. Mirrors the legacy fe-resident
-     * {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message — and the iceberg property knowledge —
-     * now lives in the connector. {@code op} values other than DELETE/UPDATE/MERGE are not row-level DML and
-     * return without loading the table.
+     * and throws if it resolves to {@code copy-on-write}, except for DELETE on a UUID-bearing v1 table.
+     * That case can delete whole files through metadata; a partial-file predicate is rejected before row writes.
+     * Mirrors the legacy fe-resident {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message and
+     * iceberg property knowledge now live in the connector. {@code op} values other than
+     * DELETE/UPDATE/MERGE return without loading the table.
      */
     @Override
     public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle, WriteOperation op) {
@@ -2414,6 +2415,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // v1 can remove whole files through metadata even when its default mode is copy-on-write.
         boolean v1Delete = op == WriteOperation.DELETE && table instanceof BaseTable
                 && ((BaseTable) table).operations().current().formatVersion() == 1;
+        // Without a UUID, a same-name replacement cannot be fenced before metadata deletion.
+        if (v1Delete && ((BaseTable) table).operations().current().uuid() == null) {
+            throw new DorisConnectorException(
+                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        }
         if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode) && !v1Delete) {
             throw new DorisConnectorException(String.format(
                     "Doris does not support %s on Iceberg copy-on-write tables. "
