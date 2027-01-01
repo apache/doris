@@ -37,6 +37,7 @@
 #include "core/data_type/data_type.h"
 #include "core/string_ref.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
@@ -452,11 +453,8 @@ Status VerticalMergeIteratorContext::init(const StorageReadOptions& opts,
         return Status::OK();
     }
     _block_row_max = opts.block_row_max;
+    _sample_info = sample_info;
     RETURN_IF_ERROR(_load_next_block());
-    if (sample_info != nullptr) {
-        sample_info->bytes += bytes();
-        sample_info->rows += rows();
-    }
     if (valid()) {
         _mark_active();
         RETURN_IF_ERROR(advance());
@@ -514,6 +512,29 @@ Status VerticalMergeIteratorContext::advance_by(size_t n) {
     return Status::OK();
 }
 
+void VerticalMergeIteratorContext::_sample_block() {
+    const bool probed = _iter->probes_row_width();
+    const size_t enough_rows = probed ? std::max(MIN_SAMPLE_ROWS, _block_row_max) : 1;
+    if (_sample_info == nullptr || _sampled_rows >= enough_rows) {
+        return;
+    }
+    if (probed) {
+        // If the compaction fails now, a few narrow rows must not allow the retry larger batches
+        // than this compaction or one without a sample.
+        _sample_info->max_batch_size =
+                static_cast<int64_t>(std::min(MIN_SAMPLE_ROWS, _block_row_max));
+    }
+    // A small block does not need all the memory it reserved.
+    const size_t block_bytes = probed ? _block->bytes() : bytes();
+    _sample_info->bytes += block_bytes;
+    _sample_info->rows += rows();
+    if (!probed || _iter->last_block_in_first_batch()) {
+        _sample_info->first_batch_bytes += block_bytes;
+        _sample_info->first_batch_rows += rows();
+    }
+    _sampled_rows += rows();
+}
+
 Status VerticalMergeIteratorContext::_load_next_block() {
     do {
         if (_block != nullptr) {
@@ -533,6 +554,8 @@ Status VerticalMergeIteratorContext::_load_next_block() {
             RETURN_IF_ERROR(block_reset(_block));
         }
         Status st = _iter->next_batch(_block.get());
+        TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get(),
+                                 &st);
         if (!st.ok()) {
             _valid = false;
             if (st.is<END_OF_FILE>()) {
@@ -554,6 +577,7 @@ Status VerticalMergeIteratorContext::_load_next_block() {
     } while (_block->rows() == 0);
     _index_in_block = -1;
     _valid = true;
+    _sample_block();
     return Status::OK();
 }
 

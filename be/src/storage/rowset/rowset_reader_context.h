@@ -22,6 +22,7 @@
 #include <set>
 #include <vector>
 
+#include "core/block/adaptive_block_size_predictor.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -81,6 +82,8 @@ struct RowsetReaderContext {
     int batch_size = 1024;
     // Effective adaptive batch size byte budget. 0 means disabled internally.
     size_t preferred_block_size_bytes = 8388608UL;
+    // See StorageReadOptions::adaptive_probe_rows.
+    size_t adaptive_probe_rows = AdaptiveBlockSizePredictor::kDefaultProbeRows;
 
     bool is_unique = false;
     //record row num merged in generic iterator

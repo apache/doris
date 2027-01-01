@@ -265,6 +265,8 @@ public:
         _reader_context.preferred_block_size_bytes = bytes;
     }
 
+    void set_adaptive_probe_rows(size_t rows) { _reader_context.adaptive_probe_rows = rows; }
+
     // Returns the preferred output block byte budget. Subclasses that support adaptive batch size
     // should override this; the base returns 0 (disabled) so VCollectIterator degrades safely
     // when called through a TabletReader* that has not been configured.

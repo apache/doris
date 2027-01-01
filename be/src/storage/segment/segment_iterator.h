@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
@@ -83,6 +84,8 @@ public:
 
     const ReadSchema& schema() const override { return *_schema; }
     uint64_t data_id() const override { return _segment->id(); }
+    bool probes_row_width() const override { return _probes_row_width; }
+    bool last_block_in_first_batch() const override { return _last_block_in_first_batch; }
 
     void update_profile(RuntimeProfile* profile) override {
         _update_profile(profile, _short_cir_eval_predicate, "ShortCircuitPredicates");
@@ -121,7 +124,7 @@ private:
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
     // Bind shared query services before initializing the per-column read-ahead controllers.
-    [[nodiscard]] Status _init_column_iterators(uint64_t* total_raw_bytes);
+    [[nodiscard]] Status _init_column_iterators(std::optional<uint64_t>* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
     // Pass the pruned row selection and dependency role to every independently planned column.
     void _prepare_scan_read_ahead();
@@ -431,6 +434,8 @@ private:
     StorageReadOptions _opts;
     // Adaptive batch size predictor; null when the feature is disabled.
     std::unique_ptr<AdaptiveBlockSizePredictor> _block_size_predictor;
+    bool _probes_row_width = false;
+    bool _last_block_in_first_batch = false;
     // Snapshot of _opts.block_row_max at init time; used as the hard upper bound so that
     // dynamic adjustments never exceed the capacity of pre-allocated buffers.
     uint32_t _initial_block_row_max = 0;

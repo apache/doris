@@ -28,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -217,8 +218,9 @@ public:
 
     uint64_t num_rows() const { return _num_rows; }
 
-    // Physical metadata hint, set before cache publication; synthetic/default readers keep zero.
-    uint64_t raw_data_bytes() const { return _raw_data_bytes; }
+    // Physical metadata hint, set before cache publication. Zero means that there are only NULLs or
+    // empty values. Not set if the footer has no size, and for synthetic/default readers.
+    std::optional<uint64_t> raw_data_bytes() const { return _raw_data_bytes; }
 
     void set_dict_encoding_type(DictEncodingType type) {
         DCHECK(type != DictEncodingType::UNKNOWN_DICT_ENCODING);
@@ -309,7 +311,7 @@ private:
     ColumnReaderOptions _opts;
     AtomicStatus _healthy_status;
     uint64_t _num_rows = 0;
-    uint64_t _raw_data_bytes {0};
+    std::optional<uint64_t> _raw_data_bytes;
 
     io::FileReaderSPtr _file_reader;
 

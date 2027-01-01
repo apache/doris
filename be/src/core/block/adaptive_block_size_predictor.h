@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 
 namespace doris {
 
@@ -35,6 +36,8 @@ class AdaptiveBlockSizePredictor {
 public:
     static constexpr size_t kDefaultProbeRows = 4096;
     static constexpr size_t kDefaultBlockSizeRows = 65535;
+    // The first rows that survive a filter may still be wide, so skip_batch() stops here.
+    static constexpr size_t kMaxFirstStepRows = 256;
 
     // |preferred_block_size_bytes|: target total bytes of each output block chunk.
     // |metadata_hint_bytes_per_row|: pre-computed conservative estimate from metadata (e.g.
@@ -50,6 +53,17 @@ public:
     // and the batch returned Status::OK().
     void update(const Block& block);
 
+    // Read the first batch in smaller steps, because the metadata does not tell the whole row width.
+    // The first step has at most |first_step_rows| rows. The next steps use the width measured so
+    // far, and end where the first batch would end without this call, so no step is larger than that
+    // batch. All steps together count as its measurement for the later batches.
+    void split_first_batch(size_t first_step_rows);
+
+    // Call this instead of update() after a batch whose rows were all filtered out. Only matters while
+    // a split first batch is read: it counts the rows as read, and doubles the first step so that a
+    // long filtered range is not read in tiny batches.
+    void skip_batch();
+
     // Predict how many rows the next batch should read.
     // Never exceeds |block_size_rows|; never returns less than 1.
     // Uses pre-computed metadata hint for first-call estimate when no history exists.
@@ -62,6 +76,9 @@ public:
     void seed_history(double bytes_per_row);
 
 private:
+    // Count the rows of a step. After the last one, the first batch is measured.
+    void _finish_step(size_t requested_rows);
+
     // EWMA weight for historical estimate (0.9) and current sample (0.1).
     static constexpr double kAlpha = 0.9;
     static constexpr double kBeta = 0.1;
@@ -72,6 +89,14 @@ private:
 
     // EWMA estimate of total bytes per row across all output columns.
     double _bytes_per_row = 0.0;
+
+    // See split_first_batch(). The rows of the whole first batch, the limit of its first step, and
+    // what its steps requested and measured so far.
+    size_t _split_batch_rows = 0;
+    size_t _first_step_rows = std::numeric_limits<size_t>::max();
+    size_t _requested_rows = 0;
+    size_t _measured_rows = 0;
+    size_t _measured_bytes = 0;
 
     // Whether at least one update() has been called (i.e. we have real measured history).
     bool _has_history = false;

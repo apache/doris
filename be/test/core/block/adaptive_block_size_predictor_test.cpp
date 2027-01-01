@@ -22,9 +22,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "core/block/block.h"
@@ -130,6 +132,109 @@ TEST_F(AdaptiveBlockSizePredictorTest, ZeroRowsBlockIgnored) {
     EXPECT_TRUE(pred.has_history_for_test());
     double expected_bpr = static_cast<double>(blk2.bytes()) / 50.0;
     EXPECT_DOUBLE_EQ(pred.bytes_per_row_for_test(), expected_bpr);
+}
+
+// The first step of a split first batch grows while every row is filtered out, and stops at a limit.
+TEST_F(AdaptiveBlockSizePredictorTest, FirstStepGrowsUntilRowsSurvive) {
+    AdaptiveBlockSizePredictor split(kBlockBytes, 0.0, 4096, kMaxRows);
+    split.split_first_batch(32);
+    std::vector<size_t> predictions;
+    for (int i = 0; i < 5; ++i) {
+        predictions.push_back(split.predict_next_rows());
+        split.skip_batch();
+    }
+    EXPECT_THAT(predictions, testing::ElementsAre(32, 64, 128, 256, 256));
+
+    // The measured width decides after the first block with rows.
+    split.update(make_string_block(256, 32 * 1024));
+    const size_t predicted = split.predict_next_rows();
+    EXPECT_LT(predicted, 256);
+    split.skip_batch();
+    EXPECT_EQ(split.predict_next_rows(), predicted);
+
+    // A first batch that is not split does not change.
+    AdaptiveBlockSizePredictor whole(kBlockBytes, 0.0, 4096, 8192);
+    whole.skip_batch();
+    EXPECT_EQ(whole.predict_next_rows(), 4096);
+}
+
+static constexpr size_t kFilteredRow = std::numeric_limits<size_t>::max();
+
+// Reads strings of the given lengths, and returns the rows and the bytes of every batch.
+static std::vector<std::pair<size_t, size_t>> read_batches(AdaptiveBlockSizePredictor& predictor,
+                                                           const std::vector<size_t>& lengths) {
+    std::vector<std::pair<size_t, size_t>> batches;
+    for (size_t pos = 0; pos < lengths.size();) {
+        const size_t rows = std::min(predictor.predict_next_rows(), lengths.size() - pos);
+        auto column = ColumnString::create();
+        for (size_t row = pos; row < pos + rows; ++row) {
+            if (lengths[row] != kFilteredRow) {
+                const std::string value(lengths[row], 'x');
+                column->insert_data(value.data(), value.size());
+            }
+        }
+        Block block;
+        block.insert({std::move(column), std::make_shared<DataTypeString>(), "c0"});
+        if (block.rows() > 0) {
+            predictor.update(block);
+        } else {
+            predictor.skip_batch();
+        }
+        batches.emplace_back(rows, block.bytes());
+        pos += rows;
+    }
+    return batches;
+}
+
+static std::vector<size_t> string_lengths(
+        const std::vector<std::pair<size_t, size_t>>& rows_and_length) {
+    std::vector<size_t> lengths;
+    for (const auto& [rows, length] : rows_and_length) {
+        lengths.insert(lengths.end(), rows, length);
+    }
+    return lengths;
+}
+
+// Splitting the first batch only adds borders between batches. Every batch then lies within a batch of
+// the unsplit read, so no block gets larger, and later batches are the same.
+TEST_F(AdaptiveBlockSizePredictorTest, SplitFirstBatchOnlyAddsBorders) {
+    constexpr size_t kTargetBytes = 64 * 1024;
+    constexpr size_t kBatchRows = 992;
+    auto borders = [&](bool split, double recorded_width, const std::vector<size_t>& lengths) {
+        AdaptiveBlockSizePredictor predictor(kTargetBytes, recorded_width, 4096, kBatchRows);
+        if (split) {
+            predictor.split_first_batch(32);
+        }
+        std::vector<size_t> ends;
+        for (const auto& [rows, bytes] : read_batches(predictor, lengths)) {
+            ends.push_back(rows + (ends.empty() ? 0 : ends.back()));
+        }
+        return ends;
+    };
+    // Returns the number of borders that the split adds.
+    auto check = [&](const char* layout, double recorded_width,
+                     const std::vector<std::pair<size_t, size_t>>& rows_and_length) {
+        SCOPED_TRACE(layout);
+        const auto lengths = string_lengths(rows_and_length);
+        const auto whole = borders(false, recorded_width, lengths);
+        const auto split = borders(true, recorded_width, lengths);
+        EXPECT_THAT(split, testing::IsSupersetOf(whole));
+        return split.size() - whole.size();
+    };
+
+    EXPECT_LE(check("wide first rows", 0, {{32, 800}, {3000, 1}}), 4);
+    EXPECT_LE(check("narrow first rows", 0, {{500, 1}, {2500, 750}}), 1);
+    EXPECT_LE(check("wide rows on both sides of the end of the first batch", 0,
+                    {{32, 1}, {960, 64}, {32, 2000}}),
+              1);
+    check("the metadata knows the wide rows", 80.0 / 1080 + 256000.0 / 1080,
+          {{80, 1}, {1000, 256}});
+    EXPECT_EQ(check("the metadata allows fewer rows than the first step", 3900,
+                    {{16, 1920}, {16, 1}, {968, 4000}}),
+              0);
+    check("filtered rows behind the first row", 0,
+          {{1, 8000}, {2047, kFilteredRow}, {400, 1}, {1000, 8000}});
+    check("no rows left in the first batch", 0, {{1952, kFilteredRow}, {64, 2000}, {500, 1}});
 }
 
 // ── Test 5: disabled when preferred_block_size_bytes == 0 ────────────────────

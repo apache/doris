@@ -556,7 +556,7 @@ void SegmentIterator::_initialize_predicate_results() {
 Status SegmentIterator::init_iterators() {
     const bool collect_hint =
             config::enable_adaptive_batch_size && _opts.preferred_block_size_bytes != 0;
-    uint64_t total_raw_bytes = 0;
+    std::optional<uint64_t> total_raw_bytes;
     RETURN_IF_ERROR(_init_column_iterators(collect_hint ? &total_raw_bytes : nullptr));
     // BUILD INDEX reads column values while the new index container is still being written.
     if (!_opts.skip_index_iterators) {
@@ -566,10 +566,23 @@ Status SegmentIterator::init_iterators() {
     // its first row limit. A zero-row segment has no per-row metadata hint.
     if (collect_hint) {
         const auto rows = _segment->num_rows();
-        const double hint = rows > 0 ? total_raw_bytes / static_cast<double>(rows) : 0.0;
+        const auto raw_bytes = static_cast<double>(total_raw_bytes.value_or(0));
+        const double hint = rows > 0 ? raw_bytes / static_cast<double>(rows) : 0.0;
+        // Extracted VARIANT paths have no size of their own, and the size of a VARIANT root may
+        // leave them out. The hint is then too low to size the first batch.
+        bool width_unknown = !total_raw_bytes.has_value();
+        for (ColumnId cid = 0; cid < _schema->num_block_columns(); ++cid) {
+            const auto* column = _schema->column(cid);
+            width_unknown |= column->unique_id() < 0 || column->is_variant_type();
+        }
+        _probes_row_width = width_unknown && _opts.adaptive_probe_rows <
+                                                     AdaptiveBlockSizePredictor::kDefaultProbeRows;
         _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
                 _opts.preferred_block_size_bytes, hint,
                 AdaptiveBlockSizePredictor::kDefaultProbeRows, _initial_block_row_max);
+        if (_probes_row_width) {
+            _block_size_predictor->split_first_batch(_opts.adaptive_probe_rows);
+        }
     }
     return Status::OK();
 }
@@ -2132,7 +2145,7 @@ bool SegmentIterator::_check_all_conditions_passed_inverted_index_for_column(Col
     return default_return;
 }
 
-Status SegmentIterator::_init_column_iterators(uint64_t* total_raw_bytes) {
+Status SegmentIterator::_init_column_iterators(std::optional<uint64_t>* total_raw_bytes) {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_column_iterators_timer_ns);
     if (_cur_rowid >= num_rows()) {
         return Status::OK();
@@ -2164,11 +2177,11 @@ Status SegmentIterator::_init_column_iterators(uint64_t* total_raw_bytes) {
         }
 
         if (_column_iterators[cid] == nullptr) {
-            uint64_t raw_bytes = 0;
+            std::optional<uint64_t> raw_bytes;
             // Delete-predicate suffix columns are read, but are not part of the Block byte budget.
-            uint64_t* hint = total_raw_bytes != nullptr && cid < _schema->num_block_columns()
-                                     ? &raw_bytes
-                                     : nullptr;
+            auto* hint = total_raw_bytes != nullptr && cid < _schema->num_block_columns()
+                                 ? &raw_bytes
+                                 : nullptr;
             RETURN_IF_ERROR(_segment->new_column_iterator(*_schema->column(cid),
                                                           &_column_iterators[cid], &_opts,
                                                           &_variant_sparse_column_cache, hint));
@@ -2183,8 +2196,8 @@ Status SegmentIterator::_init_column_iterators(uint64_t* total_raw_bytes) {
                     .file_read_ahead = _opts.file_read_ahead,
             };
             RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
-            if (hint != nullptr) {
-                *total_raw_bytes += raw_bytes;
+            if (raw_bytes.has_value()) {
+                *total_raw_bytes = total_raw_bytes->value_or(0) + *raw_bytes;
             }
         }
     }
@@ -3212,8 +3225,13 @@ Status SegmentIterator::next_batch(Block* block) {
             // Adaptive batch size: update EWMA estimate from the completed batch.
             // block->bytes() is accurate here: predicates have been applied and non-predicate
             // columns have been filled for surviving rows by _next_batch_internal.
-            if (_block_size_predictor && block->rows() > 0) {
-                _block_size_predictor->update(*block);
+            if (_block_size_predictor) {
+                _last_block_in_first_batch = !_block_size_predictor->has_history();
+                if (block->rows() > 0) {
+                    _block_size_predictor->update(*block);
+                } else {
+                    _block_size_predictor->skip_batch();
+                }
             }
 
             return Status::OK();

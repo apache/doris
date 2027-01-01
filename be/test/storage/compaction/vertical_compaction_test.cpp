@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <unistd.h>
 
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -55,6 +56,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "storage/compaction/merge_way_block_recorder.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/vertical_merge_iterator.h"
 #include "storage/merger.h"
@@ -387,6 +389,134 @@ protected:
         }
     }
 
+    // A DUP table with the INT keys k1 and k2 and `num_values` nullable value columns v0, v1, ...
+    // Rowsets written without the value columns read `default_value`, or NULL if it is empty.
+    TabletSchemaSPtr create_wide_schema(const std::string& value_type, int32_t value_length,
+                                        int num_values, const std::string& default_value = "") {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(DUP_KEYS);
+        schema_pb.set_num_short_key_columns(1);
+        schema_pb.set_num_rows_per_row_block(1024);
+        schema_pb.set_compress_kind(COMPRESS_NONE);
+        auto add_column = [&](const std::string& name, const std::string& type, int32_t length,
+                              bool is_key) {
+            ColumnPB* column = schema_pb.add_column();
+            column->set_unique_id(schema_pb.column_size());
+            column->set_name(name);
+            column->set_type(type);
+            column->set_is_key(is_key);
+            column->set_length(length);
+            column->set_index_length(std::min(length, 20));
+            column->set_is_nullable(!is_key);
+            column->set_is_bf_column(false);
+            if (!is_key && !default_value.empty()) {
+                column->set_default_value(default_value);
+            }
+        };
+        add_column("k1", "INT", 4, true);
+        add_column("k2", "INT", 4, true);
+        for (int i = 0; i < num_values; ++i) {
+            add_column("v" + std::to_string(i), value_type, value_length, false);
+        }
+        schema_pb.set_next_column_unique_id(schema_pb.column_size() + 1);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        return schema;
+    }
+
+    // Writes rowset `way` of `ways`. k1 and k2 are both `row * ways + way`, and `append_value` adds
+    // the value of every value column of a row.
+    void write_way(const TabletSchemaSPtr& schema, int way, int ways, int rows,
+                   const std::function<void(int, IColumn&)>& append_value,
+                   RowsetReaderSharedPtr* reader) {
+        auto context = create_rowset_writer_context(schema, NONOVERLAPPING, UINT32_MAX, {way, way});
+        auto writer = RowsetFactory::create_rowset_writer(*engine_ref, context, true);
+        ASSERT_TRUE(writer.has_value()) << writer.error();
+        Block block = schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int row = 0; row < rows; ++row) {
+            const int32_t key = row * ways + way;
+            columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+            columns[1]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+            for (size_t i = 2; i < columns.size(); ++i) {
+                append_value(row, *columns[i]);
+            }
+        }
+        ASSERT_TRUE(add_block_with_columns(writer.value().get(), &block, &columns).ok());
+        ASSERT_TRUE(writer.value()->flush().ok());
+        RowsetSharedPtr rowset;
+        ASSERT_EQ(Status::OK(), writer.value()->build(rowset));
+        ASSERT_TRUE(rowset->create_reader(reader).ok());
+    }
+
+    // Merges `ways` rowsets of `rows_per_way` rows in a base compaction. The rowsets are written with
+    // `written_schema` if it is set, for example without columns that were added later. A merge that
+    // may fail stores its result in `status`.
+    void merge_ways(const TabletSharedPtr& tablet, const TabletSchemaSPtr& schema, int ways,
+                    int rows_per_way, const std::function<void(int, IColumn&)>& append_value,
+                    const std::vector<TCondition>& delete_conditions, Merger::Statistics* stats,
+                    const TabletSchemaSPtr& written_schema = nullptr, Status* status = nullptr) {
+        std::vector<RowsetReaderSharedPtr> readers;
+        for (int way = 0; way < ways; ++way) {
+            ASSERT_NO_FATAL_FAILURE(write_way(written_schema ? written_schema : schema, way, ways,
+                                              rows_per_way, append_value, &readers.emplace_back()));
+        }
+        if (!delete_conditions.empty()) {
+            DeletePredicatePB predicate;
+            auto st = DeleteHandler::generate_delete_predicate(*schema, delete_conditions,
+                                                               &predicate);
+            ASSERT_TRUE(st.ok()) << st;
+            auto rowset = create_delete_predicate(schema, std::move(predicate), ways);
+            ASSERT_TRUE(rowset->create_reader(&readers.emplace_back()).ok());
+        }
+        auto context = create_rowset_writer_context(schema, NONOVERLAPPING, UINT32_MAX, {0, ways});
+        auto writer = RowsetFactory::create_rowset_writer(*engine_ref, context, true);
+        ASSERT_TRUE(writer.has_value()) << writer.error();
+        auto st = Merger::vertical_merge_rowsets(tablet, ReaderType::READER_BASE_COMPACTION,
+                                                 *schema, readers, writer.value().get(), UINT32_MAX,
+                                                 ways, stats);
+        if (status != nullptr) {
+            *status = st;
+        } else {
+            ASSERT_TRUE(st.ok()) << st;
+        }
+    }
+
+    // Merges with a read error after the first block of every way, and then without it. The limits
+    // are the values of compaction_memory_bytes_limit for the two merges. `max_rows` is the largest
+    // block that the second merge reads for the last column group.
+    void fail_and_retry(const TabletSharedPtr& tablet, const TabletSchemaSPtr& schema,
+                        const TabletSchemaSPtr& written_schema, int64_t failed_limit,
+                        int64_t retry_limit, size_t* max_rows) {
+        constexpr int kWays = 4;
+        constexpr int kRowsPerWay = 5000;
+        const std::string last_group = "v5";
+        auto append_value = [](int row, IColumn& column) {
+            const int64_t value = row;
+            column.insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        };
+        Merger::Statistics stats;
+        {
+            MergeWayBlockRecorder blocks;
+            blocks.fail_load(last_group, kWays + 1);
+            test::set_config(config::compaction_memory_bytes_limit, failed_limit);
+            Status status;
+            ASSERT_NO_FATAL_FAILURE(merge_ways(tablet, schema, kWays, kRowsPerWay, append_value, {},
+                                               &stats, written_schema, &status));
+            ASSERT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+        }
+        test::set_config(config::compaction_memory_bytes_limit, retry_limit);
+        MergeWayBlockRecorder blocks;
+        ASSERT_NO_FATAL_FAILURE(merge_ways(tablet, schema, kWays, kRowsPerWay, append_value, {},
+                                           &stats, written_schema));
+        ASSERT_EQ(blocks.group(), last_group);
+        *max_rows = blocks.max_rows();
+        // A merge that succeeds lifts the limit of the failed one.
+        EXPECT_EQ(
+                tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION).back().max_batch_size,
+                0);
+    }
+
 private:
     const std::string kTestDir = "/ut_dir/vertical_compaction_test";
     std::string absolute_dir;
@@ -395,6 +525,8 @@ private:
 
 DORIS_TEST_SUITE_CONFIG(VerticalCompactionTest) {
     config::vertical_compaction_max_row_source_memory_mb = 1;
+    config::vertical_compaction_num_columns_per_group = 5;
+    config::enable_adaptive_batch_size = true;
 }
 
 TEST_F(VerticalCompactionTest, TestNonZeroSegmentIdAllocation) {
@@ -1935,6 +2067,216 @@ TEST_F(VerticalCompactionTest, TestFirstCompactionUsesFooterEstimation) {
     // for subsequent compactions to use.
     auto& updated_infos = tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION);
     EXPECT_FALSE(updated_infos.empty());
+}
+
+// The footer knows the average width of a plain column. A few narrow rows at the start must not make
+// the next block read the wide rows behind them all at once.
+TEST_F(VerticalCompactionTest, NarrowFirstRowsOfSizedColumnKeepBlockSize) {
+    constexpr int kWays = 2;
+    constexpr int kRowsPerWay = 1200;
+    constexpr int kNarrowRows = 80;
+    // The size that a block of the segment reader aims at.
+    constexpr size_t kBlockBytes = 8UL * 1024 * 1024;
+    // Low enough that a block budget of limit / ways would hold only narrow rows at first.
+    test::set_config(config::compaction_memory_bytes_limit, 4L * 1024 * 1024);
+    // The row limit that an earlier compaction of narrow rows leaves behind.
+    test::set_config(config::compaction_batch_size, 4064);
+    const std::string payload(32UL * 1024, 'x');
+    auto schema = create_wide_schema("VARCHAR", 65533, 1);
+    auto tablet = create_tablet(*schema, false);
+
+    MergeWayBlockRecorder blocks;
+    Merger::Statistics stats;
+    ASSERT_NO_FATAL_FAILURE(merge_ways(
+            tablet, schema, kWays, kRowsPerWay,
+            [&](int row, IColumn& column) {
+                column.insert_data(payload.data(), row < kNarrowRows ? 1 : payload.size());
+            },
+            {}, &stats));
+    EXPECT_EQ(stats.output_rows, kWays * kRowsPerWay);
+    ASSERT_EQ(blocks.group(), "v0");
+    EXPECT_LE(blocks.max_bytes(), 2 * kBlockBytes);
+}
+
+// A compaction that fails may have sampled only a few rows. The retry may read smaller batches if
+// they were wide, but not larger ones than the failed compaction or one without a sample.
+TEST_F(VerticalCompactionTest, RetryDoesNotReadLargerBatches) {
+    test::set_config(config::compaction_batch_size, -1);
+    // The value columns were added later, so the segments do not record their size. A row of the
+    // last column group has 27 bytes.
+    auto schema = create_wide_schema("BIGINT", 8, 8);
+    auto written_schema = create_wide_schema("BIGINT", 8, 0);
+    auto tablet = create_tablet(*schema, false);
+    constexpr int64_t kHighLimit = 1L << 30;
+    size_t max_rows = 0;
+
+    // Without a sample, a batch has 992 rows. The sample of the failed merge would allow 4064.
+    ASSERT_NO_FATAL_FAILURE(
+            fail_and_retry(tablet, schema, written_schema, kHighLimit, kHighLimit, &max_rows));
+    EXPECT_LE(max_rows, 992);
+
+    // The sample of the retry above allowed the failed merge 4064 rows.
+    ASSERT_NO_FATAL_FAILURE(
+            fail_and_retry(tablet, schema, written_schema, kHighLimit, kHighLimit, &max_rows));
+    EXPECT_LE(max_rows, 992);
+
+    // The failed merge read only 32 rows at once, because its memory limit was low.
+    ASSERT_NO_FATAL_FAILURE(
+            fail_and_retry(tablet, schema, written_schema, 1024, kHighLimit, &max_rows));
+    EXPECT_LE(max_rows, 32);
+
+    // Without a sample again. The sample of the failed merge allows 303 rows.
+    tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION).clear();
+    ASSERT_NO_FATAL_FAILURE(
+            fail_and_retry(tablet, schema, written_schema, 32L * 1024, 32L * 1024, &max_rows));
+    EXPECT_LE(max_rows, 303);
+}
+
+// Columns with a recorded size do not start with a small block, so the sample of a failed
+// compaction is as good as any other.
+TEST_F(VerticalCompactionTest, RetryOfSizedColumnKeepsBatchSize) {
+    test::set_config(config::compaction_batch_size, -1);
+    auto schema = create_wide_schema("BIGINT", 8, 8);
+    auto tablet = create_tablet(*schema, false);
+    size_t max_rows = 0;
+    constexpr int64_t kLimit = 1L << 30;
+    ASSERT_NO_FATAL_FAILURE(fail_and_retry(tablet, schema, schema, kLimit, kLimit, &max_rows));
+    EXPECT_EQ(max_rows, 4064);
+}
+
+// Rows of the same width must not shrink the batches of the next compaction, although the first
+// block of a group without a size in the footer has only a few rows.
+TEST_F(VerticalCompactionTest, ShortFirstBlockDoesNotLowerNextBatchSize) {
+    constexpr int kWays = 4;
+    constexpr int kRowsPerWay = 8192;
+    test::set_config(config::compaction_batch_size, -1);
+    // Each way may use 30 KB, which is 1,137 rows of 27 bytes. The first compaction reads 992 rows,
+    // because it does not know the width.
+    test::set_config(config::compaction_memory_bytes_limit, 120L * 1024);
+    // The value columns were added later, so the segments do not record their size.
+    auto schema = create_wide_schema("BIGINT", 8, 8);
+    auto written_schema = create_wide_schema("BIGINT", 8, 0);
+    auto tablet = create_tablet(*schema, false);
+
+    size_t first_max_rows = 0;
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        MergeWayBlockRecorder blocks;
+        Merger::Statistics stats;
+        ASSERT_NO_FATAL_FAILURE(merge_ways(tablet, schema, kWays, kRowsPerWay, nullptr, {}, &stats,
+                                           written_schema));
+        EXPECT_EQ(stats.output_rows, kWays * kRowsPerWay);
+        ASSERT_EQ(blocks.group(), "v5");
+        if (round == 0) {
+            first_max_rows = blocks.max_rows();
+        } else {
+            EXPECT_GE(blocks.max_rows(), first_max_rows);
+        }
+    }
+}
+
+// Columns with a size in the footer do not start with a small block, so only their first block is
+// sampled, with all the memory it reserved. The recorded size of a column with only NULLs is 0.
+TEST_F(VerticalCompactionTest, OnlyFirstBlockOfSizedColumnIsSampled) {
+    constexpr int kRows = 3000;
+    constexpr int kBatchRows = 500;
+    test::set_config(config::compaction_batch_size, kBatchRows);
+    auto schema = create_wide_schema("BIGINT", 8, 1);
+    auto tablet = create_tablet(*schema, false);
+
+    for (bool only_nulls : {false, true}) {
+        SCOPED_TRACE(only_nulls);
+        Merger::Statistics stats;
+        ASSERT_NO_FATAL_FAILURE(merge_ways(
+                tablet, schema, 1, kRows,
+                [&](int row, IColumn& column) {
+                    const int64_t value = row;
+                    column.insert_data(only_nulls ? nullptr : reinterpret_cast<const char*>(&value),
+                                       sizeof(value));
+                },
+                {}, &stats));
+        EXPECT_EQ(stats.output_rows, kRows);
+        const auto& sample = tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION).back();
+        EXPECT_EQ(sample.rows, kBatchRows);
+        // 8 bytes of data and 1 byte of null map per row.
+        EXPECT_GT(sample.bytes, sample.rows * 9);
+    }
+}
+
+// The sample must cover a full batch, because wide rows may follow the narrow ones in it.
+TEST_F(VerticalCompactionTest, SampleCoversFullBatchOfUnsizedColumn) {
+    constexpr int kBatchRows = 3000;
+    test::set_config(config::compaction_batch_size, kBatchRows);
+    // The value column was added later, so the segments do not record its size. 8 MB are 2048 rows,
+    // so the batch is read in several blocks.
+    const std::string payload(4UL * 1024, 'x');
+    auto schema = create_wide_schema("STRING", 2147483643, 1, payload);
+    auto written_schema = create_wide_schema("STRING", 2147483643, 0);
+    auto tablet = create_tablet(*schema, false);
+
+    Merger::Statistics stats;
+    ASSERT_NO_FATAL_FAILURE(
+            merge_ways(tablet, schema, 1, 2 * kBatchRows, nullptr, {}, &stats, written_schema));
+    EXPECT_EQ(tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION).back().rows, kBatchRows);
+}
+
+// Deletes the first `rows` rows of every merge way. Two columns, so that zone maps cannot skip the
+// deleted rows.
+static std::vector<TCondition> delete_first_rows(int rows, int ways) {
+    std::vector<TCondition> conditions(2);
+    conditions[0].column_name = "k1";
+    conditions[0].condition_op = "<";
+    conditions[0].condition_values.push_back(std::to_string(rows * ways));
+    conditions[1].column_name = "k2";
+    conditions[1].condition_op = ">=";
+    conditions[1].condition_values.emplace_back("0");
+    return conditions;
+}
+
+// A long run of deleted rows must not be read in the small batches meant for the first rows of
+// unknown width.
+TEST_F(VerticalCompactionTest, DeletedFirstRowsAreReadInLargerBatches) {
+    constexpr int kWays = 2;
+    constexpr int kRowsPerWay = 20000;
+    constexpr int kDeletedRows = 19990;
+    test::set_config(config::compaction_batch_size, -1);
+    // The value column was added later, so the segments do not record its size.
+    auto schema = create_wide_schema("BIGINT", 8, 1);
+    auto written_schema = create_wide_schema("BIGINT", 8, 0);
+    auto tablet = create_tablet(*schema, false);
+
+    MergeWayBlockRecorder blocks;
+    Merger::Statistics stats;
+    ASSERT_NO_FATAL_FAILURE(merge_ways(tablet, schema, kWays, kRowsPerWay, nullptr,
+                                       delete_first_rows(kDeletedRows, kWays), &stats,
+                                       written_schema));
+    EXPECT_EQ(stats.output_rows, kWays * (kRowsPerWay - kDeletedRows));
+    ASSERT_EQ(blocks.group(), "v0");
+    EXPECT_LE(blocks.loads(), kWays * 100);
+}
+
+// Wide rows behind a deleted range are split where a compaction without the small first block would
+// split them, so that they do not end up in one larger block.
+TEST_F(VerticalCompactionTest, WideRowsBehindDeletedRowsKeepBlockSize) {
+    constexpr int kWays = 2;
+    // Without a known row width, a batch has 992 rows. The second one ends 32 rows behind the
+    // deleted range.
+    constexpr int kDeletedRows = 2 * 992 - 32;
+    constexpr int kRowsPerWay = kDeletedRows + 64;
+    test::set_config(config::compaction_batch_size, -1);
+    const std::string payload(480UL * 1024, 'x');
+    auto schema = create_wide_schema("STRING", 2147483643, 1, payload);
+    auto written_schema = create_wide_schema("STRING", 2147483643, 0);
+    auto tablet = create_tablet(*schema, false);
+
+    MergeWayBlockRecorder blocks;
+    Merger::Statistics stats;
+    ASSERT_NO_FATAL_FAILURE(merge_ways(tablet, schema, kWays, kRowsPerWay, nullptr,
+                                       delete_first_rows(kDeletedRows, kWays), &stats,
+                                       written_schema));
+    EXPECT_EQ(stats.output_rows, kWays * (kRowsPerWay - kDeletedRows));
+    ASSERT_EQ(blocks.group(), "v0");
+    EXPECT_LE(blocks.max_rows(), 32);
 }
 
 // Test that raw_data_bytes in segment footer accurately reflects the original data size

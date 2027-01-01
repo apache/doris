@@ -22,6 +22,7 @@
 #include <set>
 
 #include "common/status.h"
+#include "core/block/adaptive_block_size_predictor.h"
 #include "core/block/block.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vexpr.h"
@@ -128,6 +129,9 @@ public:
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
     size_t preferred_block_size_bytes = 8388608UL;
+    // Row cap of the first batch when the segment cannot tell the row width, because it reads VARIANT
+    // data or records no column size at all.
+    size_t adaptive_probe_rows = AdaptiveBlockSizePredictor::kDefaultProbeRows;
 
     // Whether the tablet schema this read targets materializes variant subcolumns as extracted
     // columns. A compaction read then takes them as flat leaves.
@@ -187,8 +191,13 @@ public:
 struct CompactionSampleInfo {
     int64_t bytes = 0;
     int64_t rows = 0;
+    // The part of bytes and rows that comes from the first batch of every merge way.
+    int64_t first_batch_bytes = 0;
+    int64_t first_batch_rows = 0;
     int64_t group_data_size = 0;
     int64_t null_count = 0; // Number of NULL cells in this column group
+    // The most rows that a batch of the next compaction may have, or 0 for no limit of its own.
+    int64_t max_batch_size = 0;
 };
 
 struct BlockWithSameBit {
@@ -249,6 +258,11 @@ public:
     }
 
     virtual bool is_merge_iterator() const { return false; }
+
+    // Whether the first batch is small because the row width is unknown. Valid after the first batch.
+    virtual bool probes_row_width() const { return false; }
+    // If so, whether the last block that was read still belongs to that first batch.
+    virtual bool last_block_in_first_batch() const { return false; }
 
     // return schema for this Iterator
     virtual const ReadSchema& schema() const = 0;
