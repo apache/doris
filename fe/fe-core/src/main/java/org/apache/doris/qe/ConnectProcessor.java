@@ -293,7 +293,10 @@ public abstract class ConnectProcessor {
         // The sql cache keeps the result rows in wire format, so only a protocol that can replay
         // them looks the cache up; another one re-executes the query and never populates the
         // cache either, see StmtExecutor.handleQueryStmt.
+        // A session that must set its password first does not look it up either: BootstrapPasswordGuard
+        // has to see the statement itself, and a plan from the cache does not show it.
         boolean wantToParseSqlFromSqlCache = ctx.getProtocolAdapter().supportsSqlCacheReplay()
+                && !ctx.isPasswordResetRequired()
                 && CacheAnalyzer.canUseSqlCache(sessionVariable);
         List<StatementBase> stmts = null;
         long parseSqlStartTime = System.currentTimeMillis();
