@@ -803,7 +803,7 @@ public:
                 (projected_nanos || orc_serde_utils::has_nanosecond_timestamp(file_schema)) &&
                 std::ranges::any_of(read_columns, [&](const auto column_id) {
                     return !is_virtual_column(column_id) &&
-                           has_timestamp(*file_schema.getSubtype(column_id.value()), false);
+                           has_timestamp(*file_schema.getSubtype(column_id.value()));
                 });
         _timezone_source =
                 needs_writer_timezone ? TimezoneSource::STRIPE_WRITER : TimezoneSource::SESSION;
@@ -820,6 +820,11 @@ public:
         // physical row. Only timestamp leaves need to be leaders; promoting their siblings
         // would decode rejected-row payloads and defeat lazy materialization.
         if (!projected_ids.empty() && !projected_ids.contains(column_type.getColumnId())) {
+            return;
+        }
+        // ORC LIST/MAP readers pass no row selection to their children. Promoting a descendant
+        // would split a compound element across phases and leave its non-timestamp siblings unread.
+        if (column_type.getKind() == ::orc::LIST || column_type.getKind() == ::orc::MAP) {
             return;
         }
         if (column_type.getKind() == ::orc::TIMESTAMP ||
@@ -867,19 +872,12 @@ public:
 private:
     enum class TimezoneSource { SESSION, STRIPE_WRITER };
 
-    static bool has_timestamp(const ::orc::Type& type, bool include_instant,
-                              const std::set<uint64_t>* projected_ids = nullptr) {
-        // Whole-column reads use field indexes instead of an explicit type ID set.
-        if (projected_ids && !projected_ids->empty() &&
-            !projected_ids->contains(type.getColumnId())) {
-            return false;
-        }
-        if (type.getKind() == ::orc::TIMESTAMP ||
-            (include_instant && type.getKind() == ::orc::TIMESTAMP_INSTANT)) {
+    static bool has_timestamp(const ::orc::Type& type) {
+        if (type.getKind() == ::orc::TIMESTAMP) {
             return true;
         }
         for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
-            if (has_timestamp(*type.getSubtype(child), include_instant, projected_ids)) {
+            if (has_timestamp(*type.getSubtype(child))) {
                 return true;
             }
         }
@@ -2090,9 +2088,17 @@ Status OrcReader::_configure_row_reader_projection() {
     if (_state->orc_lazy_read_enabled) {
         for (const auto column_id : _state->read_columns) {
             if (!is_virtual_column(column_id)) {
-                OrcTimestampReadPlan::collect_dense_timestamp_ids(
-                        *_state->root_type->getSubtype(column_id.value()), include_type_ids,
-                        &dense_timestamp_ids);
+                const auto* type = _state->root_type->getSubtype(column_id.value());
+                const size_t before = dense_timestamp_ids.size();
+                OrcTimestampReadPlan::collect_dense_timestamp_ids(*type, include_type_ids,
+                                                                  &dense_timestamp_ids);
+                // Without row indexes ORC cannot seek a promoted nullable STRUCT after a
+                // rejected batch. Decode the scan densely instead of losing the next batch.
+                if (type->getKind() == ::orc::STRUCT && _state->reader->getRowIndexStride() == 0 &&
+                    dense_timestamp_ids.size() != before) {
+                    _state->orc_lazy_read_enabled = false;
+                    break;
+                }
             }
         }
     }

@@ -7007,56 +7007,145 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
 
     for (size_t field_id : {4, 5}) {
         for (bool lazy : {false, true}) {
-            SCOPED_TRACE(field_id);
-            SCOPED_TRACE(lazy);
-            TQueryOptions options;
-            options.__set_enable_orc_lazy_mat(lazy);
-            RuntimeState state {options, TQueryGlobals()};
-            state.set_timezone("+00:00");
-            auto reader = create_reader_for_path(path);
-            ASSERT_TRUE(reader->init(&state).ok());
-            std::vector<format::ColumnDefinition> schema;
-            ASSERT_TRUE(reader->get_schema(&schema).ok());
-            auto projection = make_projection(schema[field_id], false);
-            const size_t value_id = field_id == 4 ? 0 : 1;
-            auto value_projection = make_projection(schema[field_id].children[value_id], false);
-            value_projection.children.push_back(
-                    make_projection(schema[field_id].children[value_id].children[0]));
-            projection.children.push_back(std::move(value_projection));
-            format::ColumnDefinition projected;
-            ASSERT_TRUE(format::project_column_definition(schema[field_id], projection, &projected)
+            for (bool partial : {false, true}) {
+                SCOPED_TRACE(field_id);
+                SCOPED_TRACE(lazy);
+                SCOPED_TRACE(partial);
+                TQueryOptions options;
+                options.__set_enable_orc_lazy_mat(lazy);
+                RuntimeState state {options, TQueryGlobals()};
+                state.set_timezone("+00:00");
+                auto reader = create_reader_for_path(path);
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<format::ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                auto projection = make_projection(schema[field_id], !partial);
+                const size_t value_id = field_id == 4 ? 0 : 1;
+                if (partial) {
+                    auto value_projection =
+                            make_projection(schema[field_id].children[value_id], false);
+                    value_projection.children.push_back(
+                            make_projection(schema[field_id].children[value_id].children[0]));
+                    projection.children.push_back(std::move(value_projection));
+                }
+                format::ColumnDefinition projected;
+                ASSERT_TRUE(
+                        format::project_column_definition(schema[field_id], projection, &projected)
                                 .ok());
-            Block block;
-            block.insert({schema[0].type->create_column(), schema[0].type, schema[0].name});
-            block.insert({projected.type->create_column(), projected.type, projected.name});
-            auto request = std::make_shared<format::FileScanRequest>();
-            request->predicate_columns = {field_projection(0)};
-            request->non_predicate_columns = {std::move(projection)};
-            request->conjuncts.push_back(VExprContext::create_shared(
-                    std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
-            ASSERT_TRUE(reader->open(request).ok());
-            size_t rows = 0;
-            bool eof = false;
-            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
-            ASSERT_EQ(rows, 3);
-            EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, lazy ? 2 : 0);
-            const auto& container =
-                    block.get_by_position(1).get_nullable_column().get_nested_column();
-            const auto& values = field_id == 4
-                                         ? assert_cast<const ColumnArray&>(container).get_data()
-                                         : assert_cast<const ColumnMap&>(container).get_values();
-            const auto& structs = assert_cast<const ColumnStruct&>(
-                    assert_cast<const ColumnNullable&>(values).get_nested_column());
-            constexpr std::array<std::string_view, 3> expected {"1969-12-31 23:59:57.123456",
-                                                                "1969-12-31 23:59:55.000000",
-                                                                "1970-01-01 00:00:03.123456"};
-            for (size_t row = 0; row < rows; ++row) {
-                EXPECT_EQ(schema[field_id].children[value_id].children[0].type->to_string(
-                                  structs.get_column(0), row),
-                          expected[row]);
+                Block block;
+                block.insert({schema[0].type->create_column(), schema[0].type, schema[0].name});
+                block.insert({projected.type->create_column(), projected.type, projected.name});
+                auto request = std::make_shared<format::FileScanRequest>();
+                request->predicate_columns = {field_projection(0)};
+                request->non_predicate_columns = {std::move(projection)};
+                request->conjuncts.push_back(VExprContext::create_shared(
+                        std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
+                ASSERT_TRUE(reader->open(request).ok());
+                size_t rows = 0;
+                bool eof = false;
+                ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                ASSERT_EQ(rows, 3);
+                EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, lazy ? 2 : 0);
+                const auto& container =
+                        block.get_by_position(1).get_nullable_column().get_nested_column();
+                const auto& values =
+                        field_id == 4 ? assert_cast<const ColumnArray&>(container).get_data()
+                                      : assert_cast<const ColumnMap&>(container).get_values();
+                const auto& structs = assert_cast<const ColumnStruct&>(
+                        assert_cast<const ColumnNullable&>(values).get_nested_column());
+                constexpr std::array<std::string_view, 3> expected {"1969-12-31 23:59:57.123456",
+                                                                    "1969-12-31 23:59:55.000000",
+                                                                    "1970-01-01 00:00:03.123456"};
+                for (size_t row = 0; row < rows; ++row) {
+                    EXPECT_EQ(schema[field_id].children[value_id].children[0].type->to_string(
+                                      structs.get_column(0), row),
+                              expected[row]);
+                    if (!partial) {
+                        constexpr std::array<int, 3> expected_ids {1, 2, 4};
+                        EXPECT_EQ(schema[field_id].children[value_id].children[1].type->to_string(
+                                          structs.get_column(1), row),
+                                  std::to_string(expected_ids[row]));
+                    }
+                }
             }
         }
     }
+}
+
+TEST_F(NewOrcReaderTest, OrcIndexlessNullableStructTimestampKeepsNextBatch) {
+    const auto path = (_test_dir / "indexless_nullable_timestamp.orc").string();
+    auto type = ::orc::createStructType();
+    type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
+    type->addStructField("item",
+                         ::orc::Type::buildTypeFromString("struct<ts:timestamp,other:int>"));
+    auto stream = ::orc::writeLocalFile(path);
+    ::orc::WriterOptions writer_options;
+    writer_options.setTimezoneName("GMT");
+    writer_options.setRowIndexStride(0);
+    auto writer = ::orc::createWriter(*type, stream.get(), writer_options);
+    auto batch = writer->createRowBatch(4);
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[0]);
+    auto& item = dynamic_cast<::orc::StructVectorBatch&>(*root.fields[1]);
+    auto& ts = dynamic_cast<::orc::TimestampVectorBatch&>(*item.fields[0]);
+    auto& other = dynamic_cast<::orc::LongVectorBatch&>(*item.fields[1]);
+    constexpr std::array<int64_t, 4> id_values {0, 0, 1, 2};
+    constexpr std::array<int64_t, 4> seconds {-5, -3, -5, -3};
+    constexpr std::array<int64_t, 4> nanos {0, 123456000, 0, 123456000};
+    std::copy(id_values.begin(), id_values.end(), ids.data.data());
+    std::copy(seconds.begin(), seconds.end(), ts.data.data());
+    std::copy(nanos.begin(), nanos.end(), ts.nanoseconds.data());
+    std::copy(id_values.begin(), id_values.end(), other.data.data());
+    root.numElements = 4;
+    ids.numElements = 4;
+    item.numElements = 4;
+    ts.numElements = 4;
+    other.numElements = 4;
+    item.hasNulls = true;
+    ts.hasNulls = true;
+    other.hasNulls = true;
+    item.notNull[0] = 0;
+    ts.notNull[0] = 0;
+    other.notNull[0] = 0;
+    for (size_t row = 1; row < 4; ++row) {
+        item.notNull[row] = 1;
+        ts.notNull[row] = 1;
+        other.notNull[row] = 1;
+    }
+    writer->add(*batch);
+    writer->close();
+
+    TQueryOptions options;
+    options.__set_enable_orc_lazy_mat(true);
+    options.__set_batch_size(2);
+    RuntimeState state {options, TQueryGlobals()};
+    state.set_timezone("+00:00");
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1)};
+    request->conjuncts.push_back(
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
+    ASSERT_TRUE(reader->open(request).ok());
+    bool eof = false;
+    std::vector<std::string> values;
+    while (!eof) {
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        const auto& struct_column = assert_cast<const ColumnStruct&>(
+                block.get_by_position(1).get_nullable_column().get_nested_column());
+        for (size_t row = 0; row < rows; ++row) {
+            values.push_back(
+                    schema[1].children[0].type->to_string(struct_column.get_column(0), row));
+        }
+    }
+    EXPECT_EQ(values, (std::vector<std::string> {"1969-12-31 23:59:55.000000",
+                                                 "1969-12-31 23:59:57.123456"}));
+    EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, 0);
 }
 
 TEST_F(NewOrcReaderTest, OrcLazyDecodesOnlySelectedNonPredicateRows) {
