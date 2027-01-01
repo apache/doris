@@ -2411,7 +2411,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         Table table = loadTableForWriteValidation(session, (IcebergTableHandle) handle);
         IcebergWriterHelper.validateWriteFormat(table);
         String mode = table.properties().getOrDefault(modeProperty, defaultMode);
-        if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode)) {
+        // v1 can remove whole files through metadata even when its default mode is copy-on-write.
+        boolean v1Delete = op == WriteOperation.DELETE && table instanceof BaseTable
+                && ((BaseTable) table).operations().current().formatVersion() == 1;
+        if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode) && !v1Delete) {
             throw new DorisConnectorException(String.format(
                     "Doris does not support %s on Iceberg copy-on-write tables. "
                             + "Set table property '%s' to 'merge-on-read'.",
@@ -2477,12 +2480,16 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
-        if (!(table instanceof BaseTable)
-                || ((BaseTable) table).operations().current().formatVersion() < 2) {
-            // A v1 table has no row-level delete contract (the row-level path fails with
-            // "must have format version 2 or higher for position deletes"); keep that behavior.
+        if (!(table instanceof BaseTable)) {
             return OptionalLong.empty();
         }
+        boolean formatV1 = ((BaseTable) table).operations().current().formatVersion() == 1;
+        // A legacy v1 table without a UUID has no safe drop-and-recreate fence in this path.
+        if (formatV1 && ((BaseTable) table).operations().current().uuid() == null) {
+            throw new DorisConnectorException(
+                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        }
+        // Iceberg v1 can remove complete files but cannot write position deletes for partial files.
         // This fast path bypasses beginWrite; reject encrypted targets before planning IO or the REST policy.
         IcebergEncryptionRead.checkWrite(table);
         IcebergWriterHelper.validateWriteFormat(table);
@@ -2497,8 +2504,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         Snapshot base = table.currentSnapshot();
         if (base == null) {
-            // Nothing to delete; leave the empty-table path to the row-level plan.
-            return OptionalLong.empty();
+            // Validation may have taken time; cancellation must still win over an empty-table success.
+            return formatV1 && !isCancelled.getAsBoolean() ? OptionalLong.of(0L) : OptionalLong.empty();
         }
         // Candidate planning and delete-manifest reads fan out onto Iceberg's shared worker pool, which needs the
         // plugin Kerberos FileIO; the caller-thread executeAuthenticated scope does not cover those workers.

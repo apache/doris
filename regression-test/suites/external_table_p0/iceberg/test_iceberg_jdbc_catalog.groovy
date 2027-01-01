@@ -248,8 +248,11 @@ suite("test_iceberg_jdbc_catalog", "p0,external") {
         sql """DROP TABLE IF EXISTS jdbc_v1"""
         sql """CREATE TABLE jdbc_v1 (id INT) PROPERTIES ('format-version' = '1')"""
         sql """INSERT INTO jdbc_v1 VALUES (1), (2)"""
+        test {
+            sql "DELETE FROM jdbc_v1 WHERE id = 1"
+            exception "Iceberg format v1 DELETE requires a whole-file predicate"
+        }
         for (String statement : ["UPDATE jdbc_v1 SET id = 3 WHERE id = 1",
-                                 "DELETE FROM jdbc_v1 WHERE id = 1",
                                  "MERGE INTO jdbc_v1 t USING (SELECT 1 AS id) s ON t.id = s.id "
                                          + "WHEN MATCHED THEN UPDATE SET id = 3"]) {
             test {

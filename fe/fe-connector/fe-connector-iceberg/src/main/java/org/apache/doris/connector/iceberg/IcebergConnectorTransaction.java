@@ -609,6 +609,11 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             if (table instanceof HasTableOperations) {
                 int formatVersion = ((HasTableOperations) table).operations().current().formatVersion();
                 if (formatVersion < 2) {
+                    if (op == WriteOperation.DELETE) {
+                        // A metadata DELETE may remove whole files, but v1 cannot write row deletes.
+                        throw new IllegalArgumentException(
+                                "Iceberg format v1 DELETE requires a whole-file predicate");
+                    }
                     throw new IllegalArgumentException("Iceberg table " + tableName
                             + " must have format version 2 or higher for position deletes");
                 }

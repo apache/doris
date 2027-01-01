@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.google.common.collect.Iterables;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -220,19 +221,52 @@ public class IcebergMetadataDeleteTest {
     }
 
     @Test
-    public void v1TableKeepsTheFormatVersionContract() {
+    public void v1WholeFileDeleteAndPartialMatchBoundary() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        long snapshotBefore = table.currentSnapshot().snapshotId();
+        Assertions.assertDoesNotThrow(() -> metadata(catalog).validateRowLevelDmlMode(
+                SESSION, HANDLE, WriteOperation.DELETE));
+
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false);
+
+        Assertions.assertEquals(OptionalLong.of(10L), deleted);
+        Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+        Assertions.assertNotEquals(snapshotBefore, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1PartialFileDeleteReportsUnsupportedPredicateWithoutCommit() {
         InMemoryCatalog catalog = freshCatalog();
         PartitionSpec spec = PartitionSpec.unpartitioned();
         Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
         table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
         long snapshotBefore = table.currentSnapshot().snapshotId();
 
-        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(
-                SESSION, HANDLE, Optional.empty(), null, () -> false);
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.GT,
+                        new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                        ConnectorLiteral.ofLong(5L))), null, () -> false);
 
-        Assertions.assertFalse(deleted.isPresent(),
-                "v1 tables must fall back so the row-level path keeps rejecting row-level deletes");
+        Assertions.assertFalse(deleted.isPresent());
         Assertions.assertEquals(snapshotBefore, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void emptyV1DeleteHonorsCancellationAfterValidation() {
+        InMemoryCatalog catalog = freshCatalog();
+        catalog.createTable(TABLE_ID, SCHEMA, PartitionSpec.unpartitioned(), props("format-version", "1"));
+        Assertions.assertEquals(OptionalLong.of(0L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false));
+
+        AtomicInteger checks = new AtomicInteger();
+        Assertions.assertFalse(metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.empty(),
+                null, () -> checks.incrementAndGet() >= 2).isPresent());
+        Assertions.assertEquals(2, checks.get());
+        Assertions.assertNull(reload(catalog).currentSnapshot());
     }
 
     private static IcebergConnectorMetadata metadata(InMemoryCatalog catalog) {

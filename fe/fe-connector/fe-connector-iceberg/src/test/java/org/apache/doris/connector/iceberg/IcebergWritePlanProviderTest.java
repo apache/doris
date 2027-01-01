@@ -1058,6 +1058,7 @@ public class IcebergWritePlanProviderTest {
                 new MutableMetadataOperations(v1Metadata(pinnedFile, 1234L, null, 0L));
         Assertions.assertNull(operations.current().uuid());
         Table table = new BaseTable(operations, "db1.v1_table");
+        Assertions.assertDoesNotThrow(() -> IcebergWritePlanProvider.writeMetadataIdentity(table));
         IcebergWriteSchemaContext writeContext = IcebergWriteSchemaContext.create(
                 table, "db1.v1_table", Optional.empty(), false, false);
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));

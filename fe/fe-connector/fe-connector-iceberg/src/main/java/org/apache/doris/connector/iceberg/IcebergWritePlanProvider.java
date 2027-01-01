@@ -52,6 +52,7 @@ import org.apache.doris.thrift.TIcebergWriteType;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TSortField;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionField;
@@ -643,6 +644,10 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     private static Object tableUuid(Table table) {
+        // Legacy v1 metadata can have no UUID; BaseTable.uuid() throws on that metadata.
+        if (table instanceof BaseTable && ((BaseTable) table).operations().current().uuid() == null) {
+            return null;
+        }
         try {
             return table.uuid();
         } catch (UnsupportedOperationException e) {
