@@ -645,6 +645,61 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) 
     EXPECT_FALSE(fs::exists(prefix_dir));
 }
 
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
+    config::file_cache_leak_grace_seconds = 0;
+    config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+// An evicted block is out of the cache before its file is removed. The scan leaves that file to
+// the pending removal, and treats it as an orphan only once nothing is pending at its position.
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
+    auto dir = prepare_test_dir();
+    FileCacheSettings settings = default_settings();
+    BlockFileCache mgr(dir.string(), settings);
+
+    FSFileCacheStorage storage;
+    setup_storage(storage, mgr, dir);
+
+    auto hash = BlockFileCache::hash("cleanup_pending_removal");
+    auto key_dir = storage.get_path_in_local_cache_v3(hash);
+    fs::create_directories(key_dir);
+    auto evicted_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, 4, false);
+    create_regular_file(evicted_path, 'e');
+    // Only the block file is left to the pending removal: a tmp file and a file in the old
+    // layout at the same position are orphans the removal does not delete.
+    auto tmp_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, 4, true);
+    create_regular_file(tmp_path, 't');
+    auto old_layout_path =
+            FSFileCacheStorage::get_path_in_local_cache_v2(key_dir, 4, FileCacheType::INDEX);
+    create_regular_file(old_layout_path, 'i');
+    // Same file name as the block file, in the old layout's directory of another expiration time.
+    auto old_key_dir = storage.get_path_in_local_cache_v2(hash, 100);
+    fs::create_directories(old_key_dir);
+    auto old_dir_path = FSFileCacheStorage::get_path_in_local_cache_v3(old_key_dir, 4, false);
+    create_regular_file(old_dir_path, 'o');
+
+    FileCacheKey key {};
+    key.hash = hash;
+    key.offset = 4;
+    key.meta.lru_queue_type = FileCacheType::NORMAL;
+    key.meta.expiration_time = 0;
+    bvar::LatencyRecorder recorder;
+    mgr._pending_storage_removes.mark(key, &recorder);
+
+    storage.cleanup_leaked_files(&mgr, 0);
+    EXPECT_TRUE(fs::exists(evicted_path));
+    EXPECT_FALSE(fs::exists(tmp_path));
+    EXPECT_FALSE(fs::exists(old_layout_path));
+    EXPECT_FALSE(fs::exists(old_dir_path));
+
+    PendingStorageRemoves::Removal removal;
+    ASSERT_TRUE(mgr._pending_storage_removes.claim(hash, 4, &removal));
+    ASSERT_FALSE(mgr._pending_storage_removes.finish(hash, 4));
+
+    storage.cleanup_leaked_files(&mgr, 0);
+    EXPECT_FALSE(fs::exists(evicted_path));
+}
+
 DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
     config::file_cache_leak_scan_interval_seconds = 1;
 }

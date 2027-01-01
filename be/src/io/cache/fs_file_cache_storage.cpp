@@ -77,6 +77,26 @@ void FSFileCacheStorage::set_inode_estimation_test_hooks(
 }
 #endif
 
+namespace {
+// rmdir only succeeds on an empty directory, which makes it the check and the removal in one
+// call instead of listing the directory first. A directory that still holds blocks (another
+// offset, or a writer's tmp file) or is already gone is left as is.
+void remove_directory_if_empty(const std::shared_ptr<LocalFileSystem>& fs, const std::string& dir) {
+    auto st = fs->delete_empty_directory(dir);
+    if (!st.ok() && !st.is<ErrorCode::DIRECTORY_NOT_EMPTY>() &&
+        !st.is<ErrorCode::ALREADY_EXIST>()) {
+        LOG_WARNING("failed to remove cache directory {}", dir).error(st);
+    }
+}
+
+// Whether a file named `file_name`, in a key directory with `expiration_time`, is the file blocks
+// at `offset` are written to (<hash>_0/<offset>), as opposed to a tmp file or a file in an old
+// layout (another expiration directory, or a cache type suffix).
+bool is_block_file(uint64_t expiration_time, const std::string& file_name, size_t offset) {
+    return expiration_time == 0 && file_name == std::to_string(offset);
+}
+} // namespace
+
 struct BatchLoadArgs {
     UInt128Wrapper hash;
     CacheContext ctx;
@@ -222,14 +242,19 @@ Status FSFileCacheStorage::get_or_create_file_writer(const FileCacheKey& key, Fi
     }
 
     std::string dir = get_path_in_local_cache_v3(key.hash);
-    auto st = fs->create_directory(dir, false);
-    if (!st.ok() && !st.is<ErrorCode::ALREADY_EXIST>()) {
-        return st;
-    }
     std::string tmp_file = get_path_in_local_cache_v3(dir, key.offset, true);
     FileWriterPtr file_writer;
     FileWriterOptions opts {.sync_file_data = false};
-    RETURN_IF_ERROR(fs->create_file(tmp_file, &file_writer, &opts));
+    {
+        // The removal of the last block of another offset under this hash removes the directory
+        // once it is empty. Hold the key directory lock until the tmp file makes it non-empty.
+        std::lock_guard dir_lock(key_dir_lock_of(key.hash));
+        auto st = fs->create_directory(dir, false);
+        if (!st.ok() && !st.is<ErrorCode::ALREADY_EXIST>()) {
+            return st;
+        }
+        RETURN_IF_ERROR(fs->create_file(tmp_file, &file_writer, &opts));
+    }
     *writer = file_writer.get();
     shard.map.emplace(file_writer_map_key, std::move(file_writer));
     return Status::OK();
@@ -430,38 +455,29 @@ Status FSFileCacheStorage::remove(const FileCacheKey& key) {
     const std::string v3_file = get_path_in_local_cache_v3(v3_dir, key.offset);
     FDCache::instance()->remove_file_reader(std::make_pair(key.hash, key.offset));
     RETURN_IF_ERROR(fs->delete_file(v3_file));
-    // return OK not means the file is deleted, it may be not exist
 
     BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
     _meta_store->delete_key(mkey);
 
-    // A block left in the old v2 layout. Its file name suffix records the type it was written
-    // as, which need not be the queue it is in now, so every suffix is tried.
+    // A block left in the old v2 layout lives in a directory named after its expiration time.
+    // Its file name suffix records the type it was written as, which need not be the queue it is
+    // in now, so every suffix is tried. With expiration time 0 both layouts resolve to the same
+    // directory.
     const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
-    std::vector<FileInfo> files;
-    bool exists {false};
-    RETURN_IF_ERROR(fs->exists(v2_dir, &exists));
-    if (exists) {
+    bool v2_dir_exists {false};
+    RETURN_IF_ERROR(fs->exists(v2_dir, &v2_dir_exists));
+    if (v2_dir_exists) {
         for (const auto& v2_file : get_path_in_local_cache_all_candidates(v2_dir, key.offset)) {
             RETURN_IF_ERROR(fs->delete_file(v2_file));
         }
-        RETURN_IF_ERROR(fs->list(v2_dir, true, &files, &exists));
-        if (exists && files.empty()) {
-            auto st = fs->delete_empty_directory(v2_dir);
-            if (!st.ok()) {
-                LOG_WARNING("failed to remove cache directory {}", v2_dir).error(st);
-            }
-        }
     }
 
-    files.clear();
-    exists = false;
-    RETURN_IF_ERROR(fs->list(v3_dir, true, &files, &exists));
-    if (exists && files.empty()) {
-        auto st = fs->delete_empty_directory(v3_dir);
-        if (!st.ok()) {
-            LOG_WARNING("failed to remove cache directory {}", v3_dir).error(st);
-        }
+    // A writer of another offset under this hash may be between creating the directory and its
+    // tmp file: see key_dir_lock_of().
+    std::lock_guard dir_lock(key_dir_lock_of(key.hash));
+    remove_directory_if_empty(fs, v3_dir);
+    if (v2_dir != v3_dir) {
+        remove_directory_if_empty(fs, v2_dir);
     }
     return Status::OK();
 }
@@ -798,6 +814,16 @@ bool FSFileCacheStorage::handle_already_loaded_block(
         return false;
     }
 
+    // A record at a position whose removal is still pending describes the evicted block, not the
+    // cell cached there now: a reader can reserve a new EMPTY block at that position while the
+    // evicted file is still being removed. Reconciling that block with the evicted block's size
+    // would shrink the range its downloader is about to fill, so the record is dropped. Without
+    // a cell the caller goes on as usual: add_cell() drops the evicted block's record, and a
+    // leftover tmp file is still deleted.
+    if (mgr->_pending_storage_removes.contains(hash, offset)) {
+        return true;
+    }
+
     auto block = cell_it->second.file_block;
     if (loaded.tablet_id != 0 && block->tablet_id() == 0) {
         // Restored from an LRU dump, which records neither the tablet nor the class; the queue
@@ -828,9 +854,22 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_fs(BlockFileCache* mgr
             }
             // if the file is tmp, it means it is the old file and it should be removed
             if (!args.is_tmp) {
-                mgr->add_cell(args.hash, args.ctx, args.offset, args.size,
-                              FileBlock::State::DOWNLOADED, cache_lock);
-                return;
+                if (!mgr->_pending_storage_removes.contains(args.hash, args.offset)) {
+                    mgr->add_cell(args.hash, args.ctx, args.offset, args.size,
+                                  FileBlock::State::DOWNLOADED, cache_lock);
+                    return;
+                }
+                // The block at this position was evicted and its removal is still pending, so
+                // the record is not cached again. The removal deletes the block file and the
+                // file under the evicted block's own old-layout name; a file left at the
+                // position under any other old-layout name would stay on disk with no cell to
+                // evict it, so it is removed here. The block file is left to the removal: once
+                // that has run, a new block may already be written to the same path.
+                if (is_block_file(args.ctx.expiration_time,
+                                  std::filesystem::path(args.offset_path).filename().native(),
+                                  args.offset)) {
+                    return;
+                }
             }
             std::error_code ec;
             std::filesystem::remove(args.offset_path, ec);
@@ -1824,6 +1863,19 @@ void FSFileCacheStorage::cleanup_leaked_files(BlockFileCache* mgr, size_t metada
 
                         // If the file is present in metadata and not a tmp file, skip it.
                         if (!is_tmp && metadata_index.find(meta_key) != metadata_index.end()) {
+                            continue;
+                        }
+
+                        // An evicted block leaves the cache before its file is removed, so its
+                        // file looks orphaned until the pending removal runs. That removal deletes
+                        // it; queueing it here as well could delete the file of a block that is
+                        // downloaded to the same position before the queued batch is removed.
+                        // Only the block file itself is at risk: a new block is written to that
+                        // one path, so a tmp file or a file in an old layout at the position is
+                        // still an orphan to remove.
+                        if (is_block_file(static_cast<uint64_t>(expiration),
+                                          offset_it->path().filename().native(), offset) &&
+                            mgr->_pending_storage_removes.contains(hash, offset)) {
                             continue;
                         }
 

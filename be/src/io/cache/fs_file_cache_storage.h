@@ -159,6 +159,19 @@ private:
         return *_writer_shards[(FileWriterMapKeyHash {}(k)) & kWriterShardMask];
     }
 
+    // Serializes, per key directory, a writer creating the directory and its tmp file against a
+    // removal deleting the directory once it is empty. Removals run outside the cache lock and
+    // concurrently with writers, so without it the directory can be removed between the writer's
+    // create_directory and create_file any number of times in a row.
+    static constexpr size_t kKeyDirLockNum = 256; // must be power-of-2
+    static constexpr size_t kKeyDirLockMask = kKeyDirLockNum - 1;
+    static_assert((kKeyDirLockNum & kKeyDirLockMask) == 0);
+
+    inline std::mutex& key_dir_lock_of(const UInt128Wrapper& hash) const {
+        const size_t h = KeyHash {}(hash);
+        return _key_dir_locks[h & kKeyDirLockMask];
+    }
+
     void remove_old_version_directories();
 
     Status collect_directory_entries(const std::filesystem::path& dir_path,
@@ -221,6 +234,7 @@ private:
     std::mutex _leak_cleaner_mutex;
     const std::shared_ptr<LocalFileSystem>& fs = global_local_filesystem();
     std::array<std::unique_ptr<WriterShard>, kWriterShardNum> _writer_shards;
+    mutable std::array<std::mutex, kKeyDirLockNum> _key_dir_locks;
     std::shared_ptr<bvar::LatencyRecorder> _iterator_dir_retry_cnt;
     std::shared_ptr<bvar::Adder<size_t>> _leak_scan_removed_files;
     std::unique_ptr<CacheBlockMetaStore> _meta_store;
