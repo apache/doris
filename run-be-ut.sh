@@ -273,7 +273,6 @@ fi
 
 if [[ -f "${DORIS_HOME}/thirdparty/download-thirdparty.sh" ]]; then
     DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure
-    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" -j "${PARALLEL}" >/dev/null
 fi
 
 # The regular BE UT uses ASAN and disables jemalloc. Exercise allocator

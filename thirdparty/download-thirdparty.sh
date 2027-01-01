@@ -116,22 +116,22 @@ remove_stale_patched_sources() {
     done
 }
 
-if [[ $# -eq 1 && ("$1" == "--ensure" || "$1" == "--ensure-host-tools") ]]; then
+if [[ $# -eq 1 && ("$1" == "--ensure" || "$1" == "--ensure-java") ]]; then
     remove_stale_patched_sources
 fi
 
-if [[ $# -eq 1 && "$1" == "--ensure-host-tools" ]]; then
-    missing_host_archives=()
-    for host_pkg in ZLIB PROTOBUF THRIFT GRPC; do
-        src_var="${host_pkg}_SOURCE"
+if [[ $# -eq 1 && "$1" == "--ensure-java" ]]; then
+    missing_java_archives=()
+    for java_pkg in ZLIB PROTOBUF THRIFT; do
+        src_var="${java_pkg}_SOURCE"
         src_name="${!src_var:-}"
         if [[ -n "${src_name}" && ! -d "${TP_SOURCE_DIR}/${src_name}" ]]; then
-            missing_host_archives+=("${host_pkg}")
+            missing_java_archives+=("${java_pkg}")
         fi
     done
-    if [[ "${#missing_host_archives[@]}" -gt 0 ]]; then
-        echo "Host codegen sources missing (${missing_host_archives[*]}); syncing via download-thirdparty.sh ..."
-        DORIS_TP_SOURCE_DIR="${TP_SOURCE_DIR}" bash "$0" "${missing_host_archives[@]}"
+    if [[ "${#missing_java_archives[@]}" -gt 0 ]]; then
+        echo "Java codegen sources missing (${missing_java_archives[*]}); syncing via download-thirdparty.sh ..."
+        DORIS_TP_SOURCE_DIR="${TP_SOURCE_DIR}" bash "$0" "${missing_java_archives[@]}"
     fi
     apply_source_build_patches
     exit 0

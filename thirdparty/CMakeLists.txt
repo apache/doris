@@ -104,18 +104,15 @@ set(DORIS_THIRDPARTY_ROOT "${TP_DIR}" CACHE PATH "Root of the third-party source
 set(TP_SOURCE_DIR "${TP_DIR}/src")
 set(TP_PATCH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/patches")
 set(TP_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-if (NOT THIRDPARTY_DIR)
-    set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/installed")
-endif()
+set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/installed")
 set(TP_INCLUDE_DIR "${THIRDPARTY_DIR}/include")
 file(MAKE_DIRECTORY "${TP_INCLUDE_DIR}" "${THIRDPARTY_DIR}/share" "${THIRDPARTY_DIR}/lib")
 
-file(GLOB _tp_src_entries "${TP_SOURCE_DIR}/*")
-list(LENGTH _tp_src_entries _tp_src_count)
-if (_tp_src_count LESS 10)
-    message(FATAL_ERROR
-        "${TP_SOURCE_DIR} is empty: the third-party sources have not been downloaded.\n"
-        "Run: bash thirdparty/download-thirdparty.sh   (build.sh does this automatically)")
+if (NOT IS_DIRECTORY "${TP_SOURCE_DIR}")
+    message(FATAL_ERROR "Missing ${TP_SOURCE_DIR}. Run bash thirdparty/download-thirdparty.sh first.")
+endif()
+if (CMAKE_CROSSCOMPILING)
+    message(FATAL_ERROR "Doris builds and runs its own code generators. Use a native build.")
 endif()
 
 # Serialize Cargo builds under Ninja so lance_c and paimon_rust do not contend
@@ -125,10 +122,11 @@ set_property(GLOBAL APPEND PROPERTY JOB_POOLS doris_cargo_pool=1)
 include("${TP_CMAKE_DIR}/tp_helpers.cmake")
 
 include("${DORIS_REPO_DIR}/cmake/reproducible_build.cmake")
-# Host code generators (protoc, thrift, grpc_cpp_plugin, ragel) are built
-# beforehand by thirdparty/build-host-tools.sh with plain host flags: a
-# generator must not carry the instrumentation of the code it generates for.
-include("${TP_CMAKE_DIR}/host_tools.cmake")
+include("${TP_CMAKE_DIR}/protobuf_generate.cmake")
+
+# Code generators are regular executable targets and use the same libraries
+# and build mode as their consumers.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${THIRDPARTY_DIR}/bin")
 
 # A library is compiled only when something links it, so a mode that does not
 # use a library (jemalloc under ASAN, ...) never builds it.
@@ -241,7 +239,7 @@ set(TP_LIBS
     # network and auth
     libevent cares xml2 idn krb5 gsasl cyrus_sasl curl odbc
     # RPC, formats, engines
-    thrift grpc brpc rocksdb librdkafka hyperscan arrow arrow_adbc avro
+    thrift_compiler thrift grpc brpc rocksdb librdkafka ragel hyperscan arrow arrow_adbc avro
     mongo_c_driver
     # cloud SDKs and HDFS
     aws_sdk azure google_cloud_cpp ali_sdk oss_sdk hadoop_hdfs
@@ -279,6 +277,18 @@ foreach (_lib IN LISTS TP_LIBS)
     endif()
 endforeach()
 
+# Maven and the standalone gensrc Makefiles have no CMake build directory.
+# Publish only the two executables they consume, never the source cache's bin/.
+if (TARGET protoc AND TARGET thrift_compiler)
+    set(_java_bin "${DORIS_REPO_DIR}/thirdparty/installed/bin")
+    add_custom_target(doris_java_codegen
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_java_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:protoc>" "$<TARGET_FILE:thrift_compiler>" "${_java_bin}/"
+        DEPENDS protoc thrift_compiler
+        VERBATIM)
+endif()
+
 # Aggregate target for any build-time generated public third-party headers so
 # Doris targets (including PCH) can depend on one lightweight node without
 # serializing behind full third-party archive compilation.
@@ -287,14 +297,9 @@ if (TARGET brpc_proto_headers)
     add_dependencies(tp_headers brpc_proto_headers)
 endif()
 
-# Hand the instrumented standard library, staged header root, and host codegen
-# paths to the Doris side (be/, cloud/, contrib/).
+# Hand the instrumented standard library and staged header root to the Doris side (be/, cloud/, contrib/).
 if (NOT TP_STANDALONE)
     set(TP_INCLUDE_DIR "${TP_INCLUDE_DIR}" PARENT_SCOPE)
-    set(TP_PROTOC_EXECUTABLE "${TP_PROTOC_EXECUTABLE}" PARENT_SCOPE)
-    set(TP_THRIFT_EXECUTABLE "${TP_THRIFT_EXECUTABLE}" PARENT_SCOPE)
-    set(TP_GRPC_CPP_PLUGIN_EXECUTABLE "${TP_GRPC_CPP_PLUGIN_EXECUTABLE}" PARENT_SCOPE)
-    set(TP_RAGEL_EXECUTABLE "${TP_RAGEL_EXECUTABLE}" PARENT_SCOPE)
     set(DORIS_LIBCXX_CXX_FLAGS "${DORIS_LIBCXX_CXX_FLAGS}" PARENT_SCOPE)
     set(DORIS_LIBCXX_LINK_LIBS "${DORIS_LIBCXX_LINK_LIBS}" PARENT_SCOPE)
 endif()

@@ -28,8 +28,7 @@
 #   DORIS_CLANG_HOME              Host LLVM toolchain prefix (clang, clang++, lld)
 #   DORIS_JAVA_HOME               Target Linux ARM64 JDK root (include/ + libjvm.so)
 #
-# Example usage:
-#   ./build.sh --be --cloud --target linux-aarch64
+# The native Doris build runs its code generators locally and rejects cross builds.
 
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)

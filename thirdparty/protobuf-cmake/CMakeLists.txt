@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# protobuf-21.11 (instrumented target libraries; host protoc comes from host_tools.cmake).
+# protobuf-21.11.
 # Targets:
 #   protobuf      (aliases: libprotobuf, protobuf::libprotobuf)
 #   protoc_lib    (aliases: libprotoc, protobuf::libprotoc)  -- for ORC toolchain checks
@@ -229,12 +229,14 @@ target_link_libraries(protobuf_lite PUBLIC Threads::Threads)
 tp_alias(libprotobuf-lite protobuf_lite)
 tp_alias(protobuf::libprotobuf-lite protobuf_lite)
 
-# Expose host protoc under upstream's protobuf::protoc imported target name for
-# downstream CMake consumers (gRPC, Arrow).
-if (DEFINED TP_PROTOC_EXECUTABLE AND TP_PROTOC_EXECUTABLE AND NOT TARGET protobuf::protoc)
-    add_executable(protobuf::protoc IMPORTED GLOBAL)
-    set_target_properties(protobuf::protoc PROPERTIES IMPORTED_LOCATION "${TP_PROTOC_EXECUTABLE}")
+add_executable(protoc "${_protobuf_pb_dir}/compiler/main.cc")
+target_include_directories(protoc BEFORE PRIVATE "${_protobuf_dir}/src")
+target_link_libraries(protoc PRIVATE protoc_lib ${DORIS_LIBCXX_LINK_LIBS})
+if (OS_LINUX)
+    # Keep pthread_create for std::call_once with static libstdc++ on glibc < 2.34.
+    target_link_options(protoc PRIVATE -Wl,--undefined=pthread_create)
 endif()
+add_executable(protobuf::protoc ALIAS protoc)
 
 # Stage the exact public header set upstream cmake/install.cmake installs
 # (driven by cmake/extract_includes.bat.in) plus the 12 well-known .proto files,

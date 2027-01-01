@@ -18,19 +18,19 @@
 # This file compile all protobuf files.
 
 BUILD_DIR = ${CURDIR}/../build/proto
-PROTOC ?= ${DORIS_THIRDPARTY}/build_host/bin/protoc
+override PROTOC := $(abspath $(CURDIR)/../../../../../thirdparty/installed/bin/protoc)
 
 SOURCES = $(wildcard *.proto)
 OBJECTS = $(patsubst %.proto, ${BUILD_DIR}/%.pb.cc, ${SOURCES})
 HEADERS = $(patsubst %.proto, ${BUILD_DIR}/%.pb.h, ${SOURCES})
 
-all: prepare ${OBJECTS} ${HEADERS}
-.PHONY: all prepare
+all: ${OBJECTS} ${HEADERS}
+.PHONY: all
 
-prepare:
+${BUILD_DIR}:
 	mkdir -p ${BUILD_DIR}
 
-${BUILD_DIR}/%.pb.h ${BUILD_DIR}/%.pb.cc: %.proto
+${BUILD_DIR}/%.pb.h ${BUILD_DIR}/%.pb.cc: %.proto ${PROTOC} | ${BUILD_DIR}
 	${PROTOC} --proto_path=. --cpp_out=${BUILD_DIR} $<
 
 clean:

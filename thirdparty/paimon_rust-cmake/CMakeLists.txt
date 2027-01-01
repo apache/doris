@@ -34,44 +34,7 @@ file(MAKE_DIRECTORY "${_paimon_bin_dir}")
 
 if (NOT BUILD_RUST_READERS)
     set(_paimon_stub_hdr "${_paimon_bin_dir}/paimon.h")
-    set(_paimon_stub_cb "")
-    foreach (_cb_cand
-            "${PAIMON_RUST_CBINDGEN}"
-            "$ENV{PAIMON_RUST_CBINDGEN}"
-            "${DORIS_HOST_TOOLS_DIR}/cbindgen${CMAKE_EXECUTABLE_SUFFIX}"
-            "${TP_SOURCE_DIR}/.doris-cbindgen-0.29.4/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
-        if (_cb_cand AND EXISTS "${_cb_cand}")
-            set(_paimon_stub_cb "${_cb_cand}")
-            break()
-        endif()
-    endforeach()
-    find_program(_paimon_stub_cargo NAMES cargo NO_CACHE)
-    if (_paimon_stub_cb AND _paimon_stub_cargo AND NOT EXISTS "${_paimon_stub_hdr}")
-        set(_paimon_cbindgen_toml "${_paimon_bin_dir}/cbindgen.toml")
-        file(CONFIGURE OUTPUT "${_paimon_cbindgen_toml}" CONTENT [=[
-language = "C"
-include_guard = "PAIMON_C_H"
-pragma_once = true
-cpp_compat = true
-]=] @ONLY)
-        execute_process(
-            COMMAND "${CMAKE_COMMAND}" -E env "CARGO=${_paimon_stub_cargo}" "CARGO_NET_OFFLINE=true"
-                "${_paimon_stub_cb}" bindings/c
-                --config "${_paimon_cbindgen_toml}"
-                --output "${_paimon_stub_hdr}"
-            WORKING_DIRECTORY "${TP_PAIMON_RUST_DIR}"
-            RESULT_VARIABLE _paimon_stub_cb_rc
-            OUTPUT_QUIET ERROR_QUIET)
-        if (NOT _paimon_stub_cb_rc EQUAL 0)
-            file(REMOVE "${_paimon_stub_hdr}")
-        endif()
-    endif()
-    if (NOT EXISTS "${_paimon_stub_hdr}")
-        configure_file(
-            "${CMAKE_CURRENT_LIST_DIR}/paimon_fallback.h"
-            "${_paimon_stub_hdr}"
-            COPYONLY)
-    endif()
+    configure_file("${CMAKE_CURRENT_LIST_DIR}/paimon_fallback.h" "${_paimon_stub_hdr}" COPYONLY)
     tp_stage_files(paimon_rust "${_paimon_stub_hdr}")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(_paimon_c_stub "${_paimon_bin_dir}/paimon_c_stub.c")
@@ -171,34 +134,13 @@ if (_paimon_cargo_ver VERSION_LESS _paimon_required_rust)
         "paimon_rust requires Rust/Cargo ${_paimon_required_rust} or newer, found ${_paimon_cargo_ver}.")
 endif()
 
-# Resolve pinned cbindgen 0.29.4 without ever writing into TP_SOURCE_DIR.
-# Check explicit PAIMON_RUST_CBINDGEN, DORIS_HOST_TOOLS_DIR, an existing
-# read-only cache in TP_SOURCE_DIR/.doris-cbindgen-0.29.4, or our build tree.
+# Keep the pinned generator local to this build.
 set(_paimon_cbindgen_ver "0.29.4")
-set(_paimon_cbindgen_bin "${PAIMON_RUST_CBINDGEN}")
-if (NOT _paimon_cbindgen_bin AND DEFINED ENV{PAIMON_RUST_CBINDGEN} AND NOT "$ENV{PAIMON_RUST_CBINDGEN}" STREQUAL "")
-    set(_paimon_cbindgen_bin "$ENV{PAIMON_RUST_CBINDGEN}")
-endif()
-if (_paimon_cbindgen_bin)
-    if (NOT EXISTS "${_paimon_cbindgen_bin}")
-        message(FATAL_ERROR "PAIMON_RUST_CBINDGEN=${_paimon_cbindgen_bin} does not exist.")
-    endif()
-else()
-    foreach (_paimon_cb_candidate
-            "${DORIS_HOST_TOOLS_DIR}/cbindgen${CMAKE_EXECUTABLE_SUFFIX}"
-            "${TP_SOURCE_DIR}/.doris-cbindgen-${_paimon_cbindgen_ver}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}"
-            "${_paimon_bin_dir}/cbindgen-${_paimon_cbindgen_ver}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
-        if (EXISTS "${_paimon_cb_candidate}")
-            set(_paimon_cbindgen_bin "${_paimon_cb_candidate}")
-            break()
-        endif()
-    endforeach()
-endif()
-
+set(_paimon_cb_root "${_paimon_bin_dir}/cbindgen-${_paimon_cbindgen_ver}")
+set(_paimon_cbindgen_bin "${_paimon_cb_root}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
 tp_cargo_host_linker_env(_paimon_host_linker_env "${_paimon_cargo_bin}" ${_paimon_rustup_env})
 
-if (NOT _paimon_cbindgen_bin)
-    set(_paimon_cb_root "${_paimon_bin_dir}/cbindgen-${_paimon_cbindgen_ver}")
+if (NOT EXISTS "${_paimon_cbindgen_bin}")
     set(_paimon_cb_target "${_paimon_bin_dir}/cbindgen-target")
     message(STATUS "[paimon_rust] Building pinned cbindgen ${_paimon_cbindgen_ver} in ${_paimon_cb_root}")
     set(_paimon_cb_env
@@ -230,11 +172,6 @@ if (NOT _paimon_cbindgen_bin)
         if (NOT _paimon_cb_rc EQUAL 0)
             message(FATAL_ERROR "Failed to build cbindgen ${_paimon_cbindgen_ver} via cargo install.")
         endif()
-    endif()
-    set(_paimon_cbindgen_bin "${_paimon_cb_root}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
-    if (DORIS_HOST_TOOLS_DIR AND IS_DIRECTORY "${DORIS_HOST_TOOLS_DIR}")
-        file(COPY "${_paimon_cbindgen_bin}" DESTINATION "${DORIS_HOST_TOOLS_DIR}")
-        set(_paimon_cbindgen_bin "${DORIS_HOST_TOOLS_DIR}/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
     endif()
 endif()
 

@@ -39,6 +39,13 @@ BUILD_TYPE_UT=ASAN
 CMAKE_BUILD_DIR="${DORIS_HOME}/be/ut_build_ASAN"
 EXTRA_BE_MODULES=''
 EOF
+# Preparation downloads sources only. No separate compiler bootstrap is installed.
+mkdir -p "${fixture}/repo/thirdparty"
+cat >"${fixture}/repo/thirdparty/download-thirdparty.sh" <<'EOF'
+[[ "$1" == --ensure && "${DORIS_TP_SOURCE_DIR}" == "${FIXTURE}/repo/thirdparty/src" ]] || exit 1
+touch "${FIXTURE}/sources-ready"
+EOF
+export DORIS_THIRDPARTY="${fixture}/repo/thirdparty"
 cat >"${fixture}/repo/build-support/check-build-hygiene.sh" <<'EOF'
 echo hygiene >>"${FIXTURE}/events"
 test ! -e "${FIXTURE}/fail-hygiene"
@@ -60,6 +67,7 @@ case "${0##*/}" in
         esac
         ;;
     cmake)
+        test -f "${FIXTURE}/sources-ready"
         echo configure >>"${FIXTURE}/events"
         printf '%s\n' "$@" >"${FIXTURE}/configure-args"
         test ! -e "${FIXTURE}/fail-configure"

@@ -330,10 +330,6 @@ under the License.
         <cel.version>0.12.0</cel.version>
         <!-- Flight's generated messages require a runtime at least as new as Arrow Java's protobuf BOM. -->
         <protobuf.version>4.36.2</protobuf.version>
-        <!-- we use protoc-jar-maven-plugin to generate protobuf generated code -->
-        <!-- see https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/ to get correct version -->
-        <protoc.artifact.version>3.24.3</protoc.artifact.version>
-        <protoc.artifact>com.google.protobuf:protoc:${protoc.artifact.version}</protoc.artifact>
         <grpc.java.artifact>io.grpc:protoc-gen-grpc-java:${grpc-java.version}</grpc.java.artifact>
         <protoparser.version>3.1.5</protoparser.version>
         <!-- This pin overrides Parquet's transitive version, so keep its native buffer validation fixes. -->

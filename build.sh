@@ -80,15 +80,11 @@ Usage: $0 <options>
                                 (fresh dedicated build dir, ccache disabled) with a per-phase
                                 and per-file timing report. Implies --be; FE/cloud/java
                                 extensions/packaging are skipped. For build speed analysis only.
-     --target                   cross-compile C++ targets (BE/Cloud): linux-aarch64 or darwin-arm64.
      --output                   specify the output directory
      -j                         build Backend parallel
 
   Environment variables:
     BUILD_TYPE                  Build mode: Release (default), Debug, ASAN, LSAN, UBSAN, TSAN, MSAN.
-    DORIS_CROSS_TARGET          Cross-compilation target (linux-aarch64 or darwin-arm64). Same as --target.
-    DORIS_LINUX_AARCH64_SYSROOT Target sysroot path when cross-compiling with --target linux-aarch64.
-    DORIS_MACOS_SDK_PATH        Target MacOSX.sdk path when cross-compiling with --target darwin-arm64.
     THIRDPARTY_OPT_LEVEL        Override optimization flag for third-party libraries (e.g. -O0, -O1, -O2, -O3).
     USE_AVX2                    If the CPU does not support AVX2 instruction set, please set USE_AVX2=0. Default is ON.
     ENABLE_DYNAMIC_ARCH         If set ENABLE_DYNAMIC_ARCH=ON, it will enable dynamic CPU detection in OpenBLAS. Default is ON. Can also use --enable-dynamic-arch flag.
@@ -146,11 +142,7 @@ clean_gensrc() {
 
 resolve_cmake_build_dir() {
     local mode="${BUILD_TYPE:-Release}"
-    if [[ "${CROSS_COMPILE:-0}" -eq 1 && -n "${CROSS_TARGET:-}" ]]; then
-        echo "${DORIS_HOME}/build_${CROSS_TARGET//-/_}_${mode}"
-    else
-        echo "${DORIS_HOME}/build_${mode}"
-    fi
+    echo "${DORIS_HOME}/build_${mode}"
 }
 
 clean_be() {
@@ -347,8 +339,6 @@ DENABLE_CLANG_COVERAGE='OFF'
 BUILD_AZURE='ON'
 BUILD_UI=1
 CROSS_TARGET="${DORIS_CROSS_TARGET:-}"
-CROSS_COMPILE=0
-CROSS_TOOLCHAIN_FILE=''
 if [[ "$#" == 1 ]]; then
     # default
     BUILD_FE=1
@@ -544,38 +534,8 @@ if [[ "${HELP}" -eq 1 ]]; then
 fi
 
 if [[ -n "${CROSS_TARGET}" ]]; then
-    case "${CROSS_TARGET}" in
-    linux-aarch64 | linux-arm64 | aarch64-linux-gnu | aarch64-unknown-linux-gnu)
-        CROSS_TARGET='linux-aarch64'
-        TARGET_SYSTEM='Linux'
-        TARGET_ARCH='aarch64'
-        CROSS_TOOLCHAIN_FILE="${DORIS_HOME}/cmake/toolchains/linux-aarch64.cmake"
-        ;;
-    darwin-arm64 | macos-arm64 | darwin-aarch64 | arm64-apple-darwin* | aarch64-apple-darwin)
-        CROSS_TARGET='darwin-arm64'
-        TARGET_SYSTEM='Darwin'
-        TARGET_ARCH='arm64'
-        CROSS_TOOLCHAIN_FILE="${DORIS_HOME}/cmake/toolchains/darwin-arm64.cmake"
-        ;;
-    *)
-        echo "Error: Unsupported --target '${CROSS_TARGET}'. Supported targets: linux-aarch64, darwin-arm64."
-        exit 1
-        ;;
-    esac
-    host_arch_norm="$(uname -m)"
-    if [[ "${host_arch_norm}" == 'arm64' && "${TARGET_SYSTEM}" == 'Linux' ]]; then
-        host_arch_norm='aarch64'
-    fi
-    if [[ "$(uname -s)" != "${TARGET_SYSTEM}" || "${host_arch_norm}" != "${TARGET_ARCH}" ]]; then
-        CROSS_COMPILE=1
-    fi
-    if [[ "${CROSS_COMPILE}" -eq 1 && "${COMPILE_BENCH}" -eq 1 ]]; then
-        echo "Error: --compile-bench measures a native build and cannot be combined with --target ${CROSS_TARGET}."
-        exit 1
-    fi
-    export DORIS_TARGET_OS="${TARGET_SYSTEM}"
-    export DORIS_TARGET_ARCH="${TARGET_ARCH}"
-    echo "Cross-compilation target: ${CROSS_TARGET} (OS=${TARGET_SYSTEM}, ARCH=${TARGET_ARCH}, CROSS_COMPILE=${CROSS_COMPILE})"
+    echo "Unsupported --target '${CROSS_TARGET}'. Build natively so the code generators can run locally." >&2
+    exit 1
 fi
 
 if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then
@@ -586,15 +546,8 @@ if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_
     exit 0
 fi
 
-# Pure-source thirdparty build preparation:
-# 1. Ensure thirdparty/src is unpacked and patched via download-thirdparty.sh.
-# 2. Build uninstrumented host codegen tools (protoc, thrift, grpc_cpp_plugin,
-#    ragel, and optional libadbc_driver_jni) into thirdparty/build_host.
-# All target C/C++ thirdparty libraries are compiled from source directly inside
-# the unified CMake + Ninja graph for BE/Cloud/UT.
+# Prepare sources only. Ninja builds code generators with their consumers.
 DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure
-echo "Ensuring host codegen tools in ${DORIS_THIRDPARTY}/build_host ..."
-bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" -j "${PARALLEL}" >/dev/null
 
 stage_webroot() {
     local dest_dir="$1"
@@ -791,7 +744,7 @@ fi
 # that cannot start one has no HDFS either; and the C++ build never survived the missing JDK in
 # the first place, so what the fallback produced was a warning followed by an unrelated-looking
 # compile or link error some minutes later. Checked up front and fatal instead.
-if [[ "${CROSS_COMPILE}" -eq 0 && "${BUILD_BE}" -eq 1 && "${TARGET_SYSTEM}" == 'Darwin' ]]; then
+if [[ "${BUILD_BE}" -eq 1 && "${TARGET_SYSTEM}" == 'Darwin' ]]; then
     if [[ -z "${JAVA_HOME}" ]]; then
         CAUSE='the environment variable JAVA_HOME is not set'
     else
@@ -859,7 +812,6 @@ fi
 
 echo "Get params:
     BUILD_TYPE                          -- ${BUILD_TYPE:-Release}
-    CROSS_TARGET                        -- ${CROSS_TARGET:-native}
     THIRDPARTY_OPT_LEVEL                -- ${THIRDPARTY_OPT_LEVEL:-default}
     BUILD_FE                            -- ${BUILD_FE}
     BUILD_BE                            -- ${BUILD_BE}
@@ -908,7 +860,7 @@ echo "Feature List: ${DORIS_FEATURE_LIST}"
 
 # Clean any stale generated code when --clean is requested. C++ gensrc targets
 # now live inside each CMake build tree's gensrc/ subdirectory and run in Ninja;
-# FE Maven modules invoke host thrift/protoc and gen_build_version.sh directly.
+# FE Maven modules invoke the local thrift and protoc binaries and gen_build_version.sh directly.
 if [[ "${CLEAN}" -eq 1 ]]; then
     clean_gensrc
 fi
@@ -1164,27 +1116,8 @@ elif [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
         BUILD_FILE_CACHE_LRU_TOOL=OFF
     fi
 
-    ROOT_EXTRA_CMAKE_ARGS=()
-    if [[ "${CROSS_COMPILE}" -eq 1 ]]; then
-        ROOT_EXTRA_CMAKE_ARGS+=("-DCMAKE_TOOLCHAIN_FILE=${CROSS_TOOLCHAIN_FILE}")
-        if [[ -n "${DORIS_TARGET_JAVA_HOME:-}" ]]; then
-            ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_JAVA_HOME=${DORIS_TARGET_JAVA_HOME}")
-        fi
-        if [[ -n "${DORIS_HOST_KUROMOJI_BUILD_DICT:-}" ]]; then
-            ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_HOST_KUROMOJI_BUILD_DICT=${DORIS_HOST_KUROMOJI_BUILD_DICT}")
-        elif [[ "${BUILD_BE}" -eq 1 && ! -f "${DORIS_HOME}/be/dict/kuromoji/system.bin" ]]; then
-            for _host_kuromoji_candidate in \
-                "${DORIS_HOME}/build_Release/be/src/tools/kuromoji_build_dict" \
-                "${DORIS_THIRDPARTY}/build_host/bin/kuromoji_build_dict"; do
-                if [[ -x "${_host_kuromoji_candidate}" ]]; then
-                    ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_HOST_KUROMOJI_BUILD_DICT=${_host_kuromoji_candidate}")
-                    break
-                fi
-            done
-        fi
-    else
-        ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_JAVA_HOME=${JAVA_HOME}")
-    fi
+    ROOT_EXTRA_CMAKE_ARGS=("-DDORIS_JAVA_HOME=${JAVA_HOME}")
+
     for ((i = 0; i < ${#BE_EXTRA_FEATURE_KEYS[@]}; i++)); do
         feature_name="$(feature_to_cmake_name "${BE_EXTRA_FEATURE_KEYS[i]}")"
         ROOT_EXTRA_CMAKE_ARGS+=("-DBE_ENABLE_${feature_name}=ON")
@@ -1372,7 +1305,21 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     fi
 fi
 
-# Clean and build Frontend
+# Maven reads the same checkout-local binaries for full and FE-only builds.
+if [[ "${FE_MODULES}" != '' || "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
+    if [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
+        java_targets=(doris_java_codegen)
+        if [[ "${BUILD_FE}" -eq 1 ]]; then
+            java_targets+=(adbc_driver_jni)
+        fi
+        "${CMAKE_CMD}" --build "${CMAKE_BUILD_DIR}" -j "${PARALLEL}" --target "${java_targets[@]}"
+    elif [[ "${BUILD_FE}" -eq 1 ]]; then
+        PARALLEL="${PARALLEL}" bash "${DORIS_HOME}/generated-source.sh" --fe
+    else
+        PARALLEL="${PARALLEL}" bash "${DORIS_HOME}/generated-source.sh" --java
+    fi
+fi
+
 if [[ "${FE_MODULES}" != '' ]]; then
     echo "Build Frontend Modules: ${FE_MODULES}"
     rm -rf "${DORIS_HOME}/fe/fe-thrift/src/main/java/org/apache/doris/thrift" "${DORIS_HOME}/fe/fe-thrift/src/main/java/org/apache/parquet"
@@ -1462,24 +1409,15 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     # The ADBC JNI shim, built by thirdparty. NOT the copy inside the adbc-driver-jni jar: the
     # released one needs GLIBC 2.34 / GLIBCXX 3.4.31, which the supported build hosts do not have.
     # conf/fe.conf points arrow.adbc.driver.jni.library.path at this directory.
-    # build_host has the library of the build host, which a cross build must not ship.
-    adbc_jni_host_candidates=()
-    if [[ "${CROSS_COMPILE}" -ne 1 ]]; then
-        adbc_jni_host_candidates=(
-            "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.so"
-            "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.dylib")
+    adbc_jni_dir="${DORIS_HOME}/thirdparty/build/installed/lib64"
+    if [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
+        adbc_jni_dir="${CMAKE_BUILD_DIR}/thirdparty/installed/lib64"
     fi
-    for adbc_jni_candidate in \
-        "${adbc_jni_host_candidates[@]}" \
-        "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.so" \
-        "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.dylib" \
-        "${DORIS_HOME}/be/build_${BUILD_TYPE:-Release}/thirdparty/installed/lib64/libadbc_driver_jni.so" \
-        "${DORIS_HOME}/be/build_${BUILD_TYPE:-Release}/thirdparty/installed/lib64/libadbc_driver_jni.dylib"; do
-        if [[ -f "${adbc_jni_candidate}" ]]; then
-            cp -p "${adbc_jni_candidate}" "${DORIS_OUTPUT}/fe/lib/"
-            break
-        fi
-    done
+    if [[ "${TARGET_SYSTEM}" == Darwin ]]; then
+        cp -p "${adbc_jni_dir}/libadbc_driver_jni.dylib" "${DORIS_OUTPUT}/fe/lib/"
+    else
+        cp -p "${adbc_jni_dir}/libadbc_driver_jni.so" "${DORIS_OUTPUT}/fe/lib/"
+    fi
     mkdir -p "${DORIS_OUTPUT}/fe/plugins/java_udf/"
     # Drop point for the trino-connector's own Trino plugins. Deliberately NOT the legacy
     # plugins/connectors/: that name is still read as a fallback for deployments upgrading from
@@ -1935,7 +1873,7 @@ fi
 if [[ "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
     install -d "${DORIS_OUTPUT}/be/lib/cdc_client"
     cd "${DORIS_HOME}/fs_brokers/cdc_client"
-    bash ./build.sh
+    bash ./build.sh --java-prepared
     rm -rf "${DORIS_OUTPUT}/be/lib/cdc_client"/*
     cp -r -p "${DORIS_HOME}/fs_brokers/cdc_client/target/cdc-client.jar" "${DORIS_OUTPUT}/be/lib/cdc_client/"
     cd "${DORIS_HOME}"

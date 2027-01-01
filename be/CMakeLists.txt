@@ -183,7 +183,7 @@ if (BUILD_RUST_READERS)
     add_definitions(-DDORIS_ENABLE_RUST_READERS)
 endif()
 
-if (NOT DEFINED THIRDPARTY_DIR)
+if (NOT TARGET tp_headers)
     set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/installed")
 endif()
 message(STATUS "THIRDPARTY_DIR is ${THIRDPARTY_DIR}")
@@ -299,7 +299,6 @@ endif()
 
 include (cmake/thirdparty.cmake)
 
-set(THRIFT_COMPILER "${TP_THRIFT_EXECUTABLE}")
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 set(CONTRIB_PATH "${PROJECT_SOURCE_DIR}/../contrib")
 
@@ -1187,20 +1186,7 @@ if (NOT MAKE_TEST)
     file(GLOB KUROMOJI_IPADIC_SRC_FILES CONFIGURE_DEPENDS
          "${KUROMOJI_IPADIC_SRC}/*.csv"
          "${KUROMOJI_IPADIC_SRC}/*.def")
-    if (DORIS_HOST_KUROMOJI_BUILD_DICT)
-        if (NOT EXISTS "${DORIS_HOST_KUROMOJI_BUILD_DICT}")
-            message(FATAL_ERROR "DORIS_HOST_KUROMOJI_BUILD_DICT=${DORIS_HOST_KUROMOJI_BUILD_DICT} does not exist")
-        endif()
-        add_custom_command(
-            OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
-                   "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${KUROMOJI_DICT_OUT}"
-            COMMAND "${DORIS_HOST_KUROMOJI_BUILD_DICT}" "${KUROMOJI_IPADIC_SRC}" "${KUROMOJI_DICT_OUT}"
-            DEPENDS "${DORIS_HOST_KUROMOJI_BUILD_DICT}" ${KUROMOJI_IPADIC_SRC_FILES}
-            COMMENT "Generating kuromoji IPADIC dictionary via host tool ${DORIS_HOST_KUROMOJI_BUILD_DICT}"
-            VERBATIM)
-        add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
-    elseif (DORIS_PREBUILT_KUROMOJI_DICT_DIR)
+    if (DORIS_PREBUILT_KUROMOJI_DICT_DIR)
         add_custom_command(
             OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
                    "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
@@ -1218,18 +1204,6 @@ if (NOT MAKE_TEST)
             COMMENT "Staging prebuilt kuromoji IPADIC dictionary from ${DORIS_PREBUILT_KUROMOJI_DICT_DIR}"
             VERBATIM)
         add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
-    elseif (CMAKE_CROSSCOMPILING)
-        if (EXISTS "${KUROMOJI_DICT_OUT}/system.bin"
-                AND EXISTS "${KUROMOJI_DICT_OUT}/matrix.bin"
-                AND EXISTS "${KUROMOJI_DICT_OUT}/chardef.bin"
-                AND EXISTS "${KUROMOJI_DICT_OUT}/unkdict.bin")
-            add_custom_target(kuromoji_dict ALL)
-        else()
-            message(FATAL_ERROR
-                "Cross-compiling Doris BE requires pre-generated kuromoji dictionary files in ${KUROMOJI_DICT_OUT}, "
-                "-DDORIS_HOST_KUROMOJI_BUILD_DICT=/path/to/host/kuromoji_build_dict, or "
-                "-DDORIS_PREBUILT_KUROMOJI_DICT_DIR=/path/to/kuromoji.")
-        endif()
     else()
         get_filename_component(KUROMOJI_LIBJVM_DIR "${LIB_JVM}" DIRECTORY)
         set(KUROMOJI_DYLD_PATH "${KUROMOJI_LIBJVM_DIR}")

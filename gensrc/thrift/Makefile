@@ -16,28 +16,28 @@
 # under the License.
 
 # This file used to compile all thrift files.
-BUILD_DIR = ${CURDIR}/../build/
+SRC_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+BUILD_DIR := $(abspath $(CURDIR)/../build)
+ifneq ($(SRC_DIR),$(CURDIR))
+BUILD_DIR := $(abspath $(CURDIR)/..)
+endif
+override THRIFT := $(abspath $(CURDIR)/../../thirdparty/installed/bin/thrift)
 
-THRIFT ?= ${DORIS_THIRDPARTY}/build_host/bin/thrift
+SOURCES := $(wildcard $(SRC_DIR)/*.thrift)
+OBJECTS = $(patsubst ${SRC_DIR}/%.thrift, ${BUILD_DIR}/gen_cpp/%_types.cpp, ${SOURCES})
 
-SOURCES = $(shell find ${CURDIR} -name "*.thrift")
-OBJECTS = $(patsubst ${CURDIR}/%.thrift, ${BUILD_DIR}/gen_cpp/%_types.cpp, ${SOURCES})
-
-GEN_SOURCES = $(shell find ${THRIFT} -name "*.thrift")
-GEN_OBJECTS = $(patsubst ${BUILD_DIR}/thrift/%.thrift, ${BUILD_DIR}/gen_cpp/%_types.cpp, ${GEN_SOURCES})
-
-all: ${GEN_OBJECTS} ${OBJECTS}
+all: ${OBJECTS}
 .PHONY: all
 .DELETE_ON_ERROR:
 
-THRIFT_CPP_ARGS = -I ${CURDIR} -I ${BUILD_DIR}/thrift/ --gen cpp:moveable_types,no_skeleton -out ${BUILD_DIR}/gen_cpp --allow-64bit-consts -strict
+THRIFT_CPP_ARGS = -I ${SRC_DIR} -I ${BUILD_DIR}/thrift/ --gen cpp:moveable_types,no_skeleton -out ${BUILD_DIR}/gen_cpp --allow-64bit-consts -strict
 
 ${BUILD_DIR}/gen_cpp:
 	mkdir -p $@
 # handwrite thrift
-${BUILD_DIR}/gen_cpp/PlanNodes_types.cpp: ${CURDIR}/PlanNodes.thrift ${CURDIR}/../script/redact_file_encryption.py | ${BUILD_DIR}/gen_cpp
+${BUILD_DIR}/gen_cpp/PlanNodes_types.cpp: ${SRC_DIR}/PlanNodes.thrift ${SRC_DIR}/../script/redact_file_encryption.py ${THRIFT} | ${BUILD_DIR}/gen_cpp
 	${THRIFT} ${THRIFT_CPP_ARGS} $<
-	python3 ${CURDIR}/../script/redact_file_encryption.py --cpp $@
+	python3 ${SRC_DIR}/../script/redact_file_encryption.py --cpp $@
 
-${BUILD_DIR}/gen_cpp/%_types.cpp: ${CURDIR}/%.thrift | ${BUILD_DIR}/gen_cpp
+${BUILD_DIR}/gen_cpp/%_types.cpp: ${SRC_DIR}/%.thrift ${THRIFT} | ${BUILD_DIR}/gen_cpp
 	${THRIFT} ${THRIFT_CPP_ARGS} $<

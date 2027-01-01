@@ -136,7 +136,7 @@ include("${DORIS_REPO_DIR}/cmake/reproducible_build.cmake")
 include("${DORIS_REPO_DIR}/cmake/linker_and_debug.cmake")
 message(STATUS "USE_UNWIND is ${USE_UNWIND}")
 
-if (NOT DEFINED THIRDPARTY_DIR)
+if (NOT TARGET tp_headers)
     set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/installed")
 endif()
 
@@ -204,8 +204,6 @@ endif()
 
 # Set all libraries
 include(thirdparty)
-
-set(THRIFT_COMPILER "${TP_THRIFT_EXECUTABLE}")
 
 # Check if functions are supported in this platform. All flags will generated
 # in gensrc/build/common/env_config.h.

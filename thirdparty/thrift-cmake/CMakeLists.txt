@@ -16,10 +16,7 @@
 # under the License.
 
 # Apache Thrift 0.24.0 C++ runtime libraries (thrift, thriftnb, thriftz).
-# The uninstrumented thrift IDL compiler is built separately in host_tools.cmake
-# as tp_thrift. Source membership follows lib/cpp/Makefile.am (matching
-# build-thirdparty.sh's autotools build, which keeps TNonblockingServerSocket
-# and TNonblockingSSLServerSocket in libthrift.a).
+# The standalone compiler is defined in thrift_compiler-cmake.
 
 tp_require_source(THRIFT)
 find_package(Threads REQUIRED)

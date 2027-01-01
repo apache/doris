@@ -45,7 +45,6 @@
 #include <variant>
 #include <vector>
 
-#include "build/proto/microbench.pb.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/obj-storage/rate_limit/token_bucket_rate_limiter.h"
@@ -59,6 +58,7 @@
 #include "io/fs/obj_storage_file_writer.h"
 #include "io/object_storage/be_obj_storage_config_parser.h"
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
+#include "microbench.pb.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"

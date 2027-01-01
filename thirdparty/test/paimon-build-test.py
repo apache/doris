@@ -56,27 +56,63 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=str(self.work), universal_newlines=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def test_build_sh_prepares_source_and_host_tools(self):
+    def test_build_sh_prepares_only_sources_before_cmake(self):
         script = (ROOT / "build.sh").read_text()
-        gate = script[script.index("# Pure-source thirdparty build preparation:"):
+        gate = script[script.index("# Prepare sources only."):
                       script.index("stage_webroot() {")]
         fake_home = self.work / "doris_home"
         ext_tp = self.work / "ext_tp"
         (ext_tp / "src").mkdir(parents=True, exist_ok=True)
         self.executable("doris_home/thirdparty/download-thirdparty.sh",
                         'printf "src=%s args=%s\\n" "${DORIS_TP_SOURCE_DIR:-}" "$*" > "$DOWNLOAD_LOG"\n')
-        self.executable("doris_home/thirdparty/build-host-tools.sh",
-                        'printf "tp=%s args=%s\\n" "${DORIS_THIRDPARTY:-}" "$*" > "$HOST_LOG"\n')
         self.env.update(DORIS_HOME=str(fake_home), DORIS_THIRDPARTY=str(ext_tp),
-                        PARALLEL="4",
-                        DOWNLOAD_LOG=str(self.work / "download.log"),
-                        HOST_LOG=str(self.work / "host.log"))
+                        DOWNLOAD_LOG=str(self.work / "download.log"))
         result = self.run_bash(gate)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.work / "download.log").read_text().strip(),
                          f"src={ext_tp}/src args=--ensure")
-        self.assertEqual((self.work / "host.log").read_text().strip(),
-                         f"tp={ext_tp} args=-j 4")
+
+    def test_java_codegen_builds_local_targets_with_shared_sources(self):
+        self.write("repo/generated-source.sh", (ROOT / "generated-source.sh").read_text())
+        self.executable("repo/thirdparty/download-thirdparty.sh",
+                        'test "$1" = --ensure-java && test "$DORIS_TP_SOURCE_DIR" = "$DORIS_THIRDPARTY/src"')
+        cmake = self.executable("bin/cmake", 'printf "%s\\n" "$@" >> "$CMAKE_LOG"')
+        log = self.work / "cmake.log"
+        shared = self.work / "shared"
+        for tool in ("thrift", "protoc"):
+            self.executable(f"shared/installed/bin/{tool}", "exit 91")
+        self.env.update(DORIS_THIRDPARTY=str(shared), CMAKE_CMD=str(cmake),
+                        CMAKE_LOG=str(log), GENERATOR="Ninja")
+        result = self.run_bash("bash repo/generated-source.sh --java")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = log.read_text().splitlines()
+        self.assertIn("-DTP_ONLY=zlib;protobuf;thrift_compiler", args)
+        self.assertEqual(Path(args[args.index("--build") + 1]).resolve(),
+                         (self.work / "repo/thirdparty/build").resolve())
+        self.assertIn("doris_java_codegen", args)
+        self.assertFalse(any(str(shared) in arg for arg in args))
+
+    def test_gensrc_uses_only_local_compilers(self):
+        # Exercise standalone Make and Ninja's out-of-tree invocation, including
+        # the command-line override that would normally win over a Make variable.
+        for kind, tool, output in (("proto", "protoc", "sample.pb.cc"),
+                                   ("thrift", "thrift", "sample_types.cpp")):
+            makefile = self.write(f"gensrc/{kind}/Makefile",
+                                  (ROOT / f"gensrc/{kind}/Makefile").read_text())
+            self.write(f"gensrc/{kind}/sample.{kind}")
+            for root in (self.work, self.work / "out"):
+                directory = root / "gensrc" / kind
+                directory.mkdir(parents=True, exist_ok=True)
+                dest = root / ("gensrc/build" if root == self.work else "gensrc") / "gen_cpp"
+                self.executable(f"{root.relative_to(self.work)}/thirdparty/installed/bin/{tool}",
+                                'touch "$EXPECTED"')
+                self.env["EXPECTED"] = str(dest / output)
+                result = subprocess.run(
+                    ["make", "-C", str(directory.resolve()), "-f", str(makefile.resolve()),
+                     f"{tool.upper()}=/does/not/exist", str((dest / output).resolve())],
+                    env=self.env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((dest / output).is_file())
 
     def test_env_sh_normalizes_legacy_installed_only_thirdparty(self):
         env_script = (ROOT / "env.sh").read_text()
@@ -224,7 +260,7 @@ esac
 ''')
         # PATH's Cargo deliberately fails: metadata must use the selected executable.
         self.executable("bin/cargo", "exit 91\n")
-        cbindgen = self.executable("bin/cbindgen", r'''"${CARGO:-cargo}" metadata
+        self.executable("src/.doris-cbindgen-0.29.4/bin/cbindgen", r'''"${CARGO:-cargo}" metadata
 while [[ "$1" != --output ]]; do shift; done
 printf '/* Generated test header */\n' > "$2"
 ''')
@@ -234,7 +270,6 @@ printf '/* Generated test header */\n' > "$2"
                         TP_INSTALL_DIR=str(self.work / "installed"), BUILD_DIR="build",
                         PARALLEL="1", KERNEL="Linux", STRIP_TP_LIB="OFF",
                         RUSTUP_TOOLCHAIN="1.95.0", PAIMON_RUST_CARGO_OFFLINE=offline,
-                        PAIMON_RUST_CBINDGEN=str(cbindgen),
                         METADATA_LOG=str(self.work / "metadata.log"))
         if cargo_override:
             self.env["PAIMON_RUST_CARGO"] = str(cargo)

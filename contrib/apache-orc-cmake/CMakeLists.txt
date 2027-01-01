@@ -55,11 +55,11 @@ set(_orc_proto_cc "${ORC_BINARY_DIR}/c++/src/orc_proto.pb.cc")
 
 add_custom_command(
     OUTPUT "${_orc_proto_h}" "${_orc_proto_cc}"
-    COMMAND "$<TARGET_FILE:tp_protoc>"
+    COMMAND "$<TARGET_FILE:protoc>"
             "-I${ORC_SOURCE_DIR}/proto"
             "--cpp_out=${ORC_BINARY_DIR}/c++/src"
             "${ORC_SOURCE_DIR}/proto/orc_proto.proto"
-    DEPENDS "${ORC_SOURCE_DIR}/proto/orc_proto.proto" tp_protoc
+    DEPENDS "${ORC_SOURCE_DIR}/proto/orc_proto.proto" protoc
     COMMENT "[orc] Generating orc_proto.pb.{h,cc}"
     VERBATIM)
 add_custom_target(orc_proto_headers DEPENDS "${_orc_proto_h}" "${_orc_proto_cc}")

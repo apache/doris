@@ -28,14 +28,7 @@
 #   DORIS_JAVA_HOME               Target macOS ARM64 JDK root (include/ + libjvm.dylib)
 #   DORIS_MACOS_LIBOMP_DIR        Target macOS ARM64 libomp prefix (include/omp.h + lib/libomp.a)
 #
-# Example usage from a Linux host:
-#   bash thirdparty/build-host-tools.sh
-#   cmake -S . -B build_darwin_arm64 -G Ninja \
-#         -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/darwin-arm64.cmake \
-#         -DDORIS_MACOS_SDK_PATH=/path/to/macos-arm64-sysroot/MacOSX.sdk \
-#         -DDORIS_BUILD_CLOUD=OFF \
-#         -DCMAKE_BUILD_TYPE=RELEASE
-#   ninja -C build_darwin_arm64 -j $(nproc)
+# The native Doris build runs its code generators locally and rejects cross builds.
 
 set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_SYSTEM_PROCESSOR arm64)

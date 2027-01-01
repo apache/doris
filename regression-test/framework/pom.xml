@@ -66,7 +66,6 @@ under the License.
     </mailingLists>
     <properties>
         <doris.home>${basedir}/../../</doris.home>
-        <doris.thrift.executable>${doris.home}/thirdparty/build_host/bin/thrift</doris.thrift.executable>
         <doris.thrift.source>${doris.home}/gensrc/thrift</doris.thrift.source>
         <!-- Must match the thrift compiler installed in thirdparty and fe/pom.xml. -->
         <thrift.version>0.24.0</thrift.version>
@@ -84,19 +83,6 @@ under the License.
              framework now targets jdk17, so this matches fe-core. -->
         <arrow.version>19.0.0</arrow.version>
     </properties>
-    <profiles>
-        <profile>
-            <id>thrift-executable-override</id>
-            <activation>
-                <property>
-                    <name>env.DORIS_THIRDPARTY</name>
-                </property>
-            </activation>
-            <properties>
-                <doris.thrift.executable>${env.DORIS_THIRDPARTY}/build_host/bin/thrift</doris.thrift.executable>
-            </properties>
-        </profile>
-    </profiles>
     <build>
         <plugins>
             <plugin>
@@ -195,10 +181,10 @@ under the License.
                         </goals>
                         <configuration>
                             <target>
-                                <exec executable="${doris.thrift.executable}" outputproperty="thrift.compiler.version" failonerror="true">
+                                <exec executable="${project.basedir}/../../thirdparty/installed/bin/thrift" outputproperty="thrift.compiler.version" failonerror="true">
                                     <arg value="--version"/>
                                 </exec>
-                                <fail message="thrift compiler '${doris.thrift.executable}' reports '${thrift.compiler.version}' but libthrift is ${thrift.version}. Rebuild thirdparty, or point doris.thrift.executable / DORIS_THIRDPARTY at a thrift ${thrift.version} binary.">
+                                <fail message="thrift compiler '${project.basedir}/../../thirdparty/installed/bin/thrift' reports '${thrift.compiler.version}' but libthrift is ${thrift.version}. Run bash generated-source.sh --java from the repository root.">
                                     <condition>
                                         <not>
                                             <contains string="${thrift.compiler.version}" substring="${thrift.version}"/>
@@ -232,7 +218,7 @@ under the License.
                 <version>0.10.0</version>
                 <configuration>
                     <generator>java:fullcamel,generated_annotations=suppress</generator>
-                    <thriftExecutable>${doris.thrift.executable}</thriftExecutable>
+                    <thriftExecutable>${project.basedir}/../../thirdparty/installed/bin/thrift</thriftExecutable>
                     <thriftSourceRoot>${doris.thrift.source}</thriftSourceRoot>
                 </configuration>
                 <executions>

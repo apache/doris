@@ -25,9 +25,9 @@ export DORIS_HOME="${ROOT}/../.."
 
 export CDC_CLIENT_HOME="${ROOT}"
 
-if [[ ! -x "${DORIS_THIRDPARTY}/build_host/bin/protoc" || ! -x "${DORIS_THIRDPARTY}/build_host/bin/thrift" ]]; then
-    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure-host-tools
-    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" >/dev/null
+# The top-level build has already staged the generators from its own CMake graph.
+if [[ "${1:-}" != --java-prepared ]]; then
+    bash "${DORIS_HOME}/generated-source.sh" --java
 fi
 DORIS_GEN_JAVA_ONLY=1 bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
 cd "${DORIS_HOME}/fe"

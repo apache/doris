@@ -59,7 +59,7 @@ rpc_data/
 metastore_db/
 thirdparty/src*
 thirdparty/installed*
-thirdparty/build_host*/
+thirdparty/build/
 thirdparty/cache/
 thirdparty/doris-thirdparty*.tar.xz
 

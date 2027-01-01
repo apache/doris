@@ -40,6 +40,18 @@ a wrapper.
   (e.g. `curl` -> `openssl crypto libz`), so a static link resolves in order.
 - Header-only libraries are `INTERFACE` targets.
 
+## Code generators
+
+Define the executable in its thirdparty component. Use
+`COMMAND "$<TARGET_FILE:protoc>"` and `DEPENDS protoc` in build rules.
+The executable becomes available during the build, so configure-time
+generation cannot rely on it. Cross compilation is unsupported.
+
+Maven and standalone Makefiles use the executables staged by
+`doris_java_codegen` in this checkout's `thirdparty/installed/bin`.
+Run `bash generated-source.sh --java` to prepare them without BE or Cloud.
+`DORIS_THIRDPARTY` selects the source cache only for this build.
+
 ## Headers
 
 Doris includes third-party headers through `${THIRDPARTY_DIR}/include`

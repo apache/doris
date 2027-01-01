@@ -69,42 +69,6 @@ set(_brpc_protos
     "brpc/streaming_rpc_meta.proto"
     "brpc/proto_base.proto")
 
-# Pre-generate and stage brpc's public .pb.h headers at configure time when
-# absent so every downstream consumer (including precompiled headers,
-# standalone tools, and clang-tidy runs before a full build) finds
-# <brpc/options.pb.h> et al. in TP_INCLUDE_DIR immediately; the Ninja
-# custom_command rules below still keep incremental .proto rebuilds accurate.
-if (TP_PROTOC_EXECUTABLE AND NOT EXISTS "${TP_INCLUDE_DIR}/brpc/options.pb.h")
-    set(_brpc_abs_protos "")
-    foreach (_brpc_p IN LISTS _brpc_protos)
-        list(APPEND _brpc_abs_protos "${_brpc_dir}/src/${_brpc_p}")
-    endforeach()
-    set(_brpc_protoc_incs "-I${_brpc_dir}/src")
-    if (DEFINED TP_PROTOBUF_DIR AND IS_DIRECTORY "${TP_PROTOBUF_DIR}/src")
-        list(APPEND _brpc_protoc_incs "-I${TP_PROTOBUF_DIR}/src")
-    else()
-        list(APPEND _brpc_protoc_incs "-I${TP_INCLUDE_DIR}")
-    endif()
-    execute_process(
-        COMMAND "${TP_PROTOC_EXECUTABLE}"
-                ${_brpc_protoc_incs}
-                "--cpp_out=${_brpc_gen_dir}"
-                ${_brpc_abs_protos}
-        RESULT_VARIABLE _brpc_protoc_rc)
-    if (NOT _brpc_protoc_rc EQUAL 0)
-        message(FATAL_ERROR "[brpc] configure-time protoc failed (rc=${_brpc_protoc_rc})")
-    endif()
-    foreach (_brpc_p IN LISTS _brpc_protos)
-        string(REGEX REPLACE "\\.proto$" "" _brpc_s "${_brpc_p}")
-        configure_file("${_brpc_gen_dir}/${_brpc_s}.pb.h" "${TP_INCLUDE_DIR}/${_brpc_s}.pb.h" COPYONLY)
-    endforeach()
-    unset(_brpc_abs_protos)
-    unset(_brpc_protoc_incs)
-    unset(_brpc_protoc_rc)
-    unset(_brpc_p)
-    unset(_brpc_s)
-endif()
-
 tp_protobuf_generate(_brpc_proto_srcs _brpc_proto_hdrs
     PROTO_PATH "${_brpc_dir}/src"
     OUT_DIR    "${_brpc_gen_dir}"

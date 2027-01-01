@@ -29,12 +29,6 @@
 
 tp_require_source(HYPERSCAN)
 
-if (NOT TP_RAGEL_EXECUTABLE OR NOT TARGET tp_ragel)
-    message(FATAL_ERROR
-        "hyperscan requires the uninstrumented host ragel in DORIS_HOST_TOOLS_DIR (${DORIS_HOST_TOOLS_DIR}).\n"
-        "Run: bash thirdparty/build-host-tools.sh")
-endif()
-
 set(_hs_dir "${TP_HYPERSCAN_DIR}")
 set(_hs_bin_dir "${CMAKE_CURRENT_BINARY_DIR}/hyperscan")
 file(MAKE_DIRECTORY "${_hs_bin_dir}/src/parser")
@@ -119,8 +113,8 @@ foreach (_hs_rl IN ITEMS Parser control_verbs)
     add_custom_command(
         OUTPUT "${_hs_rl_out}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_hs_bin_dir}/src/parser"
-        COMMAND "$<TARGET_FILE:tp_ragel>" "${_hs_rl_in}" -o "${_hs_rl_out}"
-        DEPENDS "${_hs_rl_in}" tp_ragel
+        COMMAND "$<TARGET_FILE:ragel>" "${_hs_rl_in}" -o "${_hs_rl_out}"
+        DEPENDS "${_hs_rl_in}" ragel
         COMMENT "[ragel] hyperscan ${_hs_rl}.rl"
         VERBATIM)
     set_source_files_properties("${_hs_rl_out}" PROPERTIES

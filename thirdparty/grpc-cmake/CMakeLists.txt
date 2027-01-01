@@ -18,10 +18,9 @@
 # gRPC 1.54.3 pure-CMake static build.
 # Upstream CMakeLists.txt is not added via add_subdirectory because it invokes
 # file(DOWNLOAD) into thirdparty/src for missing third_party/* proto subtrees,
-# probes host libsystemd, and builds/runs an instrumented target grpc_cpp_plugin
-# instead of using the uninstrumented host generator from host_tools.cmake.
+# probes host libsystemd and selects its own third-party dependencies.
 #
-# Targets (all STATIC):
+# Targets:
 #   address_sorting   (gRPC::address_sorting)
 #   gpr               (gRPC::gpr)
 #   upb               (gRPC::upb)
@@ -30,8 +29,7 @@
 #   grpc++            (gRPC::grpc++)
 #   grpc++_unsecure   (gRPC::grpc++_unsecure)
 #   grpc++_reflection (gRPC::grpc++_reflection)
-# Imported host generator:
-#   gRPC::grpc_cpp_plugin (and grpc_cpp_plugin) -> ${TP_GRPC_CPP_PLUGIN_EXECUTABLE}
+#   grpc_cpp_plugin (gRPC::grpc_cpp_plugin)
 # Headers: <grpc/...>, <grpcpp/...>, <grpc++/...>
 
 tp_require_source(GRPC)
@@ -175,7 +173,31 @@ target_include_directories(grpc++_unsecure SYSTEM PUBLIC "${TP_INCLUDE_DIR}")
 target_link_libraries(grpc++_unsecure PUBLIC grpc_unsecure protobuf libz ${_grpc_sys_libs})
 tp_alias(gRPC::grpc++_unsecure grpc++_unsecure)
 
-# --- grpc++_reflection (uses host protoc + host grpc_cpp_plugin) -------------
+set(_grpc_compiler "${TP_GRPC_DIR}/src/compiler")
+
+add_library(grpc_plugin_support STATIC
+    "${_grpc_compiler}/cpp_generator.cc"
+    "${_grpc_compiler}/csharp_generator.cc"
+    "${_grpc_compiler}/node_generator.cc"
+    "${_grpc_compiler}/objective_c_generator.cc"
+    "${_grpc_compiler}/php_generator.cc"
+    "${_grpc_compiler}/proto_parser_helper.cc"
+    "${_grpc_compiler}/python_generator.cc"
+    "${_grpc_compiler}/ruby_generator.cc")
+target_include_directories(grpc_plugin_support BEFORE PUBLIC
+    "${TP_PROTOBUF_DIR}/src"
+    "${TP_GRPC_DIR}/include"
+    "${TP_GRPC_DIR}")
+target_link_libraries(grpc_plugin_support PUBLIC protoc_lib)
+
+add_executable(grpc_cpp_plugin "${_grpc_compiler}/cpp_plugin.cc")
+target_link_libraries(grpc_cpp_plugin PRIVATE grpc_plugin_support ${DORIS_LIBCXX_LINK_LIBS})
+if (OS_LINUX)
+    target_link_options(grpc_cpp_plugin PRIVATE -Wl,--undefined=pthread_create)
+endif()
+add_executable(gRPC::grpc_cpp_plugin ALIAS grpc_cpp_plugin)
+
+# --- grpc++_reflection (uses protoc + grpc_cpp_plugin) -------------
 set(_grpc_proto_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/grpc/gens")
 tp_protobuf_generate(_grpc_refl_pb_srcs _grpc_refl_pb_hdrs
     GRPC
@@ -193,18 +215,3 @@ target_include_directories(grpc++_reflection BEFORE PRIVATE
 target_include_directories(grpc++_reflection SYSTEM PUBLIC "${TP_INCLUDE_DIR}")
 target_link_libraries(grpc++_reflection PUBLIC grpc++ protobuf libz ${_grpc_sys_libs})
 tp_alias(gRPC::grpc++_reflection grpc++_reflection)
-
-# --- Expose uninstrumented host grpc_cpp_plugin for Arrow Flight / GCP -------
-if (DEFINED TP_GRPC_CPP_PLUGIN_EXECUTABLE AND TP_GRPC_CPP_PLUGIN_EXECUTABLE)
-    if (NOT TARGET gRPC::grpc_cpp_plugin)
-        add_executable(gRPC::grpc_cpp_plugin IMPORTED GLOBAL)
-    endif()
-    set_target_properties(gRPC::grpc_cpp_plugin PROPERTIES
-        IMPORTED_LOCATION "${TP_GRPC_CPP_PLUGIN_EXECUTABLE}")
-
-    if (NOT TARGET grpc_cpp_plugin)
-        add_executable(grpc_cpp_plugin IMPORTED GLOBAL)
-    endif()
-    set_target_properties(grpc_cpp_plugin PROPERTIES
-        IMPORTED_LOCATION "${TP_GRPC_CPP_PLUGIN_EXECUTABLE}")
-endif()

@@ -40,16 +40,15 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup host codegen tools from source
+      - name: Build Java code generators
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build
-          bash thirdparty/download-thirdparty.sh --ensure-host-tools
-          bash thirdparty/build-host-tools.sh -j "$(nproc)"
-          "$(pwd)/thirdparty/build_host/bin/thrift" --version
+          PARALLEL="$(nproc)" bash generated-source.sh --java
+          "$(pwd)/thirdparty/installed/bin/thrift" --version
 
       - name: Build cdc client
         run: |
-          cd fs_brokers/cdc_client/ && /bin/bash build.sh
+          cd fs_brokers/cdc_client/ && /bin/bash build.sh --java-prepared
   test-cdc-client:
     name: Test Cdc Client
     if: github.event_name == 'pull_request'
@@ -64,11 +63,10 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup host codegen tools from source
+      - name: Build Java code generators
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build
-          bash thirdparty/download-thirdparty.sh --ensure-host-tools
-          bash thirdparty/build-host-tools.sh -j "$(nproc)"
+          PARALLEL="$(nproc)" bash generated-source.sh --java
 
       - name: Run cdc client integration tests
         run: |

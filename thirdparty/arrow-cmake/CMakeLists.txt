@@ -146,13 +146,13 @@ set(_flight_grpc_h "${_flight_out_dir}/Flight.grpc.pb.h")
 
 add_custom_command(
     OUTPUT "${_flight_pb_cc}" "${_flight_pb_h}" "${_flight_grpc_cc}" "${_flight_grpc_h}"
-    COMMAND "$<TARGET_FILE:tp_protoc>"
+    COMMAND "$<TARGET_FILE:protoc>"
             ${_arrow_proto_inc_args}
             "--cpp_out=${_flight_out_dir}"
             "--grpc_out=${_flight_out_dir}"
-            "--plugin=protoc-gen-grpc=$<TARGET_FILE:tp_grpc_cpp_plugin>"
+            "--plugin=protoc-gen-grpc=$<TARGET_FILE:grpc_cpp_plugin>"
             "${_flight_proto}"
-    DEPENDS "${_flight_proto}" tp_protoc tp_grpc_cpp_plugin
+    DEPENDS "${_flight_proto}" protoc grpc_cpp_plugin
     COMMENT "[arrow] Generating Flight.pb.{cc,h} and Flight.grpc.pb.{cc,h}"
     VERBATIM)
 add_custom_target(arrow_flight_proto_gen
@@ -165,11 +165,11 @@ set(_flight_sql_pb_h "${_flight_sql_out_dir}/FlightSql.pb.h")
 
 add_custom_command(
     OUTPUT "${_flight_sql_pb_cc}" "${_flight_sql_pb_h}"
-    COMMAND "$<TARGET_FILE:tp_protoc>"
+    COMMAND "$<TARGET_FILE:protoc>"
             ${_arrow_proto_inc_args}
             "--cpp_out=dllexport_decl=ARROW_FLIGHT_SQL_EXPORT:${_flight_sql_out_dir}"
             "${_flight_sql_proto}"
-    DEPENDS "${_flight_sql_proto}" tp_protoc
+    DEPENDS "${_flight_sql_proto}" protoc
     COMMENT "[arrow] Generating FlightSql.pb.{cc,h}"
     VERBATIM)
 add_custom_target(arrow_flight_sql_proto_gen

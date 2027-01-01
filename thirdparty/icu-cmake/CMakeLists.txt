@@ -85,40 +85,22 @@ else()
     set(_icu_tzdata_jar "${_icu_root}/icu4j/main/shared/data/icutzdata.jar")
     set(_icu_jar_unpack "${_icu_bin_dir}/jar_unpack")
 
-    set(_icu_host_make_dat "${DORIS_HOST_ICU_MAKE_DAT}")
-    if (NOT _icu_host_make_dat AND DORIS_HOST_TOOLS_DIR
-            AND EXISTS "${DORIS_HOST_TOOLS_DIR}/icu_make_dat")
-        set(_icu_host_make_dat "${DORIS_HOST_TOOLS_DIR}/icu_make_dat")
-    endif()
-
-    if (_icu_host_make_dat)
-        set(_icu_make_dat_cmd "${_icu_host_make_dat}")
-        set(_icu_make_dat_dep "${_icu_host_make_dat}")
-    elseif (CMAKE_CROSSCOMPILING)
-        message(FATAL_ERROR
-            "Cross-compiling ICU requires host icu_make_dat in DORIS_HOST_TOOLS_DIR "
-            "(${DORIS_HOST_TOOLS_DIR}) or -DDORIS_HOST_ICU_MAKE_DAT=/path/to/icu_make_dat.\n"
-            "Run: bash thirdparty/build-host-tools.sh")
-    else()
-        add_executable(icu_make_dat
-            "${CMAKE_CURRENT_LIST_DIR}/make_dat.cpp"
-            "${_icu_src}/tools/toolutil/swapimpl.cpp"
-            "${_icu_src}/stubdata/stubdata.cpp"
-            $<TARGET_OBJECTS:icu_i18n_objs>
-            $<TARGET_OBJECTS:icu_uc_objs>)
-        target_include_directories(icu_make_dat BEFORE PRIVATE
-            "${_icu_src}/common"
-            "${_icu_src}/i18n"
-            "${_icu_src}/tools/toolutil")
-        target_compile_definitions(icu_make_dat PRIVATE ${_icu_common_defs} U_TOOLUTIL_IMPLEMENTATION)
-        target_link_libraries(icu_make_dat PRIVATE
-            ${DORIS_LIBCXX_LINK_LIBS}
-            Threads::Threads
-            ${CMAKE_DL_LIBS}
-            $<$<BOOL:${OS_LINUX}>:m>)
-        set(_icu_make_dat_cmd "$<TARGET_FILE:icu_make_dat>")
-        set(_icu_make_dat_dep icu_make_dat)
-    endif()
+    add_executable(icu_make_dat
+        "${CMAKE_CURRENT_LIST_DIR}/make_dat.cpp"
+        "${_icu_src}/tools/toolutil/swapimpl.cpp"
+        "${_icu_src}/stubdata/stubdata.cpp"
+        $<TARGET_OBJECTS:icu_i18n_objs>
+        $<TARGET_OBJECTS:icu_uc_objs>)
+    target_include_directories(icu_make_dat BEFORE PRIVATE
+        "${_icu_src}/common"
+        "${_icu_src}/i18n"
+        "${_icu_src}/tools/toolutil")
+    target_compile_definitions(icu_make_dat PRIVATE ${_icu_common_defs} U_TOOLUTIL_IMPLEMENTATION)
+    target_link_libraries(icu_make_dat PRIVATE
+        ${DORIS_LIBCXX_LINK_LIBS}
+        Threads::Threads
+        ${CMAKE_DL_LIBS}
+        $<$<BOOL:${OS_LINUX}>:m>)
 
     add_custom_command(
         OUTPUT "${_icu_dat_file}"
@@ -131,12 +113,12 @@ else()
         COMMAND "${CMAKE_COMMAND}" -E env
                 "ASAN_OPTIONS=detect_leaks=0"
                 "LSAN_OPTIONS=detect_leaks=0"
-                "${_icu_make_dat_cmd}"
+                "$<TARGET_FILE:icu_make_dat>"
                 "${_icu_jar_unpack}/com/ibm/icu/impl/data/icudt69b"
                 "icudt69l"
                 "${_icu_dat_file}"
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_icu_jar_unpack}"
-        DEPENDS ${_icu_make_dat_dep} "${_icu_data_jar}" "${_icu_tzdata_jar}"
+        DEPENDS icu_make_dat "${_icu_data_jar}" "${_icu_tzdata_jar}"
         VERBATIM)
     add_custom_target(icu_dat_gen DEPENDS "${_icu_dat_file}")
 endif()

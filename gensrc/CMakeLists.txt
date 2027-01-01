@@ -31,11 +31,8 @@ file(MAKE_DIRECTORY "${GEN_CPP_DIR}")
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-if (NOT TARGET tp_protoc OR NOT TARGET tp_thrift)
-    message(FATAL_ERROR
-        "gensrc/CMakeLists.txt requires imported host tool targets tp_protoc and tp_thrift "
-        "(add thirdparty before gensrc)")
-endif()
+find_program(GENSRC_MAKE NAMES gmake make REQUIRED)
+file(MAKE_DIRECTORY "${GENSRC_DIR}/proto" "${GENSRC_DIR}/thrift")
 
 file(GLOB _gensrc_proto_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/proto/*.proto")
 file(GLOB _gensrc_thrift_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/thrift/*.thrift")
@@ -74,90 +71,41 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gensrc_manife
 set(_all_gensrc_srcs "")
 set(_all_gensrc_hdrs "")
 
-# 1. Protobuf C++ code generation (parallel per .proto file).
-foreach (_proto_name IN LISTS _GENSRC_PROTO_NAMES)
-    string(REGEX REPLACE "\\.proto$" "" _stem "${_proto_name}")
-    set(_proto_file "${_GENSRC_PROTO_FILE_${_stem}}")
-    set(_proto_deps ${_GENSRC_PROTO_DEPS_${_stem}})
-    set(_pb_cc "${GEN_CPP_DIR}/${_stem}.pb.cc")
-    set(_pb_h  "${GEN_CPP_DIR}/${_stem}.pb.h")
-
-    add_custom_command(
-        OUTPUT  "${_pb_cc}" "${_pb_h}"
-        COMMAND "$<TARGET_FILE:tp_protoc>"
-                "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/proto"
-                "--cpp_out=${GEN_CPP_DIR}"
-                "${_proto_file}"
-        DEPENDS "${_proto_file}" ${_proto_deps} tp_protoc
-        COMMENT "[gensrc][protoc] ${_proto_name}"
-        VERBATIM)
-
-    list(APPEND _all_gensrc_srcs "${_pb_cc}")
-    list(APPEND _all_gensrc_hdrs "${_pb_h}")
+# Ninja owns dependency tracking and parallelism. Both standalone make and
+# CMake use the same recipes, with the tools and output under the build root.
+foreach (_kind IN ITEMS proto thrift)
+    string(TOUPPER "${_kind}" _upper)
+    set(_makefile "${CMAKE_CURRENT_SOURCE_DIR}/${_kind}/Makefile")
+    foreach (_name IN LISTS _GENSRC_${_upper}_NAMES)
+        get_filename_component(_stem "${_name}" NAME_WLE)
+        set(_deps ${_GENSRC_${_upper}_DEPS_${_stem}})
+        if (_kind STREQUAL "proto")
+            set(_tool protoc)
+            set(_srcs "${_stem}.pb.cc")
+            set(_hdrs "${_stem}.pb.h")
+        else()
+            set(_tool thrift_compiler)
+            set(_srcs ${_GENSRC_THRIFT_SRCS_${_stem}})
+            set(_hdrs ${_GENSRC_THRIFT_HDRS_${_stem}})
+            if (_stem STREQUAL "PlanNodes")
+                list(APPEND _deps "${_gensrc_redactor}")
+            endif()
+        endif()
+        list(TRANSFORM _srcs PREPEND "${GEN_CPP_DIR}/")
+        list(TRANSFORM _hdrs PREPEND "${GEN_CPP_DIR}/")
+        list(GET _srcs 0 _primary)
+        add_custom_command(
+            OUTPUT ${_srcs} ${_hdrs}
+            COMMAND "${GENSRC_MAKE}" -B -C "${GENSRC_DIR}/${_kind}" -f "${_makefile}" "${_primary}"
+            DEPENDS "${_makefile}" "${CMAKE_CURRENT_SOURCE_DIR}/${_kind}/${_name}" ${_deps} ${_tool}
+            COMMENT "[gensrc] ${_name}"
+            VERBATIM)
+        list(APPEND _all_gensrc_srcs ${_srcs})
+        list(APPEND _all_gensrc_hdrs ${_hdrs})
+    endforeach()
 endforeach()
 
-# 2. Thrift C++ code generation (parallel per .thrift file via isolated staging
-#    directories so concurrent thrift runs never contend and PlanNodes_types.cpp
-#    redaction is atomic before publishing to GEN_CPP_DIR).
-foreach (_thrift_name IN LISTS _GENSRC_THRIFT_NAMES)
-    string(REGEX REPLACE "\\.thrift$" "" _stem "${_thrift_name}")
-    set(_thrift_file "${_GENSRC_THRIFT_FILE_${_stem}}")
-    set(_thrift_deps ${_GENSRC_THRIFT_DEPS_${_stem}})
-    set(_rel_srcs ${_GENSRC_THRIFT_SRCS_${_stem}})
-    set(_rel_hdrs ${_GENSRC_THRIFT_HDRS_${_stem}})
-
-    set(_stage_dir "${GENSRC_DIR}/thrift_stage/${_stem}")
-    set(_staged_files "")
-    set(_final_outputs "")
-    foreach (_f IN LISTS _rel_srcs)
-        list(APPEND _staged_files "${_stage_dir}/${_f}")
-        list(APPEND _final_outputs "${GEN_CPP_DIR}/${_f}")
-        list(APPEND _all_gensrc_srcs "${GEN_CPP_DIR}/${_f}")
-    endforeach()
-    foreach (_f IN LISTS _rel_hdrs)
-        list(APPEND _staged_files "${_stage_dir}/${_f}")
-        list(APPEND _final_outputs "${GEN_CPP_DIR}/${_f}")
-        list(APPEND _all_gensrc_hdrs "${GEN_CPP_DIR}/${_f}")
-    endforeach()
-
-    if ("${_stem}" STREQUAL "PlanNodes")
-        add_custom_command(
-            OUTPUT  ${_final_outputs}
-            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_stage_dir}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
-            COMMAND "$<TARGET_FILE:tp_thrift>"
-                    -I "${CMAKE_CURRENT_SOURCE_DIR}/thrift"
-                    --gen cpp:moveable_types,no_skeleton
-                    -out "${_stage_dir}"
-                    --allow-64bit-consts
-                    -strict
-                    "${_thrift_file}"
-            COMMAND "${Python3_EXECUTABLE}" "${_gensrc_redactor}"
-                    --cpp "${_stage_dir}/PlanNodes_types.cpp"
-            COMMAND "${CMAKE_COMMAND}" -E copy ${_staged_files} "${GEN_CPP_DIR}/"
-            DEPENDS "${_thrift_file}" ${_thrift_deps} "${_gensrc_redactor}" tp_thrift
-            COMMENT "[gensrc][thrift+redact] ${_thrift_name}"
-            VERBATIM)
-    else()
-        add_custom_command(
-            OUTPUT  ${_final_outputs}
-            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_stage_dir}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
-            COMMAND "$<TARGET_FILE:tp_thrift>"
-                    -I "${CMAKE_CURRENT_SOURCE_DIR}/thrift"
-                    --gen cpp:moveable_types,no_skeleton
-                    -out "${_stage_dir}"
-                    --allow-64bit-consts
-                    -strict
-                    "${_thrift_file}"
-            COMMAND "${CMAKE_COMMAND}" -E copy ${_staged_files} "${GEN_CPP_DIR}/"
-            DEPENDS "${_thrift_file}" ${_thrift_deps} tp_thrift
-            COMMENT "[gensrc][thrift] ${_thrift_name}"
-            VERBATIM)
-    endif()
-endforeach()
-
-# 3. Build version headers (version.h & cloud_version.h).
+# Build version headers (version.h & cloud_version.h).
 #    Track git HEAD and DORIS_BUILD_VERSION_* / DORIS_FEATURE_LIST via a stamp
 #    file that is only rewritten when values actually change, keeping unchanged
 #    incremental Ninja runs at zero work.

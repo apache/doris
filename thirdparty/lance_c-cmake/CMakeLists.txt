@@ -160,7 +160,7 @@ set(_lance_c_env
     ${_lance_c_host_linker_env}
     "CARGO=${_lance_c_cargo_bin}"
     "CARGO_TARGET_DIR=${_lance_c_target_dir}"
-    "PROTOC=$<TARGET_FILE:tp_protoc>"
+    "PROTOC=$<TARGET_FILE:protoc>"
     "PROTOC_INCLUDE=${TP_PROTOBUF_DIR}/src")
 if (_lance_c_rust_target)
     string(REPLACE "-" "_" _lance_c_target_under "${_lance_c_rust_target}")
@@ -273,7 +273,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_lance_c_target_dir}"
     COMMAND "${CMAKE_COMMAND}" -E env ${_lance_c_env} "${_lance_c_cargo_bin}" ${_lance_c_args}
     WORKING_DIRECTORY "${TP_LANCE_C_DIR}"
-    DEPENDS ${_lance_c_inputs} tp_protoc
+    DEPENDS ${_lance_c_inputs} protoc
     ${_lance_c_pool_args}
     COMMENT "[cargo] Building lance_c (liblance_c.a)"
     VERBATIM)
