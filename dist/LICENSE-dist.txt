@@ -1346,6 +1346,8 @@ Eclipse Public License - v2.0 -- licenses/LICENSE-EPL-2.0.txt
     * Jakarta WebSocket - Server API:
         - jakarta.websocket:jakarta.websocket-api:1.1.2 (https://projects.eclipse.org/projects/ee4j.websocket)
     ### The following components use multiple licenses and we choose EPLv2
+    * Jersey Apache Connector:
+        - org.glassfish.jersey.connectors:jersey-apache-connector:3.1.12 (https://github.com/eclipse-ee4j/jersey)
     * javax.inject:1 as OSGi bundle:
         - org.glassfish.hk2.external:jakarta.inject:2.6.1 (https://github.com/eclipse-ee4j/glassfish-hk2/external/jakarta.inject)
     * Jakarta Servlet:
@@ -1364,6 +1366,10 @@ Public Domain
         - org.tukaani:xz:1.0 (http://tukaani.org/xz/java.html)
     * "Java Concurrency in Practice" book annotations:
         - net.jcip:jcip-annotations:1.0 (http://jcip.net/)
+
+Zero-Clause BSD (0BSD) -- licenses/LICENSE-XZ-Java.txt
+    * XZ for Java:
+        - org.tukaani:xz:1.12 (https://tukaani.org/xz/java.html)
 
 The 2-Clause BSD License
     * Javolution -- licenses/LICENSE-javolution.txt
@@ -1444,6 +1450,10 @@ The MIT License -- licenses/LICENSE-MIT.txt
 Revised BSD -- licenses/LICENSE-JSch.txt
     * JSch:
         - com.jcraft:jsch:0.1.51 (http://www.jcraft.com/jsch/)
+
+Revised BSD and ISC -- licenses/LICENSE-JSch-mwiede.txt
+    * JSch, including JZlib and jBCrypt:
+        - com.github.mwiede:jsch:2.28.8 (https://github.com/mwiede/jsch)
 
 Sun Binary Code License Agreement -- licenses/LICENSE-jta.txt
     * Java Transaction API:
