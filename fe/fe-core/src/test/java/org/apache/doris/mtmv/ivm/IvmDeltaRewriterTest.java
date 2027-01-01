@@ -1103,13 +1103,34 @@ class IvmDeltaRewriterTest extends IvmDeltaTestBase {
             Assertions.assertThrows(IllegalStateException.class, () -> new IvmDeltaRewriter().generateIncrRefreshPlan(
                     sinkChild, rewriteResult, IvmRewriteContext.incremental(mtmv), connectContext));
 
-            // Pre-allocated prefix is consumed directly without invoking mtmv.getNextSequencePrefix().
+            // Pre-allocated prefix is consumed directly without invoking mtmv.getNextSequencePrefix(),
+            // and reaches IvmSequenceCalculator to encode the MoW sequence column ((99L << 11) | sign).
             IvmRewriteContext preAllocated = IvmRewriteContext.incremental(
                     mtmv, Collections.emptyMap(), OptionalLong.of(99L));
             Plan deltaPlan = new IvmDeltaRewriter().generateIncrRefreshPlan(
                     sinkChild, rewriteResult, preAllocated, connectContext);
             Assertions.assertNotNull(deltaPlan);
             Mockito.verify(mtmv, Mockito.never()).getNextSequencePrefix();
+            long expectedDeleteSeq = 99L << 11;
+            long expectedInsertSeq = (99L << 11) | 1L;
+            List<Long> encodedSeqLiterals = new ArrayList<>();
+            deltaPlan.foreach(node -> {
+                if (node instanceof LogicalProject) {
+                    for (NamedExpression expr : ((LogicalProject<?>) node).getProjects()) {
+                        if (Column.SEQUENCE_COL.equals(expr.getName())) {
+                            expr.foreach(e -> {
+                                if (e instanceof BigIntLiteral) {
+                                    encodedSeqLiterals.add(((BigIntLiteral) e).getValue());
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            Assertions.assertTrue(encodedSeqLiterals.contains(expectedDeleteSeq)
+                            || encodedSeqLiterals.contains(expectedInsertSeq),
+                    "expected sequence literals encoding prefix 99L (" + expectedDeleteSeq + "/" + expectedInsertSeq
+                            + "), got: " + encodedSeqLiterals);
         }
     }
 

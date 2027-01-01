@@ -44,6 +44,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -248,8 +249,10 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(
                             "EXPLAIN REFRESH INCREMENTAL only supports IVM materialized views");
                 }
-                // Allocate before NereidsPlanner#planWithLock acquires table read locks.
+                // Allocate before NereidsPlanner#planWithLock acquires table read locks,
+                // skipping PARSED_PLAN which returns before analysis/delta rewrite.
                 OptionalLong sequencePrefix = mtmv.isIvmUniqueKeysTable()
+                        && statementContext.getExplainLevel() != ExplainLevel.PARSED_PLAN
                         ? OptionalLong.of(mtmv.getNextSequencePrefix())
                         : OptionalLong.empty();
                 statementContext.setIvmRewriteContext(Optional.of(
