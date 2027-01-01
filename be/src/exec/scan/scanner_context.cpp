@@ -215,8 +215,7 @@ BlockUPtr ScannerContext::get_free_block(bool force) {
 
 void ScannerContext::return_free_block(BlockUPtr block) {
     // If under low memory mode, should not return the freeblock, it will occupy too much memory.
-    if (!_local_state->low_memory_mode() && block->mem_reuse() &&
-        _block_memory_usage < _max_bytes_in_queue) {
+    if (!low_memory_mode() && block->mem_reuse() && _block_memory_usage < _max_bytes_in_queue) {
         size_t block_size_to_reuse = block->allocated_bytes();
         _block_memory_usage += block_size_to_reuse;
         _scanner_memory_used_counter->set(_block_memory_usage);
@@ -514,21 +513,17 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
         return false;
     }
 
-    // Blocks waiting in _tasks_queue still occupy a concurrency slot until the operator consumes
-    // them. Counting both prevents a fast producer from exceeding the per-Context scanner limit.
+    int32_t effective_max_concurrency = _max_scan_concurrency;
+    if (low_memory_mode()) {
+        effective_max_concurrency = std::min(effective_max_concurrency, low_memory_mode_scanners());
+    }
+
+    // A completed task holds its slot until the operator consumes its last cached block.
+    // Count it against the low-memory limit too, so a slow consumer cannot accumulate results.
     const int32_t current_concurrency =
             cast_set<int32_t>(_tasks_queue.size()) + _num_scheduled_scanners;
-    // Keep one task progressing whatever the limits are. Otherwise no worker can publish a result
-    // and wake the operator to make another scheduling decision.
-    if (current_concurrency == 0) {
-        return true;
-    }
-    // The per-Context ceiling applied by _pull_next_scan_task().
-    if (current_concurrency >= _max_scan_concurrency) {
-        return false;
-    }
-    // Low memory mode separately limits running scanners, as in _get_margin().
-    return !low_memory_mode() || _num_scheduled_scanners < low_memory_mode_scanners();
+    // With no outstanding work, one scanner must be able to wake the operator.
+    return current_concurrency == 0 || current_concurrency < effective_max_concurrency;
 }
 
 std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
@@ -736,7 +731,7 @@ std::shared_ptr<ScanTask> ScannerContext::_pull_next_scan_task(
 }
 
 bool ScannerContext::low_memory_mode() const {
-    return _local_state->low_memory_mode();
+    return _state->low_memory_mode();
 }
 #include "common/compile_check_end.h"
 } // namespace doris

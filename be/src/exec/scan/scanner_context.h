@@ -219,8 +219,9 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // ThreadPool admission counts scheduled tasks and queued results against the Context limit.
-    // With neither, one task can always make progress. The caller must hold _transfer_lock.
+    // ThreadPool counts scheduled tasks and queued results against the smaller of the Context
+    // and low-memory limits. With neither kind of work outstanding, one task can always make
+    // progress. The caller must hold _transfer_lock.
     bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from

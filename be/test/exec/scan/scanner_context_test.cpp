@@ -54,6 +54,7 @@
 #include "util/countdown_latch.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/threadpool.h"
 
 namespace doris {
 // A scanner that produces `blocks_per_scanner` one-row blocks and then reports EOS, without any
@@ -65,8 +66,8 @@ class ChainMockScanner : public Scanner {
 public:
     ChainMockScanner(RuntimeState* state, ScanLocalStateBase* local_state, RuntimeProfile* profile,
                      int blocks_per_scanner, std::atomic<int>* running,
-                     std::atomic<int>* peak_running, CountDownLatch* overlap)
-            : Scanner(state, local_state, -1, profile),
+                     std::atomic<int>* peak_running, CountDownLatch* overlap, int64_t limit = -1)
+            : Scanner(state, local_state, limit, profile),
               _blocks_left(blocks_per_scanner),
               _running(running),
               _peak_running(peak_running),
@@ -157,6 +158,7 @@ private:
         MOCK_CONST_METHOD0(cancel_reason, Status());
     };
 
+protected:
     std::unique_ptr<ObjectPool> obj_pool;
     TPlanNode tnode;
     TTableDescriptor tbl_desc;
@@ -1797,67 +1799,249 @@ TEST_F(ScannerContextTest, thread_pool_stopped_scheduler_fails_queued_context) {
     EXPECT_TRUE(scan_dependency->ready());
 }
 
-TEST_F(ScannerContextTest, run_context_publishes_successor_submit_failure) {
-    const int parallel_tasks = 2;
-    auto scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs,
-                                                             parallel_tasks, TQueryCacheParam {});
-    auto olap_scan_local_state =
-            OlapScanLocalState::create_unique(state.get(), scan_operator.get());
+// Exercise the worker -> dependency -> consumer cycle with more scanners than slots.
+class ScannerPoolTest : public ScannerContextTest {
+protected:
+    static constexpr int scanner_count = 6;
+    static constexpr int blocks_per_scanner = 8;
+    static constexpr int reader_cap = 5;
+    static constexpr auto timeout = std::chrono::seconds(5);
 
-    OlapScanner::Params scanner_params;
-    scanner_params.state = state.get();
-    scanner_params.profile = profile.get();
-    scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
-    std::shared_ptr<Scanner> scanner =
-            OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
-
-    std::list<std::shared_ptr<ScannerDelegate>> scanners;
-    for (int i = 0; i < 2; ++i) {
-        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+    void SetUp() override {
+        ScannerContextTest::SetUp();
+        TQueryOptions options;
+        options.__set_parallel_instance(2);
+        options.__set_min_scanners_concurrency(1);
+        options.__set_max_scanners_concurrency(scanner_count);
+        options.__set_max_column_reader_num(reader_cap);
+        state->set_query_options(options);
+        state->set_task_execution_context(task_ctx);
+        op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 2,
+                                                 TQueryCacheParam {});
+        op->_should_run_serial = false;
+        local = OlapScanLocalState::create_unique(state.get(), op.get());
+        local->_parent = op.get();
+        local->_max_scan_concurrency = max_concurrency_counter.get();
+        local->_min_scan_concurrency = min_concurrency_counter.get();
+        local->_peak_running_scanner = &peak_running_scanner;
+        // A scanner limit below batch size yields after each one-row block on branch-4.2.
+        ASSERT_LT(blocks_per_scanner, state->batch_size());
+        for (int i = 0; i < scanner_count; ++i) {
+            std::shared_ptr<Scanner> scanner = std::make_shared<ChainMockScanner>(
+                    state.get(), local.get(), profile.get(), blocks_per_scanner, &running, &peak,
+                    &overlap, blocks_per_scanner);
+            scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+        }
+        ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc,
+                                            output_row_descriptor, scanners, -1, scan_dependency,
+                                            local->max_scanners_concurrency(state.get()));
+        ctx->_newly_create_free_blocks_num = newly_create_free_blocks_num.get();
+        ctx->_scanner_memory_used_counter = scanner_memory_used_counter.get();
+        ctx->_scanner_scheduler = &scheduler;
+        ctx->_min_scan_concurrency_of_scan_scheduler = 1;
+        ASSERT_EQ(ctx->_max_scan_concurrency, scanner_count);
+        ASSERT_EQ(ctx->_min_scan_concurrency, 1);
     }
-    // The worker's task_exec_ctx() must resolve, otherwise _run_context() exits before admission.
-    auto task_execution_context = std::make_shared<TaskExecutionContext>();
-    state->set_task_execution_context(task_execution_context);
-    auto scanner_context = ScannerContext::create_shared(
-            state.get(), olap_scan_local_state.get(), output_tuple_desc, output_row_descriptor,
-            scanners, -1, scan_dependency, parallel_tasks);
 
-    // One worker and no queue capacity: the first Context runnable is accepted by the idle worker,
-    // but the successor it submits while running is rejected.
-    ThreadPoolSimplifiedScanScheduler scheduler("successor_failure_test", cgroup_cpu_ctl);
+    // Branch 4.2 exposes dependency readiness without a callback. Wait for the workers if
+    // blocked, then require readiness before reading so polling cannot mask a missing wakeup.
+    testing::AssertionResult consume() {
+        if (!scan_dependency->ready() && !scheduler._scan_thread_pool->wait_for(timeout)) {
+            return testing::AssertionFailure() << "Scanner pool did not become idle";
+        }
+        if (!scan_dependency->ready()) {
+            return testing::AssertionFailure() << "Scan dependency is still blocked";
+        }
+        Block block;
+        auto st = ctx->get_block_from_queue(state.get(), &block, &eos, 0);
+        if (!st.ok()) {
+            return testing::AssertionFailure() << st.to_string();
+        }
+        rows += block.rows();
+        std::unique_lock lock(ctx->transfer_lock());
+        const int active = ctx->_num_scheduled_scanners.load();
+        EXPECT_GE(active, 0);
+        const auto occupied = active + ctx->_tasks_queue.size();
+        EXPECT_LE(occupied, ctx->low_memory_mode() ? ctx->low_memory_mode_scanners() : reader_cap);
+        EXPECT_EQ(occupied + ctx->_pending_scanners.size() + ctx->_num_finished_scanners,
+                  scanner_count);
+        EXPECT_TRUE(eos || occupied > 0 || ctx->is_context_queued(lock));
+        return testing::AssertionResult(!HasFailure());
+    }
+
+    testing::AssertionResult check_buffered(size_t buffered) {
+        if (!scheduler._scan_thread_pool->wait_for(timeout)) {
+            return testing::AssertionFailure() << "Scanner pool did not become idle";
+        }
+        EXPECT_TRUE(scan_dependency->ready());
+        return check_queue_state(buffered, false);
+    }
+
+    // Inspect a stable queue with all workers parked or the pool idle.
+    testing::AssertionResult check_queue_state(size_t buffered, bool queued) {
+        std::unique_lock lock(ctx->transfer_lock());
+        EXPECT_EQ(scheduler.get_queue_size(), queued ? 1 : 0);
+        EXPECT_EQ(ctx->is_context_queued(lock), queued);
+        EXPECT_EQ(ctx->_tasks_queue.size(), buffered);
+        EXPECT_EQ(ctx->_num_scheduled_scanners, 0);
+        return testing::AssertionResult(!HasFailure());
+    }
+
+    void drain() {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!eos) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            ASSERT_TRUE(consume());
+        }
+        EXPECT_EQ(rows, scanner_count * blocks_per_scanner);
+        EXPECT_LE(peak.load(), reader_cap);
+        EXPECT_TRUE(scan_dependency->ready());
+        std::unique_lock lock(ctx->transfer_lock());
+        EXPECT_EQ(ctx->_num_finished_scanners, scanner_count);
+        EXPECT_FALSE(ctx->is_context_queued(lock));
+    }
+
+    void park_worker(CountDownLatch& started, CountDownLatch& release) {
+        auto st = scheduler._scan_thread_pool->submit_func([&] {
+            started.count_down();
+            EXPECT_TRUE(release.wait_for(timeout));
+        });
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        ASSERT_TRUE(started.wait_for(timeout));
+    }
+
+    Status submit_contenders(int workers, CountDownLatch& parked, CountDownLatch& start,
+                             CountDownLatch& submitted, CountDownLatch& release) {
+        for (int i = 0; i < workers; ++i) {
+            auto st = scheduler._scan_thread_pool->submit_func([&] {
+                parked.count_down();
+                ASSERT_TRUE(start.wait_for(timeout));
+                {
+                    std::unique_lock lock(ctx->transfer_lock());
+                    EXPECT_TRUE(scheduler.schedule_scan_task(ctx, nullptr, lock).ok());
+                }
+                submitted.count_down();
+                EXPECT_TRUE(release.wait_for(timeout));
+            });
+            RETURN_IF_ERROR(st);
+        }
+        return Status::OK();
+    }
+
+    RuntimeProfile::HighWaterMarkCounter peak_running_scanner {TUnit::UNIT, 0, ""};
+    std::shared_ptr<TaskExecutionContext> task_ctx = std::make_shared<TaskExecutionContext>();
+    std::unique_ptr<OlapScanOperatorX> op;
+    std::unique_ptr<OlapScanLocalState> local;
+    std::atomic<int> running {0};
+    std::atomic<int> peak {0};
+    CountDownLatch overlap {0};
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    ThreadPoolSimplifiedScanScheduler scheduler {"scanner_pool_test", cgroup_cpu_ctl};
+    std::shared_ptr<ScannerContext> ctx;
+    bool eos = false;
+    int64_t rows = 0;
+};
+
+TEST_F(ScannerPoolTest, low_memory_limit_counts_buffered_results_on_a_busy_pool) {
+    ASSERT_TRUE(scheduler.start(1, 1, 16, 1).ok());
+    CountDownLatch started(1);
+    CountDownLatch release(1);
+    Defer cleanup = [&] {
+        release.count_down();
+        scheduler.stop();
+    };
+    ASSERT_TRUE(ctx->init().ok());
+    ASSERT_EQ(ctx->_max_scan_concurrency, reader_cap);
+    ASSERT_TRUE(check_buffered(reader_cap));
+
+    // Queue a replacement while five slots are allowed, then lower the cap before pickup.
+    // The worker must recheck admission and leave the four buffered tasks alone.
+    ASSERT_NO_FATAL_FAILURE(park_worker(started, release));
+    ASSERT_TRUE(consume());
+    ASSERT_TRUE(check_queue_state(reader_cap - 1, true));
+    state->get_query_ctx()->set_low_memory_mode();
+    ASSERT_TRUE(ctx->low_memory_mode());
+    ASSERT_EQ(ctx->low_memory_mode_scanners(), reader_cap - 1);
+    release.count_down();
+    ASSERT_TRUE(check_buffered(reader_cap - 1));
+
+    // Once a slot opens, admit exactly one replacement and drain all scanners through EOS.
+    ASSERT_TRUE(consume());
+    ASSERT_TRUE(check_buffered(reader_cap - 1));
+    ASSERT_NO_FATAL_FAILURE(drain());
+}
+
+TEST_F(ScannerPoolTest, concurrent_submissions_share_the_last_slot) {
+    constexpr int workers = 4;
+    ASSERT_TRUE(scheduler.start(workers, workers, 16, 1).ok());
+    CountDownLatch start(1);
+    CountDownLatch parked(workers);
+    CountDownLatch submitted(workers);
+    CountDownLatch release(1);
+    Defer cleanup = [&] {
+        start.count_down();
+        release.count_down();
+        scheduler.stop();
+    };
+    ASSERT_TRUE(ctx->init().ok());
+    ASSERT_TRUE(check_buffered(reader_cap));
+
+    // Race scheduling attempts against consumption of one block. Keep every worker occupied
+    // until the queue has been inspected, so a duplicate submission cannot escape detection.
+    auto st = submit_contenders(workers, parked, start, submitted, release);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_TRUE(parked.wait_for(timeout));
+    start.count_down();
+    ASSERT_TRUE(consume());
+    ASSERT_TRUE(submitted.wait_for(timeout));
+    ASSERT_TRUE(check_queue_state(reader_cap - 1, true));
+    release.count_down();
+    ASSERT_TRUE(check_buffered(reader_cap));
+    std::unique_lock lock(ctx->transfer_lock());
+    EXPECT_EQ(ctx->_pending_scanners.size(), scanner_count - reader_cap);
+}
+
+TEST_F(ScannerPoolTest, rejected_successor_releases_slot_and_wakes_consumer) {
+    // The first runnable fits. Its successor cannot queue while the only worker is busy.
     ASSERT_TRUE(scheduler.start(1, 1, 0, 1).ok());
     Defer cleanup = [&] { scheduler.stop(); };
-    scanner_context->_scanner_scheduler = &scheduler;
+    ASSERT_FALSE(scan_dependency->ready());
+    ASSERT_TRUE(ctx->init().ok());
+    ASSERT_TRUE(scheduler._scan_thread_pool->wait_for(timeout));
+    ASSERT_TRUE(scan_dependency->ready());
+    Block block;
+    auto st = ctx->get_block_from_queue(state.get(), &block, &eos, 0);
+    EXPECT_TRUE(st.is<ErrorCode::TOO_MANY_TASKS>()) << st.to_string();
+    EXPECT_TRUE(ctx->done());
+    EXPECT_EQ(peak.load(), 0);
+    std::unique_lock lock(ctx->transfer_lock());
+    EXPECT_EQ(ctx->_num_scheduled_scanners, 0);
+    EXPECT_TRUE(ctx->_process_status.is<ErrorCode::TOO_MANY_TASKS>());
+    EXPECT_EQ(ctx->_pending_scanners.size(), scanner_count - 1);
+    ASSERT_EQ(ctx->_tasks_queue.size(), 1);
+    EXPECT_TRUE(ctx->_tasks_queue.front()->get_status().is<ErrorCode::TOO_MANY_TASKS>());
+}
 
-    {
-        std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
-        ASSERT_TRUE(scheduler.schedule_scan_task(scanner_context, nullptr, transfer_lock).ok());
-    }
-
-    // The admitted scanner is published with the submission failure instead of being executed,
-    // so its scheduled slot is released and the operator observes the error.
-    bool published = false;
-    for (int i = 0; i < 10000; ++i) {
-        std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
-        if (!scanner_context->_tasks_queue.empty()) {
-            published = true;
-            break;
-        }
-        transfer_lock.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(published);
-
-    std::unique_lock<std::mutex> transfer_lock(scanner_context->transfer_lock());
-    ASSERT_EQ(scanner_context->_tasks_queue.size(), 1);
-    EXPECT_TRUE(scanner_context->_tasks_queue.front()->get_status().is<ErrorCode::TOO_MANY_TASKS>())
-            << scanner_context->_tasks_queue.front()->get_status().to_string();
-    EXPECT_TRUE(scanner_context->_process_status.is<ErrorCode::TOO_MANY_TASKS>());
-    EXPECT_TRUE(scanner_context->done());
-    EXPECT_EQ(scanner_context->_num_scheduled_scanners, 0);
-    // The second scanner was never admitted.
-    EXPECT_EQ(scanner_context->_pending_scanners.size(), 1);
+TEST_F(ScannerPoolTest, stop_before_pickup_does_not_restart_pending_work) {
+    ASSERT_TRUE(scheduler.start(1, 1, 1, 1).ok());
+    CountDownLatch started(1);
+    CountDownLatch release(1);
+    Defer cleanup = [&] {
+        release.count_down();
+        scheduler.stop();
+    };
+    ASSERT_NO_FATAL_FAILURE(park_worker(started, release));
+    ASSERT_TRUE(ctx->init().ok());
+    ASSERT_TRUE(check_queue_state(0, true));
+    ctx->stop_scanners(state.get());
+    EXPECT_TRUE(scan_dependency->ready());
+    release.count_down();
+    ASSERT_TRUE(scheduler._scan_thread_pool->wait_for(timeout));
+    EXPECT_TRUE(ctx->done());
+    EXPECT_EQ(peak.load(), 0);
+    ASSERT_TRUE(check_queue_state(0, false));
+    std::unique_lock lock(ctx->transfer_lock());
+    EXPECT_EQ(ctx->_pending_scanners.size(), scanner_count);
 }
 
 TEST_F(ScannerContextTest, shared_source_eof_retires_only_unopened_scanners) {
