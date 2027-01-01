@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <boost/regex.hpp>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -59,6 +60,7 @@
 #include "exprs/function_context.h"
 #include "exprs/string_functions.h"
 #include "runtime/runtime_state.h"
+#include "util/simd/vstring_function.h"
 
 namespace doris {
 
@@ -78,6 +80,23 @@ static bool advance_re2_search_position(const char* data, size_t size,
         pos = match_pos + match.size();
     }
     return true;
+}
+
+// Byte offset of the `char_index`-th UTF-8 character (1-based), counting character starts the
+// same way as simd::VStringFunctions::get_char_len: every byte that is not a continuation byte
+// (10xx_xxxx) starts a character. The caller ensures 1 <= char_index <= get_char_len(data, size).
+static size_t byte_offset_of_char(const char* data, size_t size, int64_t char_index) {
+    size_t seen = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if ((static_cast<unsigned char>(data[i]) & 0xC0) == 0x80) {
+            continue;
+        }
+        ++seen;
+        if (seen == static_cast<size_t>(char_index)) {
+            return i;
+        }
+    }
+    return size;
 }
 
 // The regexp functions below handle NULL rows themselves (use_default_implementation_for_nulls()
@@ -444,6 +463,180 @@ struct ThreeParamTypes {
     static DataTypes get_variadic_argument_types() {
         return {std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>(),
                 std::make_shared<DataTypeString>()};
+    }
+};
+
+struct RegexpPositionTwoParamTypes {
+    static DataTypes get_variadic_argument_types() {
+        return {std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>()};
+    }
+};
+
+struct RegexpPositionThreeParamTypes {
+    static DataTypes get_variadic_argument_types() {
+        return {std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>(),
+                std::make_shared<DataTypeInt32>()};
+    }
+};
+
+struct RegexpPositionFourParamTypes {
+    static DataTypes get_variadic_argument_types() {
+        return {std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>(),
+                std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt32>()};
+    }
+};
+
+// Trino semantics (Re2JRegexpFunctions.regexpPosition):
+// - positions are 1-based UTF-8 character positions; -1 when not found or start > character count
+// - start < 1 or occurrence < 1 is an invalid argument error
+// - matches searched from `start` (inclusive); occurrence counts non-overlapping matches
+// - an empty pattern matches at every character position, including the end of the string
+struct RegexpPositionImpl {
+    static int32_t execute_row(FunctionContext* context, const StringRef& source,
+                               const StringRef& pattern, int32_t start, int32_t occurrence) {
+        if (start < 1) {
+            throw Exception(Status::InvalidArgument("start position cannot be smaller than 1"));
+        }
+        if (occurrence < 1) {
+            throw Exception(Status::InvalidArgument("occurrence cannot be smaller than 1"));
+        }
+
+        auto* re = reinterpret_cast<re2::RE2*>(
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
+        std::unique_ptr<re2::RE2> scoped_re;
+        if (re == nullptr) {
+            std::string error_str;
+            if (!StringFunctions::compile_regex(pattern, &error_str, StringRef(), StringRef(),
+                                                scoped_re)) {
+                context->add_warning(error_str.c_str());
+                throw Exception(Status::InvalidArgument(error_str));
+            }
+            re = scoped_re.get();
+        }
+
+        const size_t char_len = simd::VStringFunctions::get_char_len(source.data, source.size);
+        if (static_cast<size_t>(start) > char_len) {
+            return -1;
+        }
+
+        size_t pos = byte_offset_of_char(source.data, source.size, start);
+        const re2::StringPiece input(source.data, source.size);
+        for (int64_t count = 1; count <= occurrence; ++count) {
+            re2::StringPiece match;
+            if (!re->Match(input, pos, source.size, re2::RE2::UNANCHORED, &match, 1)) {
+                return -1;
+            }
+            if (count == occurrence) {
+                const size_t match_offset = match.data() - source.data;
+                return static_cast<int32_t>(
+                        simd::VStringFunctions::get_char_len(source.data, match_offset) + 1);
+            }
+            // The next match continues after this one; a zero-width match advances by one character,
+            // and no further match exists after a zero-width match at the end of the string.
+            if (!advance_re2_search_position(source.data, source.size, match, pos)) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+};
+
+template <typename ParamTypes>
+class FunctionRegexpPosition : public IFunction {
+public:
+    static constexpr auto name = "regexp_position";
+
+    static FunctionPtr create() { return std::make_shared<FunctionRegexpPosition>(); }
+
+    String get_name() const override { return name; }
+
+    size_t get_number_of_arguments() const override {
+        return get_variadic_argument_types_impl().size();
+    }
+
+    bool is_variadic() const override { return true; }
+
+    DataTypes get_variadic_argument_types_impl() const override {
+        return ParamTypes::get_variadic_argument_types();
+    }
+
+    DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        return std::make_shared<DataTypeInt32>();
+    }
+
+    bool use_default_implementation_for_nulls() const override { return false; }
+
+    Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
+        if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
+            if (context->is_col_constant(1)) {
+                DCHECK(!context->get_function_state(scope));
+                const auto pattern_col = context->get_constant_col(1)->column_ptr();
+                if (pattern_col->is_null_at(0)) {
+                    return Status::OK();
+                }
+                const auto& pattern = pattern_col->get_data_at(0);
+
+                std::string error_str;
+                std::unique_ptr<re2::RE2> scoped_re;
+                bool st = StringFunctions::compile_regex(pattern, &error_str, StringRef(),
+                                                         StringRef(), scoped_re);
+                if (!st) {
+                    context->set_error(error_str.c_str());
+                    return Status::InvalidArgument(error_str);
+                }
+                std::shared_ptr<re2::RE2> re(scoped_re.release());
+                context->set_function_state(scope, re);
+            }
+        }
+        return Status::OK();
+    }
+
+    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t input_rows_count) const override {
+        const bool result_nullable = block.get_by_position(result).type->is_nullable();
+        return execute_regexp_with_nulls(
+                block, arguments, result, input_rows_count,
+                [&](auto check_null, const Block& args_block, const ColumnNumbers& args,
+                    ColumnUInt8::MutablePtr null_map) -> ColumnPtr {
+                    auto result_data_column = ColumnInt32::create(input_rows_count);
+                    auto& result_data = result_data_column->get_data();
+                    auto source_col = ColumnView<TYPE_STRING>::create(
+                            args_block.get_by_position(args[0]).column);
+                    auto pattern_col = ColumnView<TYPE_STRING>::create(
+                            args_block.get_by_position(args[1]).column);
+                    std::unique_ptr<ColumnView<TYPE_INT>> start_col;
+                    std::unique_ptr<ColumnView<TYPE_INT>> occurrence_col;
+                    if (args.size() >= 3) {
+                        start_col =
+                                std::make_unique<ColumnView<TYPE_INT>>(ColumnView<TYPE_INT>::create(
+                                        args_block.get_by_position(args[2]).column));
+                    }
+                    if (args.size() == 4) {
+                        occurrence_col =
+                                std::make_unique<ColumnView<TYPE_INT>>(ColumnView<TYPE_INT>::create(
+                                        args_block.get_by_position(args[3]).column));
+                    }
+                    for (size_t row = 0; row < input_rows_count; ++row) {
+                        if constexpr (check_null) {
+                            if (null_map->get_data()[row]) {
+                                result_data[row] = 0;
+                                continue;
+                            }
+                        }
+                        const int32_t start = start_col ? start_col->value_at(row) : 1;
+                        const int32_t occurrence =
+                                occurrence_col ? occurrence_col->value_at(row) : 1;
+                        result_data[row] = RegexpPositionImpl::execute_row(
+                                context, source_col.value_at(row), pattern_col.value_at(row), start,
+                                occurrence);
+                    }
+                    if (!result_nullable) {
+                        return result_data_column;
+                    }
+                    return ColumnNullable::create(std::move(result_data_column),
+                                                  regexp_result_null_map<check_null>(
+                                                          std::move(null_map), input_rows_count));
+                });
     }
 };
 
@@ -1081,6 +1274,9 @@ void register_function_regexp_extract(SimpleFunctionFactory& factory) {
     factory.register_function<
             FunctionRegexpFunctionality<RegexpExtractAllImpl<RegexpExtractAllArrayOutput>>>();
     factory.register_function<FunctionRegexpCount>();
+    factory.register_function<FunctionRegexpPosition<RegexpPositionTwoParamTypes>>();
+    factory.register_function<FunctionRegexpPosition<RegexpPositionThreeParamTypes>>();
+    factory.register_function<FunctionRegexpPosition<RegexpPositionFourParamTypes>>();
 }
 
 } // namespace doris
